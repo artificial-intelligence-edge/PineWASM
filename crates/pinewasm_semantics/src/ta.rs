@@ -1683,10 +1683,38 @@ impl<'r> Analyzer<'r> {
         None
     }
 
-    /// A numeric literal or unchanged direct numeric input (including a `var`
-    /// alias). Input integers are cast to floats for float
-    /// parameters. Retain input provenance so a host override specializes the
-    /// TA declaration for each run instead of baking the default.
+    /// Carry literals and already-proved parameters through a call binding.
+    /// Inspect the source as well as HIR because a call with side effects can
+    /// lower to a constant return value.
+    pub(crate) fn baked_ta_argument(&self, arg: &ast::Expr, value: &HirExpr) -> Option<f64> {
+        let (negated, literal) = Self::unwrap_const_literal(arg);
+        let number = match literal {
+            ast::Expr::Float { value, .. } => *value,
+            ast::Expr::Int { value, .. } => *value as f64,
+            ast::Expr::Ident(_) => return self.forwarded_ta_number(value),
+            _ => return None,
+        };
+        Some(if negated { -number } else { number })
+    }
+
+    fn forwarded_ta_number(&self, expr: &HirExpr) -> Option<f64> {
+        match &expr.kind {
+            HirExprKind::ReadVar { symbol, offset: 0 } => {
+                self.ta_float_arguments.get(symbol).copied()
+            }
+            HirExprKind::IntToFloat(inner) => self.forwarded_ta_number(inner),
+            HirExprKind::Unary {
+                op: UnOp::Neg,
+                operand,
+            } if operand.ty == Type::Float => self.forwarded_ta_number(operand).map(|value| -value),
+            _ => None,
+        }
+    }
+
+    /// A numeric literal, a defined helper's baked argument, or unchanged direct
+    /// numeric input (including a `var` alias). Input integers are cast to floats
+    /// for float parameters. Retain input provenance so a host override
+    /// specializes the TA declaration for each run instead of baking the default.
     pub(crate) fn ta_const_float(
         &mut self,
         func_name: &str,
@@ -1721,7 +1749,12 @@ impl<'r> Analyzer<'r> {
                     }
                 });
                 (
-                    input.map(|(value, _)| value),
+                    input.map(|(value, _)| value).or_else(|| match other {
+                        ast::Expr::Ident(_) if !negated || hir.ty == Type::Float => {
+                            self.forwarded_ta_number(&hir)
+                        }
+                        _ => None,
+                    }),
                     input.map(|(_, id)| (id, negated)),
                 )
             }
