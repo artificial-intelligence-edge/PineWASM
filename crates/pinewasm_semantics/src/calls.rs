@@ -1706,6 +1706,14 @@ impl<'r> Analyzer<'r> {
                     ast::FieldTypeKind::Scalar(_) | ast::FieldTypeKind::Color
                 ) || matches!(&ty.kind, ast::FieldTypeKind::Named(name) if self.enums.contains_key(name))
             });
+            let fixed_numeric_argument = if matches!(
+                param.qualifier,
+                None | Some(ast::ParamQualifier::Const | ast::ParamQualifier::Simple)
+            ) {
+                self.baked_ta_argument(arg_expr, &value)
+            } else {
+                None
+            };
             if qualified_value_parameter {
                 if let Some(declared) = param.qualifier {
                     let qualifier = match declared {
@@ -1767,6 +1775,9 @@ impl<'r> Analyzer<'r> {
             self.symbols[temp_id.0 as usize].const_int = arg_known_int.map(|(value, _)| value);
             if let Some((_, true)) = arg_known_int {
                 self.ints_from_input_defaults.insert(temp_id);
+            }
+            if let Some(value) = fixed_numeric_argument {
+                self.ta_float_arguments.insert(temp_id, value);
             }
             // Preserve typed constant values across parameter binding too;
             // request selectors and const metadata must see the same value

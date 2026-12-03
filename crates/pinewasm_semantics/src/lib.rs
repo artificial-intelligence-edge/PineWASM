@@ -235,6 +235,8 @@ struct Analyzer<'r> {
     ta_states: Vec<TaStateDecl>,
     ta_input_bindings: Vec<pinewasm_hir::TaInputBinding>,
     ta_int_inputs: HashMap<SymbolId, (u32, bool)>,
+    /// Baked `ta.*` float parameters forwarded through an inlined argument.
+    ta_float_arguments: HashMap<SymbolId, f64>,
     /// `input.*` declaration sites, in syntactic order; each successful site
     /// allocates the next input id.
     inputs: Vec<InputDecl>,
@@ -905,6 +907,7 @@ impl<'r> Analyzer<'r> {
             ta_states: Vec::new(),
             ta_input_bindings: Vec::new(),
             ta_int_inputs: HashMap::new(),
+            ta_float_arguments: HashMap::new(),
             inputs: Vec::new(),
             input_color_property_transparencies: HashMap::new(),
             const_input_property_transparencies: HashMap::new(),
