@@ -812,6 +812,130 @@ fn a_strategy_with_computed_ema_lengths_follows_the_selected_inputs() {
     );
 }
 
+/// Strategies that each trade on one decimal TA factor set by an `input.int`:
+/// a Supertrend factor, a Bollinger multiplier and a Keltner multiplier. The
+/// int parameter's cell holds the integer, so the module converts it to the
+/// factor's float. Each strategy is paired with its twin, the same strategy
+/// with the input declared as an `input.float`.
+const INT_FACTOR_STRATEGIES: [&str; 3] = [
+    concat!(
+        "strategy(\"Supertrend factor from an int input\", initial_capital = 10000)\n",
+        "factor = input.int(3, \"Factor\", minval = 1)\n",
+        "[trend, direction] = ta.supertrend(factor, 10)\n",
+        "if direction < 0\n",
+        "    strategy.entry(\"L\", strategy.long)\n",
+        "if direction > 0\n",
+        "    strategy.close(\"L\")\n",
+        "plot(trend)\n",
+    ),
+    concat!(
+        "strategy(\"Bollinger multiplier from an int input\", initial_capital = 10000)\n",
+        "factor = input.int(2, \"Factor\", minval = 1)\n",
+        "[middle, upper, lower] = ta.bb(close, 20, factor)\n",
+        "if close < lower\n",
+        "    strategy.entry(\"L\", strategy.long)\n",
+        "if close > upper\n",
+        "    strategy.close(\"L\")\n",
+        "plot(middle)\n",
+    ),
+    concat!(
+        "strategy(\"Keltner multiplier from an int input\", initial_capital = 10000)\n",
+        "factor = input.int(1, \"Factor\", minval = 1)\n",
+        "[middle, upper, lower] = ta.kc(close, 20, factor)\n",
+        "if close < lower\n",
+        "    strategy.entry(\"L\", strategy.long)\n",
+        "if close > upper\n",
+        "    strategy.close(\"L\")\n",
+        "plot(middle)\n",
+    ),
+];
+
+/// A whole-number factor read from an `input.int` drives the module the same
+/// way the same number read from an `input.float` does. At its default the
+/// strategy holds the interpreter's position on every bar, and a selected
+/// factor gives exactly the twin's answer for that factor, so the factor is
+/// the number the host sent and not the integer's bit pattern read as a
+/// float. Different factors must give different answers.
+#[test]
+fn a_whole_number_factor_from_an_int_input_matches_the_same_decimal_factor() {
+    let bars = synthetic_bars();
+    let data = market_data(&bars);
+    let request = |factor: i64| {
+        wire(&bars).replacen(
+            "\"params\":{}",
+            &format!("\"params\":{{\"factor\":{factor}}}"),
+            1,
+        )
+    };
+    for source in INT_FACTOR_STRATEGIES {
+        let name = source.lines().next().unwrap_or_default();
+        let program = compile_csil(source);
+        assert_eq!(
+            program.ta_input_bindings.len(),
+            1,
+            "{name}: the factor is a run-time TA parameter"
+        );
+        let default = source
+            .split("input.int(")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .expect("the int default");
+        let twin = source.replace(
+            &format!("input.int({default},"),
+            &format!("input.float({default}.0,"),
+        );
+        assert!(
+            !twin.contains("input.int"),
+            "{name}: the twin reads a float"
+        );
+        for wasm_of in [compile_strategy_standalone_wasm, compile_strategy_sliced] {
+            let int_wasm = wasm_of(source);
+            pinewasm_aot::audit_standalone_wasm(&int_wasm)
+                .expect("the emitted bytes pass the standalone WebAssembly audit");
+            let mut int_module = StandaloneWasm::new(&int_wasm);
+            let mut float_module = StandaloneWasm::new(&wasm_of(&twin));
+
+            let at_defaults = int_module
+                .evaluate(&wire(&bars))
+                .unwrap_or_else(|e| panic!("{name}: defaults: {e}"));
+            let signals = posture_signals(&at_defaults, &bars, bars.len());
+            assert!(!signals.is_empty(), "{name}: the feed must produce trades");
+            assert_eq!(
+                posture_lane(&signals, &bars),
+                interpreter_posture(source, &data),
+                "{name}: the default factor holds the interpreter's position on every bar"
+            );
+            assert_eq!(
+                at_defaults,
+                float_module
+                    .evaluate(&wire(&bars))
+                    .unwrap_or_else(|e| panic!("{name}: twin defaults: {e}")),
+                "{name}: the default factor matches the twin's"
+            );
+
+            let mut outputs: Vec<Vec<u8>> = Vec::new();
+            for factor in [1, 2, 3] {
+                let got = int_module
+                    .evaluate(&request(factor))
+                    .unwrap_or_else(|e| panic!("{name}: factor={factor}: {e}"));
+                let expected = float_module
+                    .evaluate(&request(factor))
+                    .unwrap_or_else(|e| panic!("{name}: twin, factor={factor}: {e}"));
+                assert_eq!(
+                    String::from_utf8_lossy(&got),
+                    String::from_utf8_lossy(&expected),
+                    "{name}: factor={factor}"
+                );
+                assert!(
+                    outputs.iter().all(|earlier| *earlier != got),
+                    "{name}: factor={factor} must change the trades"
+                );
+                outputs.push(got);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_strategy_that_compiled_whole_keeps_its_bytes() {
     // The slice and the native heap are a second attempt, made only for a

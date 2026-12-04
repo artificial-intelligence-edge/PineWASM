@@ -680,11 +680,12 @@ An `CsilProgram` contains:
   number. Their per-bar color lanes are separate from numeric plots.
 - `fills` — typed plot/hline endpoint pairs from `fill(...)`, indexed by fill
   number. A corresponding color lane records the band color for each bar.
-- `ta_input_bindings` — optional run-constant integer dependencies. Each entry
+- `ta_input_bindings` — optional run-constant input dependencies. Each entry
   carries an input id, a sign inversion flag, and a target: `Sma { slot }`,
-  `Change { slot }`, or `State { state, param }`. Validation checks integer
-  input types, bounds, unique targets, and agreement between the declared
-  input default and the target's default. The VM admits the selected state
+  `Change { slot }`, or `State { state, param }`. Validation checks input
+  types (an integer parameter takes an `int` input; a decimal parameter takes
+  an `int`, `float` or `price` input), bounds, unique targets, and agreement
+  between the declared input default and the target's default. The VM admits the selected state
   sizes before specializing an owned clone; AOT reads bindings from the input table, validates
   bounds, installs actual engine parameters, and meters actual window sizes.
   Serialized programs with bindings require runtime ABI 1. Literal-only
