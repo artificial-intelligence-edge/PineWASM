@@ -2989,7 +2989,7 @@ fn emit_run(
 
     for binding in &program.ta_input_bindings {
         let rule = ta_input_rule(program, binding);
-        emit_ta_input_value(&mut f, binding, rule);
+        emit_ta_input_value(&mut f, program, binding, rule);
         f.instruction(&I::LocalSet(locals.ti0));
         match rule {
             Some(pinewasm_hir::TaParamRule::FloatBits { positive }) => {
@@ -4001,8 +4001,13 @@ pub(crate) fn ta_input_rule(
 }
 
 /// Push a run-constant TA parameter from the host-populated input table.
+///
+/// A float parameter is pushed as its `f64` bits. A float input's cell
+/// already holds those bits, but an int input's cell holds the integer
+/// itself, so it is converted first, as the interpreter's resolver does.
 pub(crate) fn emit_ta_input_value(
     f: &mut Function,
+    program: &CsilProgram,
     binding: &pinewasm_hir::TaInputBinding,
     rule: Option<pinewasm_hir::TaParamRule>,
 ) {
@@ -4010,19 +4015,37 @@ pub(crate) fn emit_ta_input_value(
         rule,
         Some(pinewasm_hir::TaParamRule::FloatBits { .. } | pinewasm_hir::TaParamRule::Percent)
     );
+    // Cells are encoded by declaration kind, as `READ_INPUT` decodes them.
+    let integer_cell = program
+        .inputs
+        .get(binding.input as usize)
+        .is_some_and(|decl| {
+            matches!(
+                decl.kind,
+                pinewasm_hir::InputKind::Int
+                    | pinewasm_hir::InputKind::Time
+                    | pinewasm_hir::InputKind::Enum
+            )
+        });
     if binding.negated && !float_rule {
         f.instruction(&I::I64Const(0));
     }
     f.instruction(&I::I32Const(0))
         .instruction(&I::I64Load(mem_u64(header::SIZE + binding.input * 8)));
-    if binding.negated {
-        if float_rule {
-            f.instruction(&I::F64ReinterpretI64)
-                .instruction(&I::F64Neg)
-                .instruction(&I::I64ReinterpretF64);
-        } else {
-            f.instruction(&I::I64Sub);
+    if float_rule {
+        if integer_cell || binding.negated {
+            if integer_cell {
+                f.instruction(&I::F64ConvertI64S);
+            } else {
+                f.instruction(&I::F64ReinterpretI64);
+            }
+            if binding.negated {
+                f.instruction(&I::F64Neg);
+            }
+            f.instruction(&I::I64ReinterpretF64);
         }
+    } else if binding.negated {
+        f.instruction(&I::I64Sub);
     }
 }
 

@@ -139,7 +139,10 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
 
   Emitted WebAssembly and standalone WebAssembly modules read the same values from their input
   table before each `run`, reset all engine state, and meter the actual window
-  sizes. A foreign host's `prepare` precedes input-table population, so the
+  sizes. A decimal parameter, such as a Supertrend factor or a Bollinger
+  multiplier, can come from an `input.int`; the module converts the integer
+  to a decimal, as the VM does. A foreign host's `prepare` precedes
+  input-table population, so the
   artifact reserves capacity for the builtin's legal maximum (usually 100000)
   for input-backed windows. This can use more memory than the VM's exact
   allocation; existing artifact memory limits still apply. Invalid lengths

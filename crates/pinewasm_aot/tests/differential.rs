@@ -8431,6 +8431,177 @@ fn runtime_ta_float_inputs_match_recompiled_defaults_and_vm() {
     }
 }
 
+/// An `input.int` can set a decimal TA parameter: a Supertrend factor, a
+/// Bollinger or Keltner multiplier, an ALMA offset or sigma, a SAR step or a
+/// percentile. Its input-table cell holds the integer, as every int input's
+/// cell does, and the module converts it to the parameter's float the way the
+/// interpreter's resolver does. Each selection therefore matches the same
+/// script with that value as an `input.float` default, and the interpreter
+/// given the same override.
+#[test]
+fn runtime_ta_int_inputs_set_float_parameters_like_float_inputs() {
+    let int_source = concat!(
+        "indicator(\"runtime int inputs for float TA parameters\")\n",
+        "factor = input.int(3, \"Factor\")\n",
+        "mult = input.int(2, \"Mult\")\n",
+        "kc_mult = input.int(1, \"KC Mult\")\n",
+        "inverse = input.int(1, \"Inverse\")\n",
+        "offset = input.int(1, \"Offset\")\n",
+        "sigma = input.int(6, \"Sigma\")\n",
+        "maximum = input.int(1, \"Maximum\")\n",
+        "pct = input.int(50, \"Percent\")\n",
+        "neg_max = input.int(-1, \"Negated Maximum\")\n",
+        "[trend, direction] = ta.supertrend(factor, 5)\n",
+        "[mid, upper, lower] = ta.bb(close, 5, mult)\n",
+        "[kc_mid, kc_upper, kc_lower] = ta.kc(close, 5, kc_mult)\n",
+        "[inverse_mid, inverse_upper, inverse_lower] = ta.bb(close, 5, -inverse)\n",
+        "plot(trend)\nplot(direction)\nplot(upper)\nplot(lower)\n",
+        "plot(kc_upper)\nplot(kc_lower)\nplot(inverse_upper)\n",
+        "plot(ta.alma(close, 9, offset, sigma))\n",
+        "plot(ta.sar(0.02, 0.02, maximum))\n",
+        "plot(ta.percentile_nearest_rank(close, 5, pct))\n",
+        "plot(ta.sar(0.01, 0.01, -neg_max))\n",
+    );
+    let names = [
+        "Factor",
+        "Mult",
+        "KC Mult",
+        "Inverse",
+        "Offset",
+        "Sigma",
+        "Maximum",
+        "Percent",
+        "Negated Maximum",
+    ];
+    let program = compile_csil(int_source);
+    let aot = compile_program_to_wasm(&program).expect("int-bound float TA compiles to Wasm");
+    assert!(
+        !aot.layout.imports_interpreter,
+        "the TA case must exercise native Wasm"
+    );
+    assert_eq!(
+        program.ta_input_bindings.len(),
+        names.len(),
+        "every int input is a run-time TA parameter"
+    );
+    assert!(
+        program
+            .ta_input_bindings
+            .iter()
+            .any(|binding| binding.negated),
+        "the negated multiplier is a negated binding"
+    );
+    // The twin declares each input as a float with the selected default, so
+    // it is the reference for that selection with no override involved.
+    let float_twin = |values: &[i64]| {
+        let mut source = int_source.to_owned();
+        for ((name, value), default) in names
+            .iter()
+            .zip(values)
+            .zip(["3", "2", "1", "1", "1", "6", "1", "50", "-1"])
+        {
+            source = source.replace(
+                &format!("input.int({default}, \"{name}\")"),
+                &format!("input.float({value}.0, \"{name}\")"),
+            );
+        }
+        assert!(!source.contains("input.int"), "every input is a float");
+        compile_csil(&source)
+    };
+    let data = synthetic_data(80);
+    let mut lanes = Vec::new();
+    for values in [
+        [3, 2, 1, 1, 1, 6, 1, 50, -1],
+        [1, 1, 2, 3, 0, 3, 2, 90, -2],
+        [8, 4, 3, 2, 2, 9, 3, 30, -3],
+        [-2, -1, -3, -2, -1, 1, 4, 0, -4],
+    ] {
+        let options = RunOptions {
+            inputs: values
+                .iter()
+                .enumerate()
+                .map(|(input, value)| (input as u32, InputValue::Int(*value)))
+                .collect(),
+            ..RunOptions::default()
+        };
+        let context = format!("int inputs {values:?}");
+        let expected = run(&float_twin(&values), &data, &RunOptions::default());
+        assert!(
+            expected.errors.is_empty(),
+            "{context}: {:?}",
+            expected.errors
+        );
+        let actual = run_aot(&aot, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{context}");
+        assert_outcomes_match(&expected, &actual, data.bars(), &context);
+        let vm = run(&program, &data, &options);
+        assert!(vm.errors.is_empty(), "{context}: {:?}", vm.errors);
+        assert_outcomes_match(&vm, &actual, data.bars(), &format!("{context}: VM"));
+        lanes.push(actual.plots);
+    }
+    // Every plot but the SARs (whose maximum caps a step this feed never
+    // reaches) must follow its inputs from one selection to the next.
+    for pair in lanes.windows(2) {
+        for plot in (0..11).filter(|plot| *plot != 8 && *plot != 10) {
+            assert!(
+                pair[0][plot]
+                    .iter()
+                    .zip(&pair[1][plot])
+                    .any(|(a, b)| a.to_bits() != b.to_bits()),
+                "plot {plot} must follow its int input"
+            );
+        }
+    }
+
+    // A converted value is checked as the parameter's float, after any
+    // negation: a zero SAR maximum and ALMA sigma are not positive, 101 is
+    // not a percent, and a negated 1 or 0 is not a positive maximum.
+    for (input, value) in [(5, 0), (6, 0), (6, -1), (7, 101), (7, -1), (8, 1), (8, 0)] {
+        let invalid = RunOptions {
+            inputs: std::collections::HashMap::from([(input, InputValue::Int(value))]),
+            ..RunOptions::default()
+        };
+        let rejected = run_aot(&aot, &program, &data, &invalid);
+        assert_eq!(
+            rejected.status,
+            status::INVALID_TA_LENGTH,
+            "{} = {value}",
+            names[input as usize]
+        );
+        assert!(
+            !run(&program, &data, &invalid).errors.is_empty(),
+            "the interpreter refuses {} = {value} too",
+            names[input as usize]
+        );
+    }
+
+    // Integers a float cannot hold exactly round as the interpreter rounds
+    // them.
+    for value in [9_007_199_254_740_993, i64::MIN + 1, i64::MAX] {
+        let large = RunOptions {
+            inputs: std::collections::HashMap::from([(1, InputValue::Int(value))]),
+            ..RunOptions::default()
+        };
+        let actual = run_aot(&aot, &program, &data, &large);
+        assert_eq!(actual.status, status::OK, "Mult = {value}");
+        let vm = run(&program, &data, &large);
+        assert!(vm.errors.is_empty(), "Mult = {value}: {:?}", vm.errors);
+        assert_outcomes_match(&vm, &actual, data.bars(), &format!("Mult = {value}"));
+    }
+
+    // A native integer cell can't hold `i64::MIN`, so the module hands that
+    // run back to the interpreter.
+    let lowest = RunOptions {
+        inputs: std::collections::HashMap::from([(1, InputValue::Int(i64::MIN))]),
+        ..RunOptions::default()
+    };
+    assert_eq!(
+        run_aot(&aot, &program, &data, &lowest).status,
+        status::ABI_MISMATCH,
+        "Mult = i64::MIN"
+    );
+}
+
 #[test]
 fn runtime_positive_and_percent_ta_float_inputs_match_native_wasm() {
     let source = concat!(

@@ -1577,6 +1577,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         {
             crate::emit::emit_ta_input_value(
                 self.f,
+                self.ctx.program,
                 binding,
                 crate::emit::ta_input_rule(self.ctx.program, binding),
             );
@@ -2578,6 +2579,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 {
                     crate::emit::emit_ta_input_value(
                         self.f,
+                        self.ctx.program,
                         binding,
                         crate::emit::ta_input_rule(self.ctx.program, binding),
                     );
