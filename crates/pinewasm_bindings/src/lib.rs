@@ -674,7 +674,7 @@ pub fn compile(
 /// contract. `mintick` defaults to 0.01. The generated `RunOptions` contract
 /// covers budgets, input and external-source maps, realtime execution,
 /// profiling, and strategy overrides. The cumulative instruction, string, and
-/// VM-owned-memory defaults are one billion units, 32 MiB, and 256 MiB
+/// VM-owned-memory defaults are four billion units, 256 MiB, and 256 MiB
 /// respectively; exhaustion returns the corresponding structured runtime
 /// error. `realtime` is `{ ticks: Tick[] }`; when
 /// `realtimeTrace` is true the `RunResult` carries a per-tick `realtimeTrace`.

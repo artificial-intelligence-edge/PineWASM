@@ -1000,12 +1000,10 @@ history does more work per bar the longer the chart is. The per-bar budget is
 unchanged, and a host's own fuel and time limits still bound the run. Ordinary
 CSAW artifacts keep the flat default, which their loader may overwrite.
 
-This is a deliberate departure from the interpreter run, with the slice on or
-off. The interpreter's own cumulative budget (`max_instructions_per_run`)
-defaults to one billion whatever the bar count, so on more than 1,000 bars a
-script can run to the end in the module where an interpreter run with default
-options stops with `RunInstructionLimitExceeded`. A host that compares the two
-gives the interpreter the same budget.
+The interpreter's cumulative budget (`max_instructions_per_run`) defaults
+to four billion regardless of bar count. The standalone budget is lower below
+4,000 bars, equal at 4,000 bars, and higher above 4,000 bars. A host comparing
+the two routes can give the interpreter the same budget as the module.
 
 **Naming a refusal.** `StandaloneWasmNotStandalone` says only that `host.vm`
 would be imported. The refusal `standalone_eligibility` returns names the Pine

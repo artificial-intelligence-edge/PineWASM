@@ -222,7 +222,7 @@ const MAX_TA_REGION_BYTES: u32 = 64 * 1024 * 1024;
 
 /// Mirrors `RunOptions::default().max_instructions_per_bar`.
 const DEFAULT_BUDGET: i64 = 64_000_000;
-/// Mirrors `RunOptions::default().max_instructions_per_run`.
+/// The flat cumulative budget for CSAW and the floor for standalone Wasm.
 const DEFAULT_RUN_BUDGET: i64 = 1_000_000_000;
 /// The instructions a standalone WebAssembly run may average per bar before
 /// the cumulative budget stops it.
