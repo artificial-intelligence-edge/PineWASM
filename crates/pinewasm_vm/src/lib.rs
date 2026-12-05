@@ -1462,12 +1462,17 @@ pub const DEFAULT_MAX_INSTRUCTIONS_PER_BAR: u64 = 64_000_000;
 ///
 /// The per-bar budget stops one pathological bar; this independent ceiling
 /// also bounds scripts whose individually-valid work repeats over a long feed.
-/// One billion leaves substantial headroom for normal long-history scripts
-/// while remaining a finite sandbox boundary.
-pub const DEFAULT_MAX_INSTRUCTIONS_PER_RUN: u64 = 1_000_000_000;
+/// Four billion lets a large strategy (about 40,000 units a bar) finish
+/// 100,000 bars while remaining a finite sandbox boundary. A host with longer
+/// feeds sizes the budget from its bar count and keeps its own time limit.
+pub const DEFAULT_MAX_INSTRUCTIONS_PER_RUN: u64 = 4_000_000_000;
 
-/// Default cumulative runtime string-allocation budget for one run: 32 MiB.
-pub const DEFAULT_MAX_STRING_BYTES_PER_RUN: usize = 32 * 1024 * 1024;
+/// Default cumulative runtime string-allocation budget for one run: 256 MiB.
+///
+/// The budget counts allocation churn as well as retained strings. It is
+/// separate from the VM-owned-memory budget and is not a peak memory limit.
+/// Hosts can set a lower ceiling to fit their memory budget.
+pub const DEFAULT_MAX_STRING_BYTES_PER_RUN: usize = 256 * 1024 * 1024;
 
 /// Default aggregate budget for predictable VM-owned state plus cumulative
 /// dynamic table/event reservations: 256 MiB.
@@ -4782,9 +4787,15 @@ fn sort_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
         (false, true) => Ordering::Less,
         (false, false) => match (a, b) {
             (Value::String(x), Value::String(y)) => x.cmp(y),
+            // Give mixed internal values a consistent order even when
+            // the source language would require a homogeneous array.
+            (Value::String(_), _) => Ordering::Greater,
+            (_, Value::String(_)) => Ordering::Less,
             _ => match (value_as_f64(a), value_as_f64(b)) {
                 (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-                _ => Ordering::Equal,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
             },
         },
     };

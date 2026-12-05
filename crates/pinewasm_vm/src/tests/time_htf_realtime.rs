@@ -221,11 +221,10 @@ fn appended_bars_reserve_the_cache_like_one_run_over_the_same_feed() {
 #[test]
 fn a_session_streamed_to_its_bar_limit_charges_every_appended_bar_alike() {
     // Four distinct timeframes from a one-bar history, streamed up to the
-    // session bar limit under the default run budget. Regrouping the whole
-    // feed for each timeframe on every append charges about 1.25 billion
-    // instructions over this session and exhausts the one-billion default at
-    // bar 22,350; grouping only the appended bar keeps every append's charge
-    // the same however long the session runs.
+    // session bar limit under a one-billion-instruction budget. Regrouping
+    // the whole feed for each timeframe on every append would consume about
+    // 1.25 billion instructions. Grouping only the appended bar keeps each
+    // append's charge constant.
     const FOUR: &str = "//@version=6\n\
         indicator(\"T\")\n\
         plot(time(\"240\"))\n\
@@ -234,8 +233,11 @@ fn a_session_streamed_to_its_bar_limit_charges_every_appended_bar_alike() {
         plot(time_close(\"M\"))\n";
     let expected = batch_plots_of(FOUR, MAX_INCREMENTAL_BARS);
     let program = compile(FOUR);
-    let mut session =
-        IncrementalSession::new(&program, &hourly(1), &RunOptions::default()).expect("session");
+    let options = RunOptions {
+        max_instructions_per_run: 1_000_000_000,
+        ..RunOptions::default()
+    };
+    let mut session = IncrementalSession::new(&program, &hourly(1), &options).expect("session");
     let mut charges = Vec::with_capacity(MAX_INCREMENTAL_BARS);
     for bar in 1..MAX_INCREMENTAL_BARS {
         let remaining = session.vm.instructions_remaining;

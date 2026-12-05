@@ -38,12 +38,12 @@ vulnerability, as is anything that lets compiled output read or write beyond
 the data the host handed to the run.
 
 String-producing VM operations are charged for inspected/projected bytes and
-share a cumulative per-run allocation budget (32 MiB by default). `str.match`
+share a cumulative per-run allocation budget (256 MiB by default). `str.match`
 also enforces a 16 KiB pattern cap, bounded memo entries/text bytes, bounded
 compiled-regex automata, and a finite backtracking limit. Limit failures are
 structured runtime errors in both the interpreter and AOT host path.
 
-`maxInstructionsPerRun` (one billion units by default) bounds repeated work
+`maxInstructionsPerRun` (four billion units by default) bounds repeated work
 across historical bars and realtime ticks independently of the per-bar cap.
 `maxVmBytesPerRun` (256 MiB) checks predictable slot-ring, TA, output,
 profile, nested feed/run-option/program-clone, strategy, and realtime-trace
