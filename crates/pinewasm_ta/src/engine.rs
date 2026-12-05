@@ -15,7 +15,7 @@
 //!   inputs, then recurse; an na input yields na that bar but does **not**
 //!   reset the state.
 
-use crate::arena::{sort_total, tie_block, window_extremum_arm, Ring};
+use crate::arena::{select_total, sort_total, tie_block, window_extremum_arm, Ring};
 #[cfg(any(test, feature = "aeneas"))]
 use crate::arena::{sort_total_generic, tie_block_generic, PairRing};
 #[cfg(any(test, feature = "aeneas"))]
@@ -2374,7 +2374,10 @@ macro_rules! mode_arm {
 /// The `ta.percentile_nearest_rank` case of `window_value` once the window
 /// is ready: the smallest window value with at least `$p`% of the data at or
 /// below it; percentage 0 selects the smallest value. `$p` is the percentage
-/// float; `$sorted`/`$at` as for `mode_arm!`.
+/// float; `$sorted`/`$at` as for `mode_arm!`. The shipped `f64` engine uses
+/// `percentile_nearest_rank_select_arm!`; this sorted form is the generic
+/// (extracted) arm and the reference the selection is tested against.
+#[cfg(any(test, feature = "aeneas"))]
 macro_rules! percentile_nearest_rank_arm {
     (
         $op:ident, $sorted:ident, $at:ident, $ring:expr, $cells:expr, $scratch:expr,
@@ -2389,6 +2392,31 @@ macro_rules! percentile_nearest_rank_arm {
         }
         let rank = $op!(to_usize $op!(ceil $op!(mul $op!(div p, $op!(hundred)), $op!(from_usize len))));
         $op!(norm $at($scratch, rank.max(1) - 1))
+    }};
+}
+
+/// The shipped `f64` form of `percentile_nearest_rank_arm!`: the same
+/// rank, but the window is copied unsorted and only the one order
+/// statistic the rank names is selected (`select_total`), in linear
+/// rather than `n log n` time. `select_total` leaves at that index the cell
+/// `sort_total` would, bit for bit, so the result is unchanged;
+/// `percentile_nearest_rank_arm!` over the sorted copy stays the reference.
+macro_rules! percentile_nearest_rank_select_arm {
+    (
+        $op:ident, $copied:ident, $select:ident, $at:ident, $ring:expr, $cells:expr,
+        $scratch:expr, $p:expr
+    ) => {{
+        let p = $p;
+        let len = $copied($ring, $cells, $scratch);
+        if len == 0 {
+            return $op!(nan);
+        }
+        let rank = $op!(to_usize $op!(ceil $op!(mul $op!(div p, $op!(hundred)), $op!(from_usize len))));
+        let k = rank.max(1) - 1;
+        if let Some(head) = $scratch.get_mut(..len) {
+            $select(head, k);
+        }
+        $op!(norm $at($scratch, k))
     }};
 }
 
@@ -3425,6 +3453,20 @@ sorted_window_fn!(
     fn sorted_window[]
 );
 
+/// The no-op "sort" `copied_window` passes to `sorted_window_fn!`.
+#[inline(always)]
+fn leave_unsorted(_: &mut [f64]) {}
+
+sorted_window_fn!(
+    f64,
+    get,
+    leave_unsorted,
+    /// Copy the (na-free, full) window into `scratch` without sorting it, for
+    /// arms that select one order statistic. Returns the number of cells
+    /// written, 0 when the scratch region is too small (as `sorted_window`).
+    fn copied_window[]
+);
+
 #[cfg(any(test, feature = "aeneas"))]
 sorted_window_fn!(
     F,
@@ -4135,9 +4177,10 @@ fn window_value(func: TaFunc, decl: &Decl, ring: Ring, cells: &[f64], scratch: &
             scratch,
             f64::from_bits(decl.param(1).unwrap_or(0) as u64)
         ),
-        TaFunc::PercentileNearestRank => percentile_nearest_rank_arm!(
+        TaFunc::PercentileNearestRank => percentile_nearest_rank_select_arm!(
             f64_op,
-            sorted_window,
+            copied_window,
+            select_total,
             at,
             ring,
             cells,

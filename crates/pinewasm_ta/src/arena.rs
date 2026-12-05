@@ -810,6 +810,116 @@ sort_total_fn!(
 
 sift_down_fn!(f64_op, f64, fn sift_down[]);
 
+/// Ranges at or below this length finish with an insertion sort.
+const SELECT_SMALL: usize = 16;
+
+/// Swap `slice[a]` and `slice[b]` when both are in bounds. The guard keeps
+/// the call panic-free by construction, so `slice::swap`'s own bounds check
+/// is provably dead and no panic path (and no `core::fmt`) reaches the blob.
+#[inline(always)]
+fn swap_in(slice: &mut [f64], a: usize, b: usize) {
+    if a < slice.len() && b < slice.len() {
+        slice.swap(a, b);
+    }
+}
+
+/// `slice[a].total_cmp(&slice[b]).is_gt()`, false when either is out of
+/// bounds.
+#[inline(always)]
+fn gt_at(slice: &[f64], a: usize, b: usize) -> bool {
+    match (slice.get(a), slice.get(b)) {
+        (Some(x), Some(y)) => x.total_cmp(y).is_gt(),
+        _ => false,
+    }
+}
+
+/// Rearrange `slice` so that `slice[k]` holds the cell [`sort_total`] would
+/// put at index `k`, in expected linear time and without allocating. Does
+/// nothing when `k` is out of bounds.
+///
+/// A hand-written introselect rather than `slice::select_nth_unstable_by`,
+/// for the reason [`sort_total`] is a hand-written heapsort: the standard
+/// one panics with a formatted message on an out-of-range index, and a
+/// reachable panic drags `core::fmt` into the runtime blobs. Every read here
+/// is a `get` and every swap is bounds-guarded, so no panic path exists.
+///
+/// Median-of-three quickselect with a three-way partition, so runs of equal
+/// cells (common in price windows) end in one step. After `2·log2(n)` rounds
+/// without converging it heap-sorts the remaining range, which bounds the
+/// worst case at `O(n log n)`. Under `total_cmp`, cells that compare equal
+/// are bit-equal, so the selected cell is bit-identical to the sorted
+/// window's cell at `k`, including signed zeros, infinities and NaN payloads.
+pub(crate) fn select_total(slice: &mut [f64], k: usize) {
+    let n = slice.len();
+    if k >= n {
+        return;
+    }
+    let (mut lo, mut hi) = (0usize, n);
+    let mut budget = 2 * (usize::BITS - n.leading_zeros()) as usize;
+    while hi - lo > SELECT_SMALL {
+        if budget == 0 {
+            if let Some(range) = slice.get_mut(lo..hi) {
+                sort_total(range);
+            }
+            return;
+        }
+        budget -= 1;
+        // Median of three into `mid`: order lo <= mid <= last.
+        let mid = lo + (hi - lo) / 2;
+        let last = hi - 1;
+        if gt_at(slice, lo, mid) {
+            swap_in(slice, lo, mid);
+        }
+        if gt_at(slice, mid, last) {
+            swap_in(slice, mid, last);
+            if gt_at(slice, lo, mid) {
+                swap_in(slice, lo, mid);
+            }
+        }
+        let Some(&pivot) = slice.get(mid) else {
+            return;
+        };
+        // Three-way partition of [lo, hi): [lo, lt) < pivot,
+        // [lt, gt) == pivot, [gt, hi) > pivot. The pivot is in the range, so
+        // the middle band is never empty and every round shrinks the range.
+        let (mut lt, mut i, mut gt) = (lo, lo, hi);
+        while i < gt {
+            let Some(&x) = slice.get(i) else {
+                return;
+            };
+            match x.total_cmp(&pivot) {
+                core::cmp::Ordering::Less => {
+                    swap_in(slice, lt, i);
+                    lt += 1;
+                    i += 1;
+                }
+                core::cmp::Ordering::Greater => {
+                    gt -= 1;
+                    swap_in(slice, i, gt);
+                }
+                core::cmp::Ordering::Equal => i += 1,
+            }
+        }
+        if k < lt {
+            hi = lt;
+        } else if k >= gt {
+            lo = gt;
+        } else {
+            return;
+        }
+    }
+    // Insertion sort of the short remainder.
+    let mut i = lo + 1;
+    while i < hi {
+        let mut j = i;
+        while j > lo && gt_at(slice, j - 1, j) {
+            swap_in(slice, j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
 #[cfg(any(test, feature = "aeneas"))]
 sort_total_fn!(
     generic_op,
@@ -906,6 +1016,127 @@ mod tests {
             };
         }
         values
+    }
+
+    /// `select_total` puts at `k` the bit-identical cell `sort_total` puts
+    /// there, for every `k`, on many windows: random, sorted, reversed,
+    /// all-equal, few distinct values, and windows of signed zeros,
+    /// infinities and NaN payloads (the selection must also hold on cells
+    /// the engine's na-free windows never contain).
+    #[test]
+    fn select_total_matches_sorted_cell_at_every_rank() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+            5e-324,
+            -5e-324,
+            1.0,
+            -1.0,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_0000),
+        ];
+        let mut windows: Vec<Vec<f64>> = Vec::new();
+        for len in [0usize, 1, 2, 3, 15, 16, 17, 18, 33, 64, 100, 257, 2000] {
+            windows.push(
+                (0..len)
+                    .map(|_| (next() % 1_000_000) as f64 / 7.0)
+                    .collect(),
+            );
+            windows.push((0..len).map(|_| (next() % 3) as f64).collect());
+            windows.push((0..len).map(|i| i as f64).collect());
+            windows.push((0..len).rev().map(|i| i as f64).collect());
+            windows.push(vec![4.25; len]);
+            windows.push(
+                (0..len)
+                    .map(|_| specials[(next() % specials.len() as u64) as usize])
+                    .collect(),
+            );
+            windows.push(
+                (0..len)
+                    .map(|_| if next() % 2 == 0 { 0.0 } else { -0.0 })
+                    .collect(),
+            );
+            // Organ pipe: ascending then descending, a classic median-of-3
+            // adversary.
+            windows.push((0..len).map(|i| i.min(len - i) as f64).collect());
+        }
+        for _ in 0..400 {
+            let len = (next() % 300) as usize;
+            let distinct = 1 + next() % 40;
+            windows.push(
+                (0..len)
+                    .map(|_| match next() % 10 {
+                        0 => specials[(next() % specials.len() as u64) as usize],
+                        _ => (next() % distinct) as f64 - (distinct / 2) as f64,
+                    })
+                    .collect(),
+            );
+        }
+        for window in &windows {
+            let mut sorted = window.clone();
+            super::sort_total(&mut sorted);
+            let ks: Vec<usize> = if window.len() <= 64 {
+                (0..=window.len()).collect()
+            } else {
+                let n = window.len();
+                vec![
+                    0,
+                    1,
+                    n / 10,
+                    n / 2,
+                    n * 9 / 10,
+                    n - 2,
+                    n - 1,
+                    n,
+                    (next() as usize) % n,
+                ]
+            };
+            for k in ks {
+                let mut selected = window.clone();
+                super::select_total(&mut selected, k);
+                if k >= window.len() {
+                    assert_eq!(
+                        selected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        window.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "out-of-range k must leave the slice untouched"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    selected[k].to_bits(),
+                    sorted[k].to_bits(),
+                    "len={}, k={k}",
+                    window.len()
+                );
+                // It is a permutation, partitioned around k.
+                let mut resorted = selected.clone();
+                super::sort_total(&mut resorted);
+                assert!(resorted
+                    .iter()
+                    .zip(&sorted)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                assert!(selected[..k]
+                    .iter()
+                    .all(|x| x.total_cmp(&selected[k]).is_le()));
+                assert!(selected[k + 1..]
+                    .iter()
+                    .all(|x| x.total_cmp(&selected[k]).is_ge()));
+            }
+        }
     }
 
     #[test]
