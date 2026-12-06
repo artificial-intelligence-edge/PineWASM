@@ -200,4 +200,102 @@ Keep generated data and reports in ignored `target/` directories. Record the
 source revision, input data, settings, and host environment, and validate
 outputs before comparing compilation, first use, or prepared execution.
 
+## Large generated strategies
+
+A separate contributor tool compiles and runs generated large strategies cold
+on every compile route, and reports where the interpreter spends its
+instruction budget. It is not a tier of the subject suite above and does not
+replace that suite's unimplemented AOT tiers.
+
+```sh
+cargo run --release -p pinewasm_aot --example large_strategy_bench
+cargo run --release -p pinewasm_aot --example large_strategy_bench -- --bars 20000 --warm 5
+```
+
+The generator
+([`tests/support/large_strategy.rs`](../crates/pinewasm_aot/tests/support/large_strategy.rs))
+writes one deterministic `strategy()` source per size. Declarations are spread
+over helper functions to stay under the 1,000-variables-per-scope limit, and
+every size has the same eight top-level plots. Only the helper count and the
+statements per helper grow. The source uses moving averages, history
+references, bounded loops, float arrays, crossover entries and exits, and one
+`str.tostring` call in an order's `alert_message`. Because of that call, the
+standalone route needs the signal slice, which is how the JavaScript binding
+builds strategies.
+
+The parent process starts one child process per (route, size) cell. The
+first source compile and the first route compile in each child are cold: the
+emitter's per-process runtime templates are not built yet. The OS file cache
+is warm. Extra compiles in the same child are reported separately as
+`warm_route_compile_ns`. The output is a header line, a table, a per-size
+interpreter profile, and one JSON line per cell.
+
+| Route | Compiled by | Executed |
+| --- | --- | --- |
+| `vm` | `pinewasm_compiler::compile` only | interpreter; a second, untimed run collects the profile |
+| `standalone` | sliced standalone WebAssembly build | `wasmi` with `include_results`; these are interpreter times, not a production engine's |
+| `hosted_aot` | `compile_program` | no: needs host imports |
+| `chart_wasm` | `compile_chart_wasm_program` | no: needs host imports |
+
+A route that refuses the program prints `refused:` and the reason. A compiler
+built without the chart runtime refuses every `chart_wasm` cell with
+`ChartRuntimeUnavailable`; the header line's `chart_runtime_linked` says which
+build ran (see [AOT](aot.md) for `PINEWASM_AOT_CHART_RUNTIME`).
+
+The strategy places orders only on crosses. Every order instruction reserves
+memory from `max_vm_bytes_per_run`, and order growth reserves conservative
+cumulative bytes before effects (see the `max_vm_bytes_per_run` row in
+[runtime limits](runtime.md#resource-limits-and-runtime-errors)). A strategy
+that orders on every bar therefore stops with `VmMemoryLimitExceeded` on a
+long enough history, whatever the route's speed.
+
+### What the tests hold
+
+- [`large_strategy_routes.rs`](../crates/pinewasm_aot/tests/large_strategy_routes.rs)
+  runs the small size on 1,500 bars on both executed routes. Plot lanes read
+  from the module's memory must match the interpreter bit for bit, and the
+  trades, equity, position and every summary number in the `include_results`
+  document must match too, including the sign of zero. JSON `null` must pair
+  with a non-finite interpreter value. The same file pins the interpreter's
+  output for that size, checks that the generator is deterministic and keeps
+  its plot count, and checks that the sum of the profiler's `units` is the
+  exact run budget.
+- The shared comparison
+  ([`tests/support/strategy_results.rs`](../crates/pinewasm_aot/tests/support/strategy_results.rs))
+  also backs the existing full-results checks in `standalone_wasm_strategy.rs`.
+  Those checks now also compare the position, open profit, closed-trade
+  count, percentage drawdown, open entry commission and first retained trade
+  index. They pass with no signed-zero exception: a flat final position is
+  `-0.0` on both routes.
+- [`order_reservation_bound.rs`](../crates/pinewasm_aot/tests/order_reservation_bound.rs)
+  pins the per-order reservation through the public API.
+
+### Profile counts
+
+The counts below do not depend on the host. They are a pure function of the
+generated source and the feed: the default 10,000 synthetic bars, at commit
+c0b1925. Wall-clock times are left out on purpose, because the host that
+recorded them was running other builds. Run the harness on a quiet machine to
+get times.
+That build did not link the chart runtime, so every `chart_wasm` cell was a
+`ChartRuntimeUnavailable` refusal.
+
+| Size | Source KiB | CSIL instructions | Standalone KiB | Hosted AOT KiB | Units per bar | Dispatches per bar | Combined tails per bar |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| small | 8.1 | 2,014 | 350.8 | 193.9 | 4,867 | 2,826 | 1,154 |
+| medium | 79.0 | 19,491 | 1,604.8 | 1,564.4 | 47,308 | 27,448 | 11,225 |
+| large | 376.8 | 92,975 | 6,957.7 | 7,532.2 | 226,858 | 131,577 | 54,017 |
+
+Every size closed 1,112 trades on both executed routes. The share of units by
+instruction kind hardly changes with size. For the large size:
+`ReadUserSlot` 26.2%, `CallCollection` 15.8%, `StoreUserSlotCurrent` 9.7%,
+`PushI64` 6.8%, `PushF64` 5.4%, `WindowMean` 4.9%, `CmpGe` 4.7%, `F64Add` 3.7%.
+
+These point to candidates, not conclusions. Slot reads and stores take over a
+third of the budget. Collection calls come next, and in this workload they
+are the helpers' array push, shift, size, average and standard deviation.
+Constant pushes, about 12%, may be worth fusing into their consumers. Each
+candidate needs a timed profile on a quiet host before any change, and any
+change must keep results identical.
+
 [benchmark-repo]: https://github.com/artificial-intelligence-edge/pinewasm-benchmarks/tree/61a0deef9237d2934cb012c372fc366317ad774f
