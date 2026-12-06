@@ -17,8 +17,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Only a successful CI run on main can publish. CI also runs for pull
+  # requests; those runs never start this job, and the run check below
+  # rejects them again.
   publish:
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.id == github.event.repository.id)) }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.head_repository.id == github.event.repository.id)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: npm-production

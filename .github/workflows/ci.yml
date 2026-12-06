@@ -4,6 +4,14 @@ on:
   # Every merge updates main and starts a full validation run.
   push:
     branches: [main]
+  # A pull request from a branch of this repository gets the same full
+  # validation on its merge commit before it merges. The job guards below skip
+  # pull requests from forks, and the `CI result` job fails them closed.
+  # The privileged target-branch pull-request event is never used: these runs
+  # get a read-only token and no repository secrets.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
   workflow_dispatch:
     inputs:
       full:
@@ -11,12 +19,14 @@ on:
         type: boolean
         default: false
 
-# Main pushes and manual runs share one group per branch.
+# Main pushes and manual runs share one group per branch. Each pull request
+# has its own group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.ref_name }}
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}-pull-request-{2}', github.workflow, github.repository, github.event.pull_request.number) || format('{0}-{1}-{2}', github.workflow, github.repository, github.ref_name) }}
   # Finish an active main run so later pushes have a validated ancestor. Actions
-  # retains only the newest pending main run.
-  cancel-in-progress: false
+  # retains only the newest pending main run. A new push to a pull request
+  # replaces that pull request's active run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -40,11 +50,12 @@ env:
 
 # Every job uses reviewed GitHub-hosted runner images. Exact repository identity
 # and main-branch guards prevent forks or copies from reporting these checks as
-# PineWASM's own.
+# PineWASM's own. A pull-request run additionally requires the pull request's
+# head repository to be this repository, by immutable ID and by name.
 jobs:
   plan:
     name: Select affected validation
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')) }}
     runs-on: "ubuntu-24.04"
     # Covers a cold xtask build on a two-core hosted runner; a timeout here
     # skips every downstream job and fails the whole run.
@@ -59,7 +70,7 @@ jobs:
       adversarial: ${{ steps.plan.outputs.adversarial }}
       msrv: ${{ steps.plan.outputs.msrv }}
       full: ${{ steps.plan.outputs.full }}
-      range_base: ${{ steps.range.outputs.base }}
+      range_base: ${{ steps.range.outputs.base || steps.pull_request_range.outputs.base }}
     steps:
       - name: Require reviewed GitHub-hosted runner platform
         env:
@@ -95,6 +106,44 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # A pull request is checked from the merge base with main to its head
+      # commit. The job guard already skipped forks; this step checks the
+      # identities again before any repository code runs.
+      - name: Find the pull request's commits
+        id: pull_request_range
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REPOSITORY}" != artificial-intelligence-edge/PineWASM || "${GITHUB_REPOSITORY_ID}" != 1470159731 ||
+                "${PR_HEAD_REPOSITORY}" != artificial-intelligence-edge/PineWASM || "${PR_HEAD_REPOSITORY_ID}" != 1470159731 ||
+                "${PR_BASE_REF}" != main ]]; then
+            echo '::error::Only pull requests from branches of this repository into main are validated.'
+            exit 1
+          fi
+          [[ "${PR_BASE_SHA}" =~ ^[0-9a-f]{40}$ && "${PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          # The checked-out merge commit must contain the pull request's head.
+          git merge-base --is-ancestor "${PR_HEAD_SHA}" HEAD
+          base="$(git merge-base "${PR_BASE_SHA}" "${PR_HEAD_SHA}")"
+          [[ "${base}" =~ ^[0-9a-f]{40}$ ]]
+          range="${base}..${PR_HEAD_SHA}"
+          report="The range checks cover ${range}: $(git rev-list --count "${range}") commit(s)."
+          echo "Range base ${base}: merge base of the pull request with main."
+          echo "${report}"
+          echo "base=${base}" >> "${GITHUB_OUTPUT}"
+          {
+            echo '### Commit range'
+            echo
+            echo "Base \`${base}\`: merge base of the pull request with main."
+            echo
+            echo "${report}"
+          } >> "${GITHUB_STEP_SUMMARY}"
       - run: rustup toolchain install "${PINEWASM_RUST_VERSION}" --profile minimal
       - name: Record actual stable parent and Cargo child tools
         id: toolchain_stable
@@ -136,8 +185,9 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_BASE_SHA: ${{ github.event.before || 'none' }}
-          CI_FORCE_FULL: ${{ github.event_name == 'push' || inputs.full || 'false' }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || 'none' }}
+          # Pushes to main and pull requests always run every validation domain.
+          CI_FORCE_FULL: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || inputs.full || 'false' }}
         run: cargo run --locked -p pinewasm_xtask -- ci-plan --github-output "$GITHUB_OUTPUT"
 
       # Check every commit since the last successful main run. Failed lookups
@@ -152,7 +202,7 @@ jobs:
   guard:
     needs: [plan]
     name: Repository boundary check
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')) }}
     runs-on: "ubuntu-24.04"
     # The guard checks the checked-out tree and every immutable PR commit, so
     # runtime scales with the introduced range: a fixed cost for the tree
@@ -244,16 +294,24 @@ jobs:
         env:
           # Use the verified baseline, including commits from failed earlier runs.
           BASE_SHA: ${{ needs.plan.outputs.range_base }}
-          HEAD_SHA: ${{ github.sha }}
+          # A pull request's range ends at its head commit, not the merge commit.
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           cargo run --locked -p pinewasm_xtask -- check-public-boundary
           if [[ -z "${BASE_SHA}" ]]; then
-            echo '::error::No base commit for the range checks; the plan job must resolve it for main runs.'
+            echo '::error::No base commit for the range checks; the plan job must resolve it.'
             exit 1
           fi
           cargo run --locked -p pinewasm_xtask -- check-public-boundary --git-range "${BASE_SHA}" "${HEAD_SHA}"
-          # Require one SemVer step per first-parent change.
-          cargo run --locked -p pinewasm_xtask -- check-compiler-version --first-parent "${BASE_SHA}" "${HEAD_SHA}"
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
+            # The pull request as a whole, which merges as one squash commit,
+            # must move the version exactly one SemVer step when it changes
+            # compiler inputs.
+            cargo run --locked -p pinewasm_xtask -- check-compiler-version --git-range "${BASE_SHA}" "${HEAD_SHA}"
+          else
+            # Require one SemVer step per first-parent change.
+            cargo run --locked -p pinewasm_xtask -- check-compiler-version --first-parent "${BASE_SHA}" "${HEAD_SHA}"
+          fi
 
       - name: Validate coverage claims, documentation links, and the diagnostic registry
         run: cargo run --locked -p pinewasm_xtask -- check-coverage
@@ -267,7 +325,7 @@ jobs:
   workflow-policy:
     needs: [plan]
     name: Workflow policy lint
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')) }}
     runs-on: "ubuntu-24.04"
     # A cold policy cache compiles xtask before actionlint; a timeout here
     # skips every downstream job and fails the whole run.
@@ -365,7 +423,7 @@ jobs:
   secret-scan:
     needs: [plan]
     name: Repository tree and introduced-commit secret scan
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')) }}
     runs-on: "ubuntu-24.04"
     timeout-minutes: 20
     env:
@@ -464,11 +522,11 @@ jobs:
         env:
           # Use the verified baseline, including commits from failed earlier runs.
           BASE_SHA: ${{ needs.plan.outputs.range_base }}
-          HEAD_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           cargo run --locked -p pinewasm_xtask -- check-secrets
           if [[ -z "${BASE_SHA}" ]]; then
-            echo '::error::No base commit for the range checks; the plan job must resolve it for main runs.'
+            echo '::error::No base commit for the range checks; the plan job must resolve it.'
             exit 1
           fi
           cargo run --locked -p pinewasm_xtask -- check-secrets --git-range "${BASE_SHA}" "${HEAD_SHA}"
@@ -476,7 +534,7 @@ jobs:
   dco:
     needs: [plan]
     name: Developer Certificate of Origin sign-off
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')) }}
     runs-on: "ubuntu-24.04"
     # The check itself takes seconds; the budget is a cold xtask build.
     timeout-minutes: 20
@@ -574,11 +632,22 @@ jobs:
         env:
           # Use the verified baseline, including commits from failed earlier runs.
           BASE_SHA: ${{ needs.plan.outputs.range_base }}
-          HEAD_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           if [[ -z "${BASE_SHA}" ]]; then
-            echo '::error::No base commit for the range checks; the plan job must resolve it for main runs.'
+            echo '::error::No base commit for the range checks; the plan job must resolve it.'
             exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
+            # The human author's sign-off is added when the pull request is
+            # squash-merged, so its branch commits are usually unsigned. Report
+            # them here; the run on main enforces the sign-off on the merged
+            # commit. The blocking self-test step above has already built
+            # this check, so only the sign-off result is reported as a warning.
+            if ! cargo run --locked -p pinewasm_xtask -- check-dco "${BASE_SHA}" "${HEAD_SHA}"; then
+              echo '::warning::Pull-request commits without a matching Signed-off-by do not fail this run. The run on main requires the sign-off on the squash-merged commit.'
+            fi
+            exit 0
           fi
           cargo run --locked -p pinewasm_xtask -- check-dco "${BASE_SHA}" "${HEAD_SHA}"
 
@@ -587,7 +656,7 @@ jobs:
     # Default success() handling suppresses this job if any preflight fails.
     needs: [plan, dco, workflow-policy, secret-scan]
     name: Rust advisories, licenses, and dependency sources
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')) }}
     runs-on: "ubuntu-24.04"
     # A cold run builds the pinned cargo-deny from source before any check.
     timeout-minutes: 60
@@ -694,7 +763,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [linux-x64, macos-arm64]
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') && needs.plan.outputs.rust == 'true' }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')) && needs.plan.outputs.rust == 'true' }}
     # The platform-to-runner table is fixed in this workflow. No repository
     # variable, input or secret can redirect a job.
     runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","macos-arm64":"macos-15"}')[matrix.platform] }}
@@ -941,7 +1010,7 @@ jobs:
   adversarial:
     needs: [plan, dco, workflow-policy, secret-scan]
     name: Deterministic adversarial smoke
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') && needs.plan.outputs.adversarial == 'true' }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')) && needs.plan.outputs.adversarial == 'true' }}
     runs-on: "ubuntu-24.04"
     # fuzz-smoke compiles each campaign's test target before running it. The
     # budget covers those compiles from a cold cache on a two-core hosted
@@ -1042,7 +1111,7 @@ jobs:
   msrv:
     needs: [plan, dco, workflow-policy, secret-scan]
     name: Declared MSRV floor still builds
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') && needs.plan.outputs.msrv == 'true' }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')) && needs.plan.outputs.msrv == 'true' }}
     runs-on: "ubuntu-24.04"
     # A full run checks every target at the floor twice (default and all
     # features), the AOT runtime variants, and pinewasm_xtask's own tests,
@@ -1218,7 +1287,7 @@ jobs:
   aot-runtime-reproducibility:
     needs: [plan, dco, workflow-policy, secret-scan]
     name: Checked-in AOT runtimes are reproducible
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') && needs.plan.outputs.runtime == 'true' }}
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')) && needs.plan.outputs.runtime == 'true' }}
     runs-on: "ubuntu-24.04"
     timeout-minutes: 60
     env:
@@ -1349,7 +1418,7 @@ jobs:
       - adversarial
       - msrv
       - aot-runtime-reproducibility
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.guard.result == 'success' && needs.rust.result == 'success' && needs.dependency-policy.result == 'success' && needs.workflow-policy.result == 'success' && needs.secret-scan.result == 'success' && needs.dco.result == 'success' && needs.adversarial.result != 'failure' && needs.adversarial.result != 'cancelled' && needs.msrv.result == 'success' && needs.aot-runtime-reproducibility.result != 'failure' && needs.aot-runtime-reproducibility.result != 'cancelled' && needs.runtime-safety.result != 'failure' && needs.runtime-safety.result != 'cancelled' && (github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')) && needs.plan.outputs.wasm == 'true' }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.guard.result == 'success' && needs.rust.result == 'success' && needs.dependency-policy.result == 'success' && needs.workflow-policy.result == 'success' && needs.secret-scan.result == 'success' && needs.dco.result == 'success' && needs.adversarial.result != 'failure' && needs.adversarial.result != 'cancelled' && needs.msrv.result == 'success' && needs.aot-runtime-reproducibility.result != 'failure' && needs.aot-runtime-reproducibility.result != 'cancelled' && needs.runtime-safety.result != 'failure' && needs.runtime-safety.result != 'cancelled' && (github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.head.repo.id == 1470159731 && github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM'))) && needs.plan.outputs.wasm == 'true' }}
     runs-on: "ubuntu-24.04-arm"
     # A cold run builds the pinned wasm-bindgen-cli and a size-optimized,
     # link-time-optimized compiler for wasm32 on a two-core runner.
@@ -2167,9 +2236,11 @@ jobs:
     if: needs.plan.outputs.safety == 'true'
     uses: ./.github/workflows/runtime-safety.yml
 
+  # Runs for every pull request into main so a fork pull request fails closed;
+  # see the first step.
   result:
     name: CI result
-    if: ${{ always() && !cancelled() && (github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')) }}
+    if: ${{ always() && !cancelled() && (github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))) }}
     needs: [plan, guard, workflow-policy, secret-scan, dco, dependency-policy, rust, adversarial, msrv, aot-runtime-reproducibility, runtime-safety, wasm]
     runs-on: "ubuntu-24.04"
     timeout-minutes: 20
@@ -2203,6 +2274,20 @@ jobs:
           import tomllib
           print(json.dumps({"pythonExecutable": str(pathlib.Path(sys.executable).resolve(strict=True)), "pythonVersion": sys.version.split()[0], "tomllibAvailable": True}, sort_keys=True))
           PYPREFLIGHT
+      # Every other job skips a pull request from a fork, and GitHub treats a
+      # skipped required check as passing. Fail such a pull request here,
+      # before any of its code is checked out, so `CI result` can be required.
+      - name: Require a same-repository pull request
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+        run: |
+          set -euo pipefail
+          if [[ "${PR_HEAD_REPOSITORY}" != artificial-intelligence-edge/PineWASM || "${PR_HEAD_REPOSITORY_ID}" != 1470159731 ]]; then
+            echo '::error::Pull requests from forks are not validated; see CONTRIBUTING.md.'
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 10
         env:

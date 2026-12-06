@@ -28,11 +28,16 @@ current `main`, with regression tests here.
 
 Every push to `main`, including a merged pull request, starts full CI on the
 reviewed GitHub-hosted runners. There are no scheduled runs; manual dispatch
-on `main` remains available. Pull-request events do not start full validation,
-so a pull request's commits are first checked after it merges. Each run checks
-every commit since the last successful eligible run for sign-offs, secrets and
-repository policy, and the compiler version for each first-parent step. A
-failing commit stays in later runs' ranges. See [docs/ci.md](docs/ci.md).
+on `main` remains available. A pull request into `main` from a branch of this
+repository gets the same full validation on its merge commit before it merges;
+a pull request from a fork runs no validation, and its `CI result` fails. Each
+main run checks every commit since the last successful eligible run for
+sign-offs, secrets and repository policy, and the compiler version for each
+first-parent step. A failing commit stays in later runs' ranges. A
+pull-request run checks its own commits for secrets, repository policy and one
+compiler version step, and only reports missing sign-offs: the sign-off is
+added at the squash merge and enforced on `main`. `CI result` should be a
+required check on `main`. See [docs/ci.md](docs/ci.md).
 
 ## Before you open or update a pull request
 
