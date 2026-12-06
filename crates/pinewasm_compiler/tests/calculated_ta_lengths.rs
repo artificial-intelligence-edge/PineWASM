@@ -1108,3 +1108,99 @@ fn a_library_ema_length_needs_no_formula() {
         plots(&run(&script("", "plot(ta.ema(close, 18))"), &[]))
     );
 }
+
+/// A formula evaluated at the inputs' defaults gives the length the
+/// compiler folds from them, over a grid of forms and defaults (signs,
+/// remainders of negative operands, nesting, an alias and a helper
+/// parameter).
+#[test]
+fn a_formula_at_the_defaults_equals_the_compile_time_fold() {
+    type Expected = fn(i64, i64) -> i64;
+    let forms: &[(&str, &str, Expected)] = &[
+        ("", "a + b", |a, b| a + b),
+        ("", "a - b", |a, b| a - b),
+        ("", "a * b", |a, b| a * b),
+        ("", "a % b + 40", |a, b| a % b + 40),
+        ("", "-(a - b) * 2 + 60", |a, b| -(a - b) * 2 + 60),
+        ("", "(a + 3) % b + 1", |a, b| (a + 3) % b + 1),
+        ("", "-a % b + 30", |a, b| -a % b + 30),
+        ("", "a * 2 - b * 3 + 50", |a, b| a * 2 - b * 3 + 50),
+        ("m = a - b\n", "m * m + 1", |a, b| (a - b) * (a - b) + 1),
+        (
+            "f(simple int x) => ta.sma(close, x * 3 - b + 20)\n",
+            "f(a + 1)",
+            |a, b| (a + 1) * 3 - b + 20,
+        ),
+    ];
+    let defaults: &[(i64, i64)] = &[(10, 3), (7, -4), (-9, 5), (13, -13), (2, 1)];
+    let mut checked = 0;
+    for (prelude, length, expected) in forms {
+        for &(a, b) in defaults {
+            let value = expected(a, b);
+            if !(1..=300).contains(&value) || (length.contains('%') && b == 0) {
+                continue;
+            }
+            let source = |prelude: &str, plotted: &str| {
+                format!(
+                    "//@version=6\nindicator(\"grid\")\na = input.int({a})\nb = input.int({b})\n{prelude}plot({plotted})\n"
+                )
+            };
+            let context = format!("{length} at a={a}, b={b}");
+            let plotted = if length.starts_with("f(") {
+                length.to_string()
+            } else {
+                format!("ta.sma(close, {length})")
+            };
+            let formula_source = source(prelude, &plotted);
+            let program = program(&formula_source);
+            assert_eq!(program.ta_input_formulas.len(), 1, "{context}");
+            let at_defaults = pinewasm_hir::eval_ta_formula(
+                &program.ta_input_formulas[0].ops,
+                |input| match input {
+                    0 => Some(a),
+                    1 => Some(b),
+                    _ => None,
+                },
+            );
+            assert_eq!(at_defaults, Some(value), "{context}");
+            assert_eq!(
+                plots(&run(&formula_source, &[])),
+                plots(&run(&source("", &format!("ta.sma(close, {value})")), &[])),
+                "{context}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 30, "{checked} grid points");
+}
+
+/// A `series int` helper parameter is not run-constant, so a calculated
+/// argument there keeps the length its defaults give, reports `W0010`, and
+/// adds no binding or formula row.
+#[test]
+fn a_series_helper_parameter_keeps_the_default_and_warns() {
+    for (call, default) in [("ta.sma(close, len)", 11), ("ta.rsi(close, len)", 11)] {
+        let source = script(&format!("f(series int len) => {call}\n"), "plot(f(n + 1))");
+        let program = program(&source);
+        assert_eq!(abi(&program), 0, "{call}");
+        assert!(program.ta_input_formulas.is_empty(), "{call}");
+        assert!(program.ta_input_bindings.is_empty(), "{call}");
+        let literal = plots(&run(
+            &script(
+                "",
+                &format!("plot({})", call.replace("len", &default.to_string())),
+            ),
+            &[],
+        ));
+        for selected in [&[][..], &[(0, 20)][..]] {
+            let result = run(&source, selected);
+            assert_eq!(
+                warnings(&result, "W0010"),
+                1,
+                "{call}: {:?}",
+                result.diagnostics
+            );
+            assert_eq!(plots(&result), literal, "{call} {selected:?}");
+        }
+    }
+}

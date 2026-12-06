@@ -1,6 +1,6 @@
 //! Standalone WebAssembly strategies over long intraday feeds.
 //!
-//! Three regressions, each on gapless 15-minute bars:
+//! Four regressions, each on gapless 15-minute bars:
 //!
 //! 1. **No look-ahead.** With `lookahead_off`, an hourly
 //!    `request.security` close changes on the hour's last chart bar (the
@@ -16,10 +16,11 @@
 //!    with full results in 192 MiB, and a host memory limit a run
 //!    cannot fit in surfaces as the documented allocation error rather than a
 //!    trap.
-//! 4. **Calculated lengths.** A requested `ta.ema` whose length is calculated
-//!    from an input keeps the length the input defaults give, while the same
-//!    call on the chart follows the selected input, in the module and in the
-//!    interpreter alike.
+//! 4. **Calculated lengths.** A same-symbol request whose TA length is
+//!    calculated from inputs follows the selected inputs, as the same call
+//!    on the chart does, in the module and in the interpreter alike. Both
+//!    reject a selection that leaves the legal range, and both charge the
+//!    request the same instruction budget.
 
 use pinewasm_aot::{
     compile_standalone_wasm_program, StandaloneWasmModuleType, StandaloneWasmOptions,
@@ -434,19 +435,29 @@ fn a_requested_calculated_length_follows_the_input_like_the_chart() {
 /// leave the legal range is an error in the module and the interpreter.
 #[test]
 fn a_requested_calculated_length_out_of_range_is_an_error() {
+    // A length with a formula table row is checked in the run prelude
+    // (status 12). The requested `ta.ema` carries its formula only inline,
+    // and the runtime checks it when the request is read (status 14).
+    const PRELUDE: &str = "Indicator failure: TA input length out of range";
+    const REQUEST: &str = "Indicator failure: request.security length is out of range";
     let data = feed(MIDNIGHT, 4 * 96);
-    for (request, n, m) in [
-        ("ta.sma(close, n - m * 3)", 3, 1),
-        ("ta.sma(close, n * m)", 4_611_686_018_427_387_904, 4),
-        ("ta.sma(close, n % m + 1)", 4, 0),
-        ("ta.ema(close, (n - 1) % m + 10)", i64::MIN + 1, -1),
-        ("ta.change(close, n + m)", 100_000, 1),
+    for (request, n, m, expected) in [
+        ("ta.sma(close, n - m * 3)", 3, 1, PRELUDE),
+        (
+            "ta.sma(close, n * m)",
+            4_611_686_018_427_387_904,
+            4,
+            PRELUDE,
+        ),
+        ("ta.sma(close, n % m + 1)", 4, 0, PRELUDE),
+        ("ta.ema(close, (n - 1) % m + 10)", i64::MIN + 1, -1, REQUEST),
+        ("ta.change(close, n + m)", 100_000, 1, PRELUDE),
     ] {
         let source = requested_formula(request, "close");
         let wasm = module(&source);
         let input = request_with_params(&data, &format!("{{\"n\":{n},\"m\":{m}}}"));
         match evaluate(&wasm, &input, None) {
-            Outcome::Error(_) => {}
+            Outcome::Error(error) => assert_eq!(error, expected, "{request} n={n} m={m}"),
             other => panic!("{request} n={n} m={m}: {other:?}"),
         }
         let errors = vm_trade_times_with_inputs(&source, &data, &[(0, n), (1, m)])
@@ -489,7 +500,10 @@ fn module_fits(wasm: &[u8], data: &MarketData, k: i64) -> bool {
     ) {
         Outcome::Ok(_) => true,
         Outcome::Error(error) => {
-            assert!(error.contains("instruction budget exceeded"), "k={k}: {error}");
+            assert!(
+                error.contains("instruction budget exceeded"),
+                "k={k}: {error}"
+            );
             false
         }
         Outcome::Trap(trap) => panic!("k={k}: {trap}"),

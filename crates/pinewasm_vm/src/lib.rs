@@ -16401,6 +16401,45 @@ mod initial_ta_budget_guard_tests {
     }
 
     #[test]
+    fn program_bytes_count_each_formula_row_and_its_operations() {
+        let program = compile(
+            "indicator(\"formula bytes\")\nn = input.int(3)\nm = input.int(2)\nplot(ta.sma(close, n + 1))\nplot(ta.rsi(close, n * m + 1))\n",
+        );
+        assert_eq!(program.ta_input_formulas.len(), 2);
+        let total = vm_program_bytes(&program).expect("program bytes");
+        let mut bare = program.clone();
+        bare.ta_input_formulas.clear();
+        let rows = std::mem::size_of_val(program.ta_input_formulas.as_slice());
+        let ops: usize = program
+            .ta_input_formulas
+            .iter()
+            .map(|formula| std::mem::size_of_val(formula.ops.as_slice()))
+            .sum();
+        assert_eq!(
+            ops,
+            (3 + 5) * std::mem::size_of::<pinewasm_hir::TaFormulaOp>()
+        );
+        assert_eq!(
+            total - vm_program_bytes(&bare).expect("program bytes"),
+            rows + ops
+        );
+        // The program clone guard counts the formula rows.
+        let data = feed();
+        let options = RunOptions {
+            max_vm_bytes_per_run: total - 1,
+            ..RunOptions::default()
+        };
+        let error = match Vm::new(&program, &data, &options) {
+            Ok(_) => panic!("program clone guard must count formula rows"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            vm_memory_limit_error(total - 1, "program clone exceeds the memory budget")
+        );
+    }
+
+    #[test]
     fn earlier_program_guard_keeps_its_exact_error_and_precedence() {
         let program = compile("indicator(\"guard\")\nplot(close)\n");
         let data = feed();

@@ -504,6 +504,73 @@ fn the_control_program_is_eligible() {
     );
 }
 
+/// A TA length calculated from inputs keeps a program eligible, on the chart
+/// and in a same-symbol request, for both module types. A requested
+/// `ta.atr` keeps the verdict its literal length gets.
+#[test]
+fn calculated_ta_lengths_are_eligible() {
+    let long = format!("n{}", " + 1".repeat(15));
+    let sites = [
+        "ta.sma(close, n + 1)".to_string(),
+        "ta.rsi(close, n * 2)".to_string(),
+        "ta.change(close, n % 7 + 1)".to_string(),
+        "ta.sma(close, +n)".to_string(),
+        format!("ta.sma(close, {long})"),
+        "request.security(syminfo.tickerid, \"240\", ta.sma(close, n + 1))".to_string(),
+        "request.security(syminfo.tickerid, \"240\", ta.ema(close, n * 2))".to_string(),
+    ];
+    let default = StandaloneWasmBuildConfig::default();
+    for site in &sites {
+        let source = format!(
+            "//@version=6\nindicator(\"calculated\")\nn = input.int(4)\nplot({site}, \"Backtest Signal\")\n"
+        );
+        let program = front_end(&source).expect("compiles");
+        assert_eq!(
+            program.header.runtime_abi_version,
+            pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION,
+            "{site}"
+        );
+        for module_type in [
+            StandaloneWasmModuleType::Strategy,
+            StandaloneWasmModuleType::Indicator,
+        ] {
+            let opts = StandaloneWasmOptions {
+                signal_plot: None,
+                module_type,
+            };
+            assert_eq!(
+                compare(&program, &opts, &default),
+                Verdict::BothAccept,
+                "{site} {module_type:?}"
+            );
+        }
+    }
+    // A requested `ta.atr` gets the same verdict whatever its length is.
+    let atr = |length: &str| {
+        front_end(&format!(
+            "//@version=6\nindicator(\"calculated\")\nn = input.int(4)\nplot(request.security(syminfo.tickerid, \"240\", ta.atr({length})), \"Backtest Signal\")\n"
+        ))
+        .expect("compiles")
+    };
+    for module_type in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let opts = StandaloneWasmOptions {
+            signal_plot: None,
+            module_type,
+        };
+        let literal = compare(&atr("5"), &opts, &default);
+        for length in ["n", "n + 1"] {
+            assert_eq!(
+                compare(&atr(length), &opts, &default),
+                literal,
+                "ta.atr({length}) {module_type:?}"
+            );
+        }
+    }
+}
+
 /// An internal refusal is reported by eligibility as internal: the capability
 /// statement over the corpus is not true by construction. Same planted
 /// program as `refusal_classes.rs`.
