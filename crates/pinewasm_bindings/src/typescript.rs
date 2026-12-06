@@ -1198,6 +1198,15 @@ export interface StandaloneWasmOptions {
   readonly max_collection_elements?: number | null;
   /** Compile only what can reach the designated plot. Defaults to `true`. */
   readonly signal_slice?: boolean | null;
+  /**
+   * Free-form text inputs held at a fixed value, as a native JavaScript Map
+   * keyed by the numeric id from Program.inputs. Any iterable of [id, text]
+   * pairs decodes as it does for RunOptions.inputs, but Map is the supported
+   * form; an object that is not iterable throws. A held input has no wire
+   * parameter. Its text may be compiled into the module (a strategy's broker
+   * configuration), so do not treat it as secret.
+   */
+  readonly held_text_inputs?: Map<number, string> | null;
 }
 
 export type StandaloneWasmRefusalCode =

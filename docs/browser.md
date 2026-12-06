@@ -193,8 +193,8 @@ is serialized as `null`.
 
 - Data-transfer-object field names are camelCase except where the source
   language or an existing protocol supplies the key. In particular,
-  `StandaloneWasmOptions` uses `signal_plot`, `module_type`, `signal_semantics`, and
-  `max_collection_elements`; namespace-derived `syminfo`, `upcomingEvents`,
+  `StandaloneWasmOptions` uses `signal_plot`, `module_type`, `signal_semantics`,
+  `max_collection_elements`, `signal_slice`, and `held_text_inputs`; namespace-derived `syminfo`, `upcomingEvents`,
   footprint, and volume-row properties retain keys such as `main_tickerid`,
   `dividends_future_amount`, `buy_volume`, and `has_buy_imbalance`; and a
   ternary input-active expression uses `when_true` / `when_false`. These
@@ -445,7 +445,7 @@ natively here. The function returns `{ unsupported }` for a program the
 native tier refuses.
 
 `compileStandaloneWasmProgram(program, { signal_plot?, module_type, signal_semantics?,
-max_collection_elements?, signal_slice? })` targets the stricter
+max_collection_elements?, signal_slice?, held_text_inputs? })` targets the stricter
 [standalone WebAssembly v1 import-free signal-consumer profile](aot.md#12-standalone-webassembly-interfaces).
 `signal_plot` accepts a JavaScript `number` or `bigint`, matching its Rust
 `usize` boundary. Each optional property also accepts explicit `null`, with the
@@ -454,6 +454,39 @@ reach the designated plot is compiled, so display code cannot refuse the
 script or fail the run (see the signal slice in
 [aot.md](aot.md#12-standalone-webassembly-interfaces)); pass `false` for an
 artifact that reproduces every failure of the interpreter run.
+`held_text_inputs` is a `Map<number, string>` keyed by input declaration id,
+like `RunOptions.inputs`. As there, the decoder reads any iterable of
+`[id, text]` pairs (an array of pairs or a generator, for example), but `Map`
+is the supported form. An object that is not iterable throws, even `{}`, as do
+a key that is not a non-negative integer and a value that is not a string.
+Each entry holds a free-form text input (`input.string`, `input.timeframe` and
+`input.session` without `options=`, `input.symbol`, `input.text_area`) at that
+value for this artifact, so a host that builds one artifact per value can
+compile programs that read such inputs. The artifact behaves as an interpreter
+run that overrides the same inputs with the same strings, except for the
+documented [same-symbol `request.security`
+differences](aot.md#12-standalone-webassembly-interfaces): for example, a held
+timeframe below the chart's stops the interpreter run with an error, while the
+module returns values. A string with a lone surrogate is not valid UTF-8, so
+each lone surrogate is held as U+FFFD, as it would be in a script literal. A
+held input has no wire parameter and is absent from the parameter schema. Its
+text may be compiled into the module (a strategy's broker configuration
+carries it), so do not treat it as secret. `moduleSha256` does not tell held
+values apart when none of them matches a string constant in the script: the
+module then carries only a handle for the value. At most 500 entries can be
+held, each value is limited to 64 KiB and all held values to 1 MiB in total;
+decoding stops at the first limit it crosses, so an endless iterator or a
+huge string is not read in full. An unknown id, a non-text input, an input
+with an `options=` list (select it with `params` instead) or a value over a
+limit is refused with kind `StandaloneWasmInvalidOptions` and site
+`{ input }`.
+Concatenation, `str.*` calls, ordering comparisons and `time()` session or
+timeframe arguments that read a held value are still refused, and a held
+calendar-week or calendar-month timeframe still refuses the
+`request.security` that reads it. A hold changes nothing the compiler fixed
+from the input's default, such as a `request.security` symbol. Unknown option
+names are ignored, so if a refusal still names `input.string with no options
+list` after holding, check that the property is spelled `held_text_inputs`.
 Success returns `{ wasm, moduleType, signalPlot,
 moduleSha256 }`. A valid but ineligible program returns
 `{ refused: { code, message, imports?, feature?, class, kind, site? } }`;

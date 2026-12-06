@@ -8,6 +8,7 @@
 
 mod aot;
 mod artifact_notice;
+mod benchmark_claims;
 mod benchmark_run;
 mod benchmark_subject;
 mod boundary;
@@ -66,6 +67,8 @@ repository workflows:
   coverage-check         Validate the Pine Script coverage matrix and its repository links
   benchmark-subject-check
                          Validate the subject-tier manifest and workloads
+  benchmark-claims       Recompute the published speed figures from the
+                         stored samples and reject undeclared ones
   benchmark <command>    Prepare, probe, run, or summarize local comparisons
   benchmark-subject <command>
                          Check, probe, run, or summarize PineWASM's own
@@ -192,6 +195,7 @@ fn dispatch(mut args: Vec<String>) -> TaskResult {
         "release-check" => repository::release_check(&args),
         "language-server" => repository::language_server(&args),
         "check-file" => repository::check_file(&args),
+        "benchmark-claims" => benchmark_claims::run(&args),
         "benchmark" => benchmark_run::run(&args),
         "benchmark-subject" => benchmark_subject::run(&args),
         "benchmark-subject-check" => benchmark_subject::check(&args),
