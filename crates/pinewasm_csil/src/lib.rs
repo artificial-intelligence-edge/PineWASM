@@ -95,6 +95,11 @@ pub const TA_INPUT_ABI_VERSION: u32 = 1;
 /// Ordered indexed-scan operations and their actual-work metering require this ABI.
 /// Readers without it reject such programs before attempting to execute them.
 pub const INDEXED_SCAN_ABI_VERSION: u32 = 2;
+/// Calculated TA parameters (`ta_input_formulas`, or a secondary-context
+/// [`HtfExpr::TaFormula`]) require this ABI. It includes everything versions
+/// 1 and 2 allow. Readers without it reject such programs instead of running
+/// the defaults.
+pub const TA_INPUT_FORMULA_ABI_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
@@ -235,6 +240,15 @@ fn htf_step<'a>(
         | HtfExpr::Ta { source, .. }
         | HtfExpr::TaInput { source, .. } => {
             bytes = bytes.checked_add(std::mem::size_of::<HtfExpr>())?;
+            pending.push(source);
+        }
+        HtfExpr::TaFormula { ops, source, .. } => {
+            bytes = bytes
+                .checked_add(std::mem::size_of::<HtfExpr>())?
+                .checked_add(
+                    ops.capacity()
+                        .checked_mul(std::mem::size_of::<pinewasm_hir::TaFormulaOp>())?,
+                )?;
             pending.push(source);
         }
         HtfExpr::EnumSelect {
@@ -401,6 +415,11 @@ pub struct CsilProgram {
     /// Input-backed TA parameters resolved once before each run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ta_input_bindings: Vec<pinewasm_hir::TaInputBinding>,
+    /// Calculated integer TA parameters, evaluated once before each run over
+    /// the selected inputs. Each row's target also has a binding row naming
+    /// the formula's first input. Requires runtime ABI 3.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ta_input_formulas: Vec<pinewasm_hir::TaInputFormula>,
     /// `input.*` declarations, indexed by the input id that `READ_INPUT`
     /// carries. Serialized for hosts (id, kind, widget, title, tooltip, inline,
     /// group, confirm, display, active, defval, constraints, span)
@@ -1501,6 +1520,8 @@ pub use lower::{aeneas_roots_csil_stackify, LowerCtx};
 
 #[cfg(test)]
 mod lane_schema_tests;
+#[cfg(test)]
+mod ta_formula_tests;
 #[cfg(test)]
 mod tests;
 

@@ -1053,6 +1053,185 @@ pub enum TaInputTarget {
     },
 }
 
+/// Most operations one [`TaInputFormula`] may hold. A postfix stack never
+/// holds more values than the formula has leaves, so this also bounds the
+/// evaluation stack.
+pub const TA_FORMULA_MAX_OPS: usize = 32;
+
+/// Largest constant magnitude a [`TaInputFormula`] may hold. JavaScript hosts
+/// read the serialized program as JSON numbers, which are exact up to this
+/// value.
+pub const TA_FORMULA_MAX_CONST: i64 = (1 << 53) - 1;
+
+/// One postfix operation of a [`TaInputFormula`]. The arithmetic is the
+/// checked `i64` arithmetic the compiler uses to fold the same expression at
+/// the input defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TaFormulaOp {
+    /// Push the selected value of an integer input.
+    Input(u32),
+    /// Push a constant.
+    Const(i64),
+    /// Negate the top value.
+    Neg,
+    /// Pop `rhs`, pop `lhs`, push `lhs + rhs`.
+    Add,
+    /// Pop `rhs`, pop `lhs`, push `lhs - rhs`.
+    Sub,
+    /// Pop `rhs`, pop `lhs`, push `lhs * rhs`.
+    Mul,
+    /// Pop `rhs`, pop `lhs`, push the truncating remainder `lhs % rhs`.
+    Rem,
+}
+
+/// An integer TA parameter calculated from one or more integer inputs
+/// (`n + 1`, `n * 2`, `a * b - 1`). The parameter's [`TaInputBinding`] names
+/// the same target and the formula's first input; the formula replaces the
+/// binding's single-input value when the run starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaInputFormula {
+    /// Instruction slot or state parameter specialized for the fresh run.
+    pub target: TaInputTarget,
+    /// Postfix operations.
+    pub ops: Vec<TaFormulaOp>,
+}
+
+/// Evaluate a postfix TA input formula with checked `i64` arithmetic.
+/// `input` returns the selected value of an integer input. Overflow, a zero
+/// divisor, `i64::MIN % -1`, a missing input, an oversized formula or a
+/// malformed stack all give `None`. Written with explicit `match` instead of
+/// `?`, the style the repository keeps for code a proof may extract.
+#[allow(clippy::question_mark)]
+pub fn eval_ta_formula(
+    ops: &[TaFormulaOp],
+    mut input: impl FnMut(u32) -> Option<i64>,
+) -> Option<i64> {
+    if ops.len() > TA_FORMULA_MAX_OPS {
+        return None;
+    }
+    let mut stack = [0i64; TA_FORMULA_MAX_OPS];
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < ops.len() {
+        let op = ops[index];
+        index += 1;
+        match op {
+            TaFormulaOp::Input(id) => {
+                let value = match input(id) {
+                    Some(value) => value,
+                    None => return None,
+                };
+                stack[depth] = value;
+                depth += 1;
+            }
+            TaFormulaOp::Const(value) => {
+                stack[depth] = value;
+                depth += 1;
+            }
+            TaFormulaOp::Neg => {
+                if depth == 0 {
+                    return None;
+                }
+                stack[depth - 1] = match stack[depth - 1].checked_neg() {
+                    Some(value) => value,
+                    None => return None,
+                };
+            }
+            TaFormulaOp::Add | TaFormulaOp::Sub | TaFormulaOp::Mul | TaFormulaOp::Rem => {
+                if depth < 2 {
+                    return None;
+                }
+                let rhs = stack[depth - 1];
+                let lhs = stack[depth - 2];
+                let value = match op {
+                    TaFormulaOp::Add => lhs.checked_add(rhs),
+                    TaFormulaOp::Sub => lhs.checked_sub(rhs),
+                    TaFormulaOp::Mul => lhs.checked_mul(rhs),
+                    // Guard MIN % -1 explicitly, as the interpreter's integer
+                    // operations do: the Aeneas std model of signed
+                    // `checked_rem` returns `Some(0)` there, so a proof over
+                    // this evaluator must not rely on `checked_rem` alone.
+                    _ => {
+                        if lhs == i64::MIN && rhs == -1 {
+                            None
+                        } else {
+                            lhs.checked_rem(rhs)
+                        }
+                    }
+                };
+                stack[depth - 2] = match value {
+                    Some(value) => value,
+                    None => return None,
+                };
+                depth -= 1;
+            }
+        }
+    }
+    if depth == 1 {
+        Some(stack[0])
+    } else {
+        None
+    }
+}
+
+/// The first input a TA formula reads, if any.
+pub fn ta_formula_first_input(ops: &[TaFormulaOp]) -> Option<u32> {
+    ops.iter().find_map(|op| match op {
+        TaFormulaOp::Input(input) => Some(*input),
+        _ => None,
+    })
+}
+
+/// Every input a TA formula reads, in order of first appearance.
+pub fn ta_formula_inputs(ops: &[TaFormulaOp]) -> Vec<u32> {
+    let mut inputs = Vec::new();
+    for op in ops {
+        if let TaFormulaOp::Input(input) = op {
+            if !inputs.contains(input) {
+                inputs.push(*input);
+            }
+        }
+    }
+    inputs
+}
+
+/// Why a TA formula is malformed, independent of the program it belongs to.
+pub fn ta_formula_shape_error(ops: &[TaFormulaOp]) -> Option<&'static str> {
+    if ops.len() > TA_FORMULA_MAX_OPS {
+        return Some("has more than 32 operations");
+    }
+    let mut depth = 0usize;
+    for op in ops {
+        match op {
+            TaFormulaOp::Input(_) => depth += 1,
+            TaFormulaOp::Const(value) => {
+                if value.unsigned_abs() > TA_FORMULA_MAX_CONST as u64 {
+                    return Some("has a constant larger than 2^53 - 1");
+                }
+                depth += 1;
+            }
+            TaFormulaOp::Neg => {
+                if depth == 0 {
+                    return Some("negates an empty stack");
+                }
+            }
+            TaFormulaOp::Add | TaFormulaOp::Sub | TaFormulaOp::Mul | TaFormulaOp::Rem => {
+                if depth < 2 {
+                    return Some("has a binary operation without two operands");
+                }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 1 {
+        return Some("does not leave exactly one value");
+    }
+    if ta_formula_first_input(ops).is_none() {
+        return Some("reads no input");
+    }
+    None
+}
+
 /// Wire codec for [`TaStateDecl::params`]: emit each `i64` as a decimal string
 /// (JS-number-safe for `f64`-bit-pattern params), and on read accept either a
 /// string or a bare number. See the field doc for why.
@@ -3016,5 +3195,73 @@ impl CollectionFunc {
             | CollectionFunc::MatrixReverse
             | CollectionFunc::MatrixReshape => Void,
         }
+    }
+}
+
+#[cfg(test)]
+mod ta_formula_tests {
+    use super::*;
+    use TaFormulaOp::*;
+
+    fn eval(ops: &[TaFormulaOp], inputs: &[i64]) -> Option<i64> {
+        eval_ta_formula(ops, |input| inputs.get(input as usize).copied())
+    }
+
+    #[test]
+    fn eval_ta_formula_rejects_min_rem_minus_one() {
+        assert_eq!(eval(&[Const(i64::MIN), Const(-1), Rem], &[]), None);
+        assert_eq!(eval(&[Input(0), Const(-1), Rem], &[i64::MIN]), None);
+        assert_eq!(eval(&[Const(i64::MIN), Const(1), Rem], &[]), Some(0));
+        assert_eq!(eval(&[Const(i64::MIN), Const(2), Rem], &[]), Some(0));
+        assert_eq!(eval(&[Const(7), Const(0), Rem], &[]), None);
+        assert_eq!(eval(&[Const(-7), Const(3), Rem], &[]), Some(-1));
+    }
+
+    #[test]
+    fn eval_ta_formula_is_checked() {
+        assert_eq!(eval(&[Input(0), Const(1), Add], &[i64::MAX]), None);
+        assert_eq!(eval(&[Input(0), Const(1), Sub], &[i64::MIN]), None);
+        assert_eq!(eval(&[Input(0), Input(1), Mul], &[i64::MIN, -1]), None);
+        assert_eq!(eval(&[Input(0), Input(1), Mul], &[-1, i64::MIN]), None);
+        assert_eq!(eval(&[Input(0), Neg], &[i64::MIN]), None);
+        assert_eq!(eval(&[Input(0), Input(1), Mul], &[0, i64::MIN]), Some(0));
+        assert_eq!(
+            eval(&[Input(0), Input(1), Mul, Input(2), Sub], &[3, 4, 2]),
+            Some(10)
+        );
+        // A missing input, a malformed stack or too many operations.
+        assert_eq!(eval(&[Input(3)], &[1]), None);
+        assert_eq!(eval(&[Add], &[]), None);
+        assert_eq!(eval(&[Const(1), Const(2)], &[]), None);
+        assert_eq!(eval(&[Neg], &[]), None);
+        let mut long = vec![Const(1)];
+        for _ in 0..16 {
+            long.extend([Const(1), Add]);
+        }
+        assert_eq!(long.len(), 33);
+        assert_eq!(eval(&long, &[]), None);
+        assert_eq!(eval(&long[..31], &[]), Some(16));
+    }
+
+    #[test]
+    fn formula_shape_rules() {
+        assert_eq!(ta_formula_shape_error(&[Input(0), Const(1), Add]), None);
+        assert!(ta_formula_shape_error(&[Const(1)]).is_some());
+        assert!(ta_formula_shape_error(&[Input(0), Const(1 << 53), Add]).is_some());
+        assert_eq!(
+            ta_formula_shape_error(&[Input(0), Const(TA_FORMULA_MAX_CONST), Add]),
+            None
+        );
+        assert_eq!(
+            ta_formula_shape_error(&[Input(0), Const(-TA_FORMULA_MAX_CONST), Add]),
+            None
+        );
+        assert!(ta_formula_shape_error(&[Input(0), Add]).is_some());
+        assert!(ta_formula_shape_error(&[Input(0), Input(1)]).is_some());
+        assert_eq!(
+            ta_formula_inputs(&[Input(2), Input(0), Input(2), Add, Add]),
+            vec![2, 0]
+        );
+        assert_eq!(ta_formula_first_input(&[Const(1), Input(4), Add]), Some(4));
     }
 }

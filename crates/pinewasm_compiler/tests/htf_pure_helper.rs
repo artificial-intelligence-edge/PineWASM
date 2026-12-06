@@ -537,14 +537,12 @@ plot(wma)
     }
 }
 
-/// A `ta.ema` length computed from inputs is a run-time length on the chart,
-/// so the chart series follows the selected input. The secondary context of
-/// a `request.security` compound has no run-time lengths: it keeps the length
-/// the inputs' defaults give, in every shape of the call, as it did while
-/// that length was folded at compile time, and reports each one (`W0010`).
-/// The script compiles either way.
+/// A `ta.ema` length computed from inputs follows the selected input on the
+/// chart and inside a `request.security` call on the chart's own symbol, in
+/// every shape of the call: inline, through an alias, through a helper
+/// parameter and through a chart variable the request reads.
 #[test]
-fn a_computed_ema_length_in_a_request_keeps_the_length_its_defaults_give() {
+fn a_computed_ema_length_in_a_request_follows_the_selected_input() {
     use pinewasm_compiler::InputValue;
 
     let script = r#"//@version=6
@@ -558,6 +556,8 @@ plot(request.security(syminfo.tickerid, "1D", ta.ema(close, m)))
 plot(request.security(syminfo.tickerid, "1D", ema(n + 1)))
 plot(request.security(syminfo.tickerid, "1D", e))
 plot(request.security(syminfo.tickerid, "1D", ta.ema(close, 5)))
+plot(request.security(syminfo.tickerid, "1D", ta.ema(close, 8)))
+plot(request.security(syminfo.tickerid, "1D", ta.ema(close, 11)))
 plot(e)
 plot(ta.ema(close, 5))
 plot(ta.ema(close, 8))
@@ -585,34 +585,41 @@ plot(ta.ema(close, 8))
             "{:?}",
             result.runtime_errors
         );
-        // Each of the four calculated lengths says that the request keeps it.
-        let kept: Vec<_> = result
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.code.as_deref() == Some("W0010"))
-            .collect();
-        assert_eq!(kept.len(), 4, "{:?}", result.diagnostics);
-        for warning in kept {
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_deref() == Some("W0010")),
+            "{:?}",
+            result.diagnostics
+        );
+        // n + 1 gives 5 at the default and 8 with n = 7; n * 2 - 3 gives 5
+        // and 11.
+        let (plus_one, doubled) = if selected.is_some() { (5, 6) } else { (4, 4) };
+        for value in [&result.plots[4].values, &result.plots[5].values] {
             assert!(
-                warning.message.contains("inside a `request.*()` call"),
-                "{warning:?}"
+                value.iter().any(|value| *value != Value::Na),
+                "the daily EMA must produce values"
             );
         }
-        let literal = &result.plots[4].values;
-        assert!(
-            literal.iter().any(|value| *value != Value::Na),
-            "the daily EMA must produce values"
-        );
-        for requested in &result.plots[..4] {
-            assert_eq!(&requested.values, literal, "selected: {selected:?}");
+        assert_ne!(result.plots[4].values, result.plots[5].values);
+        for requested in [0, 2, 3] {
+            assert_eq!(
+                result.plots[requested].values, result.plots[plus_one].values,
+                "plot {requested}, selected: {selected:?}"
+            );
         }
-        // On the chart the same call follows the input.
-        let on_chart = if selected.is_some() { 7 } else { 6 };
         assert_eq!(
-            result.plots[5].values, result.plots[on_chart].values,
+            result.plots[1].values, result.plots[doubled].values,
             "selected: {selected:?}"
         );
-        assert_ne!(result.plots[6].values, result.plots[7].values);
+        // On the chart the same call follows the input.
+        let on_chart = if selected.is_some() { 9 } else { 8 };
+        assert_eq!(
+            result.plots[7].values, result.plots[on_chart].values,
+            "selected: {selected:?}"
+        );
+        assert_ne!(result.plots[8].values, result.plots[9].values);
     }
 }
 

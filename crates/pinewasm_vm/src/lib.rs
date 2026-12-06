@@ -5346,6 +5346,10 @@ fn vm_program_bytes(program: &CsilProgram) -> Option<usize> {
         }
     }
     bytes = bytes.checked_add(std::mem::size_of_val(program.ta_input_bindings.as_slice()))?;
+    bytes = bytes.checked_add(std::mem::size_of_val(program.ta_input_formulas.as_slice()))?;
+    for formula in &program.ta_input_formulas {
+        bytes = bytes.checked_add(std::mem::size_of_val(formula.ops.as_slice()))?;
+    }
     Some(bytes)
 }
 
@@ -5366,8 +5370,8 @@ fn vm_memory_limit_error(limit: usize, detail: &str) -> RuntimeError {
 fn ta_inputs_are_default(program: &CsilProgram, options: &RunOptions) -> bool {
     program.ta_input_bindings.iter().all(|binding| {
         program
-            .resolve_ta_input(binding, options.inputs.get(&binding.input))
-            .is_some_and(|value| program.resolve_ta_input(binding, None) == Some(value))
+            .resolve_ta_binding(binding, |input| options.inputs.get(&input).cloned())
+            .is_some_and(|value| program.resolve_ta_binding(binding, |_| None) == Some(value))
     })
 }
 
@@ -5445,14 +5449,25 @@ impl Vm {
             ta_input_install::install(&program.ta_input_bindings, &resolver, &mut ta_values)
         {
             let binding = &program.ta_input_bindings[index];
+            let formula_inputs = program
+                .ta_input_formula(binding.target)
+                .map(pinewasm_hir::ta_formula_inputs);
             return Err(RuntimeError {
                 kind: RuntimeErrorKind::InvalidTaLength,
-                message: match program.ta_input_bounds(binding) {
-                    Some((min, max)) => format!(
+                message: match (program.ta_input_bounds(binding), formula_inputs) {
+                    (Some((min, max)), Some(inputs)) => format!(
+                        "calculated length from inputs {{{}}} is outside the legal TA parameter range {min}..={max} or overflows",
+                        inputs
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    (Some((min, max)), None) => format!(
                         "input {} is outside the legal TA parameter range {min}..={max}",
                         binding.input
                     ),
-                    None => format!(
+                    (None, _) => format!(
                         "input {} violates the TA float parameter rule",
                         binding.input
                     ),
@@ -7509,6 +7524,61 @@ impl Vm {
                     source: Box::new(self.resolve_htf_input_expr(source, pc)?),
                 })
             }
+            HtfExpr::TaFormula {
+                func,
+                ta_slot,
+                ops,
+                source,
+                ..
+            } => {
+                // Each input uses its selected int value, or its default when
+                // the host selected none or a value of another kind.
+                let selected = pinewasm_hir::eval_ta_formula(ops, |input| {
+                    let decl = self.program.inputs.get(input as usize)?;
+                    if decl.kind != InputKind::Int {
+                        return None;
+                    }
+                    match (self.options.inputs.get(&input), &decl.defval) {
+                        (Some(InputValue::Int(value)), _) | (_, InputValue::Int(value)) => {
+                            Some(*value)
+                        }
+                        _ => None,
+                    }
+                });
+                let length = selected
+                    .and_then(|selected| u32::try_from(selected).ok())
+                    .filter(|value| {
+                        (*func != TaFunc::Hma || *value >= 2)
+                            && (1..=MAX_WINDOW_LENGTH).contains(value)
+                    })
+                    .ok_or_else(|| {
+                        let inputs = pinewasm_hir::ta_formula_inputs(ops)
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.fail(
+                            RuntimeErrorKind::InvalidTaLength,
+                            match selected {
+                                Some(selected) => format!(
+                                    "request.security {} calculated length {selected} from inputs {{{inputs}}} is out of range",
+                                    func.name()
+                                ),
+                                None => format!(
+                                    "request.security {} calculated length from inputs {{{inputs}}} overflows",
+                                    func.name()
+                                ),
+                            },
+                            pc,
+                        )
+                    })?;
+                Ok(HtfExpr::Ta {
+                    func: *func,
+                    ta_slot: *ta_slot,
+                    length,
+                    source: Box::new(self.resolve_htf_input_expr(source, pc)?),
+                })
+            }
             HtfExpr::HistoryInput {
                 history_slot,
                 offset,
@@ -7616,6 +7686,10 @@ impl Vm {
             | HtfExpr::Ta { source, .. }
             | HtfExpr::TaInput { source, .. }
             | HtfExpr::Neg(source) => 1u64.saturating_add(Self::htf_input_binding_work(source)),
+            // Evaluating the formula costs one unit per operation.
+            HtfExpr::TaFormula { ops, source, .. } => 1u64
+                .saturating_add(ops.len() as u64)
+                .saturating_add(Self::htf_input_binding_work(source)),
             HtfExpr::Binary { lhs, rhs, .. } => 1u64
                 .saturating_add(Self::htf_input_binding_work(lhs))
                 .saturating_add(Self::htf_input_binding_work(rhs)),
@@ -7655,7 +7729,14 @@ impl Vm {
             HtfExpr::Ta { length, source, .. } => 1u64
                 .saturating_add(u64::from(*length))
                 .saturating_add(Self::htf_expr_work(source)),
+            // Requests meter the resolved tree, where these are already `Ta`
+            // nodes at the selected length.
             HtfExpr::TaInput {
+                default_length,
+                source,
+                ..
+            }
+            | HtfExpr::TaFormula {
                 default_length,
                 source,
                 ..
@@ -7691,7 +7772,8 @@ impl Vm {
             | HtfExpr::HistoryInput { source, .. }
             | HtfExpr::HistoryRealtime { source, .. }
             | HtfExpr::Neg(source)
-            | HtfExpr::TaInput { source, .. } => Self::collect_htf_window_decls(source, decls),
+            | HtfExpr::TaInput { source, .. }
+            | HtfExpr::TaFormula { source, .. } => Self::collect_htf_window_decls(source, decls),
             HtfExpr::Binary { lhs, rhs, .. } => {
                 Self::collect_htf_window_decls(lhs, decls);
                 Self::collect_htf_window_decls(rhs, decls);
@@ -7810,6 +7892,7 @@ impl Vm {
             HtfExpr::Source(source) => Self::htf_source_value(bar, *source),
             HtfExpr::InputSource { .. }
             | HtfExpr::TaInput { .. }
+            | HtfExpr::TaFormula { .. }
             | HtfExpr::HistoryInput { .. }
             | HtfExpr::EnumSelect { .. } => None,
             HtfExpr::History {

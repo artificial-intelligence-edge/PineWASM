@@ -495,6 +495,8 @@ impl<'r> Analyzer<'r> {
         prefix: &[HirStmt],
         expression: &HirExpr,
     ) -> bool {
+        // Admission checks run outside the request's own lowering.
+        debug_assert!(!self.request_external_lowering.get());
         if self.lower_htf_expr(expression, &mut 0, &mut 0).is_none() {
             return false;
         }
@@ -853,32 +855,33 @@ impl<'r> Analyzer<'r> {
                     HirExprKind::ReadBuiltin { series, offset: 0 } if series.is_price_source() => {
                         sec_expr = SecExpr::Plain(*series);
                     }
-                    _ => match self.lower_htf_expr(&expr_hir, &mut 0, &mut 0) {
-                        Some(tree) => {
-                            let tree = if result_ty == Type::Bool {
-                                HtfExpr::BoolResult(Box::new(tree))
-                            } else {
-                                tree
-                            };
-                            if external_symbol.is_some() && tree.uses_input() {
-                                self.error(
+                    _ => {
+                        match self.lower_request_expression(&expr_hir, external_symbol.is_some()) {
+                            Some(tree) => {
+                                let tree = if result_ty == Type::Bool {
+                                    HtfExpr::BoolResult(Box::new(tree))
+                                } else {
+                                    tree
+                                };
+                                if external_symbol.is_some() && tree.uses_input() {
+                                    self.error(
                                 codes::E0244,
                                 "`request.security` external compound expression cannot use input-selected secondary values",
                                 expression_arg.span(),
                                 "the host-backed selector cannot identify an input-selected secondary-context expression",
                             );
-                                ok = false;
+                                    ok = false;
+                                }
+                                // Alias/helper lowering may recover a plain price
+                                // source. Keep its canonical host lane and merge
+                                // restrictions identical to a direct source read.
+                                sec_expr = match tree {
+                                    HtfExpr::Source(series) => SecExpr::Plain(series),
+                                    compound => SecExpr::Compound(compound),
+                                };
                             }
-                            // Alias/helper lowering may recover a plain price
-                            // source. Keep its canonical host lane and merge
-                            // restrictions identical to a direct source read.
-                            sec_expr = match tree {
-                                HtfExpr::Source(series) => SecExpr::Plain(series),
-                                compound => SecExpr::Compound(compound),
-                            };
-                        }
-                        None => {
-                            self.error(
+                            None => {
+                                self.error(
                             codes::E0244,
                             "`request.security` compound expression uses a construct the \
                              secondary higher-timeframe context cannot evaluate",
@@ -886,9 +889,10 @@ impl<'r> Analyzer<'r> {
                             "supported: `ta.sma`/`ta.ema`/`ta.change` and arithmetic/\
                              comparison over the resampled OHLCV price series (e.g. `ta.sma(close, 2)`)",
                         );
-                            ok = false;
+                                ok = false;
+                            }
                         }
-                    },
+                    }
                 }
             } else {
                 ok = false;
@@ -1144,14 +1148,103 @@ impl<'r> Analyzer<'r> {
         next_ta_slot: &mut u32,
         next_history_slot: &mut u32,
     ) -> Option<HtfExpr> {
-        let recorded = self.request_default_ema_lengths.borrow().len();
+        let recorded = self.request_default_lengths.borrow().len();
         let lowered = self.lower_htf_node(expr, next_ta_slot, next_history_slot);
         if lowered.is_none() {
-            self.request_default_ema_lengths
-                .borrow_mut()
-                .truncate(recorded);
+            self.request_default_lengths.borrow_mut().truncate(recorded);
         }
         lowered
+    }
+
+    /// Lower the expression of a `request.security()` call. For another
+    /// symbol, calculated TA lengths keep their defaults: the host series is
+    /// selected by a fixed key before the run.
+    fn lower_request_expression(&self, expr: &HirExpr, external: bool) -> Option<HtfExpr> {
+        debug_assert!(!self.request_external_lowering.get());
+        self.request_external_lowering.set(external);
+        let lowered = self.lower_htf_expr(expr, &mut 0, &mut 0);
+        self.request_external_lowering.set(false);
+        lowered
+    }
+
+    /// Record a TA argument that this request keeps at its default.
+    fn record_request_default_length(
+        &self,
+        target: Option<pinewasm_hir::TaInputTarget>,
+        fallback: Span,
+        value: i64,
+    ) {
+        let site = target.and_then(|target| self.ta_input_sites.get(&target).copied());
+        let (span, func, param) = match site {
+            Some(site) => (site.span, site.func, site.param),
+            None => (fallback, "ta.ema", "length"),
+        };
+        self.request_default_lengths
+            .borrow_mut()
+            .push(crate::RequestDefaultLength {
+                span,
+                func,
+                param,
+                value,
+            });
+    }
+
+    /// The secondary-context node of a TA site with a run-constant length.
+    /// A calculated length lowers to [`HtfExpr::TaFormula`] for the chart's
+    /// own feed and keeps its default for another symbol; a direct input
+    /// lowers to [`HtfExpr::TaInput`] (`direct_input_external` keeps the
+    /// default instead, for sites that compiled that way before).
+    #[allow(clippy::too_many_arguments)]
+    fn lower_htf_ta_site(
+        &self,
+        func: TaFunc,
+        ta_slot: u32,
+        binding: Option<&pinewasm_hir::TaInputBinding>,
+        length: u32,
+        source: HtfExpr,
+        direct_input_external: bool,
+    ) -> HtfExpr {
+        let external = self.request_external_lowering.get();
+        let Some(binding) = binding else {
+            return HtfExpr::Ta {
+                func,
+                ta_slot,
+                length,
+                source: Box::new(source),
+            };
+        };
+        let formula = self.ta_input_formula(binding.target);
+        if external && (formula.is_some() || direct_input_external) {
+            self.record_request_default_length(
+                Some(binding.target),
+                Span::dummy(),
+                i64::from(length),
+            );
+            return HtfExpr::Ta {
+                func,
+                ta_slot,
+                length,
+                source: Box::new(source),
+            };
+        }
+        match formula {
+            Some(ops) => HtfExpr::TaFormula {
+                func,
+                ta_slot,
+                binding_target: Some(binding.target),
+                ops: ops.to_vec(),
+                default_length: length,
+                source: Box::new(source),
+            },
+            None => HtfExpr::TaInput {
+                func,
+                ta_slot,
+                input: binding.input,
+                binding_target: binding.target,
+                default_length: length,
+                source: Box::new(source),
+            },
+        }
     }
 
     fn lower_htf_node(
@@ -1338,43 +1431,35 @@ impl<'r> Analyzer<'r> {
                 let src = self.lower_htf_expr(source, next_ta_slot, next_history_slot)?;
                 let ta_slot = *next_ta_slot;
                 *next_ta_slot += 1;
-                Some(if let Some(binding) = binding {
-                    HtfExpr::TaInput {
-                        func: *func,
-                        ta_slot,
-                        input: binding.input,
-                        binding_target: binding.target,
-                        default_length: *length,
-                        source: Box::new(src),
-                    }
-                } else {
-                    HtfExpr::Ta {
-                        func: *func,
-                        ta_slot,
-                        length: *length,
-                        source: Box::new(src),
-                    }
-                })
+                Some(self.lower_htf_ta_site(*func, ta_slot, binding, *length, src, false))
             }
             HirExprKind::CallTaState {
                 func: TaFunc::Atr,
                 state,
                 args,
             } if args.is_empty() => {
+                let binding = self.ta_input_bindings.iter().find(|binding| matches!(binding.target,
+                    pinewasm_hir::TaInputTarget::State { state: target, param: 0 } if target == *state));
+                if binding.is_some_and(|binding| binding.negated) {
+                    return None;
+                }
                 let length = *self.ta_states.get(*state as usize)?.params.first()?;
                 let length = u32::try_from(length)
                     .ok()
                     .filter(|length| (1..=100_000).contains(length))?;
                 let ta_slot = *next_ta_slot;
                 *next_ta_slot += 1;
-                Some(HtfExpr::Ta {
-                    func: TaFunc::Atr,
+                // ATR reads the requested context's high/low/previous close
+                // lanes directly through the TA engine. A direct input for
+                // another symbol keeps its default, as it compiled before.
+                Some(self.lower_htf_ta_site(
+                    TaFunc::Atr,
                     ta_slot,
+                    binding,
                     length,
-                    // ATR reads the requested context's high/low/previous
-                    // close lanes directly through the TA engine.
-                    source: Box::new(HtfExpr::Const(0.0)),
-                })
+                    HtfExpr::Const(0.0),
+                    true,
+                ))
             }
             HirExprKind::CallTaState {
                 func: func @ (TaFunc::Ema | TaFunc::Hma | TaFunc::Vwma | TaFunc::Rsi | TaFunc::Wma),
@@ -1393,28 +1478,13 @@ impl<'r> Analyzer<'r> {
                 let src = self.lower_htf_expr(&args[0], next_ta_slot, next_history_slot)?;
                 let ta_slot = *next_ta_slot;
                 *next_ta_slot += 1;
-                Some(if let Some(binding) = binding {
-                    HtfExpr::TaInput {
-                        func: *func,
-                        ta_slot,
-                        input: binding.input,
-                        binding_target: binding.target,
-                        default_length: length,
-                        source: Box::new(src),
-                    }
-                } else {
-                    HtfExpr::Ta {
-                        func: *func,
-                        ta_slot,
-                        length,
-                        source: Box::new(src),
-                    }
-                })
+                Some(self.lower_htf_ta_site(*func, ta_slot, binding, length, src, false))
             }
             // An EMA length computed from inputs is a run-time length on the
-            // chart. The secondary context has none, so it keeps the length
-            // the inputs' defaults give, as it did while that length was
-            // folded at compile time. Any other run-time length is `E0244`.
+            // chart. On the chart's own feed the secondary context evaluates
+            // the same formula over the selected inputs. For another symbol,
+            // or a length with no formula, it keeps the length the inputs'
+            // defaults give. Any other run-time length is `E0244`.
             HirExprKind::TaCallDynamic {
                 func: TaFunc::Ema,
                 slot,
@@ -1426,11 +1496,23 @@ impl<'r> Analyzer<'r> {
                     .ok()
                     .filter(|length| (1..=100_000).contains(length))?;
                 let src = self.lower_htf_expr(source, next_ta_slot, next_history_slot)?;
-                self.request_default_ema_lengths
-                    .borrow_mut()
-                    .push((length_expr.span, default_length));
                 let ta_slot = *next_ta_slot;
                 *next_ta_slot += 1;
+                let formula = self
+                    .input_formula_ema_lengths
+                    .get(slot)
+                    .filter(|_| !self.request_external_lowering.get());
+                if let Some(ops) = formula {
+                    return Some(HtfExpr::TaFormula {
+                        func: TaFunc::Ema,
+                        ta_slot,
+                        binding_target: None,
+                        ops: ops.clone(),
+                        default_length: length,
+                        source: Box::new(src),
+                    });
+                }
+                self.record_request_default_length(None, length_expr.span, default_length);
                 Some(HtfExpr::Ta {
                     func: TaFunc::Ema,
                     ta_slot,

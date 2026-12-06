@@ -57,18 +57,6 @@ const MULTI_TIMEFRAME: &str = concat!(
 );
 
 /// The hourly EMA and the chart EMA read the same calculated length.
-const REQUESTED_COMPUTED_EMA: &str = concat!(
-    "//@version=6\n",
-    "strategy(\"Requested EMA\", initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1)\n",
-    "n = input.int(4, \"N\", minval=1)\n",
-    "slow = request.security(syminfo.tickerid, \"60\", ta.ema(close, n + 1))\n",
-    "fast = ta.ema(close, n + 1)\n",
-    "if ta.crossover(fast, slow)\n",
-    "    strategy.entry(\"L\", strategy.long)\n",
-    "if ta.crossunder(fast, slow)\n",
-    "    strategy.close(\"L\")\n",
-);
-
 const SIMPLE: &str = concat!(
     "//@version=6\n",
     "strategy(\"Simple\", initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1)\n",
@@ -142,6 +130,10 @@ fn request(data: &MarketData) -> String {
     }
     out.push_str("]}");
     out
+}
+
+fn request_with_params(data: &MarketData, params: &str) -> String {
+    request(data).replacen("\"params\":{}", &format!("\"params\":{params}"), 1)
 }
 
 /// How one evaluation ended.
@@ -327,18 +319,46 @@ fn a_host_memory_limit_is_a_documented_error_not_a_trap() {
     );
 }
 
-/// `(entry time, exit time)` of every interpreter trade with input 0 set to
-/// `n`.
-fn vm_trade_times_with_input(source: &str, data: &MarketData, n: i64) -> Vec<(i64, i64)> {
+/// A strategy whose same-symbol request reads a TA length calculated from
+/// two inputs.
+fn requested_formula(request: &str, fast: &str) -> String {
+    format!(
+        concat!(
+            "//@version=6\n",
+            "strategy(\"Requested formula\", initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1)\n",
+            "n = input.int(4, \"N\")\n",
+            "m = input.int(1, \"M\")\n",
+            "slow = request.security(syminfo.tickerid, \"60\", {request})\n",
+            "fast = {fast}\n",
+            "if ta.crossover(fast, slow)\n",
+            "    strategy.entry(\"L\", strategy.long)\n",
+            "if ta.crossunder(fast, slow)\n",
+            "    strategy.close(\"L\")\n",
+        ),
+        request = request,
+        fast = fast,
+    )
+}
+
+/// `(entry time, exit time)` of every interpreter trade with the given
+/// inputs selected.
+fn vm_trade_times_with_inputs(
+    source: &str,
+    data: &MarketData,
+    inputs: &[(u32, i64)],
+) -> Result<Vec<(i64, i64)>, Vec<pinewasm_vm::RuntimeError>> {
     let options = RunOptions {
-        inputs: [(0, pinewasm_hir::InputValue::Int(n))]
-            .into_iter()
+        inputs: inputs
+            .iter()
+            .map(|(input, value)| (*input, pinewasm_hir::InputValue::Int(*value)))
             .collect(),
         ..RunOptions::default()
     };
     let outcome = run(&program(source), data, &options);
-    assert!(outcome.errors.is_empty(), "n={n}: {:?}", outcome.errors);
-    outcome
+    if !outcome.errors.is_empty() {
+        return Err(outcome.errors);
+    }
+    Ok(outcome
         .strategy
         .expect("strategy outcome")
         .trades
@@ -349,49 +369,92 @@ fn vm_trade_times_with_input(source: &str, data: &MarketData, n: i64) -> Vec<(i6
                 data.time[trade.exit_bar as usize],
             )
         })
-        .collect()
+        .collect())
 }
 
+/// A calculated length inside a same-symbol request follows the selected
+/// inputs in the standalone module, as on the chart: the module equals the
+/// interpreter and the script written with the literal lengths.
 #[test]
-fn a_requested_computed_ema_keeps_its_default_length_while_the_chart_follows_the_input() {
-    // The twin writes the length the default gives (4 + 1) into the request.
-    let twin = REQUESTED_COMPUTED_EMA.replacen(
-        "\"60\", ta.ema(close, n + 1))",
-        "\"60\", ta.ema(close, 5))",
-        1,
-    );
-    assert_ne!(twin, REQUESTED_COMPUTED_EMA);
-    let wasm = module(REQUESTED_COMPUTED_EMA);
-    let twin_wasm = module(&twin);
+fn a_requested_calculated_length_follows_the_input_like_the_chart() {
     let data = feed(MIDNIGHT, 12 * 96);
-    let mut by_selection = Vec::new();
-    for n in [4, 2, 9, 30, 4] {
-        let input =
-            request(&data).replacen("\"params\":{}", &format!("\"params\":{{\"n\":{n}}}"), 1);
-        let trades = match evaluate(&wasm, &input, None) {
-            Outcome::Ok(out) => trade_times(&out, &data),
-            other => panic!("n={n}: {other:?}"),
-        };
-        let twin_trades = match evaluate(&twin_wasm, &input, None) {
-            Outcome::Ok(out) => trade_times(&out, &data),
-            other => panic!("n={n}: twin: {other:?}"),
-        };
+    for (request, fast, length) in [
+        (
+            "ta.ema(close, n + 1)",
+            "ta.ema(close, n + 1)",
+            (|n: i64, _m: i64| n + 1) as fn(i64, i64) -> i64,
+        ),
+        ("ta.sma(close, n * 2 + m)", "ta.sma(close, 3)", |n, m| {
+            n * 2 + m
+        }),
+        ("close + ta.change(close, n * m)", "close", |n, m| n * m),
+    ] {
+        let source = requested_formula(request, fast);
+        let wasm = module(&source);
+        let mut by_selection = Vec::new();
+        for (n, m) in [(4, 1), (2, 1), (9, 3), (30, 2), (4, 1)] {
+            let input = request_with_params(&data, &format!("{{\"n\":{n},\"m\":{m}}}"));
+            let trades = match evaluate(&wasm, &input, None) {
+                Outcome::Ok(out) => trade_times(&out, &data),
+                other => panic!("{request} n={n} m={m}: {other:?}"),
+            };
+            assert_eq!(
+                vm_trade_times_with_inputs(&source, &data, &[(0, n), (1, m)]).unwrap(),
+                trades,
+                "{request} n={n} m={m}: the module and the interpreter"
+            );
+            let literal = length(n, m).to_string();
+            let twin = requested_formula(
+                &request
+                    .replace("n + 1", &literal)
+                    .replace("n * 2 + m", &literal)
+                    .replace("n * m", &literal),
+                &fast.replace("n + 1", &literal),
+            );
+            assert_eq!(
+                vm_trade_times_with_inputs(&twin, &data, &[]).unwrap(),
+                trades,
+                "{request} n={n} m={m}: the literal length"
+            );
+            by_selection.push(trades);
+        }
+        assert!(!by_selection[0].is_empty(), "{request}: trades");
         assert_eq!(
-            vm_trade_times_with_input(REQUESTED_COMPUTED_EMA, &data, n),
-            trades,
-            "n={n}: the module and the interpreter"
+            by_selection[0], by_selection[4],
+            "{request}: repeated selection"
         );
-        assert_eq!(twin_trades, trades, "n={n}: the request keeps length 5");
-        by_selection.push(trades);
+        assert_ne!(
+            by_selection[0], by_selection[2],
+            "{request}: follows the input"
+        );
     }
-    assert!(
-        by_selection[0].len() > 5,
-        "{} trades",
-        by_selection[0].len()
-    );
-    assert_eq!(by_selection[0], by_selection[4], "the repeated selection");
-    assert_ne!(
-        by_selection[0], by_selection[2],
-        "the chart EMA follows the input"
-    );
+}
+
+/// A selection that makes a requested length overflow, divide by zero or
+/// leave the legal range is an error in the module and the interpreter.
+#[test]
+fn a_requested_calculated_length_out_of_range_is_an_error() {
+    let data = feed(MIDNIGHT, 4 * 96);
+    for (request, n, m) in [
+        ("ta.sma(close, n - m * 3)", 3, 1),
+        ("ta.sma(close, n * m)", 4_611_686_018_427_387_904, 4),
+        ("ta.sma(close, n % m + 1)", 4, 0),
+        ("ta.ema(close, (n - 1) % m + 10)", i64::MIN + 1, -1),
+        ("ta.change(close, n + m)", 100_000, 1),
+    ] {
+        let source = requested_formula(request, "close");
+        let wasm = module(&source);
+        let input = request_with_params(&data, &format!("{{\"n\":{n},\"m\":{m}}}"));
+        match evaluate(&wasm, &input, None) {
+            Outcome::Error(_) => {}
+            other => panic!("{request} n={n} m={m}: {other:?}"),
+        }
+        let errors = vm_trade_times_with_inputs(&source, &data, &[(0, n), (1, m)])
+            .expect_err("the interpreter rejects the selection");
+        assert_eq!(
+            errors[0].kind,
+            pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+            "{request}"
+        );
+    }
 }

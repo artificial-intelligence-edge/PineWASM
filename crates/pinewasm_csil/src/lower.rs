@@ -761,30 +761,13 @@ impl crate::plot_table::PlotTableHost<pinewasm_hir::PlotInfo, CsilPlot> for Csil
 /// Assemble the program around the lowered `main` function: the header and
 /// the metadata tables copied from the MIR.
 fn assemble_program(mir: &MirBody, ctx: LowerCtx) -> CsilProgram {
-    CsilProgram {
-        header: CsilHeader {
-            runtime_abi_version: if ctx.code.iter().any(|i| {
-                matches!(
-                    i,
-                    CsilInstr::CallCollection {
-                        func: crate::CollectionFunc::InternalDistanceScan
-                            | crate::CollectionFunc::InternalDistanceScanEligible,
-                        ..
-                    }
-                )
-            }) {
-                crate::INDEXED_SCAN_ABI_VERSION
-            } else if mir.metadata.ta_input_bindings.is_empty() {
-                0
-            } else {
-                crate::TA_INPUT_ABI_VERSION
-            },
-            ..CsilHeader::default()
-        },
+    let mut program = CsilProgram {
+        header: CsilHeader::default(),
         constants: ctx.constants,
         series_slots: mir.metadata.series_slots.clone(),
         ta_states: mir.metadata.ta_states.clone(),
         ta_input_bindings: mir.metadata.ta_input_bindings.clone(),
+        ta_input_formulas: mir.metadata.ta_input_formulas.clone(),
         inputs: mir.metadata.inputs.clone(),
         object_types: mir.metadata.object_types.clone(),
         plots: crate::plot_table::plot_table(&CsilPlots, &mir.metadata.plots),
@@ -826,6 +809,78 @@ fn assemble_program(mir: &MirBody, ctx: LowerCtx) -> CsilProgram {
             drawing_caps: mir.metadata.drawing_caps,
             max_bars_back: mir.metadata.max_bars_back,
         },
+    };
+    finish_ta_input_tables(&mut program);
+    program
+}
+
+/// Drop calculated TA parameters that nothing reads, then declare the
+/// lowest runtime ABI the assembled program needs.
+fn finish_ta_input_tables(program: &mut CsilProgram) {
+    crate::ta_inputs::drop_unused_formula_targets(program);
+    program.header.runtime_abi_version = required_runtime_abi(program);
+}
+
+/// The lowest runtime ABI an assembled program needs: 3 for a calculated TA
+/// parameter (a formula row or a secondary-context `TaFormula`), 2 for an
+/// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
+/// includes everything the lower ones allow.
+pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
+    fn has_inline_formula(expr: &pinewasm_hir::HtfExpr) -> bool {
+        use pinewasm_hir::HtfExpr;
+        match expr {
+            HtfExpr::TaFormula { .. } => true,
+            HtfExpr::TaInput { source, .. }
+            | HtfExpr::Ta { source, .. }
+            | HtfExpr::History { source, .. }
+            | HtfExpr::HistoryInput { source, .. }
+            | HtfExpr::HistoryRealtime { source, .. }
+            | HtfExpr::Neg(source)
+            | HtfExpr::BoolResult(source) => has_inline_formula(source),
+            HtfExpr::Binary { lhs, rhs, .. } => has_inline_formula(lhs) || has_inline_formula(rhs),
+            HtfExpr::EnumSelect {
+                when_equal,
+                otherwise,
+                ..
+            } => {
+                has_inline_formula(when_equal)
+                    || otherwise
+                        .as_ref()
+                        .is_some_and(|otherwise| has_inline_formula(otherwise))
+            }
+            HtfExpr::Const(_)
+            | HtfExpr::Source(_)
+            | HtfExpr::InputSource { .. }
+            | HtfExpr::BarstateIslast
+            | HtfExpr::BarstateIsRealtime => false,
+        }
+    }
+    let code = || {
+        program
+            .functions
+            .iter()
+            .flat_map(|function| function.code.iter())
+    };
+    let inline_formula = code().any(|instr| {
+        matches!(instr, CsilInstr::ReadSecurityExpr { expr, .. } if has_inline_formula(expr))
+    });
+    if !program.ta_input_formulas.is_empty() || inline_formula {
+        crate::TA_INPUT_FORMULA_ABI_VERSION
+    } else if code().any(|instr| {
+        matches!(
+            instr,
+            CsilInstr::CallCollection {
+                func: crate::CollectionFunc::InternalDistanceScan
+                    | crate::CollectionFunc::InternalDistanceScanEligible,
+                ..
+            }
+        )
+    }) {
+        crate::INDEXED_SCAN_ABI_VERSION
+    } else if program.ta_input_bindings.is_empty() {
+        0
+    } else {
+        crate::TA_INPUT_ABI_VERSION
     }
 }
 
@@ -3777,18 +3832,12 @@ pub(crate) mod stackify_reference_tests {
         );
 
         let mut program = CsilProgram {
-            header: CsilHeader {
-                runtime_abi_version: if mir.metadata.ta_input_bindings.is_empty() {
-                    0
-                } else {
-                    crate::TA_INPUT_ABI_VERSION
-                },
-                ..CsilHeader::default()
-            },
+            header: CsilHeader::default(),
             constants: ctx.constants,
             series_slots: mir.metadata.series_slots.clone(),
             ta_states: mir.metadata.ta_states.clone(),
             ta_input_bindings: mir.metadata.ta_input_bindings.clone(),
+            ta_input_formulas: mir.metadata.ta_input_formulas.clone(),
             inputs: mir.metadata.inputs.clone(),
             object_types: mir.metadata.object_types.clone(),
             plots: mir
@@ -3840,6 +3889,7 @@ pub(crate) mod stackify_reference_tests {
                 max_bars_back: mir.metadata.max_bars_back,
             },
         };
+        super::finish_ta_input_tables(&mut program);
         if program.main().code != reference.code {
             let mut reference = reference;
             reference.version =

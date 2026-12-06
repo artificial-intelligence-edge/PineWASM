@@ -141,6 +141,7 @@ fn analyze_into(
             fills: analyzer.fills,
             ta_states: analyzer.ta_states,
             ta_input_bindings: analyzer.ta_input_bindings,
+            ta_input_formulas: analyzer.ta_input_formulas,
             inputs: analyzer.inputs,
             object_types: analyzer.object_types,
         },
@@ -165,6 +166,23 @@ struct PersistentFillEndpoint {
     param: &'static str,
     /// `plot` or `hline`.
     call: &'static str,
+}
+
+/// Where an input-bound TA parameter was written.
+#[derive(Debug, Clone, Copy)]
+struct TaInputSite {
+    span: Span,
+    func: &'static str,
+    param: &'static str,
+}
+
+/// A TA argument that a `request.*()` expression keeps at its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RequestDefaultLength {
+    span: Span,
+    func: &'static str,
+    param: &'static str,
+    value: i64,
 }
 
 struct Analyzer<'r> {
@@ -234,7 +252,15 @@ struct Analyzer<'r> {
     /// order; each successful site allocates the next `TaStateId`.
     ta_states: Vec<TaStateDecl>,
     ta_input_bindings: Vec<pinewasm_hir::TaInputBinding>,
+    /// Calculated integer TA parameters; each target also has a binding row.
+    ta_input_formulas: Vec<pinewasm_hir::TaInputFormula>,
+    /// Where each input-bound TA parameter was written, for a `W0010` when a
+    /// request for another symbol keeps its default.
+    ta_input_sites: HashMap<pinewasm_hir::TaInputTarget, TaInputSite>,
     ta_int_inputs: HashMap<SymbolId, (u32, bool)>,
+    /// Aliases and inlined parameters whose value is an integer formula over
+    /// inputs (`m = n + 1`). Cleared on reassignment like `ta_int_inputs`.
+    ta_int_formulas: HashMap<SymbolId, Vec<pinewasm_hir::TaFormulaOp>>,
     /// Baked `ta.*` float parameters forwarded through an inlined argument.
     ta_float_arguments: HashMap<SymbolId, f64>,
     /// `input.*` declaration sites, in syntactic order; each successful site
@@ -255,10 +281,17 @@ struct Analyzer<'r> {
     /// the length those inputs' defaults give. A `request.security` compound
     /// has no run-time lengths, so its secondary context keeps this value.
     input_default_ema_lengths: HashMap<SeriesSlot, i64>,
-    /// `ta.ema` length arguments that a `request.*()` expression lowered with
-    /// the length the input defaults give. Lowering can visit one site more
-    /// than once, so each is reported once (`W0010`) when analysis ends.
-    request_default_ema_lengths: std::cell::RefCell<Vec<(Span, i64)>>,
+    /// The formula over inputs of each run-time `ta.ema` length above, when
+    /// the length has one.
+    input_formula_ema_lengths: HashMap<SeriesSlot, Vec<pinewasm_hir::TaFormulaOp>>,
+    /// TA arguments that a `request.*()` expression lowered with the value
+    /// the input defaults give. Lowering can visit one site more than once,
+    /// so each is reported once (`W0010`) when analysis ends.
+    request_default_lengths: std::cell::RefCell<Vec<RequestDefaultLength>>,
+    /// Set only while the expression of a `request.security()` call for
+    /// another symbol is lowered. A host series for another symbol is
+    /// selected by a fixed key, so calculated TA lengths keep their defaults.
+    request_external_lowering: std::cell::Cell<bool>,
     /// Arguments that already carry a `W0010`. An inlined helper is analyzed
     /// once per call, and each call would repeat the same warning.
     input_default_warnings: HashSet<(Span, i64)>,
@@ -906,7 +939,10 @@ impl<'r> Analyzer<'r> {
             method_recv_counter: 0,
             ta_states: Vec::new(),
             ta_input_bindings: Vec::new(),
+            ta_input_formulas: Vec::new(),
+            ta_input_sites: HashMap::new(),
             ta_int_inputs: HashMap::new(),
+            ta_int_formulas: HashMap::new(),
             ta_float_arguments: HashMap::new(),
             inputs: Vec::new(),
             input_color_property_transparencies: HashMap::new(),
@@ -914,7 +950,9 @@ impl<'r> Analyzer<'r> {
             const_input_values: HashMap::new(),
             ints_from_input_defaults: HashSet::new(),
             input_default_ema_lengths: HashMap::new(),
-            request_default_ema_lengths: std::cell::RefCell::new(Vec::new()),
+            input_formula_ema_lengths: HashMap::new(),
+            request_default_lengths: std::cell::RefCell::new(Vec::new()),
+            request_external_lowering: std::cell::Cell::new(false),
             input_default_warnings: HashSet::new(),
             held_input_display_bits: HashMap::new(),
             default_display_masks: HashMap::new(),

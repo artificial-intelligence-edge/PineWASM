@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `fda1c0a8ddf4e35ccc429a799f40cb48aa4ff4149e2efd483d8ec82b37984bf6` |
-| `pinewasm_aot_runtime_broker.wasm` | `21d9255b27e7a0465dcfb2f5bb5f373d592d28e3c6246d9b54766f9b4f94d66e` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `629bfce563300d221a19df175449ef3011badcd7449379cf4f0b44b9db5c4f28` |
+| `pinewasm_aot_runtime_broker.wasm` | `4037e5ca28a0a9d47b6ccdb247a0af89ab1e9a490c3a5db6da453723af9d7f68` |
 | `pinewasm_aot_runtime_ta.wasm` | `ad7042309d0bce20783c7aacfc5eafd89ec351bec3a5f2a58db5cd616b62efc6` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -1061,7 +1061,15 @@ EMA smoother per ta slot, and one scratch lane per ta slot and per history
 slot holding that slot's value per bucket. It mirrors the interpreter's
 `eval_htf` node for node for `ta.ema`, `ta.sma`, `ta.change`, history reads,
 arithmetic and comparisons, including `na` propagation, a non-finite result
-reading as `na`, and input-bound lengths read from the input table. An
+reading as `na`, and input-bound lengths read from the input table. A length
+calculated from int inputs is word 7: its header names the function and ta
+slot and the byte length of an inline postfix formula (input, constant,
+negate, add, subtract, multiply, remainder) that the runtime evaluates with
+checked `i64` arithmetic over the input table; overflow, a zero divisor,
+`i64::MIN % -1` or a length outside 1..=100000 stops the run with status 14.
+On the chart a calculated length is evaluated once in the run prelude with
+the same checked arithmetic, and status 12 rejects an invalid selection
+before any bar runs. An
 `input.source` inside the expression reads its declared default, as everywhere
 in standalone WebAssembly.
 

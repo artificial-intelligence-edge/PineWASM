@@ -14173,3 +14173,139 @@ fn timeframe_change_with_a_const_timeframe_compiles_as_the_literal() {
         }
     }
 }
+
+/// Lengths calculated from int inputs (`a * c + b`, `(a - 30) % 7 + 8`)
+/// evaluate natively at every chart site that reads a run-constant length:
+/// `ta.sma` (`WindowMean`), `ta.rsi` (`CallTa`) and `ta.change`
+/// (`ReadUserSlot`). The run prelude checks the formula; the native module
+/// equals the interpreter wherever the selection is valid, and both reject
+/// the same selections.
+#[test]
+fn calculated_ta_lengths_match_native_wasm() {
+    const SITES: [&str; 3] = [
+        "ta.sma(close, LEN)",
+        "ta.rsi(close, LEN)",
+        "ta.change(close, LEN)",
+    ];
+    let data = synthetic_data(96);
+    let options = |values: &[(u32, i64)]| RunOptions {
+        inputs: values
+            .iter()
+            .map(|(input, value)| (*input, InputValue::Int(*value)))
+            .collect(),
+        ..RunOptions::default()
+    };
+    // (formula, defaults of a, b and c, valid selections, invalid selections)
+    let wrapped = 3_037_000_500_i64;
+    let large = 4_000_000_000_000_000_000_i64;
+    type Selections = Vec<Vec<(u32, i64)>>;
+    let rows: Vec<(&str, [i64; 3], Selections, Selections)> = vec![
+        (
+            "a * c + b",
+            [10, 3, 1],
+            // A zero multiplier is a valid product.
+            vec![vec![], vec![(2, 0)], vec![(0, 20)], vec![(1, 7)]],
+            vec![vec![(2, -1)]],
+        ),
+        (
+            "a * b - c",
+            [4, 3, 2],
+            vec![vec![
+                (0, 3_037_000_499),
+                (1, 3_037_000_499),
+                (2, 3_037_000_499 * 3_037_000_499 - 10),
+            ]],
+            // `a * b` overflows, but the wrapped result minus `c` would be
+            // 10: the prelude rejects the run before any body site.
+            vec![vec![
+                (0, wrapped),
+                (1, wrapped),
+                (2, wrapped.wrapping_mul(wrapped) - 10),
+            ]],
+        ),
+        (
+            "(a - 30) % 7 + 8",
+            [10, 0, 0],
+            (0..=40).map(|a| vec![(0, a)]).collect(),
+            vec![],
+        ),
+        (
+            "-(a) + b",
+            [10, 25, 0],
+            vec![vec![(0, large), (1, large + 12)]],
+            vec![vec![(0, large), (1, 0)]],
+        ),
+        (
+            "(a - b) * c",
+            [12, 2, 1],
+            vec![vec![(2, 2)]],
+            vec![vec![(0, i64::MIN + 1), (1, 1), (2, -1)]],
+        ),
+        (
+            "c * (a - b)",
+            [12, 2, 1],
+            vec![],
+            vec![vec![(0, i64::MIN + 1), (1, 1), (2, -1)]],
+        ),
+        (
+            "a % c + b",
+            [10, 3, 4],
+            vec![vec![(2, -4)], vec![(0, -9)]],
+            vec![vec![(2, 0)]],
+        ),
+        (
+            // Without the explicit guard Wasm's `i64.rem_s` gives
+            // `MIN % -1 == 0`, a valid length of 10.
+            "(a - b) % c + 10",
+            [12, 2, 3],
+            vec![],
+            vec![vec![(0, i64::MIN + 1), (1, 1), (2, -1)]],
+        ),
+        (
+            "-(a - b) + c",
+            [2, 12, 0],
+            vec![],
+            vec![vec![(0, i64::MIN + 1), (1, 1)]],
+        ),
+    ];
+    for (formula, [a, b, c], valid, invalid) in rows {
+        for site in SITES {
+            let source = format!(
+                "indicator(\"calculated\")\na = input.int({a})\nb = input.int({b})\nc = input.int({c})\nplot({})\n",
+                site.replace("LEN", formula)
+            );
+            let program = compile_csil(&source);
+            assert_eq!(program.ta_input_formulas.len(), 1, "{source}");
+            let aot = compile_program_to_wasm(&program).expect("compiles to Wasm");
+            assert!(!aot.layout.imports_interpreter, "{source}: native");
+            for selection in std::iter::once(Vec::new()).chain(valid.iter().cloned()) {
+                let context = format!("{site} {formula} {selection:?}");
+                let options = options(&selection);
+                let vm = run(&program, &data, &options);
+                assert!(vm.errors.is_empty(), "{context}: {:?}", vm.errors);
+                let actual = run_aot(&aot, &program, &data, &options);
+                assert_eq!(actual.status, status::OK, "{context}");
+                assert_outcomes_match(&vm, &actual, data.bars(), &context);
+            }
+            for selection in &invalid {
+                let context = format!("{site} {formula} {selection:?}");
+                let options = options(selection);
+                let actual = run_aot(&aot, &program, &data, &options);
+                assert_eq!(actual.status, status::INVALID_TA_LENGTH, "{context}");
+                assert!(
+                    actual
+                        .plots
+                        .iter()
+                        .all(|lane| lane.iter().all(|v| v.is_nan() || *v == 0.0)),
+                    "{context}: no bar ran"
+                );
+                let vm = run(&program, &data, &options);
+                assert_eq!(
+                    vm.errors.first().map(|error| error.kind),
+                    Some(pinewasm_vm::RuntimeErrorKind::InvalidTaLength),
+                    "{context}"
+                );
+            }
+        }
+    }
+}

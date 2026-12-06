@@ -1,7 +1,7 @@
 //! Run-constant TA input bindings shared by the interpreter and AOT emitter.
 
 use crate::{CsilProgram, InputValue, MAX_WINDOW_LENGTH};
-use pinewasm_hir::{InputDecl, TaInputBinding, TaInputTarget, TaParamRule};
+use pinewasm_hir::{HtfExpr, InputDecl, TaFormulaOp, TaInputBinding, TaInputTarget, TaParamRule};
 
 impl CsilProgram {
     /// The engine rule for a TA input's declaration parameter. Slot-backed
@@ -61,6 +61,44 @@ impl CsilProgram {
         resolve_ta_int(value, binding.negated, self.ta_input_bounds(binding))
     }
 
+    /// Resolve one binding for a run: through its formula row when the
+    /// parameter is calculated from inputs, otherwise through
+    /// [`Self::resolve_ta_input`]. Each formula input uses the same
+    /// wrong-kind fallback as a direct binding; the result must lie inside
+    /// the target's engine bounds. `None` rejects the run.
+    pub fn resolve_ta_binding(
+        &self,
+        binding: &TaInputBinding,
+        mut value: impl FnMut(u32) -> Option<InputValue>,
+    ) -> Option<i64> {
+        match self.ta_input_formula(binding.target) {
+            Some(ops) => {
+                let resolved = pinewasm_hir::eval_ta_formula(ops, |input| {
+                    let default = ta_declared_default(&self.inputs, input)?;
+                    ta_selected_integer(default, value(input).as_ref())
+                })?;
+                resolve_ta_int(resolved, false, self.ta_input_bounds(binding))
+            }
+            None => self.resolve_ta_input(binding, value(binding.input).as_ref()),
+        }
+    }
+
+    /// The formula row of a calculated TA parameter.
+    pub fn ta_input_formula(&self, target: TaInputTarget) -> Option<&[TaFormulaOp]> {
+        self.ta_input_formulas
+            .iter()
+            .find(|formula| formula.target == target)
+            .map(|formula| formula.ops.as_slice())
+    }
+
+    /// Every input a binding's value depends on, in order of first use.
+    pub fn ta_binding_inputs(&self, binding: &TaInputBinding) -> Vec<u32> {
+        match self.ta_input_formula(binding.target) {
+            Some(ops) => pinewasm_hir::ta_formula_inputs(ops),
+            None => vec![binding.input],
+        }
+    }
+
     /// Specialize one clone in a single bytecode pass. Call only after program
     /// validation and input range checks; window bindings address hidden slots.
     pub fn set_ta_inputs(&mut self, values: &std::collections::HashMap<TaInputTarget, i64>) {
@@ -71,6 +109,164 @@ impl CsilProgram {
         }
         crate::history_binding_walk::specialize_functions(&mut self.functions, values);
     }
+}
+
+/// Whether a secondary-context tree has a `TaInput`/`TaFormula` for `target`.
+fn htf_tree_reads(expr: &HtfExpr, target: TaInputTarget) -> bool {
+    match expr {
+        HtfExpr::TaInput {
+            binding_target,
+            source,
+            ..
+        } => *binding_target == target || htf_tree_reads(source, target),
+        HtfExpr::TaFormula {
+            binding_target,
+            source,
+            ..
+        } => *binding_target == Some(target) || htf_tree_reads(source, target),
+        HtfExpr::Ta { source, .. }
+        | HtfExpr::History { source, .. }
+        | HtfExpr::HistoryInput { source, .. }
+        | HtfExpr::HistoryRealtime { source, .. }
+        | HtfExpr::Neg(source)
+        | HtfExpr::BoolResult(source) => htf_tree_reads(source, target),
+        HtfExpr::Binary { lhs, rhs, .. } => {
+            htf_tree_reads(lhs, target) || htf_tree_reads(rhs, target)
+        }
+        HtfExpr::EnumSelect {
+            when_equal,
+            otherwise,
+            ..
+        } => {
+            htf_tree_reads(when_equal, target)
+                || otherwise
+                    .as_ref()
+                    .is_some_and(|otherwise| htf_tree_reads(otherwise, target))
+        }
+        HtfExpr::Const(_)
+        | HtfExpr::Source(_)
+        | HtfExpr::InputSource { .. }
+        | HtfExpr::BarstateIslast
+        | HtfExpr::BarstateIsRealtime => false,
+    }
+}
+
+/// Whether `functions[].code` reads `target`, through a chart instruction or
+/// a secondary-context `TaInput`/`TaFormula`. `budget_reference.code` is
+/// deliberately not scanned: a use that survives only there was removed by
+/// the optimization passes and never runs in a normal bar.
+pub(crate) fn ta_target_is_used(program: &CsilProgram, target: TaInputTarget) -> bool {
+    let mut f = 0;
+    while f < program.functions.len() {
+        let code = &program.functions[f].code;
+        let mut i = 0;
+        while i < code.len() {
+            let instr = &code[i];
+            if crate::history_binding_walk::ta_target_read(instr)
+                .is_some_and(|read| read.reads(target))
+            {
+                return true;
+            }
+            if let crate::CsilInstr::ReadSecurityExpr { expr, .. } = instr {
+                if htf_tree_reads(expr, target) {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        f += 1;
+    }
+    false
+}
+
+/// Drop the formula rows, and their binding rows, of calculated TA
+/// parameters that nothing in the assembled program reads. Such a row only
+/// exists when every site that reached it was lowered for a request on
+/// another symbol, which keeps the default. Direct bindings are never
+/// dropped. Run before the program's runtime ABI is chosen.
+pub(crate) fn drop_unused_formula_targets(program: &mut CsilProgram) {
+    drop_unused_formula_targets_with(program, ta_target_is_used);
+}
+
+/// [`drop_unused_formula_targets`] with an injectable use scan, so a test
+/// can show that the post-drop check catches a scan that misses a use.
+pub(crate) fn drop_unused_formula_targets_with(
+    program: &mut CsilProgram,
+    is_used: impl Fn(&CsilProgram, TaInputTarget) -> bool,
+) {
+    if program.ta_input_formulas.is_empty() {
+        return;
+    }
+    let before: Vec<(TaInputTarget, bool)> = program
+        .ta_input_bindings
+        .iter()
+        .map(|binding| {
+            (
+                binding.target,
+                program.ta_input_formula(binding.target).is_some(),
+            )
+        })
+        .collect();
+    let unused: Vec<TaInputTarget> = program
+        .ta_input_formulas
+        .iter()
+        .map(|formula| formula.target)
+        .filter(|target| !is_used(program, *target))
+        .collect();
+    program
+        .ta_input_formulas
+        .retain(|formula| !unused.contains(&formula.target));
+    program
+        .ta_input_bindings
+        .retain(|binding| !unused.contains(&binding.target));
+    debug_assert!(
+        formula_drop_kept_every_read(&before, program),
+        "the unused TA formula drop removed a row whose target is still read"
+    );
+}
+
+/// Independent check of the drop: every target that had a binding row
+/// before the drop and is still read by `functions[].code` (an instruction
+/// or a secondary-context tree) keeps its binding row, and its formula row
+/// if it had one. Iterates instructions and looks rows up, the opposite
+/// direction of the drop.
+pub(crate) fn formula_drop_kept_every_read(
+    before: &[(TaInputTarget, bool)],
+    program: &CsilProgram,
+) -> bool {
+    let has_rows = |target: TaInputTarget, had_formula: bool| {
+        program
+            .ta_input_bindings
+            .iter()
+            .any(|binding| binding.target == target)
+            && (!had_formula || program.ta_input_formula(target).is_some())
+    };
+    let mut f = 0;
+    while f < program.functions.len() {
+        let code = &program.functions[f].code;
+        let mut i = 0;
+        while i < code.len() {
+            let read = crate::history_binding_walk::ta_target_read(&code[i]);
+            let mut t = 0;
+            while t < before.len() {
+                let (target, had_formula) = before[t];
+                let read_here = read.is_some_and(|read| read.reads(target))
+                    || match &code[i] {
+                        crate::CsilInstr::ReadSecurityExpr { expr, .. } => {
+                            htf_tree_reads(expr, target)
+                        }
+                        _ => false,
+                    };
+                if read_here && !has_rows(target, had_formula) {
+                    return false;
+                }
+                t += 1;
+            }
+            i += 1;
+        }
+        f += 1;
+    }
+    true
 }
 
 /// Selected numeric payload, before the caller's integer-to-float conversion.

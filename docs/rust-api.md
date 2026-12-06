@@ -162,7 +162,9 @@ reexport StrategyReportTradeHighlight = pinewasm_broker::StrategyReportTradeHigh
 reexport StrategyRunOverrides = pinewasm_vm::StrategyRunOverrides
 reexport StrategyTrade = pinewasm_broker::StrategyTrade
 reexport SymInfo = pinewasm_vm::SymInfo
+reexport TaFormulaOp = pinewasm_hir::builtins::TaFormulaOp
 reexport TaInputBinding = pinewasm_hir::builtins::TaInputBinding
+reexport TaInputFormula = pinewasm_hir::builtins::TaInputFormula
 reexport TaInputTarget = pinewasm_hir::builtins::TaInputTarget
 reexport TableCellDto = pinewasm_vm::TableCellDto
 reexport Tick = pinewasm_vm::Tick
@@ -416,6 +418,7 @@ field Program::object_types
 field Program::plots
 field Program::series_slots
 field Program::ta_input_bindings
+field Program::ta_input_formulas
 field Program::ta_states
 field Program::visuals
 field RealtimeSim::ticks
@@ -630,6 +633,8 @@ field SymInfo::volumetype
 field TaInputBinding::input
 field TaInputBinding::negated
 field TaInputBinding::target
+field TaInputFormula::ops
+field TaInputFormula::target
 field TaInputTarget::Change.slot
 field TaInputTarget::Sma.slot
 field TaInputTarget::State.param
@@ -737,9 +742,12 @@ method Program::history_depth
 method Program::history_depth_with_ta_inputs
 method Program::history_ring
 method Program::main
+method Program::resolve_ta_binding
 method Program::resolve_ta_input
 method Program::set_ta_inputs
+method Program::ta_binding_inputs
 method Program::ta_input_bounds
+method Program::ta_input_formula
 method Program::to_json
 method Span::dummy
 method Span::is_empty
@@ -1062,6 +1070,13 @@ variant RuntimeErrorKind::UserError
 variant RuntimeErrorKind::VmMemoryLimitExceeded
 variant Severity::Error
 variant Severity::Warning
+variant TaFormulaOp::Add
+variant TaFormulaOp::Const
+variant TaFormulaOp::Input
+variant TaFormulaOp::Mul
+variant TaFormulaOp::Neg
+variant TaFormulaOp::Rem
+variant TaFormulaOp::Sub
 variant TaInputTarget::Change
 variant TaInputTarget::Sma
 variant TaInputTarget::State
@@ -1090,9 +1105,10 @@ Rustdoc is not treated as an API boundary. A direct type alias is instead pinned
 to its complete generic declaration and target type. Members of that underlying
 type are not separately presented as first-party facade members.
 
-`Program` is the one representation-public exception. Its `inputs` and
-`ta_input_bindings` fields are supported for read-only host inspection through
-the facade's `InputDecl` and `TaInputBinding` types. The other currently public
+`Program` is the one representation-public exception. Its `inputs`,
+`ta_input_bindings` and `ta_input_formulas` fields are supported for read-only
+host inspection through the facade's `InputDecl`, `TaInputBinding` and
+`TaInputFormula` types. The other currently public
 CSIL representation fields and `main` accessor remain in the exact member
 manifest so any visibility change requires review, but they are provisional
 visibility debt, not a supported construction, mutation, or nested-type import

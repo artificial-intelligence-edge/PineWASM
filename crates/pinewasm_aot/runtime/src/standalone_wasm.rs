@@ -2120,7 +2120,28 @@ mod expr_op {
     pub const TA: u8 = 5;
     /// `a` = function, `b` = ta slot, `c` = index of the `input.int` length.
     pub const TA_INPUT: u8 = 6;
+    /// `a` = function, `b` = ta slot, `c` = byte length of the length
+    /// formula that follows inline (a multiple of 8). Formula words are
+    /// `[op, 0, 0: u16, c: u32]`: op 0 reads `input.int` `c`, op 1 is a
+    /// constant held in the next 8-byte little-endian `i64`, ops 2..=6 are
+    /// negate, add, subtract, multiply and remainder over the formula's own
+    /// postfix stack.
+    pub const TA_FORMULA: u8 = 7;
 }
+
+/// Formula operation codes inside a `TA_FORMULA` word.
+mod formula_op {
+    pub const INPUT: u8 = 0;
+    pub const CONST: u8 = 1;
+    pub const NEG: u8 = 2;
+    pub const ADD: u8 = 3;
+    pub const SUB: u8 = 4;
+    pub const MUL: u8 = 5;
+    pub const REM: u8 = 6;
+}
+
+/// Most operations one length formula may hold; also bounds its stack.
+const EXPR_MAX_FORMULA_OPS: usize = 32;
 
 const EXPR_TA_EMA: u8 = 0;
 const EXPR_TA_SMA: u8 = 1;
@@ -2161,15 +2182,75 @@ fn expr_instr(code: &[u8], pos: usize) -> Option<ExprInstr> {
     Some(ExprInstr { op, a, b, c })
 }
 
-/// A `ta.*` length, from the instruction or from its `input.int` cell, or
-/// `None` outside 1..=100000 (an invalid length).
-fn expr_ta_length(instr: &ExprInstr) -> Option<u32> {
-    let length = if instr.op == expr_op::TA_INPUT {
-        load_i64(INPUT_TABLE_BASE + instr.c * 8)
-    } else {
-        i64::from(instr.c)
+/// A `ta.*` length, from the instruction, from its `input.int` cell, or from
+/// the inline formula at `formula_at`, or `None` outside 1..=100000 (an
+/// invalid length) or when the formula is malformed or overflows.
+fn expr_ta_length(instr: &ExprInstr, code: &[u8], formula_at: usize) -> Option<u32> {
+    let length = match instr.op {
+        expr_op::TA_INPUT => load_i64(INPUT_TABLE_BASE + instr.c * 8),
+        expr_op::TA_FORMULA => {
+            let end = formula_at.checked_add(instr.c as usize)?;
+            expr_formula(code.get(formula_at..end)?)?
+        }
+        _ => i64::from(instr.c),
     };
     (1..=100_000).contains(&length).then_some(length as u32)
+}
+
+/// Evaluate an inline length formula over the `input.int` cells with checked
+/// `i64` arithmetic. Overflow, a zero divisor, `i64::MIN % -1`, more than
+/// [`EXPR_MAX_FORMULA_OPS`] operations or a malformed stack give `None`.
+fn expr_formula(code: &[u8]) -> Option<i64> {
+    let mut stack = [0i64; EXPR_MAX_FORMULA_OPS];
+    let mut depth = 0usize;
+    let mut ops = 0usize;
+    let mut pos = 0usize;
+    while pos < code.len() {
+        let instr = expr_instr(code, pos)?;
+        pos += 8;
+        ops += 1;
+        if ops > EXPR_MAX_FORMULA_OPS {
+            return None;
+        }
+        match instr.op {
+            formula_op::INPUT | formula_op::CONST => {
+                let value = if instr.op == formula_op::INPUT {
+                    load_i64(INPUT_TABLE_BASE.checked_add(instr.c.checked_mul(8)?)?)
+                } else {
+                    let bytes = code.get(pos..pos + 8)?;
+                    pos += 8;
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(bytes);
+                    i64::from_le_bytes(raw)
+                };
+                *stack.get_mut(depth)? = value;
+                depth += 1;
+            }
+            formula_op::NEG => {
+                let top = stack.get_mut(depth.checked_sub(1)?)?;
+                *top = top.checked_neg()?;
+            }
+            formula_op::ADD | formula_op::SUB | formula_op::MUL | formula_op::REM => {
+                depth = depth.checked_sub(1)?;
+                let rhs = *stack.get(depth)?;
+                let lhs = stack.get_mut(depth.checked_sub(1)?)?;
+                *lhs = match instr.op {
+                    formula_op::ADD => lhs.checked_add(rhs)?,
+                    formula_op::SUB => lhs.checked_sub(rhs)?,
+                    formula_op::MUL => lhs.checked_mul(rhs)?,
+                    // Guard MIN % -1 explicitly, as the compiler's evaluator does.
+                    _ => {
+                        if *lhs == i64::MIN && rhs == -1 {
+                            return None;
+                        }
+                        lhs.checked_rem(rhs)?
+                    }
+                };
+            }
+            _ => return None,
+        }
+    }
+    (depth == 1).then_some(stack[0])
 }
 
 /// Validate an expression program's lengths and total its work:
@@ -2187,10 +2268,15 @@ fn expr_work(code: &[u8]) -> Result<(u64, u64), SecurityError> {
         work = work.saturating_add(1);
         match instr.op {
             expr_op::CONST => pos += 8,
-            expr_op::TA | expr_op::TA_INPUT => {
-                let length = expr_ta_length(&instr)
+            expr_op::TA | expr_op::TA_INPUT | expr_op::TA_FORMULA => {
+                let length = expr_ta_length(&instr, code, pos)
                     .ok_or(SecurityError::Status(status::SECURITY_LENGTH_OUT_OF_RANGE))?;
                 work = work.saturating_add(u64::from(length));
+                if instr.op == expr_op::TA_FORMULA {
+                    pos = pos
+                        .checked_add(instr.c as usize)
+                        .ok_or(SecurityError::Malformed)?;
+                }
             }
             _ => {}
         }
@@ -2250,11 +2336,14 @@ fn eval_security_expr(
                     None => f64::NAN,
                 }
             }
-            expr_op::TA | expr_op::TA_INPUT => {
+            expr_op::TA | expr_op::TA_INPUT | expr_op::TA_FORMULA => {
                 depth = depth.checked_sub(1).ok_or_else(malformed)?;
                 let source = stack.get(depth).copied().unwrap_or(f64::NAN);
                 // `expr_work` validated every length before the first bucket.
-                let length = expr_ta_length(&instr).ok_or_else(malformed)?;
+                let length = expr_ta_length(&instr, code, pos).ok_or_else(malformed)?;
+                if instr.op == expr_op::TA_FORMULA {
+                    pos = pos.checked_add(instr.c as usize).ok_or_else(malformed)?;
+                }
                 if instr.a == EXPR_TA_EMA {
                     let ema = emas.get_mut(instr.b as usize).ok_or_else(malformed)?;
                     expr_ema(ema, source, length)
@@ -3062,6 +3151,98 @@ mod tests {
     /// The broker allocator's blocks: powers of two from 8 bytes through the
     /// largest class, so a freed block always fits a later request of its
     /// class; anything aligned past 8 or larger keeps its exact size.
+    /// One formula word, plus the inline constant of a `CONST` word.
+    fn formula_word(out: &mut Vec<u8>, op: u8, constant: Option<i64>) {
+        out.extend_from_slice(&[op, 0, 0, 0, 0, 0, 0, 0]);
+        if let Some(value) = constant {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    /// A `TA_FORMULA` header word for `ta.sma` followed by `formula`.
+    fn formula_program(formula: &[u8]) -> Vec<u8> {
+        let mut code = Vec::new();
+        // The source: `close`.
+        code.extend_from_slice(&[expr_op::SOURCE, 3, 0, 0, 0, 0, 0, 0]);
+        code.push(expr_op::TA_FORMULA);
+        code.push(EXPR_TA_SMA);
+        code.extend_from_slice(&[0, 0]);
+        code.extend_from_slice(&(formula.len() as u32).to_le_bytes());
+        code.extend_from_slice(formula);
+        code
+    }
+
+    #[test]
+    fn length_formulas_are_checked() {
+        use formula_op::*;
+        let constants = |values: &[i64], op: u8| {
+            let mut out = Vec::new();
+            for value in values {
+                formula_word(&mut out, CONST, Some(*value));
+            }
+            formula_word(&mut out, op, None);
+            out
+        };
+        assert_eq!(expr_formula(&constants(&[3, 4], MUL)), Some(12));
+        assert_eq!(expr_formula(&constants(&[-7, 3], REM)), Some(-1));
+        assert_eq!(expr_formula(&constants(&[i64::MIN, 1], REM)), Some(0));
+        // `i64::MIN % -1` is rejected explicitly, like the compiler's
+        // evaluator.
+        assert_eq!(expr_formula(&constants(&[i64::MIN, -1], REM)), None);
+        assert_eq!(expr_formula(&constants(&[7, 0], REM)), None);
+        assert_eq!(expr_formula(&constants(&[i64::MIN, -1], MUL)), None);
+        assert_eq!(expr_formula(&constants(&[-1, i64::MIN], MUL)), None);
+        assert_eq!(expr_formula(&constants(&[i64::MAX, 1], ADD)), None);
+        assert_eq!(expr_formula(&constants(&[i64::MIN, 1], SUB)), None);
+        assert_eq!(expr_formula(&constants(&[i64::MIN], NEG)), None);
+        // A malformed stack, an unknown op or a truncated constant.
+        assert_eq!(expr_formula(&constants(&[1], ADD)), None);
+        assert_eq!(expr_formula(&constants(&[1, 2], 9)), None);
+        let truncated = constants(&[5], NEG);
+        assert_eq!(expr_formula(&truncated[..12]), None);
+        // At most 32 operations.
+        let mut long = Vec::new();
+        formula_word(&mut long, CONST, Some(1));
+        for _ in 0..15 {
+            formula_word(&mut long, CONST, Some(1));
+            formula_word(&mut long, ADD, None);
+        }
+        assert_eq!(expr_formula(&long), Some(16));
+        formula_word(&mut long, NEG, None);
+        formula_word(&mut long, NEG, None);
+        assert_eq!(expr_formula(&long), None);
+    }
+
+    #[test]
+    fn a_length_formula_word_is_validated_before_the_first_bucket() {
+        let mut formula = Vec::new();
+        formula_word(&mut formula, formula_op::CONST, Some(4));
+        formula_word(&mut formula, formula_op::CONST, Some(3));
+        formula_word(&mut formula, formula_op::MUL, None);
+        let Ok((nodes, _)) = expr_work(&formula_program(&formula)) else {
+            panic!("a valid length");
+        };
+        assert_eq!(nodes, 2);
+        let mut overflow = Vec::new();
+        formula_word(&mut overflow, formula_op::CONST, Some(i64::MIN));
+        formula_word(&mut overflow, formula_op::CONST, Some(-1));
+        formula_word(&mut overflow, formula_op::REM, None);
+        assert!(matches!(
+            expr_work(&formula_program(&overflow)),
+            Err(SecurityError::Status(status::SECURITY_LENGTH_OUT_OF_RANGE))
+        ));
+        let mut zero = Vec::new();
+        formula_word(&mut zero, formula_op::CONST, Some(0));
+        assert!(matches!(
+            expr_work(&formula_program(&zero)),
+            Err(SecurityError::Status(status::SECURITY_LENGTH_OUT_OF_RANGE))
+        ));
+        // A header whose formula runs past the end of the code.
+        let mut code = formula_program(&formula);
+        code.truncate(code.len() - 8);
+        assert!(expr_work(&code).is_err());
+    }
+
     #[test]
     fn broker_size_classes_round_up_to_powers_of_two() {
         assert_eq!(size_class(0, 8), Some((0, 8)));

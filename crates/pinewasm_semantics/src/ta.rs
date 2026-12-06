@@ -6,8 +6,17 @@ use crate::registry::TA_LENGTH_RANGE;
 use crate::*;
 
 enum TaLengthArg {
-    Fixed(u32, Option<(u32, bool)>),
+    Fixed(u32, Option<TaParamInput>),
     Dynamic(HirExpr),
+}
+
+/// How a run-constant integer TA parameter follows the selected inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaParamInput {
+    /// One input, optionally negated.
+    Direct(u32, bool),
+    /// An integer formula over inputs.
+    Formula(Vec<pinewasm_hir::TaFormulaOp>),
 }
 
 impl<'r> Analyzer<'r> {
@@ -71,22 +80,65 @@ impl<'r> Analyzer<'r> {
         );
     }
 
-    /// Report each `ta.ema` length that a `request.*()` expression keeps at
-    /// the value the input defaults give (`W0010`).
+    /// Report each TA argument that a `request.*()` expression keeps at the
+    /// value the input defaults give (`W0010`).
     pub(crate) fn report_request_default_lengths(&mut self) {
-        let mut sites = std::mem::take(&mut *self.request_default_ema_lengths.borrow_mut());
-        sites.sort_by_key(|(span, value)| (span.source, span.start, span.end, *value));
+        let mut sites = std::mem::take(&mut *self.request_default_lengths.borrow_mut());
+        sites.sort_by_key(|site| (site.span.source, site.span.start, site.span.end, site.value));
         sites.dedup();
-        for (span, value) in sites {
+        for site in sites {
             self.warning(
                 codes::W0010,
                 format!(
-                    "`ta.ema` argument `length` is calculated from an input, so inside a `request.*()` call it keeps the value the input defaults give ({value})"
+                    "`{}` argument `{}` is calculated from an input, so inside this `request.*()` call it keeps the value the input defaults give ({})",
+                    site.func, site.param, site.value
                 ),
-                span,
-                "outside the request this length follows the selected input",
+                site.span,
+                "a request for another symbol reads a host series chosen before the run, so a selected input value does not change this argument there",
             );
         }
+    }
+
+    /// Record how a TA parameter follows the selected inputs: a binding row,
+    /// plus a formula row for a calculated value.
+    pub(crate) fn push_ta_param_input(
+        &mut self,
+        param_input: TaParamInput,
+        target: pinewasm_hir::TaInputTarget,
+        span: Span,
+        func: &'static str,
+        param: &'static str,
+    ) {
+        let (input, negated) = match &param_input {
+            TaParamInput::Direct(input, negated) => (*input, *negated),
+            TaParamInput::Formula(ops) => (
+                pinewasm_hir::ta_formula_first_input(ops)
+                    .expect("a TA formula reads at least one input"),
+                false,
+            ),
+        };
+        self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
+            input,
+            negated,
+            target,
+        });
+        if let TaParamInput::Formula(ops) = param_input {
+            self.ta_input_formulas
+                .push(pinewasm_hir::TaInputFormula { target, ops });
+        }
+        self.ta_input_sites
+            .insert(target, crate::TaInputSite { span, func, param });
+    }
+
+    /// The formula row for a TA target, if its parameter is calculated.
+    pub(crate) fn ta_input_formula(
+        &self,
+        target: pinewasm_hir::TaInputTarget,
+    ) -> Option<&[pinewasm_hir::TaFormulaOp]> {
+        self.ta_input_formulas
+            .iter()
+            .find(|formula| formula.target == target)
+            .map(|formula| formula.ops.as_slice())
     }
 
     pub(crate) fn selected_ta_int_input(&self, expr: &HirExpr) -> Option<u32> {
@@ -215,19 +267,26 @@ impl<'r> Analyzer<'r> {
         );
 
         let slot = self.allocate_synthetic_slot(Type::Float, span);
-        if let TaLengthArg::Fixed(_, direct_input) = &length {
-            if let Some((input, negated)) =
-                (*direct_input).or_else(|| args.get(1).and_then(|arg| self.ast_ta_input(arg)))
-            {
-                self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
-                    input,
-                    negated,
-                    target: match ta {
-                        TaFunc::Sma => pinewasm_hir::TaInputTarget::Sma { slot: slot.0 },
-                        TaFunc::Change => pinewasm_hir::TaInputTarget::Change { slot: slot.0 },
-                        _ => unreachable!("slot-based TA function"),
-                    },
-                });
+        if let TaLengthArg::Fixed(_, param_input) = &length {
+            let param_input = param_input.clone().or_else(|| {
+                args.get(1)
+                    .and_then(|arg| self.ast_ta_input(arg))
+                    .map(|(input, negated)| TaParamInput::Direct(input, negated))
+            });
+            if let Some(param_input) = param_input {
+                let target = match ta {
+                    TaFunc::Sma => pinewasm_hir::TaInputTarget::Sma { slot: slot.0 },
+                    TaFunc::Change => pinewasm_hir::TaInputTarget::Change { slot: slot.0 },
+                    _ => unreachable!("slot-based TA function"),
+                };
+                let arg_span = args.get(1).map_or(span, ast::Expr::span);
+                self.push_ta_param_input(
+                    param_input,
+                    target,
+                    arg_span,
+                    func.name,
+                    length_param.name,
+                );
             }
         }
         HirExpr {
@@ -363,6 +422,18 @@ impl<'r> Analyzer<'r> {
                         if self.ast_ta_input(arg).is_none()
                             && matches!(self.ast_known_int(other), Some((_, true)))
                         {
+                            // A value calculated from inputs follows them
+                            // through a formula; without one it keeps the
+                            // value the defaults give.
+                            let formula = (hir.qualifier <= Qualifier::Simple)
+                                .then(|| self.default_derived_formula(arg, value))
+                                .flatten();
+                            if let Some(ops) = formula {
+                                return Some(TaLengthArg::Fixed(
+                                    value as u32,
+                                    Some(TaParamInput::Formula(ops)),
+                                ));
+                            }
                             self.warn_fixed_at_input_default(
                                 func.name,
                                 param.name,
@@ -400,7 +471,10 @@ impl<'r> Analyzer<'r> {
                                 "length is too large",
                             )
                         } else {
-                            Some(TaLengthArg::Fixed(value as u32, Some((input, negated))))
+                            Some(TaLengthArg::Fixed(
+                                value as u32,
+                                Some(TaParamInput::Direct(input, negated)),
+                            ))
                         };
                     }
                 }
@@ -896,6 +970,9 @@ impl<'r> Analyzer<'r> {
         let slot = self.allocate_synthetic_slot(Type::Float, span);
         if let Some((default_length, true)) = self.ast_known_int(&args[1]) {
             self.input_default_ema_lengths.insert(slot, default_length);
+            if let Some(ops) = self.default_derived_formula(&args[1], default_length) {
+                self.input_formula_ema_lengths.insert(slot, ops);
+            }
         }
         HirExpr {
             kind: HirExprKind::TaCallDynamic {
@@ -1408,16 +1485,19 @@ impl<'r> Analyzer<'r> {
                     None => params.push(default.expect("optional const params declare a default")),
                     Some(arg) => {
                         match self.ta_const_int(func.name, param.name, arg, min..=max, true) {
-                            Some((v, binding)) => {
-                                if let Some((input, negated)) = binding {
-                                    self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
-                                        input,
-                                        negated,
-                                        target: pinewasm_hir::TaInputTarget::State {
-                                            state: self.ta_states.len() as u32,
-                                            param: params.len() as u32,
-                                        },
-                                    });
+                            Some((v, param_input)) => {
+                                if let Some(param_input) = param_input {
+                                    let target = pinewasm_hir::TaInputTarget::State {
+                                        state: self.ta_states.len() as u32,
+                                        param: params.len() as u32,
+                                    };
+                                    self.push_ta_param_input(
+                                        param_input,
+                                        target,
+                                        arg.span(),
+                                        func.name,
+                                        param.name,
+                                    );
                                 }
                                 params.push(v);
                             }
@@ -1611,7 +1691,7 @@ impl<'r> Analyzer<'r> {
         arg: &ast::Expr,
         bounds: std::ops::RangeInclusive<i64>,
         bind_input: bool,
-    ) -> Option<(i64, Option<(u32, bool)>)> {
+    ) -> Option<(i64, Option<TaParamInput>)> {
         let (min, max) = bounds.into_inner();
         let (negated, literal) = Self::unwrap_const_literal(arg);
         let apply_sign = |value: i64, negated| {
@@ -1622,6 +1702,7 @@ impl<'r> Analyzer<'r> {
             }
         };
         let mut uses_input_default = false;
+        let mut formula_source: Option<(&ast::Expr, bool)> = None;
         let (value, binding) = match literal {
             ast::Expr::Int { value, .. } => (apply_sign(*value, negated), None),
             ast::Expr::Float { .. } => {
@@ -1664,6 +1745,9 @@ impl<'r> Analyzer<'r> {
                 uses_input_default = bind_input
                     && binding.is_none()
                     && matches!(self.ast_known_int(other), Some((_, true)));
+                if uses_input_default {
+                    formula_source = Some((arg, hir.qualifier <= Qualifier::Simple));
+                }
                 (value, binding)
             }
         };
@@ -1672,9 +1756,21 @@ impl<'r> Analyzer<'r> {
             Some(v) if v > max => format!("must be at most {max}, found {v}"),
             Some(v) => {
                 if uses_input_default {
+                    // A value calculated from inputs follows them through a
+                    // formula; without one it keeps the value the defaults
+                    // give.
+                    if let Some(ops) = formula_source
+                        .filter(|(_, simple)| *simple)
+                        .and_then(|(source, _)| self.default_derived_formula(source, v))
+                    {
+                        return Some((v, Some(TaParamInput::Formula(ops))));
+                    }
                     self.warn_fixed_at_input_default(func_name, param_name, v, arg.span());
                 }
-                return Some((v, binding));
+                return Some((
+                    v,
+                    binding.map(|(input, negated)| TaParamInput::Direct(input, negated)),
+                ));
             }
             None if matches!(literal, ast::Expr::Int { .. }) => format!("must be at least {min}"),
             None => "must be an int literal".to_string(),

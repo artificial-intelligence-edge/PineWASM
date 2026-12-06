@@ -170,6 +170,7 @@ pub fn lower_with_diagnostics(hir: &HirProgram) -> (MirBody, Vec<Diagnostic>) {
             fills: hir.fills.clone(),
             ta_states: hir.ta_states.clone(),
             ta_input_bindings: hir.ta_input_bindings.clone(),
+            ta_input_formulas: hir.ta_input_formulas.clone(),
             inputs: hir.inputs.clone(),
             object_types: hir.object_types.clone(),
         },
