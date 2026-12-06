@@ -1662,8 +1662,11 @@ no tuple type. Supported tuple producers include:
   `ta.supertrend`, or the three-argument `ta.vwap` band overload — see
   [the `ta` namespace](#tuple-returning-ta-functions)), or
 - a **user function whose body's last statement is a tuple expression**
-  (`... => [hi, lo]`), including an `if`/`switch` value tail;
-- an **`if` or `switch` value structure** whose local blocks return tuples;
+  (`... => [hi, lo]`) or a call to another tuple-returning user function,
+  optionally parenthesized (`outer(x) => inner(x)` forwards `inner`'s
+  tuple), including an `if`/`switch` value tail;
+- an **`if` or `switch` value structure** whose local blocks end in tuple
+  expressions or in calls to tuple-returning user functions;
 - a supported float/boolean tuple from **`request.security`** (see `runtime.md`).
 
 Rules:
@@ -1687,7 +1690,14 @@ Rules:
   Anywhere else — a bare `plot([a, b])`, a nested operand `[a, b] + 1`, a
   scalar declaration `x = [a, b]` — is **`E0225`**. A tuple-returning `ta.*`
   call used as a scalar value, and a tuple-bodied user function used as a scalar
-  value, are likewise `E0225`: they must be destructured.
+  value, are likewise `E0225`: they must be destructured. A forwarding function
+  used as a scalar (`plot(outer(close))`) names itself in that `E0225`. A
+  tuple-returning call is not forwarded from an argument, operand, tuple
+  element, ternary branch, non-final statement or the final statement of a
+  statement-level `if`, and a tuple-returning `ta.*` call is not forwarded as
+  a function tail; all of these stay `E0225`.
+- **Limit.** A tuple-returning method, or an imported library function, used
+  as a scalar value reports a type error (`E0205`) instead of `E0225`.
 - **Lowering (no runtime tuple).** A tuple `ta.*` call lowers to **one**
   multi-result `CALL_TA` that pushes its N results left to right, followed by
   one store per target (see [`ir.md`](ir.md)); a user tuple function's result is
