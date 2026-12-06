@@ -275,6 +275,33 @@ fn request_atr_follows_a_direct_input() {
     assert_ne!(selected, plots(&run(&literal(10), &[])));
 }
 
+#[test]
+fn request_atr_of_a_negated_input_keeps_the_default_and_warns() {
+    let source = "//@version=6\nindicator(\"negated\")\nn = input.int(-14)\nplot(request.security(syminfo.tickerid, \"1D\", ta.atr(-n)))\n";
+    let literal = |length: i64| {
+        format!(
+            "//@version=6\nindicator(\"negated\")\nplot(request.security(syminfo.tickerid, \"1D\", ta.atr({length})))\n"
+        )
+    };
+    let result = compiled(source);
+    assert!(result.success, "{:?}", result.diagnostics);
+    assert_eq!(codes(&result), vec!["W0010"]);
+    let warning = &result.diagnostics[0];
+    assert!(
+        warning
+            .labels
+            .iter()
+            .all(|label| !label.message.contains("another symbol")),
+        "{warning:?}"
+    );
+    let program = result.program.as_ref().unwrap();
+    assert!(program.ta_input_formulas.is_empty());
+    assert!(inline_formulas(program).is_empty());
+    let default = plots(&run(&literal(14), &[]));
+    assert_eq!(plots(&run(source, &[])), default);
+    assert_eq!(plots(&run(source, &[(0, -20)])), default);
+}
+
 fn compiled(source: &str) -> pinewasm_compiler::CompileResult {
     compile(
         source,
@@ -356,7 +383,8 @@ fn runtime_error(result: &RunResult) -> String {
     error.message.clone()
 }
 
-const EXTERNAL_PRELUDE: &str = "t = input.timeframe(\"1D\")\ns = input.symbol(\"MARKET:ACME\")\n";
+const EXTERNAL_PRELUDE: &str =
+    "t = input.timeframe(\"1D\")\ns = input.symbol(\"MARKET:ACME\")\nk = input.int(-14)\n";
 
 #[test]
 fn external_symbol_calculated_lengths_keep_the_default_and_warn() {
@@ -432,6 +460,14 @@ fn external_symbol_calculated_lengths_keep_the_default_and_warn() {
             "request.security(\"MARKET:ACME\", \"1D\", ta.atr(n))",
             &["W0010"],
             Some(format!("{SEL}t6:ta.atr:10(c0000000000000000)")),
+            1,
+        ),
+        // A negated direct ATR input keeps its default as before, and now
+        // reports it.
+        (
+            "request.security(\"MARKET:ACME\", \"1D\", ta.atr(-k))",
+            &["W0010"],
+            Some(format!("{SEL}t6:ta.atr:14(c0000000000000000)")),
             1,
         ),
         // Direct inputs on another symbol stay errors.

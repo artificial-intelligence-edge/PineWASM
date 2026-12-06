@@ -3893,6 +3893,33 @@ fn a_request_keeps_a_calculated_ema_length_and_warns_w0010_once() {
 }
 
 #[test]
+fn a_request_w0010_says_why_the_length_keeps_its_default() {
+    // Another symbol: the host series is chosen before the run. The chart's
+    // own symbol: a length too long for a formula cannot be recalculated.
+    let long = format!("n{}", " + 1".repeat(17));
+    for (symbol, reason) in [
+        ("\"MARKET:ACME\"", "a request for another symbol"),
+        ("syminfo.tickerid", "this request cannot recalculate"),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"Request length\")\nn = input.int(10, \"N\")\nplot(request.security({symbol}, \"D\", ta.ema(close, {long})))\n"
+        );
+        let (_, diagnostics) = check(&source);
+        assert!(!has_errors(&diagnostics), "{symbol}: {diagnostics:?}");
+        let warnings = w0010_warnings(&diagnostics);
+        assert_eq!(warnings.len(), 1, "{symbol}: {diagnostics:?}");
+        assert!(
+            warnings[0]
+                .labels
+                .iter()
+                .any(|label| label.message.starts_with(reason)),
+            "{symbol}: {:?}",
+            warnings[0]
+        );
+    }
+}
+
+#[test]
 fn a_series_helper_parameter_keeps_the_fixed_ema_length_and_warns_w0010() {
     // A `series int` parameter is not a `simple int`, so a calculated
     // argument cannot become a run-time `ta.ema` length there. The call keeps

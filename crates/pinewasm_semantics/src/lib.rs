@@ -183,6 +183,8 @@ struct RequestDefaultLength {
     func: &'static str,
     param: &'static str,
     value: i64,
+    /// Whether the request reads another symbol's host series.
+    external: bool,
 }
 
 struct Analyzer<'r> {

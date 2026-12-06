@@ -94,7 +94,11 @@ impl<'r> Analyzer<'r> {
                     site.func, site.param, site.value
                 ),
                 site.span,
-                "a request for another symbol reads a host series chosen before the run, so a selected input value does not change this argument there",
+                if site.external {
+                    "a request for another symbol reads a host series chosen before the run, so a selected input value does not change this argument there"
+                } else {
+                    "this request cannot recalculate the argument from the selected inputs, so a selected input value does not change it there"
+                },
             );
         }
     }

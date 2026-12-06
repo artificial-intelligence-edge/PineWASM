@@ -1186,6 +1186,7 @@ impl<'r> Analyzer<'r> {
                 func,
                 param,
                 value,
+                external: self.request_external_lowering.get(),
             });
     }
 
@@ -1440,15 +1441,27 @@ impl<'r> Analyzer<'r> {
             } if args.is_empty() => {
                 let binding = self.ta_input_bindings.iter().find(|binding| matches!(binding.target,
                     pinewasm_hir::TaInputTarget::State { state: target, param: 0 } if target == *state));
-                if binding.is_some_and(|binding| binding.negated) {
-                    return None;
-                }
                 let length = *self.ta_states.get(*state as usize)?.params.first()?;
                 let length = u32::try_from(length)
                     .ok()
                     .filter(|length| (1..=100_000).contains(length))?;
                 let ta_slot = *next_ta_slot;
                 *next_ta_slot += 1;
+                // A negated input (`ta.atr(-n)`) keeps its default length
+                // in the request, as it compiled before, and says so.
+                if let Some(binding) = binding.filter(|binding| binding.negated) {
+                    self.record_request_default_length(
+                        Some(binding.target),
+                        Span::dummy(),
+                        i64::from(length),
+                    );
+                    return Some(HtfExpr::Ta {
+                        func: TaFunc::Atr,
+                        ta_slot,
+                        length,
+                        source: Box::new(HtfExpr::Const(0.0)),
+                    });
+                }
                 // ATR reads the requested context's high/low/previous close
                 // lanes directly through the TA engine. A direct input for
                 // another symbol keeps its default, as it compiled before.
