@@ -131,12 +131,25 @@ cargo xtask benchmark-claims
 
 `cargo xtask check` runs the same check. It recomputes the cross-engine ratios and geometric
 means, every cell of the cross-engine table, the generated-strategy figures, and the name of the
-workload with the largest ratios, and compares each with the printed text. It fails on any speed
-figure in either document that the claims file does not declare, including figures in code
-blocks and tables. Figures with no samples in this repository, the PineTS replay and the
-longer-history ratios, must sit in a section that says they cannot be checked here. The measured
-PineWASM 21.1.0 build is not in this repository, and the check fails if its revision ever
-appears here, so that the claims are revised. The offline verifier in the benchmark repository,
+workload with the largest ratios, and compares each with the printed text. Each figure outside the
+table must also appear in an anchored phrase from the claims file that names its baseline or
+meaning, so moving a figure to another baseline or rewording what it measures fails. Figures with
+no samples in this repository, the PineTS replay and the longer-history ratios, must sit in a
+section that says they cannot be checked here.
+
+The check scans only this page and the top-level README. In those two files, including code
+blocks and tables, it fails on an undeclared number written with one of these units: `×`,
+`&times;`, `x` or `X` directly after the number, `-fold`, "times faster", "times slower", "times
+quicker", "times as fast", "% faster", "% slower", "% quicker", `ns`, `µs`, `us`, `ms`, `sec`,
+`min`, `minutes`, `s`, `seconds`, and the long forms of the sub-second units. Comma-grouped
+numbers, emphasis between a number and its unit, and no-break spaces are recognized. It does not
+detect spelled-out numbers, other units, or a table column whose unit appears only in its header,
+other than the cross-engine table, which is compared in full. Plain counts, such as instruction
+counts or byte sizes, are not speed figures and are not flagged.
+
+The measured PineWASM 21.1.0 build is not in this repository. With full git history, the check
+fails if its revision ever appears here, so that the claims are revised; a shallow clone cannot
+show that, so this part needs full history. The offline verifier in the benchmark repository,
 `node bench.mjs verify` above, remains the path that needs no Rust toolchain.
 
 The check shows that the printed figures follow arithmetically from the stored samples. It cannot

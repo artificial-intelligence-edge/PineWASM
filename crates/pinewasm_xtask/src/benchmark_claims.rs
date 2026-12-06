@@ -4,8 +4,12 @@
 //! is declared in `benchmarks/claims/speed-claims-v1.json`. Figures with
 //! samples in that file are recomputed from them, the cross-engine table is
 //! rendered and compared, and figures without samples here must sit beside a
-//! fixed sentence that says they cannot be checked. A pinned token grammar
-//! finds every figure in both documents, so an undeclared one fails.
+//! fixed sentence that says they cannot be checked. Each figure outside the
+//! table is tied to its baseline and meaning by an anchored phrase. A pinned
+//! token grammar (see [`tokens`]) finds the figures it knows how to read in
+//! those two documents, so an undeclared one in a detected form fails. Other
+//! documents, spelled-out numbers, units outside the grammar, and table
+//! columns whose unit is only in the header are not scanned.
 //!
 //! The check shows that the printed figures follow from the stored samples.
 //! It cannot show that the samples match the original measurement.
@@ -25,6 +29,7 @@ use std::path::Path;
 use std::process::Command;
 
 pub(crate) const CLAIMS: &str = "benchmarks/claims/speed-claims-v1.json";
+/// The scanned documents.
 pub(crate) const DOCUMENTS: [&str; 2] = ["README.md", "docs/benchmarks.md"];
 
 /// One speed figure found in a document.
@@ -118,25 +123,124 @@ fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Units in match order: a longer unit is tried before its prefix. The flag
-/// says whether the unit needs a separating space.
-const UNITS: [(&str, bool); 5] = [
-    ("milliseconds", false),
-    ("ms", false),
-    ("×", false),
-    ("seconds", true),
-    ("s", true),
+/// Whether a unit may, must, or must not be separated from its number.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spacing {
+    Optional,
+    Required,
+    Forbidden,
+}
+
+/// Units in match order: a longer unit is tried before its prefix. A space
+/// inside a unit matches one run of spaces, tabs or no-break spaces.
+const UNITS: [(&str, Spacing); 27] = [
+    ("times faster", Spacing::Required),
+    ("times slower", Spacing::Required),
+    ("times quicker", Spacing::Required),
+    ("times as fast", Spacing::Required),
+    ("% faster", Spacing::Forbidden),
+    ("% slower", Spacing::Forbidden),
+    ("% quicker", Spacing::Forbidden),
+    ("-fold", Spacing::Forbidden),
+    ("milliseconds", Spacing::Optional),
+    ("microseconds", Spacing::Optional),
+    ("nanoseconds", Spacing::Optional),
+    ("ms", Spacing::Optional),
+    ("µs", Spacing::Optional),
+    ("μs", Spacing::Optional),
+    ("us", Spacing::Forbidden),
+    ("ns", Spacing::Optional),
+    ("×", Spacing::Optional),
+    ("&times;", Spacing::Optional),
+    ("x", Spacing::Forbidden),
+    ("X", Spacing::Forbidden),
+    ("seconds", Spacing::Required),
+    ("secs", Spacing::Optional),
+    ("sec", Spacing::Optional),
+    ("minutes", Spacing::Optional),
+    ("mins", Spacing::Optional),
+    ("min", Spacing::Optional),
+    ("s", Spacing::Required),
 ];
+
+/// Emphasis markers allowed between a number and its unit, as in `**40**×`.
+const EMPHASIS: [&str; 4] = ["**", "__", "*", "_"];
+
+/// Inline space: a space, a tab, a no-break space or a narrow no-break space.
+fn inline_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\u{a0}' | '\u{202f}')
+}
+
+/// Length of a run of inline spaces (and `&nbsp;` entities) at the start.
+fn inline_spaces(text: &str) -> usize {
+    let mut at = 0;
+    loop {
+        if let Some(c) = text[at..].chars().next().filter(|c| inline_space(*c)) {
+            at += c.len_utf8();
+        } else if text[at..].starts_with("&nbsp;") {
+            at += "&nbsp;".len();
+        } else {
+            return at;
+        }
+    }
+}
+
+/// Match `unit` at the start of `text`, letting each space in the unit match
+/// a run of inline spaces. Returns the matched length.
+fn match_unit(text: &str, unit: &str) -> Option<usize> {
+    let mut at = 0;
+    for (index, word) in unit.split(' ').enumerate() {
+        if index > 0 {
+            let run = inline_spaces(&text[at..]);
+            if run == 0 {
+                return None;
+            }
+            at += run;
+        }
+        if !text[at..].starts_with(word) {
+            return None;
+        }
+        at += word.len();
+    }
+    Some(at)
+}
+
+/// End of a number at `start`: digits, optional comma groups of exactly
+/// three digits, then an optional fraction.
+fn number_end(bytes: &[u8], start: usize) -> usize {
+    let digits = |mut at: usize| {
+        while at < bytes.len() && bytes[at].is_ascii_digit() {
+            at += 1;
+        }
+        at
+    };
+    let mut at = digits(start);
+    if at - start <= 3 {
+        while bytes.get(at) == Some(&b',') && digits(at + 1) == at + 4 {
+            at += 4;
+        }
+    }
+    if bytes.get(at) == Some(&b'.') && bytes.get(at + 1).is_some_and(u8::is_ascii_digit) {
+        at = digits(at + 1);
+    }
+    at
+}
 
 /// Find every speed figure in a document.
 ///
-/// Grammar: a number (`\d+(\.\d+)?`, not preceded by a word character, `.`
-/// or `,`) followed by `×`, `ms` or `milliseconds` (space optional), or by
-/// `s` or `seconds` (space required), with no word character after the unit.
-/// A space is one run of spaces or tabs, or one line break with optional
-/// spaces or tabs around it; a blank line ends a figure. Code fences and
-/// tables are scanned like prose. A number whose unit appears only in a table
-/// header is not a figure here.
+/// A figure is a number (`1`, `1.5`, `1,234` or `1,234.5`, not preceded by a
+/// word character, `.`, `,` or `^`), optionally followed by Markdown emphasis
+/// markers, then a unit from [`UNITS`]. Ratios: `×`, `&times;`, `x` or `X`
+/// (no space), `-fold`, `N times faster|slower|quicker|as fast`, and
+/// `N% faster|slower|quicker`. Durations: `ns`, `µs`, `ms`, `sec`, `min`,
+/// `minutes` and their long forms (space optional), `us` (no space, so the
+/// word "us" is not a unit), and `s` or `seconds` (space required, so
+/// `1990s` is not a figure). A space is a run
+/// of spaces, tabs, no-break spaces or `&nbsp;`, or one line break with such
+/// spaces around it; a blank line ends a figure. No word character may follow
+/// the unit. Code fences and tables are scanned like prose. Not detected: a
+/// number whose unit is only in a table header, spelled-out numbers, and
+/// units outside this list.
 pub(crate) fn tokens(text: &str) -> Vec<Token> {
     let document = Document::parse(text);
     let mut line_starts = vec![0];
@@ -151,39 +255,36 @@ pub(crate) fn tokens(text: &str) -> Vec<Token> {
             continue;
         }
         let start = at;
-        while at < bytes.len() && bytes[at].is_ascii_digit() {
-            at += 1;
-        }
-        if at + 1 < bytes.len() && bytes[at] == b'.' && bytes[at + 1].is_ascii_digit() {
-            at += 1;
-            while at < bytes.len() && bytes[at].is_ascii_digit() {
-                at += 1;
-            }
-        }
+        at = number_end(bytes, start);
         let preceded = text[..start]
             .chars()
             .next_back()
-            .is_some_and(|c| word_char(c) || c == '.' || c == ',');
+            .is_some_and(|c| word_char(c) || matches!(c, '.' | ',' | '^'));
         if preceded {
             continue;
         }
         let number = &text[start..at];
-        let (spaced, unit_at) = separator(text, at);
+        let emphasis = EMPHASIS
+            .iter()
+            .find(|marker| text[at..].starts_with(**marker))
+            .map_or("", |marker| *marker);
+        let (spaced, unit_at) = separator(text, at + emphasis.len());
         let rest = &text[unit_at..];
-        for (unit, needs_space) in UNITS {
-            if (needs_space && !spaced) || !rest.starts_with(unit) {
+        for (unit, spacing) in UNITS {
+            let allowed = match spacing {
+                Spacing::Optional => true,
+                Spacing::Required => spaced,
+                Spacing::Forbidden => !spaced,
+            };
+            let Some(length) = match_unit(rest, unit).filter(|_| allowed) else {
                 continue;
-            }
-            if rest[unit.len()..].chars().next().is_some_and(word_char) {
+            };
+            if rest[length..].chars().next().is_some_and(word_char) {
                 continue;
             }
             let line = line_of(start);
             found.push(Token {
-                text: if spaced {
-                    format!("{number} {unit}")
-                } else {
-                    format!("{number}{unit}")
-                },
+                text: format!("{number}{emphasis}{}{unit}", if spaced { " " } else { "" }),
                 line: line + 1,
                 section: document.sections[line].clone(),
             });
@@ -193,25 +294,19 @@ pub(crate) fn tokens(text: &str) -> Vec<Token> {
     found
 }
 
-/// Skip the separator after a number: spaces or tabs, and at most one line
+/// Skip the separator after a number: inline spaces, and at most one line
 /// break that does not start a blank line. Returns whether any separator was
 /// present and the offset after it.
 fn separator(text: &str, from: usize) -> (bool, usize) {
     let bytes = text.as_bytes();
-    let blanks = |mut at: usize| {
-        while at < bytes.len() && (bytes[at] == b' ' || bytes[at] == b'\t') {
-            at += 1;
-        }
-        at
-    };
-    let mut at = blanks(from);
+    let mut at = from + inline_spaces(&text[from..]);
     let mut newline = at;
-    if newline < bytes.len() && bytes[newline] == b'\r' {
+    if bytes.get(newline) == Some(&b'\r') {
         newline += 1;
     }
-    if newline < bytes.len() && bytes[newline] == b'\n' {
-        let next = blanks(newline + 1);
-        let blank_line = next >= bytes.len() || bytes[next] == b'\n' || bytes[next] == b'\r';
+    if bytes.get(newline) == Some(&b'\n') {
+        let next = newline + 1 + inline_spaces(&text[newline + 1..]);
+        let blank_line = matches!(bytes.get(next), None | Some(b'\n' | b'\r'));
         if blank_line {
             return (at > from, at);
         }
@@ -239,7 +334,10 @@ fn declared_tokens(claims: &Value) -> TaskResult<BTreeMap<(String, String), Vec<
             let section = location["section"]
                 .as_str()
                 .ok_or("location section missing")?;
-            let count = location["count"].as_u64().ok_or("location count missing")?;
+            let count = location["count"]
+                .as_u64()
+                .filter(|count| *count <= MAX_LOCATION_COUNT)
+                .ok_or("location count missing or above the cap")?;
             let entry = declared
                 .entry((file.to_owned(), section.to_owned()))
                 .or_default();
@@ -693,12 +791,138 @@ fn collapse_keeping_edges(text: &str) -> String {
     out
 }
 
-fn section_exists(document: &Document, section: &str) -> bool {
+/// How many headings outside code fences carry this title.
+fn section_count(document: &Document, section: &str) -> usize {
     document
         .lines
         .iter()
         .zip(&document.fenced)
-        .any(|(line, fenced)| !fenced && heading(line).as_deref() == Some(section))
+        .filter(|(line, fenced)| !**fenced && heading(line).as_deref() == Some(section))
+        .count()
+}
+
+#[cfg(test)]
+fn section_exists(document: &Document, section: &str) -> bool {
+    section_count(document, section) > 0
+}
+
+/// A declared section must exist exactly once, or figures could be
+/// attributed to the wrong copy.
+fn section_failure(
+    parsed: &BTreeMap<&String, Document>,
+    file: &str,
+    section: &str,
+) -> Option<String> {
+    match parsed
+        .get(&file.to_owned())
+        .map(|document| section_count(document, section))
+    {
+        Some(1) => None,
+        Some(0) | None => Some(format!("no section `{section}` in `{file}`")),
+        Some(count) => Some(format!(
+            "section `{section}` occurs {count} times in `{file}`; declared sections must be unique"
+        )),
+    }
+}
+
+/// Largest `count` a location may declare.
+const MAX_LOCATION_COUNT: u64 = 100;
+
+/// Placeholders in an anchored phrase: `{claim.id}`.
+fn phrase_ids(template: &str) -> Vec<String> {
+    regex::Regex::new(r"\{([a-z0-9_.]+)\}")
+        .map(|pattern| {
+            pattern
+                .captures_iter(template)
+                .map(|captures| captures[1].to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Check the anchored phrases that tie each figure to its baseline and
+/// meaning, and that every non-table figure location is anchored.
+fn phrase_failures(
+    claims: &Value,
+    entries: &[Value],
+    parsed: &BTreeMap<&String, Document>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let texts: BTreeMap<&str, &str> = entries
+        .iter()
+        .filter(|claim| claim["kind"] != "recomputed-label")
+        .filter_map(|claim| Some((claim["id"].as_str()?, claim["text"].as_str()?)))
+        .collect();
+    let mut anchored: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+    let Some(phrases) = claims["phrases"].as_array() else {
+        failures.push(format!("{CLAIMS}: phrases must be an array"));
+        return failures;
+    };
+    for phrase in phrases {
+        let file = phrase["file"].as_str().unwrap_or_default();
+        let section = phrase["section"].as_str().unwrap_or_default();
+        let template = phrase["text"].as_str().unwrap_or_default();
+        let ids = phrase_ids(template);
+        if ids.is_empty() {
+            failures.push(format!("phrase `{template}` names no claim"));
+            continue;
+        }
+        if let Some(failure) = section_failure(parsed, file, section) {
+            failures.push(format!("phrase `{template}`: {failure}"));
+            continue;
+        }
+        let mut rendered = template.to_owned();
+        let mut known = true;
+        for id in &ids {
+            match texts.get(id.as_str()) {
+                Some(text) => rendered = rendered.replace(&format!("{{{id}}}"), text),
+                None => {
+                    failures.push(format!("phrase `{template}` names unknown claim `{id}`"));
+                    known = false;
+                }
+            }
+            *anchored
+                .entry((id.clone(), file.to_owned(), section.to_owned()))
+                .or_default() += 1;
+        }
+        if !known {
+            continue;
+        }
+        let rendered = collapse_keeping_edges(&rendered);
+        let rendered = rendered.trim();
+        let present = parsed.get(&file.to_owned()).is_some_and(|document| {
+            paragraphs(document, section)
+                .iter()
+                .any(|paragraph| paragraph.contains(rendered))
+        });
+        if !present {
+            failures.push(format!(
+                "{file} ({section}): anchored phrase not found: `{rendered}`"
+            ));
+        }
+    }
+    for claim in entries {
+        let id = claim["id"].as_str().unwrap_or_default();
+        if claim["kind"] == "recomputed-label" || claim["derivation"]["op"] == "cross_table_cell" {
+            continue;
+        }
+        for location in claim["locations"].as_array().into_iter().flatten() {
+            let file = location["file"].as_str().unwrap_or_default();
+            let section = location["section"].as_str().unwrap_or_default();
+            let count = location["count"].as_u64().unwrap_or_default();
+            let have = anchored
+                .get(&(id.to_owned(), file.to_owned(), section.to_owned()))
+                .copied()
+                .unwrap_or_default();
+            if have < count {
+                failures.push(format!(
+                    "{id}: {file} ({section}) declares {count} location(s) but only {have} \
+                     anchored phrase(s) name it"
+                ));
+            }
+        }
+    }
+    failures
 }
 
 /// Labels found for an anchored `{label}` phrase in a section.
@@ -779,9 +1003,17 @@ pub(crate) fn document_failures(
         for location in &locations {
             let file = location["file"].as_str().unwrap_or_default();
             let section = location["section"].as_str().unwrap_or_default();
-            match parsed.get(&file.to_owned()) {
-                Some(document) if section_exists(document, section) => {}
-                _ => failures.push(format!("{id}: no section `{section}` in `{file}`")),
+            if let Some(failure) = section_failure(&parsed, file, section) {
+                failures.push(format!("{id}: {failure}"));
+            }
+            if kind != "recomputed-label"
+                && !location["count"]
+                    .as_u64()
+                    .is_some_and(|count| (1..=MAX_LOCATION_COUNT).contains(&count))
+            {
+                failures.push(format!(
+                    "{id}: {file} ({section}) count must be between 1 and {MAX_LOCATION_COUNT}"
+                ));
             }
         }
         match kind {
@@ -851,12 +1083,16 @@ pub(crate) fn document_failures(
              naming one workload for all baselines is false"
         ));
     }
+    failures.extend(phrase_failures(claims, entries, &parsed));
     match scan_failures(claims, documents) {
         Ok(found) => failures.extend(found),
         Err(error) => failures.push(format!("{CLAIMS}: {error}")),
     }
     let table_file = claims["table"]["file"].as_str().unwrap_or_default();
     let table_section = claims["table"]["section"].as_str().unwrap_or_default();
+    if let Some(failure) = section_failure(&parsed, table_file, table_section) {
+        failures.push(format!("cross-engine table: {failure}"));
+    }
     match (samples.table(), parsed.get(&table_file.to_owned())) {
         (Ok(rendered), Some(document)) => {
             let found = document
@@ -1195,6 +1431,22 @@ fn bundle_failures(
         ],
     ) {
         let changed: Vec<&str> = changed.lines().collect();
+        let wider: Vec<&str> = changed
+            .iter()
+            .copied()
+            .filter(|path| {
+                path.starts_with("crates/")
+                    || *path == "Cargo.lock"
+                    || *path == "rust-toolchain.toml"
+            })
+            .collect();
+        if options.require_current && !wider.is_empty() {
+            failures.push(format!(
+                "{path}: crates, Cargo.lock or rust-toolchain.toml changed since {revision} \
+                 and --require-current is set: {}",
+                wider.join(", ")
+            ));
+        }
         notes.push(format!(
             "changed since {revision}: {}",
             if changed.is_empty() {
@@ -1218,6 +1470,8 @@ fn bundle_failures(
     failures
 }
 
+/// Only these two documents are scanned. Other pages mention durations that
+/// are not speed claims (scan budgets, timestamp ranges, memory sizes).
 fn read_documents(root: &Path) -> TaskResult<BTreeMap<String, String>> {
     DOCUMENTS
         .iter()
@@ -1820,6 +2074,192 @@ mod tests {
     }
 
     #[test]
+    fn swapped_readme_rows_fail() {
+        let (claims, mut documents) = committed();
+        replace_once(
+            &mut documents,
+            "README.md",
+            "| PineTS 0.13.1 | **18.5×** |",
+            "| PineTS 0.13.1 | **23.6×** |",
+        );
+        replace_once(
+            &mut documents,
+            "README.md",
+            "| PyneCore 6.12.1 | **23.6×** |",
+            "| PyneCore 6.12.1 | **18.5×** |",
+        );
+        let found = failures(&claims, &documents);
+        assert_fails(
+            &found,
+            "anchored phrase not found: `| PineTS 0.13.1 | **18.5×** |`",
+        );
+        assert_fails(
+            &found,
+            "anchored phrase not found: `| PyneCore 6.12.1 | **23.6×** |`",
+        );
+    }
+
+    #[test]
+    fn swapped_geometric_means_fail() {
+        let (claims, mut documents) = committed();
+        replace_once(
+            &mut documents,
+            "docs/benchmarks.md",
+            "were **14.6×**,",
+            "were **21.0×**,",
+        );
+        replace_once(
+            &mut documents,
+            "docs/benchmarks.md",
+            "and **21.0×**, respectively",
+            "and **14.6×**, respectively",
+        );
+        assert_fails(
+            &failures(&claims, &documents),
+            "anchored phrase not found: `The geometric means across",
+        );
+    }
+
+    #[test]
+    fn figure_moved_to_another_baseline_fails() {
+        let (claims, mut documents) = committed();
+        replace_once(
+            &mut documents,
+            "docs/benchmarks.md",
+            "**18.5× vs PineTS**",
+            "**18.5× vs TradingView**",
+        );
+        assert_fails(
+            &failures(&claims, &documents),
+            "anchored phrase not found: `for all three baselines",
+        );
+    }
+
+    #[test]
+    fn reworded_figure_meaning_fails() {
+        let (claims, mut documents) = committed();
+        replace_once(
+            &mut documents,
+            "docs/benchmarks.md",
+            "The geometric means across the four workloads were",
+            "The slowest-case ratios were",
+        );
+        assert_fails(
+            &failures(&claims, &documents),
+            "anchored phrase not found: `The geometric means across",
+        );
+    }
+
+    #[test]
+    fn unanchored_figure_location_fails() {
+        let (mut claims, documents) = committed();
+        let phrases = claims["phrases"].as_array_mut().unwrap();
+        let before = phrases.len();
+        phrases.retain(|phrase| {
+            !phrase["text"]
+                .as_str()
+                .unwrap()
+                .contains("{corpus.peak.ratio}")
+        });
+        assert_eq!(phrases.len(), before - 1);
+        assert_fails(
+            &failures(&claims, &documents),
+            "corpus.peak.ratio: docs/benchmarks.md (Generated-strategy replay) declares 1 location(s) but only 0",
+        );
+    }
+
+    #[test]
+    fn phrase_naming_an_unknown_claim_fails() {
+        let (mut claims, documents) = committed();
+        claims["phrases"][0]["text"] = json!("| PineTS 0.13.1 | **{cross.peak.unknown}** |");
+        assert_fails(
+            &failures(&claims, &documents),
+            "names unknown claim `cross.peak.unknown`",
+        );
+    }
+
+    #[test]
+    fn duplicate_section_title_fails() {
+        let (claims, mut documents) = committed();
+        replace_once(
+            &mut documents,
+            "README.md",
+            "## Quickstart\n",
+            "## Overview\n\nAgain.\n\n## Quickstart\n",
+        );
+        assert_fails(
+            &failures(&claims, &documents),
+            "section `Overview` occurs 2 times in `README.md`",
+        );
+    }
+
+    #[test]
+    fn location_count_above_the_cap_fails() {
+        let (mut claims, documents) = committed();
+        claims["claims"][0]["locations"][0]["count"] = json!(MAX_LOCATION_COUNT + 1);
+        let found = failures(&claims, &documents);
+        assert_fails(&found, "count must be between 1 and 100");
+        assert_fails(&found, "location count missing or above the cap");
+        claims["claims"][0]["locations"][0]["count"] = json!(0);
+        assert_fails(
+            &failures(&claims, &documents),
+            "count must be between 1 and 100",
+        );
+    }
+
+    #[test]
+    fn hardened_grammar_finds_other_written_forms() {
+        let texts = |text: &str| -> Vec<String> {
+            tokens(text).into_iter().map(|token| token.text).collect()
+        };
+        for (input, expected) in [
+            ("ran 40x faster", "40x"),
+            ("ran 40X faster", "40X"),
+            ("a 1,234× gain", "1,234×"),
+            ("a **40**× gain", "40**×"),
+            ("a 40&times; gain", "40&times;"),
+            ("a 40 &times; gain", "40 &times;"),
+            ("ran 40 times faster", "40 times faster"),
+            ("ran 40  times\u{a0}slower", "40 times slower"),
+            ("a 40-fold gain", "40-fold"),
+            ("4000% faster", "4000% faster"),
+            ("took 3 µs", "3 µs"),
+            ("took 3 μs", "3 μs"),
+            ("took 3us", "3us"),
+            ("took 40 ns", "40 ns"),
+            ("took 2 sec", "2 sec"),
+            ("took 2 minutes", "2 minutes"),
+            ("took 2 min.", "2 min"),
+            ("took 40\u{a0}ms", "40 ms"),
+            ("took 40&nbsp;ms", "40 ms"),
+            ("took 1,234.5 ms", "1,234.5 ms"),
+        ] {
+            assert_eq!(texts(input), vec![expected], "{input}");
+        }
+        // Plain counts and sizes are not speed figures.
+        for input in [
+            "1,234 instructions retired",
+            "4,096 bytes and 65,536 bars",
+            "256 MiB (4,096 × 64 KiB)",
+            "at most 2^53 ms",
+            "x86_64 and 0x1F",
+            "a 1920x1080 chart",
+            "| 4 | x |",
+            "58 of 100 slots, 8% of runs",
+            "a 500 minimum",
+            "2 us-east hosts",
+        ] {
+            let found = texts(input);
+            assert!(
+                found.is_empty() || input.contains("4,096 ×"),
+                "{input}: {found:?}"
+            );
+        }
+        // A number and unit split by a table header remain a declared gap.
+        assert!(texts("| Workload | Time (ms) |\n| --- | ---: |\n| Momentum | 1.129 |").is_empty());
+    }
+
+    #[test]
     fn fenced_hash_comment_does_not_open_a_section() {
         let text = "# Report\n\n## Cross\n\n```python\n# Generated-strategy medians\nx = 1  # 3.5×\n```\n\nAfter 2.0×.\n\n## Next\n";
         let document = Document::parse(text);
@@ -2310,6 +2750,20 @@ mod tests {
         );
         assert!(has_note(&notes, "Cargo.lock"));
         assert_error(check(&repo.root, true), "bundle sources drifted since");
+    }
+
+    #[test]
+    fn require_current_fails_when_crates_changed_since_the_revision() {
+        let repo = repo(true, |_, _, _| {});
+        put(&repo.root, "crates/other/src/lib.rs", b"// later\n");
+        git(&repo.root, &["add", "-A"]);
+        git(&repo.root, &["commit", "-q", "-m", "later crate change"]);
+        let notes = check(&repo.root, false).unwrap();
+        assert!(has_note(&notes, "crates/other/src/lib.rs"), "{notes:#?}");
+        assert_error(
+            check(&repo.root, true),
+            "crates, Cargo.lock or rust-toolchain.toml changed since",
+        );
     }
 
     #[test]

@@ -10,6 +10,73 @@
     "file": "docs/benchmarks.md",
     "section": "Cross-engine benchmark"
   },
+  "phrases": [
+    {
+      "file": "README.md",
+      "section": "Overview",
+      "text": "| PineTS 0.13.1 | **{cross.peak.pinets}** |"
+    },
+    {
+      "file": "README.md",
+      "section": "Overview",
+      "text": "| PineForge v1.10.0 | **{cross.peak.pineforge}** |"
+    },
+    {
+      "file": "README.md",
+      "section": "Overview",
+      "text": "| PyneCore 6.12.1 | **{cross.peak.pynecore}** |"
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Cross-engine benchmark",
+      "text": "for all three baselines in this suite, **{cross.peak.pinets} vs PineTS**, **{cross.peak.pineforge} vs PineForge**, and **{cross.peak.pynecore} vs PyneCore**."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Cross-engine benchmark",
+      "text": "The geometric means across the four workloads were **{cross.geomean.pinets}**, **{cross.geomean.pineforge}**, and **{cross.geomean.pynecore}**, respectively."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "PineTS end-to-end replay",
+      "text": "It measured **{replay.end_to_end} end to end** and **{replay.worker_time} in summed worker time** across the four workloads."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "PineTS end-to-end replay",
+      "text": "The periodic workload measured **{replay.periodic_end_to_end} end to end**."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "PineTS end-to-end replay",
+      "text": "PineTS's median elapsed time across the measured sweeps was {replay.pinets_median_elapsed}."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Longer histories",
+      "text": "All five window repetitions passed, yielding **{long.window.pinets} vs PineTS**, **{long.window.pineforge} vs PineForge**, and **{long.window.pynecore} vs PyneCore**."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Generated-strategy replay",
+      "text": "PineWASM measured a **{corpus.geomean.pineforge} geometric-mean speedup over PineForge v1.10.0**"
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Generated-strategy replay",
+      "text": "The largest ratio was **{corpus.peak.ratio}** on"
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Generated-strategy replay",
+      "text": "The median times for that strategy were {corpus.peak.pinewasm_ms} for PineWASM and {corpus.peak.pineforge_ms} for PineForge."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Reproduce the benchmarks",
+      "text": "recomputes the timing ratios, including {corpus.geomean.pineforge} from the generated-strategy samples."
+    }
+  ],
   "bundle": null,
   "samples": {
     "cross_engine": {
