@@ -1,6 +1,9 @@
 //! Targeted overload coverage for TA windows that take series
 //! integer lengths and type-preserving integer results.
-use pinewasm_compiler::{compile, compile_and_run, CompileOptions, MarketData, RunOptions};
+use pinewasm_compiler::{
+    compile, compile_and_run, CompileOptions, InputValue, MarketData, RunOptions,
+};
+use std::collections::HashMap;
 
 fn accepts(body: &str) {
     let source = format!("//@version=6\nindicator(\"TA overloads\")\n{body}\n");
@@ -445,7 +448,9 @@ fn runtime_wma_length_matches_the_literal_length_bit_for_bit() {
         ),
         (
             "overflow",
-            format!("{n}plot(ta.wma(close, n))\nplot(ta.wma(close, 3))"),
+            format!(
+                "{n}w = ta.wma(close, n)\nplot(w)\nplot(ta.wma(close, 3))\nplot(na(w) ? 1 : 0)"
+            ),
             vec![1.0, 2.0, 1e308, 1e308, 1e308, 3.0, 4.0, 5.0, 6.0, 7.0],
         ),
         (
@@ -486,10 +491,15 @@ fn runtime_wma_length_matches_the_literal_length_bit_for_bit() {
                 assert!(values[7].is_some());
             }
             "overflow" => {
-                // Every window with two or three 1e308 cells overflows.
+                // Every window with two or three 1e308 cells overflows, and
+                // the infinite mean is `na` to the script, not only on the plot.
                 let values = floats(&plots[0]);
                 assert_eq!(&values[2..6], &[None, None, None, None]);
                 assert!(values[6].is_some() && values[9].is_some());
+                assert_eq!(
+                    floats(&plots[2]),
+                    [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0].map(Some)
+                );
             }
             _ => {}
         }
@@ -561,4 +571,51 @@ fn runtime_wma_length_is_rejected_in_request_security() {
         "{:?}",
         result.diagnostics
     );
+}
+
+/// A bar-varying choice between two overridden `input.int`s is a run-time
+/// length that follows the selected input on each bar.
+#[test]
+fn runtime_wma_length_follows_the_selected_input_per_bar() {
+    let close = WMA_CLOSE.to_vec();
+    let up = [
+        true, false, true, true, false, false, true, false, true, false,
+    ];
+    let market = MarketData {
+        open: close
+            .iter()
+            .zip(up)
+            .map(|(c, up)| if up { c - 0.5 } else { c + 0.5 })
+            .collect(),
+        ..wma_market(&close)
+    };
+    let body = "a = input.int(3)\nb = input.int(5)\nplot(ta.wma(close, close > open ? a : b))\nplot(ta.wma(close, 2))\nplot(ta.wma(close, 4))";
+    assert!(is_runtime_wma(&csil_compile(body)));
+    let source = format!("//@version=6\nindicator(\"WMA lengths\")\n{body}\n");
+    let result = compile_and_run(
+        &source,
+        &market,
+        CompileOptions::default(),
+        &RunOptions {
+            inputs: HashMap::from([(0, InputValue::Int(2)), (1, InputValue::Int(4))]),
+            ..RunOptions::default()
+        },
+    );
+    assert!(result.compile.as_ref().is_some_and(|c| c.success));
+    assert!(
+        result.runtime_errors.is_empty(),
+        "{:?}",
+        result.runtime_errors
+    );
+    let selected = bits(&result.plots[0].values);
+    let two = bits(&result.plots[1].values);
+    let four = bits(&result.plots[2].values);
+    let expected: Vec<_> = up
+        .iter()
+        .enumerate()
+        .map(|(bar, up)| if *up { two[bar] } else { four[bar] })
+        .collect();
+    assert_eq!(selected, expected);
+    // Both lengths are exercised after warm-up.
+    assert!(expected[3].is_some() && expected[4].is_some() && expected[3] != four[3]);
 }
