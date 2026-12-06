@@ -2786,6 +2786,13 @@ fn re_arm_elem_threshold(heap: &Heap) -> usize {
     live.saturating_add(headroom / 2).max(1)
 }
 
+/// Whether `instr` gathers its window into `Vm::window_scratch`: the
+/// bar-indexed run-time median, mode and range. A run-time `ta.wma` reads its
+/// own ring instead.
+fn uses_window_scratch(instr: &CsilInstr) -> bool {
+    matches!(instr, CsilInstr::WindowStatisticDynamic { func, .. } if *func != TaFunc::Wma)
+}
+
 /// Maximum historical offset that can read each user slot. A dynamic numeric
 /// window may enlarge the shared ring, but should not pin unrelated arrays in
 /// old cells. Compute from validated instructions and resolved input lengths.
@@ -2812,6 +2819,14 @@ fn user_slot_gc_depths(program: &CsilProgram, values: &HashMap<TaInputTarget, i6
                         .map_or(*length, |value| *value as u32)
                         .saturating_sub(1),
                 ),
+                // A run-time `ta.wma` keeps its window in its own per-site
+                // ring (`sma::States::weighted_mean`) and reads only the
+                // current cell of its slot, so the slot needs no history.
+                // `WindowMeanDynamic` keeps its observer although it also has
+                // a ring. Agrees with `history_binding_walk::observer`.
+                CsilInstr::WindowStatisticDynamic {
+                    func: TaFunc::Wma, ..
+                } => continue,
                 CsilInstr::WindowMeanDynamic { slot }
                 | CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic { slot, .. } => {
@@ -5148,12 +5163,11 @@ fn vm_preallocation_bytes_with_ta(
         slots.checked_mul(2)?,
         size_of::<Option<DynamicEmaState>>(),
     )?;
-    if program.functions.iter().any(|function| {
-        function
-            .code
-            .iter()
-            .any(|instr| matches!(instr, CsilInstr::WindowStatisticDynamic { .. }))
-    }) {
+    if program
+        .functions
+        .iter()
+        .any(|function| function.code.iter().any(uses_window_scratch))
+    {
         add_product(&mut bytes, MAX_WINDOW_LENGTH as usize, size_of::<f64>())?;
     }
     let pivot_sites = program
@@ -5628,12 +5642,11 @@ impl Vm {
                 (program.main().max_stack as usize).min(options.max_stack_depth),
             ),
             call_args: Vec::new(),
-            window_scratch: if program.functions.iter().any(|function| {
-                function
-                    .code
-                    .iter()
-                    .any(|instr| matches!(instr, CsilInstr::WindowStatisticDynamic { .. }))
-            }) {
+            window_scratch: if program
+                .functions
+                .iter()
+                .any(|function| function.code.iter().any(uses_window_scratch))
+            {
                 Vec::with_capacity(MAX_WINDOW_LENGTH as usize)
             } else {
                 Vec::new()
@@ -14223,6 +14236,49 @@ impl Vm {
         self.push(value, pc)
     }
 
+    /// A run-time-length `ta.wma`: store nothing but the current cell's
+    /// observation in the call site's own ring (`sma::States::weighted_mean`),
+    /// which advances once per execution, as the fixed `ta.wma` state does.
+    fn exec_window_weighted_mean_dynamic(
+        &mut self,
+        slot: u32,
+        length: u32,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let extra = u64::from(length).saturating_sub(1);
+        self.charge_instructions(budget, extra, pc)?;
+        self.profile_extra(pc, extra);
+        let history = self.user_slots.get(slot as usize).ok_or_else(|| {
+            self.fail(
+                RuntimeErrorKind::InvalidProgram,
+                format!("series slot {slot} out of range"),
+                pc,
+            )
+        })?;
+        // The cell conversion of `exec_window_statistic_dynamic`.
+        let source = match &history[self.bar & self.slot_mask] {
+            Value::Float(value) => *value,
+            Value::Int(value) => *value as f64,
+            Value::Na | Value::DisplacedTable(_) => f64::NAN,
+            other => {
+                return Err(self.fail(
+                    RuntimeErrorKind::TypeMismatch,
+                    format!(
+                        "dynamic TA statistic requires numeric cells, found {}",
+                        other.type_name()
+                    ),
+                    pc,
+                ));
+            }
+        };
+        let value = self
+            .sma
+            .weighted_mean(slot, self.bar, Some(source), length)
+            .map_or(Value::Na, Value::from_f64);
+        self.push(value, pc)
+    }
+
     fn exec_window_statistic_dynamic(
         &mut self,
         slot: u32,
@@ -14664,7 +14720,11 @@ impl Vm {
                         ));
                     }
                 };
-                self.exec_window_statistic_dynamic(*slot, *func, length, pc, budget)?;
+                if *func == TaFunc::Wma {
+                    self.exec_window_weighted_mean_dynamic(*slot, length as u32, pc, budget)?;
+                } else {
+                    self.exec_window_statistic_dynamic(*slot, *func, length, pc, budget)?;
+                }
             }
             CsilInstr::EmaSimpleDynamic { slot } => {
                 let length_value = self.pop(pc)?;

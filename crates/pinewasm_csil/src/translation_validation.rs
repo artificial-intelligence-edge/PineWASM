@@ -1083,6 +1083,7 @@ mod tests {
             TaFunc::ModeInt,
             TaFunc::Range,
             TaFunc::RangeInt,
+            TaFunc::Wma,
         ] {
             result.push(CsilInstr::WindowStatisticDynamic { slot, func });
         }

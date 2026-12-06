@@ -1618,6 +1618,59 @@ impl<'r> Analyzer<'r> {
         (at_defaults == Some(value)).then_some(ops)
     }
 
+    /// Whether `expr` has a shape whose number may be folded at compile time
+    /// for a fixed `ta.*` argument (see [`Self::ta_known_number`]): number
+    /// literals, names, groups, unary `+`/`-`, `+ - * / %`, and positional
+    /// calls of the built-ins `int`, `float`, `math.floor`, `math.ceil`,
+    /// `math.round` (one argument), `math.min`, `math.max`, `math.abs` and
+    /// `math.sqrt`. User, library, method and `input.*` calls never qualify:
+    /// a call with side effects can still return a constant.
+    pub(crate) fn ast_foldable_number(&self, expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::Int { .. } | ast::Expr::Float { .. } | ast::Expr::Ident(_) => true,
+            ast::Expr::Group { inner, .. } => self.ast_foldable_number(inner),
+            ast::Expr::Unary {
+                op: ast::UnaryOp::Neg | ast::UnaryOp::Pos,
+                operand,
+                ..
+            } => self.ast_foldable_number(operand),
+            ast::Expr::Binary {
+                op:
+                    ast::BinaryOp::Add
+                    | ast::BinaryOp::Sub
+                    | ast::BinaryOp::Mul
+                    | ast::BinaryOp::Div
+                    | ast::BinaryOp::Rem,
+                lhs,
+                rhs,
+                ..
+            } => self.ast_foldable_number(lhs) && self.ast_foldable_number(rhs),
+            ast::Expr::Call {
+                callee,
+                args,
+                type_args,
+                ..
+            } => {
+                let arity_ok = match callee.name.as_str() {
+                    "int" | "float" | "math.floor" | "math.ceil" | "math.round" | "math.abs"
+                    | "math.sqrt" => args.len() == 1,
+                    "math.min" | "math.max" => args.len() >= 2,
+                    _ => false,
+                };
+                let math_is_builtin = !callee.name.starts_with("math.")
+                    || (self.lookup_variable("math").is_none()
+                        && self.resolve_alias("math").is_none());
+                arity_ok
+                    && math_is_builtin
+                    && type_args.is_empty()
+                    && args
+                        .iter()
+                        .all(|arg| arg.name.is_none() && self.ast_foldable_number(&arg.value))
+            }
+            _ => false,
+        }
+    }
+
     /// Inlining core shared by local functions, methods, and library functions.
     /// The body and every omitted parameter's default belong to the
     /// definition, so they resolve names in its scope
@@ -1747,6 +1800,11 @@ impl<'r> Analyzer<'r> {
                     self.default_derived_formula(arg_expr, value)
                 }
                 _ => None,
+            };
+            let arg_known_number = if self.ast_foldable_number(arg_expr) {
+                self.ta_known_number(&value)
+            } else {
+                None
             };
             if let Some(caller_scopes) = caller_scopes {
                 self.leave_definition_scope(caller_scopes);
@@ -1888,6 +1946,24 @@ impl<'r> Analyzer<'r> {
             }
             if let Some(value) = fixed_numeric_argument {
                 self.ta_float_arguments.insert(temp_id, value);
+            }
+            // A calculated number reaches fixed `ta.*` arguments in the body.
+            // As for forwarded floats, only a `const`, `simple` or unqualified
+            // parameter may carry it into a float argument; ints follow
+            // `const_int`, which ignores the qualifier.
+            // The stamp follows the parameter's int-to-float widening, so a
+            // float parameter folds float arithmetic as the VM runs it.
+            if let Some(mut known) = arg_known_number {
+                if value.ty == Type::Float {
+                    if let InputValue::Int(int) = known.value {
+                        known.value = InputValue::Float(int as f64);
+                    }
+                }
+                known.float_ok &= matches!(
+                    param.qualifier,
+                    None | Some(ast::ParamQualifier::Const | ast::ParamQualifier::Simple)
+                );
+                self.known_numbers.insert(temp_id, known);
             }
             // Preserve typed constant values across parameter binding too;
             // request selectors and const metadata must see the same value

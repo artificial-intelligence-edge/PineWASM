@@ -882,16 +882,18 @@ fn a_float_input_in_int_arithmetic_is_not_frozen() {
     assert!(codes(&rejected).contains(&"E0219".to_string()));
 }
 
-/// Lengths the compiler does not fold keep their existing route: a run-time
-/// length, or an error where the function has none.
+/// Lengths that no formula can express keep their existing route: a run-time
+/// length where the function has one. Where it has none, a calculation that
+/// folds at compile time keeps the value the input defaults give (`W0010`),
+/// and any other form is an error.
 #[test]
 fn calculated_lengths_that_do_not_fold_keep_their_existing_route() {
-    for length in [
-        "n / 2",
-        "int(n / 2)",
-        "math.max(n, 3)",
-        "n > 5 ? n : 5",
-        "nz(n)",
+    for (length, rsi_codes) in [
+        ("n / 2", ["W0010"]),
+        ("int(n / 2)", ["W0010"]),
+        ("math.max(n, 3)", ["W0010"]),
+        ("n > 5 ? n : 5", ["E0219"]),
+        ("nz(n)", ["E0219"]),
     ] {
         let source = script("", &format!("plot(ta.sma(close, {length}))"));
         let result = compiled(&source);
@@ -902,7 +904,10 @@ fn calculated_lengths_that_do_not_fold_keep_their_existing_route() {
             "{length}"
         );
         let rsi = compiled(&script("", &format!("plot(ta.rsi(close, {length}))")));
-        assert_eq!(codes(&rsi), vec!["E0219"], "{length}");
+        assert_eq!(codes(&rsi), rsi_codes, "{length}");
+        if let Some(program) = rsi.program {
+            assert!(program.ta_input_formulas.is_empty(), "{length}");
+        }
         let request = compiled(&script(
             "",
             &format!("plot(request.security(syminfo.tickerid, \"1D\", ta.sma(close, {length})))"),

@@ -95,6 +95,15 @@ pub(crate) fn observer<L: Lookup>(instr: &CsilInstr, values: &L) -> Option<histo
                 _ => None,
             },
         }),
+        // A run-time `ta.wma` keeps its window in its own per-site ring and
+        // reads only the current cell of its slot; nothing reads that slot's
+        // history (and the standalone tier refuses the instruction), so a
+        // history ring for it would only cost memory. `WindowMeanDynamic`
+        // keeps the observer although it also has a ring.
+        CsilInstr::WindowStatisticDynamic {
+            func: pinewasm_hir::TaFunc::Wma,
+            ..
+        } => None,
         CsilInstr::WindowMeanDynamic { .. }
         | CsilInstr::WindowExtremumDynamic { .. }
         | CsilInstr::WindowStatisticDynamic { .. } => Some(history::DepthObserver::DynamicWindow),
@@ -244,6 +253,9 @@ mod tests {
                             sma: resolve(TaInputTarget::Sma { slot: *slot }),
                         });
                     }
+                    CsilInstr::WindowStatisticDynamic {
+                        func: TaFunc::Wma, ..
+                    } => {}
                     CsilInstr::WindowMeanDynamic { .. }
                     | CsilInstr::WindowExtremumDynamic { .. }
                     | CsilInstr::WindowStatisticDynamic { .. } => {
@@ -348,6 +360,10 @@ mod tests {
                         slot: 4,
                         func: TaFunc::Median,
                     },
+                    CsilInstr::WindowStatisticDynamic {
+                        slot: 4,
+                        func: TaFunc::Wma,
+                    },
                     CsilInstr::PushF64(F64Bits::new(f64::from_bits(0x8000000000000000))),
                     CsilInstr::Return,
                 ];
@@ -373,7 +389,7 @@ mod tests {
                 let mut actual = functions;
                 specialize_functions(&mut actual, &values);
                 assert_eq!(actual, expected);
-                let CsilInstr::PushF64(bits) = actual[1].code[5] else {
+                let CsilInstr::PushF64(bits) = actual[1].code[6] else {
                     panic!("float payload arm changed")
                 };
                 assert_eq!(bits.to_bits(), 0x8000000000000000);
@@ -400,6 +416,31 @@ mod tests {
                 _ => 3,
             })
         }
+    }
+
+    #[test]
+    fn runtime_wma_window_observes_no_slot_history() {
+        let values = HashMap::new();
+        assert_eq!(
+            observer(
+                &CsilInstr::WindowStatisticDynamic {
+                    slot: 0,
+                    func: TaFunc::Wma,
+                },
+                &values,
+            ),
+            None
+        );
+        assert_eq!(
+            observer(
+                &CsilInstr::WindowStatisticDynamic {
+                    slot: 0,
+                    func: TaFunc::Median,
+                },
+                &values,
+            ),
+            Some(history::DepthObserver::DynamicWindow)
+        );
     }
 
     #[test]

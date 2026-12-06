@@ -833,6 +833,9 @@ pub enum CsilInstr {
     },
     /// Pop a runtime int length and compute median, mode, or range from a
     /// user-series window. The function tag preserves integer result types.
+    /// With the `ta.wma` tag the window is instead a per-site ring of the
+    /// values stored on the executions of the instruction, as for the fixed
+    /// `ta.wma` state.
     WindowStatisticDynamic {
         slot: u32,
         func: TaFunc,

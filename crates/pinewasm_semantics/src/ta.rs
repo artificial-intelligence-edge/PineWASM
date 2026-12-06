@@ -19,6 +19,119 @@ pub(crate) enum TaParamInput {
     Formula(Vec<pinewasm_hir::TaFormulaOp>),
 }
 
+/// The outcome of [`Analyzer::ta_int_argument`].
+pub(crate) enum IntArgument {
+    /// A compile-time value, with the selected inputs it follows, if any.
+    Fixed(i64, Option<TaParamInput>),
+    /// Rejected; the diagnostic, if any, has been reported.
+    Rejected,
+    /// An int argument with no compile-time value, evaluated every bar.
+    Runtime(HirExpr),
+}
+
+/// The outcome of [`Analyzer::build_ta_engine_call`].
+pub(crate) enum EngineCall {
+    /// A fixed-parameter engine call over its allocated TA state.
+    State(TaFunc, u32, Vec<HirExpr>),
+    /// A call whose length is known only at run time.
+    RuntimeLength {
+        source: Box<HirExpr>,
+        length: Box<HirExpr>,
+    },
+}
+
+/// A number folded at compile time for a fixed `ta.*` argument.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct KnownNumber {
+    /// `InputValue::Int` or `InputValue::Float`, exactly as the run-time
+    /// value would be: `7 / 2` is `Float(3.5)`, `8 / 2` is `Int(4)` and
+    /// `math.round(7 / 2)` is `Int(4)`.
+    pub(crate) value: InputValue,
+    /// The value reads an input's default, so a selected input does not
+    /// change it (`W0010`).
+    pub(crate) uses_input_default: bool,
+    /// The value may be baked into a fixed float argument. False for an int
+    /// that only a parameter or symbol stamp carries (it may come from a
+    /// `series` parameter) and for a negated int calculation that reads a
+    /// variable (its int negation can overflow at run time).
+    pub(crate) float_ok: bool,
+}
+
+impl KnownNumber {
+    fn literal(value: InputValue) -> Self {
+        Self {
+            value,
+            uses_input_default: false,
+            float_ok: true,
+        }
+    }
+
+    /// The value as a float, for a fixed float argument.
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        known_f64(&self.value)
+    }
+
+    /// The whole part of the value, truncated toward zero, for a fixed int
+    /// argument; `None` outside the int range.
+    pub(crate) fn whole_part(&self) -> Option<i64> {
+        match self.value {
+            InputValue::Int(value) => Some(value),
+            InputValue::Float(value) => match int_of(value.trunc())? {
+                InputValue::Int(value) => Some(value),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+fn known_f64(value: &InputValue) -> Option<f64> {
+    match value {
+        InputValue::Int(value) => Some(*value as f64),
+        InputValue::Float(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn known_float(value: f64) -> Option<InputValue> {
+    value.is_finite().then_some(InputValue::Float(value))
+}
+
+/// The int a whole float converts to, mirroring the VM's `f64_to_int`: `na`
+/// (here `None`) outside `[i64::MIN, i64::MAX)`, since `i64::MAX as f64` is
+/// 2^63.
+fn int_of(value: f64) -> Option<InputValue> {
+    (value >= i64::MIN as f64 && value < i64::MAX as f64).then_some(InputValue::Int(value as i64))
+}
+
+/// Pine `int / int` as the VM computes it: the exact quotient as an int when
+/// nothing remains, the float quotient otherwise, `None` (`na`) on a zero
+/// divisor or overflow.
+fn pine_int_div(lhs: i64, rhs: i64) -> Option<InputValue> {
+    let quotient = lhs.checked_div(rhs)?;
+    if lhs.checked_rem(rhs)? == 0 {
+        Some(InputValue::Int(quotient))
+    } else {
+        known_float(lhs as f64 / rhs as f64)
+    }
+}
+
+/// Whether [`Analyzer::fold_known_pure_call`] folds `func` with `arity`
+/// arguments.
+fn is_known_pure_call(func: PureFunc, arity: usize) -> bool {
+    match func {
+        PureFunc::CastInt
+        | PureFunc::CastFloat
+        | PureFunc::MathFloor
+        | PureFunc::MathCeil
+        | PureFunc::MathRound
+        | PureFunc::MathAbs
+        | PureFunc::MathSqrt => arity == 1,
+        PureFunc::MathMin | PureFunc::MathMax => arity >= 2,
+        _ => false,
+    }
+}
+
 impl<'r> Analyzer<'r> {
     /// Track only the integer forms that TA length positions support.
     pub(crate) fn ast_ta_input(&self, expr: &ast::Expr) -> Option<(u32, bool)> {
@@ -64,10 +177,11 @@ impl<'r> Analyzer<'r> {
         &mut self,
         func_name: &str,
         param_name: &str,
-        value: i64,
+        value: impl std::fmt::Display,
         span: Span,
     ) {
-        if !self.input_default_warnings.insert((span, value)) {
+        let value = value.to_string();
+        if !self.input_default_warnings.insert((span, value.clone())) {
             return;
         }
         self.warning(
@@ -592,8 +706,12 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        match self.build_ta_engine_call(func, ta, args, span) {
-            Some((resolved_ta, state, runtime_args)) => HirExpr {
+        let runtime_length = ta == TaFunc::Wma && args.len() == 2;
+        match self.build_ta_engine_call(func, ta, args, span, runtime_length) {
+            Some(EngineCall::RuntimeLength { source, length }) => {
+                self.finish_dynamic_statistic(func, ta, *source, *length, span)
+            }
+            Some(EngineCall::State(resolved_ta, state, runtime_args)) => HirExpr {
                 kind: HirExprKind::CallTaState {
                     func: resolved_ta,
                     state,
@@ -911,6 +1029,21 @@ impl<'r> Analyzer<'r> {
             (TaFunc::Range, Type::Int) => TaFunc::RangeInt,
             _ => ta,
         };
+        self.finish_dynamic_statistic(func, resolved, source, length, span)
+    }
+
+    /// Emit a run-time-length window call over an analyzed source and int
+    /// length: the not-every-bar warning, the hidden source slot, and the
+    /// [`HirExprKind::TaCallDynamic`] node.
+    fn finish_dynamic_statistic(
+        &mut self,
+        func: &BuiltinFunction,
+        resolved: TaFunc,
+        source: HirExpr,
+        length: HirExpr,
+        span: Span,
+    ) -> HirExpr {
+        debug_assert_eq!(length.ty, Type::Int);
         self.warn_if_not_executed_every_bar(
             &format!("`{}` call", func.name),
             "this call's series state",
@@ -1143,8 +1276,11 @@ impl<'r> Analyzer<'r> {
         };
         let args = bound.as_slice();
         let ta = Self::vwap_tag_for_arity(ta, args.len());
-        match self.build_ta_engine_call(func, ta, args, span) {
-            Some((resolved_ta, state, runtime_args)) => TupleRhs::TaCall {
+        match self.build_ta_engine_call(func, ta, args, span, false) {
+            Some(EngineCall::RuntimeLength { .. }) => {
+                unreachable!("tuple calls do not allow a run-time length")
+            }
+            Some(EngineCall::State(resolved_ta, state, runtime_args)) => TupleRhs::TaCall {
                 call: HirExpr {
                     kind: HirExprKind::CallTaState {
                         func: resolved_ta,
@@ -1356,7 +1492,8 @@ impl<'r> Analyzer<'r> {
         ta: TaFunc,
         args: &[ast::Expr],
         span: Span,
-    ) -> Option<(TaFunc, u32, Vec<HirExpr>)> {
+        allow_runtime_length: bool,
+    ) -> Option<EngineCall> {
         let sig = func
             .ta_engine
             .as_ref()
@@ -1413,6 +1550,7 @@ impl<'r> Analyzer<'r> {
         let mut runtime_args: Vec<HirExpr> = Vec::new();
         let mut resolved_ta = ta;
         let mut params: Vec<i64> = Vec::new();
+        let mut runtime_length: Option<HirExpr> = None;
         let mut ok = true;
         for (param, arg) in sig.iter().zip(aligned) {
             match param.kind {
@@ -1488,8 +1626,15 @@ impl<'r> Analyzer<'r> {
                 TaParamKind::ConstInt { min, max, default } => match arg {
                     None => params.push(default.expect("optional const params declare a default")),
                     Some(arg) => {
-                        match self.ta_const_int(func.name, param.name, arg, min..=max, true) {
-                            Some((v, param_input)) => {
+                        match self.ta_int_argument(
+                            func.name,
+                            param.name,
+                            arg,
+                            min..=max,
+                            true,
+                            allow_runtime_length && param.name == "length",
+                        ) {
+                            IntArgument::Fixed(v, param_input) => {
                                 if let Some(param_input) = param_input {
                                     let target = pinewasm_hir::TaInputTarget::State {
                                         state: self.ta_states.len() as u32,
@@ -1505,7 +1650,8 @@ impl<'r> Analyzer<'r> {
                                 }
                                 params.push(v);
                             }
-                            None => ok = false,
+                            IntArgument::Runtime(length) => runtime_length = Some(length),
+                            IntArgument::Rejected => ok = false,
                         }
                     }
                 },
@@ -1583,6 +1729,18 @@ impl<'r> Analyzer<'r> {
         if !ok {
             return None;
         }
+        // A run-time length allocates no engine state: the caller lowers it
+        // onto the run-time window form, which reports its own warnings.
+        if let Some(length) = runtime_length {
+            let source = runtime_args
+                .pop()
+                .expect("a run-time length call has one source operand");
+            debug_assert!(runtime_args.is_empty() && params.is_empty());
+            return Some(EngineCall::RuntimeLength {
+                source: Box::new(source),
+                length: Box::new(length),
+            });
+        }
 
         self.warn_if_not_executed_every_bar(
             &format!("`{}` call", func.name),
@@ -1595,7 +1753,7 @@ impl<'r> Analyzer<'r> {
             func: resolved_ta,
             params,
         });
-        Some((resolved_ta, state, runtime_args))
+        Some(EngineCall::State(resolved_ta, state, runtime_args))
     }
 
     /// Check one runtime **source** argument of an engine-backed stateful
@@ -1686,6 +1844,237 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The number a fixed `ta.*` argument computes, folded at compile time.
+    /// Callers apply it only when [`Self::ast_foldable_number`] accepts the
+    /// source, so no call with side effects reaches this fold. A variable
+    /// contributes a value only through what the analyzer already proved
+    /// about it: a folded stamp (`known_numbers`), an unchanged numeric input,
+    /// or an int stamp (`Symbol::const_int`). Each allowed function mirrors
+    /// its VM arm, with `na` folded to `None`.
+    pub(crate) fn ta_known_number(&self, expr: &HirExpr) -> Option<KnownNumber> {
+        match &expr.kind {
+            HirExprKind::ConstInt(value)
+                if expr.ty == Type::Int && expr.qualifier == Qualifier::Const =>
+            {
+                Some(KnownNumber::literal(InputValue::Int(*value)))
+            }
+            HirExprKind::ConstFloat(value) if expr.qualifier == Qualifier::Const => {
+                known_float(*value).map(KnownNumber::literal)
+            }
+            HirExprKind::ReadVar { symbol, offset: 0 } => self.known_variable_number(*symbol),
+            HirExprKind::IntToFloat(inner) => {
+                let known = self.ta_known_number(inner)?;
+                Some(KnownNumber {
+                    value: known_float(known.as_f64()?)?,
+                    ..known
+                })
+            }
+            HirExprKind::Unary {
+                op: UnOp::Neg,
+                operand,
+            } => {
+                let known = self.ta_known_number(operand)?;
+                let value = match known.value {
+                    InputValue::Int(value) => InputValue::Int(value.checked_neg()?),
+                    InputValue::Float(value) => known_float(-value)?,
+                    _ => return None,
+                };
+                // A negated int that reads a variable is a checked run-time
+                // negation, which a float argument must not bake.
+                let float_ok = known.float_ok
+                    && (operand.ty != Type::Int || Self::hir_is_literal_only(operand));
+                Some(KnownNumber {
+                    value,
+                    float_ok,
+                    ..known
+                })
+            }
+            HirExprKind::Binary {
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem),
+                lhs,
+                rhs,
+            } => {
+                let lhs = self.ta_known_number(lhs)?;
+                let rhs = self.ta_known_number(rhs)?;
+                Self::combine_known_numbers(&[lhs, rhs], |values| match (op, values) {
+                    (BinOp::Div, [InputValue::Int(lhs), InputValue::Int(rhs)]) => {
+                        pine_int_div(*lhs, *rhs)
+                    }
+                    _ => Self::fold_const_binary(*op, values[0].clone(), values[1].clone()),
+                })
+            }
+            HirExprKind::CallPure { func, args } if is_known_pure_call(*func, args.len()) => {
+                let known = args
+                    .iter()
+                    .map(|arg| self.ta_known_number(arg))
+                    .collect::<Option<Vec<_>>>()?;
+                Self::combine_known_numbers(&known, |values| {
+                    Self::fold_known_pure_call(*func, values)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The value a variable read contributes to [`Self::ta_known_number`].
+    fn known_variable_number(&self, symbol: SymbolId) -> Option<KnownNumber> {
+        if let Some(known) = self.known_numbers.get(&symbol) {
+            return Some(known.clone());
+        }
+        // A parameter temp carries its value only through the stamp made at
+        // binding, where the parameter's qualifier is checked.
+        if !self.arrow_inline_parameters.contains(&symbol) {
+            let input = self.input_origins.get(&symbol).and_then(|origin| {
+                let decl = self.inputs.get(origin.input as usize)?;
+                if origin.inverted
+                    || !matches!(
+                        decl.kind,
+                        InputKind::Int | InputKind::Float | InputKind::Price
+                    )
+                {
+                    return None;
+                }
+                let value = match decl.defval {
+                    InputValue::Int(value) => InputValue::Int(value),
+                    InputValue::Float(value) => known_float(value)?,
+                    _ => return None,
+                };
+                Some(KnownNumber {
+                    value,
+                    uses_input_default: true,
+                    float_ok: true,
+                })
+            });
+            if input.is_some() {
+                return input;
+            }
+        }
+        let value = self.symbols.get(symbol.0 as usize)?.const_int?;
+        Some(KnownNumber {
+            value: InputValue::Int(value),
+            uses_input_default: self.ints_from_input_defaults.contains(&symbol),
+            float_ok: false,
+        })
+    }
+
+    /// Fold operands into one known number: either operand's input default
+    /// carries over, and every operand must be allowed in a float argument.
+    #[inline(never)]
+    fn combine_known_numbers(
+        operands: &[KnownNumber],
+        fold: impl FnOnce(&[InputValue]) -> Option<InputValue>,
+    ) -> Option<KnownNumber> {
+        let values: Vec<InputValue> = operands.iter().map(|k| k.value.clone()).collect();
+        let value = fold(&values)?;
+        known_f64(&value)?;
+        Some(KnownNumber {
+            value,
+            uses_input_default: operands.iter().any(|k| k.uses_input_default),
+            float_ok: operands.iter().all(|k| k.float_ok),
+        })
+    }
+
+    /// A pure built-in over folded numbers, exactly as the VM computes it.
+    /// The branch follows each argument's folded value, as the VM follows
+    /// the run-time value: `math.round(7 / 2)` rounds `3.5` although
+    /// `7 / 2` is typed int. Rounding and `int()` give an int, or `None`
+    /// where the VM gives `na`.
+    #[inline(never)]
+    pub(crate) fn fold_known_pure_call(
+        func: PureFunc,
+        values: &[InputValue],
+    ) -> Option<InputValue> {
+        if !is_known_pure_call(func, values.len()) {
+            return None;
+        }
+        let first = values.first()?;
+        match func {
+            PureFunc::CastInt | PureFunc::MathFloor | PureFunc::MathCeil | PureFunc::MathRound => {
+                match first {
+                    InputValue::Int(value) => Some(InputValue::Int(*value)),
+                    InputValue::Float(value) => int_of(match func {
+                        PureFunc::CastInt => value.trunc(),
+                        PureFunc::MathFloor => value.floor(),
+                        PureFunc::MathCeil => value.ceil(),
+                        // Half away from zero, as the VM.
+                        _ => value.round(),
+                    }),
+                    _ => None,
+                }
+            }
+            PureFunc::CastFloat => known_float(known_f64(first)?),
+            PureFunc::MathAbs => match first {
+                InputValue::Int(value) => value.checked_abs().map(InputValue::Int),
+                InputValue::Float(value) => known_float(value.abs()),
+                _ => None,
+            },
+            PureFunc::MathSqrt => known_float(known_f64(first)?.sqrt()),
+            PureFunc::MathMin | PureFunc::MathMax => {
+                let min = func == PureFunc::MathMin;
+                if values.iter().all(|v| matches!(v, InputValue::Int(_))) {
+                    let ints = values.iter().filter_map(|v| match v {
+                        InputValue::Int(value) => Some(*value),
+                        _ => None,
+                    });
+                    let folded = if min { ints.min() } else { ints.max() };
+                    return folded.map(InputValue::Int);
+                }
+                let numbers = values.iter().map(known_f64).collect::<Option<Vec<_>>>()?;
+                let folded = numbers
+                    .into_iter()
+                    .reduce(|a, b| if min { a.min(b) } else { a.max(b) })?;
+                known_float(folded)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `expr` is built only from number literals, operators and the
+    /// pure built-ins [`Self::ta_known_number`] folds, with no variable.
+    pub(crate) fn hir_is_literal_only(expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::ConstInt(_) => expr.ty == Type::Int && expr.qualifier == Qualifier::Const,
+            HirExprKind::ConstFloat(_) => expr.qualifier == Qualifier::Const,
+            HirExprKind::IntToFloat(inner) => Self::hir_is_literal_only(inner),
+            HirExprKind::Unary { operand, .. } => Self::hir_is_literal_only(operand),
+            HirExprKind::Binary { lhs, rhs, .. } => {
+                Self::hir_is_literal_only(lhs) && Self::hir_is_literal_only(rhs)
+            }
+            HirExprKind::CallPure { func, args } => {
+                is_known_pure_call(*func, args.len()) && args.iter().all(Self::hir_is_literal_only)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether every leaf of a calculation [`Self::ta_known_number`] walks is
+    /// a number literal or a variable with a compile-time value, so the
+    /// calculation has one fixed result (possibly `na`).
+    fn hir_operands_known(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::ConstInt(_) => expr.ty == Type::Int && expr.qualifier == Qualifier::Const,
+            HirExprKind::ConstFloat(_) => expr.qualifier == Qualifier::Const,
+            HirExprKind::ReadVar { symbol, offset: 0 } => {
+                self.known_variable_number(*symbol).is_some()
+            }
+            HirExprKind::IntToFloat(inner)
+            | HirExprKind::Unary {
+                op: UnOp::Neg,
+                operand: inner,
+            } => self.hir_operands_known(inner),
+            HirExprKind::Binary {
+                op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem,
+                lhs,
+                rhs,
+            } => self.hir_operands_known(lhs) && self.hir_operands_known(rhs),
+            HirExprKind::CallPure { func, args } => {
+                is_known_pure_call(*func, args.len())
+                    && args.iter().all(|arg| self.hir_operands_known(arg))
+            }
+            _ => false,
+        }
+    }
+
     /// A const **int literal** argument within `min..=max` (`E0219`
     /// otherwise, with the exact reason).
     pub(crate) fn ta_const_int(
@@ -1696,6 +2085,29 @@ impl<'r> Analyzer<'r> {
         bounds: std::ops::RangeInclusive<i64>,
         bind_input: bool,
     ) -> Option<(i64, Option<TaParamInput>)> {
+        match self.ta_int_argument(func_name, param_name, arg, bounds, bind_input, false) {
+            IntArgument::Fixed(value, binding) => Some((value, binding)),
+            IntArgument::Rejected | IntArgument::Runtime(_) => None,
+        }
+    }
+
+    /// Resolve an int argument of a stateful builtin. The argument is
+    /// analyzed once. A compile-time value (a literal, a known binding, a
+    /// value folded from input defaults, or a selected input) always gives
+    /// [`IntArgument::Fixed`]. A value calculated from int inputs that
+    /// [`Self::default_derived_formula`] can express follows them through a
+    /// formula. Only when `allow_runtime` holds and an
+    /// int-typed argument has no compile-time value does it give
+    /// [`IntArgument::Runtime`] instead of `E0219`.
+    pub(crate) fn ta_int_argument(
+        &mut self,
+        func_name: &str,
+        param_name: &str,
+        arg: &ast::Expr,
+        bounds: std::ops::RangeInclusive<i64>,
+        bind_input: bool,
+        allow_runtime: bool,
+    ) -> IntArgument {
         let (min, max) = bounds.into_inner();
         let (negated, literal) = Self::unwrap_const_literal(arg);
         let apply_sign = |value: i64, negated| {
@@ -1707,6 +2119,10 @@ impl<'r> Analyzer<'r> {
         };
         let mut uses_input_default = false;
         let mut formula_source: Option<(&ast::Expr, bool)> = None;
+        // The analyzed argument when it has no compile-time value at all,
+        // kept for a run-time route.
+        let mut unknown: Option<HirExpr> = None;
+        let mut deferred: Option<HirExpr> = None;
         let (value, binding) = match literal {
             ast::Expr::Int { value, .. } => (apply_sign(*value, negated), None),
             ast::Expr::Float { .. } => {
@@ -1716,15 +2132,20 @@ impl<'r> Analyzer<'r> {
                     "must be an int literal, found a float literal".to_string(),
                     arg.span(),
                 );
-                return None;
+                return IntArgument::Rejected;
             }
             other => {
                 // Analyze once before a cached integer erases its temporal source.
                 let hir = self.analyze_expr(other);
                 if hir.ty.is_error() {
-                    return None;
+                    return IntArgument::Rejected;
                 }
-                self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
+                // A run-time length is not a fixed use, so with a run-time
+                // route the use is recorded only for a fixed or rejected
+                // value, in the same order as without one.
+                if !allow_runtime {
+                    self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
+                }
                 let binding = if bind_input {
                     self.ast_ta_input(arg).or_else(|| {
                         self.selected_ta_int_input(&hir)
@@ -1733,24 +2154,61 @@ impl<'r> Analyzer<'r> {
                 } else {
                     None
                 };
+                let known_int = self.ast_known_int(other);
+                // A calculated int length folds when nothing simpler gives
+                // its value. A kept fraction (`7 / 2`) reads the whole part.
+                let foldable = binding.is_none()
+                    && known_int.is_none()
+                    && hir.ty == Type::Int
+                    && self.ast_foldable_number(other);
+                let folded = if foldable {
+                    self.ta_known_number(&hir)
+                } else {
+                    None
+                };
+                // Every operand of a foldable calculation is known, so its
+                // value is fixed even where the fold gives `na` or leaves the
+                // int range; such a length is rejected, not deferred.
+                let fixed_calculation = foldable && self.hir_operands_known(&hir);
                 let value = match binding {
-                    Some((input, negated)) => match self.inputs.get(input as usize)?.defval {
-                        InputValue::Int(value) => apply_sign(value, negated),
-                        _ => None,
+                    Some((input, negated)) => match self.inputs.get(input as usize) {
+                        Some(decl) => match decl.defval {
+                            InputValue::Int(value) => apply_sign(value, negated),
+                            _ => None,
+                        },
+                        None => return IntArgument::Rejected,
                     },
                     // A literal-bound inlined parameter carries its value
                     // through Symbol::const_int.
-                    None => self
-                        .ast_const_int(other)
+                    // The compile-time fold runs first; only an int length
+                    // with no compile-time value at all may take a run-time
+                    // route.
+                    None if known_int.is_none() && folded.is_none() && !fixed_calculation => {
+                        if allow_runtime && hir.ty == Type::Int {
+                            unknown = Some(hir.clone());
+                        }
+                        None
+                    }
+                    None => known_int
+                        .map(|(value, _)| value)
+                        .or_else(|| folded.as_ref().and_then(KnownNumber::whole_part))
                         .and_then(|v| apply_sign(v, negated)),
                 };
                 // No binding reaches this argument, so a value the input
                 // defaults gave is the value of every run.
                 uses_input_default = bind_input
                     && binding.is_none()
-                    && matches!(self.ast_known_int(other), Some((_, true)));
-                if uses_input_default {
+                    && match known_int {
+                        Some((_, uses_input_default)) => uses_input_default,
+                        None => folded.is_some_and(|known| known.uses_input_default),
+                    };
+                // Only the int arithmetic that `ast_known_int` folds has a
+                // formula; any other calculation keeps the default (`W0010`).
+                if uses_input_default && matches!(known_int, Some((_, true))) {
                     formula_source = Some((arg, hir.qualifier <= Qualifier::Simple));
+                }
+                if allow_runtime {
+                    deferred = Some(hir);
                 }
                 (value, binding)
             }
@@ -1759,6 +2217,9 @@ impl<'r> Analyzer<'r> {
             Some(v) if v < min => format!("must be at least {min}, found {v}"),
             Some(v) if v > max => format!("must be at most {max}, found {v}"),
             Some(v) => {
+                if let Some(hir) = &deferred {
+                    self.defer_temporal_fixedness_at(hir, func_name, param_name, arg.span());
+                }
                 if uses_input_default {
                     // A value calculated from inputs follows them through a
                     // formula; without one it keeps the value the defaults
@@ -1767,20 +2228,41 @@ impl<'r> Analyzer<'r> {
                         .filter(|(_, simple)| *simple)
                         .and_then(|(source, _)| self.default_derived_formula(source, v))
                     {
-                        return Some((v, Some(TaParamInput::Formula(ops))));
+                        return IntArgument::Fixed(v, Some(TaParamInput::Formula(ops)));
                     }
                     self.warn_fixed_at_input_default(func_name, param_name, v, arg.span());
                 }
-                return Some((
+                return IntArgument::Fixed(
                     v,
                     binding.map(|(input, negated)| TaParamInput::Direct(input, negated)),
-                ));
+                );
             }
             None if matches!(literal, ast::Expr::Int { .. }) => format!("must be at least {min}"),
-            None => "must be an int literal".to_string(),
+            None => {
+                if let Some(hir) = unknown {
+                    let length = if negated {
+                        HirExpr {
+                            kind: HirExprKind::Unary {
+                                op: UnOp::Neg,
+                                operand: Box::new(hir.clone()),
+                            },
+                            ty: Type::Int,
+                            qualifier: hir.qualifier,
+                            span: arg.span(),
+                        }
+                    } else {
+                        hir
+                    };
+                    return IntArgument::Runtime(length);
+                }
+                "must be an int literal".to_string()
+            }
         };
+        if let Some(hir) = &deferred {
+            self.defer_temporal_fixedness_at(hir, func_name, param_name, arg.span());
+        }
         self.e0219(func_name, param_name, error, arg.span());
-        None
+        IntArgument::Rejected
     }
 
     /// Carry literals and already-proved parameters through a call binding.
@@ -1823,6 +2305,7 @@ impl<'r> Analyzer<'r> {
         positive: bool,
     ) -> Option<(f64, Option<(u32, bool)>)> {
         let (negated, literal) = Self::unwrap_const_literal(arg);
+        let mut uses_input_default = false;
         let (value, input) = match literal {
             ast::Expr::Float { value, .. } => (Some(*value), None),
             ast::Expr::Int { value, .. } => (Some(*value as f64), None),
@@ -1848,13 +2331,40 @@ impl<'r> Analyzer<'r> {
                         _ => None,
                     }
                 });
+                let forwarded = match other {
+                    ast::Expr::Ident(_) if !negated || hir.ty == Type::Float => {
+                        self.forwarded_ta_number(&hir)
+                    }
+                    _ => None,
+                };
+                // A calculated fixed number folds last. A top-level `-` was
+                // stripped above and is applied below, so a negated int
+                // operand folds only when it reads no variable and its
+                // negation cannot overflow, as the run-time int negation
+                // would.
+                let folded = if input.is_none()
+                    && forwarded.is_none()
+                    && (!negated || hir.ty == Type::Float || Self::hir_is_literal_only(&hir))
+                    && self.ast_foldable_number(other)
+                {
+                    self.ta_known_number(&hir).filter(|known| {
+                        known.float_ok
+                            && match known.value {
+                                InputValue::Int(value) => !negated || value.checked_neg().is_some(),
+                                _ => true,
+                            }
+                    })
+                } else {
+                    None
+                };
+                uses_input_default = folded
+                    .as_ref()
+                    .is_some_and(|known| known.uses_input_default);
                 (
-                    input.map(|(value, _)| value).or_else(|| match other {
-                        ast::Expr::Ident(_) if !negated || hir.ty == Type::Float => {
-                            self.forwarded_ta_number(&hir)
-                        }
-                        _ => None,
-                    }),
+                    input
+                        .map(|(value, _)| value)
+                        .or(forwarded)
+                        .or_else(|| folded.as_ref().and_then(KnownNumber::as_f64)),
                     input.map(|(_, id)| (id, negated)),
                 )
             }
@@ -1886,6 +2396,9 @@ impl<'r> Analyzer<'r> {
                 arg.span(),
             );
             return None;
+        }
+        if uses_input_default {
+            self.warn_fixed_at_input_default(func_name, param_name, value, arg.span());
         }
         Some((value, input))
     }

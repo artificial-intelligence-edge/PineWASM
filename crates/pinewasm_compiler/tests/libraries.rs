@@ -1950,3 +1950,155 @@ plot(first + tupleAuditRight)
         assert!(typed.success, "{main}\n{:?}", typed.diagnostics);
     }
 }
+
+// ===== `ta.wma` through an exported function =====
+
+const WMA_LIB: &str = r#"//@version=6
+library("MaLib")
+
+export plain(float src, int len) =>
+    ta.wma(src, len)
+"#;
+
+fn wma_libs() -> Vec<(String, String)> {
+    vec![("me/MaLib/1".to_string(), WMA_LIB.to_string())]
+}
+
+fn wma_data() -> MarketData {
+    let close = vec![1.0, 8.5, 5.0, 12.5, 9.0, 5.5];
+    MarketData {
+        open: vec![2.0, 7.0, 6.0, 11.0, 10.0, 4.0],
+        high: close.iter().map(|c| c + 1.0).collect(),
+        low: close.iter().map(|c| c - 1.0).collect(),
+        close,
+        volume: vec![1.0; 6],
+        ..MarketData::default()
+    }
+}
+
+/// Compile and run `calls` (one plot each) against `MaLib`, requiring no
+/// error diagnostics and no runtime errors.
+fn wma_library_plots(calls: &[&str]) -> Vec<Vec<Option<f64>>> {
+    let mut main = "//@version=6\nindicator(\"Importer\")\nimport me/MaLib/1 as m\n".to_string();
+    for call in calls {
+        main.push_str(&format!("plot({call})\n"));
+    }
+    let run = compile_and_run_with_libraries(
+        &main,
+        &wma_libs(),
+        &wma_data(),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(
+        run.compile.as_ref().unwrap().success,
+        "{main}: {:?}",
+        run.diagnostics
+    );
+    assert!(
+        !run.diagnostics
+            .iter()
+            .any(pinewasm_compiler::Diagnostic::is_error),
+        "{:?}",
+        run.diagnostics
+    );
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    run.plots
+        .iter()
+        .map(|plot| {
+            plot.values
+                .iter()
+                .map(|value| match value {
+                    Value::Float(v) => Some(*v),
+                    Value::Na => None,
+                    other => panic!("unexpected plot value {other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn assert_wma_values(actual: &[Option<f64>], expected: &[Option<f64>]) {
+    assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    for (bar, (a, e)) in actual.iter().zip(expected).enumerate() {
+        match (a, e) {
+            (Some(a), Some(e)) => assert!((a - e).abs() < 1e-4, "bar {bar}: {a} vs {e}"),
+            (None, None) => {}
+            _ => panic!("bar {bar}: {actual:?} vs {expected:?}"),
+        }
+    }
+}
+
+#[test]
+fn exported_wma_accepts_a_bar_varying_length() {
+    let plots = wma_library_plots(&["m.plain(close, bar_index % 3 + 2)"]);
+    assert_wma_values(
+        &plots[0],
+        &[None, None, None, Some(10.0), Some(9.5), Some(7.9)],
+    );
+}
+
+#[test]
+fn exported_wma_keeps_the_fixed_route_for_compile_time_lengths() {
+    let expected = [None, None, Some(5.5), Some(9.3333), Some(9.5), Some(7.8333)];
+    for (setup, call, inputs) in [
+        ("", "m.plain(close, 3)", 0),
+        ("", "m.plain(close, input.int(3))", 1),
+        ("len = input.int(3)\n", "m.plain(close, len)", 1),
+    ] {
+        let main = format!(
+            "//@version=6\nindicator(\"Importer\")\nimport me/MaLib/1 as m\n{setup}plot({call})\n"
+        );
+        let run = compile_and_run_with_libraries(
+            &main,
+            &wma_libs(),
+            &wma_data(),
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert!(
+            run.compile.as_ref().unwrap().success,
+            "{:?}",
+            run.diagnostics
+        );
+        let values: Vec<_> = run.plots[0]
+            .values
+            .iter()
+            .map(|value| match value {
+                Value::Float(v) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        assert_wma_values(&values, &expected);
+        let compiled = compile_with_libraries(
+            &main,
+            &wma_libs(),
+            CompileOptions {
+                emit_csil: true,
+                ..CompileOptions::default()
+            },
+        );
+        assert!(compiled.success, "{:?}", compiled.diagnostics);
+        assert!(
+            compiled.diagnostics.is_empty(),
+            "{:?}",
+            compiled.diagnostics
+        );
+        assert!(!compiled.csil_text.as_deref().unwrap().contains("_DYNAMIC"));
+        let program = compiled.program.as_ref().unwrap();
+        assert_eq!(program.inputs.len(), inputs, "{call}");
+        assert_eq!(program.ta_input_bindings.len(), inputs, "{call}");
+    }
+}
+
+#[test]
+fn exported_wma_with_run_time_lengths_keeps_one_window_per_call_site() {
+    let first = "m.plain(close, bar_index % 3 + 2)";
+    let second = "m.plain(open, bar_index % 2 + 3)";
+    let both = wma_library_plots(&[first, second]);
+    let first_alone = wma_library_plots(&[first]);
+    let second_alone = wma_library_plots(&[second]);
+    assert_eq!(both[0], first_alone[0]);
+    assert_eq!(both[1], second_alone[0]);
+    assert_ne!(both[0], both[1]);
+}

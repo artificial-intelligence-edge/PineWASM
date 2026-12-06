@@ -1,0 +1,755 @@
+{
+  "schema_version": 1,
+  "subject": {
+    "version": "21.1.0",
+    "revision": "20d6304",
+    "present_in_this_repository": false
+  },
+  "not_checkable_sentence": "The samples and the measured PineWASM 21.1.0 build behind the figures in this section are not in this repository, so they cannot be checked here.",
+  "table": {
+    "file": "docs/benchmarks.md",
+    "section": "Cross-engine benchmark"
+  },
+  "phrases": [
+    {
+      "file": "README.md",
+      "section": "Overview",
+      "text": "| PineTS 0.13.1 | **{cross.peak.pinets}** |"
+    },
+    {
+      "file": "README.md",
+      "section": "Overview",
+      "text": "| PineForge v1.10.0 | **{cross.peak.pineforge}** |"
+    },
+    {
+      "file": "README.md",
+      "section": "Overview",
+      "text": "| PyneCore 6.12.1 | **{cross.peak.pynecore}** |"
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Cross-engine benchmark",
+      "text": "for all three baselines in this suite, **{cross.peak.pinets} vs PineTS**, **{cross.peak.pineforge} vs PineForge**, and **{cross.peak.pynecore} vs PyneCore**."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Cross-engine benchmark",
+      "text": "The geometric means across the four workloads were **{cross.geomean.pinets}**, **{cross.geomean.pineforge}**, and **{cross.geomean.pynecore}**, respectively."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "PineTS end-to-end replay",
+      "text": "It measured **{replay.end_to_end} end to end** and **{replay.worker_time} in summed worker time** across the four workloads."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "PineTS end-to-end replay",
+      "text": "The periodic workload measured **{replay.periodic_end_to_end} end to end**."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "PineTS end-to-end replay",
+      "text": "PineTS's median elapsed time across the measured sweeps was {replay.pinets_median_elapsed}."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Longer histories",
+      "text": "All five window repetitions passed, yielding **{long.window.pinets} vs PineTS**, **{long.window.pineforge} vs PineForge**, and **{long.window.pynecore} vs PyneCore**."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Generated-strategy replay",
+      "text": "PineWASM measured a **{corpus.geomean.pineforge} geometric-mean speedup over PineForge v1.10.0**"
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Generated-strategy replay",
+      "text": "The largest ratio was **{corpus.peak.ratio}** on"
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Generated-strategy replay",
+      "text": "The median times for that strategy were {corpus.peak.pinewasm_ms} for PineWASM and {corpus.peak.pineforge_ms} for PineForge."
+    },
+    {
+      "file": "docs/benchmarks.md",
+      "section": "Reproduce the benchmarks",
+      "text": "recomputes the timing ratios, including {corpus.geomean.pineforge} from the generated-strategy samples."
+    }
+  ],
+  "bundle": null,
+  "samples": {
+    "cross_engine": {
+      "subject": "PineWASM",
+      "baselines": [
+        "PineTS",
+        "PineForge",
+        "PyneCore"
+      ],
+      "workloads": [
+        "momentum",
+        "periodic",
+        "weighted",
+        "window"
+      ],
+      "totals_ms": {
+        "momentum": {
+          "PineWASM": [1131.362, 1111.641, 1129.046, 1128.363, 1282.442],
+          "PineTS": [13978.883, 13503.522, 14213.47, 14363.574, 19290.293],
+          "PineForge": [8372.09, 9228.253, 8512.485, 8075.904, 12710.71],
+          "PyneCore": [20399.284, 20651.786, 20266.119, 20042.428, 33322.254]
+        },
+        "periodic": {
+          "PineWASM": [706.013, 704.261, 702.518, 721.509, 925.768],
+          "PineTS": [14034.211, 13037.691, 12918.505, 13384.395, 16623.211],
+          "PineForge": [12965.668, 10856.991, 10348.209, 10710.09, 14895.918],
+          "PyneCore": [17211.87, 16638.136, 16466.219, 17283.584, 17844.693]
+        },
+        "weighted": {
+          "PineWASM": [1164.658, 1136.22, 1151.644, 1120.393, 1391.174],
+          "PineTS": [16151.263, 13731.076, 14333.493, 19555.574, 15166.804],
+          "PineForge": [2152.731, 1934.367, 1966.071, 1940.612, 2200.109],
+          "PyneCore": [28253.148, 28502.574, 26614.115, 25620.319, 25713.215]
+        },
+        "window": {
+          "PineWASM": [929.689, 934.909, 920.766, 1233.783, 934.646],
+          "PineTS": [14019.332, 16990.125, 14373.967, 19448.728, 13735.436],
+          "PineForge": [4111.697, 4711.541, 4188.162, 7077.581, 4359.043],
+          "PyneCore": [18427.502, 23822.081, 17386.906, 26943.542, 16748.805]
+        }
+      }
+    },
+    "generated_strategy": {
+      "medians_ms": [
+        [26.0535, 769.5873],
+        [34.6142, 147.3114],
+        [26.1055, 199.0165],
+        [33.8686, 129.5621],
+        [45.7633, 793.7959],
+        [38.0625, 376.254],
+        [37.7684, 79.6939],
+        [22.9011, 48.7788],
+        [26.2186, 155.1538],
+        [24.1456, 142.5895],
+        [50.3258, 133.7021],
+        [43.0193, 441.3195],
+        [24.6036, 110.3723],
+        [45.1958, 626.507],
+        [24.4111, 204.5764],
+        [41.1716, 1018.3215],
+        [36.913, 292.2727],
+        [58.4787, 707.6209],
+        [47.812, 363.7088],
+        [22.8323, 109.4823],
+        [23.147, 90.5617],
+        [15.8166, 260.7473]
+      ]
+    }
+  },
+  "claims": [
+    {
+      "id": "cross.peak.pinets",
+      "kind": "recomputed",
+      "text": "18.5×",
+      "derivation": {
+        "op": "cross_peak_ratio",
+        "baseline": "PineTS"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        },
+        {
+          "file": "README.md",
+          "section": "Overview",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.peak.pineforge",
+      "kind": "recomputed",
+      "text": "15.4×",
+      "derivation": {
+        "op": "cross_peak_ratio",
+        "baseline": "PineForge"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        },
+        {
+          "file": "README.md",
+          "section": "Overview",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.peak.pynecore",
+      "kind": "recomputed",
+      "text": "23.6×",
+      "derivation": {
+        "op": "cross_peak_ratio",
+        "baseline": "PyneCore"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        },
+        {
+          "file": "README.md",
+          "section": "Overview",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.peak_workload.pinets",
+      "kind": "recomputed-label",
+      "text": "periodic",
+      "derivation": {
+        "op": "cross_peak_workload",
+        "baseline": "PineTS"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "phrase": "The {label} workload gave the largest ratios"
+        },
+        {
+          "file": "README.md",
+          "section": "Performance",
+          "phrase": "come from the {label} strategy"
+        }
+      ]
+    },
+    {
+      "id": "cross.peak_workload.pineforge",
+      "kind": "recomputed-label",
+      "text": "periodic",
+      "derivation": {
+        "op": "cross_peak_workload",
+        "baseline": "PineForge"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "phrase": "The {label} workload gave the largest ratios"
+        },
+        {
+          "file": "README.md",
+          "section": "Performance",
+          "phrase": "come from the {label} strategy"
+        }
+      ]
+    },
+    {
+      "id": "cross.peak_workload.pynecore",
+      "kind": "recomputed-label",
+      "text": "periodic",
+      "derivation": {
+        "op": "cross_peak_workload",
+        "baseline": "PyneCore"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "phrase": "The {label} workload gave the largest ratios"
+        },
+        {
+          "file": "README.md",
+          "section": "Performance",
+          "phrase": "come from the {label} strategy"
+        }
+      ]
+    },
+    {
+      "id": "cross.geomean.pinets",
+      "kind": "recomputed",
+      "text": "14.6×",
+      "derivation": {
+        "op": "cross_geomean_ratio",
+        "baseline": "PineTS"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.geomean.pineforge",
+      "kind": "recomputed",
+      "text": "5.5×",
+      "derivation": {
+        "op": "cross_geomean_ratio",
+        "baseline": "PineForge"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.geomean.pynecore",
+      "kind": "recomputed",
+      "text": "21.0×",
+      "derivation": {
+        "op": "cross_geomean_ratio",
+        "baseline": "PyneCore"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.momentum.pinewasm",
+      "kind": "recomputed",
+      "text": "1.129 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "momentum",
+        "engine": "PineWASM"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.momentum.pinets",
+      "kind": "recomputed",
+      "text": "14.213 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "momentum",
+        "engine": "PineTS"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.momentum.pineforge",
+      "kind": "recomputed",
+      "text": "8.512 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "momentum",
+        "engine": "PineForge"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.momentum.pynecore",
+      "kind": "recomputed",
+      "text": "20.399 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "momentum",
+        "engine": "PyneCore"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.periodic.pinewasm",
+      "kind": "recomputed",
+      "text": "0.706 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "periodic",
+        "engine": "PineWASM"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.periodic.pinets",
+      "kind": "recomputed",
+      "text": "13.384 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "periodic",
+        "engine": "PineTS"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.periodic.pineforge",
+      "kind": "recomputed",
+      "text": "10.857 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "periodic",
+        "engine": "PineForge"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.periodic.pynecore",
+      "kind": "recomputed",
+      "text": "17.212 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "periodic",
+        "engine": "PyneCore"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.weighted.pinewasm",
+      "kind": "recomputed",
+      "text": "1.152 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "weighted",
+        "engine": "PineWASM"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.weighted.pinets",
+      "kind": "recomputed",
+      "text": "15.167 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "weighted",
+        "engine": "PineTS"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.weighted.pineforge",
+      "kind": "recomputed",
+      "text": "1.966 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "weighted",
+        "engine": "PineForge"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.weighted.pynecore",
+      "kind": "recomputed",
+      "text": "26.614 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "weighted",
+        "engine": "PyneCore"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.window.pinewasm",
+      "kind": "recomputed",
+      "text": "0.935 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "window",
+        "engine": "PineWASM"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.window.pinets",
+      "kind": "recomputed",
+      "text": "14.374 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "window",
+        "engine": "PineTS"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.window.pineforge",
+      "kind": "recomputed",
+      "text": "4.359 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "window",
+        "engine": "PineForge"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "cross.table.window.pynecore",
+      "kind": "recomputed",
+      "text": "18.428 s",
+      "derivation": {
+        "op": "cross_table_cell",
+        "workload": "window",
+        "engine": "PyneCore"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Cross-engine benchmark",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "corpus.geomean.pineforge",
+      "kind": "recomputed",
+      "text": "7.2×",
+      "derivation": {
+        "op": "corpus_geomean_ratio"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Generated-strategy replay",
+          "count": 1
+        },
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Reproduce the benchmarks",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "corpus.peak.ratio",
+      "kind": "recomputed",
+      "text": "29.5×",
+      "derivation": {
+        "op": "corpus_peak_ratio"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Generated-strategy replay",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "corpus.peak.pinewasm_ms",
+      "kind": "recomputed",
+      "text": "26.1 ms",
+      "derivation": {
+        "op": "corpus_peak_member",
+        "member": "subject"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Generated-strategy replay",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "corpus.peak.pineforge_ms",
+      "kind": "recomputed",
+      "text": "769.6 ms",
+      "derivation": {
+        "op": "corpus_peak_member",
+        "member": "baseline"
+      },
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Generated-strategy replay",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "replay.end_to_end",
+      "kind": "recorded-external",
+      "text": "13.4×",
+      "derivation": null,
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "PineTS end-to-end replay",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "replay.worker_time",
+      "kind": "recorded-external",
+      "text": "14.7×",
+      "derivation": null,
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "PineTS end-to-end replay",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "replay.periodic_end_to_end",
+      "kind": "recorded-external",
+      "text": "16.3×",
+      "derivation": null,
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "PineTS end-to-end replay",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "replay.pinets_median_elapsed",
+      "kind": "recorded-external",
+      "text": "15.3 seconds",
+      "derivation": null,
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "PineTS end-to-end replay",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "long.window.pinets",
+      "kind": "recorded-external",
+      "text": "14.5×",
+      "derivation": null,
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Longer histories",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "long.window.pineforge",
+      "kind": "recorded-external",
+      "text": "4.5×",
+      "derivation": null,
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Longer histories",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "long.window.pynecore",
+      "kind": "recorded-external",
+      "text": "17.1×",
+      "derivation": null,
+      "locations": [
+        {
+          "file": "docs/benchmarks.md",
+          "section": "Longer histories",
+          "count": 1
+        }
+      ]
+    }
+  ]
+}

@@ -3472,6 +3472,19 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             .ok_or_else(|| AotError::InvalidProgram(format!("input {input} out of range")))?;
         let table_off = header::SIZE + input * 8;
 
+        if let Some(&handle) = self
+            .ctx
+            .projection
+            .and_then(|projection| projection.held_strings.get(&input))
+        {
+            // The caller held this text input at a fixed value; the
+            // projection interned it as a canonical constant. Like the
+            // options path, the read reserves no string bytes.
+            self.f.instruction(&I::I32Const(handle as i32));
+            self.pushed(VTy::Str);
+            return Ok(());
+        }
+
         if let Some(options) = self
             .ctx
             .projection

@@ -10194,6 +10194,641 @@ fn many_distinct_unknown_names_stop_being_searched_for_at_the_budget() {
     }
 }
 
+#[test]
+fn wma_with_a_series_length_lowers_to_the_run_time_window() {
+    let (dump, diagnostics) = check("indicator(\"TA\")\nplot(ta.wma(close, bar_index % 3 + 2))\n");
+    assert!(diagnostics.is_empty(), "diagnostics: {diagnostics:?}");
+    assert!(dump.contains("TaCallDynamic ta.wma"), "{dump}");
+    assert!(!dump.contains("CallTaState"), "{dump}");
+}
+
+#[test]
+fn wma_compile_time_lengths_keep_the_engine_call() {
+    for (source, warning) in [
+        ("plot(ta.wma(close, 3))", None),
+        ("n = 3\nplot(ta.wma(close, n))", None),
+        // A length calculated from an input follows it through a formula.
+        ("len = input.int(4)\nplot(ta.wma(close, len * 2))", None),
+        // A division folds at the input default.
+        (
+            "len = input.int(4)\nplot(ta.wma(close, int(len / 2)))",
+            Some("W0010"),
+        ),
+        ("plot(ta.wma(close, input.int(3)))", None),
+        ("len = input.int(3)\nplot(ta.wma(close, len))", None),
+    ] {
+        let parsed = parse(&format!("indicator(\"TA\")\n{source}\n"));
+        let result = analyze(&parsed.program);
+        let dump = dump_hir(&result.hir);
+        let codes: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter_map(|d| d.code.as_deref())
+            .collect();
+        assert_eq!(codes, warning.into_iter().collect::<Vec<_>>(), "{source}");
+        assert!(dump.contains("CallTaState"), "{source}: {dump}");
+        assert!(!dump.contains("TaCallDynamic"), "{source}: {dump}");
+        assert_eq!(result.hir.ta_states.len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn only_wma_takes_a_run_time_length_among_fixed_window_functions() {
+    for call in [
+        "ta.hma(close, bar_index % 3 + 2)",
+        "ta.rma(close, bar_index % 3 + 2)",
+    ] {
+        let (_, diagnostics) = check(&format!("indicator(\"TA\")\nplot({call})\n"));
+        assert_eq!(error_codes(&diagnostics), vec!["E0219"], "{call}");
+        assert!(
+            diagnostics[0].message.contains("must be an int literal"),
+            "{call}: {diagnostics:?}"
+        );
+    }
+    // A float length is still rejected with today's messages.
+    let (_, diagnostics) =
+        check("indicator(\"TA\")\nn = bar_index\nplot(ta.wma(close, n * 0.5))\n");
+    assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
+    assert!(
+        diagnostics[0].message.contains("must be an int literal"),
+        "{diagnostics:?}"
+    );
+    let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.wma(close, 3.5))\n");
+    assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
+    assert!(
+        diagnostics[0].message.contains("found a float literal"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn wma_with_a_stateful_length_analyzes_the_length_once() {
+    let parsed =
+        parse("indicator(\"TA\")\nplot(ta.wma(close, ta.barssince(close > open) % 5 + 1))\n");
+    let result = analyze(&parsed.program);
+    assert!(
+        !has_errors(&result.diagnostics),
+        "diagnostics: {:?}",
+        result.diagnostics
+    );
+    let dump = dump_hir(&result.hir);
+    assert!(dump.contains("TaCallDynamic ta.wma"), "{dump}");
+    // Only the inner `ta.barssince` owns engine state.
+    assert_eq!(result.hir.ta_states.len(), 1, "{dump}");
+}
+
+/// Calculated compile-time-fixed `ta.*` arguments: the syntactic gate, the
+/// numeric fold and the routing of calculated `ta.wma` lengths.
+mod calculated_fixed_arguments {
+    use super::*;
+    use crate::ta::KnownNumber;
+    use crate::{Analyzer, BuiltinRegistry, ImportedLibraries};
+    use pinewasm_hir::{BinOp, HirExpr, PureFunc, Qualifier, SeriesSlot, Symbol, SymbolId, UnOp};
+    use pinewasm_span::Span;
+    use pinewasm_syntax as ast;
+
+    fn analyzer() -> Analyzer<'static> {
+        Analyzer::new(
+            BuiltinRegistry::standard_ref(),
+            ImportedLibraries::default(),
+        )
+    }
+
+    fn span() -> Span {
+        Span::new(SourceId(0), 0, 0)
+    }
+
+    /// The initializer of `x = <source>` as parsed.
+    fn ast_expr(source: &str) -> ast::Expr {
+        let parsed = parse(&format!("//@version=6\nindicator(\"t\")\nx = {source}\n"));
+        assert!(!has_errors(&parsed.diagnostics), "{source}");
+        parsed
+            .program
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                ast::Item::Stmt(ast::Stmt::Assign { value, .. }) => Some(value),
+                _ => None,
+            })
+            .expect("an assignment")
+    }
+
+    fn declare(analyzer: &mut Analyzer<'_>, name: &str, ty: Type) -> SymbolId {
+        let id = SymbolId(analyzer.symbols.len() as u32);
+        analyzer.symbols.push(Symbol {
+            id,
+            name: name.to_string(),
+            ty,
+            qualifier: Qualifier::Const,
+            slot: SeriesSlot(id.0),
+            persistent: false,
+            varip: false,
+            synthetic: false,
+            const_int: None,
+            decl_span: span(),
+        });
+        analyzer
+            .scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.to_string(), id);
+        id
+    }
+
+    fn hir(kind: HirExprKind, ty: Type) -> HirExpr {
+        HirExpr {
+            kind,
+            ty,
+            qualifier: Qualifier::Const,
+            span: span(),
+        }
+    }
+
+    fn int(value: i64) -> HirExpr {
+        hir(HirExprKind::ConstInt(value), Type::Int)
+    }
+
+    fn float(value: f64) -> HirExpr {
+        hir(HirExprKind::ConstFloat(value), Type::Float)
+    }
+
+    fn widen(expr: HirExpr) -> HirExpr {
+        hir(HirExprKind::IntToFloat(Box::new(expr)), Type::Float)
+    }
+
+    fn read(symbol: SymbolId, ty: Type) -> HirExpr {
+        hir(HirExprKind::ReadVar { symbol, offset: 0 }, ty)
+    }
+
+    fn neg(operand: HirExpr) -> HirExpr {
+        let ty = operand.ty.clone();
+        hir(
+            HirExprKind::Unary {
+                op: UnOp::Neg,
+                operand: Box::new(operand),
+            },
+            ty,
+        )
+    }
+
+    /// `lhs op rhs` typed as the analyzer types it: int when both operands
+    /// are int (`int / int` included), float otherwise.
+    fn binary(op: BinOp, lhs: HirExpr, rhs: HirExpr) -> HirExpr {
+        let ty = if lhs.ty == Type::Int && rhs.ty == Type::Int {
+            Type::Int
+        } else {
+            Type::Float
+        };
+        hir(
+            HirExprKind::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            ty,
+        )
+    }
+
+    fn call(func: PureFunc, args: Vec<HirExpr>, ty: Type) -> HirExpr {
+        hir(HirExprKind::CallPure { func, args }, ty)
+    }
+
+    fn value(expr: &HirExpr) -> Option<InputValue> {
+        analyzer().ta_known_number(expr).map(|known| known.value)
+    }
+
+    #[test]
+    fn the_gate_admits_only_pure_numeric_shapes() {
+        let mut analyzer = analyzer();
+        for source in [
+            "1",
+            "-2.5",
+            "n / 2 + (m % 3) * 4",
+            "+n",
+            "int(n / 2)",
+            "float(n)",
+            "math.round(math.sqrt(n))",
+            "math.floor(n / 2) - math.ceil(1.5)",
+            "math.min(n, 2, 3) + math.max(n, 2) + math.abs(-n)",
+        ] {
+            assert!(analyzer.ast_foldable_number(&ast_expr(source)), "{source}");
+        }
+        for source in [
+            "f(1)",
+            "lib.f(1)",
+            "x.m()",
+            "(n > 1 ? 2 : 3)",
+            "math.sin(1)",
+            "math.pow(2, 2)",
+            "math.round(n, 2)",
+            "math.min(n)",
+            "int(number = n)",
+            "input.int(20)",
+            "input.float(1.7)",
+            "input.int(20) + 1",
+            "na",
+            "na(n)",
+            "close[1]",
+            "n == 1",
+            "\"1\"",
+            "true",
+        ] {
+            assert!(!analyzer.ast_foldable_number(&ast_expr(source)), "{source}");
+        }
+        declare(&mut analyzer, "math", Type::Int);
+        assert!(!analyzer.ast_foldable_number(&ast_expr("math.floor(1)")));
+        assert!(analyzer.ast_foldable_number(&ast_expr("int(1.5)")));
+    }
+
+    #[test]
+    fn int_division_keeps_its_fraction_and_exact_quotients_stay_int() {
+        assert_eq!(
+            value(&binary(BinOp::Div, int(8), int(2))),
+            Some(InputValue::Int(4))
+        );
+        assert_eq!(
+            value(&binary(BinOp::Div, int(7), int(2))),
+            Some(InputValue::Float(3.5))
+        );
+        assert_eq!(value(&binary(BinOp::Div, int(7), int(0))), None);
+        assert_eq!(value(&binary(BinOp::Rem, int(7), int(0))), None);
+        assert_eq!(value(&binary(BinOp::Div, int(i64::MIN), int(-1))), None);
+        assert_eq!(value(&binary(BinOp::Add, int(i64::MAX), int(1))), None);
+        assert_eq!(value(&binary(BinOp::Mul, int(i64::MAX), int(2))), None);
+        // An exact quotient is an int, so a later subtraction is checked.
+        let exact = binary(BinOp::Div, int(20), int(-5));
+        assert_eq!(value(&binary(BinOp::Sub, int(i64::MAX), exact)), None);
+    }
+
+    #[test]
+    fn rounding_follows_the_folded_value_and_returns_an_int() {
+        let half = || binary(BinOp::Div, int(7), int(2));
+        for (func, expected) in [
+            (PureFunc::MathRound, 4),
+            (PureFunc::MathCeil, 4),
+            (PureFunc::MathFloor, 3),
+            (PureFunc::CastInt, 3),
+        ] {
+            assert_eq!(
+                value(&call(func, vec![half()], Type::Int)),
+                Some(InputValue::Int(expected)),
+                "{func:?}"
+            );
+        }
+        assert_eq!(
+            value(&call(PureFunc::MathRound, vec![int(7)], Type::Int)),
+            Some(InputValue::Int(7))
+        );
+        assert_eq!(
+            value(&call(PureFunc::CastInt, vec![neg(float(3.7))], Type::Int)),
+            Some(InputValue::Int(-3))
+        );
+        // Half away from zero.
+        for (input, expected) in [(2.5, 3), (-2.5, -3), (0.5, 1), (-0.5, -1)] {
+            assert_eq!(
+                value(&call(PureFunc::MathRound, vec![float(input)], Type::Int)),
+                Some(InputValue::Int(expected))
+            );
+        }
+        let rounded_half = call(
+            PureFunc::MathRound,
+            vec![binary(BinOp::Div, neg(int(5)), int(2))],
+            Type::Int,
+        );
+        assert_eq!(value(&rounded_half), Some(InputValue::Int(-3)));
+    }
+
+    #[test]
+    fn rounding_and_casts_mirror_the_run_time_int_range() {
+        for expr in [
+            call(PureFunc::MathRound, vec![float(1e300)], Type::Int),
+            call(PureFunc::MathFloor, vec![neg(float(1e300))], Type::Int),
+            call(PureFunc::CastInt, vec![float(1e19)], Type::Int),
+            // `i64::MAX as f64` is 2^63, outside the int range.
+            call(
+                PureFunc::CastInt,
+                vec![float(9_223_372_036_854_775_807.0)],
+                Type::Int,
+            ),
+            // A widened int is a float at run time.
+            call(PureFunc::MathFloor, vec![widen(int(i64::MAX))], Type::Int),
+        ] {
+            assert_eq!(value(&expr), None, "{expr:?}");
+        }
+        assert_eq!(
+            value(&call(
+                PureFunc::CastInt,
+                vec![neg(float(9_223_372_036_854_775_808.0))],
+                Type::Int
+            )),
+            Some(InputValue::Int(i64::MIN))
+        );
+        let rounded = || {
+            call(
+                PureFunc::MathRound,
+                vec![binary(BinOp::Div, int(7), int(2))],
+                Type::Int,
+            )
+        };
+        assert_eq!(
+            value(&binary(
+                BinOp::Mul,
+                rounded(),
+                int(4_611_686_018_427_387_904)
+            )),
+            None
+        );
+        assert_eq!(
+            value(&binary(BinOp::Mul, rounded(), int(1))),
+            Some(InputValue::Int(4))
+        );
+    }
+
+    #[test]
+    fn other_pure_functions_mirror_the_vm() {
+        let min_int = binary(
+            BinOp::Sub,
+            binary(BinOp::Sub, int(0), int(i64::MAX)),
+            int(1),
+        );
+        assert_eq!(
+            value(&call(PureFunc::MathAbs, vec![min_int], Type::Int)),
+            None
+        );
+        assert_eq!(
+            value(&call(PureFunc::MathAbs, vec![neg(float(2.5))], Type::Float)),
+            Some(InputValue::Float(2.5))
+        );
+        assert_eq!(
+            value(&call(
+                PureFunc::MathSqrt,
+                vec![widen(binary(BinOp::Sub, int(0), int(1)))],
+                Type::Float
+            )),
+            None
+        );
+        assert_eq!(
+            value(&call(PureFunc::MathSqrt, vec![widen(int(16))], Type::Float)),
+            Some(InputValue::Float(4.0))
+        );
+        assert_eq!(
+            value(&call(PureFunc::MathMin, vec![int(2), int(3)], Type::Int)),
+            Some(InputValue::Int(2))
+        );
+        assert_eq!(
+            value(&call(
+                PureFunc::MathMax,
+                vec![int(2), int(3), int(-1)],
+                Type::Int
+            )),
+            Some(InputValue::Int(3))
+        );
+        assert_eq!(
+            value(&call(
+                PureFunc::MathMin,
+                vec![widen(int(2)), float(3.5)],
+                Type::Float
+            )),
+            Some(InputValue::Float(2.0))
+        );
+        assert_eq!(
+            value(&call(
+                PureFunc::MathMax,
+                vec![widen(int(2)), float(3.5)],
+                Type::Float
+            )),
+            Some(InputValue::Float(3.5))
+        );
+        assert_eq!(
+            value(&call(PureFunc::CastFloat, vec![int(3)], Type::Float)),
+            Some(InputValue::Float(3.0))
+        );
+        for func in [PureFunc::MathSin, PureFunc::MathPow, PureFunc::MathExp] {
+            assert_eq!(
+                value(&call(func, vec![float(1.0)], Type::Float)),
+                None,
+                "{func:?}"
+            );
+        }
+        // `math.round(x, precision)` is not folded.
+        assert_eq!(
+            value(&call(
+                PureFunc::MathRound,
+                vec![float(1.25), int(1)],
+                Type::Float
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn negated_int_calculations_that_read_a_variable_never_reach_a_float_argument() {
+        let mut analyzer = analyzer();
+        let temp = declare(&mut analyzer, "t", Type::Int);
+        analyzer.known_numbers.insert(
+            temp,
+            KnownNumber {
+                value: InputValue::Int(5),
+                uses_input_default: false,
+                float_ok: true,
+            },
+        );
+        let negated = analyzer
+            .ta_known_number(&neg(read(temp, Type::Int)))
+            .unwrap();
+        assert_eq!(negated.value, InputValue::Int(-5));
+        assert!(!negated.float_ok);
+        let calculated = analyzer
+            .ta_known_number(&neg(binary(BinOp::Add, read(temp, Type::Int), int(0))))
+            .unwrap();
+        assert_eq!(calculated.value, InputValue::Int(-5));
+        assert!(!calculated.float_ok);
+        let literal = analyzer.ta_known_number(&neg(int(5))).unwrap();
+        assert_eq!(literal.value, InputValue::Int(-5));
+        assert!(literal.float_ok);
+        let rounded = call(
+            PureFunc::MathRound,
+            vec![binary(BinOp::Div, neg(int(5)), int(2))],
+            Type::Int,
+        );
+        let known = analyzer.ta_known_number(&rounded).unwrap();
+        assert_eq!(known.value, InputValue::Int(-3));
+        assert!(known.float_ok);
+        assert!(Analyzer::hir_is_literal_only(&rounded));
+        assert!(!Analyzer::hir_is_literal_only(&call(
+            PureFunc::MathRound,
+            vec![read(temp, Type::Int)],
+            Type::Int
+        )));
+        assert_eq!(analyzer.ta_known_number(&neg(int(i64::MIN))), None);
+        // A float operand keeps `float_ok`.
+        let half = analyzer
+            .ta_known_number(&neg(binary(BinOp::Mul, read(temp, Type::Int), float(0.5))))
+            .unwrap();
+        assert_eq!(half.value, InputValue::Float(-2.5));
+        assert!(half.float_ok);
+    }
+
+    #[test]
+    fn variable_reads_carry_their_provenance() {
+        let mut analyzer = analyzer();
+        // An int stamp alone may come from a `series int` parameter.
+        let stamped = declare(&mut analyzer, "n", Type::Int);
+        analyzer.symbols[stamped.0 as usize].const_int = Some(20);
+        analyzer.ints_from_input_defaults.insert(stamped);
+        let known = analyzer.ta_known_number(&read(stamped, Type::Int)).unwrap();
+        assert_eq!(known.value, InputValue::Int(20));
+        assert!(known.uses_input_default);
+        assert!(!known.float_ok);
+        // The input default is carried through an operator.
+        let other = declare(&mut analyzer, "m", Type::Int);
+        analyzer.symbols[other.0 as usize].const_int = Some(3);
+        let sum = analyzer
+            .ta_known_number(&binary(
+                BinOp::Add,
+                read(other, Type::Int),
+                read(stamped, Type::Int),
+            ))
+            .unwrap();
+        assert_eq!(sum.value, InputValue::Int(23));
+        assert!(sum.uses_input_default);
+        let alone = analyzer.ta_known_number(&read(other, Type::Int)).unwrap();
+        assert!(!alone.uses_input_default);
+        // An unknown variable folds to nothing.
+        let unknown = declare(&mut analyzer, "u", Type::Float);
+        assert_eq!(analyzer.ta_known_number(&read(unknown, Type::Float)), None);
+    }
+
+    #[test]
+    fn parameter_temps_do_not_read_their_input_origin() {
+        let mut analyzer = analyzer();
+        let input = analyzer.analyze_expr(&ast_expr("input.float(1.7)"));
+        let origin = analyzer.input_origin_for_expr(&input).expect("an input");
+        let variable = declare(&mut analyzer, "o", Type::Float);
+        analyzer.input_origins.insert(variable, origin);
+        let known = analyzer
+            .ta_known_number(&read(variable, Type::Float))
+            .unwrap();
+        assert_eq!(known.value, InputValue::Float(1.7));
+        assert!(known.uses_input_default && known.float_ok);
+        let temp = declare(&mut analyzer, "p", Type::Float);
+        analyzer.input_origins.insert(temp, origin);
+        analyzer.arrow_inline_parameters.insert(temp);
+        assert_eq!(analyzer.ta_known_number(&read(temp, Type::Float)), None);
+    }
+
+    /// `ta_const_float` on a parsed argument: the folded value and the
+    /// number of errors it reported.
+    fn const_float(analyzer: &mut Analyzer<'_>, source: &str) -> (Option<f64>, usize) {
+        let mark = analyzer.diagnostics.mark();
+        let value = analyzer
+            .ta_const_float("ta.alma", "offset", &ast_expr(source), false)
+            .map(|(value, input)| {
+                assert_eq!(input, None);
+                value
+            });
+        let errors = analyzer
+            .diagnostics
+            .kept_since_mut(mark)
+            .iter()
+            .filter(|d| d.is_error())
+            .count();
+        (value, errors)
+    }
+
+    #[test]
+    fn a_stripped_sign_is_applied_once() {
+        let mut analyzer = analyzer();
+        let center = declare(&mut analyzer, "center", Type::Int);
+        analyzer.known_numbers.insert(
+            center,
+            KnownNumber {
+                value: InputValue::Int(5),
+                uses_input_default: false,
+                float_ok: true,
+            },
+        );
+        let c = declare(&mut analyzer, "c", Type::Float);
+        analyzer.known_numbers.insert(
+            c,
+            KnownNumber {
+                value: InputValue::Float(0.5),
+                uses_input_default: false,
+                float_ok: true,
+            },
+        );
+        assert_eq!(const_float(&mut analyzer, "-center"), (None, 1));
+        assert_eq!(const_float(&mut analyzer, "center"), (Some(5.0), 0));
+        assert_eq!(const_float(&mut analyzer, "-c"), (Some(-0.5), 0));
+        assert_eq!(const_float(&mut analyzer, "-(5 / 2)"), (Some(-2.5), 0));
+        assert_eq!(
+            const_float(&mut analyzer, "-math.round(5 / 2)"),
+            (Some(-3.0), 0)
+        );
+        assert_eq!(
+            const_float(&mut analyzer, "-(0 - 9223372036854775807 - 1)"),
+            (None, 1)
+        );
+
+        let mark = analyzer.diagnostics.mark();
+        let n = declare(&mut analyzer, "n", Type::Int);
+        analyzer.known_numbers.insert(
+            n,
+            KnownNumber {
+                value: InputValue::Int(10),
+                uses_input_default: false,
+                float_ok: true,
+            },
+        );
+        let width = analyzer.ta_const_int(
+            "ta.pivothigh",
+            "leftbars",
+            &ast_expr("-(n / 2)"),
+            0..=100,
+            true,
+        );
+        assert_eq!(width, None);
+        let errors: Vec<_> = analyzer.diagnostics.kept_since_mut(mark).to_vec();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].message.contains("must be at least 0, found -5"),
+            "{errors:?}"
+        );
+        assert_eq!(
+            analyzer.ta_const_int("ta.wma", "length", &ast_expr("n / 2"), 1..=100, true),
+            Some((5, None))
+        );
+    }
+
+    #[test]
+    fn input_free_calculated_wma_lengths_keep_the_fixed_route() {
+        for length in ["n / 2", "int(n / 2)", "math.round(math.sqrt(n))"] {
+            let (dump, diagnostics) = check(&format!(
+                "//@version=6\nindicator(\"t\")\nn = 20\nplot(ta.wma(close, {length}))\n"
+            ));
+            assert!(diagnostics.is_empty(), "{length}: {diagnostics:?}");
+            assert!(dump.contains("CallTaState ta.wma"), "{dump}");
+            assert!(!dump.contains("TaCallDynamic"), "{dump}");
+        }
+        let (dump, diagnostics) = check(
+            "//@version=6\nindicator(\"t\")\n\
+             hull(series float src, simple int len) =>\n    \
+             ta.wma(2 * ta.wma(src, len / 2) - ta.wma(src, len), math.round(math.sqrt(len)))\n\
+             plot(hull(close, 20))\n",
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(dump.matches("CallTaState ta.wma").count(), 3, "{dump}");
+        assert!(!dump.contains("TaCallDynamic"), "{dump}");
+        for length in ["n / 0", "math.round(1e300)", "n / 40", "n - 20"] {
+            let (dump, diagnostics) = check(&format!(
+                "//@version=6\nindicator(\"t\")\nn = 20\nplot(ta.wma(close, {length}))\n"
+            ));
+            assert_eq!(error_codes(&diagnostics), ["E0219"], "{length}");
+            assert!(!dump.contains("TaCallDynamic"), "{dump}");
+        }
+    }
+}
+
 fn w0004_count(diagnostics: &[Diagnostic]) -> usize {
     diagnostics
         .iter()

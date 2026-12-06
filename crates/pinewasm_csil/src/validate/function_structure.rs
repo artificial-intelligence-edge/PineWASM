@@ -1379,6 +1379,13 @@ mod tests {
                 "series slot 1 out of range",
             ),
             (
+                CsilInstr::WindowStatisticDynamic {
+                    slot: 1,
+                    func: crate::TaFunc::Wma,
+                },
+                "series slot 1 out of range",
+            ),
+            (
                 CsilInstr::JumpIfExact {
                     target: 1,
                     on: true,

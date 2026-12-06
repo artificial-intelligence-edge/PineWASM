@@ -2035,6 +2035,16 @@ impl<'r> Analyzer<'r> {
                 _ => None,
             })
         };
+        // The same conditions stamp a calculated number for fixed `ta.*`
+        // arguments, when the initializer has a foldable shape.
+        let known_number = if is_varip
+            || symbol_qualifier == Qualifier::Series
+            || !self.ast_foldable_number(value)
+        {
+            None
+        } else {
+            self.ta_known_number(&value_hir)
+        };
         let ta_int_input = if !is_varip && symbol_qualifier != Qualifier::Series {
             self.ast_ta_input(value).or_else(|| {
                 self.selected_ta_int_input(&value_hir)
@@ -2142,6 +2152,9 @@ impl<'r> Analyzer<'r> {
         }
         if let Some(formula) = ta_int_formula {
             self.ta_int_formulas.insert(id, formula);
+        }
+        if let Some(known) = known_number {
+            self.known_numbers.insert(id, known);
         }
         if let Some(plot_slot) = plot_handle {
             self.plot_handles.insert(id, plot_slot);
@@ -2521,6 +2534,7 @@ impl<'r> Analyzer<'r> {
         }
         // A reassigned variable no longer carries a known compile-time value.
         symbol.const_int = None;
+        self.known_numbers.remove(&symbol_id);
         self.ints_from_input_defaults.remove(&symbol_id);
         self.ta_int_inputs.remove(&symbol_id);
         self.ta_int_formulas.remove(&symbol_id);
