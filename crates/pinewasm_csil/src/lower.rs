@@ -7018,6 +7018,97 @@ mod pair_erasure_tests {
         assert!(!instr_exact_eq(&expr(1.0), &push(1.0)));
     }
 
+    /// A requested TA length calculated from inputs (`HtfExpr::TaFormula`)
+    /// is exactly equal to itself, differs on every field, and survives both
+    /// pair-erasure passes with the checker's approval.
+    #[test]
+    fn exact_eq_and_pair_erasure_accept_calculated_ta_lengths() {
+        use pinewasm_hir::{BuiltinSeries, TaFormulaOp, TaFunc, TaInputTarget};
+        let formula = |binding: Option<TaInputTarget>, ops: Vec<TaFormulaOp>, default: u32| {
+            HtfExpr::TaFormula {
+                func: TaFunc::Sma,
+                ta_slot: 0,
+                binding_target: binding,
+                ops,
+                default_length: default,
+                source: Box::new(HtfExpr::Source(BuiltinSeries::Close)),
+            }
+        };
+        let read = |expr: HtfExpr| CsilInstr::ReadSecurityExpr {
+            expr,
+            htf_seconds: 86_400,
+            timeframe_expr: None,
+            calendar_months: None,
+            gaps_on: false,
+            lookahead_on: false,
+        };
+        let plus_one = vec![
+            TaFormulaOp::Input(0),
+            TaFormulaOp::Const(1),
+            TaFormulaOp::Add,
+        ];
+        let bound = Some(TaInputTarget::Sma { slot: 1 });
+        let base = read(formula(bound, plus_one.clone(), 11));
+        // Chart-bound, request-only (no binding target) and nested forms.
+        let nested = read(HtfExpr::Binary {
+            op: pinewasm_hir::BinOp::Add,
+            int_result: false,
+            lhs: Box::new(formula(None, plus_one.clone(), 11)),
+            rhs: Box::new(HtfExpr::Const(1.0)),
+        });
+        for instr in [&base, &read(formula(None, plus_one.clone(), 11)), &nested] {
+            assert!(instr_exact_eq(instr, &instr.clone()), "{instr:?}");
+        }
+        let times_two = vec![
+            TaFormulaOp::Input(0),
+            TaFormulaOp::Const(2),
+            TaFormulaOp::Mul,
+        ];
+        for other in [
+            read(formula(bound, times_two, 11)),
+            read(formula(None, plus_one.clone(), 11)),
+            read(formula(
+                Some(TaInputTarget::Sma { slot: 2 }),
+                plus_one.clone(),
+                11,
+            )),
+            read(formula(bound, plus_one.clone(), 12)),
+            read(HtfExpr::TaInput {
+                func: TaFunc::Sma,
+                ta_slot: 0,
+                input: 0,
+                binding_target: TaInputTarget::Sma { slot: 1 },
+                default_length: 11,
+                source: Box::new(HtfExpr::Source(BuiltinSeries::Close)),
+            }),
+        ] {
+            assert!(!instr_exact_eq(&base, &other), "{other:?}");
+            assert!(!instr_exact_eq(&other, &base), "{other:?}");
+        }
+        // A dead literal store and a single-use transfer around formula reads.
+        let code = vec![
+            CsilInstr::PushI64(7),
+            CsilInstr::StoreUserSlotCurrent { slot: 0 },
+            base.clone(),
+            CsilInstr::StoreUserSlotCurrent { slot: 1 },
+            CsilInstr::ReadUserSlot { slot: 1, offset: 0 },
+            nested.clone(),
+            CsilInstr::Pop,
+            CsilInstr::Pop,
+            CsilInstr::Return,
+        ];
+        let spans = spans_for(code.len());
+        let slots = slot_defs(&[(false, false), (false, false)]);
+        let mut erased = 0;
+        for (_, pass, keep) in PASSES {
+            let run = stage((pass, keep), &code, &spans, &slots);
+            erased += run.starts.len();
+            assert_eq!(run.check(&slots), Ok(()));
+            assert!(run.after.contains(&base) && run.after.contains(&nested));
+        }
+        assert_eq!(erased, 2, "each pass erases one pair");
+    }
+
     #[test]
     fn exact_eq_agrees_with_derived_equality_off_floats() {
         let mut rng = Rng(0x1234_5678_9ABC_DEF1);
