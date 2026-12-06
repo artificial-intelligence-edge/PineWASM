@@ -397,6 +397,7 @@ pub(crate) fn check(args: &[String]) -> TaskResult {
     feature_check(&[])?;
     coverage_check(&[])?;
     crate::benchmark_subject::check(&[])?;
+    crate::benchmark_claims::run(&[])?;
     fuzz_smoke(&[])?;
     test(&[])?;
     crate::aot::chart_test(&[])

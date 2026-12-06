@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use pinewasm_hir::builtins::{CollectionFunc, PureFunc};
 use pinewasm_hir::{BinOp, HirExpr, HirExprKind, HirStmt, SymbolId, Type, UnOp};
 
-use crate::Analyzer;
+use crate::{request_loop, Analyzer};
 
 const MAX_ITERATIONS: usize = 256;
 const MAX_EXPANSION: usize = 32_768;
@@ -190,24 +190,19 @@ impl Expansion {
                     step,
                     body,
                     is_int: true,
-                    implicit_step,
                     ..
                 } => {
                     let start = self.expression(start, 0)?;
                     let mut i = integer(&start)?;
                     let first_end = integer(&self.expression(end, 0)?)?;
                     let raw_step = integer(&self.expression(step, 0)?)?;
-                    let step = if *implicit_step && i > first_end {
-                        raw_step.checked_neg()?
-                    } else {
-                        raw_step
-                    };
-                    if step == 0 {
-                        return None;
-                    }
+                    // An omitted `by` is the constant 1, so the bounds choose
+                    // the direction of every loop, as on the chart.
+                    let step = request_loop::signed_step(i, first_end, raw_step)?;
                     loop {
+                        // The end bound is read again before every visit.
                         let bound = integer(&self.expression(end, 0)?)?;
-                        if (step > 0 && i > bound) || (step < 0 && i < bound) {
+                        if request_loop::exits(step, i, bound) {
                             break;
                         }
                         self.iterations = self.iterations.checked_add(1)?;
@@ -226,7 +221,7 @@ impl Expansion {
                         if integer(self.values.get(counter)?)? != i {
                             return None;
                         }
-                        i = i.checked_add(step)?;
+                        i = request_loop::advance(i, step)?;
                     }
                 }
                 _ => return None,
