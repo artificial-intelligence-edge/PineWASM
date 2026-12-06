@@ -1627,7 +1627,11 @@ impl<'r> Analyzer<'r> {
     /// level of the expression: only the operands are held across that
     /// recursion.
     #[inline(never)]
-    fn fold_const_binary(op: BinOp, lhs: InputValue, rhs: InputValue) -> Option<InputValue> {
+    pub(crate) fn fold_const_binary(
+        op: BinOp,
+        lhs: InputValue,
+        rhs: InputValue,
+    ) -> Option<InputValue> {
         match op {
             BinOp::Add => match (&lhs, &rhs) {
                 (InputValue::Int(lhs), InputValue::Int(rhs)) => {

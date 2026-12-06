@@ -2881,9 +2881,6 @@ fn erased_drawing_fuel_test_module(program: &pinewasm_csil::CsilProgram) -> AotM
 fn standalone_wasm_with_prepare_and_run(
     program: &pinewasm_csil::CsilProgram,
 ) -> (Vec<u8>, Vec<i64>) {
-    use wasm_encoder::{ExportKind, ExportSection, Module, RawSection};
-    use wasmparser::{Operator, Parser, Payload};
-
     let wasm = compile_standalone_wasm_program(
         program,
         &StandaloneWasmOptions {
@@ -2892,6 +2889,14 @@ fn standalone_wasm_with_prepare_and_run(
         },
     )
     .unwrap();
+    export_prepare_and_run(wasm)
+}
+
+/// [`standalone_wasm_with_prepare_and_run`] for an artifact already compiled.
+fn export_prepare_and_run(wasm: Vec<u8>) -> (Vec<u8>, Vec<i64>) {
+    use wasm_encoder::{ExportKind, ExportSection, Module, RawSection};
+    use wasmparser::{Operator, Parser, Payload};
+
     pinewasm_aot::audit_standalone_wasm(&wasm).unwrap();
     let mut functions = 0;
     for payload in Parser::new(0).parse_all(&wasm) {
@@ -11843,10 +11848,22 @@ fn chart_budget_cut_matches(
     per_bar: u64,
     per_run: u64,
 ) -> Option<bool> {
+    chart_budget_cut_matches_with(program, aot, data, &RunOptions::default(), per_bar, per_run)
+}
+
+/// [`chart_budget_cut_matches`] over `base` options (input overrides).
+fn chart_budget_cut_matches_with(
+    program: &pinewasm_csil::CsilProgram,
+    aot: &AotModule,
+    data: &MarketData,
+    base: &RunOptions,
+    per_bar: u64,
+    per_run: u64,
+) -> Option<bool> {
     let options = RunOptions {
         max_instructions_per_bar: per_bar,
         max_instructions_per_run: per_run,
-        ..RunOptions::default()
+        ..base.clone()
     };
     let context = format!("chart grouped fuel bar={per_bar}, run={per_run}");
     let expected = run(program, data, &options);
@@ -12533,13 +12550,24 @@ fn sweep_standalone_budget_cuts(
     data: &MarketData,
     limit: u64,
 ) -> usize {
+    sweep_standalone_budget_cuts_with(program, aot, data, &RunOptions::default(), limit)
+}
+
+/// [`sweep_standalone_budget_cuts`] over `base` options (input overrides).
+fn sweep_standalone_budget_cuts_with(
+    program: &pinewasm_csil::CsilProgram,
+    aot: &AotModule,
+    data: &MarketData,
+    base: &RunOptions,
+    limit: u64,
+) -> usize {
     let stop_of = |result: &pinewasm_vm::RunOutcome| {
         result
             .errors
             .first()
             .map(|error| (error.kind, error.bar_index, error.instruction_offset))
     };
-    let free = stop_of(&run(program, data, &RunOptions::default()));
+    let free = stop_of(&run(program, data, base));
     let mut cuts = 0;
     for remaining in 0..=limit {
         let mut settled = true;
@@ -12548,14 +12576,14 @@ fn sweep_standalone_budget_cuts(
             (u64::MAX, remaining),
             (remaining, remaining),
         ] {
-            let done = chart_budget_cut_matches(program, aot, data, per_bar, per_run)
+            let done = chart_budget_cut_matches_with(program, aot, data, base, per_bar, per_run)
                 .expect("a standalone module never reroutes");
             cuts += usize::from(!done);
             settled &= done || {
                 let options = RunOptions {
                     max_instructions_per_bar: per_bar,
                     max_instructions_per_run: per_run,
-                    ..RunOptions::default()
+                    ..base.clone()
                 };
                 free.is_some() && stop_of(&run(program, data, &options)) == free
             };
@@ -14219,6 +14247,111 @@ fn timeframe_change_with_a_const_timeframe_compiles_as_the_literal() {
         if let Err(error) = compile_standalone_wasm_program(&program, &options) {
             panic!("{source}: must be a standalone module like the literal: {error:?}");
         }
+    }
+}
+
+/// Calculated compile-time `ta.*` arguments fold to fixed engine parameters,
+/// so a script with a calculated `ta.wma` length or ALMA offset compiles to
+/// native code and both back ends agree with the interpreter.
+#[test]
+fn calculated_fixed_ta_arguments_run_natively() {
+    let data = synthetic_data(64);
+    for source in [
+        // A calculated length.
+        "indicator(\"calculated wma length\")\nn = 20\nplot(ta.wma(close, n / 2))\n",
+        // Calculated ALMA offset and sigma.
+        "indicator(\"calculated alma\")\nplot(ta.alma(close, 9, 1.7 / 2, 2 * 3))\n",
+        // The Hull moving average.
+        "indicator(\"hull\")\n\
+         hull(series float src, simple int len) =>\n    \
+         ta.wma(2 * ta.wma(src, len / 2) - ta.wma(src, len), math.round(math.sqrt(len)))\n\
+         n = 20\nplot(hull(close, n))\n",
+    ] {
+        let program = compile_csil(source);
+        compile_program(&program)
+            .unwrap_or_else(|e| panic!("{source}: must compile natively: {e:?}"));
+        differential_with(source, &data, source);
+    }
+}
+
+/// A fractional calculated length reads its whole part, and rounding folds
+/// to the value both back ends compute for the same expression at run time.
+#[test]
+fn fractional_calculated_lengths_match_run_time_rounding() {
+    let source = "indicator(\"fractional calculated length\")\nn = 7\n\
+                  plot(ta.wma(close, n / 2))\n\
+                  plot(ta.wma(close, math.round(n / 2)))\n\
+                  plot(ta.wma(close, math.floor(n / 2)))\n\
+                  plot(n / 2)\nplot(math.round(n / 2))\nplot(int(n / 2))\n\
+                  plot(ta.wma(close, 3))\nplot(ta.wma(close, 4))\n";
+    let data = synthetic_data(32);
+    compile_program(&compile_csil(source)).expect("a fractional calculated length runs natively");
+    let outcome = differential_with_outcome(source, &data, "fractional calculated length");
+    let plot = |i: usize| &outcome.plots[i].values;
+    assert_eq!(plot(0), plot(6), "n / 2 reads length 3");
+    assert_eq!(plot(1), plot(7), "math.round(n / 2) is length 4");
+    assert_eq!(plot(2), plot(6), "math.floor(n / 2) is length 3");
+    for value in plot(4) {
+        assert!(
+            matches!(value, Value::Float(v) if *v == 4.0) || matches!(value, Value::Int(4)),
+            "{value:?}"
+        );
+    }
+}
+
+/// A held text input reads like an interpreter override at every budget: the
+/// held read is charged as the input read it is, not as a string constant,
+/// so every per-bar and run cut stops on the interpreter's bar and
+/// instruction with the same status.
+#[test]
+fn held_text_input_budget_sweep_matches_interpreter() {
+    let program = compile_csil(concat!(
+        "//@version=6\nindicator(\"Held fuel\")\n",
+        "mode = input.string(\"fast\", \"Mode\")\n",
+        "a = ta.sma(close, 3)\n",
+        "s = 0.0\n",
+        "for i = 0 to 2\n",
+        "    s += mode == \"slow\" ? close[i] : open[i]\n",
+        "plot(mode == \"fast\" ? a + s : a - s)\n",
+    ));
+    let data = synthetic_data(4);
+    for value in ["fast", "slow", "other"] {
+        // The ordinary tier hosts the unheld text input; its layout is
+        // reused with the host plan dropped, since the held module imports
+        // nothing.
+        let mut aot = compile_program(&program).unwrap();
+        assert!(
+            aot.layout.imports_vm,
+            "the ordinary tier hosts the text input"
+        );
+        let config = pinewasm_aot::StandaloneWasmBuildConfig {
+            held_text_inputs: [(0, value.to_string())].into(),
+            ..pinewasm_aot::StandaloneWasmBuildConfig::default()
+        };
+        let wasm = pinewasm_aot::compile_standalone_wasm_program_with_config(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Indicator,
+            },
+            &config,
+        )
+        .unwrap();
+        pinewasm_aot::audit_standalone_wasm(&wasm).unwrap();
+        let (wasm, groups) = export_prepare_and_run(wasm);
+        assert!(
+            !groups.is_empty(),
+            "the fixture must form standalone windows"
+        );
+        aot.wasm = wasm;
+        aot.layout.imports_vm = false;
+        aot.layout.host_sites.clear();
+        let mut base = RunOptions::default();
+        base.inputs.insert(0, InputValue::String(value.to_string()));
+        assert!(
+            sweep_standalone_budget_cuts_with(&program, &aot, &data, &base, 20_000) > 0,
+            "{value}"
+        );
     }
 }
 

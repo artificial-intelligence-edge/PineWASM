@@ -46,11 +46,47 @@ pub(crate) struct StringOptions {
     pub default_index: u32,
 }
 
+/// Caller-supplied text held at a fixed value, by input id. `Debug` prints
+/// each value's byte length only, never the text.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct HeldText(pub BTreeMap<u32, String>);
+
+impl std::fmt::Debug for HeldText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        debug_held_lengths(&self.0, f)
+    }
+}
+
+/// Formats a held-text map as `{id: <len> bytes, ...}`, so no held value
+/// reaches a log or error through `Debug`.
+pub(crate) fn debug_held_lengths(
+    held: &BTreeMap<u32, String>,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    struct Length(usize);
+    impl std::fmt::Debug for Length {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "<{} bytes>", self.0)
+        }
+    }
+    f.debug_map()
+        .entries(held.iter().map(|(id, value)| (id, Length(value.len()))))
+        .finish()
+}
+
 /// Facts consumed only by the standalone WebAssembly analyzer/schema/emitter.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StandaloneWasmProjection {
     pub string_inputs: BTreeMap<u32, StringOptions>,
     pub color_inputs: BTreeSet<u32>,
+    /// Free-form text inputs the caller held at a fixed value
+    /// (`StandaloneWasmBuildConfig::held_text_inputs`): input id to the
+    /// canonical constant-pool handle of the held text. A held read pushes
+    /// that handle, and has no wire parameter.
+    pub held_strings: BTreeMap<u32, u32>,
+    /// The held text itself, by input id, for the timeframe a held input
+    /// gives a `request.security` ([`SecurityTimeframe::of`]).
+    pub held_values: HeldText,
     pub canonical_string_cmp: BTreeSet<usize>,
     /// Host sites whose values/effects are proven chart-only.
     pub chart_only: BTreeSet<usize>,
@@ -568,6 +604,7 @@ impl SecuritySpec {
         instr: &CsilInstr,
         program: &CsilProgram,
         string_inputs: &BTreeMap<u32, StringOptions>,
+        held_values: &BTreeMap<u32, String>,
     ) -> Option<Self> {
         match instr {
             CsilInstr::ReadSecurity {
@@ -580,7 +617,12 @@ impl SecuritySpec {
                 lookahead_on,
             } => Some(Self {
                 source: security_source_code(*source)?,
-                timeframe: SecurityTimeframe::of(*htf_seconds, program, string_inputs)?,
+                timeframe: SecurityTimeframe::of(
+                    *htf_seconds,
+                    program,
+                    string_inputs,
+                    held_values,
+                )?,
                 gaps_on: *gaps_on,
                 lookahead_on: *lookahead_on,
                 program: Vec::new(),
@@ -596,7 +638,8 @@ impl SecuritySpec {
                 gaps_on,
                 lookahead_on,
             } => {
-                let timeframe = SecurityTimeframe::of(*htf_seconds, program, string_inputs)?;
+                let timeframe =
+                    SecurityTimeframe::of(*htf_seconds, program, string_inputs, held_values)?;
                 let ta_slots = expr.ta_slot_count();
                 let history_slots = expr.history_slot_count();
                 if ta_slots > MAX_EXPR_SLOTS || history_slots > MAX_EXPR_SLOTS {
@@ -681,6 +724,7 @@ impl SecurityTimeframe {
         htf_seconds: i64,
         program: &CsilProgram,
         string_inputs: &BTreeMap<u32, StringOptions>,
+        held_values: &BTreeMap<u32, String>,
     ) -> Option<Self> {
         if htf_seconds >= 0 {
             return (htf_seconds <= MAX_SECURITY_SECONDS).then_some(Self::Fixed(htf_seconds));
@@ -690,6 +734,12 @@ impl SecurityTimeframe {
         let decl = program.inputs.get(input as usize)?;
         if decl.kind != InputKind::String || input > u32::from(u16::MAX) {
             return None;
+        }
+        // A held input runs the caller's value, as an interpreter override
+        // would. An empty value is the chart's own period on both sides.
+        if let Some(held) = held_values.get(&input) {
+            let seconds = servable_timeframe_seconds(held);
+            return (seconds >= 0).then_some(Self::Fixed(seconds));
         }
         if let Some(options) = string_inputs.get(&input) {
             let seconds: Vec<i64> = decl
@@ -744,7 +794,19 @@ impl StandaloneWasmProjection {
     /// Clone the program and intern every finite string option.  The source
     /// program is untouched, so ordinary CSAW and VM paths keep their
     /// exact input and string-table behavior.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn prepare(program: &CsilProgram) -> Result<(CsilProgram, Self), AotError> {
+        Self::prepare_with_held(program, &BTreeMap::new())
+    }
+
+    /// [`Self::prepare`], with each input in `held` resolved to its held
+    /// text. The caller has checked that every id names a free-form text
+    /// input (`standalone_wasm_attempts`). An empty `held` gives exactly
+    /// what [`Self::prepare`] always gave.
+    pub fn prepare_with_held(
+        program: &CsilProgram,
+        held: &BTreeMap<u32, String>,
+    ) -> Result<(CsilProgram, Self), AotError> {
         let mut projected = program.clone();
         let mut out = Self::default();
 
@@ -833,6 +895,21 @@ impl StandaloneWasmProjection {
                 _ => {}
             }
         }
+
+        // A held value takes the first handle with its content, as an option
+        // does, so `held == "D"` compares equal handles exactly when the
+        // interpreter compares equal text.
+        for (&id, value) in held {
+            let handle = match projected.constants.iter().position(|item| item == value) {
+                Some(handle) => handle as u32,
+                None => {
+                    projected.constants.push(value.clone());
+                    (projected.constants.len() - 1) as u32
+                }
+            };
+            out.held_strings.insert(id, handle);
+        }
+        out.held_values = HeldText(held.clone());
 
         Ok((projected, out))
     }
@@ -1071,10 +1148,13 @@ impl StandaloneWasmProjection {
                     continue;
                 }
                 Some(TimeOpen::Lane(spec)) => (spec, true),
-                None => match SecuritySpec::of(instr, program, &self.string_inputs) {
-                    Some(spec) => (spec, false),
-                    None => continue,
-                },
+                None => {
+                    match SecuritySpec::of(instr, program, &self.string_inputs, &self.held_values.0)
+                    {
+                        Some(spec) => (spec, false),
+                        None => continue,
+                    }
+                }
             };
             // Identical plain requests share a lane; an expression keeps its
             // own, because its scratch lanes are its secondary context.
@@ -1147,7 +1227,9 @@ impl StandaloneWasmProjection {
             .iter()
             .map(|instr| match instr {
                 CsilInstr::ReadInput { input } => {
-                    self.string_inputs.contains_key(input) || self.color_inputs.contains(input)
+                    self.string_inputs.contains_key(input)
+                        || self.held_strings.contains_key(input)
+                        || self.color_inputs.contains(input)
                 }
                 _ => false,
             })
@@ -1448,7 +1530,10 @@ fn result_canons(
             }
             match instr {
                 CsilInstr::PushStr(_) | CsilInstr::PushNa => ResultCanon::Yes,
-                CsilInstr::ReadInput { input } if projection.string_inputs.contains_key(input) => {
+                CsilInstr::ReadInput { input }
+                    if projection.string_inputs.contains_key(input)
+                        || projection.held_strings.contains_key(input) =>
+                {
                     ResultCanon::Yes
                 }
                 CsilInstr::Select => ResultCanon::SelectArms,
@@ -1732,5 +1817,119 @@ mod cycle_tests {
         let on_cycle = blocks_on_cycles(&term, blocks);
         assert!(on_cycle[..blocks / 2].iter().all(|flag| !flag));
         assert!(on_cycle[blocks / 2..].iter().all(|flag| *flag));
+    }
+}
+
+#[cfg(test)]
+mod held_text_tests {
+    use super::{servable_timeframe_seconds, StandaloneWasmProjection, UNSERVABLE_TIMEFRAME};
+    use std::collections::BTreeMap;
+
+    /// The module's reading of a timeframe string against the interpreter's,
+    /// row by row. A held timeframe reaches `request.security` through
+    /// [`servable_timeframe_seconds`], and the interpreter reads the same
+    /// override with `timeframe_in_seconds`, so every row must agree except
+    /// the pinned ones below.
+    #[test]
+    fn servable_timeframe_seconds_agrees_with_interpreter_table() {
+        let agreeing = [
+            "1",
+            "5",
+            "60",
+            "240",
+            "1440",
+            "1S",
+            "30S",
+            "1D",
+            "3D",
+            "d",
+            "3d",
+            "30s",
+            " 60 ",
+            "\t1D\n",
+            " ",
+            "  ",
+            "abc",
+            "1.5",
+            "1x5",
+            "+5",
+            "-5",
+            "+2D",
+            "-2D",
+            "0",
+            "0D",
+            "0S",
+            "-0",
+            "1H",
+            "4h",
+            "Q",
+            "1Y",
+            "5é",
+            "99999999999999999999",
+            "D",
+        ];
+        for timeframe in agreeing {
+            assert_eq!(
+                servable_timeframe_seconds(timeframe),
+                pinewasm_vm::timeframe_in_seconds(timeframe),
+                "{timeframe:?}"
+            );
+        }
+        // Calendar weeks and months need the exchange timezone, and a
+        // timeframe beyond a hundred years is past the module's ceiling: the
+        // module cannot serve them, so a `request.security` that reads one
+        // stays a host site.
+        for timeframe in ["W", "1W", "2w", "M", "1M", "12M", "40000D", "99999999999"] {
+            assert_eq!(
+                servable_timeframe_seconds(timeframe),
+                UNSERVABLE_TIMEFRAME,
+                "{timeframe:?}"
+            );
+            assert!(
+                pinewasm_vm::timeframe_in_seconds(timeframe) > 0,
+                "{timeframe:?}"
+            );
+        }
+        // The empty string is the chart's own period to the module. The raw
+        // parser reads it as one day, but the interpreter never calls it
+        // with "" for an input-backed request: `security_input_timeframe`
+        // substitutes the chart timeframe first.
+        assert_eq!(servable_timeframe_seconds(""), 0);
+        assert_eq!(pinewasm_vm::timeframe_in_seconds(""), 86_400);
+    }
+
+    #[test]
+    fn projection_debug_prints_held_lengths_only() {
+        let source = "indicator(\"H\")\nmode = input.string(\"a\")\nplot(mode == \"a\" ? 1 : 0)\n";
+        let program =
+            pinewasm_compiler::compile(source, pinewasm_compiler::CompileOptions::default())
+                .program
+                .expect("program");
+        let held = BTreeMap::from([(0, "held-marker".to_string())]);
+        let (projected, projection) =
+            StandaloneWasmProjection::prepare_with_held(&program, &held).expect("prepare");
+        let debug = format!("{projection:?}");
+        assert!(debug.contains("{0: <11 bytes>}"), "{debug}");
+        assert!(!debug.contains("held-marker"), "{debug}");
+        // The value is a constant like any literal, at the first handle with
+        // its content.
+        let handle = projection.held_strings[&0] as usize;
+        assert_eq!(projected.constants[handle], "held-marker");
+        assert_eq!(
+            projected
+                .constants
+                .iter()
+                .position(|item| item == "held-marker"),
+            Some(handle)
+        );
+        // A held value equal to a literal takes the literal's handle.
+        let held = BTreeMap::from([(0, "a".to_string())]);
+        let (projected, projection) =
+            StandaloneWasmProjection::prepare_with_held(&program, &held).expect("prepare");
+        assert_eq!(projected.constants.len(), program.constants.len());
+        assert_eq!(
+            Some(projection.held_strings[&0] as usize),
+            program.constants.iter().position(|item| item == "a")
+        );
     }
 }
