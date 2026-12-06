@@ -8,10 +8,17 @@ This page describes hosted validation and the local change planner.
 
 CI runs full validation whenever a push updates `main`, including every merged
 pull request. There are no scheduled runs. Maintainers can also dispatch it
-manually on `main`; select `full` for a complete rerun. Pull-request events do
-not start this workflow. A release requires a successful full run on its exact
-commit. Explicit full reruns execute the validation commands again instead of
-reusing results from earlier runs.
+manually on `main`; select `full` for a complete rerun. A release requires a
+successful full run on its exact commit. Explicit full reruns execute the
+validation commands again instead of reusing results from earlier runs.
+
+A pull request into `main` from a branch of this repository also gets full
+validation before it merges: every job that a push to `main` runs, on the
+pull request's merge commit. It starts when the pull request is opened,
+reopened, marked ready for review, or receives a new push; a new push cancels
+that pull request's run in progress. Pull requests from forks do not run
+validation. Their `CI result` job fails without checking out their code; see
+[Pull requests](#pull-requests).
 
 Every job uses a reviewed GitHub-hosted runner image. The workflows check the
 repository name and immutable numeric ID, independently
@@ -29,6 +36,44 @@ build outputs do not replace this hosted result.
 An active run on `main` finishes even when newer commits arrive. GitHub retains
 only the newest pending run. This preserves a validated ancestor without
 claiming that an earlier success validates a later commit.
+
+## Pull requests
+
+The `pull_request` trigger runs the workflow with a read-only token and no
+repository secrets; the workflow never uses `pull_request_target`. Every job
+requires the pull request's head repository to be this repository, by its
+immutable numeric ID and by name, and its base branch to be `main`. The plan
+job checks those identities again before any repository code runs. A pull
+request from a fork therefore starts no validation job. Because GitHub reports
+a skipped required check as passing, `CI result` still runs for such a pull
+request and fails in its first step, before checkout.
+
+A pull-request run checks the commits from the merge base with `main` to the
+pull request's head, and the version step against what the merge would land:
+
+- `check-secrets --git-range BASE HEAD` and
+  `check-public-boundary --git-range BASE HEAD`, as on `main`;
+- `check-compiler-version --git-range MAIN MERGE`, from `main`'s head when the
+  run started to the tested merge commit: what the pull request's squash
+  commit would land must move the version exactly one SemVer step when it
+  changes compiler inputs. A step that `main` has already taken since the
+  branch diverged fails here, so merge `main` and bump again;
+- `check-dco BASE HEAD`, reported as a warning only. The human author's
+  `Signed-off-by` is added when the pull request is squash-merged, so its
+  branch commits are usually unsigned. The run on `main` after the merge
+  enforces the sign-off as described below.
+
+Build caches are only restored, never saved, so a pull-request run cannot
+change a cache that `main` reads. GitHub also scopes caches by branch: a pull
+request can read caches from `main`, but `main` never reads a pull request's
+caches. The Wasm package from a pull-request run is kept as a workflow artifact
+for 14 days and is never published; the npm publishing workflow accepts only
+successful push or dispatch runs on `main`.
+
+`CI result` rejects failed, cancelled, missing, or unexpectedly skipped
+selected jobs on pull requests as it does on `main`. A maintainer should make
+`CI result` a required status check for `main` in branch protection or a
+ruleset, so a pull request cannot merge until its run passes.
 
 ## Commit-range checks
 
@@ -70,7 +115,8 @@ commit. Run the same checks on your branch before opening a pull request;
 
 Outside pull requests remain subject to the separate
 [Contributor acceptance policy](../CONTRIBUTING.md#before-the-first-outside-contribution).
-A passing acceptance check is not a full CI run. Preserve the same-repository
+A passing acceptance check is not a full CI run, and a pull request from a fork
+does not start validation. Preserve the same-repository
 and identity guards when changing workflows; repository renames or transfers
 require coordinated changes to the workflow, result record and range checks, and
 policy tests. Runner routes must match the static allowlist, and no repository
@@ -96,7 +142,8 @@ An eligible baseline is a successful tested tree verified against immutable
 Git data and the run's own identity. A same-repository pull-request run
 can qualify after a squash merge only if its exact tested tree appears in the
 candidate's history. A similar tree, a missing result record, or a failed run cannot
-qualify. This planner capability does not enable pull-request workflow triggers.
+qualify. Pushes to `main` and pull requests always run full validation, so
+this matters only for a non-full manual dispatch.
 
 Isolated integration-test changes select whole test executables, including
 default and all-feature variants; no individual test-name filtering is used.

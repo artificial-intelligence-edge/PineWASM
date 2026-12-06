@@ -89,13 +89,16 @@ not committed.
 
 `cargo xtask ci` runs the complete local backend sweep. Hosted CI runs on
 `main` after every push, including a merged pull request, and by manual
-dispatch. There is no scheduled run or pull-request trigger. Run the checks
-required for your change before opening a pull request.
+dispatch. A pull request into `main` from a branch of this repository gets the
+same full validation before it merges, and its `CI result` check must pass.
+There is no scheduled run. Run the checks required for your change before
+opening a pull request.
 See [CI](docs/ci.md) for commit-range checks and
 [platform support](docs/platform-support.md) for the tested hosts and targets.
 
-Forks do not start this repository's validation checks, and outside
-contributions are not accepted yet; see [Outside contributions](#outside-contributions).
+Pull requests from forks do not start this repository's validation checks,
+and outside contributions are not accepted yet; see
+[Outside contributions](#outside-contributions).
 The workflows do not depend on repository visibility and cannot request
 self-hosted runners.
 
@@ -146,7 +149,10 @@ Signed-off-by: Jane Developer <jane@example.com>
 
 `git commit -s` adds the line for you. By signing off you certify that you
 wrote the change or otherwise have the right to submit it under the
-project's license. Unsigned commits cannot be merged.
+project's license. Unsigned commits cannot be merged. Pull requests are
+squash-merged, and the merged commit on `main` must carry the sign-off. CI
+on a pull request reports unsigned branch commits as a warning, and the run on
+`main` after the merge enforces the sign-off.
 
 Sign-off records provenance; it does not transfer your copyright or grant a
 separate proprietary-relicensing right. Unless you and AI Edge LLC enter a

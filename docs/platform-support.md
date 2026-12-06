@@ -10,8 +10,10 @@ Every lane uses an exact reviewed GitHub-hosted runner image.
 The workflow routes and their complete static allowlist are checked together;
 a repository variable or input cannot redirect a lane. Every push to `main`,
 including a merged pull request, starts full validation. Manual dispatch on
-`main` is also available; there is no schedule or pull-request trigger. A copy or fork does not run these
-canonical-repository lanes. Local checks use the same source
+`main` is also available, and a pull request from a branch of this repository
+gets the same validation before it merges; there is no schedule. A copy, a
+fork, or a pull request from a fork does not run these canonical-repository
+lanes. Local checks use the same source
 and toolchains. The configured images are ubuntu-24.04, ubuntu-24.04-arm, and macos-15.
 
 ## Host operating systems

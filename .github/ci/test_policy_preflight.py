@@ -159,12 +159,23 @@ class PolicyPreflightTests(unittest.TestCase):
         source = WORKFLOW.read_text()
         self.assertIn("CI_DISABLE_REUSE: ${{ inputs.full || 'false' }}", source)
         triggers = block_mapping(block_mapping(source, 0)['on'][1], 2)
-        self.assertEqual(set(triggers), {'push', 'workflow_dispatch'})
+        self.assertEqual(set(triggers), {'push', 'pull_request', 'workflow_dispatch'})
         self.assertEqual(block_mapping(triggers['push'][1], 4)['branches'][0], '[main]')
-        self.assertNotIn('github.event.pull_request', source)
-        self.assertIn("CI_FORCE_FULL: ${{ github.event_name == 'push' || inputs.full || 'false' }}", source)
+        # Pushes and pull requests always run every validation domain.
+        self.assertIn(
+            "CI_FORCE_FULL: ${{ github.event_name == 'push' || github.event_name == 'pull_request'"
+            " || inputs.full || 'false' }}",
+            source,
+        )
+        self.assertIn(
+            "CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || 'none' }}",
+            source,
+        )
         plan = self.workflow['plan']
-        self.assertIn('range_base: ${{ steps.range.outputs.base }}', plan)
+        self.assertIn(
+            'range_base: ${{ steps.range.outputs.base || steps.pull_request_range.outputs.base }}',
+            plan,
+        )
         [resolver] = [step for step in named_steps(plan) if '\n        id: range\n' in step]
         self.assertIn(
             "if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'",
@@ -191,6 +202,165 @@ class PolicyPreflightTests(unittest.TestCase):
         )
         # No range check may fall back to an empty range at the run's own commit.
         self.assertNotRegex(WORKFLOW.read_text(), r'BASE_SHA: .*\|\| github\.sha')
+
+
+PULL_REQUEST_GUARD = (
+    "(github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && "
+    "github.event.pull_request.head.repo.id == github.event.repository.id && "
+    "github.event.pull_request.head.repo.id == 1470159731 && "
+    "github.event.pull_request.head.repo.full_name == 'artificial-intelligence-edge/PineWASM')"
+)
+MAIN_GUARD = (
+    "((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && "
+    "github.ref == 'refs/heads/main')"
+)
+
+
+class PullRequestValidationTests(unittest.TestCase):
+    """Same-repository pull requests get full validation; forks never run it."""
+
+    def setUp(self):
+        self.source = WORKFLOW.read_text()
+        self.workflow = jobs(self.source)
+
+    def test_pull_request_trigger_targets_main_and_never_uses_pull_request_target(self):
+        triggers = block_mapping(block_mapping(self.source, 0)['on'][1], 2)
+        pull_request = block_mapping(triggers['pull_request'][1], 4)
+        self.assertEqual(pull_request['branches'][0], '[main]')
+        self.assertEqual(
+            pull_request['types'][0], '[opened, synchronize, reopened, ready_for_review]'
+        )
+        # Only the metadata-only contributor policy may use the privileged event.
+        for path in workflow_paths(WORKFLOW.parent):
+            if path.name == 'contributor-policy.yml':
+                continue
+            with self.subTest(workflow=path.name):
+                self.assertNotIn('pull_request_target', path.read_text())
+
+    def test_every_validation_job_requires_a_same_repository_pull_request(self):
+        for name, job in self.workflow.items():
+            fields = job_fields(job)
+            if 'runs-on' not in fields or name == 'result':
+                continue
+            with self.subTest(job=name):
+                condition = fields['if']
+                self.assertIn(f"({MAIN_GUARD} || {PULL_REQUEST_GUARD})", condition)
+                self.assertIn(f"github.repository_id == '{REPOSITORY_ID}'", condition)
+                self.assertIn(f"github.repository == '{REPOSITORY}'", condition)
+        # The called safety workflow runs only after the guarded plan succeeds,
+        # and its own jobs repeat the same-repository guard.
+        self.assertIn('needs.plan.outputs.safety', job_fields(self.workflow['runtime-safety'])['if'])
+        for name, job in jobs((WORKFLOW.parent / 'runtime-safety.yml').read_text()).items():
+            with self.subTest(workflow='runtime-safety.yml', job=name):
+                condition = job_fields(job)['if']
+                self.assertIn(PULL_REQUEST_GUARD.removeprefix('(').removesuffix(')'), condition)
+
+    def test_plan_rechecks_the_pull_request_identity_before_repository_code_runs(self):
+        plan = self.workflow['plan']
+        [step] = [step for step in named_steps(plan) if '\n        id: pull_request_range\n' in step]
+        self.assertIn("if: github.event_name == 'pull_request'", step)
+        for check in ('"${PR_HEAD_REPOSITORY_ID}" != 1470159731',
+                      '"${PR_HEAD_REPOSITORY}" != artificial-intelligence-edge/PineWASM',
+                      '"${GITHUB_REPOSITORY_ID}" != 1470159731',
+                      '"${PR_BASE_REF}" != main',
+                      'git merge-base --is-ancestor "${PR_HEAD_SHA}" HEAD',
+                      'base="$(git merge-base "${PR_BASE_SHA}" "${PR_HEAD_SHA}")"'):
+            self.assertIn(check, step)
+        self.assertNotIn('cargo', step)
+        # It runs straight after checkout, before the toolchain or any xtask.
+        self.assertLess(plan.index('uses: actions/checkout@'), plan.index('id: pull_request_range'))
+        self.assertLess(plan.index('id: pull_request_range'), plan.index('rustup toolchain install'))
+
+    def test_result_fails_a_fork_pull_request_before_checking_out_its_code(self):
+        result = self.workflow['result']
+        condition = job_fields(result)['if']
+        self.assertIn("always() && !cancelled()", condition)
+        self.assertIn(
+            f"({MAIN_GUARD} || (github.event_name == 'pull_request' && "
+            "github.event.pull_request.base.ref == 'main'))",
+            condition,
+        )
+        [step] = [step for step in named_steps(result)
+                  if 'name: Require a same-repository pull request' in step]
+        self.assertIn("if: github.event_name == 'pull_request'", step)
+        self.assertIn('"${PR_HEAD_REPOSITORY_ID}" != 1470159731', step)
+        self.assertIn('"${PR_HEAD_REPOSITORY}" != artificial-intelligence-edge/PineWASM', step)
+        self.assertIn('exit 1', step)
+        self.assertLess(result.index('Require a same-repository pull request'),
+                        result.index('uses: actions/checkout@'))
+
+    def test_pull_request_ranges_end_at_the_pull_request_head(self):
+        head = 'HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}'
+        for name in ('guard', 'secret-scan', 'dco'):
+            with self.subTest(job=name):
+                self.assertIn(head, self.workflow[name])
+        guard = self.workflow['guard']
+        # The version step is checked against main's current head and the
+        # tested merge commit, not the branch range.
+        self.assertIn('PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}', guard)
+        self.assertIn('check-compiler-version --git-range "${PR_BASE_SHA}" "${GITHUB_SHA}"', guard)
+        self.assertNotIn('check-compiler-version --git-range "${BASE_SHA}"', guard)
+        self.assertLess(guard.index('[[ "${GITHUB_EVENT_NAME}" == pull_request ]]'),
+                        guard.index('check-compiler-version --git-range'))
+        self.assertLess(guard.index('check-compiler-version --git-range'),
+                        guard.index('check-compiler-version --first-parent'))
+
+    def test_dco_is_reported_on_pull_requests_and_enforced_on_main(self):
+        dco = self.workflow['dco']
+        [step] = [step for step in named_steps(dco) if 'BASE_SHA:' in step]
+        branch = step.index('if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then')
+        warning = step.index('::warning::')
+        leave = step.index('exit 0', branch)
+        enforced = step.rindex('cargo run --locked -p pinewasm_xtask -- check-dco "${BASE_SHA}" "${HEAD_SHA}"')
+        self.assertLess(branch, warning)
+        self.assertLess(warning, leave)
+        self.assertLess(leave, enforced)
+        # The enforcing command is the last line and is not wrapped.
+        self.assertTrue(step.rstrip().endswith(
+            'cargo run --locked -p pinewasm_xtask -- check-dco "${BASE_SHA}" "${HEAD_SHA}"'))
+        self.assertNotIn('continue-on-error', step)
+        # The check machinery itself still blocks every full run.
+        self.assertIn('check-dco --self-test', dco)
+
+    def test_pull_requests_have_their_own_cancellable_concurrency_group(self):
+        value, body = block_mapping(self.source, 0)['concurrency']
+        self.assertFalse(value.strip())
+        concurrency = {key: item[0].strip() for key, item in block_mapping(body, 2).items()}
+        self.assertEqual(
+            concurrency['group'],
+            "${{ github.event_name == 'pull_request' && format('{0}-{1}-pull-request-{2}', "
+            "github.workflow, github.repository, github.event.pull_request.number) || "
+            "format('{0}-{1}-{2}', github.workflow, github.repository, github.ref_name) }}",
+        )
+        # Main runs keep finishing; only pull-request runs are replaced.
+        self.assertEqual(concurrency['cancel-in-progress'],
+                         "${{ github.event_name == 'pull_request' }}")
+
+    def test_pull_request_runs_get_a_read_only_token_and_no_secrets(self):
+        value, body = block_mapping(self.source, 0)['permissions']
+        self.assertFalse(value.strip())
+        self.assertEqual(
+            {key: item[0].strip() for key, item in block_mapping(body, 2).items()},
+            {'contents': 'read', 'actions': 'read'},
+        )
+        for name, job in self.workflow.items():
+            with self.subTest(job=name):
+                self.assertNotIn('permissions', job_fields(job))
+        for filename in ('ci.yml', 'runtime-safety.yml'):
+            with self.subTest(workflow=filename):
+                text = (WORKFLOW.parent / filename).read_text()
+                self.assertNotRegex(text, r'\bsecrets\.[A-Za-z_]')
+                self.assertNotIn('secrets: inherit', text)
+                self.assertNotRegex(text, re.compile(r'^\s*\w+: write\s*$', re.MULTILINE))
+
+    def test_only_main_ci_runs_can_publish(self):
+        publisher = (WORKFLOW.parent / 'npm-publish.yml').read_text()
+        triggers = block_mapping(block_mapping(publisher, 0)['on'][1], 2)
+        self.assertEqual(block_mapping(triggers['workflow_run'][1], 4)['branches'][0], '[main]')
+        condition = job_fields(jobs(publisher)['publish'])['if']
+        self.assertIn("(github.event.workflow_run.event == 'push' || "
+                      "github.event.workflow_run.event == 'workflow_dispatch')", condition)
+        self.assertIn('(.event == "push" or .event == "workflow_dispatch")', publisher)
 
 
 # Fixed GitHub-hosted images, reviewed with workflows and platform support.
@@ -403,10 +573,14 @@ class RunnerTrustTests(unittest.TestCase):
                 self.assertIn("github.ref == 'refs/heads/main'", condition, name)
                 self.assertIn("github.event_name == 'push'", condition, name)
                 self.assertIn("github.event_name == 'workflow_dispatch'", condition, name)
-                self.assertNotIn('github.event.pull_request', condition, name)
+                # Pull requests run only from this repository's own branches;
+                # `CI result` instead fails other pull requests in its first step.
+                if name != 'result':
+                    self.assertIn(PULL_REQUEST_GUARD, condition, name)
             elif publisher:
                 for guard in ("github.ref == 'refs/heads/main'", "github.event_name == 'workflow_dispatch'",
                               "github.event_name == 'workflow_run'", "github.event.workflow_run.conclusion == 'success'",
+                              "github.event.workflow_run.event == 'push'",
                               "github.event.workflow_run.head_repository.id == github.event.repository.id"):
                     self.assertIn(guard, condition, name)
             elif not contributor_policy:
