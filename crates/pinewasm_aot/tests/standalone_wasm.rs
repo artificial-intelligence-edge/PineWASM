@@ -26,7 +26,7 @@ use pinewasm_aot::{
     StandaloneWasmOptions, StandaloneWasmSignalSemantics,
 };
 use pinewasm_compiler::{compile, CompileOptions};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The expected-failure class prefix, exactly as compatible hosts match
 /// it: colon and trailing space included.
@@ -3597,6 +3597,17 @@ fn vm_posture_with(
     timeframe: &str,
     inputs: &[(u32, &str)],
 ) -> SignalSeries {
+    vm_posture_of_program(&compile_csil(source), plot, bars, timeframe, inputs)
+}
+
+/// [`vm_posture_with`] over an already compiled program.
+fn vm_posture_of_program(
+    program: &pinewasm_csil::CsilProgram,
+    plot: usize,
+    bars: &[Bar],
+    timeframe: &str,
+    inputs: &[(u32, &str)],
+) -> SignalSeries {
     use pinewasm_mir::Value;
     use pinewasm_vm::{run, MarketData, RunOptions};
     let data = MarketData {
@@ -3616,7 +3627,7 @@ fn vm_posture_with(
             pinewasm_hir::InputValue::String((*value).to_string()),
         );
     }
-    let outcome = run(&compile_csil(source), &data, &options);
+    let outcome = run(program, &data, &options);
     assert!(
         outcome.errors.is_empty(),
         "interpreter run: {:?}",
@@ -4026,6 +4037,40 @@ fn a_compound_request_reads_its_lengths_and_timeframe_from_inputs() {
 }
 
 #[test]
+fn one_resident_module_follows_calculated_lengths_across_evaluations() {
+    // The run prelude evaluates the chart formula and the request formula
+    // again on every evaluation, so one instance follows each selection.
+    let template = concat!(
+        "indicator(\"SEC-FORMULA\")\n",
+        "n = input.int(4, \"Length\")\n",
+        "fast = ta.sma(close, FAST)\n",
+        "slow = request.security(syminfo.tickerid, \"240\", ta.sma(close, SLOW))\n",
+        "plot(na(slow) ? 0 : fast > slow ? 1 : -1, \"Signal\")\n",
+    );
+    let source = template.replace("FAST", "n + 1").replace("SLOW", "n * 2");
+    let wasm = compile_standalone_wasm_sliced(&source, 0, true).expect("compiles");
+    audit_standalone_wasm(&wasm).expect("importless");
+    let bars = spaced_walk(420, 3_600_000, false);
+    let mut module = StandaloneWasm::new(&wasm);
+    let mut seen = Vec::new();
+    for n in [4_i64, 9, 4] {
+        let params = format!("\"params\":{{\"length\":{n}}},");
+        let got = posture_signals(&module.evaluate(&wire(&params, &bars)).expect("evaluates"));
+        let literal = template
+            .replace("FAST", &(n + 1).to_string())
+            .replace("SLOW", &(n * 2).to_string());
+        assert_same_signals(
+            &got,
+            &vm_posture(&literal, 0, &bars, "60"),
+            &format!("length {n}"),
+        );
+        seen.push(got);
+    }
+    assert_eq!(seen[0], seen[2], "a repeated selection");
+    assert_ne!(seen[0], seen[1], "the selection changes the signals");
+}
+
+#[test]
 fn a_request_that_never_executes_cannot_fail_the_evaluation() {
     // The interpreter evaluates a request only when its instruction runs, so
     // a timeframe or length it could not serve is harmless behind a branch
@@ -4173,6 +4218,480 @@ fn ordered_scan_source_preserves_standalone_signal_export_by_selecting_literal_t
         &vm_posture(&source, 4, &alternating(257), "60"),
         "indexed source versus standalone literal target",
     );
+}
+
+// ---------------------------------------------------------------------------
+// Held text inputs: `StandaloneWasmBuildConfig::held_text_inputs`.
+
+fn held_config(held: &[(u32, &str)], signal_slice: bool) -> StandaloneWasmBuildConfig {
+    StandaloneWasmBuildConfig {
+        signal_semantics: StandaloneWasmSignalSemantics::PostureEvents,
+        signal_slice,
+        held_text_inputs: held
+            .iter()
+            .map(|(id, value)| (*id, (*value).to_string()))
+            .collect(),
+        ..StandaloneWasmBuildConfig::default()
+    }
+}
+
+fn compile_held(
+    source: &str,
+    plot: usize,
+    held: &[(u32, &str)],
+    signal_slice: bool,
+) -> Result<Vec<u8>, AotError> {
+    compile_standalone_wasm_program_with_config(
+        &compile_csil(source),
+        &slice_options(plot),
+        &held_config(held, signal_slice),
+    )
+}
+
+fn held_refusal(source: &str, held: &[(u32, &str)]) -> pinewasm_aot::StandaloneRefusal {
+    standalone_eligibility(
+        &compile_csil(source),
+        &slice_options(0),
+        &held_config(held, true),
+    )
+    .expect_err("refused")
+}
+
+/// The module's posture events for `source` with `held`, checked against the
+/// interpreter run that overrides the same inputs with the same strings.
+fn assert_held_matches_interpreter(source: &str, plot: usize, held: &[(u32, &str)], what: &str) {
+    let bars = walk(300);
+    let wasm = compile_held(source, plot, held, true)
+        .unwrap_or_else(|error| panic!("{what}: held input compiles: {error:?}"));
+    audit_standalone_wasm(&wasm).expect("importless");
+    assert_same_signals(
+        &posture_of(&wasm, &bars),
+        &vm_posture_with(source, plot, &bars, "1", held),
+        what,
+    );
+}
+
+const HELD_CALLS: [&str; 5] = [
+    "input.string(\"D\", \"Text\")",
+    "input.timeframe(\"D\", \"Text\")",
+    "input.session(\"D\", \"Text\")",
+    "input.symbol(\"D\", \"Text\")",
+    "input.text_area(\"D\", \"Text\")",
+];
+
+#[test]
+fn held_text_input_compiles_for_each_text_input_call() {
+    for call in HELD_CALLS {
+        let source = format!(
+            "indicator(\"INPUTS\")\ntext = {call}\nplot(text == \"D\" and close > open ? 1 : -1, \"Signal\")\n"
+        );
+        // Unheld, the read needs a host (pinned by
+        // `display_code_outside_the_signal_no_longer_refuses_the_script`).
+        assert!(!host_features_of(&source, 0).is_empty(), "{call}");
+        for value in ["D", "X"] {
+            assert_held_matches_interpreter(
+                &source,
+                0,
+                &[(0, value)],
+                &format!("{call} = {value:?}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn held_text_input_equality_and_switch_select_the_interpreter_arm() {
+    let source = concat!(
+        "indicator(\"HELD-EQ\")\n",
+        "mode = input.string(\"A\", \"Mode\")\n",
+        "s = switch mode\n",
+        "    \"A\" => close > open ? 1 : -1\n",
+        "    \"B\" => -1\n",
+        "    => 1\n",
+        "same = mode == \"B\" or mode != \"C\"\n",
+        "plot(same ? s : close > open ? -1 : 1, \"Signal\")\n",
+    );
+    // Equal to a literal, to the other literals, and to none of them.
+    for value in ["A", "B", "C", "Z", ""] {
+        assert_held_matches_interpreter(source, 0, &[(0, value)], &format!("held {value:?}"));
+    }
+
+    // A pool that holds "B" twice: the held value must take the handle the
+    // comparison's literal resolves to.
+    let mut program = compile_csil(source);
+    let first = program
+        .constants
+        .iter()
+        .position(|value| value == "B")
+        .expect("B constant") as u32;
+    let duplicate = program.constants.len() as u32;
+    program.constants.push("B".to_string());
+    let mut seen = 0;
+    for instr in &mut program.functions[0].code {
+        if matches!(instr, pinewasm_csil::CsilInstr::PushStr(handle) if *handle == first) {
+            seen += 1;
+            if seen == 2 {
+                *instr = pinewasm_csil::CsilInstr::PushStr(duplicate);
+            }
+        }
+    }
+    assert!(seen >= 2, "fixture must push B twice");
+    // The edit no longer reproduces the optimized code's budget reference;
+    // both sides below run the edited program without one.
+    program.functions[0].budget_reference = None;
+    pinewasm_csil::validate(&program).expect("duplicate-content pool is valid CSIL");
+    let bars = walk(300);
+    for value in ["A", "B", "C"] {
+        let wasm = compile_standalone_wasm_program_with_config(
+            &program,
+            &slice_options(0),
+            &held_config(&[(0, value)], true),
+        )
+        .expect("compiles");
+        assert_same_signals(
+            &posture_of(&wasm, &bars),
+            &vm_posture_of_program(&program, 0, &bars, "1", &[(0, value)]),
+            &format!("duplicate pool, held {value:?}"),
+        );
+    }
+}
+
+#[test]
+fn held_text_input_with_signal_slice_on_and_off() {
+    // Plot 0 is display only and reads a second held input; the slice drops
+    // that read, the whole program keeps it.
+    let source = concat!(
+        "indicator(\"HELD-SLICE\")\n",
+        "mode = input.string(\"up\", \"Mode\")\n",
+        "note = input.text_area(\"x\", \"Note\")\n",
+        "plot(note == \"x\" ? 1 : 0, \"Display\")\n",
+        "plot(mode == \"up\" ? (close > open ? 1 : -1) : (close > open ? -1 : 1), \"Signal\")\n",
+    );
+    let bars = walk(300);
+    for held in [&[(0, "up"), (1, "y")][..], &[(0, "down"), (1, "x")]] {
+        let expected = vm_posture_with(source, 1, &bars, "1", held);
+        for slice in [true, false] {
+            let wasm = compile_held(source, 1, held, slice).expect("compiles");
+            assert_same_signals(
+                &posture_of(&wasm, &bars),
+                &expected,
+                &format!("{held:?}, slice {slice}"),
+            );
+        }
+    }
+    // Holding only the signal's input: the slice compiles, and the whole
+    // program still needs a host for the unheld display input.
+    let wasm = compile_held(source, 1, &[(0, "down")], true).expect("the slice compiles");
+    assert_same_signals(
+        &posture_of(&wasm, &bars),
+        &vm_posture_with(source, 1, &bars, "1", &[(0, "down")]),
+        "only the signal input held",
+    );
+    assert!(matches!(
+        compile_held(source, 1, &[(0, "down")], false),
+        Err(AotError::StandaloneWasmNotStandalone(_))
+    ));
+
+    // A program the standalone compile first rewrites to its literal scan
+    // keeps its declarations, so the held input still resolves.
+    let scan = format!(
+        "{}\nflip = input.string(\"up\", \"Flip\")\nvote = array.sum(predictions)\nplot((flip == \"up\" ? 1 : -1) * (vote > 0 ? 1 : vote < 0 ? -1 : 0), \"Backtest Signal\")\n",
+        include_str!("../../../tests/regression/indexed_distance_scan.pine")
+    );
+    let program = compile(&scan, CompileOptions::default()).program.unwrap();
+    let flip = program
+        .inputs
+        .iter()
+        .find(|decl| decl.title.as_deref() == Some("Flip"))
+        .expect("flip input")
+        .id;
+    let bars = alternating(257);
+    for value in ["up", "down"] {
+        let expected = vm_posture_with(&scan, 4, &bars, "60", &[(flip, value)]);
+        for slice in [true, false] {
+            let wasm = compile_standalone_wasm_program_with_config(
+                &program,
+                &slice_options(4),
+                &held_config(&[(flip, value)], slice),
+            )
+            .expect("the literal scan compiles with a held input");
+            let mut module = StandaloneWasm::new(&wasm);
+            let got = posture_signals(&module.evaluate(&wire_v1(&bars)).expect("evaluate"));
+            assert_same_signals(&got, &expected, &format!("scan, {value:?}, slice {slice}"));
+        }
+    }
+}
+
+#[test]
+fn empty_held_map_emits_identical_bytes() {
+    for source in [
+        TA_POSTURE,
+        "indicator(\"T\")\nfeature = input.string(\"RSI\", \"F\", options=[\"RSI\", \"WT\"])\nplot(feature == \"RSI\" and close > open ? 1 : -1)\n",
+        "indicator(\"T\")\ntf = input.string(\"60\", \"TF\", options=[\"60\", \"D\"])\nh = request.security(syminfo.tickerid, tf, close)\nplot(na(h) ? 0 : close > h ? 1 : -1)\n",
+    ] {
+        let program = compile_csil(source);
+        let options = slice_options(0);
+        let default = compile_standalone_wasm_program_with_config(
+            &program,
+            &options,
+            &StandaloneWasmBuildConfig::default(),
+        )
+        .expect("compiles");
+        let empty = compile_standalone_wasm_program_with_config(
+            &program,
+            &options,
+            &StandaloneWasmBuildConfig {
+                held_text_inputs: BTreeMap::new(),
+                ..StandaloneWasmBuildConfig::default()
+            },
+        )
+        .expect("compiles");
+        assert_eq!(sha256(&default), sha256(&empty), "{source}");
+    }
+}
+
+#[test]
+fn held_text_input_refusals() {
+    use pinewasm_aot::{RefusalClass, StandaloneRefusalSite, MAX_HELD_TEXT_TOTAL_BYTES};
+    use pinewasm_hir::MAX_INPUT_ACTIVE_STRING_BYTES;
+
+    let source = concat!(
+        "indicator(\"HELD-REFUSE\")\n",
+        "text = input.string(\"D\", \"Text\")\n",
+        "len = input.int(3, \"Len\")\n",
+        "pick = input.string(\"A\", \"Pick\", options=[\"A\", \"B\"])\n",
+        "plot(text == \"D\" and pick == \"A\" and close > open + len ? 1 : -1, \"Signal\")\n",
+    );
+    const SECRET: &str = "held-value-marker";
+    let assert_invalid = |held: &[(u32, &str)], id: u32, needle: &str| {
+        let refusal = held_refusal(source, held);
+        assert_eq!(refusal.kind(), "StandaloneWasmInvalidOptions", "{needle}");
+        assert_eq!(refusal.class(), RefusalClass::Capability, "{needle}");
+        assert_eq!(
+            refusal.site(),
+            Some(StandaloneRefusalSite::Input { id }),
+            "{needle}"
+        );
+        let message = refusal.as_aot_error().to_string();
+        assert!(message.contains(needle), "{message}");
+        assert!(!message.contains(SECRET), "{message}");
+        // The compile reports the same error.
+        let compiled = compile_held(source, 0, held, true).expect_err("refused");
+        assert_eq!(compiled.to_string(), message);
+    };
+    assert_invalid(&[(9, SECRET)], 9, "does not declare");
+    assert_invalid(&[(1, SECRET)], 1, "not a text input");
+    assert_invalid(&[(2, SECRET)], 2, "select its value with params instead");
+
+    let at_limit = "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES);
+    compile_held(source, 0, &[(0, &at_limit)], true).expect("a value at the limit compiles");
+    let over = format!(
+        "{SECRET}{}",
+        "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES + 1 - SECRET.len())
+    );
+    assert_invalid(
+        &[(0, &over)],
+        0,
+        &format!("{} bytes", MAX_INPUT_ACTIVE_STRING_BYTES + 1),
+    );
+
+    // The total: sixteen values at the per-value limit fill it exactly.
+    let count = MAX_HELD_TEXT_TOTAL_BYTES / MAX_INPUT_ACTIVE_STRING_BYTES;
+    let mut many = String::from("indicator(\"HELD-TOTAL\")\n");
+    for i in 0..=count {
+        many.push_str(&format!("s{i} = input.string(\"\", \"S{i}\")\n"));
+    }
+    many.push_str("plot(s0 == \"\" and close > open ? 1 : -1, \"Signal\")\n");
+    let value = format!(
+        "{SECRET}{}",
+        "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES - SECRET.len())
+    );
+    let held: Vec<(u32, &str)> = (0..=count as u32).map(|id| (id, value.as_str())).collect();
+    standalone_eligibility(
+        &compile_csil(&many),
+        &slice_options(0),
+        &held_config(&held[..count], true),
+    )
+    .expect("a total at the limit is accepted");
+    let refusal = standalone_eligibility(
+        &compile_csil(&many),
+        &slice_options(0),
+        &held_config(&held, true),
+    )
+    .expect_err("over the total");
+    assert_eq!(refusal.kind(), "StandaloneWasmInvalidOptions");
+    assert_eq!(
+        refusal.site(),
+        Some(StandaloneRefusalSite::Input { id: count as u32 })
+    );
+    let message = refusal.as_aot_error().to_string();
+    assert!(
+        message.contains(&format!(
+            "{} bytes in total",
+            MAX_HELD_TEXT_TOTAL_BYTES + MAX_INPUT_ACTIVE_STRING_BYTES
+        )) && message.contains(&format!("{MAX_HELD_TEXT_TOTAL_BYTES}-byte limit")),
+        "{message}"
+    );
+    assert!(!message.contains(SECRET), "{message}");
+
+    // The entry count: one entry past the limit is refused at that entry,
+    // ahead of the unknown ids it must contain.
+    let ids: Vec<(u32, &str)> = (0..=pinewasm_aot::MAX_HELD_TEXT_INPUTS as u32)
+        .map(|id| (id, ""))
+        .collect();
+    let refusal = held_refusal(source, &ids);
+    assert_eq!(refusal.kind(), "StandaloneWasmInvalidOptions");
+    assert_eq!(
+        refusal.site(),
+        Some(StandaloneRefusalSite::Input {
+            id: pinewasm_aot::MAX_HELD_TEXT_INPUTS as u32
+        })
+    );
+    let message = refusal.as_aot_error().to_string();
+    assert!(
+        message.contains(&format!(
+            "more than {} entries",
+            pinewasm_aot::MAX_HELD_TEXT_INPUTS
+        )),
+        "{message}"
+    );
+}
+
+#[test]
+fn held_text_input_content_consumers_stay_refused() {
+    for (consumer, name) in [
+        ("str.length(text) > 1", "str.length"),
+        ("text + \"x\" == \"Dx\"", "string concatenation (+)"),
+    ] {
+        let source = format!(
+            "indicator(\"HELD-CONSUMER\")\ntext = input.string(\"D\", \"Text\")\nplot({consumer} and close > open ? 1 : -1, \"Signal\")\n"
+        );
+        let refusal = held_refusal(&source, &[(0, "D")]);
+        assert_eq!(refusal.kind(), "StandaloneWasmNotStandalone", "{consumer}");
+        let features = refusal.host_features();
+        assert!(
+            features.iter().any(|feature| feature == name),
+            "{features:?}"
+        );
+        assert!(
+            !features
+                .iter()
+                .any(|feature| feature.contains("with no options list")),
+            "{features:?}"
+        );
+    }
+    // Interior NUL is ordinary content, as it is for an interpreter override.
+    let source = "indicator(\"HELD-NUL\")\ntext = input.string(\"D\", \"Text\")\nplot(text == \"a\\u0000b\" or close > open ? 1 : -1, \"Signal\")\n";
+    for value in ["a\0b", "a\0c"] {
+        assert_held_matches_interpreter(source, 0, &[(0, value)], &format!("{value:?}"));
+    }
+}
+
+#[test]
+fn held_config_debug_omits_values() {
+    let config = held_config(&[(3, "secret-text")], true);
+    let debug = format!("{config:?}");
+    assert!(
+        debug.contains("held_text_inputs: {3: <11 bytes>}"),
+        "{debug}"
+    );
+    assert!(!debug.contains("secret-text"), "{debug}");
+}
+
+#[test]
+fn held_text_input_has_no_wire_parameter() {
+    let source = concat!(
+        "indicator(\"HELD-SCHEMA\")\n",
+        "mode = input.string(\"up\", \"Mode\")\n",
+        "len = input.int(2, \"Len\")\n",
+        "plot(mode == \"up\" and close > open[len] ? 1 : -1, \"Signal\")\n",
+    );
+    let wasm = compile_held(source, 0, &[(0, "down")], true).expect("compiles");
+    let schema = custom_json(&wasm, schema::PARAMETER_SCHEMA_SECTION);
+    let names: Vec<&str> = schema
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["len"]);
+    let bars = walk(200);
+    let mut module = StandaloneWasm::new(&wasm);
+    let plain = module.evaluate(&wire_v1(&bars)).expect("evaluate");
+    let with_key = module
+        .evaluate(&wire("\"version\":1,\"params\":{\"mode\":0},", &bars))
+        .expect("an unknown key is ignored");
+    assert_eq!(plain, with_key);
+    assert_same_signals(
+        &posture_signals(&plain),
+        &vm_posture_with(source, 0, &bars, "1", &[(0, "down")]),
+        "held down",
+    );
+}
+
+#[test]
+fn held_timeframe_drives_same_symbol_request_security() {
+    let source = concat!(
+        "indicator(\"HELD-SEC\")\n",
+        "tf = input.timeframe(\"240\", \"Trend Timeframe\")\n",
+        "h = request.security(syminfo.tickerid, tf, close)\n",
+        "plot(na(h) ? 0 : close > h ? 1 : -1, \"Signal\")\n",
+    );
+    let bars = spaced_walk(400, 3_600_000, true);
+    // A minute count, a day, the chart's own period, and a blank value that
+    // both sides read as one day.
+    for value in ["120", "D", "", " "] {
+        let wasm = compile_held(source, 0, &[(0, value)], true).expect("a servable timeframe");
+        audit_standalone_wasm(&wasm).expect("importless");
+        let mut module = StandaloneWasm::new(&wasm);
+        let got = posture_signals(&module.evaluate(&wire_v1(&bars)).expect("evaluate"));
+        assert_same_signals(
+            &got,
+            &vm_posture_with(source, 0, &bars, "60", &[(0, value)]),
+            &format!("held {value:?}"),
+        );
+    }
+}
+
+#[test]
+fn held_unservable_timeframe_refuses_only_the_request() {
+    let source = concat!(
+        "indicator(\"HELD-SEC\")\n",
+        "tf = input.timeframe(\"240\", \"Trend Timeframe\")\n",
+        "h = request.security(syminfo.tickerid, tf, close)\n",
+        "plot(na(h) ? 0 : close > h ? 1 : -1, \"Signal\")\n",
+    );
+    let program = compile_csil(source);
+    for value in ["1W", "1M"] {
+        let refusal = held_refusal(source, &[(0, value)]);
+        assert_eq!(refusal.kind(), "StandaloneWasmNotStandalone", "{value}");
+        let Some(pinewasm_aot::StandaloneRefusalSite::HostSite { pc }) = refusal.site() else {
+            panic!("{value}: site {:?}", refusal.site());
+        };
+        assert!(
+            matches!(
+                program.functions[0].code[pc],
+                pinewasm_csil::CsilInstr::ReadSecurity { .. }
+                    | pinewasm_csil::CsilInstr::ReadSecurityExpr { .. }
+            ),
+            "{value}: pc {pc}"
+        );
+        assert!(
+            refusal
+                .host_features()
+                .iter()
+                .any(|f| f == "request.security"),
+            "{:?}",
+            refusal.host_features()
+        );
+    }
+    // The same value only compared compiles.
+    let compared = concat!(
+        "indicator(\"HELD-TF\")\n",
+        "tf = input.timeframe(\"240\", \"Trend Timeframe\")\n",
+        "plot(tf == \"1W\" and close > open ? 1 : -1, \"Signal\")\n",
+    );
+    assert_held_matches_interpreter(compared, 0, &[(0, "1W")], "held 1W compared");
 }
 
 // ---------------------------------------------------------------------------

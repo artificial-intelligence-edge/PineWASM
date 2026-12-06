@@ -2989,7 +2989,26 @@ fn emit_run(
 
     for binding in &program.ta_input_bindings {
         let rule = ta_input_rule(program, binding);
-        emit_ta_input_value(&mut f, program, binding, rule);
+        // A calculated parameter is evaluated here, once per run, with
+        // checked arithmetic; `t32c` records whether every step was valid.
+        // Body sites recompute it with wrapping operations, which agree
+        // because this check has already rejected every invalid selection.
+        let formula = program.ta_input_formula(binding.target);
+        match formula {
+            Some(ops) => emit_ta_formula_checked(
+                &mut f,
+                ops,
+                FormulaLocals {
+                    lhs: locals.ti1,
+                    rhs: locals.ti2,
+                    value: locals.ti3,
+                    one: locals.t32a,
+                    valid: locals.t32b,
+                    ok: locals.t32c,
+                },
+            ),
+            None => emit_ta_input_value(&mut f, program, binding, rule),
+        }
         f.instruction(&I::LocalSet(locals.ti0));
         match rule {
             Some(pinewasm_hir::TaParamRule::FloatBits { positive }) => {
@@ -3036,6 +3055,11 @@ fn emit_run(
                     .instruction(&I::I64Const(max))
                     .instruction(&I::I64GtS)
                     .instruction(&I::I32Or);
+                if formula.is_some() {
+                    f.instruction(&I::LocalGet(locals.t32c))
+                        .instruction(&I::I32Eqz)
+                        .instruction(&I::I32Or);
+                }
             }
         }
         f.instruction(&I::If(BlockType::Empty))
@@ -3998,6 +4022,139 @@ pub(crate) fn ta_input_rule(
         .engine_param_rules()
         .get(param as usize)
         .copied()
+}
+
+/// Scratch locals for [`emit_ta_formula_checked`]. `value` differs from
+/// `lhs` and `rhs`, and `valid` from `one`, as the checked emitters require.
+pub(crate) struct FormulaLocals {
+    pub lhs: u32,
+    pub rhs: u32,
+    pub value: u32,
+    /// Holds the constant 1: every formula leaf is a valid integer.
+    pub one: u32,
+    pub valid: u32,
+    /// Cleared when any step overflows or divides by zero.
+    pub ok: u32,
+}
+
+/// Push a calculated TA parameter evaluated with the checked integer
+/// emitters, and AND each step's validity into `l.ok`. An invalid step
+/// leaves the canonical value 0, so no later step can trap, even as a
+/// divisor. Deeper postfix operands stay on the operand stack: the checked
+/// emitters open only empty-typed blocks and read their operands from
+/// locals.
+pub(crate) fn emit_ta_formula_checked(
+    f: &mut Function,
+    ops: &[pinewasm_hir::TaFormulaOp],
+    l: FormulaLocals,
+) {
+    use crate::tagged_integer::{
+        emit_checked_binary, emit_checked_negate, BinaryLocals, BinaryOp, UnaryLocals,
+    };
+    use pinewasm_hir::TaFormulaOp;
+    f.instruction(&I::I32Const(1))
+        .instruction(&I::LocalSet(l.one))
+        .instruction(&I::I32Const(1))
+        .instruction(&I::LocalSet(l.ok));
+    for op in ops {
+        let binary = match op {
+            TaFormulaOp::Input(input) => {
+                f.instruction(&I::I32Const(0))
+                    .instruction(&I::I64Load(mem_u64(header::SIZE + input * 8)));
+                continue;
+            }
+            TaFormulaOp::Const(value) => {
+                f.instruction(&I::I64Const(*value));
+                continue;
+            }
+            TaFormulaOp::Neg => {
+                f.instruction(&I::LocalSet(l.lhs));
+                emit_checked_negate(
+                    f,
+                    UnaryLocals {
+                        input: l.lhs,
+                        input_valid: l.one,
+                        value: l.value,
+                        valid: l.valid,
+                    },
+                );
+                None
+            }
+            TaFormulaOp::Add => Some(BinaryOp::Add),
+            TaFormulaOp::Sub => Some(BinaryOp::Subtract),
+            TaFormulaOp::Mul => Some(BinaryOp::Multiply),
+            TaFormulaOp::Rem => Some(BinaryOp::Remainder),
+        };
+        if let Some(op) = binary {
+            f.instruction(&I::LocalSet(l.rhs))
+                .instruction(&I::LocalSet(l.lhs));
+            emit_checked_binary(
+                f,
+                op,
+                BinaryLocals {
+                    lhs: l.lhs,
+                    lhs_valid: l.one,
+                    rhs: l.rhs,
+                    rhs_valid: l.one,
+                    value: l.value,
+                    valid: l.valid,
+                },
+            );
+        }
+        // Fold this step's validity, leaving its value as the next operand.
+        f.instruction(&I::LocalGet(l.ok))
+            .instruction(&I::I32And)
+            .instruction(&I::LocalSet(l.ok));
+    }
+}
+
+/// Push a calculated TA parameter with wrapping operations and no locals,
+/// for body sites. Valid only after the run prelude: it evaluated the same
+/// formula over the same run-constant input cells with checked arithmetic
+/// and rejected the run on any overflow, zero divisor or out-of-range
+/// result, so these operations compute the same exact value and
+/// `i64.rem_s` never sees a zero divisor.
+pub(crate) fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::TaFormulaOp]) {
+    use pinewasm_hir::TaFormulaOp;
+    for op in ops {
+        match op {
+            TaFormulaOp::Input(input) => {
+                f.instruction(&I::I32Const(0))
+                    .instruction(&I::I64Load(mem_u64(header::SIZE + input * 8)));
+            }
+            TaFormulaOp::Const(value) => {
+                f.instruction(&I::I64Const(*value));
+            }
+            TaFormulaOp::Neg => {
+                f.instruction(&I::I64Const(-1)).instruction(&I::I64Mul);
+            }
+            TaFormulaOp::Add => {
+                f.instruction(&I::I64Add);
+            }
+            TaFormulaOp::Sub => {
+                f.instruction(&I::I64Sub);
+            }
+            TaFormulaOp::Mul => {
+                f.instruction(&I::I64Mul);
+            }
+            TaFormulaOp::Rem => {
+                f.instruction(&I::I64RemS);
+            }
+        }
+    }
+}
+
+/// Push a bound TA parameter at a body site: its formula, when it is
+/// calculated from inputs, or its input.
+pub(crate) fn emit_ta_binding_value(
+    f: &mut Function,
+    program: &CsilProgram,
+    binding: &pinewasm_hir::TaInputBinding,
+) {
+    match program.ta_input_formula(binding.target) {
+        Some(ops) => emit_ta_formula_wrapping(f, ops),
+        None => emit_ta_input_value(f, program, binding, ta_input_rule(program, binding)),
+    }
 }
 
 /// Push a run-constant TA parameter from the host-populated input table.

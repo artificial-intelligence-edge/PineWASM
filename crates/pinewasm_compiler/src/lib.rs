@@ -90,9 +90,10 @@
 //! These re-exports retain the item documentation from the modules that define
 //! them. Their public members are part of the facade's supported pre-1.0
 //! surface. Unrelated public items in the implementation crates are not.
-//! [`Program::inputs`] and [`Program::ta_input_bindings`] are supported for
-//! read-only host inspection through the re-exported [`InputDecl`] and
-//! [`TaInputBinding`] types. Its other currently public CSIL representation
+//! [`Program::inputs`], [`Program::ta_input_bindings`] and
+//! [`Program::ta_input_formulas`] are supported for read-only host inspection
+//! through the re-exported [`InputDecl`], [`TaInputBinding`] and
+//! [`TaInputFormula`] types. Its other currently public CSIL representation
 //! fields and `main` accessor remain provisional: embedders should not construct, edit, or depend on those tables. The
 //! nested CSIL types needed to do so are intentionally not all promoted through
 //! this facade. Obtain a program from [`compile`], persist its Serde form, and
@@ -198,7 +199,9 @@ pub fn builtin_catalog() -> serde_json::Value {
 
 use pinewasm_csil::{dump_csil, lower_mir, lower_mir_validated, validate, validate_lowered};
 #[doc(inline)]
-pub use pinewasm_hir::builtins::{BuiltinSeries, TaInputBinding, TaInputTarget};
+pub use pinewasm_hir::builtins::{
+    BuiltinSeries, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget,
+};
 #[doc(inline)]
 pub use pinewasm_hir::{
     ArrowRuntimeColorers, ArrowStaticColorOrigin, ArrowStaticColors, ArrowStaticRoleColor,

@@ -23,7 +23,7 @@ impl Resolve for ProgramInputs<'_> {
     #[inline]
     fn resolve(&self, binding: &TaInputBinding) -> Option<i64> {
         self.program
-            .resolve_ta_input(binding, self.inputs.get(&binding.input))
+            .resolve_ta_binding(binding, |input| self.inputs.get(&input).cloned())
     }
 }
 

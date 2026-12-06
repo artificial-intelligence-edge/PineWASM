@@ -3,9 +3,10 @@
 use pinewasm_compiler::{
     compile, compile_with_libraries_profiled, run_program, run_program_profiled, CompileOptions,
     CompileResult, IncrementalSession, InputValue, MarketData, Program, RunOptions, RunResult,
-    RuntimeErrorKind, TaInputBinding, TaInputTarget, Tick, Value, DEFAULT_MAX_COLLECTION_ELEMENTS,
-    DEFAULT_MAX_INSTRUCTIONS_PER_BAR, DEFAULT_MAX_INSTRUCTIONS_PER_RUN, DEFAULT_MAX_STACK_DEPTH,
-    DEFAULT_MAX_STRING_BYTES_PER_RUN, DEFAULT_MAX_VM_BYTES_PER_RUN,
+    RuntimeErrorKind, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget, Tick, Value,
+    DEFAULT_MAX_COLLECTION_ELEMENTS, DEFAULT_MAX_INSTRUCTIONS_PER_BAR,
+    DEFAULT_MAX_INSTRUCTIONS_PER_RUN, DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN,
+    DEFAULT_MAX_VM_BYTES_PER_RUN,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -65,6 +66,29 @@ fn program_ta_binding_types_are_available_through_the_facade() {
     };
     assert_eq!(binding.input, 3);
     assert_eq!(binding.target, TaInputTarget::State { state: 4, param: 1 });
+}
+
+#[test]
+fn program_ta_formulas_are_readable_through_the_facade() {
+    let program = compile(
+        "//@version=6\nindicator(\"TA formula facade\")\nn = input.int(2)\nplot(ta.sma(close, n * 2 + 1))",
+        CompileOptions::default(),
+    )
+    .program
+    .expect("calculated TA length source compiles");
+    let formulas: &Vec<TaInputFormula> = &program.ta_input_formulas;
+    assert_eq!(formulas.len(), 1);
+    assert_eq!(
+        formulas[0].ops,
+        vec![
+            TaFormulaOp::Input(0),
+            TaFormulaOp::Const(2),
+            TaFormulaOp::Mul,
+            TaFormulaOp::Const(1),
+            TaFormulaOp::Add,
+        ]
+    );
+    assert_eq!(program.ta_input_bindings[0].target, formulas[0].target);
 }
 
 /// Every run-constant TA input member of `Program` must stay usable with only

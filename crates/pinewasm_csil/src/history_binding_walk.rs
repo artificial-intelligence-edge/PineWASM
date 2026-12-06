@@ -24,27 +24,86 @@ impl Lookup for HashMap<TaInputTarget, i64> {
     }
 }
 
-pub(crate) fn observer<L: Lookup>(instr: &CsilInstr, values: &L) -> Option<history::DepthObserver> {
+/// One instruction's read of a TA input target. `CallTa` names only its
+/// state, so it reads every parameter target of that state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaTargetRead {
+    /// `WindowMean { slot, .. }`.
+    Sma { slot: u32 },
+    /// `ReadUserSlot { slot, offset }` with a nonzero offset.
+    Change { slot: u32 },
+    /// `CallTa { state }`.
+    StateUser { state: u32 },
+}
+
+impl TaTargetRead {
+    /// Whether this read uses `target`.
+    pub(crate) fn reads(self, target: TaInputTarget) -> bool {
+        match (self, target) {
+            (TaTargetRead::Sma { slot }, TaInputTarget::Sma { slot: target }) => slot == target,
+            (TaTargetRead::Change { slot }, TaInputTarget::Change { slot: target }) => {
+                slot == target
+            }
+            (TaTargetRead::StateUser { state }, TaInputTarget::State { state: target, .. }) => {
+                state == target
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The single classifier of instructions that read a TA input target. The
+/// run-start specializer, the history observer, the validator's binding
+/// scans and the unused-formula drop all use it, so they cannot disagree
+/// about which instruction reads a target.
+pub(crate) fn ta_target_read(instr: &CsilInstr) -> Option<TaTargetRead> {
     match instr {
+        CsilInstr::WindowMean { slot, .. } => Some(TaTargetRead::Sma { slot: *slot }),
         CsilInstr::ReadUserSlot { slot, offset } => {
-            let change = if *offset == 0 {
-                None
+            if *offset != 0 {
+                Some(TaTargetRead::Change { slot: *slot })
             } else {
-                values
-                    .value(TaInputTarget::Change { slot: *slot })
-                    .map(history::ta_override_u32)
+                None
+            }
+        }
+        CsilInstr::CallTa { state } => Some(TaTargetRead::StateUser { state: *state }),
+        _ => None,
+    }
+}
+
+pub(crate) fn observer<L: Lookup>(instr: &CsilInstr, values: &L) -> Option<history::DepthObserver> {
+    let read = ta_target_read(instr);
+    match instr {
+        CsilInstr::ReadUserSlot { offset, .. } => {
+            let change = match read {
+                Some(TaTargetRead::Change { slot }) => values
+                    .value(TaInputTarget::Change { slot })
+                    .map(history::ta_override_u32),
+                _ => None,
             };
             Some(history::DepthObserver::ReadUserSlot {
                 offset: *offset,
                 change,
             })
         }
-        CsilInstr::WindowMean { slot, length } => Some(history::DepthObserver::WindowMean {
+        CsilInstr::WindowMean { length, .. } => Some(history::DepthObserver::WindowMean {
             length: *length,
-            sma: values
-                .value(TaInputTarget::Sma { slot: *slot })
-                .map(history::ta_override_u32),
+            sma: match read {
+                Some(TaTargetRead::Sma { slot }) => values
+                    .value(TaInputTarget::Sma { slot })
+                    .map(history::ta_override_u32),
+                _ => None,
+            },
         }),
+        // A run-time `ta.wma` keeps its window in its own per-site ring and
+        // reads only the current cell of its slot; nothing reads that slot's
+        // history (and the standalone tier refuses the instruction), so a
+        // history ring for it would only cost memory. `WindowMeanDynamic`
+        // keeps the observer although it also has a ring.
+        CsilInstr::WindowStatisticDynamic {
+            func: pinewasm_hir::TaFunc::Wma,
+            ..
+        } => None,
         CsilInstr::WindowMeanDynamic { .. }
         | CsilInstr::WindowExtremumDynamic { .. }
         | CsilInstr::WindowStatisticDynamic { .. } => Some(history::DepthObserver::DynamicWindow),
@@ -104,18 +163,20 @@ pub(crate) fn reads_slot_dynamically(functions: &[CsilFunction]) -> bool {
 pub(crate) fn specialize_code<L: Lookup>(code: &mut [CsilInstr], values: &L) {
     let mut i = 0;
     while i < code.len() {
-        match &mut code[i] {
-            CsilInstr::WindowMean { slot, length } => {
-                if let Some(value) = values.value(TaInputTarget::Sma { slot: *slot }) {
+        let read = ta_target_read(&code[i]);
+        match (read, &mut code[i]) {
+            (Some(TaTargetRead::Sma { slot }), CsilInstr::WindowMean { length, .. }) => {
+                if let Some(value) = values.value(TaInputTarget::Sma { slot }) {
                     // Outside validated input bounds the cast truncates, by design.
                     *length = value as u32;
                 }
             }
-            CsilInstr::ReadUserSlot { slot, offset } if *offset != 0 => {
-                if let Some(value) = values.value(TaInputTarget::Change { slot: *slot }) {
+            (Some(TaTargetRead::Change { slot }), CsilInstr::ReadUserSlot { offset, .. }) => {
+                if let Some(value) = values.value(TaInputTarget::Change { slot }) {
                     *offset = value as u32;
                 }
             }
+            // State parameters are applied to `ta_states` by `set_ta_inputs`.
             _ => {}
         }
         i += 1;
@@ -192,6 +253,9 @@ mod tests {
                             sma: resolve(TaInputTarget::Sma { slot: *slot }),
                         });
                     }
+                    CsilInstr::WindowStatisticDynamic {
+                        func: TaFunc::Wma, ..
+                    } => {}
                     CsilInstr::WindowMeanDynamic { .. }
                     | CsilInstr::WindowExtremumDynamic { .. }
                     | CsilInstr::WindowStatisticDynamic { .. } => {
@@ -296,6 +360,10 @@ mod tests {
                         slot: 4,
                         func: TaFunc::Median,
                     },
+                    CsilInstr::WindowStatisticDynamic {
+                        slot: 4,
+                        func: TaFunc::Wma,
+                    },
                     CsilInstr::PushF64(F64Bits::new(f64::from_bits(0x8000000000000000))),
                     CsilInstr::Return,
                 ];
@@ -321,7 +389,7 @@ mod tests {
                 let mut actual = functions;
                 specialize_functions(&mut actual, &values);
                 assert_eq!(actual, expected);
-                let CsilInstr::PushF64(bits) = actual[1].code[5] else {
+                let CsilInstr::PushF64(bits) = actual[1].code[6] else {
                     panic!("float payload arm changed")
                 };
                 assert_eq!(bits.to_bits(), 0x8000000000000000);
@@ -348,6 +416,31 @@ mod tests {
                 _ => 3,
             })
         }
+    }
+
+    #[test]
+    fn runtime_wma_window_observes_no_slot_history() {
+        let values = HashMap::new();
+        assert_eq!(
+            observer(
+                &CsilInstr::WindowStatisticDynamic {
+                    slot: 0,
+                    func: TaFunc::Wma,
+                },
+                &values,
+            ),
+            None
+        );
+        assert_eq!(
+            observer(
+                &CsilInstr::WindowStatisticDynamic {
+                    slot: 0,
+                    func: TaFunc::Median,
+                },
+                &values,
+            ),
+            Some(history::DepthObserver::DynamicWindow)
+        );
     }
 
     #[test]

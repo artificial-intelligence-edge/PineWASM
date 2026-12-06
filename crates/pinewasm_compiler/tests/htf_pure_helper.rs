@@ -504,6 +504,9 @@ plot(weighted(lenB))
     }
 }
 
+/// A bar-varying selector is not specialized to one input: the timeframe is
+/// rejected (`E0242`), while the `ta.wma` length becomes a run-time length
+/// that follows the selected input on each bar instead of `E0219`.
 #[test]
 fn bar_varying_selectors_do_not_specialize_to_one_input() {
     let script = r#"//@version=6
@@ -525,26 +528,22 @@ plot(wma)
 "#;
     let result = compile(script, CompileOptions::default());
     assert!(!result.success);
-    for expected in ["E0242", "E0219"] {
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code.as_deref() == Some(expected)),
-            "{:?}",
-            result.diagnostics
-        );
-    }
+    let has = |code: &str| {
+        result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code.as_deref() == Some(code))
+    };
+    assert!(has("E0242"), "{:?}", result.diagnostics);
+    assert!(!has("E0219"), "{:?}", result.diagnostics);
 }
 
-/// A `ta.ema` length computed from inputs is a run-time length on the chart,
-/// so the chart series follows the selected input. The secondary context of
-/// a `request.security` compound has no run-time lengths: it keeps the length
-/// the inputs' defaults give, in every shape of the call, as it did while
-/// that length was folded at compile time, and reports each one (`W0010`).
-/// The script compiles either way.
+/// A `ta.ema` length computed from inputs follows the selected input on the
+/// chart and inside a `request.security` call on the chart's own symbol, in
+/// every shape of the call: inline, through an alias, through a helper
+/// parameter and through a chart variable the request reads.
 #[test]
-fn a_computed_ema_length_in_a_request_keeps_the_length_its_defaults_give() {
+fn a_computed_ema_length_in_a_request_follows_the_selected_input() {
     use pinewasm_compiler::InputValue;
 
     let script = r#"//@version=6
@@ -558,6 +557,8 @@ plot(request.security(syminfo.tickerid, "1D", ta.ema(close, m)))
 plot(request.security(syminfo.tickerid, "1D", ema(n + 1)))
 plot(request.security(syminfo.tickerid, "1D", e))
 plot(request.security(syminfo.tickerid, "1D", ta.ema(close, 5)))
+plot(request.security(syminfo.tickerid, "1D", ta.ema(close, 8)))
+plot(request.security(syminfo.tickerid, "1D", ta.ema(close, 11)))
 plot(e)
 plot(ta.ema(close, 5))
 plot(ta.ema(close, 8))
@@ -585,34 +586,41 @@ plot(ta.ema(close, 8))
             "{:?}",
             result.runtime_errors
         );
-        // Each of the four calculated lengths says that the request keeps it.
-        let kept: Vec<_> = result
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.code.as_deref() == Some("W0010"))
-            .collect();
-        assert_eq!(kept.len(), 4, "{:?}", result.diagnostics);
-        for warning in kept {
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_deref() == Some("W0010")),
+            "{:?}",
+            result.diagnostics
+        );
+        // n + 1 gives 5 at the default and 8 with n = 7; n * 2 - 3 gives 5
+        // and 11.
+        let (plus_one, doubled) = if selected.is_some() { (5, 6) } else { (4, 4) };
+        for value in [&result.plots[4].values, &result.plots[5].values] {
             assert!(
-                warning.message.contains("inside a `request.*()` call"),
-                "{warning:?}"
+                value.iter().any(|value| *value != Value::Na),
+                "the daily EMA must produce values"
             );
         }
-        let literal = &result.plots[4].values;
-        assert!(
-            literal.iter().any(|value| *value != Value::Na),
-            "the daily EMA must produce values"
-        );
-        for requested in &result.plots[..4] {
-            assert_eq!(&requested.values, literal, "selected: {selected:?}");
+        assert_ne!(result.plots[4].values, result.plots[5].values);
+        for requested in [0, 2, 3] {
+            assert_eq!(
+                result.plots[requested].values, result.plots[plus_one].values,
+                "plot {requested}, selected: {selected:?}"
+            );
         }
-        // On the chart the same call follows the input.
-        let on_chart = if selected.is_some() { 7 } else { 6 };
         assert_eq!(
-            result.plots[5].values, result.plots[on_chart].values,
+            result.plots[1].values, result.plots[doubled].values,
             "selected: {selected:?}"
         );
-        assert_ne!(result.plots[6].values, result.plots[7].values);
+        // On the chart the same call follows the input.
+        let on_chart = if selected.is_some() { 9 } else { 8 };
+        assert_eq!(
+            result.plots[7].values, result.plots[on_chart].values,
+            "selected: {selected:?}"
+        );
+        assert_ne!(result.plots[8].values, result.plots[9].values);
     }
 }
 
@@ -706,4 +714,151 @@ plot(request.security(syminfo.tickerid, "1D", ta.ema(close, otherLength)))
         );
         assert_ne!(result.plots[0].values, result.plots[1].values);
     }
+}
+
+/// Runs the helper body `body` through `request.security` on the chart's own
+/// timeframe and directly on the chart, and returns both first plots.
+fn requested_and_chart_values(body: &str) -> (Vec<Value>, Vec<Value>) {
+    let helper = format!("f() =>\n    v = 0.0 * close\n{body}\n    [v, v > 0]\n");
+    let run = |call: &str| {
+        let source =
+            format!("//@version=6\nindicator(\"Loop\")\n{helper}[x, y] = {call}\nplot(x)\n");
+        let result = compile_and_run_with_libraries(
+            &source,
+            &[],
+            &data(),
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert!(
+            result.compile.as_ref().unwrap().success,
+            "{source}\n{:?}",
+            result.diagnostics
+        );
+        assert!(
+            result.runtime_errors.is_empty(),
+            "{source}\n{:?}",
+            result.runtime_errors
+        );
+        result.plots[0].values.clone()
+    };
+    (
+        run("request.security(syminfo.tickerid, timeframe.period, f())"),
+        run("f()"),
+    )
+}
+
+fn assert_request_matches_chart(body: &str, expected: f64) {
+    let (requested, chart) = requested_and_chart_values(body);
+    assert!(
+        requested.iter().all(|v| *v == Value::Float(expected)),
+        "request for {body:?} gave {:?}, expected {expected}",
+        &requested[..4]
+    );
+    assert!(
+        chart.iter().all(|v| *v == Value::Float(expected)),
+        "chart for {body:?} gave {:?}, expected {expected}",
+        &chart[..4]
+    );
+}
+
+fn assert_request_refused(body: &str) {
+    let source = format!(
+        "//@version=6\nindicator(\"Loop\")\nf() =>\n    v = 0.0 * close\n{body}\n    [v, v > 0]\n[x, y] = request.security(syminfo.tickerid, timeframe.period, f())\nplot(x)\n"
+    );
+    let result = compile(&source, CompileOptions::default());
+    assert!(!result.success, "unexpected admission: {source}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("E0244")),
+        "{source}\n{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn descending_loop_with_an_explicit_step_counts_down_in_a_request() {
+    // Each visit appends one digit, `i + 5`, so the value spells the visits.
+    assert_request_matches_chart(
+        "    for i = 4 to 0 by 2\n        v := v * 10.0 + (i + 5)",
+        975.0,
+    );
+    assert_request_matches_chart(
+        "    for i = 1 to 0 by 1\n        v := v * 10.0 + (i + 5)",
+        65.0,
+    );
+    assert_request_matches_chart("    for i = 7 to 1 by 3\n        v := v * 10.0 + i", 741.0);
+}
+
+#[test]
+fn loops_without_a_step_or_counting_up_are_unchanged_in_a_request() {
+    assert_request_matches_chart("    for i = 3 to 1\n        v := v * 10.0 + (i + 5)", 876.0);
+    assert_request_matches_chart(
+        "    for i = 0 to 3 by 1\n        v := v * 10.0 + (i + 5)",
+        5678.0,
+    );
+    assert_request_matches_chart(
+        "    for i = 0 to 5 by 2\n        v := v * 10.0 + (i + 5)",
+        579.0,
+    );
+    assert_request_matches_chart(
+        "    for i = 2 to 2 by 5\n        v := v * 10.0 + (i + 5)",
+        7.0,
+    );
+}
+
+#[test]
+fn nonpositive_loop_steps_are_refused_in_a_request() {
+    for header in [
+        "for i = 0 to 3 by 0",
+        "for i = 1 to 0 by -1",
+        "for i = 0 to 3 by -1",
+        "for i = 3 to 0 by -2",
+    ] {
+        assert_request_refused(&format!("    {header}\n        v := v * 10.0 + (i + 5)"));
+    }
+}
+
+#[test]
+fn a_request_loop_still_rereads_its_end_bound_before_every_visit() {
+    // The bound shrinks from 4 to 1 while the counter rises, so the visits
+    // are 0, 1 and 2.
+    assert_request_matches_chart(
+        "    bound = 4\n    for i = 0 to bound\n        v := v * 10.0 + (i + 5)\n        bound -= 1",
+        567.0,
+    );
+    assert_request_matches_chart(
+        "    bound = 0\n    for i = 4 to bound by 2\n        v := v * 10.0 + (i + 5)\n        bound += 1",
+        97.0,
+    );
+}
+
+#[test]
+fn request_loop_limits_are_unchanged() {
+    // A counter that would step past the int range is refused, even after
+    // the last visit.
+    assert_request_refused(
+        "    for i = 9223372036854775807 to 9223372036854775807\n        v := close * 0.0 + 1.0",
+    );
+    // The value is one more than the last counter visited.
+    for (header, last) in [("for i = 0 to 255", 256.0), ("for i = 255 to 0 by 1", 1.0)] {
+        assert_request_matches_chart(
+            &format!("    {header}\n        v := close * 0.0 + i + 1"),
+            last,
+        );
+    }
+    for header in ["for i = 0 to 256", "for i = 256 to 0 by 1"] {
+        assert_request_refused(&format!("    {header}\n        v := close * 0.0 + i + 1"));
+    }
+}
+
+#[test]
+fn a_var_inside_a_descending_request_loop_is_now_refused() {
+    // Intended change: the loop body used to be skipped, so the declaration
+    // was never seen and the helper compiled to a wrong value.
+    assert_request_refused(
+        "    for i = 1 to 0 by 1\n        var float s = 0.0\n        s += close\n        v := s",
+    );
 }

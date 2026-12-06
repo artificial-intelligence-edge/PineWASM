@@ -1520,6 +1520,157 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The integer formula over inputs that [`Self::ast_known_int`] folds at
+    /// the input defaults, arm by arm: groups, signs, `+ - * %`, int
+    /// literals, symbols with a known value that does not come from an input
+    /// default, direct int inputs and stamped formula aliases. `None` when
+    /// the expression has any other form, reads no input, has more than
+    /// [`pinewasm_hir::TA_FORMULA_MAX_OPS`] operations or a constant beyond
+    /// [`pinewasm_hir::TA_FORMULA_MAX_CONST`].
+    pub(crate) fn ast_int_formula(
+        &self,
+        expr: &ast::Expr,
+    ) -> Option<Vec<pinewasm_hir::TaFormulaOp>> {
+        let mut ops = Vec::new();
+        self.push_int_formula(expr, &mut ops)?;
+        (pinewasm_hir::ta_formula_shape_error(&ops).is_none()).then_some(ops)
+    }
+
+    fn push_int_formula(
+        &self,
+        expr: &ast::Expr,
+        ops: &mut Vec<pinewasm_hir::TaFormulaOp>,
+    ) -> Option<()> {
+        use pinewasm_hir::TaFormulaOp;
+        let push_const = |ops: &mut Vec<TaFormulaOp>, value: i64| {
+            (value.unsigned_abs() <= pinewasm_hir::TA_FORMULA_MAX_CONST as u64).then(|| {
+                ops.push(TaFormulaOp::Const(value));
+            })
+        };
+        match expr {
+            ast::Expr::Group { inner, .. } => self.push_int_formula(inner, ops)?,
+            ast::Expr::Unary {
+                op: ast::UnaryOp::Neg,
+                operand,
+                ..
+            } => {
+                self.push_int_formula(operand, ops)?;
+                ops.push(TaFormulaOp::Neg);
+            }
+            ast::Expr::Unary {
+                op: ast::UnaryOp::Pos,
+                operand,
+                ..
+            } => self.push_int_formula(operand, ops)?,
+            ast::Expr::Binary { op, lhs, rhs, .. } => {
+                let op = match op {
+                    ast::BinaryOp::Add => TaFormulaOp::Add,
+                    ast::BinaryOp::Sub => TaFormulaOp::Sub,
+                    ast::BinaryOp::Mul => TaFormulaOp::Mul,
+                    ast::BinaryOp::Rem => TaFormulaOp::Rem,
+                    _ => return None,
+                };
+                self.push_int_formula(lhs, ops)?;
+                self.push_int_formula(rhs, ops)?;
+                ops.push(op);
+            }
+            ast::Expr::Int { value, .. } => push_const(ops, *value)?,
+            ast::Expr::Ident(ident) => {
+                let id = self.lookup_variable(&ident.name)?;
+                if let Some(&(input, negated)) = self.ta_int_inputs.get(&id) {
+                    ops.push(TaFormulaOp::Input(input));
+                    if negated {
+                        ops.push(TaFormulaOp::Neg);
+                    }
+                } else if let Some(formula) = self.ta_int_formulas.get(&id) {
+                    ops.extend_from_slice(formula);
+                } else if self.ints_from_input_defaults.contains(&id) {
+                    // Calculated from an input with no recorded formula.
+                    return None;
+                } else {
+                    push_const(ops, self.symbols[id.0 as usize].const_int?)?;
+                }
+            }
+            _ => return None,
+        }
+        (ops.len() <= pinewasm_hir::TA_FORMULA_MAX_OPS).then_some(())
+    }
+
+    /// The formula of a value folded from input defaults, checked against
+    /// that fold: evaluated at the declared defaults it must give `value`.
+    pub(crate) fn default_derived_formula(
+        &self,
+        expr: &ast::Expr,
+        value: i64,
+    ) -> Option<Vec<pinewasm_hir::TaFormulaOp>> {
+        let ops = self.ast_int_formula(expr)?;
+        let at_defaults = pinewasm_hir::eval_ta_formula(&ops, |input| {
+            match self.inputs.get(input as usize)?.defval {
+                InputValue::Int(value) => Some(value),
+                _ => None,
+            }
+        });
+        let () = debug_assert_eq!(
+            at_defaults,
+            Some(value),
+            "a TA formula must agree with the compile-time fold at the input defaults"
+        );
+        (at_defaults == Some(value)).then_some(ops)
+    }
+
+    /// Whether `expr` has a shape whose number may be folded at compile time
+    /// for a fixed `ta.*` argument (see [`Self::ta_known_number`]): number
+    /// literals, names, groups, unary `+`/`-`, `+ - * / %`, and positional
+    /// calls of the built-ins `int`, `float`, `math.floor`, `math.ceil`,
+    /// `math.round` (one argument), `math.min`, `math.max`, `math.abs` and
+    /// `math.sqrt`. User, library, method and `input.*` calls never qualify:
+    /// a call with side effects can still return a constant.
+    pub(crate) fn ast_foldable_number(&self, expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::Int { .. } | ast::Expr::Float { .. } | ast::Expr::Ident(_) => true,
+            ast::Expr::Group { inner, .. } => self.ast_foldable_number(inner),
+            ast::Expr::Unary {
+                op: ast::UnaryOp::Neg | ast::UnaryOp::Pos,
+                operand,
+                ..
+            } => self.ast_foldable_number(operand),
+            ast::Expr::Binary {
+                op:
+                    ast::BinaryOp::Add
+                    | ast::BinaryOp::Sub
+                    | ast::BinaryOp::Mul
+                    | ast::BinaryOp::Div
+                    | ast::BinaryOp::Rem,
+                lhs,
+                rhs,
+                ..
+            } => self.ast_foldable_number(lhs) && self.ast_foldable_number(rhs),
+            ast::Expr::Call {
+                callee,
+                args,
+                type_args,
+                ..
+            } => {
+                let arity_ok = match callee.name.as_str() {
+                    "int" | "float" | "math.floor" | "math.ceil" | "math.round" | "math.abs"
+                    | "math.sqrt" => args.len() == 1,
+                    "math.min" | "math.max" => args.len() >= 2,
+                    _ => false,
+                };
+                let math_is_builtin = !callee.name.starts_with("math.")
+                    || (self.lookup_variable("math").is_none()
+                        && self.resolve_alias("math").is_none());
+                arity_ok
+                    && math_is_builtin
+                    && type_args.is_empty()
+                    && args
+                        .iter()
+                        .all(|arg| arg.name.is_none() && self.ast_foldable_number(&arg.value))
+            }
+            _ => false,
+        }
+    }
+
     /// Inlining core shared by local functions, methods, and library functions.
     /// The body and every omitted parameter's default belong to the
     /// definition, so they resolve names in its scope
@@ -1644,6 +1795,17 @@ impl<'r> Analyzer<'r> {
             // the same scope as its value did.
             let arg_known_int = self.ast_known_int(arg_expr);
             let arg_ta_input = self.ast_ta_input(arg_expr);
+            let arg_formula = match arg_known_int {
+                Some((value, true)) if arg_ta_input.is_none() => {
+                    self.default_derived_formula(arg_expr, value)
+                }
+                _ => None,
+            };
+            let arg_known_number = if self.ast_foldable_number(arg_expr) {
+                self.ta_known_number(&value)
+            } else {
+                None
+            };
             if let Some(caller_scopes) = caller_scopes {
                 self.leave_definition_scope(caller_scopes);
             }
@@ -1779,8 +1941,29 @@ impl<'r> Analyzer<'r> {
             if let Some((_, true)) = arg_known_int {
                 self.ints_from_input_defaults.insert(temp_id);
             }
+            if let Some(formula) = arg_formula {
+                self.ta_int_formulas.insert(temp_id, formula);
+            }
             if let Some(value) = fixed_numeric_argument {
                 self.ta_float_arguments.insert(temp_id, value);
+            }
+            // A calculated number reaches fixed `ta.*` arguments in the body.
+            // As for forwarded floats, only a `const`, `simple` or unqualified
+            // parameter may carry it into a float argument; ints follow
+            // `const_int`, which ignores the qualifier.
+            // The stamp follows the parameter's int-to-float widening, so a
+            // float parameter folds float arithmetic as the VM runs it.
+            if let Some(mut known) = arg_known_number {
+                if value.ty == Type::Float {
+                    if let InputValue::Int(int) = known.value {
+                        known.value = InputValue::Float(int as f64);
+                    }
+                }
+                known.float_ok &= matches!(
+                    param.qualifier,
+                    None | Some(ast::ParamQualifier::Const | ast::ParamQualifier::Simple)
+                );
+                self.known_numbers.insert(temp_id, known);
             }
             // Preserve typed constant values across parameter binding too;
             // request selectors and const metadata must see the same value

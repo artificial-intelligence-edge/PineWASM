@@ -69,6 +69,7 @@ fn actual_dead_store_pass_preserves_jump_budget_failure_span() {
             fills: vec![],
             ta_states: vec![],
             ta_input_bindings: vec![],
+            ta_input_formulas: vec![],
             inputs: vec![],
             object_types: vec![],
         },

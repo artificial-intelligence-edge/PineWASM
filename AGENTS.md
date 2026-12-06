@@ -49,6 +49,8 @@ changed:
   version from `PINEWASM_GITLEAKS_VERSION` in `ci.yml`;
 - every Rust change: `cargo xtask check`;
 - dependency or `Cargo.lock` changes: `cargo xtask dependency-policy`;
+- `README.md`, `docs/benchmarks.md` or `benchmarks/claims/` changes:
+  `cargo xtask benchmark-claims`;
 - binding or Wasm changes: `cargo xtask wasm`;
 - compiler, artifact, runtime or binding trust-boundary changes:
   `cargo xtask fuzz-smoke`;

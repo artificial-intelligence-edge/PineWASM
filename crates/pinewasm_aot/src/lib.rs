@@ -91,10 +91,12 @@ mod standalone_scan;
 /// Value/validity integer primitives; binary arithmetic is shared with native lowering.
 pub mod tagged_integer;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pinewasm_csil::{CsilInstr, CsilProgram, CSIL_VERSION, MAX_WINDOW_LENGTH};
-use pinewasm_hir::{BuiltinSeries, DrawKind, InputKind, InputValue, InputWidget};
+use pinewasm_hir::{
+    BuiltinSeries, DrawKind, InputKind, InputValue, InputWidget, MAX_INPUT_ACTIVE_STRING_BYTES,
+};
 use thiserror::Error;
 
 /// Header field byte offsets in linear memory (little-endian). The header
@@ -1399,7 +1401,7 @@ pub const STANDALONE_WASM_MAX_COLLECTION_ELEMENTS: u64 = 4_000_000;
 /// [`Default`], preserving the original artifact contract for Rust callers;
 /// hosts that need explicit posture events or a larger bounded native heap
 /// use [`compile_standalone_wasm_program_with_config`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StandaloneWasmBuildConfig {
     pub signal_semantics: StandaloneWasmSignalSemantics,
     pub max_collection_elements: u64,
@@ -1410,6 +1412,19 @@ pub struct StandaloneWasmBuildConfig {
     /// so it can no longer refuse the script, fail the run, or cost budget;
     /// the designated plot is unchanged wherever the interpreter run succeeds.
     pub signal_slice: bool,
+    /// Free-form text inputs (`input.string`, `input.timeframe` and
+    /// `input.session` without `options=`, `input.symbol`,
+    /// `input.text_area`) held at a fixed value, by input declaration id.
+    /// The module runs each held input as an interpreter run that overrides
+    /// it with the same string, apart from the documented same-symbol
+    /// `request.security` differences (docs/aot.md). A held input has no
+    /// wire parameter. Its text may be compiled into the module (a
+    /// strategy's broker configuration carries it), so it is not secret; a
+    /// value that matches no string constant is emitted only as a handle, so
+    /// the module bytes do not tell such values apart. At most
+    /// [`MAX_HELD_TEXT_INPUTS`] entries. Empty by default, which emits the
+    /// same bytes as before this option existed.
+    pub held_text_inputs: BTreeMap<u32, String>,
 }
 
 impl Default for StandaloneWasmBuildConfig {
@@ -1418,9 +1433,43 @@ impl Default for StandaloneWasmBuildConfig {
             signal_semantics: StandaloneWasmSignalSemantics::PositionEvents,
             max_collection_elements: heap_defaults::MAX_ELEMENTS,
             signal_slice: false,
+            held_text_inputs: BTreeMap::new(),
         }
     }
 }
+
+/// Prints each held value's byte length, never the held text.
+impl std::fmt::Debug for StandaloneWasmBuildConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Held<'a>(&'a BTreeMap<u32, String>);
+        impl std::fmt::Debug for Held<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                projection::debug_held_lengths(self.0, f)
+            }
+        }
+        f.debug_struct("StandaloneWasmBuildConfig")
+            .field("signal_semantics", &self.signal_semantics)
+            .field("max_collection_elements", &self.max_collection_elements)
+            .field("signal_slice", &self.signal_slice)
+            .field("held_text_inputs", &Held(&self.held_text_inputs))
+            .finish()
+    }
+}
+
+/// The largest total size, in bytes, of all held text in one build
+/// ([`StandaloneWasmBuildConfig::held_text_inputs`]): sixteen values at the
+/// per-value limit, [`MAX_INPUT_ACTIVE_STRING_BYTES`].
+pub const MAX_HELD_TEXT_TOTAL_BYTES: usize = 16 * MAX_INPUT_ACTIVE_STRING_BYTES;
+
+/// The largest held value, in bytes: the interpreter's input-string limit,
+/// [`MAX_INPUT_ACTIVE_STRING_BYTES`].
+pub const MAX_HELD_TEXT_VALUE_BYTES: usize = MAX_INPUT_ACTIVE_STRING_BYTES;
+
+/// The most entries one build may hold
+/// ([`StandaloneWasmBuildConfig::held_text_inputs`]): each names a distinct
+/// declared input, and an artifact carries at most [`runtime::MAX_INPUTS`]
+/// inputs.
+pub const MAX_HELD_TEXT_INPUTS: usize = runtime::MAX_INPUTS as usize;
 
 /// Options for [`compile_standalone_wasm_program`].
 #[derive(Debug, Clone)]
@@ -1662,7 +1711,8 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         // handles.
         I::CmpEq | I::CmpNe => "string comparison (== / !=)".to_string(),
         // Only string and color inputs reach here; a finite `options=` list
-        // is projected away first, so a survivor is a free-form text input,
+        // and a held input (`held_text_inputs`) are projected away first, so
+        // a survivor is a free-form text input the caller did not hold,
         // named by the call that declared it.
         I::ReadInput { input } => input_feature(program, *input).to_string(),
         I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } => "request.security".to_string(),
@@ -1947,6 +1997,71 @@ pub fn standalone_eligibility(
     })
 }
 
+/// Refuses a held entry that the projection cannot run as an interpreter
+/// override would: more entries than [`MAX_HELD_TEXT_INPUTS`], an id with no
+/// declaration, a declaration that is not a
+/// free-form text input, and text over the per-value or total limit.
+/// Messages name the input id and sizes only, never the held text.
+fn check_held_text_inputs(
+    program: &CsilProgram,
+    held: &BTreeMap<u32, String>,
+) -> Result<(), StandaloneRefusal> {
+    let refuse = |id: u32, message: String| {
+        StandaloneRefusal::new(
+            AotError::StandaloneWasmInvalidOptions(message),
+            Some(StandaloneRefusalSite::Input { id }),
+        )
+    };
+    if let Some(&id) = held.keys().nth(MAX_HELD_TEXT_INPUTS) {
+        return Err(refuse(
+            id,
+            format!("held_text_inputs has more than {MAX_HELD_TEXT_INPUTS} entries"),
+        ));
+    }
+    let mut total = 0usize;
+    for (&id, value) in held {
+        let Some(decl) = program.inputs.iter().find(|decl| decl.id == id) else {
+            return Err(refuse(
+                id,
+                format!("held_text_inputs names input {id}, which the program does not declare"),
+            ));
+        };
+        if decl.kind != InputKind::String {
+            return Err(refuse(
+                id,
+                format!("held_text_inputs names input {id}, which is not a text input"),
+            ));
+        }
+        if !decl.constraints.options.is_empty() {
+            return Err(refuse(
+                id,
+                format!(
+                    "held_text_inputs names input {id}, which has an options list; select its value with params instead"
+                ),
+            ));
+        }
+        if value.len() > MAX_INPUT_ACTIVE_STRING_BYTES {
+            return Err(refuse(
+                id,
+                format!(
+                    "held_text_inputs value for input {id} is {} bytes, over the {MAX_INPUT_ACTIVE_STRING_BYTES}-byte limit",
+                    value.len()
+                ),
+            ));
+        }
+        total = total.saturating_add(value.len());
+        if total > MAX_HELD_TEXT_TOTAL_BYTES {
+            return Err(refuse(
+                id,
+                format!(
+                    "held_text_inputs reach {total} bytes in total at input {id}, over the {MAX_HELD_TEXT_TOTAL_BYTES}-byte limit"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The steps shared by the standalone WebAssembly compile and by
 /// [`standalone_eligibility`] around one `attempt` on a program: the build
 /// option check, the preflight of the whole program, and the choice between
@@ -1966,6 +2081,7 @@ fn standalone_wasm_attempts<T>(
         ))
         .into());
     }
+    check_held_text_inputs(program, &config.held_text_inputs)?;
     preflight_standalone_wasm(program)?;
     // The native-only consumer has no Rust heap service. Select the literal
     // arm of compiler-generated distance-scan guards before slicing and planning.
@@ -2219,7 +2335,8 @@ fn standalone_wasm_preflight_as_written(
     // the script body around it is ordinary PineWASM and is projected
     // identically — including the const-pool canonicalization the broker's
     // own string-handle resolution then reads (`broker_config_bytes`).
-    let (program, mut projection) = projection::StandaloneWasmProjection::prepare(program)?;
+    let (program, mut projection) =
+        projection::StandaloneWasmProjection::prepare_with_held(program, &config.held_text_inputs)?;
     // `prepare` rewrites string handles in place, so pcs still line up.
     projection.budget_free.clone_from(attempt.budget_free);
     projection.exact_guard.clone_from(attempt.exact_guard);

@@ -2786,6 +2786,13 @@ fn re_arm_elem_threshold(heap: &Heap) -> usize {
     live.saturating_add(headroom / 2).max(1)
 }
 
+/// Whether `instr` gathers its window into `Vm::window_scratch`: the
+/// bar-indexed run-time median, mode and range. A run-time `ta.wma` reads its
+/// own ring instead.
+fn uses_window_scratch(instr: &CsilInstr) -> bool {
+    matches!(instr, CsilInstr::WindowStatisticDynamic { func, .. } if *func != TaFunc::Wma)
+}
+
 /// Maximum historical offset that can read each user slot. A dynamic numeric
 /// window may enlarge the shared ring, but should not pin unrelated arrays in
 /// old cells. Compute from validated instructions and resolved input lengths.
@@ -2812,6 +2819,14 @@ fn user_slot_gc_depths(program: &CsilProgram, values: &HashMap<TaInputTarget, i6
                         .map_or(*length, |value| *value as u32)
                         .saturating_sub(1),
                 ),
+                // A run-time `ta.wma` keeps its window in its own per-site
+                // ring (`sma::States::weighted_mean`) and reads only the
+                // current cell of its slot, so the slot needs no history.
+                // `WindowMeanDynamic` keeps its observer although it also has
+                // a ring. Agrees with `history_binding_walk::observer`.
+                CsilInstr::WindowStatisticDynamic {
+                    func: TaFunc::Wma, ..
+                } => continue,
                 CsilInstr::WindowMeanDynamic { slot }
                 | CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic { slot, .. } => {
@@ -5148,12 +5163,11 @@ fn vm_preallocation_bytes_with_ta(
         slots.checked_mul(2)?,
         size_of::<Option<DynamicEmaState>>(),
     )?;
-    if program.functions.iter().any(|function| {
-        function
-            .code
-            .iter()
-            .any(|instr| matches!(instr, CsilInstr::WindowStatisticDynamic { .. }))
-    }) {
+    if program
+        .functions
+        .iter()
+        .any(|function| function.code.iter().any(uses_window_scratch))
+    {
         add_product(&mut bytes, MAX_WINDOW_LENGTH as usize, size_of::<f64>())?;
     }
     let pivot_sites = program
@@ -5392,6 +5406,10 @@ fn vm_program_bytes(program: &CsilProgram) -> Option<usize> {
         }
     }
     bytes = bytes.checked_add(std::mem::size_of_val(program.ta_input_bindings.as_slice()))?;
+    bytes = bytes.checked_add(std::mem::size_of_val(program.ta_input_formulas.as_slice()))?;
+    for formula in &program.ta_input_formulas {
+        bytes = bytes.checked_add(std::mem::size_of_val(formula.ops.as_slice()))?;
+    }
     Some(bytes)
 }
 
@@ -5412,8 +5430,8 @@ fn vm_memory_limit_error(limit: usize, detail: &str) -> RuntimeError {
 fn ta_inputs_are_default(program: &CsilProgram, options: &RunOptions) -> bool {
     program.ta_input_bindings.iter().all(|binding| {
         program
-            .resolve_ta_input(binding, options.inputs.get(&binding.input))
-            .is_some_and(|value| program.resolve_ta_input(binding, None) == Some(value))
+            .resolve_ta_binding(binding, |input| options.inputs.get(&input).cloned())
+            .is_some_and(|value| program.resolve_ta_binding(binding, |_| None) == Some(value))
     })
 }
 
@@ -5491,14 +5509,25 @@ impl Vm {
             ta_input_install::install(&program.ta_input_bindings, &resolver, &mut ta_values)
         {
             let binding = &program.ta_input_bindings[index];
+            let formula_inputs = program
+                .ta_input_formula(binding.target)
+                .map(pinewasm_hir::ta_formula_inputs);
             return Err(RuntimeError {
                 kind: RuntimeErrorKind::InvalidTaLength,
-                message: match program.ta_input_bounds(binding) {
-                    Some((min, max)) => format!(
+                message: match (program.ta_input_bounds(binding), formula_inputs) {
+                    (Some((min, max)), Some(inputs)) => format!(
+                        "calculated length from inputs {{{}}} is outside the legal TA parameter range {min}..={max} or overflows",
+                        inputs
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    (Some((min, max)), None) => format!(
                         "input {} is outside the legal TA parameter range {min}..={max}",
                         binding.input
                     ),
-                    None => format!(
+                    (None, _) => format!(
                         "input {} violates the TA float parameter rule",
                         binding.input
                     ),
@@ -5613,12 +5642,11 @@ impl Vm {
                 (program.main().max_stack as usize).min(options.max_stack_depth),
             ),
             call_args: Vec::new(),
-            window_scratch: if program.functions.iter().any(|function| {
-                function
-                    .code
-                    .iter()
-                    .any(|instr| matches!(instr, CsilInstr::WindowStatisticDynamic { .. }))
-            }) {
+            window_scratch: if program
+                .functions
+                .iter()
+                .any(|function| function.code.iter().any(uses_window_scratch))
+            {
                 Vec::with_capacity(MAX_WINDOW_LENGTH as usize)
             } else {
                 Vec::new()
@@ -7556,6 +7584,61 @@ impl Vm {
                     source: Box::new(self.resolve_htf_input_expr(source, pc)?),
                 })
             }
+            HtfExpr::TaFormula {
+                func,
+                ta_slot,
+                ops,
+                source,
+                ..
+            } => {
+                // Each input uses its selected int value, or its default when
+                // the host selected none or a value of another kind.
+                let selected = pinewasm_hir::eval_ta_formula(ops, |input| {
+                    let decl = self.program.inputs.get(input as usize)?;
+                    if decl.kind != InputKind::Int {
+                        return None;
+                    }
+                    match (self.options.inputs.get(&input), &decl.defval) {
+                        (Some(InputValue::Int(value)), _) | (_, InputValue::Int(value)) => {
+                            Some(*value)
+                        }
+                        _ => None,
+                    }
+                });
+                let length = selected
+                    .and_then(|selected| u32::try_from(selected).ok())
+                    .filter(|value| {
+                        (*func != TaFunc::Hma || *value >= 2)
+                            && (1..=MAX_WINDOW_LENGTH).contains(value)
+                    })
+                    .ok_or_else(|| {
+                        let inputs = pinewasm_hir::ta_formula_inputs(ops)
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.fail(
+                            RuntimeErrorKind::InvalidTaLength,
+                            match selected {
+                                Some(selected) => format!(
+                                    "request.security {} calculated length {selected} from inputs {{{inputs}}} is out of range",
+                                    func.name()
+                                ),
+                                None => format!(
+                                    "request.security {} calculated length from inputs {{{inputs}}} overflows",
+                                    func.name()
+                                ),
+                            },
+                            pc,
+                        )
+                    })?;
+                Ok(HtfExpr::Ta {
+                    func: *func,
+                    ta_slot: *ta_slot,
+                    length,
+                    source: Box::new(self.resolve_htf_input_expr(source, pc)?),
+                })
+            }
             HtfExpr::HistoryInput {
                 history_slot,
                 offset,
@@ -7662,7 +7745,12 @@ impl Vm {
             HtfExpr::History { source, .. }
             | HtfExpr::Ta { source, .. }
             | HtfExpr::TaInput { source, .. }
-            | HtfExpr::Neg(source) => 1u64.saturating_add(Self::htf_input_binding_work(source)),
+            | HtfExpr::Neg(source)
+            // A formula is one node, like the standalone runtime counts it:
+            // its evaluation is bounded by the 32-operation formula limit.
+            | HtfExpr::TaFormula { source, .. } => {
+                1u64.saturating_add(Self::htf_input_binding_work(source))
+            }
             HtfExpr::Binary { lhs, rhs, .. } => 1u64
                 .saturating_add(Self::htf_input_binding_work(lhs))
                 .saturating_add(Self::htf_input_binding_work(rhs)),
@@ -7702,7 +7790,14 @@ impl Vm {
             HtfExpr::Ta { length, source, .. } => 1u64
                 .saturating_add(u64::from(*length))
                 .saturating_add(Self::htf_expr_work(source)),
+            // Requests meter the resolved tree, where these are already `Ta`
+            // nodes at the selected length.
             HtfExpr::TaInput {
+                default_length,
+                source,
+                ..
+            }
+            | HtfExpr::TaFormula {
                 default_length,
                 source,
                 ..
@@ -7738,7 +7833,8 @@ impl Vm {
             | HtfExpr::HistoryInput { source, .. }
             | HtfExpr::HistoryRealtime { source, .. }
             | HtfExpr::Neg(source)
-            | HtfExpr::TaInput { source, .. } => Self::collect_htf_window_decls(source, decls),
+            | HtfExpr::TaInput { source, .. }
+            | HtfExpr::TaFormula { source, .. } => Self::collect_htf_window_decls(source, decls),
             HtfExpr::Binary { lhs, rhs, .. } => {
                 Self::collect_htf_window_decls(lhs, decls);
                 Self::collect_htf_window_decls(rhs, decls);
@@ -7857,6 +7953,7 @@ impl Vm {
             HtfExpr::Source(source) => Self::htf_source_value(bar, *source),
             HtfExpr::InputSource { .. }
             | HtfExpr::TaInput { .. }
+            | HtfExpr::TaFormula { .. }
             | HtfExpr::HistoryInput { .. }
             | HtfExpr::EnumSelect { .. } => None,
             HtfExpr::History {
@@ -14139,6 +14236,49 @@ impl Vm {
         self.push(value, pc)
     }
 
+    /// A run-time-length `ta.wma`: store nothing but the current cell's
+    /// observation in the call site's own ring (`sma::States::weighted_mean`),
+    /// which advances once per execution, as the fixed `ta.wma` state does.
+    fn exec_window_weighted_mean_dynamic(
+        &mut self,
+        slot: u32,
+        length: u32,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let extra = u64::from(length).saturating_sub(1);
+        self.charge_instructions(budget, extra, pc)?;
+        self.profile_extra(pc, extra);
+        let history = self.user_slots.get(slot as usize).ok_or_else(|| {
+            self.fail(
+                RuntimeErrorKind::InvalidProgram,
+                format!("series slot {slot} out of range"),
+                pc,
+            )
+        })?;
+        // The cell conversion of `exec_window_statistic_dynamic`.
+        let source = match &history[self.bar & self.slot_mask] {
+            Value::Float(value) => *value,
+            Value::Int(value) => *value as f64,
+            Value::Na | Value::DisplacedTable(_) => f64::NAN,
+            other => {
+                return Err(self.fail(
+                    RuntimeErrorKind::TypeMismatch,
+                    format!(
+                        "dynamic TA statistic requires numeric cells, found {}",
+                        other.type_name()
+                    ),
+                    pc,
+                ));
+            }
+        };
+        let value = self
+            .sma
+            .weighted_mean(slot, self.bar, Some(source), length)
+            .map_or(Value::Na, Value::from_f64);
+        self.push(value, pc)
+    }
+
     fn exec_window_statistic_dynamic(
         &mut self,
         slot: u32,
@@ -14580,7 +14720,11 @@ impl Vm {
                         ));
                     }
                 };
-                self.exec_window_statistic_dynamic(*slot, *func, length, pc, budget)?;
+                if *func == TaFunc::Wma {
+                    self.exec_window_weighted_mean_dynamic(*slot, length as u32, pc, budget)?;
+                } else {
+                    self.exec_window_statistic_dynamic(*slot, *func, length, pc, budget)?;
+                }
             }
             CsilInstr::EmaSimpleDynamic { slot } => {
                 let length_value = self.pop(pc)?;
@@ -16393,6 +16537,45 @@ mod initial_ta_budget_guard_tests {
         assert_eq!(error.bar_index, None);
         assert_eq!(error.instruction_offset, None);
         assert_eq!(error.span, None);
+    }
+
+    #[test]
+    fn program_bytes_count_each_formula_row_and_its_operations() {
+        let program = compile(
+            "indicator(\"formula bytes\")\nn = input.int(3)\nm = input.int(2)\nplot(ta.sma(close, n + 1))\nplot(ta.rsi(close, n * m + 1))\n",
+        );
+        assert_eq!(program.ta_input_formulas.len(), 2);
+        let total = vm_program_bytes(&program).expect("program bytes");
+        let mut bare = program.clone();
+        bare.ta_input_formulas.clear();
+        let rows = std::mem::size_of_val(program.ta_input_formulas.as_slice());
+        let ops: usize = program
+            .ta_input_formulas
+            .iter()
+            .map(|formula| std::mem::size_of_val(formula.ops.as_slice()))
+            .sum();
+        assert_eq!(
+            ops,
+            (3 + 5) * std::mem::size_of::<pinewasm_hir::TaFormulaOp>()
+        );
+        assert_eq!(
+            total - vm_program_bytes(&bare).expect("program bytes"),
+            rows + ops
+        );
+        // The program clone guard counts the formula rows.
+        let data = feed();
+        let options = RunOptions {
+            max_vm_bytes_per_run: total - 1,
+            ..RunOptions::default()
+        };
+        let error = match Vm::new(&program, &data, &options) {
+            Ok(_) => panic!("program clone guard must count formula rows"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            vm_memory_limit_error(total - 1, "program clone exceeds the memory budget")
+        );
     }
 
     #[test]

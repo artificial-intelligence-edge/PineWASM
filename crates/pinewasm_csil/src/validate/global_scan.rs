@@ -20,16 +20,13 @@ fn secondary_row<S: Secondary>(row: &CsilInstr, state: S) -> S {
     }
 }
 fn binding_row<S: Binding>(row: &CsilInstr, state: S) -> S {
-    match row {
-        CsilInstr::WindowMean { slot, length } => {
-            state.observe(TaInputTarget::Sma { slot: *slot }, *length)
+    use crate::history_binding_walk::{ta_target_read, TaTargetRead};
+    match (ta_target_read(row), row) {
+        (Some(TaTargetRead::Sma { slot }), CsilInstr::WindowMean { length, .. }) => {
+            state.observe(TaInputTarget::Sma { slot }, *length)
         }
-        CsilInstr::ReadUserSlot { slot, offset } => {
-            if *offset != 0 {
-                state.observe(TaInputTarget::Change { slot: *slot }, *offset)
-            } else {
-                state
-            }
+        (Some(TaTargetRead::Change { slot }), CsilInstr::ReadUserSlot { offset, .. }) => {
+            state.observe(TaInputTarget::Change { slot }, *offset)
         }
         _ => state,
     }

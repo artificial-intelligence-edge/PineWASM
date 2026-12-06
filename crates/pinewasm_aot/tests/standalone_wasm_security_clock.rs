@@ -1,6 +1,6 @@
 //! Standalone WebAssembly strategies over long intraday feeds.
 //!
-//! Three regressions, each on gapless 15-minute bars:
+//! Four regressions, each on gapless 15-minute bars:
 //!
 //! 1. **No look-ahead.** With `lookahead_off`, an hourly
 //!    `request.security` close changes on the hour's last chart bar (the
@@ -16,10 +16,11 @@
 //!    with full results in 192 MiB, and a host memory limit a run
 //!    cannot fit in surfaces as the documented allocation error rather than a
 //!    trap.
-//! 4. **Calculated lengths.** A requested `ta.ema` whose length is calculated
-//!    from an input keeps the length the input defaults give, while the same
-//!    call on the chart follows the selected input, in the module and in the
-//!    interpreter alike.
+//! 4. **Calculated lengths.** A same-symbol request whose TA length is
+//!    calculated from inputs follows the selected inputs, as the same call
+//!    on the chart does, in the module and in the interpreter alike. Both
+//!    reject a selection that leaves the legal range, and both charge the
+//!    request the same instruction budget.
 
 use pinewasm_aot::{
     compile_standalone_wasm_program, StandaloneWasmModuleType, StandaloneWasmOptions,
@@ -57,18 +58,6 @@ const MULTI_TIMEFRAME: &str = concat!(
 );
 
 /// The hourly EMA and the chart EMA read the same calculated length.
-const REQUESTED_COMPUTED_EMA: &str = concat!(
-    "//@version=6\n",
-    "strategy(\"Requested EMA\", initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1)\n",
-    "n = input.int(4, \"N\", minval=1)\n",
-    "slow = request.security(syminfo.tickerid, \"60\", ta.ema(close, n + 1))\n",
-    "fast = ta.ema(close, n + 1)\n",
-    "if ta.crossover(fast, slow)\n",
-    "    strategy.entry(\"L\", strategy.long)\n",
-    "if ta.crossunder(fast, slow)\n",
-    "    strategy.close(\"L\")\n",
-);
-
 const SIMPLE: &str = concat!(
     "//@version=6\n",
     "strategy(\"Simple\", initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1)\n",
@@ -142,6 +131,10 @@ fn request(data: &MarketData) -> String {
     }
     out.push_str("]}");
     out
+}
+
+fn request_with_params(data: &MarketData, params: &str) -> String {
+    request(data).replacen("\"params\":{}", &format!("\"params\":{params}"), 1)
 }
 
 /// How one evaluation ended.
@@ -327,18 +320,46 @@ fn a_host_memory_limit_is_a_documented_error_not_a_trap() {
     );
 }
 
-/// `(entry time, exit time)` of every interpreter trade with input 0 set to
-/// `n`.
-fn vm_trade_times_with_input(source: &str, data: &MarketData, n: i64) -> Vec<(i64, i64)> {
+/// A strategy whose same-symbol request reads a TA length calculated from
+/// two inputs.
+fn requested_formula(request: &str, fast: &str) -> String {
+    format!(
+        concat!(
+            "//@version=6\n",
+            "strategy(\"Requested formula\", initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1)\n",
+            "n = input.int(4, \"N\")\n",
+            "m = input.int(1, \"M\")\n",
+            "slow = request.security(syminfo.tickerid, \"60\", {request})\n",
+            "fast = {fast}\n",
+            "if ta.crossover(fast, slow)\n",
+            "    strategy.entry(\"L\", strategy.long)\n",
+            "if ta.crossunder(fast, slow)\n",
+            "    strategy.close(\"L\")\n",
+        ),
+        request = request,
+        fast = fast,
+    )
+}
+
+/// `(entry time, exit time)` of every interpreter trade with the given
+/// inputs selected.
+fn vm_trade_times_with_inputs(
+    source: &str,
+    data: &MarketData,
+    inputs: &[(u32, i64)],
+) -> Result<Vec<(i64, i64)>, Vec<pinewasm_vm::RuntimeError>> {
     let options = RunOptions {
-        inputs: [(0, pinewasm_hir::InputValue::Int(n))]
-            .into_iter()
+        inputs: inputs
+            .iter()
+            .map(|(input, value)| (*input, pinewasm_hir::InputValue::Int(*value)))
             .collect(),
         ..RunOptions::default()
     };
     let outcome = run(&program(source), data, &options);
-    assert!(outcome.errors.is_empty(), "n={n}: {:?}", outcome.errors);
-    outcome
+    if !outcome.errors.is_empty() {
+        return Err(outcome.errors);
+    }
+    Ok(outcome
         .strategy
         .expect("strategy outcome")
         .trades
@@ -349,49 +370,190 @@ fn vm_trade_times_with_input(source: &str, data: &MarketData, n: i64) -> Vec<(i6
                 data.time[trade.exit_bar as usize],
             )
         })
-        .collect()
+        .collect())
 }
 
+/// A calculated length inside a same-symbol request follows the selected
+/// inputs in the standalone module, as on the chart: the module equals the
+/// interpreter and the script written with the literal lengths.
 #[test]
-fn a_requested_computed_ema_keeps_its_default_length_while_the_chart_follows_the_input() {
-    // The twin writes the length the default gives (4 + 1) into the request.
-    let twin = REQUESTED_COMPUTED_EMA.replacen(
-        "\"60\", ta.ema(close, n + 1))",
-        "\"60\", ta.ema(close, 5))",
-        1,
-    );
-    assert_ne!(twin, REQUESTED_COMPUTED_EMA);
-    let wasm = module(REQUESTED_COMPUTED_EMA);
-    let twin_wasm = module(&twin);
+fn a_requested_calculated_length_follows_the_input_like_the_chart() {
     let data = feed(MIDNIGHT, 12 * 96);
-    let mut by_selection = Vec::new();
-    for n in [4, 2, 9, 30, 4] {
-        let input =
-            request(&data).replacen("\"params\":{}", &format!("\"params\":{{\"n\":{n}}}"), 1);
-        let trades = match evaluate(&wasm, &input, None) {
-            Outcome::Ok(out) => trade_times(&out, &data),
-            other => panic!("n={n}: {other:?}"),
-        };
-        let twin_trades = match evaluate(&twin_wasm, &input, None) {
-            Outcome::Ok(out) => trade_times(&out, &data),
-            other => panic!("n={n}: twin: {other:?}"),
-        };
+    for (request, fast, length) in [
+        (
+            "ta.ema(close, n + 1)",
+            "ta.ema(close, n + 1)",
+            (|n: i64, _m: i64| n + 1) as fn(i64, i64) -> i64,
+        ),
+        ("ta.sma(close, n * 2 + m)", "ta.sma(close, 3)", |n, m| {
+            n * 2 + m
+        }),
+        ("close + ta.change(close, n * m)", "close", |n, m| n * m),
+    ] {
+        let source = requested_formula(request, fast);
+        let wasm = module(&source);
+        let mut by_selection = Vec::new();
+        for (n, m) in [(4, 1), (2, 1), (9, 3), (30, 2), (4, 1)] {
+            let input = request_with_params(&data, &format!("{{\"n\":{n},\"m\":{m}}}"));
+            let trades = match evaluate(&wasm, &input, None) {
+                Outcome::Ok(out) => trade_times(&out, &data),
+                other => panic!("{request} n={n} m={m}: {other:?}"),
+            };
+            assert_eq!(
+                vm_trade_times_with_inputs(&source, &data, &[(0, n), (1, m)]).unwrap(),
+                trades,
+                "{request} n={n} m={m}: the module and the interpreter"
+            );
+            let literal = length(n, m).to_string();
+            let twin = requested_formula(
+                &request
+                    .replace("n + 1", &literal)
+                    .replace("n * 2 + m", &literal)
+                    .replace("n * m", &literal),
+                &fast.replace("n + 1", &literal),
+            );
+            assert_eq!(
+                vm_trade_times_with_inputs(&twin, &data, &[]).unwrap(),
+                trades,
+                "{request} n={n} m={m}: the literal length"
+            );
+            by_selection.push(trades);
+        }
+        assert!(!by_selection[0].is_empty(), "{request}: trades");
         assert_eq!(
-            vm_trade_times_with_input(REQUESTED_COMPUTED_EMA, &data, n),
-            trades,
-            "n={n}: the module and the interpreter"
+            by_selection[0], by_selection[4],
+            "{request}: repeated selection"
         );
-        assert_eq!(twin_trades, trades, "n={n}: the request keeps length 5");
-        by_selection.push(trades);
+        assert_ne!(
+            by_selection[0], by_selection[2],
+            "{request}: follows the input"
+        );
     }
-    assert!(
-        by_selection[0].len() > 5,
-        "{} trades",
-        by_selection[0].len()
-    );
-    assert_eq!(by_selection[0], by_selection[4], "the repeated selection");
-    assert_ne!(
-        by_selection[0], by_selection[2],
-        "the chart EMA follows the input"
-    );
+}
+
+/// A selection that makes a requested length overflow, divide by zero or
+/// leave the legal range is an error in the module and the interpreter.
+#[test]
+fn a_requested_calculated_length_out_of_range_is_an_error() {
+    // A length with a formula table row is checked in the run prelude
+    // (status 12). The requested `ta.ema` carries its formula only inline,
+    // and the runtime checks it when the request is read (status 14).
+    const PRELUDE: &str = "Indicator failure: TA input length out of range";
+    const REQUEST: &str = "Indicator failure: request.security length is out of range";
+    let data = feed(MIDNIGHT, 4 * 96);
+    for (request, n, m, expected) in [
+        ("ta.sma(close, n - m * 3)", 3, 1, PRELUDE),
+        (
+            "ta.sma(close, n * m)",
+            4_611_686_018_427_387_904,
+            4,
+            PRELUDE,
+        ),
+        ("ta.sma(close, n % m + 1)", 4, 0, PRELUDE),
+        ("ta.ema(close, (n - 1) % m + 10)", i64::MIN + 1, -1, REQUEST),
+        ("ta.change(close, n + m)", 100_000, 1, PRELUDE),
+    ] {
+        let source = requested_formula(request, "close");
+        let wasm = module(&source);
+        let input = request_with_params(&data, &format!("{{\"n\":{n},\"m\":{m}}}"));
+        match evaluate(&wasm, &input, None) {
+            Outcome::Error(error) => assert_eq!(error, expected, "{request} n={n} m={m}"),
+            other => panic!("{request} n={n} m={m}: {other:?}"),
+        }
+        let errors = vm_trade_times_with_inputs(&source, &data, &[(0, n), (1, m)])
+            .expect_err("the interpreter rejects the selection");
+        assert_eq!(
+            errors[0].kind,
+            pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+            "{request}"
+        );
+    }
+}
+
+/// A strategy that loops `k` times on its first bar, then reads a
+/// same-symbol request whose length is `length`.
+fn budget_script(length: &str) -> String {
+    format!(
+        concat!(
+            "//@version=6\n",
+            "strategy(\"Request budget\", initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1)\n",
+            "n = input.int(4, \"N\")\n",
+            "k = input.int(1, \"K\")\n",
+            "float s = 0.0\n",
+            "if barstate.isfirst\n",
+            "    for j = 1 to k\n",
+            "        s += 1\n",
+            "slow = request.security(syminfo.tickerid, \"60\", ta.sma(close, {length}))\n",
+            "if close + s > slow\n",
+            "    strategy.entry(\"L\", strategy.long)\n",
+        ),
+        length = length,
+    )
+}
+
+/// Whether the module runs `k` loop iterations within its budget.
+fn module_fits(wasm: &[u8], data: &MarketData, k: i64) -> bool {
+    match evaluate(
+        wasm,
+        &request_with_params(data, &format!("{{\"n\":4,\"k\":{k}}}")),
+        None,
+    ) {
+        Outcome::Ok(_) => true,
+        Outcome::Error(error) => {
+            assert!(
+                error.contains("instruction budget exceeded"),
+                "k={k}: {error}"
+            );
+            false
+        }
+        Outcome::Trap(trap) => panic!("k={k}: {trap}"),
+    }
+}
+
+/// Whether the interpreter runs `k` loop iterations within its budget.
+fn vm_fits(source: &str, data: &MarketData, k: i64) -> bool {
+    match vm_trade_times_with_inputs(source, data, &[(1, k)]) {
+        Ok(_) => true,
+        Err(errors) => {
+            assert_eq!(
+                errors[0].kind,
+                pinewasm_vm::RuntimeErrorKind::InstructionLimitExceeded,
+                "k={k}: {errors:?}"
+            );
+            false
+        }
+    }
+}
+
+/// The interpreter and the module charge a same-symbol request the same
+/// instruction budget whether its length is a literal, a direct input, or a
+/// calculated formula: both reach the per-bar limit at the same loop count.
+#[test]
+fn a_requested_formula_costs_the_same_budget_in_the_module_and_the_interpreter() {
+    let data = feed(MIDNIGHT, 8);
+    let long = format!("n{}", " + 1".repeat(15));
+    let mut previous: Option<i64> = None;
+    for length in ["4", "n", "n + 1", long.as_str()] {
+        let source = budget_script(length);
+        let wasm = module(&source);
+        // The largest loop count the module fits. The boundary moves little
+        // between the lengths, so later searches start near the first.
+        let (mut lo, mut hi) = match previous {
+            Some(k) => (k - 64, k + 64),
+            None => (1, 64_000_000),
+        };
+        assert!(module_fits(&wasm, &data, lo), "{length}: k={lo}");
+        assert!(!module_fits(&wasm, &data, hi), "{length}: k={hi}");
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if module_fits(&wasm, &data, mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        assert!(vm_fits(&source, &data, lo), "{length}: k={lo}");
+        assert!(!vm_fits(&source, &data, lo + 1), "{length}: k={}", lo + 1);
+        previous = Some(lo);
+    }
 }

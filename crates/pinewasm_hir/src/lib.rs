@@ -2787,6 +2787,20 @@ pub enum HtfExpr {
         default_length: u32,
         source: Box<HtfExpr>,
     },
+    /// A slot/engine TA call whose run-constant length is calculated from
+    /// integer inputs (`n * 2`, `a + b`). The VM evaluates the formula with
+    /// the selected inputs before computing or costing the secondary context.
+    /// `binding_target` names the chart-level binding whose
+    /// [`TaInputFormula`] row holds the same operations; a run-time `ta.ema`
+    /// length has no such row and carries `None`.
+    TaFormula {
+        func: TaFunc,
+        ta_slot: u32,
+        binding_target: Option<TaInputTarget>,
+        ops: Vec<TaFormulaOp>,
+        default_length: u32,
+        source: Box<HtfExpr>,
+    },
 }
 
 impl HtfExpr {
@@ -2822,6 +2836,9 @@ impl HtfExpr {
                 ta_slot, source, ..
             }
             | HtfExpr::TaInput {
+                ta_slot, source, ..
+            }
+            | HtfExpr::TaFormula {
                 ta_slot, source, ..
             } => ta_slot.saturating_add(1).max(source.ta_slot_count()),
         }
@@ -2867,9 +2884,9 @@ impl HtfExpr {
             HtfExpr::Binary { lhs, rhs, .. } => {
                 lhs.history_slot_count().max(rhs.history_slot_count())
             }
-            HtfExpr::Ta { source, .. } | HtfExpr::TaInput { source, .. } => {
-                source.history_slot_count()
-            }
+            HtfExpr::Ta { source, .. }
+            | HtfExpr::TaInput { source, .. }
+            | HtfExpr::TaFormula { source, .. } => source.history_slot_count(),
         }
     }
 
@@ -2971,6 +2988,32 @@ impl HtfExpr {
                     encode(source, out);
                     out.push(')');
                 }
+                // Never host-visible: a tree that uses an input is rejected
+                // for an external symbol. Encoded in full so the fragment
+                // stays injective.
+                HtfExpr::TaFormula {
+                    func, ops, source, ..
+                } => {
+                    let name = func.name();
+                    let _ = write!(out, "tf{}:{name}:", name.len());
+                    for (index, op) in ops.iter().enumerate() {
+                        if index > 0 {
+                            out.push('.');
+                        }
+                        let _ = match op {
+                            TaFormulaOp::Input(input) => write!(out, "i{input}"),
+                            TaFormulaOp::Const(value) => write!(out, "c{value}"),
+                            TaFormulaOp::Neg => write!(out, "n"),
+                            TaFormulaOp::Add => write!(out, "a"),
+                            TaFormulaOp::Sub => write!(out, "s"),
+                            TaFormulaOp::Mul => write!(out, "m"),
+                            TaFormulaOp::Rem => write!(out, "r"),
+                        };
+                    }
+                    out.push('(');
+                    encode(source, out);
+                    out.push(')');
+                }
             }
         }
 
@@ -2983,9 +3026,10 @@ impl HtfExpr {
     pub fn uses_input(&self) -> bool {
         match self {
             HtfExpr::BoolResult(inner) => inner.uses_input(),
-            HtfExpr::InputSource { .. } | HtfExpr::TaInput { .. } | HtfExpr::EnumSelect { .. } => {
-                true
-            }
+            HtfExpr::InputSource { .. }
+            | HtfExpr::TaInput { .. }
+            | HtfExpr::TaFormula { .. }
+            | HtfExpr::EnumSelect { .. } => true,
             HtfExpr::HistoryInput { offset, source, .. } => {
                 offset.uses_input() || source.uses_input()
             }
@@ -3244,10 +3288,13 @@ pub enum HirExprKind {
         source: Box<HirExpr>,
         length: u32,
     },
-    /// `ta.sma`, `ta.highest`, `ta.lowest`, or `ta.ema` with a runtime int
-    /// length. The source and length are evaluated on every bar. Window
-    /// functions retain source history; EMA uses the slot as a state identity.
-    /// Fixed literals and direct inputs keep their existing specialized paths.
+    /// `ta.sma`, `ta.highest`, `ta.lowest`, `ta.median`, `ta.mode`,
+    /// `ta.range`, `ta.wma`, or `ta.ema` with a runtime int length. The
+    /// source and length are evaluated on every execution of the call site.
+    /// Window functions retain source history; `ta.sma` and `ta.wma` keep a
+    /// per-site ring of the executions' values; EMA uses the slot as a state
+    /// identity. Fixed literals and direct inputs keep their existing
+    /// specialized paths.
     TaCallDynamic {
         func: TaFunc,
         slot: SeriesSlot,
@@ -3648,6 +3695,10 @@ pub struct HirProgram {
     /// Input-backed TA parameters resolved once before each run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ta_input_bindings: Vec<TaInputBinding>,
+    /// Calculated integer TA parameters. Each row's target also has a
+    /// [`TaInputBinding`] naming the formula's first input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ta_input_formulas: Vec<TaInputFormula>,
     /// `input.*` declaration sites ([`HirExprKind::ReadInput`]), indexed by
     /// input id, allocated in syntactic order.
     pub inputs: Vec<InputDecl>,
@@ -4516,5 +4567,39 @@ mod qualifier_join_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ta_formula_fragment_tests {
+    use super::*;
+
+    fn formula(ops: Vec<TaFormulaOp>) -> HtfExpr {
+        HtfExpr::TaFormula {
+            func: TaFunc::Sma,
+            ta_slot: 0,
+            binding_target: None,
+            ops,
+            default_length: 11,
+            source: Box::new(HtfExpr::Source(BuiltinSeries::Close)),
+        }
+    }
+
+    #[test]
+    fn formula_selector_fragments_are_distinct() {
+        use TaFormulaOp::*;
+        let plus = formula(vec![Input(0), Const(1), Add]);
+        let times = formula(vec![Input(0), Const(2), Mul]);
+        assert_ne!(plus.selector_fragment(), times.selector_fragment());
+        assert_eq!(plus.selector_fragment(), "tf6:ta.sma:i0.c1.a(s5:close)");
+        assert!(plus.uses_input());
+        // The plain and input-backed forms keep their fragments.
+        let plain = HtfExpr::Ta {
+            func: TaFunc::Sma,
+            ta_slot: 0,
+            length: 11,
+            source: Box::new(HtfExpr::Source(BuiltinSeries::Close)),
+        };
+        assert_eq!(plain.selector_fragment(), "t6:ta.sma:11(s5:close)");
     }
 }

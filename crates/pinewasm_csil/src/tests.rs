@@ -581,6 +581,9 @@ fn validator_rejects_out_of_range_htf_ta_slot() {
             }
             | HtfExpr::TaInput {
                 ta_slot, source, ..
+            }
+            | HtfExpr::TaFormula {
+                ta_slot, source, ..
             } => {
                 *ta_slot = slot;
                 corrupt_ta_slot(source, slot);

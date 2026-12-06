@@ -318,6 +318,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 pinewasm_hir::CollectionFunc::InternalDistanceScan
                     | pinewasm_hir::CollectionFunc::InternalDistanceScanEligible
             ) && program.header.runtime_abi_version != crate::INDEXED_SCAN_ABI_VERSION
+                && program.header.runtime_abi_version != crate::TA_INPUT_FORMULA_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
@@ -1374,6 +1375,13 @@ mod tests {
                 CsilInstr::WindowStatisticDynamic {
                     slot: 1,
                     func: crate::TaFunc::Median,
+                },
+                "series slot 1 out of range",
+            ),
+            (
+                CsilInstr::WindowStatisticDynamic {
+                    slot: 1,
+                    func: crate::TaFunc::Wma,
                 },
                 "series slot 1 out of range",
             ),

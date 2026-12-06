@@ -2881,9 +2881,6 @@ fn erased_drawing_fuel_test_module(program: &pinewasm_csil::CsilProgram) -> AotM
 fn standalone_wasm_with_prepare_and_run(
     program: &pinewasm_csil::CsilProgram,
 ) -> (Vec<u8>, Vec<i64>) {
-    use wasm_encoder::{ExportKind, ExportSection, Module, RawSection};
-    use wasmparser::{Operator, Parser, Payload};
-
     let wasm = compile_standalone_wasm_program(
         program,
         &StandaloneWasmOptions {
@@ -2892,6 +2889,14 @@ fn standalone_wasm_with_prepare_and_run(
         },
     )
     .unwrap();
+    export_prepare_and_run(wasm)
+}
+
+/// [`standalone_wasm_with_prepare_and_run`] for an artifact already compiled.
+fn export_prepare_and_run(wasm: Vec<u8>) -> (Vec<u8>, Vec<i64>) {
+    use wasm_encoder::{ExportKind, ExportSection, Module, RawSection};
+    use wasmparser::{Operator, Parser, Payload};
+
     pinewasm_aot::audit_standalone_wasm(&wasm).unwrap();
     let mut functions = 0;
     for payload in Parser::new(0).parse_all(&wasm) {
@@ -3963,6 +3968,54 @@ fn dynamic_ta_median_mode_and_range_use_hosted_wasm_with_matching_values() {
     let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
     assert!(expected.errors.is_empty(), "{:?}", expected.errors);
     assert_eq!(actual.plots, expected.plots);
+}
+
+#[test]
+fn runtime_wma_length_uses_hosted_wasm_with_matching_values() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Run-time WMA\")\nlength = bar_index % 3 + 2\nplot(ta.wma(close, length))\nplot(ta.wma(bar_index, length))\n",
+    );
+    assert!(matches!(
+        compile_program(&program),
+        Err(AotError::UnsupportedOpcode(ref opcode)) if opcode == "WindowStatisticDynamic"
+    ));
+    let artifact = compile_program_to_wasm(&program).expect("run-time WMA uses hosted VM");
+    assert_eq!(
+        artifact.layout.execution_mode,
+        ExecutionMode::InterpreterHosted
+    );
+    let data = synthetic_data(8);
+    let expected = run(&program, &data, &RunOptions::default());
+    let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
+    assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+    assert_eq!(actual.plots, expected.plots);
+}
+
+/// `ta.wma` lengths with a compile-time value, including a selected input
+/// and a value folded from a known binding, keep native code.
+#[test]
+fn compile_time_wma_lengths_keep_native_code() {
+    for source in [
+        "//@version=6\nindicator(\"Input WMA\")\nplot(ta.wma(close, input.int(3)))\n",
+        "//@version=6\nindicator(\"Folded WMA\")\nn = 4\nplot(ta.wma(close, n * 2))\n",
+    ] {
+        let program = compile_csil(source);
+        assert!(
+            !program.main().code.iter().any(|instr| matches!(
+                instr,
+                pinewasm_csil::CsilInstr::WindowStatisticDynamic { .. }
+            )),
+            "{source}"
+        );
+        compile_program(&program).unwrap_or_else(|error| panic!("{source}: {error}"));
+        let artifact = compile_program_to_wasm(&program).expect("universal entry point");
+        assert_eq!(
+            artifact.layout.execution_mode,
+            ExecutionMode::Native,
+            "{source}"
+        );
+        differential_program(&program, &synthetic_data(12), source);
+    }
 }
 
 #[test]
@@ -11795,10 +11848,22 @@ fn chart_budget_cut_matches(
     per_bar: u64,
     per_run: u64,
 ) -> Option<bool> {
+    chart_budget_cut_matches_with(program, aot, data, &RunOptions::default(), per_bar, per_run)
+}
+
+/// [`chart_budget_cut_matches`] over `base` options (input overrides).
+fn chart_budget_cut_matches_with(
+    program: &pinewasm_csil::CsilProgram,
+    aot: &AotModule,
+    data: &MarketData,
+    base: &RunOptions,
+    per_bar: u64,
+    per_run: u64,
+) -> Option<bool> {
     let options = RunOptions {
         max_instructions_per_bar: per_bar,
         max_instructions_per_run: per_run,
-        ..RunOptions::default()
+        ..base.clone()
     };
     let context = format!("chart grouped fuel bar={per_bar}, run={per_run}");
     let expected = run(program, data, &options);
@@ -12485,13 +12550,24 @@ fn sweep_standalone_budget_cuts(
     data: &MarketData,
     limit: u64,
 ) -> usize {
+    sweep_standalone_budget_cuts_with(program, aot, data, &RunOptions::default(), limit)
+}
+
+/// [`sweep_standalone_budget_cuts`] over `base` options (input overrides).
+fn sweep_standalone_budget_cuts_with(
+    program: &pinewasm_csil::CsilProgram,
+    aot: &AotModule,
+    data: &MarketData,
+    base: &RunOptions,
+    limit: u64,
+) -> usize {
     let stop_of = |result: &pinewasm_vm::RunOutcome| {
         result
             .errors
             .first()
             .map(|error| (error.kind, error.bar_index, error.instruction_offset))
     };
-    let free = stop_of(&run(program, data, &RunOptions::default()));
+    let free = stop_of(&run(program, data, base));
     let mut cuts = 0;
     for remaining in 0..=limit {
         let mut settled = true;
@@ -12500,14 +12576,14 @@ fn sweep_standalone_budget_cuts(
             (u64::MAX, remaining),
             (remaining, remaining),
         ] {
-            let done = chart_budget_cut_matches(program, aot, data, per_bar, per_run)
+            let done = chart_budget_cut_matches_with(program, aot, data, base, per_bar, per_run)
                 .expect("a standalone module never reroutes");
             cuts += usize::from(!done);
             settled &= done || {
                 let options = RunOptions {
                     max_instructions_per_bar: per_bar,
                     max_instructions_per_run: per_run,
-                    ..RunOptions::default()
+                    ..base.clone()
                 };
                 free.is_some() && stop_of(&run(program, data, &options)) == free
             };
@@ -14171,6 +14247,247 @@ fn timeframe_change_with_a_const_timeframe_compiles_as_the_literal() {
         if let Err(error) = compile_standalone_wasm_program(&program, &options) {
             panic!("{source}: must be a standalone module like the literal: {error:?}");
         }
+    }
+}
+
+/// Lengths calculated from int inputs (`a * c + b`, `(a - 30) % 7 + 8`)
+/// evaluate natively at every chart site that reads a run-constant length:
+/// `ta.sma` (`WindowMean`), `ta.rsi` (`CallTa`) and `ta.change`
+/// (`ReadUserSlot`). The run prelude checks the formula; the native module
+/// equals the interpreter wherever the selection is valid, and both reject
+/// the same selections.
+#[test]
+fn calculated_ta_lengths_match_native_wasm() {
+    const SITES: [&str; 3] = [
+        "ta.sma(close, LEN)",
+        "ta.rsi(close, LEN)",
+        "ta.change(close, LEN)",
+    ];
+    let data = synthetic_data(96);
+    let options = |values: &[(u32, i64)]| RunOptions {
+        inputs: values
+            .iter()
+            .map(|(input, value)| (*input, InputValue::Int(*value)))
+            .collect(),
+        ..RunOptions::default()
+    };
+    // (formula, defaults of a, b and c, valid selections, invalid selections)
+    let wrapped = 3_037_000_500_i64;
+    let large = 4_000_000_000_000_000_000_i64;
+    type Selections = Vec<Vec<(u32, i64)>>;
+    let rows: Vec<(&str, [i64; 3], Selections, Selections)> = vec![
+        (
+            "a * c + b",
+            [10, 3, 1],
+            // A zero multiplier is a valid product.
+            vec![vec![], vec![(2, 0)], vec![(0, 20)], vec![(1, 7)]],
+            vec![vec![(2, -1)]],
+        ),
+        (
+            "a * b - c",
+            [4, 3, 2],
+            vec![vec![
+                (0, 3_037_000_499),
+                (1, 3_037_000_499),
+                (2, 3_037_000_499 * 3_037_000_499 - 10),
+            ]],
+            // `a * b` overflows, but the wrapped result minus `c` would be
+            // 10: the prelude rejects the run before any body site.
+            vec![vec![
+                (0, wrapped),
+                (1, wrapped),
+                (2, wrapped.wrapping_mul(wrapped) - 10),
+            ]],
+        ),
+        (
+            "(a - 30) % 7 + 8",
+            [10, 0, 0],
+            (0..=40).map(|a| vec![(0, a)]).collect(),
+            vec![],
+        ),
+        (
+            "-(a) + b",
+            [10, 25, 0],
+            vec![vec![(0, large), (1, large + 12)]],
+            vec![vec![(0, large), (1, 0)]],
+        ),
+        (
+            "(a - b) * c",
+            [12, 2, 1],
+            vec![vec![(2, 2)]],
+            vec![vec![(0, i64::MIN + 1), (1, 1), (2, -1)]],
+        ),
+        (
+            "c * (a - b)",
+            [12, 2, 1],
+            vec![],
+            vec![vec![(0, i64::MIN + 1), (1, 1), (2, -1)]],
+        ),
+        (
+            "a % c + b",
+            [10, 3, 4],
+            vec![vec![(2, -4)], vec![(0, -9)]],
+            vec![vec![(2, 0)]],
+        ),
+        (
+            // Without the explicit guard Wasm's `i64.rem_s` gives
+            // `MIN % -1 == 0`, a valid length of 10.
+            "(a - b) % c + 10",
+            [12, 2, 3],
+            vec![],
+            vec![vec![(0, i64::MIN + 1), (1, 1), (2, -1)]],
+        ),
+        (
+            "-(a - b) + c",
+            [2, 12, 0],
+            vec![],
+            vec![vec![(0, i64::MIN + 1), (1, 1)]],
+        ),
+    ];
+    for (formula, [a, b, c], valid, invalid) in rows {
+        for site in SITES {
+            let source = format!(
+                "indicator(\"calculated\")\na = input.int({a})\nb = input.int({b})\nc = input.int({c})\nplot({})\n",
+                site.replace("LEN", formula)
+            );
+            let program = compile_csil(&source);
+            assert_eq!(program.ta_input_formulas.len(), 1, "{source}");
+            let aot = compile_program_to_wasm(&program).expect("compiles to Wasm");
+            assert!(!aot.layout.imports_interpreter, "{source}: native");
+            for selection in std::iter::once(Vec::new()).chain(valid.iter().cloned()) {
+                let context = format!("{site} {formula} {selection:?}");
+                let options = options(&selection);
+                let vm = run(&program, &data, &options);
+                assert!(vm.errors.is_empty(), "{context}: {:?}", vm.errors);
+                let actual = run_aot(&aot, &program, &data, &options);
+                assert_eq!(actual.status, status::OK, "{context}");
+                assert_outcomes_match(&vm, &actual, data.bars(), &context);
+            }
+            for selection in &invalid {
+                let context = format!("{site} {formula} {selection:?}");
+                let options = options(selection);
+                let actual = run_aot(&aot, &program, &data, &options);
+                assert_eq!(actual.status, status::INVALID_TA_LENGTH, "{context}");
+                assert!(
+                    actual
+                        .plots
+                        .iter()
+                        .all(|lane| lane.iter().all(|v| v.is_nan() || *v == 0.0)),
+                    "{context}: no bar ran"
+                );
+                let vm = run(&program, &data, &options);
+                assert_eq!(
+                    vm.errors.first().map(|error| error.kind),
+                    Some(pinewasm_vm::RuntimeErrorKind::InvalidTaLength),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// Calculated compile-time `ta.*` arguments fold to fixed engine parameters,
+/// so a script with a calculated `ta.wma` length or ALMA offset compiles to
+/// native code and both back ends agree with the interpreter.
+#[test]
+fn calculated_fixed_ta_arguments_run_natively() {
+    let data = synthetic_data(64);
+    for source in [
+        // A calculated length.
+        "indicator(\"calculated wma length\")\nn = 20\nplot(ta.wma(close, n / 2))\n",
+        // Calculated ALMA offset and sigma.
+        "indicator(\"calculated alma\")\nplot(ta.alma(close, 9, 1.7 / 2, 2 * 3))\n",
+        // The Hull moving average.
+        "indicator(\"hull\")\n\
+         hull(series float src, simple int len) =>\n    \
+         ta.wma(2 * ta.wma(src, len / 2) - ta.wma(src, len), math.round(math.sqrt(len)))\n\
+         n = 20\nplot(hull(close, n))\n",
+    ] {
+        let program = compile_csil(source);
+        compile_program(&program)
+            .unwrap_or_else(|e| panic!("{source}: must compile natively: {e:?}"));
+        differential_with(source, &data, source);
+    }
+}
+
+/// A fractional calculated length reads its whole part, and rounding folds
+/// to the value both back ends compute for the same expression at run time.
+#[test]
+fn fractional_calculated_lengths_match_run_time_rounding() {
+    let source = "indicator(\"fractional calculated length\")\nn = 7\n\
+                  plot(ta.wma(close, n / 2))\n\
+                  plot(ta.wma(close, math.round(n / 2)))\n\
+                  plot(ta.wma(close, math.floor(n / 2)))\n\
+                  plot(n / 2)\nplot(math.round(n / 2))\nplot(int(n / 2))\n\
+                  plot(ta.wma(close, 3))\nplot(ta.wma(close, 4))\n";
+    let data = synthetic_data(32);
+    compile_program(&compile_csil(source)).expect("a fractional calculated length runs natively");
+    let outcome = differential_with_outcome(source, &data, "fractional calculated length");
+    let plot = |i: usize| &outcome.plots[i].values;
+    assert_eq!(plot(0), plot(6), "n / 2 reads length 3");
+    assert_eq!(plot(1), plot(7), "math.round(n / 2) is length 4");
+    assert_eq!(plot(2), plot(6), "math.floor(n / 2) is length 3");
+    for value in plot(4) {
+        assert!(
+            matches!(value, Value::Float(v) if *v == 4.0) || matches!(value, Value::Int(4)),
+            "{value:?}"
+        );
+    }
+}
+
+/// A held text input reads like an interpreter override at every budget: the
+/// held read is charged as the input read it is, not as a string constant,
+/// so every per-bar and run cut stops on the interpreter's bar and
+/// instruction with the same status.
+#[test]
+fn held_text_input_budget_sweep_matches_interpreter() {
+    let program = compile_csil(concat!(
+        "//@version=6\nindicator(\"Held fuel\")\n",
+        "mode = input.string(\"fast\", \"Mode\")\n",
+        "a = ta.sma(close, 3)\n",
+        "s = 0.0\n",
+        "for i = 0 to 2\n",
+        "    s += mode == \"slow\" ? close[i] : open[i]\n",
+        "plot(mode == \"fast\" ? a + s : a - s)\n",
+    ));
+    let data = synthetic_data(4);
+    for value in ["fast", "slow", "other"] {
+        // The ordinary tier hosts the unheld text input; its layout is
+        // reused with the host plan dropped, since the held module imports
+        // nothing.
+        let mut aot = compile_program(&program).unwrap();
+        assert!(
+            aot.layout.imports_vm,
+            "the ordinary tier hosts the text input"
+        );
+        let config = pinewasm_aot::StandaloneWasmBuildConfig {
+            held_text_inputs: [(0, value.to_string())].into(),
+            ..pinewasm_aot::StandaloneWasmBuildConfig::default()
+        };
+        let wasm = pinewasm_aot::compile_standalone_wasm_program_with_config(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Indicator,
+            },
+            &config,
+        )
+        .unwrap();
+        pinewasm_aot::audit_standalone_wasm(&wasm).unwrap();
+        let (wasm, groups) = export_prepare_and_run(wasm);
+        assert!(
+            !groups.is_empty(),
+            "the fixture must form standalone windows"
+        );
+        aot.wasm = wasm;
+        aot.layout.imports_vm = false;
+        aot.layout.host_sites.clear();
+        let mut base = RunOptions::default();
+        base.inputs.insert(0, InputValue::String(value.to_string()));
+        assert!(
+            sweep_standalone_budget_cuts_with(&program, &aot, &data, &base, 20_000) > 0,
+            "{value}"
+        );
     }
 }
 

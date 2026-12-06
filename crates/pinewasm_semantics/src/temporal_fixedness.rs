@@ -460,6 +460,7 @@ impl Analyzer<'_> {
                 symbol.qualifier = Qualifier::Series;
                 symbol.const_int = None;
             }
+            self.known_numbers.remove(symbol);
         }
         let static_requests = !self.dynamic_requests_enabled();
         self.requalify_temporal_body(body, &promoted, static_requests, false, &mut reported);

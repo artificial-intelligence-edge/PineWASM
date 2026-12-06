@@ -662,6 +662,9 @@ pub struct MirMetadata {
     /// Input-backed TA parameters resolved once before each run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ta_input_bindings: Vec<pinewasm_hir::TaInputBinding>,
+    /// Calculated integer TA parameters; each target also has a binding row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ta_input_formulas: Vec<pinewasm_hir::TaInputFormula>,
     /// `input.*` declarations, indexed by input id (`ReadInput`'s `input`
     /// operand).
     pub inputs: Vec<InputDecl>,

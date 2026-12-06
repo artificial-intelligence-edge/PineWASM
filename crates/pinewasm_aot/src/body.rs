@@ -1575,12 +1575,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             .iter()
             .find(|b| b.target == target)
         {
-            crate::emit::emit_ta_input_value(
-                self.f,
-                self.ctx.program,
-                binding,
-                crate::emit::ta_input_rule(self.ctx.program, binding),
-            );
+            crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding);
         } else {
             self.f.instruction(&I::I64Const(default));
         }
@@ -2577,12 +2572,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                         binding.target == pinewasm_hir::TaInputTarget::Change { slot: *slot }
                     })
                 {
-                    crate::emit::emit_ta_input_value(
-                        self.f,
-                        self.ctx.program,
-                        binding,
-                        crate::emit::ta_input_rule(self.ctx.program, binding),
-                    );
+                    crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding);
                     self.f
                         .instruction(&I::LocalSet(l.ti0))
                         .instruction(&I::LocalGet(l.bar))
@@ -3481,6 +3471,19 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             .get(input as usize)
             .ok_or_else(|| AotError::InvalidProgram(format!("input {input} out of range")))?;
         let table_off = header::SIZE + input * 8;
+
+        if let Some(&handle) = self
+            .ctx
+            .projection
+            .and_then(|projection| projection.held_strings.get(&input))
+        {
+            // The caller held this text input at a fixed value; the
+            // projection interned it as a canonical constant. Like the
+            // options path, the read reserves no string bytes.
+            self.f.instruction(&I::I32Const(handle as i32));
+            self.pushed(VTy::Str);
+            return Ok(());
+        }
 
         if let Some(options) = self
             .ctx

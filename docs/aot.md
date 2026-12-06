@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `dcab43c28407260867ec4014997ae2abb2914c233e8fb8a6319fa1c4da933429` |
-| `pinewasm_aot_runtime_broker.wasm` | `682f7e8fe0c704e9b9034b73e1d2f307620fc7d430e2ac99e88911cbc34036ab` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `1be518b59793a2d21195e8e3aa8c10125fae8554307a01d24161769ba637b1c9` |
+| `pinewasm_aot_runtime_broker.wasm` | `03698bdc1757bab21706568b6e02fc0489f53e86596fc818acb8d1f024fcb62a` |
 | `pinewasm_aot_runtime_ta.wasm` | `ad7042309d0bce20783c7aacfc5eafd89ec351bec3a5f2a58db5cd616b62efc6` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -603,7 +603,8 @@ makes one deliberate exception: a finite `input.string(options = [...])` is
 published as an `int` over `0..options.length - 1`, with `step: 1` when there
 is more than one option. The index is declaration order; option labels are not
 added to this fixed schema shape. Unbounded strings stay omitted and cannot
-become standalone WebAssembly parameters. Colors are omitted too, and standalone WebAssembly evaluates their declared
+become standalone WebAssembly parameters, including one the build holds at a
+fixed value (`held_text_inputs`, below). Colors are omitted too, and standalone WebAssembly evaluates their declared
 default.
 
 ## 12. Standalone WebAssembly interfaces
@@ -869,6 +870,32 @@ back to the declaration default. Dynamic strings, unbounded string inputs,
 ordering or content operations, and any noncanonical string value that can
 influence computation keep `host.vm` and make standalone WebAssembly fail closed.
 
+A build may hold free-form text inputs (`input.string`, `input.timeframe` and
+`input.session` without `options=`, `input.symbol`, `input.text_area`) at a
+fixed value with `StandaloneWasmBuildConfig::held_text_inputs`, a map from
+input declaration id to text. The projection interns each held value as a
+canonical constant, taking the first constant-pool handle with the same
+content, and the input read pushes that handle. The read stays the same CSIL
+instruction, so it is charged as the interpreter charges an input read. The
+module then runs as an interpreter run that overrides each held input with the
+same string: equality, inequality and `switch` against string constants
+compile natively, and a held timeframe drives `request.security` (below).
+Content operations on a held value (concatenation, `str.*`, ordering
+comparisons, and `time()` timeframe or session arguments) still need
+`host.vm`. The documented same-symbol `request.security` differences below
+still apply: a held timeframe below the chart's stops the interpreter run with
+an error, while the module resamples and returns values. A held input has no
+wire parameter. Its text may be compiled into the module (a strategy's broker
+configuration carries it), so do not treat it as secret. A held value that
+matches no string constant in the program is emitted only as a constant-pool
+handle, so the module digest does not tell such values apart. The build
+refuses, as `StandaloneWasmInvalidOptions` with an `Input` site, more than 500
+held entries, an id the program does not declare, an input that is not a text
+input, a text input with an `options=` list, a value over the 64 KiB
+input-string limit, and held values over 1 MiB in total; refusal messages name
+the input id and sizes, never the text. Holding nothing emits the same bytes as before
+the option existed.
+
 The projection erases a drawing or table output effect, or a formatting,
 concatenation, or construction value whose complete use chain ends in such
 effects, only when the instruction has a no-failure certificate: it cannot
@@ -1052,7 +1079,13 @@ the module cannot serve (a calendar week or month, or a timeframe beyond the
 interpreter's hundred-year ceiling) stops the run as `Indicator failure: this
 request.security timeframe is not available in standalone WebAssembly`. A
 free-text timeframe input has no wire lane, so the module runs its declared
-default.
+default, or the value the build holds it at (`held_text_inputs`). A held empty
+string is the chart's own period, as the interpreter substitutes the chart
+timeframe for an empty input value; a held blank value such as `" "` is one
+day on both sides. A held timeframe the module cannot serve (a calendar week
+or month, or beyond the hundred-year ceiling) leaves the `request.security`
+that reads it on `host.vm`, so the build is refused there, as it is for an
+unservable default; the same value used only in a comparison compiles.
 
 A compound expression (`request.security(sym, tf, ta.ema(close, 20))`) is
 encoded as a postfix program in the entry's payload, which is counted in
@@ -1072,7 +1105,17 @@ is refused as a malformed key table. The evaluator mirrors the interpreter's
 `eval_htf` node for node for these functions, `ta.ema`, `ta.sma`,
 `ta.change`, history reads, arithmetic and comparisons, including `na`
 propagation, a non-finite result reading as `na`, and input-bound lengths read
-from the input table. An `input.source` inside the expression reads its
+from the input table. A length calculated from int inputs is word 7: its
+header names the function and ta slot and the byte length of an inline postfix
+formula (input, constant, negate, add, subtract, multiply, remainder) that the
+runtime evaluates with checked `i64` arithmetic over the input table; overflow,
+a zero divisor, `i64::MIN % -1` or a length outside 1..=100000 (2..=100000 for
+`ta.hma`) stops the run with status 14. Word 7 serves every function above,
+the engine functions included. A calculated length with a formula table row,
+on the chart or in a request, is also evaluated once in the run prelude with
+the same checked arithmetic, and status 12 rejects an invalid selection before
+any bar runs, so status 14 is reached by a requested `ta.ema` length, whose
+formula is only inline. An `input.source` inside the expression reads its
 declared default, as everywhere in standalone WebAssembly.
 
 A request carries the chart's own bars and none of the other feeds or clocks
