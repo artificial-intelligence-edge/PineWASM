@@ -35,7 +35,7 @@ have distinct execution tiers.
 | Guide | Scope |
 | --- | --- |
 | [Feature coverage matrix](pine-v6-coverage.md) | Feature rows with their test references and explicit partial-support notes |
-| [Local benchmarks](benchmarks.md) | First-party workloads, measured boundaries, and limits on performance claims |
+| [Local benchmarks](benchmarks.md) | First-party workloads, measured boundaries, checked speed figures, and limits on performance claims |
 | [Provenance](provenance.md) | First-party inputs, contribution origin, and the external sources the repository depends on |
 | [Compiler source ownership](../CONTRIBUTING.md#compiler-source-of-truth) | Contribution rules for compiler changes |
 | [Continuous integration](ci.md) | Affected validation, successful baselines, and merge gates |
