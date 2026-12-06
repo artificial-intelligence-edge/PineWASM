@@ -260,6 +260,7 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         type_args: &[ast::Ident],
         span: Span,
+        allow_tuple: bool,
     ) -> HirExpr {
         if matches!(
             self.registry.lookup_function(&callee.name).map(|f| f.kind),
@@ -476,7 +477,9 @@ impl<'r> Analyzer<'r> {
                     let result = self.expand_function_call(callee, args, span);
                     // A function whose body ends in a tuple cannot be used as a
                     // scalar value: it must be destructured (`[a, b] = f(...)`).
-                    if matches!(result.kind, HirExprKind::Tuple { .. }) {
+                    // In a tuple position (the tail of a function body or of a
+                    // conditional value block) the call forwards its tuple.
+                    if !allow_tuple && matches!(result.kind, HirExprKind::Tuple { .. }) {
                         self.diagnostics.push(
                             Diagnostic::error(
                                 codes::E0225,
