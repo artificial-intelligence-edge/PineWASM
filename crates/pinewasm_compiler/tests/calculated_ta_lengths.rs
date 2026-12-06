@@ -731,6 +731,57 @@ fn formula_programs_pass_validation() {
     }
 }
 
+/// Lowering under per-pass translation validation (what
+/// `PINEWASM_VALIDATE_PASSES=1` turns on) accepts every optimization pass on
+/// programs with calculated lengths and gives the same program as ordinary
+/// lowering: chart sites, same-symbol request sites (with and without a binding
+/// target), an alias and a helper parameter.
+#[test]
+fn formula_programs_pass_translation_validation() {
+    let cases = [
+        script("", "plot(ta.sma(close, n + 1))"),
+        script("", "plot(ta.rsi(close, n * 2))\nplot(ta.atr(n % 7 + 1))"),
+        script(
+            "",
+            "plot(request.security(syminfo.tickerid, \"1D\", ta.sma(close, n * 2)))",
+        ),
+        script(
+            "",
+            "plot(request.security(syminfo.tickerid, \"1D\", ta.ema(close, n + 1)))",
+        ),
+        script(
+            "",
+            "plot(request.security(syminfo.tickerid, \"1D\", ta.atr(n + 1)))",
+        ),
+        script("m = n + 1\n", "plot(ta.sma(close, m))"),
+        script(
+            "m = n * 2\n",
+            "plot(request.security(syminfo.tickerid, \"1D\", ta.wma(close, m)))",
+        ),
+        script(
+            "h(simple int l) => ta.sma(close, l)\n",
+            "plot(h(n + 1))\nplot(h(n * 2))",
+        ),
+        script(
+            "h(simple int l) => request.security(syminfo.tickerid, \"1D\", ta.sma(close, l))\n",
+            "plot(h(n + 1))",
+        ),
+    ];
+    for source in &cases {
+        let validated = compile(
+            source,
+            CompileOptions {
+                validate_passes: true,
+                ..CompileOptions::default()
+            },
+        );
+        assert!(validated.success, "{source}: {:?}", validated.diagnostics);
+        let validated = validated.program.expect("program");
+        assert_eq!(abi(&validated), 3, "{source}");
+        assert_eq!(validated, program(source), "{source}");
+    }
+}
+
 #[test]
 fn request_formula_needs_abi_3() {
     // The requested dynamic EMA has no binding target: its formula lives

@@ -609,7 +609,55 @@ fn htf_exact_eq(a: &HtfExpr, b: &HtfExpr) -> bool {
                 && length_a == length_b
                 && htf_exact_eq(source_a, source_b)
         }
-        _ => false,
+        (
+            HtfExpr::TaFormula {
+                func: func_a,
+                ta_slot: slot_a,
+                binding_target: target_a,
+                ops: ops_a,
+                default_length: length_a,
+                source: source_a,
+            },
+            HtfExpr::TaFormula {
+                func: func_b,
+                ta_slot: slot_b,
+                binding_target: target_b,
+                ops: ops_b,
+                default_length: length_b,
+                source: source_b,
+            },
+        ) => {
+            // The postfix operations hold only input indices, `i64`
+            // constants and operators, where the derived equality is exact.
+            func_a == func_b
+                && slot_a == slot_b
+                && target_a == target_b
+                && ops_a == ops_b
+                && length_a == length_b
+                && htf_exact_eq(source_a, source_b)
+        }
+        // Different variants. One arm per variant, not a wildcard, so a new
+        // variant cannot compile without an arm above. A missing arm would
+        // make every instruction carrying that variant unequal to itself, and
+        // the checkers would reject every pass that keeps one.
+        (
+            HtfExpr::BoolResult(_)
+            | HtfExpr::Const(_)
+            | HtfExpr::Source(_)
+            | HtfExpr::InputSource { .. }
+            | HtfExpr::BarstateIslast
+            | HtfExpr::BarstateIsRealtime
+            | HtfExpr::History { .. }
+            | HtfExpr::HistoryInput { .. }
+            | HtfExpr::HistoryRealtime { .. }
+            | HtfExpr::EnumSelect { .. }
+            | HtfExpr::Neg(_)
+            | HtfExpr::Binary { .. }
+            | HtfExpr::Ta { .. }
+            | HtfExpr::TaInput { .. }
+            | HtfExpr::TaFormula { .. },
+            _,
+        ) => false,
     }
 }
 
