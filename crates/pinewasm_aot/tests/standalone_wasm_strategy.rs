@@ -1016,14 +1016,11 @@ fn display_code_around_orders_is_erased_and_plots_are_kept() {
     }
     let strategy = expected.strategy.expect("strategy outcome");
     assert!(!strategy.trades.is_empty(), "the feed must trade");
-    assert_eq!(
-        actual["strategy"]["trades"].as_array().unwrap().len(),
-        strategy.trades.len()
+    assert!(
+        strategy.trades.iter().any(|trade| trade.comment.is_some()),
+        "the closing orders carry a comment"
     );
-    assert_eq!(
-        actual["strategy"]["netProfit"].as_f64(),
-        Some(strategy.net_profit)
-    );
+    strategy_results::assert_strategy_results_match(&actual["strategy"], &strategy);
 }
 
 #[test]

@@ -15,8 +15,11 @@
 //!   interpreter value must parse back to the same bits, so the sign of zero
 //!   is compared too.
 //! * The keys compared are listed in [`COMPARED`]. A listed key missing on
-//!   either side fails. [`ONE_SIDED`] lists what exists on only one side, and
-//!   why.
+//!   either side fails, except `trades[].comment` and
+//!   `trades[].exitOrderName`: both sides write those only sometimes, so each
+//!   must be absent on both sides or the same string on both. [`ONE_SIDED`]
+//!   lists what only the interpreter writes, and why. Every key the module
+//!   writes must be compared.
 //!
 //! Bit-exact comparison of JSON numbers depends on the `float_roundtrip`
 //! feature of this crate's `serde_json` dev-dependency. Without it,
@@ -31,6 +34,8 @@ use pinewasm_vm::{RunOutcome, StrategyOutcome};
 pub const COMPARED: &[&str] = &[
     "trades[].entryId",
     "trades[].exitId",
+    "trades[].comment",
+    "trades[].exitOrderName",
     "trades[].sign",
     "trades[].qty",
     "trades[].entryBar",
@@ -54,20 +59,15 @@ pub const COMPARED: &[&str] = &[
 ];
 
 /// Interpreter fields the module does not write (JSON names, as
-/// `StrategyOutcome` serializes them), and optional trade keys the module
-/// writes only sometimes. Every key the interpreter's outcome serializes must
-/// be compared or listed here, so a field added later cannot be skipped
-/// silently.
+/// `StrategyOutcome` serializes them). Every key the interpreter's outcome
+/// serializes must be compared or listed here, so a field added later cannot
+/// be skipped silently.
 pub const ONE_SIDED: &[(&str, &str)] = &[
-    (
-        "trades[].comment",
-        "optional on both sides: present only when the closing order has a comment",
-    ),
-    (
-        "trades[].exitOrderName",
-        "optional on both sides: present only for strategy.close and strategy.close_all exits",
-    ),
     ("trades[].index", "not written by the module"),
+    (
+        "trades[].entryComment",
+        "not written by the module; present only when the entry order has a comment",
+    ),
     ("trades[].cumulativePnl", "not written by the module"),
     ("trades[].entryNotional", "not written by the module"),
     ("trades[].maxRunup", "not written by the module"),
@@ -101,20 +101,42 @@ pub const ONE_SIDED: &[(&str, &str)] = &[
     ("maxRunup", "not written by the module"),
 ];
 
+/// Whether `key` (a top-level key, or `trades[].<key>`) is `path` or one of
+/// its parents in `paths`.
+fn covered<'a>(mut paths: impl Iterator<Item = &'a str>, key: &str) -> bool {
+    paths.any(|path| {
+        path == key || path.starts_with(&format!("{key}.")) || path.starts_with(&format!("{key}[]"))
+    })
+}
+
 /// Fail if the interpreter's outcome serializes a key that is neither in
-/// [`COMPARED`] nor in [`ONE_SIDED`].
-fn assert_every_field_is_classified(expected: &StrategyOutcome) {
+/// [`COMPARED`] nor in [`ONE_SIDED`], or if the module writes a key in its
+/// `strategy` object or trade rows that is not in [`COMPARED`].
+fn assert_every_field_is_classified(actual: &serde_json::Value, expected: &StrategyOutcome) {
     let listed = |key: &str| {
-        COMPARED
-            .iter()
-            .copied()
-            .chain(ONE_SIDED.iter().map(|(key, _)| *key))
-            .any(|path| {
-                path == key
-                    || path.starts_with(&format!("{key}."))
-                    || path.starts_with(&format!("{key}[]"))
-            })
+        covered(
+            COMPARED
+                .iter()
+                .copied()
+                .chain(ONE_SIDED.iter().map(|(key, _)| *key)),
+            key,
+        )
     };
+    let compared = |key: &str| covered(COMPARED.iter().copied(), key);
+    for key in actual.as_object().expect("strategy is an object").keys() {
+        assert!(
+            compared(key),
+            "module strategy.{key} is not compared; add it to COMPARED"
+        );
+    }
+    for trade in actual["trades"].as_array().into_iter().flatten() {
+        for key in trade.as_object().expect("a trade is an object").keys() {
+            assert!(
+                compared(&format!("trades[].{key}")),
+                "module strategy.trades[].{key} is not compared; add it to COMPARED"
+            );
+        }
+    }
     let outcome = serde_json::to_value(expected).expect("StrategyOutcome serializes");
     for key in outcome.as_object().expect("an object").keys() {
         assert!(
@@ -133,10 +155,32 @@ fn assert_every_field_is_classified(expected: &StrategyOutcome) {
     }
 }
 
-/// Fields that accept either sign of zero when both sides are zero. Empty:
-/// every compared field keeps the sign of zero. Add a field only for a
-/// recorded route difference, with a comment citing it.
+/// Fields that accept either sign of zero when both sides are zero, written
+/// as in [`COMPARED`] (`trades[].qty`, `equity[]`). Empty: every compared
+/// field keeps the sign of zero. Add a field only for a recorded route
+/// difference, with a comment citing it.
 pub const SIGN_AGNOSTIC_ZERO: &[&str] = &[];
+
+/// `path` with every array index removed: `trades[3].qty` is `trades[].qty`.
+fn unindexed(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut in_index = false;
+    for c in path.chars() {
+        match c {
+            '[' => {
+                in_index = true;
+                out.push(c);
+            }
+            ']' => {
+                in_index = false;
+                out.push(c);
+            }
+            _ if in_index => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
 
 /// The interpreter's plot values as `f64`, `na` as NaN.
 fn vm_plot_lanes(expected: &RunOutcome) -> Vec<Vec<f64>> {
@@ -195,7 +239,7 @@ fn assert_number(actual: &serde_json::Value, want: f64, path: &str) {
     let got = actual
         .as_f64()
         .unwrap_or_else(|| panic!("{path}: expected a number, module wrote {actual}"));
-    if got == 0.0 && want == 0.0 && SIGN_AGNOSTIC_ZERO.contains(&path) {
+    if got == 0.0 && want == 0.0 && SIGN_AGNOSTIC_ZERO.contains(&unindexed(path).as_str()) {
         return;
     }
     assert_eq!(
@@ -215,7 +259,7 @@ fn field<'a>(object: &'a serde_json::Value, key: &str, path: &str) -> &'a serde_
 /// Compare the document's `strategy` object with the interpreter's outcome
 /// over [`COMPARED`].
 pub fn assert_strategy_results_match(actual: &serde_json::Value, expected: &StrategyOutcome) {
-    assert_every_field_is_classified(expected);
+    assert_every_field_is_classified(actual, expected);
     let trades = field(actual, "trades", "trades")
         .as_array()
         .expect("trades is an array");
@@ -232,6 +276,21 @@ pub fn assert_strategy_results_match(actual: &serde_json::Value, expected: &Stra
             want.exit_id.as_deref().unwrap_or(""),
             "{path}.exitId"
         );
+        // Optional on both sides: `comment` when the closing order has one,
+        // `exitOrderName` for `strategy.close` and `strategy.close_all` exits.
+        for (key, want) in [
+            ("comment", want.comment.as_deref()),
+            ("exitOrderName", want.exit_order_name.as_deref()),
+        ] {
+            assert_eq!(
+                got.get(key)
+                    .map(|value| value.as_str().unwrap_or_else(|| panic!(
+                        "{path}.{key}: expected a string, module wrote {value}"
+                    ))),
+                want,
+                "{path}.{key}"
+            );
+        }
         for (key, value) in [
             ("sign", want.sign),
             ("qty", want.qty),
