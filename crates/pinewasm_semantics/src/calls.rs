@@ -1841,7 +1841,14 @@ impl<'r> Analyzer<'r> {
             // As for forwarded floats, only a `const`, `simple` or unqualified
             // parameter may carry it into a float argument; ints follow
             // `const_int`, which ignores the qualifier.
+            // The stamp follows the parameter's int-to-float widening, so a
+            // float parameter folds float arithmetic as the VM runs it.
             if let Some(mut known) = arg_known_number {
+                if value.ty == Type::Float {
+                    if let InputValue::Int(int) = known.value {
+                        known.value = InputValue::Float(int as f64);
+                    }
+                }
                 known.float_ok &= matches!(
                     param.qualifier,
                     None | Some(ast::ParamQualifier::Const | ast::ParamQualifier::Simple)

@@ -987,3 +987,36 @@ fn library_hull_keeps_fixed_wma_calls() {
     assert_eq!(hir.matches("CallTaState ta.wma").count(), 3, "{hir}");
     assert!(!hir.contains("TaCallDynamic"), "{hir}");
 }
+
+#[test]
+fn float_parameters_fold_their_int_arguments_as_floats() {
+    // 9007199254740993 widens to 9007199254740992.0 in a `float` parameter,
+    // so the run-time remainder is 2, not the int remainder 3.
+    assert_pairs_equal(
+        &script(
+            "f(simple float n) => ta.alma(close, 9, math.round(n) % 10, 6)\n\
+             g(simple float n) => ta.rma(close, int(math.round(n) % 10) + 1)\n\
+             h(simple float n) => ta.alma(close, 9, n / 2, 6)\n\
+             plot(f(9007199254740993))\nplot(ta.alma(close, 9, 2, 6))\n\
+             plot(g(9007199254740993))\nplot(ta.rma(close, 3))\n\
+             plot(h(7))\nplot(ta.alma(close, 9, 3.5, 6))\n\
+             float o = 9007199254740993\n\
+             plot(ta.alma(close, 9, math.round(o) % 10, 6))\nplot(ta.alma(close, 9, 2, 6))",
+        ),
+        None,
+    );
+}
+
+#[test]
+fn max_bars_back_accepts_a_calculated_length() {
+    let main = script("max_bars_back(close, 10 / 2)\nplot(close)");
+    assert_clean(&main, None);
+    let compiled = compile(&main, None);
+    assert_eq!(compiled.program.unwrap().metadata.max_bars_back, 5);
+    let input_length = script("n = input.int(10)\nmax_bars_back(close, n / 2)\nplot(close)");
+    let compiled = compile(&input_length, None);
+    assert!(!compiled.success, "{:?}", compiled.diagnostics);
+    let errors = errors(&compiled.diagnostics);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code.as_deref(), Some("E0206"), "{errors:?}");
+}

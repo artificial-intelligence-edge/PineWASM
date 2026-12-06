@@ -2139,14 +2139,19 @@ Engine parameters fixed at compile time (window lengths of the fixed-length
 functions, pivot widths, ALMA `offset` and `sigma`, `ta.bb`/`ta.bbw`/`ta.kc`/
 `ta.kcw` `mult`, the `ta.supertrend` factor, `ta.sar` parameters and
 percentages) accept, besides a literal or a direct input, an expression
-whose value is fixed at compile time. It is built only from:
+whose value is fixed at compile time. The length of a top-level
+`max_bars_back(source, length)` call accepts the same expressions, so
+`max_bars_back(close, 10 / 2)` requests 5 bars; its length must still be
+`const` or `simple`, so a value calculated from an input variable is
+`E0206` there. It is built only from:
 
 - number literals;
 - variables whose initializer is such an expression, and are never
   reassigned;
 - function parameters bound to such values (for `ta.alma` and the other
   fixed float parameters, the parameter must be unqualified, `const` or
-  `simple`, as for a forwarded literal);
+  `simple`, as for a forwarded literal). An int bound to a `float`
+  parameter is converted to float first, as at run time;
 - variables that hold an `input.int`, `input.float` or `input.price` value;
 - `+ - * / %` and unary `-`;
 - the built-ins `int`, `float`, `math.floor`, `math.ceil`, `math.round`
