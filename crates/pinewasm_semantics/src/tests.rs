@@ -3163,6 +3163,29 @@ fn bare_tuple_expression_outside_legal_position_is_e0225() {
 }
 
 #[test]
+fn tuple_user_call_in_scalar_position_is_e0225() {
+    let header = "indicator(\"T\")\ninner(x) => [x, x * 2]\ng(x) => x\nc = close > open\n";
+    for body in [
+        "plot(inner(close))\n",
+        "y = inner(close)\nplot(close)\n",
+        "plot(g(inner(close)))\n",
+        "if c\n    inner(close)\nplot(close)\n",
+    ] {
+        let (_dump, diagnostics) = check(&format!("{header}{body}"));
+        assert_eq!(error_codes(&diagnostics), ["E0225"], "{body}");
+    }
+}
+
+#[test]
+fn forwarding_user_call_tail_is_accepted() {
+    let (_dump, diagnostics) = check(
+        "indicator(\"T\")\ninner(x) => [x, x * 2]\nouter(x) => inner(x)\n\
+         [a, b] = outer(close)\nplot(a)\nplot(b)\n",
+    );
+    assert!(error_codes(&diagnostics).is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn nested_tuple_inside_an_operand_is_e0225() {
     // The permission does not propagate into sub-expressions.
     let (_dump, diagnostics) =
