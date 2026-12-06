@@ -10,7 +10,7 @@ use crate::analysis::{analyze, Analysis, Block, Term, VTy};
 use pinewasm_compiler::{compile, CompileOptions};
 use pinewasm_csil::{CsilInstr, CsilProgram};
 use pinewasm_hir::{DrawKind, PureFunc};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Chart- and string-heavy programs beside the repository fixtures,
@@ -31,7 +31,18 @@ const SYNTHETIC: &[(&str, &str)] = &[
     ("str_cmp_literal", "indicator(\"M\")\na = close > open ? \"up\" : \"down\"\nplot(a == \"up\" ? 1 : 0)\n"),
     ("label_text_branch", "indicator(\"N\")\nt = close > open ? str.tostring(close) : \"n\"\nif bar_index % 2 == 0\n    label.new(bar_index, close, t)\nplot(close)\n"),
     ("migrated_guarded_plot", "//@version=6\nindicator(\"Migration check\")\nplot(close > open ? close : open)\n"),
+    ("held_text_input", "indicator(\"O\")\nmode = input.string(\"fast\")\npick = close > open ? mode : \"slow\"\nplot(pick == \"slow\" ? ta.sma(close, 3) : ta.sma(close, 9))\n"),
 ];
+
+/// The held text inputs a corpus program is projected with: input 0 for the
+/// synthetic `held_*` programs, nothing for every other program.
+fn held_for(name: &str) -> BTreeMap<u32, String> {
+    if name.starts_with("held_") {
+        BTreeMap::from([(0, "fast".to_string())])
+    } else {
+        BTreeMap::new()
+    }
+}
 
 fn corpus() -> Vec<(String, String)> {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -142,7 +153,9 @@ fn corpus_projection_is_identical_old_vs_new() {
             let Some(program) = compile(&source, options).program else {
                 continue;
             };
-            let Ok((program, projection)) = StandaloneWasmProjection::prepare(&program) else {
+            let Ok((program, projection)) =
+                StandaloneWasmProjection::prepare_with_held(&program, &held_for(&name))
+            else {
                 continue;
             };
             let Ok(analysis) = analyze(&program) else {
@@ -818,7 +831,9 @@ mod old {
         for (pc, instr) in program.main().code.iter().enumerate() {
             let projected_input = match instr {
                 CsilInstr::ReadInput { input } => {
-                    this.string_inputs.contains_key(input) || this.color_inputs.contains(input)
+                    this.string_inputs.contains_key(input)
+                        || this.held_strings.contains_key(input)
+                        || this.color_inputs.contains(input)
                 }
                 _ => false,
             };
@@ -954,6 +969,7 @@ mod old {
                                     CsilInstr::PushNa => true,
                                     CsilInstr::ReadInput { input } => {
                                         projection.string_inputs.contains_key(input)
+                                            || projection.held_strings.contains_key(input)
                                     }
                                     CsilInstr::Select if result_index == 0 => {
                                         args.get(1).is_some_and(|v| v.canonical_string)
@@ -1080,7 +1096,9 @@ fn corpus_flow_tables_satisfy_kernel_preconditions() {
             let Some(program) = compile(&source, options).program else {
                 continue;
             };
-            let Ok((program, projection)) = StandaloneWasmProjection::prepare(&program) else {
+            let Ok((program, projection)) =
+                StandaloneWasmProjection::prepare_with_held(&program, &held_for(&name))
+            else {
                 continue;
             };
             let Ok(analysis) = analyze(&program) else {

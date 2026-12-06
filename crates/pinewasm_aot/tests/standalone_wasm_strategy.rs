@@ -5335,3 +5335,60 @@ fn mixing_result_formats_on_one_instance_leaks_nothing() {
         }
     }
 }
+
+/// A held text input names the order and its comment. The broker resolves
+/// both through the projected pool, where the held value is a constant.
+#[test]
+fn held_text_input_drives_strategy_order_id() {
+    let source = concat!(
+        "strategy(\"HELD-ID\", initial_capital = 10000)\n",
+        "id = input.string(\"Long\", \"Order Id\")\n",
+        "note = input.text_area(\"first\", \"Comment\")\n",
+        "fast = ta.sma(close, 5)\n",
+        "slow = ta.sma(close, 20)\n",
+        "if ta.crossover(fast, slow)\n",
+        "    strategy.entry(id, strategy.long, comment = note)\n",
+        "if ta.crossunder(fast, slow)\n",
+        "    strategy.close(id)\n",
+        "plot(fast)\n",
+    );
+    let program = compile_csil(source);
+    let bars = synthetic_bars();
+    let data = market_data(&bars);
+    let mut input: serde_json::Value = serde_json::from_str(&wire(&bars)).unwrap();
+    input["include_results"] = true.into();
+    // The default, a value no literal names, and the empty string.
+    for (id, note) in [("Long", "first"), ("Held Lot", "seen"), ("", "")] {
+        let config = StandaloneWasmBuildConfig {
+            held_text_inputs: [(0, id.to_string()), (1, note.to_string())].into(),
+            ..sliced()
+        };
+        let wasm =
+            compile_standalone_wasm_program_with_config(&program, &strategy_options(), &config)
+                .unwrap_or_else(|error| panic!("{id:?}: {error:?}"));
+        pinewasm_aot::audit_standalone_wasm(&wasm).expect("importless");
+        let mut options = RunOptions::default();
+        for (input, value) in [(0, id), (1, note)] {
+            options
+                .inputs
+                .insert(input, pinewasm_hir::InputValue::String(value.to_string()));
+        }
+        let expected = run(&program, &data, &options);
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        let result = StandaloneWasm::new(&wasm)
+            .evaluate(&input.to_string())
+            .expect("full result");
+        let actual: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        assert_full_strategy_results(&actual, &expected);
+        let strategy = expected.strategy.as_ref().unwrap();
+        let trades = actual["strategy"]["trades"].as_array().unwrap();
+        for (row, trade) in trades.iter().zip(&strategy.trades) {
+            assert_eq!(row["entryId"], id, "{id:?}");
+            assert_eq!(
+                row.get("comment").and_then(|v| v.as_str()),
+                trade.comment.as_deref(),
+                "{id:?}: comment"
+            );
+        }
+    }
+}
