@@ -238,6 +238,11 @@ struct Analyzer<'r> {
     ta_int_inputs: HashMap<SymbolId, (u32, bool)>,
     /// Baked `ta.*` float parameters forwarded through an inlined argument.
     ta_float_arguments: HashMap<SymbolId, f64>,
+    /// Numbers folded at compile time for fixed `ta.*` arguments, keyed by
+    /// the variable or parameter temp that holds them (see
+    /// `Analyzer::ta_known_number`). A reassignment or series promotion
+    /// removes the entry.
+    known_numbers: HashMap<SymbolId, ta::KnownNumber>,
     /// `input.*` declaration sites, in syntactic order; each successful site
     /// allocates the next input id.
     inputs: Vec<InputDecl>,
@@ -262,7 +267,7 @@ struct Analyzer<'r> {
     request_default_ema_lengths: std::cell::RefCell<Vec<(Span, i64)>>,
     /// Arguments that already carry a `W0010`. An inlined helper is analyzed
     /// once per call, and each call would repeat the same warning.
-    input_default_warnings: HashSet<(Span, i64)>,
+    input_default_warnings: HashSet<(Span, String)>,
     /// Input-display verdict (`input_display_bits`) of the initializer of a
     /// const `plot_display` alias. The folded set alone cannot tell
     /// `display.all - display.data_window - display.status_line` (valid for
@@ -914,6 +919,7 @@ impl<'r> Analyzer<'r> {
             ta_input_bindings: Vec::new(),
             ta_int_inputs: HashMap::new(),
             ta_float_arguments: HashMap::new(),
+            known_numbers: HashMap::new(),
             inputs: Vec::new(),
             input_color_property_transparencies: HashMap::new(),
             const_input_property_transparencies: HashMap::new(),
