@@ -270,8 +270,15 @@ explicit. Lowering is infallible: it requires an error-free
   `unwritten_block` evaluates the initializer and stores it, the
   `written_block` skips it, and both jump to a join block. The branch
   consults the VM's per-slot written flag (see `docs/runtime.md`), so the
-  initializer runs exactly once per run. A `:=` reassignment is just a
-  plain `StoreUserSeriesCurrent`.
+  initializer runs exactly once per run. Statements the analyzer hoists out
+  of an initializer (a helper body, `if`/`switch` expression branches,
+  loops) are wrapped in an HIR `If` keyed on a hidden persistent `Bool`
+  slot (`varip` for a `varip` declaration), which lowers to an ordinary
+  diamond. The flag is set at the end of the guarded block, so an
+  initializer that leaves through `continue`/`break` runs again. An
+  initializer that contains a `plot`/`hline` handle call is left unguarded
+  so its output renders on every bar. A `:=` reassignment is
+  just a plain `StoreUserSeriesCurrent`.
 - **Effects are dedicated instructions,** not calls:
   `ReadBuiltinSeries`, `ReadUserSeries`, `StoreUserSeriesCurrent`,
   `Plot`, and `Discard` (bare expression statements keep an explicit
