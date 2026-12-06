@@ -2089,6 +2089,8 @@ mod restart_tests;
 #[cfg(test)]
 mod rewind_tests;
 #[cfg(test)]
+mod source_input_tests;
+#[cfg(test)]
 mod table_reuse_tests;
 
 /// Element type a typed constructor produces, when statically known.
