@@ -5305,3 +5305,114 @@ fn requests_with_engine_functions_the_module_cannot_resample_still_refuse() {
         }
     }
 }
+
+#[test]
+fn request_ta_engine_calculated_lengths_follow_their_inputs() {
+    // A length calculated from an int input, inside a same-symbol request
+    // served by the module's TA engine, follows the selected input exactly as
+    // the interpreter does, and the module stays importless.
+    let bars = spaced_walk(420, 3_600_000, true);
+    let calls = [
+        "ta.rsi(close, n + 1)",
+        "ta.wma(close, n * 2)",
+        "ta.hma(close, n % 7 + 2)",
+        "ta.vwma(close, n - 1)",
+        "ta.atr(n + 1)",
+        "smooth(n)",
+    ];
+    for call in calls {
+        let source = format!(
+            concat!(
+                "indicator(\"S\")\n",
+                "n = input.int(5, \"N\")\n",
+                "smooth(simple int k) => ta.hma(close, k * 2 - 1)\n",
+                "h = request.security(syminfo.tickerid, \"240\", {call})\n",
+                "plot(h)\n",
+            ),
+            call = call
+        );
+        let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+        audit_standalone_wasm(&wasm).expect("importless");
+        let mut module = StandaloneWasm::new(&wasm);
+        let mut seen = Vec::new();
+        for n in [5_i64, 12, 3, 5] {
+            let what = format!("{call} n={n}");
+            let input = wire(
+                &format!("\"timeframe\":\"60\",{}", params(&[("n", n)])),
+                &bars,
+            );
+            let got = module
+                .evaluate_plot(&input, 0, bars.len())
+                .expect("evaluates");
+            let expected = vm_plot(&source, 0, &bars, "60", &[(0, n)]).expect("interpreter");
+            assert!(expected.iter().any(|v| !v.is_nan()), "{what}");
+            assert_same_values(&got, &expected, &what);
+            seen.push(got);
+        }
+        let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert!(
+            bits(&seen[0]) == bits(&seen[3]),
+            "{call}: a repeated selection"
+        );
+        // n = 5 and n = 3 give different lengths in every call.
+        assert!(
+            bits(&seen[0]) != bits(&seen[2]),
+            "{call}: the selection changes the length"
+        );
+    }
+}
+
+#[test]
+fn a_calculated_request_length_out_of_range_stops_the_module_and_the_interpreter() {
+    // `ta.hma` needs a length of at least 2 on both paths; the other engine
+    // functions accept 1. A selection that drives a calculated length below
+    // its minimum or past 100000 rejects the run in both.
+    let bars = spaced_walk(120, 3_600_000, false);
+    let cases: [(&str, &[i64], i64); 5] = [
+        ("ta.hma(close, n - 3)", &[4, 3, 100_004], 6),
+        ("ta.wma(close, n - 3)", &[3, 100_004], 4),
+        ("ta.rsi(close, n * 2)", &[0, 50_001], 4),
+        ("ta.vwma(close, n % 7 - 1)", &[1, 7], 3),
+        ("ta.atr(n + 1)", &[-1, 100_000], 4),
+    ];
+    for (call, refused, accepted) in cases {
+        let source = format!(
+            "indicator(\"S\")\nn = input.int(9, \"N\")\nh = request.security(syminfo.tickerid, \"240\", {call})\nplot(h)\n"
+        );
+        let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+        audit_standalone_wasm(&wasm).expect("importless");
+        let mut module = StandaloneWasm::new(&wasm);
+        for &n in refused {
+            let what = format!("{call} n={n}");
+            let input = wire(
+                &format!("\"timeframe\":\"60\",{}", params(&[("n", n)])),
+                &bars,
+            );
+            // The run prelude checks a request formula's table row before
+            // any bar runs, with the same bounds the runtime evaluator uses.
+            assert_eq!(
+                module.evaluate(&input).expect_err(&what),
+                "Indicator failure: TA input length out of range",
+                "{what}"
+            );
+            let errors = vm_plot(&source, 0, &bars, "60", &[(0, n)]).expect_err(&what);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.kind == pinewasm_vm::RuntimeErrorKind::InvalidTaLength),
+                "{what}: {errors:?}"
+            );
+        }
+        // The same instance still evaluates a valid selection, as the
+        // interpreter does.
+        let input = wire(
+            &format!("\"timeframe\":\"60\",{}", params(&[("n", accepted)])),
+            &bars,
+        );
+        let got = module
+            .evaluate_plot(&input, 0, bars.len())
+            .expect("recovers");
+        let expected = vm_plot(&source, 0, &bars, "60", &[(0, accepted)]).expect("interpreter");
+        assert_same_values(&got, &expected, &format!("{call} n={accepted}"));
+    }
+}
