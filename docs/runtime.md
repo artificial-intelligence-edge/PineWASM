@@ -1817,8 +1817,11 @@ that context; its prefix is not run on chart bars. Bounded pure helper loops
 can also expand into this requested-context expression: numeric accumulators,
 constant `math.pow` weights, and the cardinality of a local `array.from` are
 supported. Expansion is capped at 256 total loop iterations, 32,768 nodes,
-and depth 96. Unknown bounds, effects, persistent state, and history on
-loop-mutated locals fail closed. Boolean tuple components preserve their type
+and depth 96. Loops follow the chart's direction rule: an explicit `by` step
+is a positive magnitude and the initial bounds choose the direction. A zero or
+negative step is `E0244`, because the requested context cannot raise the
+chart's run-time error. Unknown bounds, effects, persistent state, and history
+on loop-mutated locals fail closed. Boolean tuple components preserve their type
 and use false values during missing history. The tuple shape
 `[estimate[1], estimate[1] > estimate[2], estimate[1] < estimate[2]]`
 is covered by `htf_pure_helper.rs`. External tuples use a
