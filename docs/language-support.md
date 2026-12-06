@@ -845,8 +845,8 @@ sign = switch          // subjectless: arms are bool conditions
   on the chart tier and in standalone export alike
   (local regression tests); on the chart
   tier, a script that formats such a value as text stays interpreter-hosted. A
-  fixed-length-only builtin such as `ta.wma` requires a literal, a known int
-  binding or an `input.int`, so `ta.wma(src, int(len / 2))` is `E0219`.
+  fixed-length-only builtin such as `ta.rma` requires a literal, a known int
+  binding or an `input.int`, so `ta.rma(src, int(len / 2))` is `E0219`.
   Documented runtime-length forms, including `ta.sma`, follow their own
   current-bar integer-length rules below.
 - **Division or remainder by zero produces `na`**, for both int and float
@@ -2083,7 +2083,7 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `math.sum(source, length)` | float | Sliding sum of the last `length` values. Window warm-up/poison rules (*assumed* for the na case). |
 | `ta.ema(source, length)` | float | Exponential MA, `alpha = 2 / (length + 1)`; seeds with the sma of the first `length` non-na values (*assumed* seeding). |
 | `ta.rma(source, length)` | float | Wilder's smoothing, `alpha = 1 / length`; same seeding. |
-| `ta.wma(source, length)` | float | Linearly weighted MA: weights 1 (oldest) .. `length` (newest), denominator `length·(length+1)/2`. |
+| `ta.wma(source, length)` | float | Linearly weighted MA: weights 1 (oldest) .. `length` (newest), denominator `length·(length+1)/2`. Integer lengths may vary by bar, including through library exports and helper parameters. A length with a compile-time value (a literal, a known binding, a value folded from input defaults, or a selected `input.int`) keeps the fixed form; any other `int` length is read on each execution and must be in 1..=100000 (else `InvalidTaLength` at that bar). The run-time form keeps one observation per execution of the call site, `na` included, so it gives the fixed form's values for the same length: `na` until `length` values are observed, while any value in the window is `na`, and when the result is not finite. It runs on the hosted VM in WebAssembly. |
 | `ta.vwma(source, length)` | float | `sma(source · volume, length) / sma(volume, length)`, with independent non-`na` observation histories for numerator and denominator. A missing source skips its weighted observation but does not mask an otherwise present volume from the denominator; zero denominator → `na`. Integer lengths may vary by bar or come through user-defined fields; the dynamic form uses the hosted VM. The [independent-history tests](../crates/pinewasm_ta/tests/vwma_independent.rs) cover this rule. |
 | `ta.hma(source, length)` | float | Hull MA: `wma(2·wma(source, length/2) − wma(source, length), round(sqrt(length)))` with int-truncating `length/2` and half-away-from-zero rounding (*assumed* composition details). `length` ≥ 2. |
 | `ta.swma(source)` | float | Symmetric 4-bar weighted MA: `x[3]/6 + 2·x[2]/6 + 2·x[1]/6 + x[0]/6`. |
@@ -2728,7 +2728,7 @@ assignment.
 | E0216 | error | Function name used as a value without calling it |
 | E0217 | error | `:=` target is not assignable: undeclared variable (declare it first with `=`), built-in series, function name, the counter of an enclosing `for` loop ("cannot reassign the loop counter"), or, inside a function, a global or caller variable or one of the function's own parameters |
 | E0218 | error | `:=` type mismatch: the value's type does not equal the variable's type (and is not the permitted int → float widening) |
-| E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); their reassigned/series values, general expressions, floats, and out-of-range values are rejected. Documented runtime-length forms such as `ta.sma` instead validate the current integer length at runtime. Other structurally fixed parameters retain their callee-specific literal/range rules, including offsets, pivot widths, ALMA parameters, multipliers, percentages, SAR parameters, and boolean flags. |
+| E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); their reassigned/series values, general expressions, floats, and out-of-range values are rejected. Documented runtime-length forms such as `ta.sma` and `ta.wma` instead validate the current integer length at runtime. Other structurally fixed parameters retain their callee-specific literal/range rules, including offsets, pivot widths, ALMA parameters, multipliers, percentages, SAR parameters, and boolean flags. |
 | E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
@@ -2938,7 +2938,7 @@ status.
     `ta.change` windows and engine-backed integer parameters, including
     `math.sum`, without recompiling. Fixed-length-only forms reject general
     integer expressions and series lengths with `E0219`; documented dynamic
-    forms such as `ta.sma` accept runtime integer lengths with their stated
+    forms such as `ta.sma` and `ta.wma` accept runtime integer lengths with their stated
     native/hosted limits. Direct input-backed lengths inside same-feed
     `request.security` compounds work for `ta.sma`, `ta.ema`, `ta.hma`, `ta.vwma`, and `ta.change`;
     external-symbol input-backed compounds remain `E0244`. Literal and supported

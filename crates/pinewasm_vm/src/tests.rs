@@ -375,7 +375,8 @@ fn sma_series_length_is_bounded_by_max_window_length() {
 
 /// The extremum and statistic opcodes carry their own copies of the guard:
 /// each admits `MAX_WINDOW_LENGTH` (and reads the whole window) and rejects
-/// one more.
+/// one more. A run-time `ta.wma` keeps its own ring, so its slot needs no
+/// history beyond the current bar.
 #[test]
 fn extremum_and_statistic_series_lengths_are_bounded_by_max_window_length() {
     let max = pinewasm_csil::MAX_WINDOW_LENGTH;
@@ -390,18 +391,28 @@ fn extremum_and_statistic_series_lengths_are_bounded_by_max_window_length() {
         )
     };
     // On the last bar the window is every bar, so the oldest cell (0.0)
-    // decides the result: `lowest` is 0 and `range` is the full span.
-    for (call, statistic, expected, message) in [
+    // decides the result: `lowest` is 0 and `range` is the full span. The
+    // weighted mean of 0..n-1 with weights 1..n is 2(n - 1) / 3.
+    for (call, statistic, expected, depth, message) in [
         (
             "lowest",
             false,
             0.0,
+            pinewasm_csil::MAX_DYNAMIC_WINDOW_DEPTH,
             format!("ta.highest/lowest length {} is outside 1..={max}", max + 1),
         ),
         (
             "range",
             true,
             f64::from(max - 1),
+            pinewasm_csil::MAX_DYNAMIC_WINDOW_DEPTH,
+            format!("dynamic TA length must be an int from 1 to {max}"),
+        ),
+        (
+            "wma",
+            true,
+            2.0 * f64::from(max - 1) / 3.0,
+            pinewasm_csil::MIN_HISTORY_DEPTH,
             format!("dynamic TA length must be an int from 1 to {max}"),
         ),
     ] {
@@ -418,15 +429,15 @@ fn extremum_and_statistic_series_lengths_are_bounded_by_max_window_length() {
                 }),
             "{call}"
         );
-        assert_eq!(
-            program.history_depth(),
-            pinewasm_csil::MAX_DYNAMIC_WINDOW_DEPTH,
-            "{call}"
-        );
+        assert_eq!(program.history_depth(), depth, "{call}");
         let outcome = run(&program, &data, &RunOptions::default());
         assert!(outcome.errors.is_empty(), "{call}: {:?}", outcome.errors);
         let values = floats(&outcome.plots[0].values);
-        assert_eq!(values[bars - 1], Some(expected), "{call}");
+        let value = values[bars - 1].expect(call);
+        assert!(
+            (value - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+            "{call}: {value} vs {expected}"
+        );
 
         let outcome = run(
             &compile(&source(call, max + 1)),
@@ -608,7 +619,8 @@ fn highest_lowest_series_lengths_follow_the_current_bar() {
 /// by the interpreter itself, not by `pinewasm_ta`, and must give the same
 /// bits as the constant-length engine on signed-zero feeds (all `-0.0`,
 /// alternating zeros, zeros mixed with na and `±1`), on both sides of the
-/// engine's long-window switch at 32.
+/// engine's long-window switch at 32. A run-time `ta.wma` length likewise
+/// gives the constant-length engine's bits on the same feeds.
 #[test]
 fn series_length_window_extrema_match_constant_length_on_signed_zeros() {
     let mut zeros = 0usize;
@@ -623,6 +635,7 @@ fn series_length_window_extrema_match_constant_length_on_signed_zeros() {
                 "plot(ta.range(close, {n}))\nplot(ta.range(close, n))\n",
                 "plot(ta.highest(x, {n}))\nplot(ta.highest(x, n))\n",
                 "plot(ta.lowest(x, {n}))\nplot(ta.lowest(x, n))\n",
+                "plot(ta.wma(x, {n}))\nplot(ta.wma(x, n))\n",
             ),
             n = length
         );
@@ -667,14 +680,14 @@ fn series_length_window_extrema_match_constant_length_on_signed_zeros() {
                 Value::Na => None,
                 other => panic!("unexpected plot value {other:?}"),
             };
-            for pair in 0..5 {
+            for pair in 0..6 {
                 for bar in 0..bars {
                     let (constant, series) = (bits(2 * pair, bar), bits(2 * pair + 1, bar));
                     assert_eq!(
                         constant, series,
                         "length {length} feed {feed} plot pair {pair} bar {bar}"
                     );
-                    if pair != 2 {
+                    if pair != 2 && pair != 5 {
                         // highest/lowest: a zero extremum is `+0.0`.
                         assert_ne!(series, Some((-0.0f64).to_bits()));
                         zeros += usize::from(series == Some(0));
@@ -26616,4 +26629,135 @@ plot(close, color=bar_index % 2 == 0 ? a : b)
     );
     let wire = serde_json::to_value(&outcome.plots[0].colors[0]).unwrap();
     assert_eq!(wire["paletteIndices"], serde_json::json!([0, 1, 0]));
+}
+
+/// Run-time-length `ta.wma` sources for the realtime and admission tests:
+/// `n` is always 3 but has no compile-time value.
+const RUNTIME_WMA_UNDER_CONDITION: &str = "//@version=6\nindicator(\"Run-time WMA\")\n\
+     n = bar_index >= 0 ? 3 : 2\nfloat a = na\nfloat b = na\n\
+     if close > 5\n    a := ta.wma(close, n)\n    b := ta.wma(close, 3)\n\
+     plot(a)\nplot(b)\nplot(ta.wma(close, n))\n";
+
+fn plot_bits(outcome: &crate::RunOutcome) -> Vec<Vec<Option<u64>>> {
+    outcome
+        .plots
+        .iter()
+        .map(|plot| {
+            plot.values
+                .iter()
+                .map(|value| match value {
+                    Value::Float(value) => Some(value.to_bits()),
+                    Value::Na => None,
+                    other => panic!("unexpected plot value {other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Realtime recalculation rolls the run-time `ta.wma` ring back with the
+/// rest of the bar state. The final tick of bar 4 skips the conditional
+/// call that an earlier tick of the same bar ran, so the result must equal a
+/// historical run where bar 4 never ran it; a surviving observation from the
+/// earlier tick would change bar 5's window.
+#[test]
+fn runtime_wma_ring_rolls_back_with_realtime_ticks() {
+    let program = compile(RUNTIME_WMA_UNDER_CONDITION);
+    assert!(program.main().code.iter().any(|instruction| matches!(
+        instruction,
+        pinewasm_csil::CsilInstr::WindowStatisticDynamic {
+            func: pinewasm_hir::TaFunc::Wma,
+            ..
+        }
+    )));
+    let history = [1.0, 8.5, 6.0, 12.5];
+    let realtime = run(
+        &program,
+        &data_from_close(&history),
+        &RunOptions {
+            realtime: Some(RealtimeSim {
+                ticks: vec![
+                    tick(4, 9.0, false),
+                    tick(4, 7.0, false),
+                    tick(4, 2.0, true),
+                    tick(5, 10.0, false),
+                    tick(5, 11.0, true),
+                ],
+            }),
+            ..RunOptions::default()
+        },
+    );
+    assert!(realtime.errors.is_empty(), "{:?}", realtime.errors);
+    let historical = run(
+        &program,
+        &data_from_close(&[1.0, 8.5, 6.0, 12.5, 2.0, 11.0]),
+        &RunOptions::default(),
+    );
+    assert!(historical.errors.is_empty(), "{:?}", historical.errors);
+    let realtime = plot_bits(&realtime);
+    let historical = plot_bits(&historical);
+    assert_eq!(realtime, historical);
+    // The run-time and literal lengths agree, and bar 5's window holds the
+    // executed bars 2, 3 and 5: (6 + 2 * 12.5 + 3 * 11) / 6.
+    assert_eq!(realtime[0], realtime[1]);
+    assert_eq!(realtime[0][5], Some((64.0f64 / 6.0).to_bits()));
+}
+
+/// Each run-time `ta.wma` site admits a `MAX_WINDOW_LENGTH` ring and its
+/// realtime rollback copy before execution, and needs no slot history.
+#[test]
+fn runtime_wma_ring_is_admitted_before_execution() {
+    let program = compile(RUNTIME_WMA_UNDER_CONDITION);
+    let fixed = compile(
+        "//@version=6\nindicator(\"Fixed WMA\")\nn = bar_index >= 0 ? 3 : 2\nfloat a = na\nfloat b = na\n\
+         if close > 5\n    a := ta.wma(close, 3)\n    b := ta.wma(close, 3)\n\
+         plot(a)\nplot(b)\nplot(ta.wma(close, 3) + n * 0)\n",
+    );
+    assert_eq!(program.history_depth(), pinewasm_csil::MIN_HISTORY_DEPTH);
+    let data = data_from_close(&[1.0, 8.5, 6.0]);
+    let defaults = RunOptions::default();
+    let exact = crate::vm_preallocation_bytes(
+        &program,
+        &data,
+        &defaults,
+        data.bars(),
+        program.history_ring() as usize,
+    )
+    .expect("bounded state arithmetic");
+    let fixed_bytes = crate::vm_preallocation_bytes(
+        &fixed,
+        &data,
+        &defaults,
+        data.bars(),
+        fixed.history_ring() as usize,
+    )
+    .expect("bounded state arithmetic");
+    let ring = pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two() as usize * size_of::<f64>();
+    assert!(
+        exact >= fixed_bytes + 2 * 2 * ring,
+        "{exact} vs {fixed_bytes}"
+    );
+    assert!(run(
+        &program,
+        &data,
+        &RunOptions {
+            max_vm_bytes_per_run: exact,
+            ..defaults.clone()
+        }
+    )
+    .errors
+    .is_empty());
+    let outcome = run(
+        &program,
+        &data,
+        &RunOptions {
+            max_vm_bytes_per_run: exact - 1,
+            ..defaults
+        },
+    );
+    assert_eq!(outcome.bars_executed, 0);
+    assert_eq!(
+        outcome.errors[0].kind,
+        RuntimeErrorKind::VmMemoryLimitExceeded
+    );
 }

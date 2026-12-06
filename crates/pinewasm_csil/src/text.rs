@@ -357,3 +357,28 @@ fn htf_expr_text(expr: &pinewasm_hir::HtfExpr) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::render_instr;
+    use crate::CsilInstr;
+    use pinewasm_hir::TaFunc;
+
+    #[test]
+    fn runtime_length_statistics_render_their_function_tag() {
+        assert_eq!(
+            render_instr(&CsilInstr::WindowStatisticDynamic {
+                slot: 0,
+                func: TaFunc::Wma,
+            }),
+            "WINDOW_TA.WMA_DYNAMIC 0"
+        );
+        assert_eq!(
+            render_instr(&CsilInstr::WindowStatisticDynamic {
+                slot: 3,
+                func: TaFunc::Median,
+            }),
+            "WINDOW_TA.MEDIAN_DYNAMIC 3"
+        );
+    }
+}

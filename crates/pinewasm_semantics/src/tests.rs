@@ -10111,3 +10111,83 @@ fn many_distinct_unknown_names_stop_being_searched_for_at_the_budget() {
         );
     }
 }
+
+#[test]
+fn wma_with_a_series_length_lowers_to_the_run_time_window() {
+    let (dump, diagnostics) = check("indicator(\"TA\")\nplot(ta.wma(close, bar_index % 3 + 2))\n");
+    assert!(diagnostics.is_empty(), "diagnostics: {diagnostics:?}");
+    assert!(dump.contains("TaCallDynamic ta.wma"), "{dump}");
+    assert!(!dump.contains("CallTaState"), "{dump}");
+}
+
+#[test]
+fn wma_compile_time_lengths_keep_the_engine_call() {
+    for (source, warning) in [
+        ("plot(ta.wma(close, 3))", None),
+        ("n = 3\nplot(ta.wma(close, n))", None),
+        (
+            "len = input.int(4)\nplot(ta.wma(close, len * 2))",
+            Some("W0010"),
+        ),
+        ("plot(ta.wma(close, input.int(3)))", None),
+        ("len = input.int(3)\nplot(ta.wma(close, len))", None),
+    ] {
+        let parsed = parse(&format!("indicator(\"TA\")\n{source}\n"));
+        let result = analyze(&parsed.program);
+        let dump = dump_hir(&result.hir);
+        let codes: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter_map(|d| d.code.as_deref())
+            .collect();
+        assert_eq!(codes, warning.into_iter().collect::<Vec<_>>(), "{source}");
+        assert!(dump.contains("CallTaState"), "{source}: {dump}");
+        assert!(!dump.contains("TaCallDynamic"), "{source}: {dump}");
+        assert_eq!(result.hir.ta_states.len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn only_wma_takes_a_run_time_length_among_fixed_window_functions() {
+    for call in [
+        "ta.hma(close, bar_index % 3 + 2)",
+        "ta.rma(close, bar_index % 3 + 2)",
+    ] {
+        let (_, diagnostics) = check(&format!("indicator(\"TA\")\nplot({call})\n"));
+        assert_eq!(error_codes(&diagnostics), vec!["E0219"], "{call}");
+        assert!(
+            diagnostics[0].message.contains("must be an int literal"),
+            "{call}: {diagnostics:?}"
+        );
+    }
+    // A float length is still rejected with today's messages.
+    let (_, diagnostics) =
+        check("indicator(\"TA\")\nn = bar_index\nplot(ta.wma(close, n * 0.5))\n");
+    assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
+    assert!(
+        diagnostics[0].message.contains("must be an int literal"),
+        "{diagnostics:?}"
+    );
+    let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.wma(close, 3.5))\n");
+    assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
+    assert!(
+        diagnostics[0].message.contains("found a float literal"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn wma_with_a_stateful_length_analyzes_the_length_once() {
+    let parsed =
+        parse("indicator(\"TA\")\nplot(ta.wma(close, ta.barssince(close > open) % 5 + 1))\n");
+    let result = analyze(&parsed.program);
+    assert!(
+        !has_errors(&result.diagnostics),
+        "diagnostics: {:?}",
+        result.diagnostics
+    );
+    let dump = dump_hir(&result.hir);
+    assert!(dump.contains("TaCallDynamic ta.wma"), "{dump}");
+    // Only the inner `ta.barssince` owns engine state.
+    assert_eq!(result.hir.ta_states.len(), 1, "{dump}");
+}

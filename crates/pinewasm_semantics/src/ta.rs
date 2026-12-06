@@ -10,6 +10,27 @@ enum TaLengthArg {
     Dynamic(HirExpr),
 }
 
+/// The outcome of [`Analyzer::ta_int_argument`].
+pub(crate) enum IntArgument {
+    /// A compile-time value, with the selected input it follows, if any.
+    Fixed(i64, Option<(u32, bool)>),
+    /// Rejected; the diagnostic, if any, has been reported.
+    Rejected,
+    /// An int argument with no compile-time value, evaluated every bar.
+    Runtime(HirExpr),
+}
+
+/// The outcome of [`Analyzer::build_ta_engine_call`].
+pub(crate) enum EngineCall {
+    /// A fixed-parameter engine call over its allocated TA state.
+    State(TaFunc, u32, Vec<HirExpr>),
+    /// A call whose length is known only at run time.
+    RuntimeLength {
+        source: Box<HirExpr>,
+        length: Box<HirExpr>,
+    },
+}
+
 impl<'r> Analyzer<'r> {
     /// Track only the integer forms that TA length positions support.
     pub(crate) fn ast_ta_input(&self, expr: &ast::Expr) -> Option<(u32, bool)> {
@@ -514,8 +535,12 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        match self.build_ta_engine_call(func, ta, args, span) {
-            Some((resolved_ta, state, runtime_args)) => HirExpr {
+        let runtime_length = ta == TaFunc::Wma && args.len() == 2;
+        match self.build_ta_engine_call(func, ta, args, span, runtime_length) {
+            Some(EngineCall::RuntimeLength { source, length }) => {
+                self.finish_dynamic_statistic(func, ta, *source, *length, span)
+            }
+            Some(EngineCall::State(resolved_ta, state, runtime_args)) => HirExpr {
                 kind: HirExprKind::CallTaState {
                     func: resolved_ta,
                     state,
@@ -833,6 +858,21 @@ impl<'r> Analyzer<'r> {
             (TaFunc::Range, Type::Int) => TaFunc::RangeInt,
             _ => ta,
         };
+        self.finish_dynamic_statistic(func, resolved, source, length, span)
+    }
+
+    /// Emit a run-time-length window call over an analyzed source and int
+    /// length: the not-every-bar warning, the hidden source slot, and the
+    /// [`HirExprKind::TaCallDynamic`] node.
+    fn finish_dynamic_statistic(
+        &mut self,
+        func: &BuiltinFunction,
+        resolved: TaFunc,
+        source: HirExpr,
+        length: HirExpr,
+        span: Span,
+    ) -> HirExpr {
+        debug_assert_eq!(length.ty, Type::Int);
         self.warn_if_not_executed_every_bar(
             &format!("`{}` call", func.name),
             "this call's series state",
@@ -1062,8 +1102,11 @@ impl<'r> Analyzer<'r> {
         };
         let args = bound.as_slice();
         let ta = Self::vwap_tag_for_arity(ta, args.len());
-        match self.build_ta_engine_call(func, ta, args, span) {
-            Some((resolved_ta, state, runtime_args)) => TupleRhs::TaCall {
+        match self.build_ta_engine_call(func, ta, args, span, false) {
+            Some(EngineCall::RuntimeLength { .. }) => {
+                unreachable!("tuple calls do not allow a run-time length")
+            }
+            Some(EngineCall::State(resolved_ta, state, runtime_args)) => TupleRhs::TaCall {
                 call: HirExpr {
                     kind: HirExprKind::CallTaState {
                         func: resolved_ta,
@@ -1275,7 +1318,8 @@ impl<'r> Analyzer<'r> {
         ta: TaFunc,
         args: &[ast::Expr],
         span: Span,
-    ) -> Option<(TaFunc, u32, Vec<HirExpr>)> {
+        allow_runtime_length: bool,
+    ) -> Option<EngineCall> {
         let sig = func
             .ta_engine
             .as_ref()
@@ -1332,6 +1376,7 @@ impl<'r> Analyzer<'r> {
         let mut runtime_args: Vec<HirExpr> = Vec::new();
         let mut resolved_ta = ta;
         let mut params: Vec<i64> = Vec::new();
+        let mut runtime_length: Option<HirExpr> = None;
         let mut ok = true;
         for (param, arg) in sig.iter().zip(aligned) {
             match param.kind {
@@ -1407,8 +1452,15 @@ impl<'r> Analyzer<'r> {
                 TaParamKind::ConstInt { min, max, default } => match arg {
                     None => params.push(default.expect("optional const params declare a default")),
                     Some(arg) => {
-                        match self.ta_const_int(func.name, param.name, arg, min..=max, true) {
-                            Some((v, binding)) => {
+                        match self.ta_int_argument(
+                            func.name,
+                            param.name,
+                            arg,
+                            min..=max,
+                            true,
+                            allow_runtime_length && param.name == "length",
+                        ) {
+                            IntArgument::Fixed(v, binding) => {
                                 if let Some((input, negated)) = binding {
                                     self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
                                         input,
@@ -1421,7 +1473,8 @@ impl<'r> Analyzer<'r> {
                                 }
                                 params.push(v);
                             }
-                            None => ok = false,
+                            IntArgument::Runtime(length) => runtime_length = Some(length),
+                            IntArgument::Rejected => ok = false,
                         }
                     }
                 },
@@ -1499,6 +1552,18 @@ impl<'r> Analyzer<'r> {
         if !ok {
             return None;
         }
+        // A run-time length allocates no engine state: the caller lowers it
+        // onto the run-time window form, which reports its own warnings.
+        if let Some(length) = runtime_length {
+            let source = runtime_args
+                .pop()
+                .expect("a run-time length call has one source operand");
+            debug_assert!(runtime_args.is_empty() && params.is_empty());
+            return Some(EngineCall::RuntimeLength {
+                source: Box::new(source),
+                length: Box::new(length),
+            });
+        }
 
         self.warn_if_not_executed_every_bar(
             &format!("`{}` call", func.name),
@@ -1511,7 +1576,7 @@ impl<'r> Analyzer<'r> {
             func: resolved_ta,
             params,
         });
-        Some((resolved_ta, state, runtime_args))
+        Some(EngineCall::State(resolved_ta, state, runtime_args))
     }
 
     /// Check one runtime **source** argument of an engine-backed stateful
@@ -1612,6 +1677,27 @@ impl<'r> Analyzer<'r> {
         bounds: std::ops::RangeInclusive<i64>,
         bind_input: bool,
     ) -> Option<(i64, Option<(u32, bool)>)> {
+        match self.ta_int_argument(func_name, param_name, arg, bounds, bind_input, false) {
+            IntArgument::Fixed(value, binding) => Some((value, binding)),
+            IntArgument::Rejected | IntArgument::Runtime(_) => None,
+        }
+    }
+
+    /// Resolve an int argument of a stateful builtin. The argument is
+    /// analyzed once. A compile-time value (a literal, a known binding, a
+    /// value folded from input defaults, or a selected input) always gives
+    /// [`IntArgument::Fixed`]. Only when `allow_runtime` holds and an
+    /// int-typed argument has no compile-time value does it give
+    /// [`IntArgument::Runtime`] instead of `E0219`.
+    pub(crate) fn ta_int_argument(
+        &mut self,
+        func_name: &str,
+        param_name: &str,
+        arg: &ast::Expr,
+        bounds: std::ops::RangeInclusive<i64>,
+        bind_input: bool,
+        allow_runtime: bool,
+    ) -> IntArgument {
         let (min, max) = bounds.into_inner();
         let (negated, literal) = Self::unwrap_const_literal(arg);
         let apply_sign = |value: i64, negated| {
@@ -1622,6 +1708,10 @@ impl<'r> Analyzer<'r> {
             }
         };
         let mut uses_input_default = false;
+        // The analyzed argument when it has no compile-time value at all,
+        // kept for a run-time route.
+        let mut unknown: Option<HirExpr> = None;
+        let mut deferred: Option<HirExpr> = None;
         let (value, binding) = match literal {
             ast::Expr::Int { value, .. } => (apply_sign(*value, negated), None),
             ast::Expr::Float { .. } => {
@@ -1631,15 +1721,20 @@ impl<'r> Analyzer<'r> {
                     "must be an int literal, found a float literal".to_string(),
                     arg.span(),
                 );
-                return None;
+                return IntArgument::Rejected;
             }
             other => {
                 // Analyze once before a cached integer erases its temporal source.
                 let hir = self.analyze_expr(other);
                 if hir.ty.is_error() {
-                    return None;
+                    return IntArgument::Rejected;
                 }
-                self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
+                // A run-time length is not a fixed use, so with a run-time
+                // route the use is recorded only for a fixed or rejected
+                // value, in the same order as without one.
+                if !allow_runtime {
+                    self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
+                }
                 let binding = if bind_input {
                     self.ast_ta_input(arg).or_else(|| {
                         self.selected_ta_int_input(&hir)
@@ -1649,21 +1744,33 @@ impl<'r> Analyzer<'r> {
                     None
                 };
                 let value = match binding {
-                    Some((input, negated)) => match self.inputs.get(input as usize)?.defval {
-                        InputValue::Int(value) => apply_sign(value, negated),
-                        _ => None,
+                    Some((input, negated)) => match self.inputs.get(input as usize) {
+                        Some(decl) => match decl.defval {
+                            InputValue::Int(value) => apply_sign(value, negated),
+                            _ => None,
+                        },
+                        None => return IntArgument::Rejected,
                     },
                     // A literal-bound inlined parameter carries its value
                     // through Symbol::const_int.
-                    None => self
-                        .ast_const_int(other)
-                        .and_then(|v| apply_sign(v, negated)),
+                    None => match self.ast_const_int(other) {
+                        Some(v) => apply_sign(v, negated),
+                        None => {
+                            if allow_runtime && hir.ty == Type::Int {
+                                unknown = Some(hir.clone());
+                            }
+                            None
+                        }
+                    },
                 };
                 // No binding reaches this argument, so a value the input
                 // defaults gave is the value of every run.
                 uses_input_default = bind_input
                     && binding.is_none()
                     && matches!(self.ast_known_int(other), Some((_, true)));
+                if allow_runtime {
+                    deferred = Some(hir);
+                }
                 (value, binding)
             }
         };
@@ -1671,16 +1778,40 @@ impl<'r> Analyzer<'r> {
             Some(v) if v < min => format!("must be at least {min}, found {v}"),
             Some(v) if v > max => format!("must be at most {max}, found {v}"),
             Some(v) => {
+                if let Some(hir) = &deferred {
+                    self.defer_temporal_fixedness_at(hir, func_name, param_name, arg.span());
+                }
                 if uses_input_default {
                     self.warn_fixed_at_input_default(func_name, param_name, v, arg.span());
                 }
-                return Some((v, binding));
+                return IntArgument::Fixed(v, binding);
             }
             None if matches!(literal, ast::Expr::Int { .. }) => format!("must be at least {min}"),
-            None => "must be an int literal".to_string(),
+            None => {
+                if let Some(hir) = unknown {
+                    let length = if negated {
+                        HirExpr {
+                            kind: HirExprKind::Unary {
+                                op: UnOp::Neg,
+                                operand: Box::new(hir.clone()),
+                            },
+                            ty: Type::Int,
+                            qualifier: hir.qualifier,
+                            span: arg.span(),
+                        }
+                    } else {
+                        hir
+                    };
+                    return IntArgument::Runtime(length);
+                }
+                "must be an int literal".to_string()
+            }
         };
+        if let Some(hir) = &deferred {
+            self.defer_temporal_fixedness_at(hir, func_name, param_name, arg.span());
+        }
         self.e0219(func_name, param_name, error, arg.span());
-        None
+        IntArgument::Rejected
     }
 
     /// Carry literals and already-proved parameters through a call binding.
