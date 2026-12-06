@@ -4174,3 +4174,73 @@ fn ordered_scan_source_preserves_standalone_signal_export_by_selecting_literal_t
         "indexed source versus standalone literal target",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Held text inputs: `StandaloneWasmBuildConfig::held_text_inputs`.
+
+fn held_config(held: &[(u32, &str)], signal_slice: bool) -> StandaloneWasmBuildConfig {
+    StandaloneWasmBuildConfig {
+        signal_semantics: StandaloneWasmSignalSemantics::PostureEvents,
+        signal_slice,
+        held_text_inputs: held
+            .iter()
+            .map(|(id, value)| (*id, (*value).to_string()))
+            .collect(),
+        ..StandaloneWasmBuildConfig::default()
+    }
+}
+
+fn compile_held(
+    source: &str,
+    plot: usize,
+    held: &[(u32, &str)],
+    signal_slice: bool,
+) -> Result<Vec<u8>, AotError> {
+    compile_standalone_wasm_program_with_config(
+        &compile_csil(source),
+        &slice_options(plot),
+        &held_config(held, signal_slice),
+    )
+}
+
+/// The module's posture events for `source` with `held`, checked against the
+/// interpreter run that overrides the same inputs with the same strings.
+fn assert_held_matches_interpreter(source: &str, plot: usize, held: &[(u32, &str)], what: &str) {
+    let bars = walk(300);
+    let wasm = compile_held(source, plot, held, true)
+        .unwrap_or_else(|error| panic!("{what}: held input compiles: {error:?}"));
+    audit_standalone_wasm(&wasm).expect("importless");
+    assert_same_signals(
+        &posture_of(&wasm, &bars),
+        &vm_posture_with(source, plot, &bars, "1", held),
+        what,
+    );
+}
+
+const HELD_CALLS: [&str; 5] = [
+    "input.string(\"D\", \"Text\")",
+    "input.timeframe(\"D\", \"Text\")",
+    "input.session(\"D\", \"Text\")",
+    "input.symbol(\"D\", \"Text\")",
+    "input.text_area(\"D\", \"Text\")",
+];
+
+#[test]
+fn held_text_input_compiles_for_each_text_input_call() {
+    for call in HELD_CALLS {
+        let source = format!(
+            "indicator(\"INPUTS\")\ntext = {call}\nplot(text == \"D\" and close > open ? 1 : -1, \"Signal\")\n"
+        );
+        // Unheld, the read needs a host (pinned by
+        // `display_code_outside_the_signal_no_longer_refuses_the_script`).
+        assert!(!host_features_of(&source, 0).is_empty(), "{call}");
+        for value in ["D", "X"] {
+            assert_held_matches_interpreter(
+                &source,
+                0,
+                &[(0, value)],
+                &format!("{call} = {value:?}"),
+            );
+        }
+    }
+}
