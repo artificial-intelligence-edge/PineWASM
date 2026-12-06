@@ -5,12 +5,18 @@
 //! A value built from literals, constant variables, parameters bound to such
 //! values, variables that hold a numeric input, `+ - * / %` and a short list
 //! of pure built-ins folds to the number it computes. Everything else keeps
-//! reporting `E0219`.
+//! reporting `E0219`, except a `ta.wma` length, which takes the run-time
+//! length form when it has no compile-time value. The refusal tests below
+//! therefore check `ta.rma` and that the same `ta.wma` length is read
+//! at run time.
 
 use pinewasm_compiler::{
     compile_and_run_with_libraries, compile_with_libraries, CompileOptions, CompileResult,
     Diagnostic, MarketData, RunOptions, RunResult, Value,
 };
+
+/// Marks a `ta.wma` call site that reads its length at run time.
+const RUNTIME_WMA: &str = "WINDOW_TA.WMA_DYNAMIC";
 
 const LIB_PATH: &str = "user/Calc/1";
 
@@ -72,14 +78,44 @@ fn warnings_with_code<'a>(diagnostics: &'a [Diagnostic], code: &str) -> Vec<&'a 
         .collect()
 }
 
-/// Compiles with no diagnostics at all.
+/// Compiles with no errors, and every `ta.wma` call site reads its length at
+/// run time: the length has no compile-time value to fold.
+fn assert_runtime_wma(main: &str, library: Option<&str>) {
+    let compiled = compile_with_libraries(
+        main,
+        &libraries(library),
+        CompileOptions {
+            emit_csil: true,
+            ..CompileOptions::default()
+        },
+    );
+    assert!(
+        compiled.success && errors(&compiled.diagnostics).is_empty(),
+        "expected a run-time wma length:\n{main}\n{:?}",
+        compiled.diagnostics
+    );
+    let csil = compiled.csil_text.as_deref().expect("CSIL requested");
+    assert!(csil.contains(RUNTIME_WMA), "{main}\n{csil}");
+}
+
+/// Compiles with no diagnostics at all, and every `ta.wma` length folded to
+/// a fixed length: none is read at run time.
 fn assert_clean(main: &str, library: Option<&str>) {
-    let compiled = compile(main, library);
+    let compiled = compile_with_libraries(
+        main,
+        &libraries(library),
+        CompileOptions {
+            emit_csil: true,
+            ..CompileOptions::default()
+        },
+    );
     assert!(
         compiled.success && compiled.diagnostics.is_empty(),
         "expected a clean compile:\n{main}\n{library:?}\n{:?}",
         compiled.diagnostics
     );
+    let csil = compiled.csil_text.as_deref().expect("CSIL requested");
+    assert!(!csil.contains(RUNTIME_WMA), "{main}\n{csil}");
 }
 
 /// Runs with no diagnostics and checks that plot `2i` equals plot `2i + 1`.
@@ -368,7 +404,21 @@ const EFFECTS: &str = "var values = array.from(1, 2, 3)\n\
 
 #[test]
 fn calls_with_side_effects_are_never_folded() {
-    for func in ["wma", "hma", "rma"] {
+    assert_runtime_wma(
+        &script(&format!("{EFFECTS}plot(ta.wma(close, effect_int()))")),
+        None,
+    );
+    assert_runtime_wma(
+        &script(&format!(
+            "{EFFECTS}h = effect_int()\nplot(ta.wma(close, h))"
+        )),
+        None,
+    );
+    assert_runtime_wma(
+        &script(&format!("{EFFECTS}plot(ta.wma(close, effect_int() / 2))")),
+        None,
+    );
+    for func in ["hma", "rma"] {
         assert_single_error(
             &script(&format!("{EFFECTS}plot(ta.{func}(close, effect_int()))")),
             None,
@@ -385,7 +435,7 @@ fn calls_with_side_effects_are_never_folded() {
         );
     }
     assert_single_error(
-        &script(&format!("{EFFECTS}plot(ta.wma(close, effect_int() / 2))")),
+        &script(&format!("{EFFECTS}plot(ta.rma(close, effect_int() / 2))")),
         None,
         "E0219",
         &["length"],
@@ -402,9 +452,14 @@ fn calls_with_side_effects_are_never_folded() {
 
 #[test]
 fn calls_with_side_effects_are_not_folded_through_parameters() {
-    let helper = "export f(series float s, simple int n) =>\n    ta.wma(s, n / 2)\n\
-                  export g(series float s, simple float o) =>\n    ta.alma(s, 9, o / 2, 6)\n";
+    let helper = "export f(series float s, simple int n) =>\n    ta.rma(s, n / 2)\n\
+                  export g(series float s, simple float o) =>\n    ta.alma(s, 9, o / 2, 6)\n\
+                  export w(series float s, int n) =>\n    ta.wma(s, n / 2)\n";
     for argument in ["effect_int()", "effect_int() * 2"] {
+        assert_runtime_wma(
+            &importer(&format!("{EFFECTS}plot(c.w(close, {argument}))")),
+            Some(helper),
+        );
         let main = importer(&format!("{EFFECTS}plot(c.f(close, {argument}))"));
         let compiled = compile(&main, Some(helper));
         assert!(!compiled.success, "{main}");
@@ -415,7 +470,7 @@ fn calls_with_side_effects_are_not_folded_through_parameters() {
             "{main}\n{found:?}"
         );
         let local = script(&format!(
-            "{EFFECTS}f(series float s, simple int n) =>\n    ta.wma(s, n / 2)\n\
+            "{EFFECTS}f(series float s, simple int n) =>\n    ta.rma(s, n / 2)\n\
              plot(f(close, {argument}))"
         ));
         let compiled = compile(&local, None);
@@ -510,9 +565,12 @@ fn direct_inputs_and_inline_input_calls_are_unchanged() {
         &script("o = input.float(0.85)\nplot(ta.alma(close, 9, o, 6))"),
         None,
     );
+    for length in ["input.int(20) / 2", "input.int(20) + 1"] {
+        assert_runtime_wma(&script(&format!("plot(ta.wma(close, {length}))")), None);
+    }
     for body in [
-        "plot(ta.wma(close, input.int(20) / 2))",
-        "plot(ta.wma(close, input.int(20) + 1))",
+        "plot(ta.rma(close, input.int(20) / 2))",
+        "plot(ta.rma(close, input.int(20) + 1))",
         "plot(ta.alma(close, 9, input.float(1.7) / 2, 6))",
         "o = input.bool(true)\nplot(ta.alma(close, 9, o ? 1 : 0, 6))",
     ] {
@@ -573,7 +631,11 @@ fn reassignment_forms(name: &str, replacement: &str) -> Vec<String> {
 #[test]
 fn reassignment_before_the_call_clears_a_folded_value() {
     for form in reassignment_forms("n", "20") {
-        let main = script(&format!("n = 20 / 2\n{form}plot(ta.wma(close, n))"));
+        assert_runtime_wma(
+            &script(&format!("n = 20 / 2\n{form}plot(ta.wma(close, n))")),
+            None,
+        );
+        let main = script(&format!("n = 20 / 2\n{form}plot(ta.rma(close, n))"));
         let compiled = compile(&main, None);
         assert!(!compiled.success, "{main}");
         assert!(
@@ -627,11 +689,21 @@ fn persistent_and_alias_sources() {
         "if close > open\n    0\nelse\n    n := 3\n",
     ] {
         assert_not_fixed(&script(&format!(
-            "var n = 20 / 2\nplot(ta.wma(close, n / 2))\n{after}"
+            "var n = 20 / 2\nplot(ta.rma(close, n / 2))\n{after}"
         )));
+        assert_runtime_wma(
+            &script(&format!(
+                "var n = 20 / 2\nplot(ta.wma(close, n / 2))\n{after}"
+            )),
+            None,
+        );
     }
     // An alias taken after a reassignment is not fixed.
-    assert_not_fixed(&script("n = 20 / 2\nn := 4\nh = n\nplot(ta.wma(close, h))"));
+    assert_not_fixed(&script("n = 20 / 2\nn := 4\nh = n\nplot(ta.rma(close, h))"));
+    assert_runtime_wma(
+        &script("n = 20 / 2\nn := 4\nh = n\nplot(ta.wma(close, h))"),
+        None,
+    );
     // An alias taken before a later reassignment keeps the earlier value.
     assert_pairs_equal(
         &script("n = 20 / 2\nh = n\nplot(ta.wma(close, h))\nplot(ta.wma(close, 10))\nn := 4"),
@@ -639,11 +711,15 @@ fn persistent_and_alias_sources() {
     );
     // A per-bar alias of a `var` that is written later.
     assert_not_fixed(&script(
-        "var n = 20 / 2\nh = n\nplot(ta.wma(close, h))\nn := 4",
+        "var n = 20 / 2\nh = n\nplot(ta.rma(close, h))\nn := 4",
     ));
+    assert_runtime_wma(
+        &script("var n = 20 / 2\nh = n\nplot(ta.wma(close, h))\nn := 4"),
+        None,
+    );
     // Through a helper parameter.
     assert_not_fixed(&script(
-        "f(simple int n) =>\n    ta.wma(close, n / 2)\nvar k = 20\nplot(f(k))\nk := 30",
+        "f(simple int n) =>\n    ta.rma(close, n / 2)\nvar k = 20\nplot(f(k))\nk := 30",
     ));
 }
 
@@ -680,11 +756,12 @@ fn loop_bodies_reject_stateful_calls_for_int_and_float_sources() {
 fn tuple_destructuring_does_not_fold() {
     let prefix = "f() =>\n    [20 / 2, 0.85]\n[n, o] = f()\n";
     assert_single_error(
-        &script(&format!("{prefix}plot(ta.wma(close, n))")),
+        &script(&format!("{prefix}plot(ta.rma(close, n))")),
         None,
         "E0219",
         &["length"],
     );
+    assert_runtime_wma(&script(&format!("{prefix}plot(ta.wma(close, n))")), None);
     assert_single_error(
         &script(&format!("{prefix}plot(ta.alma(close, 9, o, 6))")),
         None,
@@ -700,8 +777,14 @@ fn helper_locals_that_change_do_not_fold() {
         "for i = 0 to 2\n        m := m + 1",
         "if close > open\n        0\n    else\n        m := 3",
     ] {
+        assert_runtime_wma(
+            &script(&format!(
+                "f(series float s, simple int n) =>\n    m = n / 2\n    {change}\n    ta.wma(s, m)\nplot(f(close, 20))"
+            )),
+            None,
+        );
         let main = script(&format!(
-            "f(series float s, simple int n) =>\n    m = n / 2\n    {change}\n    ta.wma(s, m)\nplot(f(close, 20))"
+            "f(series float s, simple int n) =>\n    m = n / 2\n    {change}\n    ta.rma(s, m)\nplot(f(close, 20))"
         ));
         let compiled = compile(&main, None);
         assert!(!compiled.success, "{main}");

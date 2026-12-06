@@ -3971,6 +3971,54 @@ fn dynamic_ta_median_mode_and_range_use_hosted_wasm_with_matching_values() {
 }
 
 #[test]
+fn runtime_wma_length_uses_hosted_wasm_with_matching_values() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Run-time WMA\")\nlength = bar_index % 3 + 2\nplot(ta.wma(close, length))\nplot(ta.wma(bar_index, length))\n",
+    );
+    assert!(matches!(
+        compile_program(&program),
+        Err(AotError::UnsupportedOpcode(ref opcode)) if opcode == "WindowStatisticDynamic"
+    ));
+    let artifact = compile_program_to_wasm(&program).expect("run-time WMA uses hosted VM");
+    assert_eq!(
+        artifact.layout.execution_mode,
+        ExecutionMode::InterpreterHosted
+    );
+    let data = synthetic_data(8);
+    let expected = run(&program, &data, &RunOptions::default());
+    let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
+    assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+    assert_eq!(actual.plots, expected.plots);
+}
+
+/// `ta.wma` lengths with a compile-time value, including a selected input
+/// and a value folded from a known binding, keep native code.
+#[test]
+fn compile_time_wma_lengths_keep_native_code() {
+    for source in [
+        "//@version=6\nindicator(\"Input WMA\")\nplot(ta.wma(close, input.int(3)))\n",
+        "//@version=6\nindicator(\"Folded WMA\")\nn = 4\nplot(ta.wma(close, n * 2))\n",
+    ] {
+        let program = compile_csil(source);
+        assert!(
+            !program.main().code.iter().any(|instr| matches!(
+                instr,
+                pinewasm_csil::CsilInstr::WindowStatisticDynamic { .. }
+            )),
+            "{source}"
+        );
+        compile_program(&program).unwrap_or_else(|error| panic!("{source}: {error}"));
+        let artifact = compile_program_to_wasm(&program).expect("universal entry point");
+        assert_eq!(
+            artifact.layout.execution_mode,
+            ExecutionMode::Native,
+            "{source}"
+        );
+        differential_program(&program, &synthetic_data(12), source);
+    }
+}
+
+#[test]
 fn full_domain_integer_inputs_run_natively_and_min_stops_at_the_input_read() {
     let program = compile_csil(
         "indicator(\"Minimum input\")\nn = input.int(0, \"N\")\nplot(n == 0 ? 1.0 : 0.0)\n",

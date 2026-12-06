@@ -1,12 +1,16 @@
-//! Bounded observation history for slot-based SMA instructions.
+//! Bounded observation history for slot-based SMA instructions and the
+//! run-time-length `ta.wma` window.
 //!
 //! Bar history and SMA history have different clocks: an `na` source consumes
 //! a bar but no SMA observation. Keep the latter separately so a long gap
 //! cannot evict a valid value from the ordinary user-slot ring.
+//!
+//! A run-time `ta.wma` ring has a third clock: one observation per execution
+//! of the call site, `na` included, as the fixed `ta.wma` state keeps.
 
 use crate::vm_window::{self, MeanCell, MeanOut, MeanView};
 use pinewasm_csil::{CsilInstr, CsilProgram, MAX_WINDOW_LENGTH};
-use pinewasm_hir::TaInputTarget;
+use pinewasm_hir::{TaFunc, TaInputTarget};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -68,7 +72,11 @@ fn capacities(program: &CsilProgram, values: &HashMap<TaInputTarget, i64>) -> Ve
                     .get(&TaInputTarget::Sma { slot: *slot })
                     .map_or(*length, |value| *value as u32),
             ),
-            CsilInstr::WindowMeanDynamic { slot } => (*slot, MAX_WINDOW_LENGTH),
+            CsilInstr::WindowMeanDynamic { slot }
+            | CsilInstr::WindowStatisticDynamic {
+                slot,
+                func: TaFunc::Wma,
+            } => (*slot, MAX_WINDOW_LENGTH),
             _ => continue,
         };
         let capacity = (length as usize).next_power_of_two();
@@ -127,21 +135,9 @@ impl States {
         length: u32,
     ) -> Option<f64> {
         let state = self.0.get_mut(slot as usize)?.as_mut()?;
-        let mask = state.cells.len() - 1;
-        if state.bar == Some(bar) {
-            if state.observations != state.bar_start_observations {
-                state.cells[state.bar_start_observations & mask] = state.overwritten;
-            }
-            state.observations = state.bar_start_observations;
-        } else {
-            state.bar = Some(bar);
-            state.bar_start_observations = state.observations;
-        }
+        let mask = state.begin_bar(bar);
         if let Some(source) = source {
-            let index = state.observations & mask;
-            state.overwritten = state.cells[index];
-            state.cells[index] = source;
-            state.observations += 1;
+            state.record(source, mask);
         }
         let observation = state.observations.checked_sub(1)?;
         // The existing chronological arithmetic kernel now sees a dense
@@ -154,6 +150,68 @@ impl States {
                 unreachable!("numeric SMA observation ring has a non-numeric cell at {index}")
             }
         }
+    }
+
+    /// The run-time-length `ta.wma`: the linearly weighted mean of the newest
+    /// `length` observations (oldest weight 1, newest weight `length`). Every
+    /// execution records one observation, a missing source as NaN, so the
+    /// window matches the fixed `ta.wma` state. The same-bar rule of
+    /// [`States::mean`] applies.
+    ///
+    /// The arithmetic repeats `pinewasm_ta`'s `weighted_mean_last` in the
+    /// same operation order, then its `norm` (non-finite is `na`), so a
+    /// constant run-time length gives the fixed form's bits. A differential
+    /// test against the public engine guards the copy.
+    pub(crate) fn weighted_mean(
+        &mut self,
+        slot: u32,
+        bar: usize,
+        source: Option<f64>,
+        length: u32,
+    ) -> Option<f64> {
+        let state = self.0.get_mut(slot as usize)?.as_mut()?;
+        let mask = state.begin_bar(bar);
+        state.record(source.unwrap_or(f64::NAN), mask);
+        let k = length as usize;
+        if k == 0 || k > state.cells.len() || state.observations < k {
+            return None;
+        }
+        let start = state.observations - k;
+        let n = f64::from(length);
+        let mut sum = 0.0;
+        let mut i = 0u32;
+        while i < length {
+            sum += (f64::from(i) + 1.0) * state.cells[(start + i as usize) & mask];
+            i += 1;
+        }
+        let mean = sum / ((n * (n + 1.0)) / 2.0);
+        mean.is_finite().then_some(mean)
+    }
+}
+
+impl State {
+    /// Start or resume the observations of `bar`. Re-evaluating a call site
+    /// on the bar it last observed first undoes that bar's observation,
+    /// restoring the cell it overwrote. Returns the ring mask.
+    fn begin_bar(&mut self, bar: usize) -> usize {
+        let mask = self.cells.len() - 1;
+        if self.bar == Some(bar) {
+            if self.observations != self.bar_start_observations {
+                self.cells[self.bar_start_observations & mask] = self.overwritten;
+            }
+            self.observations = self.bar_start_observations;
+        } else {
+            self.bar = Some(bar);
+            self.bar_start_observations = self.observations;
+        }
+        mask
+    }
+
+    fn record(&mut self, value: f64, mask: usize) {
+        let index = self.observations & mask;
+        self.overwritten = self.cells[index];
+        self.cells[index] = value;
+        self.observations += 1;
     }
 }
 
@@ -198,5 +256,250 @@ mod tests {
         assert_eq!(states.mean(0, 11, None, 2), Some(15.0));
         states.clone_from(&snapshot);
         assert_eq!(states.mean(0, 11, Some(40.0), 2), Some(30.0));
+    }
+
+    #[test]
+    fn weighted_mean_replaces_a_same_bar_observation() {
+        let mut states = states(4);
+        assert_eq!(states.weighted_mean(0, 0, Some(1.0), 2), None);
+        assert_eq!(states.weighted_mean(0, 1, Some(4.0), 2), Some(3.0));
+        // A re-evaluation of bar 1 replaces its observation, not adds one.
+        assert_eq!(states.weighted_mean(0, 1, Some(7.0), 2), Some(5.0));
+        assert_eq!(states.weighted_mean(0, 1, None, 2), None);
+        assert_eq!(states.weighted_mean(0, 1, Some(10.0), 2), Some(7.0));
+        assert_eq!(states.weighted_mean(0, 2, Some(1.0), 3), Some(4.0));
+    }
+
+    #[test]
+    fn weighted_mean_keeps_a_missing_observation_until_it_is_evicted() {
+        let mut states = states(4);
+        assert_eq!(states.weighted_mean(0, 0, Some(3.0), 2), None);
+        assert_eq!(states.weighted_mean(0, 1, None, 2), None);
+        assert_eq!(states.weighted_mean(0, 2, Some(6.0), 2), None);
+        assert_eq!(states.weighted_mean(0, 3, Some(9.0), 2), Some(8.0));
+        // A longer window still reaches the missing value.
+        assert_eq!(states.weighted_mean(0, 4, Some(3.0), 4), None);
+        assert_eq!(states.weighted_mean(0, 5, Some(3.0), 4), Some(4.5));
+    }
+
+    #[test]
+    fn weighted_mean_restores_a_full_ring_on_same_bar_replacement() {
+        let mut states = states(2);
+        assert_eq!(states.weighted_mean(0, 0, Some(10.0), 2), None);
+        assert_eq!(states.weighted_mean(0, 1, None, 2), None);
+        assert_eq!(states.weighted_mean(0, 2, Some(30.0), 2), None);
+        // Bar 2 overwrote bar 0's cell. Replacing bar 2's observation twice
+        // keeps bar 1's missing value as the window's older cell.
+        assert_eq!(states.weighted_mean(0, 2, Some(40.0), 1), Some(40.0));
+        assert_eq!(states.weighted_mean(0, 2, Some(20.0), 2), None);
+        assert_eq!(states.weighted_mean(0, 3, Some(50.0), 2), Some(40.0));
+    }
+
+    /// A small deterministic generator (no extra dependency).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// The naive model: one logical observation per distinct executed bar,
+    /// the last write of a bar winning.
+    #[derive(Clone, Default)]
+    struct Model {
+        mean: Vec<f64>,
+        weighted: Vec<f64>,
+        bar: Option<usize>,
+        mean_bar_len: usize,
+        weighted_bar_len: usize,
+    }
+
+    impl Model {
+        fn begin(&mut self, bar: usize) {
+            if self.bar == Some(bar) {
+                self.mean.truncate(self.mean_bar_len);
+                self.weighted.truncate(self.weighted_bar_len);
+            } else {
+                self.bar = Some(bar);
+                self.mean_bar_len = self.mean.len();
+                self.weighted_bar_len = self.weighted.len();
+            }
+        }
+    }
+
+    fn model_mean(values: &[f64], length: usize) -> Option<f64> {
+        let window = values.get(values.len().checked_sub(length)?..)?;
+        let mean = window.iter().sum::<f64>() / length as f64;
+        Some(mean)
+    }
+
+    fn model_weighted(values: &[f64], length: usize) -> Option<f64> {
+        let window = values.get(values.len().checked_sub(length)?..)?;
+        let n = length as f64;
+        let mut sum = 0.0;
+        for (i, value) in window.iter().enumerate() {
+            sum += (i as f64 + 1.0) * value;
+        }
+        let mean = sum / ((n * (n + 1.0)) / 2.0);
+        mean.is_finite().then_some(mean)
+    }
+
+    fn ring_tail(state: &State, k: usize) -> Vec<u64> {
+        let mask = state.cells.len() - 1;
+        (state.observations - k..state.observations)
+            .map(|i| state.cells[i & mask].to_bits())
+            .collect()
+    }
+
+    /// Same-bar repeats, missing values and realtime-style snapshot restores
+    /// keep each ring equal to the newest logical observations, so the shared
+    /// same-bar logic serves both the SMA and the weighted-mean rings.
+    #[test]
+    fn observation_rings_match_a_naive_model() {
+        for capacity in [1usize, 2, 4, 8] {
+            for seed in 0..40u64 {
+                let mut rng = Lcg(seed * 7919 + capacity as u64);
+                let mut mean = states(capacity);
+                let mut weighted = states(capacity);
+                let mut model = Model::default();
+                let mut snapshot: Option<(States, States, Model)> = None;
+                let mut bar = 0usize;
+                for _ in 0..60 {
+                    match rng.below(10) {
+                        0 => {
+                            snapshot = Some((mean.clone(), weighted.clone(), model.clone()));
+                        }
+                        1 => {
+                            if let Some((m, w, saved)) = &snapshot {
+                                mean.clone_from(m);
+                                weighted.clone_from(w);
+                                model = saved.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                    if rng.below(3) != 0 {
+                        bar += 1;
+                    }
+                    let source = match rng.below(6) {
+                        0 => None,
+                        1 => Some(f64::NAN),
+                        _ => Some(rng.below(1000) as f64 / 8.0 - 50.0),
+                    };
+                    let length = 1 + rng.below(capacity as u64) as u32;
+                    // The VM never hands the SMA ring a NaN: an `na` cell
+                    // is `None` there.
+                    let mean_source = source.filter(|value| !value.is_nan());
+                    model.begin(bar);
+                    if let Some(value) = mean_source {
+                        model.mean.push(value);
+                    }
+                    model.weighted.push(source.unwrap_or(f64::NAN));
+                    let got_mean = mean.mean(0, bar, mean_source, length);
+                    let got_weighted = weighted.weighted_mean(0, bar, source, length);
+                    let k = length as usize;
+                    match (got_mean, model_mean(&model.mean, k)) {
+                        (Some(got), Some(expected)) => {
+                            assert!(
+                                (got - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+                                "mean cap {capacity} seed {seed}: {got} vs {expected}"
+                            );
+                        }
+                        (got, expected) => {
+                            assert_eq!(got, expected, "mean cap {capacity} seed {seed}");
+                        }
+                    }
+                    assert_eq!(
+                        got_weighted.map(f64::to_bits),
+                        model_weighted(&model.weighted, k).map(f64::to_bits),
+                        "weighted cap {capacity} seed {seed}"
+                    );
+                    for (ring, logical) in [
+                        (mean.0[0].as_ref().unwrap(), &model.mean),
+                        (weighted.0[0].as_ref().unwrap(), &model.weighted),
+                    ] {
+                        assert_eq!(ring.observations, logical.len());
+                        for k in 0..=capacity.min(logical.len()) {
+                            let expected: Vec<u64> = logical[logical.len() - k..]
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect();
+                            assert_eq!(ring_tail(ring, k), expected, "cap {capacity} seed {seed}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The VM's weighted mean repeats the fixed `ta.wma` kernel; compare it
+    /// bit for bit with the public engine, including `na` cells and sums
+    /// that overflow to infinity.
+    #[test]
+    fn weighted_mean_matches_the_engine_wma_bit_for_bit() {
+        use pinewasm_ta::{Decl, Engine, Lanes, Layout, State as EngineState, TaFunc};
+
+        struct Flat;
+        impl Lanes for Flat {
+            fn open(&self, _bar: u32) -> f64 {
+                1.0
+            }
+            fn high(&self, _bar: u32) -> f64 {
+                2.0
+            }
+            fn low(&self, _bar: u32) -> f64 {
+                0.5
+            }
+            fn close(&self, _bar: u32) -> f64 {
+                1.5
+            }
+            fn volume(&self, _bar: u32) -> f64 {
+                100.0
+            }
+            fn time_ms(&self, bar: u32) -> i64 {
+                1_577_836_800_000 + i64::from(bar) * 86_400_000
+            }
+        }
+
+        for length in [1u32, 2, 3, 7, 64] {
+            for seed in 0..8u64 {
+                let mut rng = Lcg(seed * 104_729 + u64::from(length));
+                let decls = [Decl::new(TaFunc::Wma, &[i64::from(length)]).expect("fits")];
+                let layout = Layout::plan(&decls);
+                let mut engine_states = vec![EngineState::Invalid; 1];
+                let mut cells = vec![f64::NAN; layout.cells as usize];
+                let mut scratch = vec![f64::NAN; layout.scratch as usize];
+                let mut engine = Engine::init(&decls, &mut engine_states, &mut cells, &mut scratch);
+                let mut ours = states(128);
+                for bar in 0..300u32 {
+                    let x = match rng.below(20) {
+                        0 => f64::NAN,
+                        1 | 2 => 1e308,
+                        3 => -1e308,
+                        _ => (rng.below(20_000) as f64 - 10_000.0) / 7.0,
+                    };
+                    let expected = engine
+                        .advance(0, [x, f64::NAN, f64::NAN], &Flat, bar)
+                        .expect("advanceable")
+                        .value;
+                    let got = ours.weighted_mean(0, bar as usize, Some(x), length);
+                    let expected = (!expected.is_nan()).then_some(expected.to_bits());
+                    assert_eq!(
+                        got.map(f64::to_bits),
+                        expected,
+                        "length {length} seed {seed} bar {bar}"
+                    );
+                }
+            }
+        }
     }
 }

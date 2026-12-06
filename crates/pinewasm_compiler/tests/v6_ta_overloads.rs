@@ -1,6 +1,9 @@
 //! Targeted overload coverage for TA windows that take series
 //! integer lengths and type-preserving integer results.
-use pinewasm_compiler::{compile, compile_and_run, CompileOptions, MarketData, RunOptions};
+use pinewasm_compiler::{
+    compile, compile_and_run, CompileOptions, InputValue, MarketData, RunOptions,
+};
+use std::collections::HashMap;
 
 fn accepts(body: &str) {
     let source = format!("//@version=6\nindicator(\"TA overloads\")\n{body}\n");
@@ -206,4 +209,413 @@ plot(close, color=remembered_color)
             },
         ]
     );
+}
+
+const WMA_CLOSE: [f64; 10] = [1.0, 8.5, 5.0, 12.5, 9.0, 5.5, 7.0, 3.0, 11.0, 4.0];
+
+fn wma_market(close: &[f64]) -> MarketData {
+    MarketData {
+        open: close.iter().map(|c| c - 0.5).collect(),
+        high: close.iter().map(|c| c + 1.0).collect(),
+        low: close.iter().map(|c| c - 1.0).collect(),
+        close: close.to_vec(),
+        volume: vec![1.0; close.len()],
+        ..MarketData::default()
+    }
+}
+
+fn csil_compile(body: &str) -> pinewasm_compiler::CompileResult {
+    let source = format!("//@version=6\nindicator(\"WMA lengths\")\n{body}\n");
+    compile(
+        &source,
+        CompileOptions {
+            emit_csil: true,
+            ..CompileOptions::default()
+        },
+    )
+}
+
+fn diagnostic_codes(result: &pinewasm_compiler::CompileResult) -> Vec<String> {
+    result
+        .diagnostics
+        .iter()
+        .map(|d| d.code.clone().unwrap_or_default())
+        .collect()
+}
+
+fn is_runtime_wma(result: &pinewasm_compiler::CompileResult) -> bool {
+    result
+        .csil_text
+        .as_deref()
+        .expect("CSIL requested")
+        .contains("WINDOW_TA.WMA_DYNAMIC")
+}
+
+fn has_dynamic_window(result: &pinewasm_compiler::CompileResult) -> bool {
+    result
+        .csil_text
+        .as_deref()
+        .expect("CSIL requested")
+        .contains("_DYNAMIC")
+}
+
+/// Run `body`, require a clean compile and run, and return the plots.
+fn wma_plots(body: &str, close: &[f64]) -> Vec<Vec<pinewasm_compiler::Value>> {
+    let source = format!("//@version=6\nindicator(\"WMA lengths\")\n{body}\n");
+    let result = compile_and_run(
+        &source,
+        &wma_market(close),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    let compiled = result.compile.as_ref().expect("compiled");
+    assert!(compiled.success, "{body}: {:?}", compiled.diagnostics);
+    assert!(
+        result.runtime_errors.is_empty(),
+        "{body}: {:?}",
+        result.runtime_errors
+    );
+    result
+        .plots
+        .iter()
+        .map(|plot| plot.values.clone())
+        .collect()
+}
+
+fn bits(values: &[pinewasm_compiler::Value]) -> Vec<Option<u64>> {
+    values
+        .iter()
+        .map(|value| match value {
+            pinewasm_compiler::Value::Float(v) => Some(v.to_bits()),
+            pinewasm_compiler::Value::Int(v) => Some((*v as f64).to_bits()),
+            pinewasm_compiler::Value::Na => None,
+            other => panic!("unexpected plot value {other:?}"),
+        })
+        .collect()
+}
+
+fn floats(values: &[pinewasm_compiler::Value]) -> Vec<Option<f64>> {
+    bits(values)
+        .into_iter()
+        .map(|b| b.map(f64::from_bits))
+        .collect()
+}
+
+fn assert_close(actual: &[Option<f64>], expected: &[Option<f64>]) {
+    assert_eq!(actual.len(), expected.len(), "{actual:?} vs {expected:?}");
+    for (bar, (a, e)) in actual.iter().zip(expected).enumerate() {
+        match (a, e) {
+            (Some(a), Some(e)) => assert!((a - e).abs() < 1e-9, "bar {bar}: {a} vs {e}"),
+            (None, None) => {}
+            _ => panic!("bar {bar}: {a:?} vs {e:?}"),
+        }
+    }
+}
+
+/// The values of `ta.wma(close, bar_index % 3 + 2)` over the first six
+/// `WMA_CLOSE` bars (lengths 2, 3, 4, 2, 3, 4).
+const VARYING_WMA: [Option<f64>; 6] = [None, None, None, Some(10.0), Some(9.5), Some(7.9)];
+
+#[test]
+fn wma_accepts_a_bar_varying_length() {
+    for body in [
+        "plot(ta.wma(close, bar_index % 3 + 2))",
+        "plot(ta.wma(source = close, length = bar_index % 3 + 2))",
+        "f(float src, int len) =>\n    ta.wma(src, len)\nplot(f(close, bar_index % 3 + 2))",
+    ] {
+        let plots = wma_plots(body, &WMA_CLOSE[..6]);
+        assert_close(&floats(&plots[0]), &VARYING_WMA);
+    }
+}
+
+#[test]
+fn wma_routes_lengths_without_a_compile_time_value_to_run_time() {
+    for body in [
+        "plot(ta.wma(close, bar_index % 3 + 2))",
+        "plot(ta.wma(source = close, length = bar_index % 3 + 2))",
+    ] {
+        let result = csil_compile(body);
+        assert!(result.success, "{body}: {:?}", result.diagnostics);
+        assert!(is_runtime_wma(&result), "{body}");
+        assert!(diagnostic_codes(&result).is_empty(), "{body}");
+    }
+    // A length derived from an input default keeps the fixed engine call and
+    // its W0010 warning.
+    let result = csil_compile("len = input.int(4)\nplot(ta.wma(close, len * 2))");
+    assert!(result.success, "{:?}", result.diagnostics);
+    assert!(!has_dynamic_window(&result));
+    assert!(result.csil_text.as_deref().unwrap().contains("CALL_TA"));
+    assert_eq!(diagnostic_codes(&result), ["W0010"]);
+    // Only asserted to compile: its route depends on whether calculated
+    // lengths fold at compile time.
+    let result = csil_compile("len = input.int(4)\nplot(ta.wma(close, int(len / 2)))");
+    assert!(result.success, "{:?}", result.diagnostics);
+}
+
+/// Every length with a compile-time value takes the fixed engine route.
+/// When calculated lengths fold at compile time, `n = 20` with `n / 2`
+/// belongs here too.
+#[test]
+fn wma_compile_time_lengths_take_the_fixed_route() {
+    for body in [
+        "plot(ta.wma(close, 3))",
+        "n = 3\nplot(ta.wma(close, n))",
+        "n = 4\nplot(ta.wma(close, n * 2))",
+    ] {
+        let result = csil_compile(body);
+        assert!(result.success, "{body}: {:?}", result.diagnostics);
+        assert!(diagnostic_codes(&result).is_empty(), "{body}");
+        assert!(!has_dynamic_window(&result), "{body}");
+        assert!(
+            result.csil_text.as_deref().unwrap().contains("CALL_TA"),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn wma_selected_input_lengths_keep_the_fixed_route_and_binding() {
+    for (body, inputs) in [
+        ("plot(ta.wma(close, input.int(3)))", 1),
+        ("plot(ta.wma(close, (input.int(3))))", 1),
+        ("plot(ta.wma(close, -input.int(-3)))", 1),
+        (
+            "plot(ta.wma(close, input.int(3, \"Length\", minval = 1)))",
+            1,
+        ),
+        ("plot(ta.wma(close, input(3)))", 1),
+        ("plot(ta.wma(close, true ? input.int(3) : input.int(5)))", 2),
+        (
+            "len = true ? input.int(3) : input.int(5)\nplot(ta.wma(close, len))",
+            2,
+        ),
+        (
+            "f(float src, int len) =>\n    ta.wma(src, len)\nplot(f(close, input.int(3)))",
+            1,
+        ),
+    ] {
+        let result = csil_compile(body);
+        assert!(result.success, "{body}: {:?}", result.diagnostics);
+        assert!(diagnostic_codes(&result).is_empty(), "{body}");
+        assert!(!has_dynamic_window(&result), "{body}");
+        let program = result.program.as_ref().unwrap();
+        assert_eq!(program.inputs.len(), inputs, "{body}");
+        assert_eq!(program.ta_input_bindings.len(), 1, "{body}");
+        assert!(
+            matches!(
+                program.ta_input_bindings[0].target,
+                pinewasm_compiler::TaInputTarget::State { .. }
+            ),
+            "{body}"
+        );
+    }
+    // A known out-of-range value stays a compile-time rejection.
+    let result = csil_compile("plot(ta.wma(close, -input.int(3)))");
+    assert!(!result.success);
+    assert_eq!(diagnostic_codes(&result), ["E0219"]);
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("must be at least 1, found -3"),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+/// A run-time length that always equals 3 gives the bits of `ta.wma(x, 3)`.
+#[test]
+fn runtime_wma_length_matches_the_literal_length_bit_for_bit() {
+    let n = "n = bar_index >= 0 ? 3 : 2\n";
+    let cases: Vec<(&str, String, Vec<f64>)> = vec![
+        (
+            "every bar",
+            format!("{n}plot(ta.wma(close, n))\nplot(ta.wma(close, 3))"),
+            WMA_CLOSE.to_vec(),
+        ),
+        (
+            "even bars only",
+            format!(
+                "{n}float a = na\nfloat b = na\nif bar_index % 2 == 0\n    a := ta.wma(close, n)\n    b := ta.wma(close, 3)\nplot(a)\nplot(b)"
+            ),
+            WMA_CLOSE.to_vec(),
+        ),
+        (
+            "na source",
+            format!(
+                "{n}src = bar_index == 4 ? na : close\nplot(ta.wma(src, n))\nplot(ta.wma(src, 3))"
+            ),
+            WMA_CLOSE.to_vec(),
+        ),
+        (
+            "overflow",
+            format!(
+                "{n}w = ta.wma(close, n)\nplot(w)\nplot(ta.wma(close, 3))\nplot(na(w) ? 1 : 0)"
+            ),
+            vec![1.0, 2.0, 1e308, 1e308, 1e308, 3.0, 4.0, 5.0, 6.0, 7.0],
+        ),
+        (
+            "int source",
+            format!("{n}plot(ta.wma(bar_index, n))\nplot(ta.wma(bar_index, 3))"),
+            WMA_CLOSE.to_vec(),
+        ),
+        (
+            "int quotient source",
+            format!("{n}plot(ta.wma(bar_index / 2, n))\nplot(ta.wma(bar_index / 2, 3))"),
+            WMA_CLOSE.to_vec(),
+        ),
+    ];
+    for (name, body, close) in cases {
+        let routed = csil_compile(&body);
+        assert!(is_runtime_wma(&routed), "{name}");
+        let plots = wma_plots(&body, &close);
+        assert_eq!(bits(&plots[0]), bits(&plots[1]), "{name}");
+        match name {
+            "even bars only" => assert_close(
+                &floats(&plots[0]),
+                &[
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(38.0 / 6.0),
+                    None,
+                    Some(44.0 / 6.0),
+                    None,
+                    Some(56.0 / 6.0),
+                    None,
+                ],
+            ),
+            "na source" => {
+                let values = floats(&plots[0]);
+                assert_eq!(&values[4..7], &[None, None, None]);
+                assert!(values[7].is_some());
+            }
+            "overflow" => {
+                // Every window with two or three 1e308 cells overflows, and
+                // the infinite mean is `na` to the script, not only on the plot.
+                let values = floats(&plots[0]);
+                assert_eq!(&values[2..6], &[None, None, None, None]);
+                assert!(values[6].is_some() && values[9].is_some());
+                assert_eq!(
+                    floats(&plots[2]),
+                    [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0].map(Some)
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn runtime_wma_length_bounds_are_checked_at_run_time() {
+    for length in [
+        "bar_index - 1",
+        "bar_index == 1 ? 0 : 1",
+        "bar_index == 1 ? int(na) : 1",
+        "bar_index == 1 ? 100001 : 1",
+    ] {
+        let source =
+            format!("//@version=6\nindicator(\"WMA bounds\")\nplot(ta.wma(close, {length}))\n");
+        let result = compile_and_run(
+            &source,
+            &wma_market(&WMA_CLOSE[..3]),
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert!(
+            result.compile.as_ref().is_some_and(|c| c.success),
+            "{length}: {:?}",
+            result.compile.as_ref().map(|c| &c.diagnostics)
+        );
+        assert_eq!(result.runtime_errors.len(), 1, "{length}");
+        assert!(
+            result.runtime_errors[0]
+                .message
+                .contains("int from 1 to 100000"),
+            "{length}: {:?}",
+            result.runtime_errors
+        );
+    }
+    // Length 1 returns the source.
+    let plots = wma_plots("plot(ta.wma(close, bar_index >= 0 ? 1 : 2))", &WMA_CLOSE);
+    assert_eq!(
+        floats(&plots[0]),
+        WMA_CLOSE.iter().map(|c| Some(*c)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn runtime_wma_in_a_conditional_warns_once() {
+    let result = csil_compile(
+        "float a = na\nif bar_index % 2 == 0\n    a := ta.wma(close, bar_index % 3 + 2)\nplot(a)",
+    );
+    assert!(result.success, "{:?}", result.diagnostics);
+    assert!(is_runtime_wma(&result));
+    assert_eq!(diagnostic_codes(&result), ["W0004"]);
+    // Inside a loop the run-time form is rejected like every stateful call.
+    let result = csil_compile(
+        "float a = na\nfor i = 0 to 2\n    a := ta.wma(close, bar_index % 3 + 2)\nplot(a)",
+    );
+    assert!(!result.success);
+    assert_eq!(diagnostic_codes(&result), ["E0222"]);
+}
+
+#[test]
+fn runtime_wma_length_is_rejected_in_request_security() {
+    let result = csil_compile(
+        "n = bar_index % 3 + 2\nplot(request.security(syminfo.tickerid, \"D\", ta.wma(close, n)))",
+    );
+    assert!(!result.success);
+    assert!(
+        diagnostic_codes(&result).contains(&"E0244".to_string()),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+/// A bar-varying choice between two overridden `input.int`s is a run-time
+/// length that follows the selected input on each bar.
+#[test]
+fn runtime_wma_length_follows_the_selected_input_per_bar() {
+    let close = WMA_CLOSE.to_vec();
+    let up = [
+        true, false, true, true, false, false, true, false, true, false,
+    ];
+    let market = MarketData {
+        open: close
+            .iter()
+            .zip(up)
+            .map(|(c, up)| if up { c - 0.5 } else { c + 0.5 })
+            .collect(),
+        ..wma_market(&close)
+    };
+    let body = "a = input.int(3)\nb = input.int(5)\nplot(ta.wma(close, close > open ? a : b))\nplot(ta.wma(close, 2))\nplot(ta.wma(close, 4))";
+    assert!(is_runtime_wma(&csil_compile(body)));
+    let source = format!("//@version=6\nindicator(\"WMA lengths\")\n{body}\n");
+    let result = compile_and_run(
+        &source,
+        &market,
+        CompileOptions::default(),
+        &RunOptions {
+            inputs: HashMap::from([(0, InputValue::Int(2)), (1, InputValue::Int(4))]),
+            ..RunOptions::default()
+        },
+    );
+    assert!(result.compile.as_ref().is_some_and(|c| c.success));
+    assert!(
+        result.runtime_errors.is_empty(),
+        "{:?}",
+        result.runtime_errors
+    );
+    let selected = bits(&result.plots[0].values);
+    let two = bits(&result.plots[1].values);
+    let four = bits(&result.plots[2].values);
+    let expected: Vec<_> = up
+        .iter()
+        .enumerate()
+        .map(|(bar, up)| if *up { two[bar] } else { four[bar] })
+        .collect();
+    assert_eq!(selected, expected);
+    // Both lengths are exercised after warm-up.
+    assert!(expected[3].is_some() && expected[4].is_some() && expected[3] != four[3]);
 }

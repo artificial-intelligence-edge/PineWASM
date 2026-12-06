@@ -504,6 +504,9 @@ plot(weighted(lenB))
     }
 }
 
+/// A bar-varying selector is not specialized to one input: the timeframe is
+/// rejected (`E0242`), while the `ta.wma` length becomes a run-time length
+/// that follows the selected input on each bar instead of `E0219`.
 #[test]
 fn bar_varying_selectors_do_not_specialize_to_one_input() {
     let script = r#"//@version=6
@@ -525,16 +528,14 @@ plot(wma)
 "#;
     let result = compile(script, CompileOptions::default());
     assert!(!result.success);
-    for expected in ["E0242", "E0219"] {
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code.as_deref() == Some(expected)),
-            "{:?}",
-            result.diagnostics
-        );
-    }
+    let has = |code: &str| {
+        result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code.as_deref() == Some(code))
+    };
+    assert!(has("E0242"), "{:?}", result.diagnostics);
+    assert!(!has("E0219"), "{:?}", result.diagnostics);
 }
 
 /// A `ta.ema` length computed from inputs is a run-time length on the chart,
