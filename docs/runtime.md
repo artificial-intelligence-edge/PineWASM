@@ -105,6 +105,39 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   test** `conditional_var_initializes_once_on_first_execution`. The
   conditional-first-execution rule is an **assumed** design choice,
   pinned by that test.
+  The whole initializer runs only on first initialization, including the
+  statements the compiler hoists out of it: the body of a called helper,
+  the branches of an `if` or `switch` expression, loops, and their hidden
+  temporaries. Some ordinary-looking initializers hoist too: a chained
+  method call binds its receiver (`var n = array.new_int(3).size()`), and
+  `timeframe.change(...)` updates hidden state. These now run under the
+  guard as well, with an unchanged value. The compiler wraps the hoisted
+  statements in a guard keyed on a hidden `Bool` slot with the same
+  persistence as the declared variable (`varip` for a `varip`
+  declaration), so the guard is carried forward, snapshotted and rolled
+  back exactly like the variable. An initializer that hoists nothing
+  (`var x = 0`) gets no guard. The guard closes only when the hoisted
+  statements complete, so an initializer that leaves through `continue` or
+  `break` of an enclosing loop runs again on the next execution. Each tick
+  after the first on an open realtime bar rolls back to the bar-start snapshot, so a `var` first
+  initialized on an open realtime bar is initialized by each tick's
+  execution and the committed bar holds one initialization, while a
+  `varip` is initialized by one tick only. A `varip` initializer that
+  changes ordinary `var` state runs on the first tick only; later ticks
+  roll that state back, so a `varip` first initialized on an open realtime
+  bar commits none of its initializer's effects on non-`varip` state.
+  Exception: an initializer that contains a `plot`/`hline` handle call
+  (`var p = plot(close)`, `var x = f(plot(close))`) gets no guard: its
+  output, its arguments and every statement it hoists run on every bar,
+  and only the variable's own store runs once — **verified by tests** in
+  `crates/pinewasm_compiler/tests/var_initializer_runs_once.rs`
+  (`var_initializer_helper_body_runs_once`,
+  `var_first_initialized_on_a_realtime_bar_commits_one_initialization`,
+  `varip_first_initialized_on_a_realtime_bar_runs_on_one_tick`,
+  `varip_initializer_helper_var_state_is_rolled_back_by_later_ticks`,
+  `var_plot_handle_with_hoisting_helper_keeps_per_bar_arguments`,
+  `var_initializer_containing_a_plot_handle_stays_unguarded`,
+  `var_initializer_that_continues_runs_again_until_it_completes`).
 - **Hidden (synthetic) slots.** Every history-on-expression site
   (`(close - open)[1]`, `close[1][2]`, ...) owns one hidden, non-persistent
   series slot, named `%h0`, `%h1`, ... by the compiler. At runtime it is an

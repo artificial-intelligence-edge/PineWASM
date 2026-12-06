@@ -1714,10 +1714,16 @@ impl<'r> Analyzer<'r> {
         // type, so `l := line.new(...)` type-checks and a wrong-type value is a
         // clear `E0226`/`E0218` mismatch.
         let annotated_ty = annotation.map(|a| self.resolve_annotation(a));
-        self.in_var_initializer = is_var;
-        // A `var`/`varip` initializer runs on the first bar only, but the
-        // statement's pending statements run on every bar: keep its
-        // arguments inline (see `arg_order.rs`).
+        // A declaration nested in a `var` initializer (a helper's local)
+        // still runs only when that initializer does.
+        let outer_var_initializer = self.in_var_initializer;
+        self.in_var_initializer = outer_var_initializer || is_var || is_varip;
+        let hoisted_start = self.pending_stmts.len();
+        let outputs_before = self.initializer_outputs;
+        // Keep a `var`/`varip` initializer's arguments inline (see
+        // `arg_order.rs`). Its hoisted statements run under the initializer's
+        // run-once guard, or on every bar when it emits a plot handle. Inline
+        // arguments keep initializers that hoist nothing free of a guard.
         let value_hir = if is_var || is_varip {
             self.without_arg_order_captures(|this| {
                 this.analyze_expr_expecting(value, annotated_ty.as_ref())
@@ -1725,6 +1731,17 @@ impl<'r> Analyzer<'r> {
         } else {
             self.analyze_expr_expecting(value, annotated_ty.as_ref())
         };
+        self.in_var_initializer = outer_var_initializer;
+        // An initializer that contains a `plot`/`hline` handle call (`var p =
+        // plot(...)`, or one passed to a helper) stays unguarded as a whole,
+        // so the output and every statement the initializer hoists run on
+        // every bar.
+        if (is_var || is_varip)
+            && self.pending_stmts.len() > hoisted_start
+            && self.initializer_outputs == outputs_before
+        {
+            self.guard_hoisted_initializer(hoisted_start, is_varip, span);
+        }
         self.finish_assign(
             name,
             value,
@@ -1735,6 +1752,67 @@ impl<'r> Analyzer<'r> {
             annotation,
             span,
         )
+    }
+
+    /// Run the statements a `var`/`varip` initializer hoisted only when the
+    /// initializer itself runs. The hidden flag is persistent like the
+    /// declared variable (and `varip` like it), so it is carried forward,
+    /// snapshotted and restored exactly as the variable's own slot is.
+    fn guard_hoisted_initializer(&mut self, hoisted_start: usize, is_varip: bool, span: Span) {
+        let mut hoisted = self.pending_stmts.split_off(hoisted_start);
+        debug_assert!(
+            hoisted.iter().all(|s| !matches!(s, HirStmt::Plot { .. })),
+            "a plot-family output must not run under an initializer guard"
+        );
+        let flag = self.allocate_synthetic_slot(Type::Bool, span);
+        let flag_symbol = SymbolId(flag.0);
+        self.symbols[flag.0 as usize].persistent = true;
+        self.symbols[flag.0 as usize].varip = is_varip;
+        let constant = |value: bool| HirExpr {
+            kind: HirExprKind::ConstBool(value),
+            ty: Type::Bool,
+            qualifier: Qualifier::Const,
+            span,
+        };
+        // Close the guard only after the hoisted statements complete: one
+        // that leaves through `continue`/`break` of an enclosing loop has not
+        // reached the declaration, so the initializer must run again. The
+        // declaration follows the guard directly, so no jump separates the
+        // two stores.
+        hoisted.push(HirStmt::Assign {
+            symbol: flag_symbol,
+            value: constant(true),
+            init: false,
+            span,
+        });
+        self.pending_stmts.push(HirStmt::Assign {
+            symbol: flag_symbol,
+            value: constant(false),
+            init: true,
+            span,
+        });
+        self.pending_stmts.push(HirStmt::If {
+            cond: HirExpr {
+                kind: HirExprKind::Unary {
+                    op: UnOp::Not,
+                    operand: Box::new(HirExpr {
+                        kind: HirExprKind::ReadVar {
+                            symbol: flag_symbol,
+                            offset: 0,
+                        },
+                        ty: Type::Bool,
+                        qualifier: Qualifier::Series,
+                        span,
+                    }),
+                },
+                ty: Type::Bool,
+                qualifier: Qualifier::Series,
+                span,
+            },
+            then_branch: hoisted,
+            else_branch: Vec::new(),
+            span,
+        });
     }
 
     /// Declare the variable of an analyzed `analyze_assign` initializer.
@@ -1756,7 +1834,6 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> Option<HirStmt> {
         let rendering_value = self.rendering_inline.last(&value_hir);
-        self.in_var_initializer = false;
 
         // A declaration may shadow a built-in variable; declaring in the same
         // scope twice is an error.
