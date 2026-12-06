@@ -1069,9 +1069,15 @@ pub const TA_FORMULA_MAX_CONST: i64 = (1 << 53) - 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TaFormulaOp {
     /// Push the selected value of an integer input.
-    Input(u32),
+    Input(
+        /// Index of the input in the program's input list.
+        u32,
+    ),
     /// Push a constant.
-    Const(i64),
+    Const(
+        /// Constant value, within 2^53 - 1 in magnitude.
+        i64,
+    ),
     /// Negate the top value.
     Neg,
     /// Pop `rhs`, pop `lhs`, push `lhs + rhs`.

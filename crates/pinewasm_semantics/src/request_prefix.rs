@@ -333,7 +333,7 @@ fn conditional_result(stmt: &HirStmt, depth: usize) -> Option<(SymbolId, HirExpr
 impl Analyzer<'_> {
     fn prepare_htf_conditional_prefix(&mut self, body: &[HirStmt]) -> bool {
         // Admission checks run outside the request's own lowering.
-        debug_assert!(!self.request_external_lowering.get());
+        let () = debug_assert!(!self.request_external_lowering.get());
         // Preserve the existing immutable and bounded-loop paths. Only this
         // path reconstructs secondary-context conditional result slots.
         if !body.iter().any(|stmt| matches!(stmt, HirStmt::If { .. })) {
@@ -372,7 +372,7 @@ impl Analyzer<'_> {
     /// must not leave partially expanded meanings on symbols used elsewhere.
     pub(crate) fn prepare_htf_prefix(&mut self, body: &[HirStmt]) -> bool {
         // Admission checks run outside the request's own lowering.
-        debug_assert!(!self.request_external_lowering.get());
+        let () = debug_assert!(!self.request_external_lowering.get());
         // Retain all previously supported immutable helpers, including TA
         // origins with their own requested-context state slots.
         if body.iter().all(|stmt| {

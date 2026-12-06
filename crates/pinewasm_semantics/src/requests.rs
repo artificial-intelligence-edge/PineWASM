@@ -496,7 +496,7 @@ impl<'r> Analyzer<'r> {
         expression: &HirExpr,
     ) -> bool {
         // Admission checks run outside the request's own lowering.
-        debug_assert!(!self.request_external_lowering.get());
+        let () = debug_assert!(!self.request_external_lowering.get());
         if self.lower_htf_expr(expression, &mut 0, &mut 0).is_none() {
             return false;
         }
@@ -1160,7 +1160,7 @@ impl<'r> Analyzer<'r> {
     /// symbol, calculated TA lengths keep their defaults: the host series is
     /// selected by a fixed key before the run.
     fn lower_request_expression(&self, expr: &HirExpr, external: bool) -> Option<HtfExpr> {
-        debug_assert!(!self.request_external_lowering.get());
+        let () = debug_assert!(!self.request_external_lowering.get());
         self.request_external_lowering.set(external);
         let lowered = self.lower_htf_expr(expr, &mut 0, &mut 0);
         self.request_external_lowering.set(false);

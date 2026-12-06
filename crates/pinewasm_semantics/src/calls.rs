@@ -1607,7 +1607,7 @@ impl<'r> Analyzer<'r> {
                 _ => None,
             }
         });
-        debug_assert_eq!(
+        let () = debug_assert_eq!(
             at_defaults,
             Some(value),
             "a TA formula must agree with the compile-time fold at the input defaults"

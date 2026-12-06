@@ -219,7 +219,7 @@ pub(crate) fn drop_unused_formula_targets_with(
     program
         .ta_input_bindings
         .retain(|binding| !unused.contains(&binding.target));
-    debug_assert!(
+    let () = debug_assert!(
         formula_drop_kept_every_read(&before, program),
         "the unused TA formula drop removed a row whose target is still read"
     );

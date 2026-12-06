@@ -630,6 +630,8 @@ field SymInfo::ticker
 field SymInfo::tickerid
 field SymInfo::timezone
 field SymInfo::volumetype
+field TaFormulaOp::Const.0
+field TaFormulaOp::Input.0
 field TaInputBinding::input
 field TaInputBinding::negated
 field TaInputBinding::target
