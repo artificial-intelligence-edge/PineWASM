@@ -383,6 +383,7 @@ impl<'r> Analyzer<'r> {
             _ => unreachable!("plot and hline always emit a plot statement"),
         };
         self.pending_stmts.push(stmt);
+        self.initializer_outputs += 1;
         HirExpr {
             kind: HirExprKind::ConstInt(i64::from(index)),
             ty: if kind == BuiltinFunctionKind::Display(DisplayKind::Hline) {

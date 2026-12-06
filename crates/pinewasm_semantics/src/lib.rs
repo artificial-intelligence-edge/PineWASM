@@ -337,6 +337,10 @@ struct Analyzer<'r> {
     /// initializer executes only on the first bar, so a series-materializing
     /// construct inside it records a single bar of history (`W0004`).
     in_var_initializer: bool,
+    /// Number of plot-family outputs (`plot`/`hline` handles) emitted in value
+    /// position so far. A `var`/`varip` initializer that emits one keeps its
+    /// hoisted statements unguarded, so the output renders on every bar.
+    initializer_outputs: usize,
     /// Depth of enclosing loop bodies. `break`/`continue` are valid only when
     /// this is > 0 (`E0223` otherwise), and stateful `ta.*` calls / compound
     /// history materialization inside a loop body are a compile error
@@ -462,9 +466,10 @@ struct Analyzer<'r> {
     /// True only while analyzing an expression that is allowed to be a tuple:
     /// the RHS of a destructuring declaration or the trailing value of a
     /// user-function body. A tuple expression (`[a, b]`) anywhere else is
-    /// `E0225`. Set narrowly (around the tail expression only) and always
-    /// restored, so a tuple nested *inside* an operand — `plot([a, b] + 1)` —
-    /// still fails.
+    /// `E0225`. In such a position a call to a tuple-returning user function,
+    /// optionally parenthesized, forwards that function's tuple. Set narrowly
+    /// (around the tail expression only) and always restored, so a tuple
+    /// nested *inside* an operand — `plot([a, b] + 1)` — still fails.
     allow_tuple_expr: bool,
     /// Defer bare tuple-component `na` types until conditional siblings unify.
     defer_tuple_na: bool,
@@ -937,6 +942,7 @@ impl<'r> Analyzer<'r> {
             current_feed_symbols: HashMap::new(),
             current_chart_timeframes: HashSet::new(),
             in_var_initializer: false,
+            initializer_outputs: 0,
             loop_depth: 0,
             loop_counters: Vec::new(),
             pending_stmts: Vec::new(),

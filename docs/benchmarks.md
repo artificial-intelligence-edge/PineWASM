@@ -62,6 +62,9 @@ The periodic workload measured **16.3× end to end**. All 20,000 metric checks a
 
 PineTS's median elapsed time across the measured sweeps was 15.3 seconds.
 
+The samples and the measured PineWASM 21.1.0 build behind the figures in this section are
+not in this repository, so they cannot be checked here.
+
 ## Longer histories
 
 The window and periodic workloads also ran on 65,536 bars with the same first 30 parameter
@@ -71,6 +74,9 @@ repetition crossed PineWASM's 9,000-order retention window. The stored trade row
 gave different trade-derived metrics, so the periodic workload is excluded from
 the long-history ratios. The full run includes those trials and a separate
 check of the whole-run counts.
+
+The samples and the measured PineWASM 21.1.0 build behind the figures in this section are
+not in this repository, so they cannot be checked here.
 
 ## Generated-strategy replay
 
@@ -111,67 +117,51 @@ revision `20d6304`, which is not in this public repository, so only `verify` run
 without a checkout that contains it. Pass that checkout with
 `--pinewasm-source /path/to/PineWASM`.
 
-## Verify the ratios
+## Check the published figures
 
-The values below are the summed worker times in milliseconds in paired repetition
-order. The generated-strategy values are the per-strategy median times for the 22 matching
-strategies. Run this with Python 3.10 or newer to recompute the README figures.
+[`benchmarks/claims/speed-claims-v1.json`](../benchmarks/claims/speed-claims-v1.json) stores the
+cross-engine worker times in milliseconds, in paired repetition order, and the per-strategy
+median times for the 22 matching generated strategies. It declares every speed figure on this
+page and in the README, with how each one is derived and where it appears. From the repository
+root, run:
 
-~~~python
-from statistics import geometric_mean, median
+```sh
+cargo xtask benchmark-claims
+```
 
-totals = {
-    "momentum": {
-        "PineWASM": [1131.362, 1111.641, 1129.046, 1128.363, 1282.442],
-        "PineTS": [13978.883, 13503.522, 14213.470, 14363.574, 19290.293],
-        "PineForge": [8372.090, 9228.253, 8512.485, 8075.904, 12710.710],
-        "PyneCore": [20399.284, 20651.786, 20266.119, 20042.428, 33322.254],
-    },
-    "periodic": {
-        "PineWASM": [706.013, 704.261, 702.518, 721.509, 925.768],
-        "PineTS": [14034.211, 13037.691, 12918.505, 13384.395, 16623.211],
-        "PineForge": [12965.668, 10856.991, 10348.209, 10710.090, 14895.918],
-        "PyneCore": [17211.870, 16638.136, 16466.219, 17283.584, 17844.693],
-    },
-    "weighted": {
-        "PineWASM": [1164.658, 1136.220, 1151.644, 1120.393, 1391.174],
-        "PineTS": [16151.263, 13731.076, 14333.493, 19555.574, 15166.804],
-        "PineForge": [2152.731, 1934.367, 1966.071, 1940.612, 2200.109],
-        "PyneCore": [28253.148, 28502.574, 26614.115, 25620.319, 25713.215],
-    },
-    "window": {
-        "PineWASM": [929.689, 934.909, 920.766, 1233.783, 934.646],
-        "PineTS": [14019.332, 16990.125, 14373.967, 19448.728, 13735.436],
-        "PineForge": [4111.697, 4711.541, 4188.162, 7077.581, 4359.043],
-        "PyneCore": [18427.502, 23822.081, 17386.906, 26943.542, 16748.805],
-    },
-}
+`cargo xtask check` runs the same check. It recomputes the cross-engine ratios and geometric
+means, every cell of the cross-engine table, the generated-strategy figures, and the name of the
+workload with the largest ratios, and compares each with the printed text. Each figure outside the
+table must also appear in an anchored phrase from the claims file that names its baseline or
+meaning, so moving a figure to another baseline or rewording what it measures fails. Figures with
+no samples in this repository, the PineTS replay and the longer-history ratios, must sit in a
+section that says they cannot be checked here.
 
-for engine in ("PineTS", "PineForge", "PyneCore"):
-    ratios = {
-        workload: median(other / pine for other, pine in zip(row[engine], row["PineWASM"], strict=True))
-        for workload, row in totals.items()
-    }
-    peak = max(ratios, key=ratios.get)
-    print(f"{engine} peak {ratios[peak]:.1f}× on {peak}, geometric mean {geometric_mean(ratios.values()):.1f}×")
+The check scans only this page and the top-level README. In those two files, including code
+blocks and tables, it fails on an undeclared number written with one of these units: `×`,
+`&times;`, `x` or `X` directly after the number, `-fold`, "times faster", "times slower", "times
+quicker", "times as fast", "% faster", "% slower", "% quicker", `ns`, `µs`, `us`, `ms`, `sec`,
+`min`, `minutes`, `s`, `seconds`, and the long forms of the sub-second units. Comma-grouped
+numbers, emphasis between a number and its unit, and no-break spaces are recognized. It does not
+detect spelled-out numbers, other units, or a table column whose unit appears only in its header,
+other than the cross-engine table, which is compared in full. Plain counts, such as instruction
+counts or byte sizes, are not speed figures and are not flagged.
 
-# Generated-strategy medians in milliseconds (PineWASM, PineForge).
-corpus_medians = [
-    (26.0535, 769.5873), (34.6142, 147.3114),
-    (26.1055, 199.0165), (33.8686, 129.5621),
-    (45.7633, 793.7959), (38.0625, 376.2540),
-    (37.7684, 79.6939), (22.9011, 48.7788),
-    (26.2186, 155.1538), (24.1456, 142.5895),
-    (50.3258, 133.7021), (43.0193, 441.3195),
-    (24.6036, 110.3723), (45.1958, 626.5070),
-    (24.4111, 204.5764), (41.1716, 1018.3215),
-    (36.9130, 292.2727), (58.4787, 707.6209),
-    (47.8120, 363.7088), (22.8323, 109.4823),
-    (23.1470, 90.5617), (15.8166, 260.7473),
-]
-corpus_ratios = [forge / wasm for wasm, forge in corpus_medians]
-print(f"PineForge generated-strategy peak {max(corpus_ratios):.1f}×, geometric mean {geometric_mean(corpus_ratios):.1f}×")
-~~~
+The measured PineWASM 21.1.0 build is not in this repository. With full git history, the check
+fails if its revision ever appears here, so that the claims are revised; a shallow clone cannot
+show that, so this part needs full history. The offline verifier in the benchmark repository,
+`node bench.mjs verify` above, remains the path that needs no Rust toolchain.
+
+The check shows that the printed figures follow arithmetically from the stored samples. It cannot
+show that the samples match the original measurement. A pinned digest of the samples catches an
+accidental edit; it does not stop a deliberate edit that changes the samples, the digest, the
+claims, and the text together. Counts and host details, such as the number of trials, the load
+average, and the hardware description, are not checked.
+
+CI runs these checks through the xtask test suite. The claims file can also declare one committed
+subject-tier bundle; none is committed yet. CI clones without history, so for such a bundle the
+checks that need its recorded revision (ancestry, source hashes at that revision, the derived
+compiler version and the drift list) run only in a local checkout with full history.
 
 ## Local benchmark tooling
 

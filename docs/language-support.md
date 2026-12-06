@@ -1010,9 +1010,21 @@ makes the variable **persistent**:
   the value persists and is never re-initialized
   — the runtime tracks a per-slot "ever written" flag (see
   [`runtime.md`](runtime.md)).
+- The *whole* initializer runs only on first initialization: a called
+  helper's body, the branches of an `if` or `switch` expression, loops, a
+  chained method call's receiver and `timeframe.change(...)`'s hidden state
+  all run once, under a hidden guard with the same persistence as the
+  variable. An initializer that leaves through `continue` or `break` before
+  completing has not initialized the variable, so it runs again. Exception:
+  an initializer that contains a `plot`/`hline` handle call
+  (`var p = plot(close)`, `var h = hline(1.0)`, `var x = f(plot(close))`)
+  gets no guard: its output, its arguments and every statement it hoists
+  run on every bar, and only the variable's own store runs once.
 - A series-materializing construct inside an initializer
   (`var x = ta.sma(close, 2)`, `var d = (close - open)[1]`) executes only
   when the variable initializes, and the compiler warns `W0004` at the site.
+  This includes such constructs reached through a helper called from a
+  `var` or `varip` initializer.
   The variable retains that computed result unless reassigned; it is not
   necessarily `na` (see
   [History references](#history-references) and the diagnostics table).
@@ -1662,8 +1674,11 @@ no tuple type. Supported tuple producers include:
   `ta.supertrend`, or the three-argument `ta.vwap` band overload — see
   [the `ta` namespace](#tuple-returning-ta-functions)), or
 - a **user function whose body's last statement is a tuple expression**
-  (`... => [hi, lo]`), including an `if`/`switch` value tail;
-- an **`if` or `switch` value structure** whose local blocks return tuples;
+  (`... => [hi, lo]`) or a call to another tuple-returning user function,
+  optionally parenthesized (`outer(x) => inner(x)` forwards `inner`'s
+  tuple), including an `if`/`switch` value tail;
+- an **`if` or `switch` value structure** whose local blocks end in tuple
+  expressions or in calls to tuple-returning user functions;
 - a supported float/boolean tuple from **`request.security`** (see `runtime.md`).
 
 Rules:
@@ -1687,7 +1702,14 @@ Rules:
   Anywhere else — a bare `plot([a, b])`, a nested operand `[a, b] + 1`, a
   scalar declaration `x = [a, b]` — is **`E0225`**. A tuple-returning `ta.*`
   call used as a scalar value, and a tuple-bodied user function used as a scalar
-  value, are likewise `E0225`: they must be destructured.
+  value, are likewise `E0225`: they must be destructured. A forwarding function
+  used as a scalar (`plot(outer(close))`) names itself in that `E0225`. A
+  tuple-returning call is not forwarded from an argument, operand, tuple
+  element, ternary branch, non-final statement or the final statement of a
+  statement-level `if`, and a tuple-returning `ta.*` call is not forwarded as
+  a function tail; all of these stay `E0225`.
+- **Limit.** A tuple-returning method, or an imported library function, used
+  as a scalar value reports a type error (`E0205`) instead of `E0225`.
 - **Lowering (no runtime tuple).** A tuple `ta.*` call lowers to **one**
   multi-result `CALL_TA` that pushes its N results left to right, followed by
   one store per target (see [`ir.md`](ir.md)); a user tuple function's result is

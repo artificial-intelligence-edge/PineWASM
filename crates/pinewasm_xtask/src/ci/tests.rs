@@ -276,3 +276,29 @@ fn grouped_fixtures_do_not_build_products_or_run_unrelated_campaigns() {
     .unwrap();
     assert!(unknown.full);
 }
+
+/// The published-figure test runs only when CI selects `pinewasm_xtask` or
+/// goes full. A later `prose`, `fixture_prefixes` or `[fixture_groups]` entry
+/// that routes one of these files elsewhere would stop CI from checking the
+/// figures when only a document or the claims file changes.
+#[test]
+fn checked_files_force_full_ci_validation() {
+    let root = crate::command::repo_root().unwrap();
+    let inventory: Inventory =
+        toml::from_str(&fs::read_to_string(root.join(".github/ci/components.toml")).unwrap())
+            .unwrap();
+    let graph = Graph::read(&root).unwrap();
+    for path in [
+        "README.md",
+        "docs/benchmarks.md",
+        "benchmarks/claims/speed-claims-v1.json",
+        "benchmarks/results/subject-tiers-v1.json.gz",
+    ] {
+        let plan = select(&root, &graph, &inventory, &[path.to_owned()]).unwrap();
+        assert!(
+            plan.full || plan.packages.contains_key("pinewasm_xtask"),
+            "{path} no longer runs the pinewasm_xtask tests: {:?}",
+            plan.reasons
+        );
+    }
+}
