@@ -30,7 +30,9 @@
 //! `"Invalid JSON: "` as required by the host contract.
 
 use crate::arena_bounds::{allocation_bounds, relocation_delta};
+use crate::security_lanes::{engine_cells, lane_in, security_lane_plan, SecurityLanes};
 use core::ptr;
+use pinewasm_ta::{Decl, Engine, Lanes, Layout, State as TaState, TaFunc};
 
 // ---------------------------------------------------------------------------
 // CSAW header mirror.
@@ -125,6 +127,9 @@ pub(crate) struct State {
     /// Error slot: length of the live message in `err_buf`, 0 = none.
     err_len: u32,
     err_buf: [u8; ERR_CAP],
+    /// TA engine states of the `request.security` lane being filled,
+    /// re-initialized by every fill.
+    security_ta: [TaState; EXPR_MAX_TA_SLOTS],
 }
 
 static mut STATE: State = State {
@@ -157,6 +162,7 @@ static mut STATE: State = State {
     free_heads: [0; FREE_CLASSES],
     err_len: 0,
     err_buf: [0; ERR_CAP],
+    security_ta: [TaState::Invalid; EXPR_MAX_TA_SLOTS],
 };
 
 /// Borrow the runtime's singleton state.
@@ -2020,15 +2026,26 @@ const SECURITY_LOOKAHEAD_ON: u8 = 2;
 /// The timeframe is the selected option of a finite string input.
 const SECURITY_FROM_INPUT: u8 = 4;
 
-/// A kind-4 payload's header word: the option count and the expression's
-/// ta slot count.
-fn security_header(entry: &KeyEntry<'_>) -> Result<(usize, u32), SecurityError> {
-    let word = entry.key.get(..8).ok_or(SecurityError::Malformed)?;
+/// A kind-4 payload's header word, four LE u16s.
+struct SecurityHeader {
+    options: usize,
+    ta_slots: u32,
+    engine_lanes: u32,
+    history_slots: u32,
+}
+
+/// Decode a kind-4 payload's header word.
+fn security_header(key: &[u8]) -> Result<SecurityHeader, SecurityError> {
+    let word = key.get(..8).ok_or(SecurityError::Malformed)?;
     let mut it = word.iter().copied();
-    let mut next = || u16::from(it.next().unwrap_or(0));
-    let options = next() | (next() << 8);
-    let ta_slots = next() | (next() << 8);
-    Ok((usize::from(options), u32::from(ta_slots)))
+    let mut next = || u32::from(it.next().unwrap_or(0));
+    let mut field = || next() | (next() << 8);
+    Ok(SecurityHeader {
+        options: field() as usize,
+        ta_slots: field(),
+        engine_lanes: field(),
+        history_slots: field(),
+    })
 }
 
 /// The timeframe of one `request.security` lane for this evaluation, in
@@ -2125,9 +2142,30 @@ mod expr_op {
 const EXPR_TA_EMA: u8 = 0;
 const EXPR_TA_SMA: u8 = 1;
 const EXPR_TA_CHANGE: u8 = 2;
+const EXPR_TA_RSI: u8 = 3;
+const EXPR_TA_WMA: u8 = 4;
+const EXPR_TA_HMA: u8 = 5;
+const EXPR_TA_VWMA: u8 = 6;
+const EXPR_TA_ATR: u8 = 7;
 /// Bounds the emitter enforces; the evaluator's fixed state is sized by them.
 const EXPR_MAX_TA_SLOTS: usize = 16;
 const EXPR_MAX_STACK: usize = 32;
+/// A lane cell and an engine cell are both one `f64`.
+const _: () = assert!(core::mem::size_of::<f64>() == 8);
+
+/// The engine function behind a `ta.*` code and the engine lanes the
+/// emitter reserves for it, or `None` for a function with its own
+/// evaluator. [`BucketLanes`] serves only what these functions read.
+fn expr_engine_func(code: u8) -> Option<(TaFunc, u32)> {
+    match code {
+        EXPR_TA_RSI => Some((TaFunc::Rsi, 0)),
+        EXPR_TA_WMA => Some((TaFunc::Wma, 1)),
+        EXPR_TA_HMA => Some((TaFunc::Hma, 2)),
+        EXPR_TA_VWMA => Some((TaFunc::Vwma, 2)),
+        EXPR_TA_ATR => Some((TaFunc::Atr, 0)),
+        _ => None,
+    }
+}
 
 /// The secondary context's EMA: seeded with the mean of the first `length`
 /// values, then smoothed.
@@ -2162,23 +2200,35 @@ fn expr_instr(code: &[u8], pos: usize) -> Option<ExprInstr> {
 }
 
 /// A `ta.*` length, from the instruction or from its `input.int` cell, or
-/// `None` outside 1..=100000 (an invalid length).
+/// `None` outside 1..=100000 (2..=100000 for `ta.hma`), an invalid length.
 fn expr_ta_length(instr: &ExprInstr) -> Option<u32> {
     let length = if instr.op == expr_op::TA_INPUT {
         load_i64(INPUT_TABLE_BASE + instr.c * 8)
     } else {
         i64::from(instr.c)
     };
-    (1..=100_000).contains(&length).then_some(length as u32)
+    let min = if instr.a == EXPR_TA_HMA { 2 } else { 1 };
+    (min..=100_000).contains(&length).then_some(length as u32)
 }
 
-/// Validate an expression program's lengths and total its work:
+/// Validate an expression program against its header and total its work:
 /// `(nodes, per_bucket)`, where binding the
 /// expression's inputs costs one unit per node once per request, and each
 /// bucket costs one unit per node plus a `ta.*` node's length.
-fn expr_work(code: &[u8]) -> Result<(u64, u64), SecurityError> {
+///
+/// Every slot must lie inside the header's counts, every `ta.*` code must be
+/// known, and the engine lanes the program's functions need must equal the
+/// header's; otherwise the table is malformed.
+fn expr_work(code: &[u8], header: &SecurityHeader) -> Result<(u64, u64), SecurityError> {
+    let malformed = SecurityError::Malformed;
+    if header.ta_slots as usize > EXPR_MAX_TA_SLOTS
+        || header.engine_lanes as usize > 2 * EXPR_MAX_TA_SLOTS
+    {
+        return Err(malformed);
+    }
     let mut nodes = 0u64;
     let mut work = 0u64;
+    let mut engine_lanes = 0u32;
     let mut pos = 0usize;
     while pos < code.len() {
         let instr = expr_instr(code, pos).ok_or(SecurityError::Malformed)?;
@@ -2187,7 +2237,14 @@ fn expr_work(code: &[u8]) -> Result<(u64, u64), SecurityError> {
         work = work.saturating_add(1);
         match instr.op {
             expr_op::CONST => pos += 8,
+            expr_op::HISTORY if instr.b >= header.history_slots => return Err(malformed),
             expr_op::TA | expr_op::TA_INPUT => {
+                if instr.b >= header.ta_slots || instr.a > EXPR_TA_ATR {
+                    return Err(malformed);
+                }
+                if let Some((_, lanes)) = expr_engine_func(instr.a) {
+                    engine_lanes = engine_lanes.saturating_add(lanes);
+                }
                 let length = expr_ta_length(&instr)
                     .ok_or(SecurityError::Status(status::SECURITY_LENGTH_OUT_OF_RANGE))?;
                 work = work.saturating_add(u64::from(length));
@@ -2195,23 +2252,130 @@ fn expr_work(code: &[u8]) -> Result<(u64, u64), SecurityError> {
             _ => {}
         }
     }
+    if engine_lanes != header.engine_lanes {
+        return Err(malformed);
+    }
     Ok((nodes, work))
+}
+
+/// The engine declarations of an expression program over `fill` buckets,
+/// one per engine-function ta slot, and the slots that are `na` on every
+/// bucket. A windowed function longer than the number of buckets never
+/// fills its window, so its slot keeps the default (stateless) declaration
+/// and needs no cells. Lengths were validated by [`expr_work`].
+fn security_engine_decls(
+    code: &[u8],
+    fill: u32,
+    decls: &mut [Decl; EXPR_MAX_TA_SLOTS],
+) -> Result<u32, SecurityError> {
+    let malformed = || SecurityError::Malformed;
+    let mut always_na = 0u32;
+    let mut pos = 0usize;
+    while pos < code.len() {
+        let instr = expr_instr(code, pos).ok_or_else(malformed)?;
+        pos += 8;
+        match instr.op {
+            expr_op::CONST => pos += 8,
+            expr_op::TA | expr_op::TA_INPUT => {
+                let Some((func, lanes)) = expr_engine_func(instr.a) else {
+                    continue;
+                };
+                let length = expr_ta_length(&instr).ok_or_else(malformed)?;
+                let decl = decls.get_mut(instr.b as usize).ok_or_else(malformed)?;
+                if lanes > 0 && length > fill {
+                    always_na |= 1 << instr.b;
+                } else {
+                    *decl = Decl::new(func, &[i64::from(length)]).ok_or_else(malformed)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(always_na)
+}
+
+/// Bind the TA engine for one fill over `cells`, refusing a layout the
+/// cells cannot hold. `states` is re-initialized.
+fn bind_security_engine<'a>(
+    decls: &'a [Decl],
+    states: &'a mut [TaState],
+    cells: &'a mut [f64],
+) -> Result<Engine<'a>, SecurityError> {
+    let layout = Layout::plan(decls);
+    if layout.scratch != 0 || layout.cells as usize > cells.len() || states.len() != decls.len() {
+        return Err(SecurityError::Malformed);
+    }
+    Ok(Engine::init(decls, states, cells, &mut []))
+}
+
+/// The TA engine's market data in the secondary context: the current
+/// bucket's aggregated bar and the previous bucket's close. Every other
+/// read, including `open` and `time_ms`, is `na`. That is all the engine
+/// functions of [`expr_engine_func`] read; another function must extend
+/// this before it joins them.
+struct BucketLanes {
+    bucket: u32,
+    bar: HtfBar,
+    prev_close: f64,
+}
+
+impl BucketLanes {
+    fn current(&self, bar: u32, value: f64) -> f64 {
+        if bar == self.bucket {
+            value
+        } else {
+            f64::NAN
+        }
+    }
+}
+
+impl Lanes for BucketLanes {
+    fn open(&self, _: u32) -> f64 {
+        f64::NAN
+    }
+    fn high(&self, bar: u32) -> f64 {
+        self.current(bar, self.bar.high)
+    }
+    fn low(&self, bar: u32) -> f64 {
+        self.current(bar, self.bar.low)
+    }
+    fn close(&self, bar: u32) -> f64 {
+        if self.bucket.checked_sub(1) == Some(bar) {
+            self.prev_close
+        } else {
+            self.current(bar, self.bar.close)
+        }
+    }
+    fn volume(&self, bar: u32) -> f64 {
+        self.current(bar, self.bar.volume)
+    }
+    fn time_ms(&self, _: u32) -> i64 {
+        0
+    }
+}
+
+/// The per-request state [`eval_security_expr`] carries across buckets.
+struct ExprState<'a> {
+    emas: [ExprEma; EXPR_MAX_TA_SLOTS],
+    engine: Engine<'a>,
+    /// Bit `t` set: engine slot `t` is `na` on every bucket.
+    always_na: u32,
+    /// The previous bucket's close, `na` before the first.
+    prev_close: f64,
 }
 
 /// Evaluate a compound expression over one higher-timeframe bucket.
 ///
 /// `bucket` is the bucket's ordinal, which indexes the per-bucket histories:
-/// ta slot `t` keeps its source history in scratch lane `scratch + t`, and
-/// history slot `h` keeps its values in lane `scratch + ta_slots + h`, one
+/// ta slot `t` keeps its source history in lane `t` of `lanes.ta`, and
+/// history slot `h` keeps its values in lane `h` of `lanes.history`, one
 /// cell per bucket. `NaN` is the secondary context's `na`.
-#[allow(clippy::too_many_arguments)]
 fn eval_security_expr(
     code: &[u8],
     bar: &HtfBar,
     bucket: u32,
-    scratch: u32,
-    ta_slots: u32,
-    emas: &mut [ExprEma; EXPR_MAX_TA_SLOTS],
+    lanes: &SecurityLanes,
+    state: &mut ExprState<'_>,
     lane_addr: &impl Fn(u32, u32) -> u32,
 ) -> Result<f64, SecurityError> {
     let malformed = || SecurityError::Malformed;
@@ -2243,7 +2407,7 @@ fn eval_security_expr(
             expr_op::HISTORY => {
                 depth = depth.checked_sub(1).ok_or_else(malformed)?;
                 let current = stack.get(depth).copied().unwrap_or(f64::NAN);
-                let lane = scratch + ta_slots + instr.b;
+                let lane = lane_in(lanes.history, instr.b).ok_or_else(malformed)?;
                 store_f64(lane_addr(lane, bucket), current);
                 match bucket.checked_sub(instr.c) {
                     Some(index) => load_f64(lane_addr(lane, index)),
@@ -2256,10 +2420,30 @@ fn eval_security_expr(
                 // `expr_work` validated every length before the first bucket.
                 let length = expr_ta_length(&instr).ok_or_else(malformed)?;
                 if instr.a == EXPR_TA_EMA {
-                    let ema = emas.get_mut(instr.b as usize).ok_or_else(malformed)?;
+                    let ema = state.emas.get_mut(instr.b as usize).ok_or_else(malformed)?;
                     expr_ema(ema, source, length)
+                } else if expr_engine_func(instr.a).is_some() {
+                    if state.always_na & (1 << (instr.b & 31)) != 0 {
+                        f64::NAN
+                    } else {
+                        let market = BucketLanes {
+                            bucket,
+                            bar: *bar,
+                            prev_close: state.prev_close,
+                        };
+                        state
+                            .engine
+                            .advance(instr.b, [source, f64::NAN, f64::NAN], &market, bucket)
+                            .map_or(f64::NAN, |out| {
+                                if out.value.is_finite() {
+                                    out.value
+                                } else {
+                                    f64::NAN
+                                }
+                            })
+                    }
                 } else {
-                    let lane = scratch + instr.b;
+                    let lane = lane_in(lanes.ta, instr.b).ok_or_else(malformed)?;
                     store_f64(lane_addr(lane, bucket), source);
                     expr_window(instr.a, lane, bucket, length, lane_addr)
                 }
@@ -2401,7 +2585,8 @@ fn fill_security_lane(
     if source > security_source::TIME_OPEN {
         return Err(SecurityError::Malformed);
     }
-    let (options, ta_slots) = security_header(entry)?;
+    let header = security_header(entry.key)?;
+    let options = header.options;
     if flags & SECURITY_FROM_INPUT == 0 && options != 0 {
         return Err(SecurityError::Malformed);
     }
@@ -2413,8 +2598,10 @@ fn fill_security_lane(
     // resample; for a compound one, the expression's work plus two per bar,
     // and one unit per node for binding its inputs.
     let (once, per_bar) = if source == security_source::EXPR {
-        let (nodes, work) = expr_work(code)?;
+        let (nodes, work) = expr_work(code, &header)?;
         (nodes, work.saturating_add(2))
+    } else if header.ta_slots | header.engine_lanes | header.history_slots != 0 {
+        return Err(SecurityError::Malformed);
     } else {
         (0, 1)
     };
@@ -2433,7 +2620,16 @@ fn fill_security_lane(
     } else {
         exchange.grouping(htf_seconds)?.saturating_mul(1000)
     };
-    let out = BUILTIN_LANE_COUNT + entry.index;
+    let out = BUILTIN_LANE_COUNT
+        .checked_add(entry.index)
+        .ok_or(SecurityError::Malformed)?;
+    let lanes = security_lane_plan(
+        out,
+        header.ta_slots,
+        header.history_slots,
+        header.engine_lanes,
+    )
+    .ok_or(SecurityError::Malformed)?;
     let time_at = |bar: u32| load_f64(lane_addr(LANE_TIME, bar)) as i64;
 
     let gaps_on = flags & SECURITY_GAPS_ON != 0;
@@ -2451,12 +2647,54 @@ fn fill_security_lane(
         }
     };
 
-    let mut emas = [ExprEma {
-        sum: 0.0,
-        value: 0.0,
-        count: 0,
-        seeded: false,
-    }; EXPR_MAX_TA_SLOTS];
+    // The TA engine of a compound expression: its declarations, its states
+    // in the singleton, and its cells in the request's engine lanes.
+    let mut decls = [Decl::default(); EXPR_MAX_TA_SLOTS];
+    let always_na = if source == security_source::EXPR {
+        security_engine_decls(code, bars, &mut decls)?
+    } else {
+        0
+    };
+    let slots = header.ta_slots as usize;
+    let decls = decls.get(..slots).ok_or(SecurityError::Malformed)?;
+    let cells: &mut [f64] = match engine_cells(bars, load_u32(OFF_BARS), header.engine_lanes) {
+        Some(len) => {
+            let base = lane_addr(lanes.engine.0, 0);
+            if base == 0 || base % 8 != 0 {
+                return Err(SecurityError::Malformed);
+            }
+            // SAFETY: `security_lane_plan` placed the engine range after this
+            // request's output, ta and history lanes, and the emitter reserved
+            // all of them for this request alone (`SecuritySpec::lanes`).
+            // `engine_cells` bounds `len` by `engine_lanes * capacity`, the
+            // engine range's cells inside the builtin region `prepare` sized,
+            // and `base` is non-null and 8-aligned. The bucket loop below
+            // touches only the input lanes and this request's other lanes
+            // through `load_f64`/`store_f64`, so the slice is not aliased.
+            unsafe { core::slice::from_raw_parts_mut(base as *mut f64, len as usize) }
+        }
+        None if header.engine_lanes == 0 => &mut [],
+        None => return Err(SecurityError::Malformed),
+    };
+    // SAFETY: the borrow ends with this synchronous fill, which makes no
+    // other `state()` access, and no caller holds a state reference across
+    // it.
+    let st = unsafe { state() };
+    let states = st
+        .security_ta
+        .get_mut(..slots)
+        .ok_or(SecurityError::Malformed)?;
+    let mut expr_state = ExprState {
+        emas: [ExprEma {
+            sum: 0.0,
+            value: 0.0,
+            count: 0,
+            seeded: false,
+        }; EXPR_MAX_TA_SLOTS],
+        engine: bind_security_engine(decls, states, cells)?,
+        always_na,
+        prev_close: f64::NAN,
+    };
     let mut previous = f64::NAN;
     let mut bucket = 0u32;
     let mut start = 0u32;
@@ -2478,7 +2716,9 @@ fn fill_security_lane(
             htf.volume += load_f64(lane_addr(LANE_VOLUME, end));
         }
         let value = if source == security_source::EXPR {
-            eval_security_expr(code, &htf, bucket, out + 1, ta_slots, &mut emas, lane_addr)?
+            let value = eval_security_expr(code, &htf, bucket, &lanes, &mut expr_state, lane_addr)?;
+            expr_state.prev_close = htf.close;
+            value
         } else if source == security_source::TIME_OPEN {
             // Integer milliseconds stored as f64, exact below 2^53.
             load_f64(lane_addr(LANE_TIME, start))
@@ -2497,7 +2737,7 @@ fn fill_security_lane(
             // bar with lookahead on, its last with lookahead off.
             let appears = if lookahead_on { bar == start } else { closes };
             store_f64(
-                lane_addr(out, bar),
+                lane_addr(lanes.out, bar),
                 if gaps_on && !appears {
                     f64::NAN
                 } else {
@@ -3226,5 +3466,245 @@ mod tests {
             out.pos, 8,
             "refused memory growth must not advance the cursor"
         );
+    }
+
+    /// One expression-program word: `op`, `a`, `b` (LE u16), `c` (LE u32).
+    fn word(op: u8, a: u8, b: u16, c: u32) -> [u8; 8] {
+        let mut w = [op, a, 0, 0, 0, 0, 0, 0];
+        w[2..4].copy_from_slice(&b.to_le_bytes());
+        w[4..8].copy_from_slice(&c.to_le_bytes());
+        w
+    }
+
+    fn header(ta_slots: u32, engine_lanes: u32, history_slots: u32) -> SecurityHeader {
+        SecurityHeader {
+            options: 0,
+            ta_slots,
+            engine_lanes,
+            history_slots,
+        }
+    }
+
+    const ENGINE_CODES: [(u8, TaFunc, u32); 5] = [
+        (EXPR_TA_RSI, TaFunc::Rsi, 0),
+        (EXPR_TA_WMA, TaFunc::Wma, 1),
+        (EXPR_TA_HMA, TaFunc::Hma, 2),
+        (EXPR_TA_VWMA, TaFunc::Vwma, 2),
+        (EXPR_TA_ATR, TaFunc::Atr, 0),
+    ];
+
+    #[test]
+    fn the_payload_header_decodes_four_counts() {
+        let got = security_header(&[2, 0, 3, 0, 4, 0, 5, 1, 9, 9])
+            .ok()
+            .expect("decodes");
+        assert_eq!(
+            (
+                got.options,
+                got.ta_slots,
+                got.engine_lanes,
+                got.history_slots
+            ),
+            (2, 3, 4, 0x105)
+        );
+        assert!(matches!(
+            security_header(&[0; 7]),
+            Err(SecurityError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn exactly_five_functions_run_on_the_engine() {
+        // `BucketLanes` serves only what these five read; a new engine
+        // function must revisit it before joining this list.
+        let mut found = Vec::new();
+        for code in 0..=u8::MAX {
+            if let Some((func, lanes)) = expr_engine_func(code) {
+                found.push((code, func, lanes));
+            }
+        }
+        assert_eq!(found, ENGINE_CODES);
+    }
+
+    #[test]
+    fn the_engine_footprint_fits_the_reserved_lanes_at_every_length() {
+        // The always-na rule binds a windowed slot only when its length is
+        // at most the number of buckets, so `lanes * length` cells suffice.
+        let step = if cfg!(miri) { 997 } else { 1 };
+        for (_, func, lanes) in ENGINE_CODES {
+            let min = if func == TaFunc::Hma { 2 } else { 1 };
+            let lengths = (min..=100_000i64).step_by(step).chain(
+                [1, 2, 3, 99_999, 100_000]
+                    .into_iter()
+                    .filter(|len| *len >= min),
+            );
+            for length in lengths {
+                let decl = Decl::new(func, &[length]).expect("one param");
+                let layout = Layout::plan(&[decl]);
+                assert_eq!(layout.scratch, 0, "{func:?} {length}");
+                assert!(
+                    u64::from(layout.cells) <= u64::from(lanes) * length as u64,
+                    "{func:?} {length}: {} cells",
+                    layout.cells
+                );
+            }
+        }
+        let cells = Layout {
+            states: 0,
+            cells: 7,
+            scratch: 0,
+        };
+        assert_eq!(cells.region_bytes(), 56);
+    }
+
+    #[test]
+    fn the_engine_binds_over_exactly_its_cells() {
+        for (_, func, lanes) in ENGINE_CODES {
+            for length in [2i64, 5, 17] {
+                for fill in [length as u32, length as u32 + 3] {
+                    let decls = [Decl::new(func, &[length]).unwrap()];
+                    let need = Layout::plan(&decls).cells as usize;
+                    let mut states = [TaState::Invalid];
+                    let mut cells = std::vec![f64::NAN; (lanes * fill) as usize];
+                    let mut engine = bind_security_engine(&decls, &mut states, &mut cells)
+                        .ok()
+                        .expect("binds");
+                    // The tightly bound engine matches one with room to spare.
+                    let mut wide_states = [TaState::Invalid];
+                    let mut wide = std::vec![f64::NAN; 4 * fill as usize + 64];
+                    let mut reference = Engine::init(&decls, &mut wide_states, &mut wide, &mut []);
+                    let mut prev_close = f64::NAN;
+                    for bucket in 0..fill {
+                        let x = f64::from(bucket % 7) + 0.25 * f64::from(bucket);
+                        let market = BucketLanes {
+                            bucket,
+                            bar: HtfBar {
+                                open: x,
+                                high: x + 2.0,
+                                low: x - 1.0,
+                                close: x + 0.5,
+                                volume: 10.0 + f64::from(bucket % 3),
+                            },
+                            prev_close,
+                        };
+                        let got = engine.advance(0, [x, f64::NAN, f64::NAN], &market, bucket);
+                        let want = reference.advance(0, [x, f64::NAN, f64::NAN], &market, bucket);
+                        assert_eq!(
+                            got.map(|o| o.value.to_bits()),
+                            want.map(|o| o.value.to_bits()),
+                            "{func:?} {length} {fill} {bucket}"
+                        );
+                        prev_close = market.bar.close;
+                    }
+                    if need > 0 {
+                        let mut states = [TaState::Invalid];
+                        let mut short = std::vec![f64::NAN; need - 1];
+                        assert!(matches!(
+                            bind_security_engine(&decls, &mut states, &mut short),
+                            Err(SecurityError::Malformed)
+                        ));
+                    } else {
+                        let mut states = [TaState::Invalid];
+                        assert!(bind_security_engine(&decls, &mut states, &mut []).is_ok());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bucket_lanes_read_only_the_current_bucket_and_the_previous_close() {
+        let bar = HtfBar {
+            open: 1.0,
+            high: 4.0,
+            low: 0.5,
+            close: 2.0,
+            volume: 9.0,
+        };
+        let first = BucketLanes {
+            bucket: 0,
+            bar,
+            prev_close: 7.0,
+        };
+        assert!(first.close(u32::MAX).is_nan());
+        assert_eq!(first.close(0), 2.0);
+        let later = BucketLanes {
+            bucket: 5,
+            bar,
+            prev_close: 7.0,
+        };
+        assert_eq!(later.close(4), 7.0);
+        assert_eq!(
+            (later.high(5), later.low(5), later.volume(5)),
+            (4.0, 0.5, 9.0)
+        );
+        for other in [0, 3, 4, 6, u32::MAX] {
+            assert!(later.high(other).is_nan() && later.low(other).is_nan());
+            assert!(later.volume(other).is_nan());
+        }
+        assert!(later.close(3).is_nan() && later.close(6).is_nan());
+        assert!(later.open(5).is_nan());
+        assert_eq!(later.time_ms(5), 0);
+    }
+
+    #[test]
+    fn engine_declarations_skip_windows_longer_than_the_buckets() {
+        let mut code = Vec::new();
+        code.extend_from_slice(&word(expr_op::SOURCE, 3, 0, 0));
+        code.extend_from_slice(&word(expr_op::TA, EXPR_TA_WMA, 0, 10));
+        code.extend_from_slice(&word(expr_op::SOURCE, 3, 0, 0));
+        code.extend_from_slice(&word(expr_op::TA, EXPR_TA_RSI, 1, 10));
+        code.extend_from_slice(&word(expr_op::SOURCE, 3, 0, 0));
+        code.extend_from_slice(&word(expr_op::TA, EXPR_TA_SMA, 2, 10));
+        for (fill, always_na) in [(9, 0b001), (10, 0), (11, 0)] {
+            let mut decls = [Decl::default(); EXPR_MAX_TA_SLOTS];
+            let got = security_engine_decls(&code, fill, &mut decls)
+                .ok()
+                .expect("decls");
+            assert_eq!(got, always_na, "fill {fill}");
+            let wma = Decl::new(TaFunc::Wma, &[10]).unwrap();
+            let expected = if always_na == 0 { wma } else { Decl::default() };
+            assert_eq!(decls[0], expected, "fill {fill}");
+            assert_eq!(decls[1], Decl::new(TaFunc::Rsi, &[10]).unwrap());
+            assert_eq!(decls[2], Decl::default(), "SMA has its own evaluator");
+        }
+    }
+
+    #[test]
+    fn programs_that_disagree_with_their_header_are_malformed() {
+        let ta = |a: u8, b: u16| {
+            let mut code = Vec::new();
+            code.extend_from_slice(&word(expr_op::SOURCE, 3, 0, 0));
+            code.extend_from_slice(&word(expr_op::TA, a, b, 4));
+            code
+        };
+        let history = {
+            let mut code = Vec::new();
+            code.extend_from_slice(&word(expr_op::SOURCE, 3, 0, 0));
+            code.extend_from_slice(&word(expr_op::HISTORY, 0, 1, 2));
+            code
+        };
+        let ok = |code: &[u8], h: SecurityHeader| expr_work(code, &h).is_ok();
+        let malformed = |code: &[u8], h: SecurityHeader| {
+            matches!(expr_work(code, &h), Err(SecurityError::Malformed))
+        };
+        assert!(ok(&ta(EXPR_TA_HMA, 0), header(1, 2, 0)));
+        assert!(malformed(&ta(EXPR_TA_HMA, 0), header(1, 1, 0)));
+        assert!(malformed(&ta(EXPR_TA_HMA, 0), header(1, 3, 0)));
+        assert!(malformed(&ta(EXPR_TA_HMA, 1), header(1, 2, 0)));
+        assert!(ok(&ta(EXPR_TA_RSI, 0), header(1, 0, 0)));
+        assert!(malformed(&ta(EXPR_TA_ATR + 1, 0), header(1, 0, 0)));
+        assert!(malformed(&ta(EXPR_TA_EMA, 16), header(17, 0, 0)));
+        assert!(malformed(&ta(EXPR_TA_EMA, 0), header(1, 33, 0)));
+        assert!(ok(&history, header(0, 0, 2)));
+        assert!(malformed(&history, header(0, 0, 1)));
+        // A literal `ta.hma` length of 1 is an invalid length, not malformed.
+        let mut hma1 = Vec::new();
+        hma1.extend_from_slice(&word(expr_op::SOURCE, 3, 0, 0));
+        hma1.extend_from_slice(&word(expr_op::TA, EXPR_TA_HMA, 0, 1));
+        assert!(matches!(
+            expr_work(&hma1, &header(1, 2, 0)),
+            Err(SecurityError::Status(status::SECURITY_LENGTH_OUT_OF_RANGE))
+        ));
     }
 }

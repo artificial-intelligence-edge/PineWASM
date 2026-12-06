@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `fda1c0a8ddf4e35ccc429a799f40cb48aa4ff4149e2efd483d8ec82b37984bf6` |
-| `pinewasm_aot_runtime_broker.wasm` | `21d9255b27e7a0465dcfb2f5bb5f373d592d28e3c6246d9b54766f9b4f94d66e` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `dcab43c28407260867ec4014997ae2abb2914c233e8fb8a6319fa1c4da933429` |
+| `pinewasm_aot_runtime_broker.wasm` | `682f7e8fe0c704e9b9034b73e1d2f307620fc7d430e2ac99e88911cbc34036ab` |
 | `pinewasm_aot_runtime_ta.wasm` | `ad7042309d0bce20783c7aacfc5eafd89ec351bec3a5f2a58db5cd616b62efc6` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -1056,14 +1056,24 @@ default.
 
 A compound expression (`request.security(sym, tf, ta.ema(close, 20))`) is
 encoded as a postfix program in the entry's payload, which is counted in
-8-byte words. The runtime evaluates it once per bucket with its own state: an
-EMA smoother per ta slot, and one scratch lane per ta slot and per history
-slot holding that slot's value per bucket. It mirrors the interpreter's
-`eval_htf` node for node for `ta.ema`, `ta.sma`, `ta.change`, history reads,
-arithmetic and comparisons, including `na` propagation, a non-finite result
-reading as `na`, and input-bound lengths read from the input table. An
-`input.source` inside the expression reads its declared default, as everywhere
-in standalone WebAssembly.
+8-byte words. The payload's header word holds four little-endian u16 counts:
+the timeframe options, the ta slots, the engine lanes and the history slots.
+The runtime evaluates the program once per bucket with its own state: an EMA
+smoother per ta slot, and one scratch lane per ta slot and per history slot
+holding that slot's value per bucket. `ta.rsi`, `ta.wma`, `ta.hma`, `ta.vwma`
+and `ta.atr` run on the shared TA engine the interpreter uses, re-initialized
+on every evaluation, over the current bucket's aggregated bar and the previous
+bucket's close; its cells live in engine lanes after the history lanes (one
+for `ta.wma`, two each for `ta.hma` and `ta.vwma`, none for `ta.rsi` and
+`ta.atr`). A windowed function longer than the number of buckets is `na`
+throughout without binding any cells. Every request lane index is computed
+with checked arithmetic, and a payload whose counts disagree with its program
+is refused as a malformed key table. The evaluator mirrors the interpreter's
+`eval_htf` node for node for these functions, `ta.ema`, `ta.sma`,
+`ta.change`, history reads, arithmetic and comparisons, including `na`
+propagation, a non-finite result reading as `na`, and input-bound lengths read
+from the input table. An `input.source` inside the expression reads its
+declared default, as everywhere in standalone WebAssembly.
 
 A request carries the chart's own bars and none of the other feeds or clocks
 the interpreter's host can supply, which leaves these documented differences
