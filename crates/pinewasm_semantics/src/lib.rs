@@ -338,6 +338,10 @@ struct Analyzer<'r> {
     /// initializer executes only on the first bar, so a series-materializing
     /// construct inside it records a single bar of history (`W0004`).
     in_var_initializer: bool,
+    /// Number of plot-family outputs (`plot`/`hline` handles) emitted in value
+    /// position so far. A `var`/`varip` initializer that emits one keeps its
+    /// hoisted statements unguarded, so the output renders on every bar.
+    initializer_outputs: usize,
     /// Depth of enclosing loop bodies. `break`/`continue` are valid only when
     /// this is > 0 (`E0223` otherwise), and stateful `ta.*` calls / compound
     /// history materialization inside a loop body are a compile error
@@ -939,6 +943,7 @@ impl<'r> Analyzer<'r> {
             current_feed_symbols: HashMap::new(),
             current_chart_timeframes: HashSet::new(),
             in_var_initializer: false,
+            initializer_outputs: 0,
             loop_depth: 0,
             loop_counters: Vec::new(),
             pending_stmts: Vec::new(),
