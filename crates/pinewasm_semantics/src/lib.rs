@@ -467,9 +467,10 @@ struct Analyzer<'r> {
     /// True only while analyzing an expression that is allowed to be a tuple:
     /// the RHS of a destructuring declaration or the trailing value of a
     /// user-function body. A tuple expression (`[a, b]`) anywhere else is
-    /// `E0225`. Set narrowly (around the tail expression only) and always
-    /// restored, so a tuple nested *inside* an operand — `plot([a, b] + 1)` —
-    /// still fails.
+    /// `E0225`. In such a position a call to a tuple-returning user function,
+    /// optionally parenthesized, forwards that function's tuple. Set narrowly
+    /// (around the tail expression only) and always restored, so a tuple
+    /// nested *inside* an operand — `plot([a, b] + 1)` — still fails.
     allow_tuple_expr: bool,
     /// Defer bare tuple-component `na` types until conditional siblings unify.
     defer_tuple_na: bool,
