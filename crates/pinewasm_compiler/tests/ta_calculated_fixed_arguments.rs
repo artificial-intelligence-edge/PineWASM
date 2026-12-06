@@ -300,20 +300,16 @@ fn calculated_values_keep_their_range_and_sign_checks() {
             &["leftbars", "must be at least 0, found -5"],
         ),
         (
-            "m = 1.0\n[b, u, l] = ta.bb(close, 20, -(m * 2))\nplot(u)",
-            &["mult", "must be greater than zero, found -2"],
+            "g = 3.0\nplot(ta.alma(close, 9, 0.85, -(g * 2)))",
+            &["sigma", "must be greater than zero, found -6"],
         ),
         (
-            "m = 1.0\n[b, u, l] = ta.bb(close, 20, m - 1.0)\nplot(u)",
-            &["mult", "must be greater than zero"],
+            "g = 3.0\nplot(ta.alma(close, 9, 0.85, g - 3.0))",
+            &["sigma", "must be greater than zero"],
         ),
         (
             "a = 0.2\nplot(ta.sar(a - 0.2, 0.02, 0.2))",
             &["start", "must be greater than zero"],
-        ),
-        (
-            "f = 2.5\n[st, d] = ta.supertrend(f * 0, 10)\nplot(st)",
-            &["factor", "must be greater than zero"],
         ),
         (
             "[b, u, l] = ta.bb(close, 20, close * 0 + 2)\nplot(u)",
@@ -339,6 +335,31 @@ fn calculated_values_keep_their_range_and_sign_checks() {
             "must be a number literal or unchanged numeric input",
         ],
     );
+}
+
+/// `ta.bb` and `ta.kc` multipliers and the `ta.supertrend` factor accept any
+/// finite number, so a negated calculation is checked by its value: the sign
+/// is applied exactly once.
+#[test]
+fn negated_calculations_keep_their_sign() {
+    assert_pairs_equal(
+        &script(
+            "m = 1.0\nf = 2.5\n\
+             [b1, u1, l1] = ta.bb(close, 20, -(m * 2))\n[b2, u2, l2] = ta.bb(close, 20, -2.0)\n\
+             plot(u1)\nplot(u2)\n\
+             [b3, u3, l3] = ta.bb(close, 20, m - 1.0)\n[b4, u4, l4] = ta.bb(close, 20, 0.0)\n\
+             plot(u3)\nplot(u4)\n\
+             [st1, d1] = ta.supertrend(f * 0 + 1, 10)\n[st2, d2] = ta.supertrend(1.0, 10)\n\
+             plot(st1)\nplot(st2)",
+        ),
+        None,
+    );
+    let negated = run(
+        &script("m = 1.0\n[b1, u1, l1] = ta.bb(close, 20, -(m * 2))\n[b2, u2, l2] = ta.bb(close, 20, 2.0)\nplot(u1)\nplot(u2)"),
+        None,
+    );
+    assert!(negated.diagnostics.is_empty(), "{:?}", negated.diagnostics);
+    assert_ne!(negated.plots[0].values, negated.plots[1].values);
 }
 
 const EFFECTS: &str = "var values = array.from(1, 2, 3)\n\
@@ -583,14 +604,15 @@ fn reassignment_before_the_call_clears_a_folded_value() {
     );
 }
 
-/// A persistent source written after the call cannot be proved fixed.
+/// A persistent source written after the call cannot be proved fixed. Passed
+/// to a `simple` parameter, the written `var` is series (`E0206`).
 fn assert_not_fixed(main: &str) {
     let compiled = compile(main, None);
     assert!(!compiled.success, "{main}");
     assert!(
         errors(&compiled.diagnostics)
             .iter()
-            .any(|e| matches!(e.code.as_deref(), Some("E0219" | "E0252"))),
+            .any(|e| matches!(e.code.as_deref(), Some("E0206" | "E0219" | "E0252"))),
         "{main}\n{:?}",
         compiled.diagnostics
     );
@@ -738,6 +760,11 @@ fn folded_values_match_the_run_time_range_of_ints() {
     for (body, param) in [
         ("plot(ta.alma(close, 9, math.round(1e300), 6))", "offset"),
         ("plot(ta.alma(close, 9, int(1e19), 6))", "offset"),
+        // An exact int quotient stays an int, so the subtraction overflows.
+        (
+            "plot(ta.alma(close, 9, 9223372036854775807 - 20 / (2 - 7), 6))",
+            "offset",
+        ),
         (
             "[b, u, l] = ta.bb(close, 20, math.round(7 / 2) * 4611686018427387904)\nplot(u)",
             "mult",
@@ -794,14 +821,14 @@ mod fold_matches_run_time {
             }
         }
 
-        /// Whether the analyzer types the tree `int`. `/` is treated as
-        /// float here: its quotient keeps a fraction.
+        /// Whether the analyzer types the tree `int`. `int / int` is typed
+        /// int although its quotient may keep a fraction; a length reads its
+        /// whole part.
         fn is_int(&self) -> bool {
             match self {
                 Tree::Int(_) => true,
                 Tree::Float(_) => false,
                 Tree::Neg(inner) => inner.is_int(),
-                Tree::Binary("/", _, _) => false,
                 Tree::Binary(_, lhs, rhs) => lhs.is_int() && rhs.is_int(),
                 Tree::Call("int" | "math.floor" | "math.ceil" | "math.round", _) => true,
                 Tree::Call("float" | "math.sqrt", _) => false,
@@ -934,4 +961,29 @@ mod fold_matches_run_time {
             }
         }
     }
+}
+
+/// A calculated `ta.wma` length that reads no input keeps the fixed engine
+/// call, through a library too, so it never needs a run-time length.
+#[test]
+fn library_hull_keeps_fixed_wma_calls() {
+    let compiled = compile_with_libraries(
+        &importer("plot(c.hull(close, 20))"),
+        &libraries(Some(
+            "export hull(series float src, simple int len) =>\n    \
+             ta.wma(2 * ta.wma(src, len / 2) - ta.wma(src, len), math.round(math.sqrt(len)))\n",
+        )),
+        CompileOptions {
+            emit_hir: true,
+            ..CompileOptions::default()
+        },
+    );
+    assert!(
+        compiled.diagnostics.is_empty(),
+        "{:?}",
+        compiled.diagnostics
+    );
+    let hir = compiled.hir_debug.expect("the HIR dump");
+    assert_eq!(hir.matches("CallTaState ta.wma").count(), 3, "{hir}");
+    assert!(!hir.contains("TaCallDynamic"), "{hir}");
 }

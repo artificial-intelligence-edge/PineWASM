@@ -14173,3 +14173,52 @@ fn timeframe_change_with_a_const_timeframe_compiles_as_the_literal() {
         }
     }
 }
+
+/// Calculated compile-time `ta.*` arguments fold to fixed engine parameters,
+/// so a script with a calculated `ta.wma` length or ALMA offset compiles to
+/// native code and both back ends agree with the interpreter.
+#[test]
+fn calculated_fixed_ta_arguments_run_natively() {
+    let data = synthetic_data(64);
+    for source in [
+        // A calculated length.
+        "indicator(\"calculated wma length\")\nn = 20\nplot(ta.wma(close, n / 2))\n",
+        // Calculated ALMA offset and sigma.
+        "indicator(\"calculated alma\")\nplot(ta.alma(close, 9, 1.7 / 2, 2 * 3))\n",
+        // The Hull moving average.
+        "indicator(\"hull\")\n\
+         hull(series float src, simple int len) =>\n    \
+         ta.wma(2 * ta.wma(src, len / 2) - ta.wma(src, len), math.round(math.sqrt(len)))\n\
+         n = 20\nplot(hull(close, n))\n",
+    ] {
+        let program = compile_csil(source);
+        compile_program(&program)
+            .unwrap_or_else(|e| panic!("{source}: must compile natively: {e:?}"));
+        differential_with(source, &data, source);
+    }
+}
+
+/// A fractional calculated length reads its whole part, and rounding folds
+/// to the value both back ends compute for the same expression at run time.
+#[test]
+fn fractional_calculated_lengths_match_run_time_rounding() {
+    let source = "indicator(\"fractional calculated length\")\nn = 7\n\
+                  plot(ta.wma(close, n / 2))\n\
+                  plot(ta.wma(close, math.round(n / 2)))\n\
+                  plot(ta.wma(close, math.floor(n / 2)))\n\
+                  plot(n / 2)\nplot(math.round(n / 2))\nplot(int(n / 2))\n\
+                  plot(ta.wma(close, 3))\nplot(ta.wma(close, 4))\n";
+    let data = synthetic_data(32);
+    compile_program(&compile_csil(source)).expect("a fractional calculated length runs natively");
+    let outcome = differential_with_outcome(source, &data, "fractional calculated length");
+    let plot = |i: usize| &outcome.plots[i].values;
+    assert_eq!(plot(0), plot(6), "n / 2 reads length 3");
+    assert_eq!(plot(1), plot(7), "math.round(n / 2) is length 4");
+    assert_eq!(plot(2), plot(6), "math.floor(n / 2) is length 3");
+    for value in plot(4) {
+        assert!(
+            matches!(value, Value::Float(v) if *v == 4.0) || matches!(value, Value::Int(4)),
+            "{value:?}"
+        );
+    }
+}
