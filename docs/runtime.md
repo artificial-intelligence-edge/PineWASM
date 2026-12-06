@@ -1733,7 +1733,12 @@ selector.
   independent smoothing state on the resampled bars; history such as
   `ta.ema(close, 2)[1]` reads the previous requested bar. Same-feed compounds
   resolve `input.source` and `input.int` length overrides once per run before
-  resampling. Cross-script plot selections cannot be resampled and return an
+  resampling, including lengths calculated from int inputs (`n * 2`,
+  `a + b`, an alias or helper parameter) and the length of `ta.atr` (a
+  negated input, `ta.atr(-n)`, keeps the default, with `W0010`). A
+  request for another symbol reads a host series chosen by a fixed selector,
+  so a calculated length there keeps the value the defaults give and the
+  compiler reports `W0010`. Cross-script plot selections cannot be resampled and return an
   explicit runtime `Unsupported` error.
 - **Trailing parameters.** `ignore_invalid_symbol` is type-checked as a
   boolean; a missing host series already evaluates to `na`. Because this

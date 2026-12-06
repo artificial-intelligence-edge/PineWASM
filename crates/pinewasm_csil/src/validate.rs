@@ -3365,9 +3365,9 @@ fn count_htf_ta_nodes(expr: &pinewasm_hir::HtfExpr) -> u32 {
         HtfExpr::Binary { lhs, rhs, .. } => {
             count_htf_ta_nodes(lhs).saturating_add(count_htf_ta_nodes(rhs))
         }
-        HtfExpr::Ta { source, .. } | HtfExpr::TaInput { source, .. } => {
-            count_htf_ta_nodes(source).saturating_add(1)
-        }
+        HtfExpr::Ta { source, .. }
+        | HtfExpr::TaInput { source, .. }
+        | HtfExpr::TaFormula { source, .. } => count_htf_ta_nodes(source).saturating_add(1),
     }
 }
 
@@ -3402,9 +3402,9 @@ fn count_htf_history_nodes(expr: &pinewasm_hir::HtfExpr) -> u32 {
         HtfExpr::Binary { lhs, rhs, .. } => {
             count_htf_history_nodes(lhs).saturating_add(count_htf_history_nodes(rhs))
         }
-        HtfExpr::Ta { source, .. } | HtfExpr::TaInput { source, .. } => {
-            count_htf_history_nodes(source)
-        }
+        HtfExpr::Ta { source, .. }
+        | HtfExpr::TaInput { source, .. }
+        | HtfExpr::TaFormula { source, .. } => count_htf_history_nodes(source),
     }
 }
 
@@ -3579,16 +3579,7 @@ fn validate_htf_expr(
             default_length,
             source,
         } => {
-            if !matches!(
-                func,
-                pinewasm_hir::TaFunc::Sma
-                    | pinewasm_hir::TaFunc::Change
-                    | pinewasm_hir::TaFunc::Ema
-                    | pinewasm_hir::TaFunc::Hma
-                    | pinewasm_hir::TaFunc::Vwma
-                    | pinewasm_hir::TaFunc::Rsi
-                    | pinewasm_hir::TaFunc::Wma
-            ) {
+            if !htf_input_length_func(*func) {
                 return Err(
                     "request.security secondary-context input length has unsupported TA function"
                         .into(),
@@ -3625,7 +3616,8 @@ fn validate_htf_expr(
                         | pinewasm_hir::TaFunc::Hma
                         | pinewasm_hir::TaFunc::Vwma
                         | pinewasm_hir::TaFunc::Rsi
-                        | pinewasm_hir::TaFunc::Wma,
+                        | pinewasm_hir::TaFunc::Wma
+                        | pinewasm_hir::TaFunc::Atr,
                     pinewasm_hir::TaInputTarget::State { param: 0, .. }
                 )
             ) {
@@ -3634,6 +3626,348 @@ fn validate_htf_expr(
                 );
             }
             validate_htf_expr(source, ta_node_count, history_node_count, inputs)
+        }
+        HtfExpr::TaFormula {
+            func,
+            ta_slot,
+            binding_target,
+            ops,
+            default_length,
+            source,
+        } => {
+            if !htf_input_length_func(*func) {
+                return Err(
+                    "request.security secondary-context calculated length has unsupported TA function"
+                        .into(),
+                );
+            }
+            if !(1..=MAX_WINDOW_LENGTH).contains(default_length)
+                || (*func == pinewasm_hir::TaFunc::Hma && *default_length < 2)
+                || *ta_slot >= ta_node_count
+            {
+                return Err(
+                    "request.security secondary-context calculated TA slot or length is invalid"
+                        .into(),
+                );
+            }
+            if let Some(detail) = ta_formula_problem(ops, inputs) {
+                return Err(format!(
+                    "request.security secondary-context calculated length {detail}"
+                ));
+            }
+            if ta_formula_default(ops, inputs) != Some(i64::from(*default_length)) {
+                return Err(
+                    "request.security secondary-context calculated length does not match its default"
+                        .into(),
+                );
+            }
+            let target_matches = match binding_target {
+                None => *func == pinewasm_hir::TaFunc::Ema,
+                Some(target) => matches!(
+                    (func, target),
+                    (
+                        pinewasm_hir::TaFunc::Sma,
+                        pinewasm_hir::TaInputTarget::Sma { .. }
+                    ) | (
+                        pinewasm_hir::TaFunc::Change,
+                        pinewasm_hir::TaInputTarget::Change { .. }
+                    ) | (
+                        pinewasm_hir::TaFunc::Ema
+                            | pinewasm_hir::TaFunc::Hma
+                            | pinewasm_hir::TaFunc::Vwma
+                            | pinewasm_hir::TaFunc::Rsi
+                            | pinewasm_hir::TaFunc::Wma
+                            | pinewasm_hir::TaFunc::Atr,
+                        pinewasm_hir::TaInputTarget::State { param: 0, .. }
+                    )
+                ),
+            };
+            if !target_matches {
+                return Err(
+                    "request.security secondary-context TA binding target is invalid".into(),
+                );
+            }
+            validate_htf_expr(source, ta_node_count, history_node_count, inputs)
+        }
+    }
+}
+
+/// TA functions whose secondary-context length may come from inputs.
+fn htf_input_length_func(func: pinewasm_hir::TaFunc) -> bool {
+    matches!(
+        func,
+        pinewasm_hir::TaFunc::Sma
+            | pinewasm_hir::TaFunc::Change
+            | pinewasm_hir::TaFunc::Ema
+            | pinewasm_hir::TaFunc::Hma
+            | pinewasm_hir::TaFunc::Vwma
+            | pinewasm_hir::TaFunc::Rsi
+            | pinewasm_hir::TaFunc::Wma
+            | pinewasm_hir::TaFunc::Atr
+    )
+}
+
+/// Why a TA formula is invalid for these input declarations: its shape, or
+/// an input that is missing or not an integer input with an integer default.
+fn ta_formula_problem(
+    ops: &[pinewasm_hir::TaFormulaOp],
+    inputs: &[pinewasm_hir::InputDecl],
+) -> Option<String> {
+    if let Some(shape) = pinewasm_hir::ta_formula_shape_error(ops) {
+        return Some(shape.to_string());
+    }
+    for op in ops {
+        if let pinewasm_hir::TaFormulaOp::Input(input) = op {
+            let valid = inputs.get(*input as usize).is_some_and(|decl| {
+                decl.kind == InputKind::Int && matches!(decl.defval, InputValue::Int(_))
+            });
+            if !valid {
+                return Some(format!("reads input {input}, which is not an int input"));
+            }
+        }
+    }
+    None
+}
+
+/// A TA formula evaluated at the declared input defaults.
+pub(crate) fn ta_formula_default(
+    ops: &[pinewasm_hir::TaFormulaOp],
+    inputs: &[pinewasm_hir::InputDecl],
+) -> Option<i64> {
+    pinewasm_hir::eval_ta_formula(ops, |input| match inputs.get(input as usize)?.defval {
+        InputValue::Int(value) => Some(value),
+        _ => None,
+    })
+}
+
+/// The value a binding's target must carry at the input defaults: the
+/// formula row's value for a calculated parameter, inside the target's
+/// bounds, and otherwise the bound input's default ([`ta_binding_default`]).
+fn expected_binding_default(
+    program: &CsilProgram,
+    binding: &pinewasm_hir::TaInputBinding,
+) -> Option<i64> {
+    match program
+        .ta_input_formulas
+        .iter()
+        .find(|formula| formula.target == binding.target)
+    {
+        Some(formula) => {
+            let value = ta_formula_default(&formula.ops, &program.inputs)?;
+            let (min, max) = program.ta_input_bounds(binding)?;
+            (min <= value && value <= max).then_some(value)
+        }
+        None => ta_binding_default(&program.ta_states, &program.inputs, binding),
+    }
+}
+
+/// Every [`pinewasm_hir::HtfExpr::TaFormula`] in the secondary-context trees,
+/// in code order.
+fn secondary_formulas(
+    program: &CsilProgram,
+) -> Vec<(
+    Option<pinewasm_hir::TaInputTarget>,
+    Vec<pinewasm_hir::TaFormulaOp>,
+)> {
+    use pinewasm_hir::HtfExpr;
+    type Formulas = Vec<(
+        Option<pinewasm_hir::TaInputTarget>,
+        Vec<pinewasm_hir::TaFormulaOp>,
+    )>;
+    fn collect(expr: &HtfExpr, out: &mut Formulas) {
+        match expr {
+            HtfExpr::TaFormula {
+                binding_target,
+                ops,
+                source,
+                ..
+            } => {
+                out.push((*binding_target, ops.clone()));
+                collect(source, out);
+            }
+            HtfExpr::TaInput { source, .. }
+            | HtfExpr::Ta { source, .. }
+            | HtfExpr::History { source, .. }
+            | HtfExpr::HistoryInput { source, .. }
+            | HtfExpr::HistoryRealtime { source, .. }
+            | HtfExpr::Neg(source)
+            | HtfExpr::BoolResult(source) => collect(source, out),
+            HtfExpr::Binary { lhs, rhs, .. } => {
+                collect(lhs, out);
+                collect(rhs, out);
+            }
+            HtfExpr::EnumSelect {
+                when_equal,
+                otherwise,
+                ..
+            } => {
+                collect(when_equal, out);
+                if let Some(otherwise) = otherwise {
+                    collect(otherwise, out);
+                }
+            }
+            HtfExpr::Const(_)
+            | HtfExpr::Source(_)
+            | HtfExpr::InputSource { .. }
+            | HtfExpr::BarstateIslast
+            | HtfExpr::BarstateIsRealtime => {}
+        }
+    }
+    let mut out = Vec::new();
+    for function in &program.functions {
+        for instr in &function.code {
+            if let CsilInstr::ReadSecurityExpr { expr, .. } = instr {
+                collect(expr, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Every [`pinewasm_hir::HtfExpr::TaInput`] target in the secondary-context
+/// trees.
+fn collect_input_targets(program: &CsilProgram) -> Vec<pinewasm_hir::TaInputTarget> {
+    use pinewasm_hir::HtfExpr;
+    fn collect(expr: &HtfExpr, out: &mut Vec<pinewasm_hir::TaInputTarget>) {
+        match expr {
+            HtfExpr::TaInput {
+                binding_target,
+                source,
+                ..
+            } => {
+                out.push(*binding_target);
+                collect(source, out);
+            }
+            HtfExpr::TaFormula { source, .. }
+            | HtfExpr::Ta { source, .. }
+            | HtfExpr::History { source, .. }
+            | HtfExpr::HistoryInput { source, .. }
+            | HtfExpr::HistoryRealtime { source, .. }
+            | HtfExpr::Neg(source)
+            | HtfExpr::BoolResult(source) => collect(source, out),
+            HtfExpr::Binary { lhs, rhs, .. } => {
+                collect(lhs, out);
+                collect(rhs, out);
+            }
+            HtfExpr::EnumSelect {
+                when_equal,
+                otherwise,
+                ..
+            } => {
+                collect(when_equal, out);
+                if let Some(otherwise) = otherwise {
+                    collect(otherwise, out);
+                }
+            }
+            HtfExpr::Const(_)
+            | HtfExpr::Source(_)
+            | HtfExpr::InputSource { .. }
+            | HtfExpr::BarstateIslast
+            | HtfExpr::BarstateIsRealtime => {}
+        }
+    }
+    let mut out = Vec::new();
+    for function in &program.functions {
+        for instr in &function.code {
+            if let CsilInstr::ReadSecurityExpr { expr, .. } = instr {
+                collect(expr, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Formula-specific rules for calculated TA parameters. A formula row must
+/// be well formed, read only int inputs, belong to exactly one undenied
+/// binding whose input is the formula's first input, target an integer
+/// rule, and appear at most once per target. Inline request formulas must
+/// equal their table row, a `TaInput` must not read only the first input of
+/// a formula target, a `State` formula target needs a user, and a program
+/// declares runtime ABI 3 exactly when it has a formula.
+fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
+    let bad = |errors: &mut Vec<ValidationError>, detail: String| {
+        errors.push(ValidationError::Header(format!(
+            "invalid TA input formula: {detail}"
+        )));
+    };
+    let inline = secondary_formulas(program);
+    let uses_formula = !program.ta_input_formulas.is_empty() || !inline.is_empty();
+    let abi = program.header.runtime_abi_version;
+    if uses_formula && abi != crate::TA_INPUT_FORMULA_ABI_VERSION {
+        bad(errors, "requires runtime ABI 3".into());
+    }
+    if !uses_formula && abi == crate::TA_INPUT_FORMULA_ABI_VERSION {
+        errors.push(ValidationError::Header(
+            "runtime ABI 3 requires a TA input formula".into(),
+        ));
+    }
+    let mut targets = std::collections::HashSet::new();
+    for formula in &program.ta_input_formulas {
+        if !targets.insert(formula.target) {
+            bad(errors, "duplicate target".into());
+        }
+        if let Some(detail) = ta_formula_problem(&formula.ops, &program.inputs) {
+            bad(errors, detail);
+            continue;
+        }
+        let first = pinewasm_hir::ta_formula_first_input(&formula.ops);
+        let mut bindings = program
+            .ta_input_bindings
+            .iter()
+            .filter(|binding| binding.target == formula.target);
+        let binding = bindings.next();
+        if bindings.next().is_some()
+            || !binding.is_some_and(|binding| Some(binding.input) == first && !binding.negated)
+        {
+            bad(
+                errors,
+                "target needs exactly one binding to the formula's first input".into(),
+            );
+            continue;
+        }
+        let binding = binding.expect("checked above");
+        if program.ta_input_bounds(binding).is_none() {
+            bad(errors, "target is not an integer TA parameter".into());
+            continue;
+        }
+        if let pinewasm_hir::TaInputTarget::State { state, .. } = formula.target {
+            let chart_user = program.functions.iter().any(|function| {
+                function.code.iter().any(|instr| {
+                    crate::history_binding_walk::ta_target_read(instr)
+                        .is_some_and(|read| read.reads(formula.target))
+                })
+            });
+            let request_user = inline
+                .iter()
+                .any(|(target, _)| *target == Some(formula.target));
+            if !chart_user && !request_user {
+                bad(
+                    errors,
+                    format!("formula target has no user (state {state})"),
+                );
+            }
+        }
+    }
+    for (target, ops) in &inline {
+        if let Some(target) = target {
+            let row = program
+                .ta_input_formulas
+                .iter()
+                .find(|formula| formula.target == *target);
+            if !row.is_some_and(|row| row.ops == *ops) {
+                bad(
+                    errors,
+                    "secondary-context formula differs from its table row".into(),
+                );
+            }
+        }
+    }
+    for target in collect_input_targets(program) {
+        if targets.contains(&target) {
+            bad(
+                errors,
+                "secondary-context input length reads only one input of a calculated length".into(),
+            );
         }
     }
 }
@@ -3695,6 +4029,25 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
                         entry.2 = usize::MAX;
                     } else {
                         entry.2 = entry.2.saturating_add(1);
+                    }
+                    collect_secondary(source, out);
+                }
+                HtfExpr::TaFormula {
+                    binding_target,
+                    ops,
+                    default_length,
+                    source,
+                    ..
+                } => {
+                    if let (Some(target), Some(input)) =
+                        (binding_target, pinewasm_hir::ta_formula_first_input(ops))
+                    {
+                        let entry = out.entry(*target).or_insert((input, *default_length, 0));
+                        if entry.0 != input || entry.1 != *default_length {
+                            entry.2 = usize::MAX;
+                        } else {
+                            entry.2 = entry.2.saturating_add(1);
+                        }
                     }
                     collect_secondary(source, out);
                 }
@@ -3797,10 +4150,14 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
                 "invalid TA input binding: {detail}"
             )));
         };
-        if ![crate::TA_INPUT_ABI_VERSION, crate::INDEXED_SCAN_ABI_VERSION]
-            .contains(&program.header.runtime_abi_version)
+        if ![
+            crate::TA_INPUT_ABI_VERSION,
+            crate::INDEXED_SCAN_ABI_VERSION,
+            crate::TA_INPUT_FORMULA_ABI_VERSION,
+        ]
+        .contains(&program.header.runtime_abi_version)
         {
-            bad(errors, "requires runtime ABI 1");
+            bad(errors, "requires runtime ABI 1 or later");
         }
         if !targets.insert(binding.target) {
             bad(errors, "duplicate target");
@@ -3829,7 +4186,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
         let default = if float_rule {
             program.resolve_ta_input(binding, None)
         } else {
-            ta_binding_default(&program.ta_states, &program.inputs, binding)
+            expected_binding_default(program, binding)
         };
         let Some(default) = default else {
             bad(errors, "invalid TA parameter or default");
@@ -3867,6 +4224,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
 }
 fn validate_ta_input_bindings(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
     binding_state::run(&BindingContext { program }, errors);
+    validate_ta_input_formulas(program, errors);
 }
 
 #[cfg(test)]
@@ -3891,6 +4249,25 @@ fn ta_input_bindings_slice_check(program: &CsilProgram, errors: &mut Vec<Validat
                     entry.2 = usize::MAX;
                 } else {
                     entry.2 = entry.2.saturating_add(1);
+                }
+                collect_secondary(source, out);
+            }
+            HtfExpr::TaFormula {
+                binding_target,
+                ops,
+                default_length,
+                source,
+                ..
+            } => {
+                if let (Some(target), Some(input)) =
+                    (binding_target, pinewasm_hir::ta_formula_first_input(ops))
+                {
+                    let entry = out.entry(*target).or_insert((input, *default_length, 0));
+                    if entry.0 != input || entry.1 != *default_length {
+                        entry.2 = usize::MAX;
+                    } else {
+                        entry.2 = entry.2.saturating_add(1);
+                    }
                 }
                 collect_secondary(source, out);
             }
@@ -3967,10 +4344,14 @@ fn ta_input_bindings_slice_check(program: &CsilProgram, errors: &mut Vec<Validat
                 "invalid TA input binding: {detail}"
             )));
         };
-        if ![crate::TA_INPUT_ABI_VERSION, crate::INDEXED_SCAN_ABI_VERSION]
-            .contains(&program.header.runtime_abi_version)
+        if ![
+            crate::TA_INPUT_ABI_VERSION,
+            crate::INDEXED_SCAN_ABI_VERSION,
+            crate::TA_INPUT_FORMULA_ABI_VERSION,
+        ]
+        .contains(&program.header.runtime_abi_version)
         {
-            bad(errors, "requires runtime ABI 1");
+            bad(errors, "requires runtime ABI 1 or later");
         }
         if !targets.insert(binding.target) {
             bad(errors, "duplicate target");
@@ -3999,7 +4380,7 @@ fn ta_input_bindings_slice_check(program: &CsilProgram, errors: &mut Vec<Validat
         let default = if float_rule {
             program.resolve_ta_input(binding, None)
         } else {
-            ta_binding_default(&program.ta_states, &program.inputs, binding)
+            expected_binding_default(program, binding)
         };
         let Some(default) = default else {
             bad(errors, "invalid TA parameter or default");
@@ -4034,6 +4415,7 @@ fn ta_input_bindings_slice_check(program: &CsilProgram, errors: &mut Vec<Validat
             );
         }
     }
+    validate_ta_input_formulas(program, errors);
 }
 
 /// Tests of the validator glue made generic for Aeneas
@@ -4317,12 +4699,41 @@ mod binding_state_diff_tests {
             "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(ta.ema(close, n))",
             "//@version=6\nindicator(\"bindings\")\nn = input.float(0.02)\nplot(ta.sar(n, 0.02, 0.2))",
             "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(request.security(syminfo.tickerid, \"D\", ta.sma(close, n)))",
+            "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(ta.sma(close, n + 1))",
+            "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(ta.rsi(close, n * 2))",
+            "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(request.security(syminfo.tickerid, \"D\", ta.sma(close, n * 2)))",
         ] {
         let base = compile(source);
         assert!(!base.ta_input_bindings.is_empty());
-        for mode in 0..12 {
+        for mode in 0..16 {
             let mut p = base.clone();
             match mode {
+                12 => {
+                    for formula in &mut p.ta_input_formulas {
+                        formula.ops[1] = pinewasm_hir::TaFormulaOp::Const(4);
+                    }
+                }
+                13 => p.ta_input_formulas.clear(),
+                14 | 15 => {
+                    for f in &mut p.functions { for row in &mut f.code {
+                        if let CsilInstr::ReadSecurityExpr { expr, .. } = row {
+                            if let pinewasm_hir::HtfExpr::TaFormula { func, ta_slot, binding_target: Some(target), ops, default_length, source } = expr {
+                                if mode == 14 {
+                                    ops[1] = pinewasm_hir::TaFormulaOp::Const(3);
+                                } else {
+                                    *expr = pinewasm_hir::HtfExpr::TaInput {
+                                        func: *func,
+                                        ta_slot: *ta_slot,
+                                        input: 0,
+                                        binding_target: *target,
+                                        default_length: *default_length,
+                                        source: source.clone(),
+                                    };
+                                }
+                            }
+                        }
+                    }}
+                }
                 1 => p.header.runtime_abi_version = 0,
                 2 => {
                     p.ta_input_bindings.push(p.ta_input_bindings[0]);

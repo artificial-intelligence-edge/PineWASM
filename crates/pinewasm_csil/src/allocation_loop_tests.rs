@@ -24,6 +24,14 @@ fn original(code: &Vec<CsilInstr>) -> Option<usize> {
                     bytes = bytes.checked_add(std::mem::size_of::<HtfExpr>())?;
                     pending.push(source);
                 }
+                HtfExpr::TaFormula { ops, source, .. } => {
+                    bytes = bytes
+                        .checked_add(std::mem::size_of::<HtfExpr>())?
+                        .checked_add(
+                            ops.capacity() * std::mem::size_of::<pinewasm_hir::TaFormulaOp>(),
+                        )?;
+                    pending.push(source);
+                }
                 HtfExpr::EnumSelect {
                     when_equal,
                     otherwise,

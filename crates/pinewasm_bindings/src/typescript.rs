@@ -468,7 +468,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number };
 }
 
 export type DisplayKind =
@@ -746,6 +746,16 @@ export interface TaInputBinding {
   readonly input: number;
   readonly negated: boolean;
   readonly target: TaInputTarget;
+}
+
+/**
+ * An integer TA parameter calculated from integer inputs. `ops` is postfix:
+ * `{ Input: i }` pushes input `i`, `{ Const: c }` pushes `c`, `"Neg"` negates
+ * the top value and `"Add"`, `"Sub"`, `"Mul"`, `"Rem"` combine the top two.
+ */
+export interface TaInputFormula {
+  readonly target: TaInputTarget;
+  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: number } | string>;
 }
 
 export interface StyleColorPaletteEntry {

@@ -436,3 +436,42 @@ fn strategy_rollbacks_reuse_cache_memory_allowance() {
         assert_eq!(a.strategy, b.strategy);
     }
 }
+
+#[test]
+fn a_distance_scan_and_a_calculated_length_run_together_under_abi_3() {
+    let source = format!("{SOURCE}plot(ta.sma(close, k + 1), \"Formula\")\n");
+    let program = compiled(&source);
+    assert!(has_scan(&program));
+    assert_eq!(program.ta_input_formulas.len(), 1);
+    assert_eq!(
+        program.header.runtime_abi_version,
+        pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION
+    );
+    pinewasm_csil::validate(&program).expect("valid program");
+    for old_abi in [0, 1, 2] {
+        let mut old = program.clone();
+        old.header.runtime_abi_version = old_abi;
+        assert!(pinewasm_csil::validate(&old).is_err(), "ABI {old_abi}");
+    }
+    let restored = pinewasm_compiler::Program::from_json(&program.to_json()).unwrap();
+    assert_eq!(restored, program);
+    let literal = |length: i64| {
+        let twin = compiled(&format!(
+            "{SOURCE}plot(ta.sma(close, {length}), \"Formula\")\n"
+        ));
+        assert!(has_scan(&twin));
+        twin
+    };
+    for k in [8, 3] {
+        let opts = options(k, 5, 0, 1000, false);
+        let got = run_program(&program, &market(129), &opts);
+        assert!(got.runtime_errors.is_empty(), "{:?}", got.runtime_errors);
+        let want = run_program(&literal(k + 1), &market(129), &opts);
+        assert_eq!(got.plots, want.plots, "k={k}");
+    }
+    // The selection changes the scan and the calculated length together.
+    let a = run_program(&program, &market(129), &options(8, 5, 0, 1000, false));
+    let b = run_program(&program, &market(129), &options(3, 5, 0, 1000, false));
+    assert_ne!(a.plots[4], b.plots[4]);
+    assert_ne!(a.plots[0], b.plots[0]);
+}

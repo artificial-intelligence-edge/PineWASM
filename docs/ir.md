@@ -143,7 +143,8 @@ name resolution, type checking, and qualifier checking, and produces a
   synthetic-symbol machinery as materialized history), its `source` is
   coerced to float, and its `length` carries the validated default integer
   (1..=100000, `E0219` otherwise; `ta.change` defaults to 1). An input-backed
-  length additionally records a `ta_input_bindings` entry. In MIR,
+  length additionally records a `ta_input_bindings` entry, and a length
+  calculated from int inputs also records a `ta_input_formulas` entry. In MIR,
   `ta.change` lowers to `StoreUserSeriesCurrent` + two `ReadUserSeries`
   (offsets 0 and `length`) + a float `Binary -` — no new instruction —
   while `ta.sma` lowers to `StoreUserSeriesCurrent` + the dedicated
@@ -340,7 +341,7 @@ Every `CsilProgram` begins with a `CsilHeader`:
 | `magic`                       | `"CSIL"` | identifies a CSIL program                           |
 | `csil_version` (`il_version`) | `2`      | bytecode format version                             |
 | `language_version`            | `6`      | source-language semantics implemented (the implemented subset of the Pine v6 language) |
-| `runtime_abi_version`         | `0` or `1` | VM ↔ CSIL contract; programs with TA input bindings require `1`, so older readers reject them instead of silently running defaults. |
+| `runtime_abi_version`         | `0` to `3` | VM ↔ CSIL contract; programs with TA input bindings require `1`, indexed distance scans `2`, and TA input formulas `3`, so older readers reject them instead of silently running defaults. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
 
 The stable CSIL v2 JSON representation keeps the `il_version` key so existing
 serialized programs remain readable. Rust APIs and PineWASM-facing terminology
@@ -697,6 +698,23 @@ An `CsilProgram` contains:
   bounds, installs actual engine parameters, and meters actual window sizes.
   Serialized programs with bindings require runtime ABI 1. Literal-only
   programs keep ABI 0, and programs without this optional field still load.
+- `ta_input_formulas` — optional calculated integer TA parameters. Each
+  entry carries a target, as above, and `ops`: a postfix formula of at most
+  32 operations over int inputs (`Input(i)`, `Const(c)` with
+  `|c| <= 2^53 - 1`, `Neg`, `Add`, `Sub`, `Mul`, `Rem`), such as
+  `[Input(0), Const(2), Mul]` for `n * 2`. The same target also has exactly
+  one `ta_input_bindings` entry, not negated, whose input is the formula's
+  first input. At run start the formula is evaluated over the selected int
+  inputs (a missing or wrong-kind value uses that input's default) with
+  checked `i64` arithmetic, the same arithmetic the compiler used to fold it
+  at the defaults; overflow, a zero divisor or a result outside the target's
+  bounds rejects the run with `InvalidTaLength`. Validation requires the
+  baked default to equal the formula at the declared defaults, and a `State`
+  target to have a `CALL_TA` or same-feed request user. A binding's `input`
+  names only the first input a formula reads: a host that reports which
+  inputs a program depends on must read the formula table too. Programs with
+  formulas (or with an inline `HtfExpr::TaFormula`) require runtime ABI 3;
+  programs without them serialize as before.
 - `ta_states` — engine-backed stateful call-site declarations
   (`TaStateDecl { func, params }`), indexed by the state id that
   `CALL_TA { state }` carries; rendered as `TA_STATE i func [params]` in
@@ -781,7 +799,12 @@ the VM and typed-CSIL boundary; the secondary numeric cells encode false/true
 as exact `0.0`/`1.0` values.
 `HtfExpr::InputSource` and `HtfExpr::TaInput` preserve direct source and length
 input references; the VM binds their run-selected values before costing and
-evaluating the same-feed tree. The VM runs that
+evaluating the same-feed tree. `HtfExpr::TaFormula` carries a length
+calculated from int inputs; its `ops` must equal the `ta_input_formulas` row
+of its `binding_target`, or, for a run-time `ta.ema` length with no binding
+target, are checked in place. A request for another symbol never carries
+`TaInput` or `TaFormula`: a direct input there is `E0244`, and a calculated
+length keeps the value the defaults give in its host selector, with `W0010`. The VM runs that
 tree over the resampled bars as a mini per-context "bar-loop": one pass in bucket
 order, advancing each `ta` slot's source history so the secondary context's state
 is independent of `main`'s. `HtfExpr::History` gives each history site its own
@@ -1190,8 +1213,8 @@ introduce a dereference on a loop that would not execute. The following Pine
 
 The internal collection operations are `InternalDistanceScanEligible` and
 `InternalDistanceScan`. They are not registered Pine functions. Programs using
-either require runtime ABI 2; old readers must reject them. Existing ABI 0/1
-programs remain accepted. `renderingContract().programRuntimeAbi.distanceScans`
+either require runtime ABI 2 (or 3, which includes it); old readers must
+reject them. Existing ABI 0/1 programs remain accepted. `renderingContract().programRuntimeAbi.distanceScans`
 publishes that version for result-admission consumers.
 
 The scan's ten operands are start, end, feature count, query object, feature-array

@@ -355,6 +355,24 @@ fn htf_expr_text(expr: &pinewasm_hir::HtfExpr) -> String {
         } => {
             format!("({} input{input} {})", func.name(), htf_expr_text(source))
         }
+        HtfExpr::TaFormula {
+            func, ops, source, ..
+        } => {
+            let ops = ops
+                .iter()
+                .map(|op| match op {
+                    pinewasm_hir::TaFormulaOp::Input(input) => format!("input{input}"),
+                    pinewasm_hir::TaFormulaOp::Const(value) => format!("{value}"),
+                    pinewasm_hir::TaFormulaOp::Neg => "neg".to_owned(),
+                    pinewasm_hir::TaFormulaOp::Add => "+".to_owned(),
+                    pinewasm_hir::TaFormulaOp::Sub => "-".to_owned(),
+                    pinewasm_hir::TaFormulaOp::Mul => "*".to_owned(),
+                    pinewasm_hir::TaFormulaOp::Rem => "%".to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("({} [{ops}] {})", func.name(), htf_expr_text(source))
+        }
     }
 }
 

@@ -339,28 +339,37 @@ fn wma_routes_lengths_without_a_compile_time_value_to_run_time() {
         assert!(is_runtime_wma(&result), "{body}");
         assert!(diagnostic_codes(&result).is_empty(), "{body}");
     }
-    // A length derived from an input default keeps the fixed engine call and
-    // its W0010 warning.
+    // A length calculated from an input keeps the fixed engine call. Integer
+    // arithmetic follows the selected input through a formula row.
     let result = csil_compile("len = input.int(4)\nplot(ta.wma(close, len * 2))");
     assert!(result.success, "{:?}", result.diagnostics);
     assert!(!has_dynamic_window(&result));
     assert!(result.csil_text.as_deref().unwrap().contains("CALL_TA"));
-    assert_eq!(diagnostic_codes(&result), ["W0010"]);
-    // Only asserted to compile: its route depends on whether calculated
-    // lengths fold at compile time.
+    assert!(diagnostic_codes(&result).is_empty());
+    assert_eq!(result.program.as_ref().unwrap().ta_input_formulas.len(), 1);
+    // A division folds at the input default instead, with its W0010 warning.
     let result = csil_compile("len = input.int(4)\nplot(ta.wma(close, int(len / 2)))");
     assert!(result.success, "{:?}", result.diagnostics);
+    assert!(!has_dynamic_window(&result));
+    assert!(result.csil_text.as_deref().unwrap().contains("CALL_TA"));
+    assert_eq!(diagnostic_codes(&result), ["W0010"]);
+    assert!(result
+        .program
+        .as_ref()
+        .unwrap()
+        .ta_input_formulas
+        .is_empty());
 }
 
-/// Every length with a compile-time value takes the fixed engine route.
-/// When calculated lengths fold at compile time, `n = 20` with `n / 2`
-/// belongs here too.
+/// Every length with a compile-time value takes the fixed engine route,
+/// including a calculated one that folds at compile time.
 #[test]
 fn wma_compile_time_lengths_take_the_fixed_route() {
     for body in [
         "plot(ta.wma(close, 3))",
         "n = 3\nplot(ta.wma(close, n))",
         "n = 4\nplot(ta.wma(close, n * 2))",
+        "n = 20\nplot(ta.wma(close, n / 2))",
     ] {
         let result = csil_compile(body);
         assert!(result.success, "{body}: {:?}", result.diagnostics);

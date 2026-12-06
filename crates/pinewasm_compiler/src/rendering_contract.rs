@@ -586,6 +586,10 @@ pub fn rendering_contract() -> serde_json::Value {
                     json(domain::<pinewasm_hir::TaInputBinding>()),
                 ),
                 (
+                    "TaInputFormula",
+                    json(domain::<pinewasm_hir::TaInputFormula>()),
+                ),
+                (
                     "StrategyOutcome",
                     json(domain::<pinewasm_vm::StrategyOutcome>()),
                 ),
@@ -679,7 +683,10 @@ pub fn rendering_contract() -> serde_json::Value {
             "optionalDtoFields",
             record([
                 ("CompileResult", json(["timings"])),
-                ("CsilProgram", json(["ta_input_bindings"])),
+                (
+                    "CsilProgram",
+                    json(["ta_input_bindings", "ta_input_formulas"]),
+                ),
                 (
                     "VmProfile",
                     json(["combinedDispatchCount", "combinedDispatchByPc"]),
@@ -706,6 +713,10 @@ pub fn rendering_contract() -> serde_json::Value {
                 (
                     "distanceScans",
                     json(pinewasm_csil::INDEXED_SCAN_ABI_VERSION),
+                ),
+                (
+                    "taInputFormulas",
+                    json(pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION),
                 ),
             ]),
         ),
@@ -1230,6 +1241,7 @@ mod tests {
                 "plots",
                 "series_slots",
                 "ta_input_bindings",
+                "ta_input_formulas",
                 "ta_states",
                 "visuals",
             ]
@@ -1252,10 +1264,15 @@ mod tests {
             ["input", "negated", "target"].into_iter().collect()
         );
         assert_eq!(
+            fields("TaInputFormula"),
+            ["ops", "target"].into_iter().collect()
+        );
+
+        assert_eq!(
             contract["optionalDtoFields"],
             serde_json::json!({
                 "CompileResult": ["timings"],
-                "CsilProgram": ["ta_input_bindings"],
+                "CsilProgram": ["ta_input_bindings", "ta_input_formulas"],
                 "VmProfile": ["combinedDispatchCount", "combinedDispatchByPc"]
             })
         );
@@ -1273,7 +1290,8 @@ mod tests {
             serde_json::json!({
                 "default": pinewasm_csil::RUNTIME_ABI_VERSION,
                 "taInputBindings": pinewasm_csil::TA_INPUT_ABI_VERSION,
-                "distanceScans": pinewasm_csil::INDEXED_SCAN_ABI_VERSION
+                "distanceScans": pinewasm_csil::INDEXED_SCAN_ABI_VERSION,
+                "taInputFormulas": pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION
             })
         );
         assert_eq!(
@@ -1318,7 +1336,7 @@ mod tests {
         }
         let program = serialized["program"].as_object().unwrap();
         for field in fields("CsilProgram") {
-            if field == "ta_input_bindings" {
+            if field == "ta_input_bindings" || field == "ta_input_formulas" {
                 assert!(program.get(field).is_none());
             } else {
                 assert!(program.get(field).is_some(), "missing program.{field}");

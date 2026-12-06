@@ -4037,6 +4037,40 @@ fn a_compound_request_reads_its_lengths_and_timeframe_from_inputs() {
 }
 
 #[test]
+fn one_resident_module_follows_calculated_lengths_across_evaluations() {
+    // The run prelude evaluates the chart formula and the request formula
+    // again on every evaluation, so one instance follows each selection.
+    let template = concat!(
+        "indicator(\"SEC-FORMULA\")\n",
+        "n = input.int(4, \"Length\")\n",
+        "fast = ta.sma(close, FAST)\n",
+        "slow = request.security(syminfo.tickerid, \"240\", ta.sma(close, SLOW))\n",
+        "plot(na(slow) ? 0 : fast > slow ? 1 : -1, \"Signal\")\n",
+    );
+    let source = template.replace("FAST", "n + 1").replace("SLOW", "n * 2");
+    let wasm = compile_standalone_wasm_sliced(&source, 0, true).expect("compiles");
+    audit_standalone_wasm(&wasm).expect("importless");
+    let bars = spaced_walk(420, 3_600_000, false);
+    let mut module = StandaloneWasm::new(&wasm);
+    let mut seen = Vec::new();
+    for n in [4_i64, 9, 4] {
+        let params = format!("\"params\":{{\"length\":{n}}},");
+        let got = posture_signals(&module.evaluate(&wire(&params, &bars)).expect("evaluates"));
+        let literal = template
+            .replace("FAST", &(n + 1).to_string())
+            .replace("SLOW", &(n * 2).to_string());
+        assert_same_signals(
+            &got,
+            &vm_posture(&literal, 0, &bars, "60"),
+            &format!("length {n}"),
+        );
+        seen.push(got);
+    }
+    assert_eq!(seen[0], seen[2], "a repeated selection");
+    assert_ne!(seen[0], seen[1], "the selection changes the signals");
+}
+
+#[test]
 fn a_request_that_never_executes_cannot_fail_the_evaluation() {
     // The interpreter evaluates a request only when its instruction runs, so
     // a timeframe or length it could not serve is harmless behind a branch

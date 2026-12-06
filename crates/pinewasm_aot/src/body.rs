@@ -1575,12 +1575,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             .iter()
             .find(|b| b.target == target)
         {
-            crate::emit::emit_ta_input_value(
-                self.f,
-                self.ctx.program,
-                binding,
-                crate::emit::ta_input_rule(self.ctx.program, binding),
-            );
+            crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding);
         } else {
             self.f.instruction(&I::I64Const(default));
         }
@@ -2577,12 +2572,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                         binding.target == pinewasm_hir::TaInputTarget::Change { slot: *slot }
                     })
                 {
-                    crate::emit::emit_ta_input_value(
-                        self.f,
-                        self.ctx.program,
-                        binding,
-                        crate::emit::ta_input_rule(self.ctx.program, binding),
-                    );
+                    crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding);
                     self.f
                         .instruction(&I::LocalSet(l.ti0))
                         .instruction(&I::LocalGet(l.bar))

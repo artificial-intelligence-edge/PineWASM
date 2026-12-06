@@ -2053,6 +2053,14 @@ impl<'r> Analyzer<'r> {
         } else {
             None
         };
+        // A value calculated from inputs (`m = n + 1`) keeps its formula so a
+        // TA parameter written through this alias follows the selected input.
+        let ta_int_formula = match known_int {
+            Some((known, true)) if ta_int_input.is_none() => {
+                self.default_derived_formula(value, known)
+            }
+            _ => None,
+        };
         // Input metadata is fixed before bar execution. A `var` initialized
         // from a const expression still has that value unless `:=` later
         // changes it; such aliases are accepted for `group`/`inline`.
@@ -2141,6 +2149,9 @@ impl<'r> Analyzer<'r> {
         }
         if let Some((_, true)) = known_int {
             self.ints_from_input_defaults.insert(id);
+        }
+        if let Some(formula) = ta_int_formula {
+            self.ta_int_formulas.insert(id, formula);
         }
         if let Some(known) = known_number {
             self.known_numbers.insert(id, known);
@@ -2526,6 +2537,7 @@ impl<'r> Analyzer<'r> {
         self.known_numbers.remove(&symbol_id);
         self.ints_from_input_defaults.remove(&symbol_id);
         self.ta_int_inputs.remove(&symbol_id);
+        self.ta_int_formulas.remove(&symbol_id);
         self.const_input_values.remove(&symbol_id);
         self.held_input_display_bits.remove(&symbol_id);
         self.default_display_masks.remove(&symbol_id);

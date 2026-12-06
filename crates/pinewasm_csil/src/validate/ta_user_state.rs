@@ -1,6 +1,8 @@
 //! TA call-site records with immutable context and explicit mutable state.
 use super::{instruction_offset, ValidationError};
-use crate::{CsilInstr, CsilProgram};
+#[cfg(test)]
+use crate::CsilInstr;
+use crate::CsilProgram;
 
 pub(super) trait TaUser<U, E> {
     fn observe(&self, users: &mut U, errors: &mut E, function: usize, index: usize, state: u32);
@@ -16,8 +18,10 @@ pub(super) fn ta_users<C: TaUser<U, E>, U, E>(
         let code = &program.functions[function].code;
         let mut offset = 0;
         while offset < code.len() {
-            if let CsilInstr::CallTa { state } = &code[offset] {
-                context.observe(users, errors, function, offset, *state);
+            if let Some(crate::history_binding_walk::TaTargetRead::StateUser { state }) =
+                crate::history_binding_walk::ta_target_read(&code[offset])
+            {
+                context.observe(users, errors, function, offset, state);
             }
             offset += 1;
         }

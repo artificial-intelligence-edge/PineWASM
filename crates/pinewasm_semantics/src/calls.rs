@@ -1520,6 +1520,104 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The integer formula over inputs that [`Self::ast_known_int`] folds at
+    /// the input defaults, arm by arm: groups, signs, `+ - * %`, int
+    /// literals, symbols with a known value that does not come from an input
+    /// default, direct int inputs and stamped formula aliases. `None` when
+    /// the expression has any other form, reads no input, has more than
+    /// [`pinewasm_hir::TA_FORMULA_MAX_OPS`] operations or a constant beyond
+    /// [`pinewasm_hir::TA_FORMULA_MAX_CONST`].
+    pub(crate) fn ast_int_formula(
+        &self,
+        expr: &ast::Expr,
+    ) -> Option<Vec<pinewasm_hir::TaFormulaOp>> {
+        let mut ops = Vec::new();
+        self.push_int_formula(expr, &mut ops)?;
+        (pinewasm_hir::ta_formula_shape_error(&ops).is_none()).then_some(ops)
+    }
+
+    fn push_int_formula(
+        &self,
+        expr: &ast::Expr,
+        ops: &mut Vec<pinewasm_hir::TaFormulaOp>,
+    ) -> Option<()> {
+        use pinewasm_hir::TaFormulaOp;
+        let push_const = |ops: &mut Vec<TaFormulaOp>, value: i64| {
+            (value.unsigned_abs() <= pinewasm_hir::TA_FORMULA_MAX_CONST as u64).then(|| {
+                ops.push(TaFormulaOp::Const(value));
+            })
+        };
+        match expr {
+            ast::Expr::Group { inner, .. } => self.push_int_formula(inner, ops)?,
+            ast::Expr::Unary {
+                op: ast::UnaryOp::Neg,
+                operand,
+                ..
+            } => {
+                self.push_int_formula(operand, ops)?;
+                ops.push(TaFormulaOp::Neg);
+            }
+            ast::Expr::Unary {
+                op: ast::UnaryOp::Pos,
+                operand,
+                ..
+            } => self.push_int_formula(operand, ops)?,
+            ast::Expr::Binary { op, lhs, rhs, .. } => {
+                let op = match op {
+                    ast::BinaryOp::Add => TaFormulaOp::Add,
+                    ast::BinaryOp::Sub => TaFormulaOp::Sub,
+                    ast::BinaryOp::Mul => TaFormulaOp::Mul,
+                    ast::BinaryOp::Rem => TaFormulaOp::Rem,
+                    _ => return None,
+                };
+                self.push_int_formula(lhs, ops)?;
+                self.push_int_formula(rhs, ops)?;
+                ops.push(op);
+            }
+            ast::Expr::Int { value, .. } => push_const(ops, *value)?,
+            ast::Expr::Ident(ident) => {
+                let id = self.lookup_variable(&ident.name)?;
+                if let Some(&(input, negated)) = self.ta_int_inputs.get(&id) {
+                    ops.push(TaFormulaOp::Input(input));
+                    if negated {
+                        ops.push(TaFormulaOp::Neg);
+                    }
+                } else if let Some(formula) = self.ta_int_formulas.get(&id) {
+                    ops.extend_from_slice(formula);
+                } else if self.ints_from_input_defaults.contains(&id) {
+                    // Calculated from an input with no recorded formula.
+                    return None;
+                } else {
+                    push_const(ops, self.symbols[id.0 as usize].const_int?)?;
+                }
+            }
+            _ => return None,
+        }
+        (ops.len() <= pinewasm_hir::TA_FORMULA_MAX_OPS).then_some(())
+    }
+
+    /// The formula of a value folded from input defaults, checked against
+    /// that fold: evaluated at the declared defaults it must give `value`.
+    pub(crate) fn default_derived_formula(
+        &self,
+        expr: &ast::Expr,
+        value: i64,
+    ) -> Option<Vec<pinewasm_hir::TaFormulaOp>> {
+        let ops = self.ast_int_formula(expr)?;
+        let at_defaults = pinewasm_hir::eval_ta_formula(&ops, |input| {
+            match self.inputs.get(input as usize)?.defval {
+                InputValue::Int(value) => Some(value),
+                _ => None,
+            }
+        });
+        let () = debug_assert_eq!(
+            at_defaults,
+            Some(value),
+            "a TA formula must agree with the compile-time fold at the input defaults"
+        );
+        (at_defaults == Some(value)).then_some(ops)
+    }
+
     /// Whether `expr` has a shape whose number may be folded at compile time
     /// for a fixed `ta.*` argument (see [`Self::ta_known_number`]): number
     /// literals, names, groups, unary `+`/`-`, `+ - * / %`, and positional
@@ -1697,6 +1795,12 @@ impl<'r> Analyzer<'r> {
             // the same scope as its value did.
             let arg_known_int = self.ast_known_int(arg_expr);
             let arg_ta_input = self.ast_ta_input(arg_expr);
+            let arg_formula = match arg_known_int {
+                Some((value, true)) if arg_ta_input.is_none() => {
+                    self.default_derived_formula(arg_expr, value)
+                }
+                _ => None,
+            };
             let arg_known_number = if self.ast_foldable_number(arg_expr) {
                 self.ta_known_number(&value)
             } else {
@@ -1836,6 +1940,9 @@ impl<'r> Analyzer<'r> {
             self.symbols[temp_id.0 as usize].const_int = arg_known_int.map(|(value, _)| value);
             if let Some((_, true)) = arg_known_int {
                 self.ints_from_input_defaults.insert(temp_id);
+            }
+            if let Some(formula) = arg_formula {
+                self.ta_int_formulas.insert(temp_id, formula);
             }
             if let Some(value) = fixed_numeric_argument {
                 self.ta_float_arguments.insert(temp_id, value);

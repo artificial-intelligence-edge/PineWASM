@@ -3823,8 +3823,20 @@ fn w0010_warnings(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
 }
 
 #[test]
-fn a_length_calculated_from_an_input_warns_w0010_where_it_stays_fixed() {
-    let source = "//@version=6\nindicator(\"Fixed lengths\")\nn = input.int(10, \"N\")\nm = n * 2\nplot(ta.sma(close, n + 1))\nplot(ta.rsi(close, m))\nplot(ta.highest(high, n + 2))\nplot(math.sum(close, n - 1))\n";
+fn a_length_calculated_from_an_input_follows_it_without_w0010() {
+    // Each length below is an integer formula over the input, so it follows
+    // the selected value instead of the default.
+    let source = "//@version=6\nindicator(\"Calculated lengths\")\nn = input.int(10, \"N\")\nm = n * 2\nplot(ta.sma(close, n + 1))\nplot(ta.rsi(close, m))\nplot(ta.highest(high, n + 2))\nplot(math.sum(close, n - 1))\n";
+    let (_, diagnostics) = check(source);
+    assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+    assert!(w0010_warnings(&diagnostics).is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn a_calculated_length_without_a_formula_warns_w0010_where_it_stays_fixed() {
+    // A constant beyond 2^53 - 1 cannot be carried exactly to every host, so
+    // these lengths keep the value the input defaults give.
+    let source = "//@version=6\nindicator(\"Fixed lengths\")\nn = input.int(10, \"N\")\nm = n + 9007199254740992 - 9007199254740992\nplot(ta.sma(close, n + 9007199254740992 - 9007199254740991))\nplot(ta.rsi(close, m * 2))\nplot(ta.highest(high, m + 2))\nplot(math.sum(close, m - 1))\n";
     let (_, diagnostics) = check(source);
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
     let warnings = w0010_warnings(&diagnostics);
@@ -3834,12 +3846,18 @@ fn a_length_calculated_from_an_input_warns_w0010_where_it_stays_fixed() {
         warnings[0].message,
         "`ta.sma` argument `length` is calculated from an input, so this call keeps the value the input defaults give (11)"
     );
-    assert_diagnostic_source(source, warnings[0], "n + 1", 5, 20);
+    assert_diagnostic_source(
+        source,
+        warnings[0],
+        "n + 9007199254740992 - 9007199254740991",
+        5,
+        20,
+    );
     assert_eq!(
         warnings[1].message,
         "`ta.rsi` argument `length` is calculated from an input, so this call keeps the value the input defaults give (20)"
     );
-    assert_diagnostic_source(source, warnings[1], "m", 6, 20);
+    assert_diagnostic_source(source, warnings[1], "m * 2", 6, 20);
     assert!(
         warnings[2]
             .message
@@ -3847,7 +3865,6 @@ fn a_length_calculated_from_an_input_warns_w0010_where_it_stays_fixed() {
             && warnings[2].message.ends_with("(12)"),
         "{diagnostics:?}"
     );
-    assert_diagnostic_source(source, warnings[2], "n + 2", 7, 23);
     assert!(
         warnings[3]
             .message
@@ -3855,7 +3872,6 @@ fn a_length_calculated_from_an_input_warns_w0010_where_it_stays_fixed() {
             && warnings[3].message.ends_with("(9)"),
         "{diagnostics:?}"
     );
-    assert_diagnostic_source(source, warnings[3], "n - 1", 8, 22);
 }
 
 #[test]
@@ -3871,9 +3887,11 @@ fn a_length_that_follows_its_input_or_reads_no_input_does_not_warn_w0010() {
 
 #[test]
 fn a_request_keeps_a_calculated_ema_length_and_warns_w0010_once() {
-    // The request lowers the declaration more than once; the chart reads the
-    // same call with a run-time length.
-    let source = "//@version=6\nindicator(\"Request length\")\nn = input.int(10, \"N\")\ne = ta.ema(close, n + 1)\nplot(request.security(syminfo.tickerid, \"D\", e))\nplot(e)\n";
+    // A request for another symbol reads a host series chosen before the
+    // run, so it keeps the length the defaults give. It lowers the
+    // declaration more than once; the chart reads the same call with a
+    // run-time length.
+    let source = "//@version=6\nindicator(\"Request length\")\nn = input.int(10, \"N\")\ne = ta.ema(close, n + 1)\nplot(request.security(\"MARKET:ACME\", \"D\", e))\nplot(e)\n";
     let (dump, diagnostics) = check(source);
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
     assert!(dump.contains("TaCallDynamic ta.ema"), "{dump}");
@@ -3881,14 +3899,47 @@ fn a_request_keeps_a_calculated_ema_length_and_warns_w0010_once() {
     assert_eq!(warnings.len(), 1, "{diagnostics:?}");
     assert_eq!(
         warnings[0].message,
-        "`ta.ema` argument `length` is calculated from an input, so inside a `request.*()` call it keeps the value the input defaults give (11)"
+        "`ta.ema` argument `length` is calculated from an input, so inside this `request.*()` call it keeps the value the input defaults give (11)"
     );
     assert_diagnostic_source(source, warnings[0], "n + 1", 4, 19);
 
-    // Without a request the same call has nothing to report.
-    let source = "//@version=6\nindicator(\"Chart length\")\nn = input.int(10, \"N\")\ne = ta.ema(close, n + 1)\nplot(e)\n";
-    let (_, diagnostics) = check(source);
-    assert!(w0010_warnings(&diagnostics).is_empty(), "{diagnostics:?}");
+    // On the chart's own symbol the request follows the input, and without
+    // a request the call has nothing to report.
+    for source in [
+        "//@version=6\nindicator(\"Request length\")\nn = input.int(10, \"N\")\ne = ta.ema(close, n + 1)\nplot(request.security(syminfo.tickerid, \"D\", e))\nplot(e)\n",
+        "//@version=6\nindicator(\"Chart length\")\nn = input.int(10, \"N\")\ne = ta.ema(close, n + 1)\nplot(e)\n",
+    ] {
+        let (_, diagnostics) = check(source);
+        assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+        assert!(w0010_warnings(&diagnostics).is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn a_request_w0010_says_why_the_length_keeps_its_default() {
+    // Another symbol: the host series is chosen before the run. The chart's
+    // own symbol: a length too long for a formula cannot be recalculated.
+    let long = format!("n{}", " + 1".repeat(17));
+    for (symbol, reason) in [
+        ("\"MARKET:ACME\"", "a request for another symbol"),
+        ("syminfo.tickerid", "this request cannot recalculate"),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"Request length\")\nn = input.int(10, \"N\")\nplot(request.security({symbol}, \"D\", ta.ema(close, {long})))\n"
+        );
+        let (_, diagnostics) = check(&source);
+        assert!(!has_errors(&diagnostics), "{symbol}: {diagnostics:?}");
+        let warnings = w0010_warnings(&diagnostics);
+        assert_eq!(warnings.len(), 1, "{symbol}: {diagnostics:?}");
+        assert!(
+            warnings[0]
+                .labels
+                .iter()
+                .any(|label| label.message.starts_with(reason)),
+            "{symbol}: {:?}",
+            warnings[0]
+        );
+    }
 }
 
 #[test]
@@ -4002,8 +4053,16 @@ fn a_calculated_ema_length_that_the_defaults_put_out_of_range_is_e0219() {
 }
 
 #[test]
-fn a_calculated_argument_through_a_helper_warns_w0010_for_its_parameter() {
+fn a_calculated_argument_through_a_helper_follows_its_input() {
     let source = "//@version=6\nindicator(\"Pivot helper\")\nn = input.int(3, \"N\")\nf(l, r) => ta.pivothigh(high, l, r)\nplot(f(n + 1, 2))\n";
+    let (_, diagnostics) = check(source);
+    assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+    assert!(w0010_warnings(&diagnostics).is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn a_calculated_argument_without_a_formula_through_a_helper_warns_w0010() {
+    let source = "//@version=6\nindicator(\"Pivot helper\")\nn = input.int(3, \"N\")\nf(l, r) => ta.pivothigh(high, l, r)\nplot(f(n + 9007199254740992 - 9007199254740991, 2))\n";
     let (_, diagnostics) = check(source);
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
     let warnings = w0010_warnings(&diagnostics);
@@ -10148,8 +10207,11 @@ fn wma_compile_time_lengths_keep_the_engine_call() {
     for (source, warning) in [
         ("plot(ta.wma(close, 3))", None),
         ("n = 3\nplot(ta.wma(close, n))", None),
+        // A length calculated from an input follows it through a formula.
+        ("len = input.int(4)\nplot(ta.wma(close, len * 2))", None),
+        // A division folds at the input default.
         (
-            "len = input.int(4)\nplot(ta.wma(close, len * 2))",
+            "len = input.int(4)\nplot(ta.wma(close, int(len / 2)))",
             Some("W0010"),
         ),
         ("plot(ta.wma(close, input.int(3)))", None),
