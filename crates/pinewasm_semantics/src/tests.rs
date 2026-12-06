@@ -10214,3 +10214,188 @@ fn wma_with_a_stateful_length_analyzes_the_length_once() {
     // Only the inner `ta.barssince` owns engine state.
     assert_eq!(result.hir.ta_states.len(), 1, "{dump}");
 }
+
+fn w0004_count(diagnostics: &[Diagnostic]) -> usize {
+    diagnostics
+        .iter()
+        .filter(|d| d.code.as_deref() == Some("W0004"))
+        .count()
+}
+
+#[test]
+fn var_initializer_helper_ta_call_warns_w0004_once() {
+    // The helper's local declaration must not clear the "inside a `var`
+    // initializer" state of the enclosing declaration.
+    let (_, diagnostics) = check(
+        "indicator(\"x\")\nf() =>\n    e = ta.ema(close, 3)\n    e\nvar float x = f()\nplot(x)\n",
+    );
+    assert!(!has_errors(&diagnostics), "diagnostics: {diagnostics:?}");
+    assert_eq!(w0004_count(&diagnostics), 1, "diagnostics: {diagnostics:?}");
+    assert!(
+        diagnostic_with_code(&diagnostics, "W0004")
+            .message
+            .contains("executes only once"),
+        "diagnostics: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn plain_initializer_helper_ta_call_does_not_warn_w0004() {
+    let (_, diagnostics) =
+        check("indicator(\"x\")\nf() =>\n    e = ta.ema(close, 3)\n    e\nx = f()\nplot(x)\n");
+    assert!(!has_errors(&diagnostics), "diagnostics: {diagnostics:?}");
+    assert_eq!(w0004_count(&diagnostics), 0, "diagnostics: {diagnostics:?}");
+}
+
+#[test]
+fn var_initializer_warns_w0004_after_a_nested_declaration() {
+    // Both sites record one bar: the helper's `ta.ema` and the `ta.sma` that
+    // the initializer reaches after the helper's nested declaration.
+    let (_, diagnostics) = check(
+        "indicator(\"x\")\nf() =>\n    e = ta.ema(close, 3)\n    e\nvar float x = f() + ta.sma(close, 2)\nplot(x)\n",
+    );
+    assert!(!has_errors(&diagnostics), "diagnostics: {diagnostics:?}");
+    assert_eq!(w0004_count(&diagnostics), 2, "diagnostics: {diagnostics:?}");
+}
+
+/// The symbol a top-level `Assign { init: true }` declares, by name.
+fn declaration_index(result: &crate::AnalysisResult, name: &str) -> usize {
+    let symbol = result
+        .hir
+        .symbols
+        .iter()
+        .position(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no symbol `{name}`"));
+    result
+        .hir
+        .body
+        .iter()
+        .position(|stmt| {
+            matches!(stmt, HirStmt::Assign { symbol: s, init: true, .. } if s.0 as usize == symbol)
+        })
+        .unwrap_or_else(|| panic!("no declaration of `{name}`"))
+}
+
+/// The hidden flag slot read by an initializer guard `If { cond: not flag }`.
+fn guard_flag(stmt: &HirStmt) -> Option<usize> {
+    let HirStmt::If { cond, .. } = stmt else {
+        return None;
+    };
+    let HirExprKind::Unary {
+        op: pinewasm_hir::UnOp::Not,
+        operand,
+    } = &cond.kind
+    else {
+        return None;
+    };
+    match operand.kind {
+        HirExprKind::ReadVar { symbol, offset: 0 } => Some(symbol.0 as usize),
+        _ => None,
+    }
+}
+
+#[test]
+fn var_initializer_hoisted_statements_run_under_a_persistent_guard() {
+    for (keyword, varip) in [("var", false), ("varip", true)] {
+        let source = format!(
+            "indicator(\"x\")\nvar a = array.new_int(0)\nf() =>\n    array.push(a, 1)\n    array.size(a)\n{keyword} int x = f()\nplot(x)\n"
+        );
+        let result = analyze_src(&source);
+        assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);
+        let decl = declaration_index(&result, "x");
+        let flag = guard_flag(&result.hir.body[decl - 1])
+            .unwrap_or_else(|| panic!("{keyword}: no guard before the declaration"));
+        let flag = &result.hir.symbols[flag];
+        assert!(flag.synthetic, "{keyword}: {flag:?}");
+        assert_eq!(flag.ty, Type::Bool, "{keyword}: {flag:?}");
+        assert!(flag.persistent, "{keyword}: {flag:?}");
+        assert_eq!(flag.varip, varip, "{keyword}: {flag:?}");
+    }
+}
+
+#[test]
+fn var_initializers_that_hoist_nothing_compile_unchanged() {
+    // Symbol counts were captured before the initializer guard existed.
+    for (source, symbols) in [
+        ("indicator(\"x\")\nvar x = 0\nplot(x)\n", VAR_CONST_SYMBOLS),
+        (
+            "indicator(\"x\")\nvar x = close + 1\nplot(x)\n",
+            VAR_EXPR_SYMBOLS,
+        ),
+    ] {
+        let result = analyze_src(source);
+        assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);
+        let inits = result
+            .hir
+            .body
+            .iter()
+            .filter(|stmt| matches!(stmt, HirStmt::Assign { init: true, .. }))
+            .count();
+        assert_eq!(inits, 1, "{source}");
+        assert!(
+            !result
+                .hir
+                .body
+                .iter()
+                .any(|stmt| matches!(stmt, HirStmt::If { .. })),
+            "{source}"
+        );
+        assert_eq!(result.hir.symbols.len(), symbols, "{source}");
+    }
+
+    // A chained method call binds its receiver to a hidden variable, so its
+    // initializer hoists a statement and gains the guard and one flag slot.
+    let result = analyze_src("indicator(\"x\")\nvar int n = array.new_int(3).size()\nplot(n)\n");
+    assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);
+    let decl = declaration_index(&result, "n");
+    assert!(
+        guard_flag(&result.hir.body[decl - 1]).is_some(),
+        "no guard before `n`"
+    );
+    assert_eq!(result.hir.symbols.len(), METHOD_CALL_SYMBOLS + 1);
+}
+
+#[test]
+fn var_plot_handle_initializer_is_not_guarded() {
+    let result = analyze_src("indicator(\"x\")\nvar p = plot(close)\n");
+    assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);
+    let decl = declaration_index(&result, "p");
+    assert!(
+        !result
+            .hir
+            .body
+            .iter()
+            .any(|stmt| matches!(stmt, HirStmt::If { .. })),
+        "plot handle must not be guarded"
+    );
+    assert!(
+        result.hir.body[..decl]
+            .iter()
+            .any(|stmt| matches!(stmt, HirStmt::Plot { .. })),
+        "the plot runs at top level before the declaration"
+    );
+    // No flag slot is allocated either.
+    assert_eq!(result.hir.symbols.len(), PLOT_HANDLE_SYMBOLS);
+}
+
+const VAR_CONST_SYMBOLS: usize = 1;
+const VAR_EXPR_SYMBOLS: usize = 1;
+const METHOD_CALL_SYMBOLS: usize = 2;
+const PLOT_HANDLE_SYMBOLS: usize = 1;
+
+#[test]
+fn var_method_call_on_a_plain_variable_is_not_guarded() {
+    // Only a chained receiver is bound to a hidden variable; a method call on
+    // a plain variable hoists nothing and needs no guard.
+    let result =
+        analyze_src("indicator(\"x\")\nvar a = array.new_int(3)\nvar int n = a.size()\nplot(n)\n");
+    assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);
+    assert!(
+        !result
+            .hir
+            .body
+            .iter()
+            .any(|stmt| matches!(stmt, HirStmt::If { .. })),
+        "a method call on a plain variable must not be guarded"
+    );
+}

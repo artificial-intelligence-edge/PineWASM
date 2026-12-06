@@ -1010,9 +1010,21 @@ makes the variable **persistent**:
   the value persists and is never re-initialized
   — the runtime tracks a per-slot "ever written" flag (see
   [`runtime.md`](runtime.md)).
+- The *whole* initializer runs only on first initialization: a called
+  helper's body, the branches of an `if` or `switch` expression, loops, a
+  chained method call's receiver and `timeframe.change(...)`'s hidden state
+  all run once, under a hidden guard with the same persistence as the
+  variable. An initializer that leaves through `continue` or `break` before
+  completing has not initialized the variable, so it runs again. Exception:
+  an initializer that contains a `plot`/`hline` handle call
+  (`var p = plot(close)`, `var h = hline(1.0)`, `var x = f(plot(close))`)
+  gets no guard: its output, its arguments and every statement it hoists
+  run on every bar, and only the variable's own store runs once.
 - A series-materializing construct inside an initializer
   (`var x = ta.sma(close, 2)`, `var d = (close - open)[1]`) executes only
   when the variable initializes, and the compiler warns `W0004` at the site.
+  This includes such constructs reached through a helper called from a
+  `var` or `varip` initializer.
   The variable retains that computed result unless reassigned; it is not
   necessarily `na` (see
   [History references](#history-references) and the diagnostics table).
