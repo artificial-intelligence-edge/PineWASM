@@ -304,8 +304,8 @@ site makes `cargo xtask check` fail until a reviewer runs
 | [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3195:14`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3195) | unsafe block | `let st = unsafe { arena_init() };` |
 | [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3205:22`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3205) | unsafe block | `let st = unsafe { state() };` |
 | [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3392:18`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3392) | unsafe block | `let st = unsafe { state() };` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3601:9`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3601) | unsafe block | `unsafe {` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3611:9`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3611) | unsafe block | `unsafe {` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3604:9`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3604) | unsafe block | `unsafe {` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3614:9`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3614) | unsafe block | `unsafe {` |
 | [`crates/pinewasm_aot/runtime/src/ta.rs:83:8`](../crates/pinewasm_aot/runtime/src/ta.rs#L83) | mutable static | `static mut CTX: Ctx = EMPTY;` |
 | [`crates/pinewasm_aot/runtime/src/ta.rs:107:9`](../crates/pinewasm_aot/runtime/src/ta.rs#L107) | unsafe block | `unsafe { core::ptr::read_unaligned(offset as *const f64) }` |
 | [`crates/pinewasm_aot/runtime/src/ta.rs:156:1`](../crates/pinewasm_aot/runtime/src/ta.rs#L156) | unsafe attribute | `#[no_mangle]` |
