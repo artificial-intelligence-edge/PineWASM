@@ -20,6 +20,7 @@ mod inputs;
 mod outputs;
 mod persistent_writes;
 mod registry;
+mod request_loop;
 mod request_prefix;
 mod requests;
 mod stmts;
