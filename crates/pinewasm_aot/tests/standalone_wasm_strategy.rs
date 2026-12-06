@@ -31,6 +31,12 @@ use pinewasm_compiler::{compile, CompileOptions};
 use pinewasm_mir::Value;
 use pinewasm_vm::{run, MarketData, RunOptions};
 
+// Only the strategy half of the shared comparator: this suite's own host has
+// no plot-lane reader, so it keeps comparing plots through the JSON document.
+#[allow(dead_code)]
+#[path = "support/strategy_results.rs"]
+mod strategy_results;
+
 // ---------------------------------------------------------------------------
 // Synthetic fixtures. These stay self-contained and use only generated market data.
 
@@ -1010,14 +1016,11 @@ fn display_code_around_orders_is_erased_and_plots_are_kept() {
     }
     let strategy = expected.strategy.expect("strategy outcome");
     assert!(!strategy.trades.is_empty(), "the feed must trade");
-    assert_eq!(
-        actual["strategy"]["trades"].as_array().unwrap().len(),
-        strategy.trades.len()
+    assert!(
+        strategy.trades.iter().any(|trade| trade.comment.is_some()),
+        "the closing orders carry a comment"
     );
-    assert_eq!(
-        actual["strategy"]["netProfit"].as_f64(),
-        Some(strategy.net_profit)
-    );
+    strategy_results::assert_strategy_results_match(&actual["strategy"], &strategy);
 }
 
 #[test]
@@ -2680,36 +2683,7 @@ fn assert_full_strategy_results(actual: &serde_json::Value, expected: &pinewasm_
     assert_eq!(actual["plots"], serde_json::to_value(plots).unwrap());
     let strategy = expected.strategy.as_ref().expect("strategy outcome");
     assert!(!strategy.trades.is_empty(), "the fixture must close trades");
-    assert_eq!(
-        actual["strategy"]["equity"],
-        serde_json::to_value(&strategy.equity).unwrap()
-    );
-    let trades = actual["strategy"]["trades"].as_array().unwrap();
-    assert_eq!(trades.len(), strategy.trades.len());
-    for (actual, expected) in trades.iter().zip(&strategy.trades) {
-        assert_eq!(actual["entryId"], expected.entry_id);
-        assert_eq!(actual["exitId"], expected.exit_id.as_deref().unwrap_or(""));
-        for (field, value) in [
-            ("sign", expected.sign),
-            ("qty", expected.qty),
-            ("entryBar", expected.entry_bar as f64),
-            ("exitBar", expected.exit_bar as f64),
-            ("entryPrice", expected.entry_price),
-            ("exitPrice", expected.exit_price),
-            ("pnl", expected.pnl),
-            ("commission", expected.commission),
-        ] {
-            assert_eq!(actual[field].as_f64(), Some(value), "trade {field}");
-        }
-    }
-    for (field, value) in [
-        ("netProfit", strategy.net_profit),
-        ("grossProfit", strategy.gross_profit),
-        ("grossLoss", strategy.gross_loss),
-        ("maxDrawdown", strategy.max_drawdown),
-    ] {
-        assert_eq!(actual["strategy"][field].as_f64(), Some(value), "{field}");
-    }
+    strategy_results::assert_strategy_results_match(&actual["strategy"], strategy);
 }
 
 #[test]
