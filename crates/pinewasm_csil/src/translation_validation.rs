@@ -43,7 +43,7 @@
 #![allow(clippy::question_mark, clippy::ptr_arg)]
 
 use crate::CsilInstr;
-use pinewasm_hir::HtfExpr;
+use pinewasm_hir::{HtfExpr, TaFormulaOp};
 use pinewasm_mir::SlotDef;
 use pinewasm_span::Span;
 
@@ -609,8 +609,48 @@ fn htf_exact_eq(a: &HtfExpr, b: &HtfExpr) -> bool {
                 && length_a == length_b
                 && htf_exact_eq(source_a, source_b)
         }
+        (
+            HtfExpr::TaFormula {
+                func: func_a,
+                ta_slot: slot_a,
+                binding_target: target_a,
+                ops: ops_a,
+                default_length: length_a,
+                source: source_a,
+            },
+            HtfExpr::TaFormula {
+                func: func_b,
+                ta_slot: slot_b,
+                binding_target: target_b,
+                ops: ops_b,
+                default_length: length_b,
+                source: source_b,
+            },
+        ) => {
+            func_a == func_b
+                && slot_a == slot_b
+                && target_a == target_b
+                && formula_ops_eq(ops_a, ops_b)
+                && length_a == length_b
+                && htf_exact_eq(source_a, source_b)
+        }
         _ => false,
     }
+}
+
+/// Whether two TA length formulas list the same postfix operations.
+fn formula_ops_eq(a: &Vec<TaFormulaOp>, b: &Vec<TaFormulaOp>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < a.len() {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 /// The certificate of a pair-erasure keep mask: the first index of every
@@ -1114,6 +1154,46 @@ mod tests {
             kept.clone().map(|pc| code[pc].clone()).collect(),
             kept.map(|pc| source_spans[pc]).collect(),
         )
+    }
+
+    fn formula_request(ops: Vec<TaFormulaOp>, default_length: u32) -> CsilInstr {
+        CsilInstr::ReadSecurityExpr {
+            expr: HtfExpr::TaFormula {
+                func: TaFunc::Sma,
+                ta_slot: 0,
+                binding_target: None,
+                ops,
+                default_length,
+                source: Box::new(HtfExpr::Source(pinewasm_hir::BuiltinSeries::Close)),
+            },
+            htf_seconds: 14_400,
+            timeframe_expr: None,
+            calendar_months: None,
+            gaps_on: false,
+            lookahead_on: false,
+        }
+    }
+
+    /// A same-symbol request with a calculated TA length is identical to
+    /// itself, so the pair-erasure passes can keep it; a different formula or
+    /// default length is not.
+    #[test]
+    fn ta_formula_requests_compare_exactly() {
+        use TaFormulaOp::{Add, Const, Input, Mul};
+        let plus = formula_request(vec![Input(0), Const(1), Add], 5);
+        assert!(instr_exact_eq(&plus, &plus.clone()));
+        assert!(!instr_exact_eq(
+            &plus,
+            &formula_request(vec![Input(0), Const(1), Mul], 5)
+        ));
+        assert!(!instr_exact_eq(
+            &plus,
+            &formula_request(vec![Input(0), Const(1)], 5)
+        ));
+        assert!(!instr_exact_eq(
+            &plus,
+            &formula_request(vec![Input(0), Const(1), Add], 6)
+        ));
     }
 
     #[test]
