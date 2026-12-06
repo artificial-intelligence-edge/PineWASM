@@ -4272,8 +4272,7 @@ fn assert_same_values(got: &[f64], expected: &[f64], what: &str) {
     }
 }
 
-/// `spaced_walk` with volume missing on every eleventh bar and an infinite
-/// volume on one bar.
+/// `spaced_walk` with volume missing on every eleventh bar.
 fn holey_volume_walk(n: usize) -> Vec<Bar> {
     let mut bars = spaced_walk(n, 3_600_000, true);
     for (i, b) in bars.iter_mut().enumerate() {
@@ -4493,8 +4492,8 @@ fn a_window_as_long_as_the_buckets_yields_exactly_its_last_value() {
     let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
     assert_same_values(&got, &closes, "one bucket per bar");
 
-    // `ta.hma(n)` smooths its difference over `floor(sqrt(n))` more
-    // buckets, so its first value needs `n + floor(sqrt(n))` of them.
+    // `ta.hma(n)` smooths its difference over a window of `round(sqrt(n))`
+    // buckets, so its first value needs `n + round(sqrt(n)) - 1` of them.
     for (function, at_fill) in [("ta.wma", 1), ("ta.hma", 0), ("ta.vwma", 1)] {
         let source = format!(
             concat!(
@@ -4510,7 +4509,7 @@ fn a_window_as_long_as_the_buckets_yields_exactly_its_last_value() {
         // The whole feed, then a prefix as long as the window.
         for (fill, fraction) in [(bars.len(), None), (25, Some(25.0 / bars.len() as f64))] {
             let fill_i = fill as i64;
-            let first_hma = |n: i64| n + (n as f64).sqrt().floor() as i64;
+            let first_hma = |n: i64| n + (n as f64).sqrt().round() as i64 - 1;
             let mut cases = vec![(fill_i, at_fill), (fill_i + 1, 0)];
             if function == "ta.hma" {
                 // The longest length whose first value lands on the last bucket.
