@@ -1415,10 +1415,15 @@ pub struct StandaloneWasmBuildConfig {
     /// Free-form text inputs (`input.string`, `input.timeframe` and
     /// `input.session` without `options=`, `input.symbol`,
     /// `input.text_area`) held at a fixed value, by input declaration id.
-    /// The module runs each held input exactly as an interpreter run that
-    /// overrides it with the same string. A held input has no wire
-    /// parameter, and its text is compiled into the module. Empty by
-    /// default, which emits the same bytes as before this option existed.
+    /// The module runs each held input as an interpreter run that overrides
+    /// it with the same string, apart from the documented same-symbol
+    /// `request.security` differences (docs/aot.md). A held input has no
+    /// wire parameter. Its text may be compiled into the module (a
+    /// strategy's broker configuration carries it), so it is not secret; a
+    /// value that matches no string constant is emitted only as a handle, so
+    /// the module bytes do not tell such values apart. At most
+    /// [`MAX_HELD_TEXT_INPUTS`] entries. Empty by default, which emits the
+    /// same bytes as before this option existed.
     pub held_text_inputs: BTreeMap<u32, String>,
 }
 
@@ -1455,6 +1460,16 @@ impl std::fmt::Debug for StandaloneWasmBuildConfig {
 /// ([`StandaloneWasmBuildConfig::held_text_inputs`]): sixteen values at the
 /// per-value limit, [`MAX_INPUT_ACTIVE_STRING_BYTES`].
 pub const MAX_HELD_TEXT_TOTAL_BYTES: usize = 16 * MAX_INPUT_ACTIVE_STRING_BYTES;
+
+/// The largest held value, in bytes: the interpreter's input-string limit,
+/// [`MAX_INPUT_ACTIVE_STRING_BYTES`].
+pub const MAX_HELD_TEXT_VALUE_BYTES: usize = MAX_INPUT_ACTIVE_STRING_BYTES;
+
+/// The most entries one build may hold
+/// ([`StandaloneWasmBuildConfig::held_text_inputs`]): each names a distinct
+/// declared input, and an artifact carries at most [`runtime::MAX_INPUTS`]
+/// inputs.
+pub const MAX_HELD_TEXT_INPUTS: usize = runtime::MAX_INPUTS as usize;
 
 /// Options for [`compile_standalone_wasm_program`].
 #[derive(Debug, Clone)]
@@ -1983,7 +1998,8 @@ pub fn standalone_eligibility(
 }
 
 /// Refuses a held entry that the projection cannot run as an interpreter
-/// override would: an id with no declaration, a declaration that is not a
+/// override would: more entries than [`MAX_HELD_TEXT_INPUTS`], an id with no
+/// declaration, a declaration that is not a
 /// free-form text input, and text over the per-value or total limit.
 /// Messages name the input id and sizes only, never the held text.
 fn check_held_text_inputs(
@@ -1996,6 +2012,12 @@ fn check_held_text_inputs(
             Some(StandaloneRefusalSite::Input { id }),
         )
     };
+    if let Some(&id) = held.keys().nth(MAX_HELD_TEXT_INPUTS) {
+        return Err(refuse(
+            id,
+            format!("held_text_inputs has more than {MAX_HELD_TEXT_INPUTS} entries"),
+        ));
+    }
     let mut total = 0usize;
     for (&id, value) in held {
         let Some(decl) = program.inputs.iter().find(|decl| decl.id == id) else {

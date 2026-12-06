@@ -455,18 +455,31 @@ script or fail the run (see the signal slice in
 [aot.md](aot.md#12-standalone-webassembly-interfaces)); pass `false` for an
 artifact that reproduces every failure of the interpreter run.
 `held_text_inputs` is a `Map<number, string>` keyed by input declaration id,
-like `RunOptions.inputs`; a plain object, a key that is not a non-negative
-integer, or a value that is not a string throws. Each entry holds a free-form
-text input (`input.string`, `input.timeframe` and `input.session` without
-`options=`, `input.symbol`, `input.text_area`) at that value for this
-artifact, so a host that builds one artifact per value can compile programs
-that read such inputs. The artifact behaves as an interpreter run that
-overrides the same inputs with the same strings. A held input has no wire
-parameter and is absent from the parameter schema; its text is compiled into
-the module and is not secret. Each value is limited to 64 KiB and all held
-values to 1 MiB in total. An unknown id, a non-text input, an input with an
-`options=` list (select it with `params` instead) or a value over a limit is
-refused with kind `StandaloneWasmInvalidOptions` and site `{ input }`.
+like `RunOptions.inputs`. As there, the decoder reads any iterable of
+`[id, text]` pairs (an array of pairs or a generator, for example), but `Map`
+is the supported form. An object that is not iterable throws, even `{}`, as do
+a key that is not a non-negative integer and a value that is not a string.
+Each entry holds a free-form text input (`input.string`, `input.timeframe` and
+`input.session` without `options=`, `input.symbol`, `input.text_area`) at that
+value for this artifact, so a host that builds one artifact per value can
+compile programs that read such inputs. The artifact behaves as an interpreter
+run that overrides the same inputs with the same strings, except for the
+documented [same-symbol `request.security`
+differences](aot.md#12-standalone-webassembly-interfaces): for example, a held
+timeframe below the chart's stops the interpreter run with an error, while the
+module returns values. A string with a lone surrogate is not valid UTF-8, so
+each lone surrogate is held as U+FFFD, as it would be in a script literal. A
+held input has no wire parameter and is absent from the parameter schema. Its
+text may be compiled into the module (a strategy's broker configuration
+carries it), so do not treat it as secret. `moduleSha256` does not tell held
+values apart when none of them matches a string constant in the script: the
+module then carries only a handle for the value. At most 500 entries can be
+held, each value is limited to 64 KiB and all held values to 1 MiB in total;
+decoding stops at the first limit it crosses, so an endless iterator or a
+huge string is not read in full. An unknown id, a non-text input, an input
+with an `options=` list (select it with `params` instead) or a value over a
+limit is refused with kind `StandaloneWasmInvalidOptions` and site
+`{ input }`.
 Concatenation, `str.*` calls, ordering comparisons and `time()` session or
 timeframe arguments that read a held value are still refused, and a held
 calendar-week or calendar-month timeframe still refuses the

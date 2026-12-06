@@ -1514,19 +1514,75 @@ struct StandaloneWasmOptionsInput {
     /// `Map<number, string>` keyed by input declaration id. Absent or `null`
     /// holds nothing.
     #[serde(default, deserialize_with = "held_text_inputs")]
-    held_text_inputs: Option<BTreeMap<u32, String>>,
+    held_text_inputs: Option<HeldTextInputsInput>,
+}
+
+/// The decoded `held_text_inputs` option.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HeldTextInputsInput {
+    /// The entries read, by input declaration id.
+    held: BTreeMap<u32, String>,
+    /// Set when decoding stopped at a limit before reading every entry: the
+    /// input id it stopped at and the refusal message, which names ids and
+    /// sizes only. The compile then refuses as the compiler's own check of
+    /// the full map would, as `StandaloneWasmInvalidOptions` at that input.
+    stopped: Option<(u32, String)>,
+}
+
+/// One held value as the decoder reads it.
+enum HeldText {
+    Text(String),
+    /// A JavaScript string of this many UTF-16 code units, which is over the
+    /// per-value limit and was not copied. Each code unit is at least one
+    /// UTF-8 byte, so the text is at least this many bytes.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    TooLong(usize),
+}
+
+impl<'de> Deserialize<'de> for HeldText {
+    #[cfg(target_arch = "wasm32")]
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Measure the JavaScript string before copying it out of the JS heap.
+        let value: JsValue = serde_wasm_bindgen::preserve::deserialize(deserializer)?;
+        let Some(text) = value.dyn_ref::<js_sys::JsString>() else {
+            return Err(serde::de::Error::custom(
+                "held_text_inputs values must be strings",
+            ));
+        };
+        let units = text.length() as usize;
+        if units > pinewasm_aot::MAX_HELD_TEXT_VALUE_BYTES {
+            return Ok(Self::TooLong(units));
+        }
+        value
+            .as_string()
+            .map(Self::Text)
+            .ok_or_else(|| serde::de::Error::custom("held_text_inputs values must be strings"))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::Text)
+    }
 }
 
 /// Decodes `held_text_inputs`: `null` or absent is `None`, a map is decoded
 /// entry by entry and refuses a repeated id instead of keeping the last
-/// value, and any other value is refused.
-fn held_text_inputs<'de, D>(deserializer: D) -> Result<Option<BTreeMap<u32, String>>, D::Error>
+/// value, and any other value is refused. From JavaScript the map is a `Map`
+/// or another iterable of `[id, text]` pairs; an object that is not iterable
+/// is refused, even an empty one.
+///
+/// Decoding stops at the first entry past [`pinewasm_aot::MAX_HELD_TEXT_INPUTS`],
+/// at the first value whose JavaScript length already exceeds the per-value
+/// limit, and once the text read exceeds
+/// [`pinewasm_aot::MAX_HELD_TEXT_TOTAL_BYTES`], so neither a long map, an
+/// endless iterator nor a huge string is read in full before the refusal.
+fn held_text_inputs<'de, D>(deserializer: D) -> Result<Option<HeldTextInputsInput>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     struct HeldMap;
     impl<'de> serde::de::Visitor<'de> for HeldMap {
-        type Value = BTreeMap<u32, String>;
+        type Value = HeldTextInputsInput;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a map from input id to held text")
         }
@@ -1534,20 +1590,66 @@ where
         where
             A: serde::de::MapAccess<'de>,
         {
-            let mut held = BTreeMap::new();
-            while let Some((id, value)) = map.next_entry::<u32, String>()? {
-                if held.insert(id, value).is_some() {
+            use pinewasm_aot::{
+                MAX_HELD_TEXT_INPUTS, MAX_HELD_TEXT_TOTAL_BYTES, MAX_HELD_TEXT_VALUE_BYTES,
+            };
+            let mut decoded = HeldTextInputsInput::default();
+            let mut total = 0usize;
+            while let Some(id) = map.next_key::<u32>()? {
+                if decoded.held.len() == MAX_HELD_TEXT_INPUTS {
+                    decoded.stopped = Some((
+                        id,
+                        format!("held_text_inputs has more than {MAX_HELD_TEXT_INPUTS} entries"),
+                    ));
+                    // The JSON decoder below must step past this entry's value.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    break;
+                }
+                let value = match map.next_value::<HeldText>()? {
+                    HeldText::Text(value) => value,
+                    HeldText::TooLong(units) => {
+                        decoded.stopped = Some((
+                            id,
+                            format!(
+                                "held_text_inputs value for input {id} is at least {units} bytes, over the {MAX_HELD_TEXT_VALUE_BYTES}-byte limit"
+                            ),
+                        ));
+                        break;
+                    }
+                };
+                if decoded.held.contains_key(&id) {
                     return Err(serde::de::Error::custom(format!(
                         "held_text_inputs repeats input id {id}"
                     )));
                 }
+                total = total.saturating_add(value.len());
+                if total > MAX_HELD_TEXT_TOTAL_BYTES {
+                    decoded.stopped = Some((
+                        id,
+                        format!(
+                            "held_text_inputs reach at least {total} bytes in total at input {id}, over the {MAX_HELD_TEXT_TOTAL_BYTES}-byte limit"
+                        ),
+                    ));
+                    break;
+                }
+                decoded.held.insert(id, value);
             }
-            Ok(held)
+            // A JSON map is already parsed and its decoder requires every
+            // entry to be consumed; a JavaScript iterator is left unread.
+            #[cfg(not(target_arch = "wasm32"))]
+            if decoded.stopped.is_some() {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+            }
+            Ok(decoded)
         }
     }
     struct OptionalHeldMap;
     impl<'de> serde::de::Visitor<'de> for OptionalHeldMap {
-        type Value = Option<BTreeMap<u32, String>>;
+        type Value = Option<HeldTextInputsInput>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("null or a map from input id to held text")
         }
@@ -1557,6 +1659,30 @@ where
         fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
             Ok(None)
         }
+        #[cfg(target_arch = "wasm32")]
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            use serde::Deserializer as _;
+            // serde-wasm-bindgen reads a non-iterable object through
+            // `Object.entries`, so `{}` would decode as an empty map. Only an
+            // iterable of pairs is accepted.
+            let value: JsValue = serde_wasm_bindgen::preserve::deserialize(deserializer)?;
+            if value.is_object()
+                && !js_sys::Reflect::get(&value, &js_sys::Symbol::iterator())
+                    .is_ok_and(|iterator| iterator.is_function())
+            {
+                return Err(serde::de::Error::custom(
+                    "held_text_inputs must be a Map or an iterable of [id, text] pairs, not a plain object",
+                ));
+            }
+            serde_wasm_bindgen::Deserializer::from(value)
+                .deserialize_map(HeldMap)
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
         where
             D: serde::Deserializer<'de>,
@@ -1764,7 +1890,11 @@ fn standalone_wasm_build(
                 .max_collection_elements
                 .map_or(pinewasm_aot::heap_defaults::MAX_ELEMENTS, u64::from),
             signal_slice: options.signal_slice.unwrap_or(true),
-            held_text_inputs: options.held_text_inputs.clone().unwrap_or_default(),
+            held_text_inputs: options
+                .held_text_inputs
+                .as_ref()
+                .map(|held| held.held.clone())
+                .unwrap_or_default(),
         },
     )
 }
@@ -1785,6 +1915,16 @@ fn compile_standalone_wasm_bytes(
     program: &pinewasm_compiler::Program,
     options: &StandaloneWasmOptionsInput,
 ) -> Result<Vec<u8>, Box<StandaloneWasmRefusalDetail>> {
+    if let Some((id, message)) = options
+        .held_text_inputs
+        .as_ref()
+        .and_then(|held| held.stopped.clone())
+    {
+        return Err(Box::new(StandaloneWasmRefusalDetail::new(
+            &pinewasm_aot::AotError::StandaloneWasmInvalidOptions(message),
+            Some(StandaloneWasmRefusalSite::Input(id)),
+        )));
+    }
     let (opts, config) = standalone_wasm_build(options);
     pinewasm_aot::compile_standalone_wasm_program_explained(program, &opts, &config).map_err(
         |refused| {
@@ -3143,7 +3283,10 @@ mod tests {
         };
         assert_eq!(
             decode(r#","held_text_inputs":{"0":"D","3":""}"#).unwrap(),
-            Some(BTreeMap::from([(0, "D".to_string()), (3, String::new())]))
+            Some(HeldTextInputsInput {
+                held: BTreeMap::from([(0, "D".to_string()), (3, String::new())]),
+                stopped: None,
+            })
         );
         assert_eq!(decode(r#","held_text_inputs":null"#).unwrap(), None);
         assert_eq!(decode("").unwrap(), None);
@@ -3179,6 +3322,114 @@ mod tests {
                 "{key} must be refused"
             );
         }
+    }
+
+    /// Decodes `held_text_inputs` from the JSON text of a map.
+    fn decode_held(map: &str) -> HeldTextInputsInput {
+        serde_json::from_str::<StandaloneWasmOptionsInput>(&format!(
+            r#"{{"module_type":"indicator","held_text_inputs":{map}}}"#
+        ))
+        .expect("decodes")
+        .held_text_inputs
+        .expect("held")
+    }
+
+    /// The JSON text of a map from ids `0..count` to `value`.
+    fn held_map(count: usize, value: &str) -> String {
+        let entries: Vec<String> = (0..count)
+            .map(|id| format!(r#""{id}":"{value}""#))
+            .collect();
+        format!("{{{}}}", entries.join(","))
+    }
+
+    #[test]
+    fn held_text_inputs_decode_stops_past_the_entry_limit() {
+        use pinewasm_aot::MAX_HELD_TEXT_INPUTS;
+        let at_limit = decode_held(&held_map(MAX_HELD_TEXT_INPUTS, ""));
+        assert_eq!(at_limit.held.len(), MAX_HELD_TEXT_INPUTS);
+        assert_eq!(at_limit.stopped, None);
+        // Far past the limit, decoding keeps only the entries before it.
+        let over = decode_held(&held_map(4 * MAX_HELD_TEXT_INPUTS, ""));
+        assert_eq!(over.held.len(), MAX_HELD_TEXT_INPUTS);
+        let (id, message) = over.stopped.expect("stopped at the entry limit");
+        assert_eq!(id, MAX_HELD_TEXT_INPUTS as u32);
+        assert!(
+            message.contains(&format!("more than {MAX_HELD_TEXT_INPUTS} entries")),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn held_text_inputs_decode_stops_past_the_total_limit() {
+        use pinewasm_aot::{MAX_HELD_TEXT_TOTAL_BYTES, MAX_HELD_TEXT_VALUE_BYTES};
+        const SECRET: &str = "held-value-marker";
+        let value = format!(
+            "{SECRET}{}",
+            "a".repeat(MAX_HELD_TEXT_VALUE_BYTES - SECRET.len())
+        );
+        let fill = MAX_HELD_TEXT_TOTAL_BYTES / MAX_HELD_TEXT_VALUE_BYTES;
+        let at_limit = decode_held(&held_map(fill, &value));
+        assert_eq!(at_limit.held.len(), fill);
+        assert_eq!(at_limit.stopped, None);
+        let over = decode_held(&held_map(fill + 4, &value));
+        assert_eq!(over.held.len(), fill, "nothing past the limit is kept");
+        let (id, message) = over.stopped.expect("stopped at the total limit");
+        assert_eq!(id, fill as u32);
+        assert!(
+            message.contains(&format!("{MAX_HELD_TEXT_TOTAL_BYTES}-byte limit")),
+            "{message}"
+        );
+        assert!(!message.contains(SECRET), "{message}");
+    }
+
+    /// A decode that stopped at a limit is refused as the compiler refuses
+    /// the full map: the same code, kind and class at an input site.
+    #[test]
+    fn held_text_inputs_stopped_decode_is_the_compiler_refusal_kind() {
+        use pinewasm_aot::{MAX_HELD_TEXT_INPUTS, MAX_HELD_TEXT_TOTAL_BYTES};
+        let program = front_end(concat!(
+            "//@version=6\n",
+            "indicator(\"HELD\")\n",
+            "mode = input.string(\"D\", \"Mode\")\n",
+            "plot(mode == \"D\" and close > open ? 1 : -1, \"Signal\")\n",
+        ));
+        let with_held = |map: &str| {
+            standalone_options(&format!(
+                r#"{{"module_type":"indicator","held_text_inputs":{map}}}"#
+            ))
+        };
+        let options = with_held(&held_map(MAX_HELD_TEXT_INPUTS + 1, ""));
+        let stopped = compile_standalone_wasm_bytes(&program, &options).expect_err("refused");
+        assert_eq!(stopped.kind, "StandaloneWasmInvalidOptions");
+        assert_eq!(stopped.class, "capability");
+        // The compiler's own check of the full map gives the same refusal.
+        let (opts, mut config) = standalone_wasm_build(&with_held("null"));
+        config.held_text_inputs = (0..=MAX_HELD_TEXT_INPUTS as u32)
+            .map(|id| (id, String::new()))
+            .collect();
+        let compiler =
+            pinewasm_aot::compile_standalone_wasm_program_explained(&program, &opts, &config)
+                .expect_err("refused");
+        let site = compiler
+            .eligibility()
+            .and_then(pinewasm_aot::StandaloneRefusal::site)
+            .map(StandaloneWasmRefusalSite::from);
+        assert_eq!(
+            site,
+            Some(StandaloneWasmRefusalSite::Input(
+                MAX_HELD_TEXT_INPUTS as u32
+            ))
+        );
+        assert_eq!(
+            *stopped,
+            StandaloneWasmRefusalDetail::new(compiler.error(), site)
+        );
+        // A total past its limit stops at the input that crossed it.
+        let big = "a".repeat(MAX_HELD_TEXT_TOTAL_BYTES);
+        let options = with_held(&format!(r#"{{"0":"D","1":"{big}","2":"{big}"}}"#));
+        let stopped = compile_standalone_wasm_bytes(&program, &options).expect_err("refused");
+        assert_eq!(stopped.kind, "StandaloneWasmInvalidOptions");
+        assert_eq!(stopped.site, Some(StandaloneWasmRefusalSite::Input(1)));
     }
 
     #[test]

@@ -112,6 +112,8 @@ assert.deepEqual({ ...unknown.site }, { input: 7 });
 const refused = /invalid standalone WebAssembly options/;
 for (const [what, value] of [
   ['a plain object', { 0: 'D' }],
+  ['an empty plain object', {}],
+  ['an object with only inherited keys', Object.create({ 0: 'D' })],
   ['a fractional key', new Map([[1.5, 'D']])],
   ['a negative key', new Map([[-1, 'D']])],
   ['a non-string value', new Map([[0, 5]])],
@@ -123,5 +125,40 @@ for (const [what, value] of [
 // The decoder reads an array of [id, text] pairs as entries, as it does for
 // RunOptions.inputs; it is the same build as the Map.
 assert.equal(build(held, { held_text_inputs: [[0, 'D']] }).moduleSha256, heldDigest);
+
+// A lone surrogate cannot be UTF-8; it is held as U+FFFD, so it selects a
+// script's U+FFFD literal.
+const replacement = program(
+  '//@version=6\nindicator(\'FFFD\')\nmode = input.string(\'D\', \'Mode\')\n' +
+    'plot(mode == \'�\' and close > open ? 1 : -1, \'Signal\')\n',
+);
+const replacementDigest = build(replacement, { held_text_inputs: new Map([[0, '�']]) }).moduleSha256;
+assert.notEqual(build(replacement, { held_text_inputs: new Map([[0, 'X']]) }).moduleSha256, replacementDigest);
+for (const lone of ['\uD800', '\uDC00']) {
+  assert.equal(
+    build(replacement, { held_text_inputs: new Map([[0, lone]]) }).moduleSha256,
+    replacementDigest,
+    'a lone surrogate is held as U+FFFD',
+  );
+}
+
+// Decoding stops at a limit and refuses as the compiler does for the whole
+// map: an endless iterator returns, and an oversized string is refused by
+// its JavaScript length.
+function* endless() {
+  for (let id = 0; ; id += 1) yield [id, ''];
+}
+const tooMany = build(held, { held_text_inputs: endless() }).refused;
+assert.equal(tooMany?.kind, 'StandaloneWasmInvalidOptions');
+assert.deepEqual({ ...tooMany.site }, { input: 500 });
+assert.match(tooMany.message, /more than 500 entries/);
+const huge = build(held, { held_text_inputs: new Map([[0, 'a'.repeat(50 * 1024 * 1024)]]) }).refused;
+assert.equal(huge?.kind, 'StandaloneWasmInvalidOptions');
+assert.deepEqual({ ...huge.site }, { input: 0 });
+assert.match(huge.message, /over the 65536-byte limit/);
+const total = new Map(Array.from({ length: 20 }, (_, id) => [id, 'a'.repeat(65536)]));
+const overTotal = build(held, { held_text_inputs: total }).refused;
+assert.equal(overTotal?.kind, 'StandaloneWasmInvalidOptions');
+assert.deepEqual({ ...overTotal.site }, { input: 16 });
 console.log('Held text input package regression passed.');
 ";

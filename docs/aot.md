@@ -882,13 +882,18 @@ same string: equality, inequality and `switch` against string constants
 compile natively, and a held timeframe drives `request.security` (below).
 Content operations on a held value (concatenation, `str.*`, ordering
 comparisons, and `time()` timeframe or session arguments) still need
-`host.vm`. A held input has no wire parameter, and its text is compiled into
-the module (and, for a strategy, into the broker configuration), so it is not
-secret. The build refuses, as `StandaloneWasmInvalidOptions` with an `Input`
-site, an id the program does not declare, an input that is not a text input,
-a text input with an `options=` list, a value over the 64 KiB input-string
-limit, and held values over 1 MiB in total; refusal messages name the input
-id and sizes, never the text. Holding nothing emits the same bytes as before
+`host.vm`. The documented same-symbol `request.security` differences below
+still apply: a held timeframe below the chart's stops the interpreter run with
+an error, while the module resamples and returns values. A held input has no
+wire parameter. Its text may be compiled into the module (a strategy's broker
+configuration carries it), so do not treat it as secret. A held value that
+matches no string constant in the program is emitted only as a constant-pool
+handle, so the module digest does not tell such values apart. The build
+refuses, as `StandaloneWasmInvalidOptions` with an `Input` site, more than 500
+held entries, an id the program does not declare, an input that is not a text
+input, a text input with an `options=` list, a value over the 64 KiB
+input-string limit, and held values over 1 MiB in total; refusal messages name
+the input id and sizes, never the text. Holding nothing emits the same bytes as before
 the option existed.
 
 The projection erases a drawing or table output effect, or a formatting,

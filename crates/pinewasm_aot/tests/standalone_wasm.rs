@@ -4499,6 +4499,28 @@ fn held_text_input_refusals() {
         "{message}"
     );
     assert!(!message.contains(SECRET), "{message}");
+
+    // The entry count: one entry past the limit is refused at that entry,
+    // ahead of the unknown ids it must contain.
+    let ids: Vec<(u32, &str)> = (0..=pinewasm_aot::MAX_HELD_TEXT_INPUTS as u32)
+        .map(|id| (id, ""))
+        .collect();
+    let refusal = held_refusal(source, &ids);
+    assert_eq!(refusal.kind(), "StandaloneWasmInvalidOptions");
+    assert_eq!(
+        refusal.site(),
+        Some(StandaloneRefusalSite::Input {
+            id: pinewasm_aot::MAX_HELD_TEXT_INPUTS as u32
+        })
+    );
+    let message = refusal.as_aot_error().to_string();
+    assert!(
+        message.contains(&format!(
+            "more than {} entries",
+            pinewasm_aot::MAX_HELD_TEXT_INPUTS
+        )),
+        "{message}"
+    );
 }
 
 #[test]
