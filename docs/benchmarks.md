@@ -209,8 +209,14 @@ replace that suite's unimplemented AOT tiers.
 
 ```sh
 cargo run --release -p pinewasm_aot --example large_strategy_bench
-cargo run --release -p pinewasm_aot --example large_strategy_bench -- --bars 20000 --warm 5
+cargo run --release -p pinewasm_aot --example large_strategy_bench -- --bars 5000 --warm 5
 ```
+
+A run that stops early prints `-` for its throughput and the error as its
+status. The large size charges about 226,900 units per bar, so it uses up the
+default `max_instructions_per_run` budget of 4,000,000,000 units after about
+17,600 bars, and its `vm` cell stops with `RunInstructionLimitExceeded` on a
+longer feed.
 
 The generator
 ([`tests/support/large_strategy.rs`](../crates/pinewasm_aot/tests/support/large_strategy.rs))
@@ -273,10 +279,10 @@ long enough history, whatever the route's speed.
 ### Profile counts
 
 The counts below do not depend on the host. They are a pure function of the
-generated source and the feed: the default 10,000 synthetic bars, at commit
-c0b1925. Wall-clock times are left out on purpose, because the host that
-recorded them was running other builds. Run the harness on a quiet machine to
-get times.
+generated source and the feed: the default 10,000 synthetic bars, measured
+with this harness on top of c0b1925. Wall-clock times are left out on
+purpose, because the host that recorded them was running other builds. Run
+the harness on a quiet machine to get times.
 That build did not link the chart runtime, so every `chart_wasm` cell was a
 `ChartRuntimeUnavailable` refusal.
 

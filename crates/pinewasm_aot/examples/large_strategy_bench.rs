@@ -140,9 +140,15 @@ fn run_all(settings: &Settings) {
                 .as_f64()
                 .map_or("-".to_string(), |bytes| format!("{:.1}", bytes / 1024.0))
         };
-        let bars_per_s = row["run_ns"].as_f64().map_or("-".to_string(), |ns| {
-            format!("{:.0}", settings.bars as f64 / (ns / 1e9))
-        });
+        // Only a completed run has a throughput. The interpreter records the
+        // bars it ran; a completed standalone run ran the whole feed.
+        let bars_run = row["bars_executed"]
+            .as_f64()
+            .unwrap_or(settings.bars as f64);
+        let bars_per_s = match (row["status"].as_str(), row["run_ns"].as_f64()) {
+            (Some("ok"), Some(ns)) => format!("{:.0}", bars_run / (ns / 1e9)),
+            _ => "-".to_string(),
+        };
         println!(
             "{:<11} {:<7} {:>8} {:>8} {:>9} {:>9} {:>10} {:>9} {:>10}  {}",
             row["route"].as_str().unwrap_or("?"),
