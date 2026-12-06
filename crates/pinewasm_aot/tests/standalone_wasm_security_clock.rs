@@ -458,3 +458,88 @@ fn a_requested_calculated_length_out_of_range_is_an_error() {
         );
     }
 }
+
+/// A strategy that loops `k` times on its first bar, then reads a
+/// same-symbol request whose length is `length`.
+fn budget_script(length: &str) -> String {
+    format!(
+        concat!(
+            "//@version=6\n",
+            "strategy(\"Request budget\", initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1)\n",
+            "n = input.int(4, \"N\")\n",
+            "k = input.int(1, \"K\")\n",
+            "float s = 0.0\n",
+            "if barstate.isfirst\n",
+            "    for j = 1 to k\n",
+            "        s += 1\n",
+            "slow = request.security(syminfo.tickerid, \"60\", ta.sma(close, {length}))\n",
+            "if close + s > slow\n",
+            "    strategy.entry(\"L\", strategy.long)\n",
+        ),
+        length = length,
+    )
+}
+
+/// Whether the module runs `k` loop iterations within its budget.
+fn module_fits(wasm: &[u8], data: &MarketData, k: i64) -> bool {
+    match evaluate(
+        wasm,
+        &request_with_params(data, &format!("{{\"n\":4,\"k\":{k}}}")),
+        None,
+    ) {
+        Outcome::Ok(_) => true,
+        Outcome::Error(error) => {
+            assert!(error.contains("instruction budget exceeded"), "k={k}: {error}");
+            false
+        }
+        Outcome::Trap(trap) => panic!("k={k}: {trap}"),
+    }
+}
+
+/// Whether the interpreter runs `k` loop iterations within its budget.
+fn vm_fits(source: &str, data: &MarketData, k: i64) -> bool {
+    match vm_trade_times_with_inputs(source, data, &[(1, k)]) {
+        Ok(_) => true,
+        Err(errors) => {
+            assert_eq!(
+                errors[0].kind,
+                pinewasm_vm::RuntimeErrorKind::InstructionLimitExceeded,
+                "k={k}: {errors:?}"
+            );
+            false
+        }
+    }
+}
+
+/// The interpreter and the module charge a same-symbol request the same
+/// instruction budget whether its length is a literal, a direct input, or a
+/// calculated formula: both reach the per-bar limit at the same loop count.
+#[test]
+fn a_requested_formula_costs_the_same_budget_in_the_module_and_the_interpreter() {
+    let data = feed(MIDNIGHT, 8);
+    let long = format!("n{}", " + 1".repeat(15));
+    let mut previous: Option<i64> = None;
+    for length in ["4", "n", "n + 1", long.as_str()] {
+        let source = budget_script(length);
+        let wasm = module(&source);
+        // The largest loop count the module fits. The boundary moves little
+        // between the lengths, so later searches start near the first.
+        let (mut lo, mut hi) = match previous {
+            Some(k) => (k - 64, k + 64),
+            None => (1, 64_000_000),
+        };
+        assert!(module_fits(&wasm, &data, lo), "{length}: k={lo}");
+        assert!(!module_fits(&wasm, &data, hi), "{length}: k={hi}");
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if module_fits(&wasm, &data, mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        assert!(vm_fits(&source, &data, lo), "{length}: k={lo}");
+        assert!(!vm_fits(&source, &data, lo + 1), "{length}: k={}", lo + 1);
+        previous = Some(lo);
+    }
+}

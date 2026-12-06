@@ -7685,11 +7685,12 @@ impl Vm {
             HtfExpr::History { source, .. }
             | HtfExpr::Ta { source, .. }
             | HtfExpr::TaInput { source, .. }
-            | HtfExpr::Neg(source) => 1u64.saturating_add(Self::htf_input_binding_work(source)),
-            // Evaluating the formula costs one unit per operation.
-            HtfExpr::TaFormula { ops, source, .. } => 1u64
-                .saturating_add(ops.len() as u64)
-                .saturating_add(Self::htf_input_binding_work(source)),
+            | HtfExpr::Neg(source)
+            // A formula is one node, like the standalone runtime counts it:
+            // its evaluation is bounded by the 32-operation formula limit.
+            | HtfExpr::TaFormula { source, .. } => {
+                1u64.saturating_add(Self::htf_input_binding_work(source))
+            }
             HtfExpr::Binary { lhs, rhs, .. } => 1u64
                 .saturating_add(Self::htf_input_binding_work(lhs))
                 .saturating_add(Self::htf_input_binding_work(rhs)),
