@@ -58,7 +58,8 @@ detailed endpoint checks passed across the four workloads; the [benchmark report
 describes the method and gives every workload's results.
 
 The [pinewasm-benchmarks repository][benchmark-repo] contains the raw measurements and harness.
-You can [verify the ratios offline](docs/benchmarks.md#reproduce-the-benchmarks) from a fresh clone.
+Run `cargo xtask benchmark-claims` from a clone of this repository to
+[recompute these ratios](docs/benchmarks.md#check-the-published-figures) from the stored samples.
 Repeating the timed runs requires a separate checkout containing the measured PineWASM 21.1.0 revision, `20d6304`.
 
 ## Quickstart

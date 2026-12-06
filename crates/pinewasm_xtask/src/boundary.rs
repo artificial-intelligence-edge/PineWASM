@@ -50,6 +50,7 @@ const PUBLIC_PATTERNS: &[&str] = &[
     r"^tests/(compile-fail|compile-pass|regression)/[A-Za-z0-9_.-]+\.pine$",
     r"^crates/pinewasm_migrate/tests/scripts/(README\.md|[a-z0-9_]+\.(v5\.pine|v6\.pine|findings))$",
     r"^benchmarks/manifests/(node-indicators-v1|subject-tiers-v1)\.json$",
+    r"^benchmarks/claims/speed-claims-v1\.json$",
     r"^benchmarks/workloads/(history|arithmetic|sma|control|persistent|collections|legacy-mixed)\.pine$",
 ];
 
@@ -476,6 +477,7 @@ fn matcher_self_test(matchers: &Matchers) -> TaskResult {
         "benchmarks/manifests/node-indicators-v1.json",
         "benchmarks/manifests/subject-tiers-v1.json",
         "benchmarks/workloads/history.pine",
+        "benchmarks/claims/speed-claims-v1.json",
         "crates/pinewasm_compiler/src/bin/pinewasm_benchmark_subject.rs",
         "crates/pinewasm_xtask/src/benchmark_subject.rs",
         "AGENTS.md",
@@ -521,6 +523,9 @@ fn matcher_self_test(matchers: &Matchers) -> TaskResult {
         "docs/assets/unlisted-image.png",
         "benchmarks/manifests/unlisted-v2.json",
         "benchmarks/workloads/unlisted.pine",
+        "benchmarks/claims/speed-claims-v2.json",
+        "benchmarks/claims/notes.md",
+        "benchmarks/results/subject-tiers-v1.json.gz",
         ".github/ci/unlisted_helper.py",
         ".github/workflows/unlisted.yml",
     ] {
