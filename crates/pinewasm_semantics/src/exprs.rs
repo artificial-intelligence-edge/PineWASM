@@ -70,7 +70,13 @@ impl<'r> Analyzer<'r> {
         // A tuple expression is legal only as the *immediate* expression of a
         // destructuring RHS or a function-body tail. Consume the permission
         // here so it never propagates into sub-expressions: `[a, b] + 1`
-        // analyzes `[a, b]` as an illegal (nested) tuple.
+        // analyzes `[a, b]` as an illegal (nested) tuple. A call to a
+        // tuple-returning user function in that position forwards its tuple,
+        // optionally inside parentheses. The call's arguments are analyzed
+        // with the permission already cleared. `defer_tuple_na` is left set,
+        // so the callee's own tail literal defers bare `na` elements exactly
+        // as an inline literal would; a tuple literal in argument position is
+        // already `E0225`, so the arguments cannot use it.
         let allow_tuple = std::mem::take(&mut self.allow_tuple_expr);
         if let ast::Expr::Tuple { elements, span } = expr {
             return self.analyze_tuple_expr(elements, *span, allow_tuple);
@@ -115,7 +121,17 @@ impl<'r> Analyzer<'r> {
             ast::Expr::Ident(ident) => self.analyze_ident(ident, 0),
             // Parentheses pass the expectation through: `(na)` works
             // wherever `na` does.
-            ast::Expr::Group { inner, .. } => self.analyze_expr_expecting(inner, expected),
+            // A parenthesized call keeps the tuple permission, so
+            // `f(x) => (g(x))` forwards `g`'s tuple like `f(x) => g(x)`. A
+            // parenthesized tuple literal does not.
+            ast::Expr::Group { inner, .. } => {
+                self.allow_tuple_expr = allow_tuple
+                    && matches!(
+                        inner.as_ref(),
+                        ast::Expr::Call { .. } | ast::Expr::Group { .. }
+                    );
+                self.analyze_expr_expecting(inner, expected)
+            }
             ast::Expr::Unary { op, operand, span } => self.analyze_unary(*op, operand, *span),
             ast::Expr::Binary { op, lhs, rhs, span } => self.analyze_binary(*op, lhs, rhs, *span),
             ast::Expr::Ternary {
@@ -129,7 +145,7 @@ impl<'r> Analyzer<'r> {
                 args,
                 type_args,
                 span,
-            } => self.analyze_call_expr(callee, args, type_args, *span),
+            } => self.analyze_call_expr(callee, args, type_args, *span, allow_tuple),
             ast::Expr::MethodCall {
                 receiver,
                 method,
