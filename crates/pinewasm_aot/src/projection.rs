@@ -615,48 +615,6 @@ impl ExprEncoder<'_> {
                 self.out.extend_from_slice(&formula);
                 self.engine_lanes += engine_lanes(*func);
             }
-            // A length calculated from `input.int` values: the formula
-            // follows the header inline and the module evaluates it over the
-            // selected inputs.
-            HtfExpr::TaFormula {
-                func,
-                ta_slot,
-                ops,
-                source,
-                ..
-            } => {
-                if pinewasm_hir::ta_formula_shape_error(ops).is_some() {
-                    return None;
-                }
-                let mut formula = Vec::new();
-                for op in ops {
-                    let (code, c, constant) = match op {
-                        TaFormulaOp::Input(input) => {
-                            let decl = self.program.inputs.get(*input as usize)?;
-                            if decl.kind != InputKind::Int {
-                                return None;
-                            }
-                            (0u8, *input, None)
-                        }
-                        TaFormulaOp::Const(value) => (1, 0, Some(*value)),
-                        TaFormulaOp::Neg => (2, 0, None),
-                        TaFormulaOp::Add => (3, 0, None),
-                        TaFormulaOp::Sub => (4, 0, None),
-                        TaFormulaOp::Mul => (5, 0, None),
-                        TaFormulaOp::Rem => (6, 0, None),
-                    };
-                    formula.push(code);
-                    formula.extend_from_slice(&[0, 0, 0]);
-                    formula.extend_from_slice(&c.to_le_bytes());
-                    if let Some(value) = constant {
-                        formula.extend_from_slice(&value.to_le_bytes());
-                    }
-                }
-                let code = ta_code(*func)?;
-                self.encode(source)?;
-                self.word(7, code, *ta_slot, u32::try_from(formula.len()).ok()?)?;
-                self.out.extend_from_slice(&formula);
-            }
             // A boolean result, the secondary context's `barstate.*`, and a
             // history offset computed from inputs are not carried by the
             // runtime evaluator: the request stays a host site.
