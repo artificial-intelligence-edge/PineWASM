@@ -7171,6 +7171,269 @@ fn input_source_external_lane_reads_values_and_missing_or_stale_lanes_fall_back(
     );
 }
 
+fn external_lane_source(plot_slot: u32) -> pinewasm_hir::ExternalSourceRef {
+    pinewasm_hir::ExternalSourceRef {
+        script_id: "sample-script".to_string(),
+        plot_slot,
+        plot_label: "Signal".to_string(),
+    }
+}
+
+/// Run options that override input `input` with an external lane carrying
+/// `values`, keyed to the same input id.
+fn insert_external_lane(options: &mut RunOptions, input: u32, values: Vec<Option<f64>>) {
+    let source = external_lane_source(input + 1);
+    options.inputs.insert(
+        input,
+        pinewasm_hir::InputValue::ExternalSource(source.clone()),
+    );
+    options
+        .external_sources
+        .insert(input, ExternalSourceLane { source, values });
+}
+
+#[test]
+fn external_source_lane_is_scanned_once_per_run() {
+    let bars = 2_000;
+    let program = compile("indicator(\"S\")\nplot(input.source(close))\n");
+    let close: Vec<f64> = (0..bars).map(|i| 100.0 + i as f64).collect();
+    let data = data_from_close(&close);
+    let lane: Vec<Option<f64>> = (0..bars).map(|i| Some(-(i as f64))).collect();
+    let mut options = RunOptions::default();
+    insert_external_lane(&mut options, 0, lane.clone());
+
+    crate::external_lane_scans::take();
+    let outcome = crate::run(&program, &data, &options);
+    let scans = crate::external_lane_scans::take();
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), lane);
+    assert_eq!(scans, 1);
+}
+
+#[test]
+fn two_external_source_lanes_are_each_scanned_once() {
+    let bars = 500;
+    let program = compile(
+        "indicator(\"S\")\na = input.source(close)\nb = input.source(open)\nplot(a)\nplot(b)\n",
+    );
+    let close: Vec<f64> = (0..bars).map(|i| 100.0 + i as f64).collect();
+    let data = data_from_close(&close);
+    let first: Vec<Option<f64>> = (0..bars).map(|i| Some(-(i as f64))).collect();
+    let second: Vec<Option<f64>> = (0..bars).map(|i| Some(0.5 * i as f64 - 1_000.0)).collect();
+    let mut options = RunOptions::default();
+    insert_external_lane(&mut options, 0, first.clone());
+    insert_external_lane(&mut options, 1, second.clone());
+
+    crate::external_lane_scans::take();
+    let outcome = crate::run(&program, &data, &options);
+    let scans = crate::external_lane_scans::take();
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), first);
+    assert_eq!(floats(&outcome.plots[1].values), second);
+    assert_eq!(scans, 2);
+}
+
+#[test]
+fn unread_external_source_lane_is_never_scanned() {
+    let data = data_from_close(&[10.0, 20.0, 30.0]);
+    let mut options = RunOptions::default();
+    // Key 0 is declared by the first script and undeclared in the second.
+    insert_external_lane(&mut options, 0, vec![Some(1.0), Some(2.0), Some(3.0)]);
+    for source in [
+        // Declares the input, but the read on the untaken branch never runs.
+        "indicator(\"S\")\nplot(bar_index < 0 ? input.source(close) : close)\n",
+        "indicator(\"S\")\nplot(close)\n",
+    ] {
+        let program = compile(source);
+        crate::external_lane_scans::take();
+        let outcome = crate::run(&program, &data, &options);
+        let scans = crate::external_lane_scans::take();
+        assert!(outcome.errors.is_empty(), "{source}: {:?}", outcome.errors);
+        assert_eq!(
+            floats(&outcome.plots[0].values),
+            vec![Some(10.0), Some(20.0), Some(30.0)]
+        );
+        assert_eq!(scans, 0, "{source}");
+    }
+}
+
+#[test]
+fn non_finite_external_source_lane_is_scanned_once_and_falls_back_every_bar() {
+    let bars = 1_000;
+    let program = compile("indicator(\"S\")\nplot(input.source(close))\n");
+    let close: Vec<f64> = (0..bars).map(|i| 100.0 + i as f64).collect();
+    let data = data_from_close(&close);
+    let expected: Vec<Option<f64>> = close.iter().copied().map(Some).collect();
+    for bad in [f64::NAN, f64::INFINITY] {
+        let mut lane: Vec<Option<f64>> = (0..bars).map(|i| Some(-(i as f64))).collect();
+        lane[bars - 10] = Some(bad);
+        let mut options = RunOptions::default();
+        insert_external_lane(&mut options, 0, lane);
+
+        crate::external_lane_scans::take();
+        let outcome = crate::run(&program, &data, &options);
+        let scans = crate::external_lane_scans::take();
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(floats(&outcome.plots[0].values), expected, "{bad}");
+        assert_eq!(scans, 1, "{bad}");
+    }
+}
+
+#[test]
+fn non_source_input_with_external_override_never_scans() {
+    let program = compile("indicator(\"S\")\nplot(input.float(1.5))\n");
+    let data = data_from_close(&[10.0, 20.0, 30.0]);
+    let mut options = RunOptions::default();
+    insert_external_lane(&mut options, 0, vec![Some(1.0), Some(2.0), Some(3.0)]);
+
+    crate::external_lane_scans::take();
+    let outcome = crate::run(&program, &data, &options);
+    let scans = crate::external_lane_scans::take();
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    // An external override on a non-source input resolves to `na`.
+    assert_eq!(floats(&outcome.plots[0].values), vec![None, None, None]);
+    assert_eq!(scans, 0);
+}
+
+#[test]
+fn realtime_session_scans_external_lane_once() {
+    let program = compile("indicator(\"S\")\nplot(input.source(close))\n");
+    let history = 50;
+    let close: Vec<f64> = (0..history).map(|i| 100.0 + i as f64).collect();
+    let data = data_from_close(&close);
+    // One sample per historical bar plus one appended realtime bar.
+    let lane: Vec<Option<f64>> = (0..=history).map(|i| Some(-(i as f64))).collect();
+    let mut options = RunOptions::default();
+    insert_external_lane(&mut options, 0, lane.clone());
+
+    crate::external_lane_scans::take();
+    let mut session = IncrementalSession::new(&program, &data, &options).expect("session");
+    assert_eq!(
+        floats(&session.result().plots[0].values),
+        lane[..history].to_vec()
+    );
+    for (price, is_close) in [(500.0, false), (501.0, false), (502.0, true)] {
+        let outcome = session.advance(&[tick(history, price, is_close)]);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(floats(&outcome.plots[0].values), lane);
+    }
+    let result = session.result();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(floats(&result.plots[0].values), lane);
+    assert_eq!(crate::external_lane_scans::take(), 1);
+}
+
+#[test]
+fn vm_preallocation_budget_counts_external_source_verdicts_at_exact_limit() {
+    let program = compile("indicator(\"M\")\nsrc = input.source(close)\nplot(src)\n");
+    let data = data_from_close(&[1.0, 2.0, 3.0]);
+    let ring = program.history_ring() as usize;
+    let lane = vec![Some(7.0), Some(8.0), Some(9.0)];
+    // Lane key 1 is deliberate and has no declared input. Lane accounting is
+    // not keyed by id, so both option sets carry the same lane payload bytes;
+    // key 1 only removes the matching override-and-lane pair.
+    let options_with_lane_key = |lane_key: u32| {
+        let source = external_lane_source(1);
+        let mut options = RunOptions::default();
+        options
+            .inputs
+            .insert(0, pinewasm_hir::InputValue::ExternalSource(source.clone()));
+        options.external_sources.insert(
+            lane_key,
+            ExternalSourceLane {
+                source,
+                values: lane.clone(),
+            },
+        );
+        options
+    };
+    let matched = options_with_lane_key(0);
+    let exact = crate::vm_preallocation_bytes(&program, &data, &matched, data.bars(), ring)
+        .expect("bounded state arithmetic");
+    let unmatched = crate::vm_preallocation_bytes(
+        &program,
+        &data,
+        &options_with_lane_key(1),
+        data.bars(),
+        ring,
+    )
+    .expect("bounded state arithmetic");
+    assert_eq!(
+        exact - unmatched,
+        std::mem::size_of::<(u32, std::cell::Cell<u8>)>()
+    );
+
+    let allowed = RunOptions {
+        max_vm_bytes_per_run: exact,
+        ..matched.clone()
+    };
+    let outcome = run(&program, &data, &allowed);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), lane);
+
+    let refused = RunOptions {
+        max_vm_bytes_per_run: exact - 1,
+        ..matched
+    };
+    let outcome = run(&program, &data, &refused);
+    assert_eq!(outcome.bars_executed, 0);
+    assert_eq!(
+        outcome.errors[0].kind,
+        RuntimeErrorKind::VmMemoryLimitExceeded
+    );
+}
+
+/// Prints interpreter run times with and without an external `input.source`
+/// lane. Not a gate; run it in release mode to compare builds:
+/// `cargo test --release -p pinewasm_vm --lib external_source_lane_read_timing -- --ignored --nocapture`
+#[test]
+#[ignore = "timing report, not a correctness test"]
+fn external_source_lane_read_timing() {
+    use std::time::{Duration, Instant};
+
+    fn best_of_three(run_once: impl Fn() -> crate::RunOutcome) -> Duration {
+        (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                let outcome = run_once();
+                let elapsed = start.elapsed();
+                assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                elapsed
+            })
+            .min()
+            .expect("three runs")
+    }
+
+    let reading = compile("indicator(\"S\")\nplot(input.source(close))\n");
+    // Declares the input, but the read on the untaken branch never runs.
+    let not_reading =
+        compile("indicator(\"S\")\nplot(bar_index < 0 ? input.source(close) : close)\n");
+    for bars in [10_000usize, 20_000, 40_000, 80_000] {
+        let close: Vec<f64> = (0..bars).map(|i| 100.0 + i as f64).collect();
+        let data = data_from_close(&close);
+        let lane: Vec<Option<f64>> = (0..bars).map(|i| Some(i as f64)).collect();
+        let mut with_lane = RunOptions::default();
+        insert_external_lane(&mut with_lane, 0, lane);
+        let builtin = RunOptions::default();
+
+        let check = crate::run(&reading, &data, &with_lane);
+        assert_eq!(
+            floats(&check.plots[0].values).last().copied().flatten(),
+            Some((bars - 1) as f64),
+            "the reading script must plot the lane"
+        );
+        for (name, program) in [("reading", &reading), ("not_reading", &not_reading)] {
+            let lane_time = best_of_three(|| crate::run(program, &data, &with_lane));
+            let builtin_time = best_of_three(|| crate::run(program, &data, &builtin));
+            println!(
+                "script={name} bars={bars} external_lane_us={} builtin_us={}",
+                lane_time.as_micros(),
+                builtin_time.as_micros()
+            );
+        }
+    }
+}
+
 #[test]
 fn external_source_run_options_round_trip_with_null_na_samples() {
     use pinewasm_hir::{ExternalSourceRef, InputValue};

@@ -41,6 +41,7 @@ use pinewasm_mir::{HandleId, Value};
 use pinewasm_span::Span;
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
@@ -1441,6 +1442,37 @@ impl ExternalSourceLane {
             && self.source.same_lane(source)
             && self.values.iter().flatten().all(|value| value.is_finite())
     }
+}
+
+/// Test-only count of external-lane validations on this thread. It lives in
+/// its own file so this module holds no macro invocation.
+#[cfg(test)]
+mod external_lane_scans;
+
+/// States of one `Vm::external_lane_verdicts` entry.
+const LANE_UNCHECKED: u8 = 0;
+const LANE_VALID: u8 = 1;
+const LANE_INVALID: u8 = 2;
+
+/// Input ids that carry both an [`InputValue::ExternalSource`] override and
+/// an external lane, whatever the declared input kind. Reads no samples.
+fn external_lane_verdict_ids(options: &RunOptions) -> impl Iterator<Item = u32> + '_ {
+    options.inputs.iter().filter_map(|(id, value)| {
+        (matches!(value, InputValue::ExternalSource(_))
+            && options.external_sources.contains_key(id))
+        .then_some(*id)
+    })
+}
+
+/// One unchecked verdict per id from [`external_lane_verdict_ids`], sorted by
+/// id for binary search.
+fn new_external_lane_verdicts(options: &RunOptions) -> Vec<(u32, Cell<u8>)> {
+    let mut ids: Vec<u32> = external_lane_verdict_ids(options).collect();
+    // Input ids are map keys, so they are already distinct.
+    ids.sort_unstable();
+    ids.into_iter()
+        .map(|id| (id, Cell::new(LANE_UNCHECKED)))
+        .collect()
 }
 
 /// Default per-bar instruction budget: see [`RunOptions::max_instructions_per_bar`].
@@ -3038,6 +3070,15 @@ struct Vm {
     /// of [`StateSnapshot`] — a rolled-back tick still executed its
     /// instructions, and the honest record keeps them.
     profile: Option<ProfileCounters>,
+    /// Cached result of `ExternalSourceLane::is_valid_for` per input id: the
+    /// override's `source.is_valid()`, the lane's `source.is_valid()`,
+    /// `same_lane`, and sample finiteness, all at once, not only finiteness.
+    /// Entries start unchecked and are filled on the first read, so unread
+    /// lanes are never scanned. Every term reads only `self.options` (an
+    /// immutable `Arc<RunOptions>`), so a verdict is fixed for the life of
+    /// this `Vm`. Any future code that mutates `inputs` or
+    /// `external_sources` in place must reset this table. Sorted by id.
+    external_lane_verdicts: Vec<(u32, Cell<u8>)>,
 }
 
 /// The number of registered (live-tracked, GC'd, serialized) drawing kinds:
@@ -5316,6 +5357,11 @@ fn vm_preallocation_bytes_with_ta(
         options.external_sources.len(),
         size_of::<(u32, ExternalSourceLane)>(),
     )?;
+    add_product(
+        &mut bytes,
+        external_lane_verdict_ids(options).count(),
+        size_of::<(u32, Cell<u8>)>(),
+    )?;
     for lane in options.external_sources.values() {
         bytes = bytes
             .checked_add(lane.source.script_id.len())?
@@ -5666,6 +5712,7 @@ impl Vm {
                     units: vec![0; len],
                 }
             }),
+            external_lane_verdicts: new_external_lane_verdicts(options),
         })
     }
 
@@ -8929,6 +8976,38 @@ impl Vm {
         }
     }
 
+    /// Validate `lane` for the external `source` override of `input` at most
+    /// once per run. The verdict is cached in `external_lane_verdicts`; an id
+    /// missing from the table (a `Vm` rebuilt from native state) is validated
+    /// directly.
+    fn external_lane_is_valid(
+        &self,
+        input: u32,
+        lane: &ExternalSourceLane,
+        source: &ExternalSourceRef,
+    ) -> bool {
+        let Ok(index) = self
+            .external_lane_verdicts
+            .binary_search_by_key(&input, |(id, _)| *id)
+        else {
+            #[cfg(test)]
+            external_lane_scans::record();
+            return lane.is_valid_for(source);
+        };
+        let verdict = &self.external_lane_verdicts[index].1;
+        match verdict.get() {
+            LANE_VALID => true,
+            LANE_INVALID => false,
+            _ => {
+                #[cfg(test)]
+                external_lane_scans::record();
+                let valid = lane.is_valid_for(source);
+                verdict.set(if valid { LANE_VALID } else { LANE_INVALID });
+                valid
+            }
+        }
+    }
+
     /// Resolve `inputs[input]` to a runtime [`Value`] for the current bar: the
     /// host override (when present and type-compatible with the declared kind)
     /// or the declared default. For `input.source` the resolved value is the
@@ -8953,7 +9032,7 @@ impl Vm {
                     .options
                     .external_sources
                     .get(&input)
-                    .filter(|lane| lane.is_valid_for(source))
+                    .filter(|lane| self.external_lane_is_valid(input, lane, source))
                 {
                     return Ok(vm_ops::external_sample_value(&lane.values, self.bar));
                 }
@@ -16849,6 +16928,9 @@ impl Vm {
             transient_vm_bytes: 0,
             preallocated_realtime_appends: 0,
             profile: None,
+            // The native tier never resolves a source input through this Vm,
+            // so it keeps no cache; `external_lane_is_valid` validates directly.
+            external_lane_verdicts: Vec::new(),
         }
     }
 
