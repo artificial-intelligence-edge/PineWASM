@@ -3528,7 +3528,10 @@ mod tests {
     fn a_formula_hma_length_below_two_is_out_of_range() {
         let refused = |length: i64| {
             matches!(
-                expr_work(&engine_formula_program(EXPR_TA_HMA, length), &header(1, 2, 0)),
+                expr_work(
+                    &engine_formula_program(EXPR_TA_HMA, length),
+                    &header(1, 2, 0)
+                ),
                 Err(SecurityError::Status(status::SECURITY_LENGTH_OUT_OF_RANGE))
             )
         };
