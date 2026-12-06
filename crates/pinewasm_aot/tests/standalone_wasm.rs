@@ -4174,3 +4174,134 @@ fn ordered_scan_source_preserves_standalone_signal_export_by_selecting_literal_t
         "indexed source versus standalone literal target",
     );
 }
+
+// ---------------------------------------------------------------------------
+// `ta.rsi`, `ta.wma`, `ta.hma`, `ta.vwma` and `ta.atr` inside a same-symbol
+// `request.security`, evaluated by the module's own secondary context on the
+// shared TA engine. These compare raw plot values bit for bit.
+
+/// The five engine functions, each in a request expression.
+const REQUEST_ENGINE_EXPRESSIONS: [&str; 5] = [
+    "ta.rsi(close, 14)",
+    "ta.wma(close, 9)",
+    "ta.hma(close, 9)",
+    "ta.vwma(close, 9)",
+    "ta.atr(14)",
+];
+
+/// An indicator-type module: every plot is kept and none is read as a
+/// posture, so the plot lanes can be read back raw.
+fn compile_standalone_wasm_indicator(source: &str) -> Result<Vec<u8>, AotError> {
+    compile_standalone_wasm_program(
+        &compile_csil(source),
+        &StandaloneWasmOptions {
+            signal_plot: None,
+            module_type: StandaloneWasmModuleType::Indicator,
+        },
+    )
+}
+
+impl StandaloneWasm {
+    /// Evaluate `input`, then read the first `bars` values of plot `plot`
+    /// back from the plot region the evaluation wrote.
+    fn evaluate_plot(&mut self, input: &str, plot: usize, bars: usize) -> Result<Vec<f64>, String> {
+        self.evaluate(input)?;
+        let mem = self.memory.data(&self.store);
+        let capacity = read_u32(mem, header::OFF_BARS) as usize;
+        let base = read_u32(mem, header::OFF_PLOTS_BASE) as usize + plot * 8 * capacity;
+        assert!(bars <= capacity, "{bars} bars of {capacity}");
+        Ok((0..bars)
+            .map(|i| f64::from_le_bytes(mem[base + i * 8..base + i * 8 + 8].try_into().unwrap()))
+            .collect())
+    }
+}
+
+fn market_data(bars: &[Bar], timeframe: &str) -> pinewasm_vm::MarketData {
+    pinewasm_vm::MarketData {
+        open: bars.iter().map(|b| b.open).collect(),
+        high: bars.iter().map(|b| b.high).collect(),
+        low: bars.iter().map(|b| b.low).collect(),
+        close: bars.iter().map(|b| b.close).collect(),
+        volume: bars.iter().map(|b| b.volume.unwrap_or(f64::NAN)).collect(),
+        time: bars.iter().map(|b| b.time).collect(),
+        timeframe: timeframe.to_string(),
+        ..pinewasm_vm::MarketData::default()
+    }
+}
+
+/// The interpreter's plot `plot`, `na` as NaN, or its errors.
+fn vm_plot(
+    source: &str,
+    plot: usize,
+    bars: &[Bar],
+    timeframe: &str,
+    inputs: &[(u32, i64)],
+) -> Result<Vec<f64>, Vec<pinewasm_vm::RuntimeError>> {
+    use pinewasm_mir::Value;
+    let mut options = pinewasm_vm::RunOptions::default();
+    for (input, value) in inputs {
+        options
+            .inputs
+            .insert(*input, pinewasm_hir::InputValue::Int(*value));
+    }
+    let outcome = pinewasm_vm::run(
+        &compile_csil(source),
+        &market_data(bars, timeframe),
+        &options,
+    );
+    if !outcome.errors.is_empty() {
+        return Err(outcome.errors);
+    }
+    Ok(outcome.plots[plot]
+        .values
+        .iter()
+        .map(|value| match value {
+            Value::Float(x) => *x,
+            Value::Int(x) => *x as f64,
+            _ => f64::NAN,
+        })
+        .collect())
+}
+
+/// Bit-for-bit equality, every NaN being `na`.
+fn assert_same_values(got: &[f64], expected: &[f64], what: &str) {
+    assert_eq!(got.len(), expected.len(), "{what}: length");
+    for (bar, (g, e)) in got.iter().zip(expected).enumerate() {
+        let same = (g.is_nan() && e.is_nan()) || g.to_bits() == e.to_bits();
+        assert!(same, "{what}: bar {bar}: module {g:?}, interpreter {e:?}");
+    }
+}
+
+#[test]
+#[ignore = "the module does not serve these functions yet"]
+fn request_ta_engine_functions_compile_importless_and_match_the_interpreter() {
+    let bars = spaced_walk(420, 3_600_000, true);
+    for expression in REQUEST_ENGINE_EXPRESSIONS {
+        let source = format!(
+            "indicator(\"S\")\nh = request.security(syminfo.tickerid, \"240\", {expression})\nplot(h)\n"
+        );
+        let wasm = compile_standalone_wasm_indicator(&source)
+            .unwrap_or_else(|e| panic!("{expression}: {e:?}"));
+        audit_standalone_wasm(&wasm).expect("importless");
+        let got = StandaloneWasm::new(&wasm)
+            .evaluate_plot(&wire("\"timeframe\":\"60\",", &bars), 0, bars.len())
+            .expect("evaluates");
+        let expected = vm_plot(&source, 0, &bars, "60", &[]).expect("interpreter");
+        assert!(
+            expected.iter().filter(|v| !v.is_nan()).count() > 50,
+            "{expression}: the request must produce values"
+        );
+        assert_same_values(&got, &expected, expression);
+    }
+    // The posture form of the same request, as a strategy signal.
+    let source = concat!(
+        "indicator(\"S\")\n",
+        "h = request.security(syminfo.tickerid, \"240\", ta.rsi(close, 14))\n",
+        "plot(na(h) ? 0 : h > 50 ? 1 : -1, \"Signal\")\n",
+    );
+    let wasm = compile_standalone_wasm_sliced(source, 0, true).expect("compiles");
+    audit_standalone_wasm(&wasm).expect("importless");
+    let expected = vm_posture(source, 0, &bars, "60");
+    assert!(expected.len() > 3, "the fixture must trade");
+    assert_same_signals(&posture_of(&wasm, &bars), &expected, "rsi posture");
+}
