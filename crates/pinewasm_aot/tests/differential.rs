@@ -14222,3 +14222,29 @@ fn fractional_calculated_lengths_match_run_time_rounding() {
         );
     }
 }
+
+#[test]
+fn var_initializer_guard_differential() {
+    // The hoisted part of a `var`/`varip` initializer runs under a hidden
+    // persistent flag; both engines run it once, while the plot handle's
+    // output still renders on every bar.
+    let source = "//@version=6\nindicator(\"Guarded initializers\")\n\
+                  var a = array.new_int(0)\n\
+                  f() =>\n    array.push(a, 1)\n    array.size(a)\n\
+                  var int x = f()\n\
+                  varip int y = f()\n\
+                  var p = plot(close)\n\
+                  plot(array.size(a))\n\
+                  plot(x * 10 + y)\n";
+    let data = synthetic_data(6);
+    let outcome = differential_with_outcome(source, &data, "guarded initializers");
+    assert_eq!(outcome.plots[1].values, vec![Value::Float(2.0); 6]);
+    assert_eq!(outcome.plots[2].values, vec![Value::Float(12.0); 6]);
+    assert_eq!(
+        outcome.plots[0].values,
+        data.close
+            .iter()
+            .map(|close| Value::Float(*close))
+            .collect::<Vec<_>>()
+    );
+}
