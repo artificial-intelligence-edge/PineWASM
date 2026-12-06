@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `629bfce563300d221a19df175449ef3011badcd7449379cf4f0b44b9db5c4f28` |
-| `pinewasm_aot_runtime_broker.wasm` | `4037e5ca28a0a9d47b6ccdb247a0af89ab1e9a490c3a5db6da453723af9d7f68` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `1be518b59793a2d21195e8e3aa8c10125fae8554307a01d24161769ba637b1c9` |
+| `pinewasm_aot_runtime_broker.wasm` | `03698bdc1757bab21706568b6e02fc0489f53e86596fc818acb8d1f024fcb62a` |
 | `pinewasm_aot_runtime_ta.wasm` | `ad7042309d0bce20783c7aacfc5eafd89ec351bec3a5f2a58db5cd616b62efc6` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -1089,23 +1089,34 @@ unservable default; the same value used only in a comparison compiles.
 
 A compound expression (`request.security(sym, tf, ta.ema(close, 20))`) is
 encoded as a postfix program in the entry's payload, which is counted in
-8-byte words. The runtime evaluates it once per bucket with its own state: an
-EMA smoother per ta slot, and one scratch lane per ta slot and per history
-slot holding that slot's value per bucket. It mirrors the interpreter's
-`eval_htf` node for node for `ta.ema`, `ta.sma`, `ta.change`, history reads,
-arithmetic and comparisons, including `na` propagation, a non-finite result
-reading as `na`, and input-bound lengths read from the input table. A length
-calculated from int inputs is word 7: its header names the function and ta
-slot and the byte length of an inline postfix formula (input, constant,
-negate, add, subtract, multiply, remainder) that the runtime evaluates with
-checked `i64` arithmetic over the input table; overflow, a zero divisor,
-`i64::MIN % -1` or a length outside 1..=100000 stops the run with status 14.
-A calculated length with a formula table row, on the chart or in a request,
-is also evaluated once in the run prelude with the same checked arithmetic,
-and status 12 rejects an invalid selection before any bar runs, so status 14
-is reached by a requested `ta.ema` length, whose formula is only inline. An
-`input.source` inside the expression reads its declared default, as everywhere
-in standalone WebAssembly.
+8-byte words. The payload's header word holds four little-endian u16 counts:
+the timeframe options, the ta slots, the engine lanes and the history slots.
+The runtime evaluates the program once per bucket with its own state: an EMA
+smoother per ta slot, and one scratch lane per ta slot and per history slot
+holding that slot's value per bucket. `ta.rsi`, `ta.wma`, `ta.hma`, `ta.vwma`
+and `ta.atr` run on the shared TA engine the interpreter uses, re-initialized
+on every evaluation, over the current bucket's aggregated bar and the previous
+bucket's close; its cells live in engine lanes after the history lanes (one
+for `ta.wma`, two each for `ta.hma` and `ta.vwma`, none for `ta.rsi` and
+`ta.atr`). A windowed function longer than the number of buckets is `na`
+throughout without binding any cells. Every request lane index is computed
+with checked arithmetic, and a payload whose counts disagree with its program
+is refused as a malformed key table. The evaluator mirrors the interpreter's
+`eval_htf` node for node for these functions, `ta.ema`, `ta.sma`,
+`ta.change`, history reads, arithmetic and comparisons, including `na`
+propagation, a non-finite result reading as `na`, and input-bound lengths read
+from the input table. A length calculated from int inputs is word 7: its
+header names the function and ta slot and the byte length of an inline postfix
+formula (input, constant, negate, add, subtract, multiply, remainder) that the
+runtime evaluates with checked `i64` arithmetic over the input table; overflow,
+a zero divisor, `i64::MIN % -1` or a length outside 1..=100000 (2..=100000 for
+`ta.hma`) stops the run with status 14. Word 7 serves every function above,
+the engine functions included. A calculated length with a formula table row,
+on the chart or in a request, is also evaluated once in the run prelude with
+the same checked arithmetic, and status 12 rejects an invalid selection before
+any bar runs, so status 14 is reached by a requested `ta.ema` length, whose
+formula is only inline. An `input.source` inside the expression reads its
+declared default, as everywhere in standalone WebAssembly.
 
 A request carries the chart's own bars and none of the other feeds or clocks
 the interpreter's host can supply, which leaves these documented differences

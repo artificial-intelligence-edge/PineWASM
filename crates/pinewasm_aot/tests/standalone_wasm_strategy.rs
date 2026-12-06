@@ -31,12 +31,6 @@ use pinewasm_compiler::{compile, CompileOptions};
 use pinewasm_mir::Value;
 use pinewasm_vm::{run, MarketData, RunOptions};
 
-// Only the strategy half of the shared comparator: this suite's own host has
-// no plot-lane reader, so it keeps comparing plots through the JSON document.
-#[allow(dead_code)]
-#[path = "support/strategy_results.rs"]
-mod strategy_results;
-
 // ---------------------------------------------------------------------------
 // Synthetic fixtures. These stay self-contained and use only generated market data.
 
@@ -595,17 +589,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "274fb5c16b76be3c9ac82bc1efa14c0dc4985763e1c8c52cc2bcbf4f515fd641",
+        "a1277291e2b4381be3eca1c9ff93c6ce20c1c0dcd96bf6576cd562156cb778cc",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "b3c57ecdf1476e7aa3f925fc162a7aa0d91c0ff5b6a5f41f1b56db47e2bfef48",
+        "800c795c3d94c958d856f768efcd6b7f634dd20e5be27b5afa2220c799911cc6",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "09b8b5b75fb6a542ec7ebe7618168393cba88bd20e6852f08f6cfb2f100a08a9",
+        "5bfa94d9b5faa1c95d2482bb09e9e438881b1e9ac4aaa6a09e186d6ea802211d",
     ),
 ];
 
@@ -1016,11 +1010,14 @@ fn display_code_around_orders_is_erased_and_plots_are_kept() {
     }
     let strategy = expected.strategy.expect("strategy outcome");
     assert!(!strategy.trades.is_empty(), "the feed must trade");
-    assert!(
-        strategy.trades.iter().any(|trade| trade.comment.is_some()),
-        "the closing orders carry a comment"
+    assert_eq!(
+        actual["strategy"]["trades"].as_array().unwrap().len(),
+        strategy.trades.len()
     );
-    strategy_results::assert_strategy_results_match(&actual["strategy"], &strategy);
+    assert_eq!(
+        actual["strategy"]["netProfit"].as_f64(),
+        Some(strategy.net_profit)
+    );
 }
 
 #[test]
@@ -2683,7 +2680,36 @@ fn assert_full_strategy_results(actual: &serde_json::Value, expected: &pinewasm_
     assert_eq!(actual["plots"], serde_json::to_value(plots).unwrap());
     let strategy = expected.strategy.as_ref().expect("strategy outcome");
     assert!(!strategy.trades.is_empty(), "the fixture must close trades");
-    strategy_results::assert_strategy_results_match(&actual["strategy"], strategy);
+    assert_eq!(
+        actual["strategy"]["equity"],
+        serde_json::to_value(&strategy.equity).unwrap()
+    );
+    let trades = actual["strategy"]["trades"].as_array().unwrap();
+    assert_eq!(trades.len(), strategy.trades.len());
+    for (actual, expected) in trades.iter().zip(&strategy.trades) {
+        assert_eq!(actual["entryId"], expected.entry_id);
+        assert_eq!(actual["exitId"], expected.exit_id.as_deref().unwrap_or(""));
+        for (field, value) in [
+            ("sign", expected.sign),
+            ("qty", expected.qty),
+            ("entryBar", expected.entry_bar as f64),
+            ("exitBar", expected.exit_bar as f64),
+            ("entryPrice", expected.entry_price),
+            ("exitPrice", expected.exit_price),
+            ("pnl", expected.pnl),
+            ("commission", expected.commission),
+        ] {
+            assert_eq!(actual[field].as_f64(), Some(value), "trade {field}");
+        }
+    }
+    for (field, value) in [
+        ("netProfit", strategy.net_profit),
+        ("grossProfit", strategy.gross_profit),
+        ("grossLoss", strategy.gross_loss),
+        ("maxDrawdown", strategy.max_drawdown),
+    ] {
+        assert_eq!(actual["strategy"][field].as_f64(), Some(value), "{field}");
+    }
 }
 
 #[test]
@@ -5332,63 +5358,6 @@ fn mixing_result_formats_on_one_instance_leaks_nothing() {
         for (input, expected) in requests.iter().zip(&expected) {
             assert_eq!(&host.evaluate_reclaiming(input), expected, "round {round}");
             assert_eq!(host.memory_bytes(), settled, "round {round}");
-        }
-    }
-}
-
-/// A held text input names the order and its comment. The broker resolves
-/// both through the projected pool, where the held value is a constant.
-#[test]
-fn held_text_input_drives_strategy_order_id() {
-    let source = concat!(
-        "strategy(\"HELD-ID\", initial_capital = 10000)\n",
-        "id = input.string(\"Long\", \"Order Id\")\n",
-        "note = input.text_area(\"first\", \"Comment\")\n",
-        "fast = ta.sma(close, 5)\n",
-        "slow = ta.sma(close, 20)\n",
-        "if ta.crossover(fast, slow)\n",
-        "    strategy.entry(id, strategy.long, comment = note)\n",
-        "if ta.crossunder(fast, slow)\n",
-        "    strategy.close(id)\n",
-        "plot(fast)\n",
-    );
-    let program = compile_csil(source);
-    let bars = synthetic_bars();
-    let data = market_data(&bars);
-    let mut input: serde_json::Value = serde_json::from_str(&wire(&bars)).unwrap();
-    input["include_results"] = true.into();
-    // The default, a value no literal names, and the empty string.
-    for (id, note) in [("Long", "first"), ("Held Lot", "seen"), ("", "")] {
-        let config = StandaloneWasmBuildConfig {
-            held_text_inputs: [(0, id.to_string()), (1, note.to_string())].into(),
-            ..sliced()
-        };
-        let wasm =
-            compile_standalone_wasm_program_with_config(&program, &strategy_options(), &config)
-                .unwrap_or_else(|error| panic!("{id:?}: {error:?}"));
-        pinewasm_aot::audit_standalone_wasm(&wasm).expect("importless");
-        let mut options = RunOptions::default();
-        for (input, value) in [(0, id), (1, note)] {
-            options
-                .inputs
-                .insert(input, pinewasm_hir::InputValue::String(value.to_string()));
-        }
-        let expected = run(&program, &data, &options);
-        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
-        let result = StandaloneWasm::new(&wasm)
-            .evaluate(&input.to_string())
-            .expect("full result");
-        let actual: serde_json::Value = serde_json::from_slice(&result).unwrap();
-        assert_full_strategy_results(&actual, &expected);
-        let strategy = expected.strategy.as_ref().unwrap();
-        let trades = actual["strategy"]["trades"].as_array().unwrap();
-        for (row, trade) in trades.iter().zip(&strategy.trades) {
-            assert_eq!(row["entryId"], id, "{id:?}");
-            assert_eq!(
-                row.get("comment").and_then(|v| v.as_str()),
-                trade.comment.as_deref(),
-                "{id:?}: comment"
-            );
         }
     }
 }

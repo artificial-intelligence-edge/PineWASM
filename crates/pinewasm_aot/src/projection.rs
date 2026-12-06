@@ -193,9 +193,11 @@ pub(crate) struct SecuritySpec {
     /// `expr_op`); empty for a plain series.
     pub program: Vec<u8>,
     /// Scratch lanes after the output lane: one per ta slot, then one per
-    /// history slot, each holding that slot's value per bucket.
+    /// history slot, each holding that slot's value per bucket, then the
+    /// TA engine's cells for the windowed functions (`engine_lanes`).
     pub ta_slots: u32,
     pub history_slots: u32,
+    pub engine_lanes: u32,
     /// For a `time(timeframe)` lane, the timeframe literal as written.
     /// The VM keeps a separate lane, and a separate one-time charge, for each
     /// distinct timeframe string, so `"D"` and `"1D"` (one length) stay apart.
@@ -346,6 +348,7 @@ fn time_open_spec(
         program: Vec::new(),
         ta_slots: 0,
         history_slots: 0,
+        engine_lanes: 0,
         time_open: Some(timeframe.clone()),
     }))
 }
@@ -450,6 +453,8 @@ struct ExprEncoder<'a> {
     out: Vec<u8>,
     depth: u32,
     max_depth: u32,
+    /// Engine lanes the encoded `ta.*` nodes need (`engine_lanes`).
+    engine_lanes: u32,
 }
 
 impl ExprEncoder<'_> {
@@ -543,11 +548,14 @@ impl ExprEncoder<'_> {
                 length,
                 source,
             } => {
-                if !(1..=100_000).contains(length) {
+                // The front end refuses a literal `ta.hma` length below 2.
+                let min = if *func == TaFunc::Hma { 2 } else { 1 };
+                if !(min..=100_000).contains(length) {
                     return None;
                 }
                 self.encode(source)?;
                 self.word(5, ta_code(*func)?, *ta_slot, *length)?;
+                self.engine_lanes += engine_lanes(*func);
             }
             HtfExpr::TaInput {
                 func,
@@ -562,6 +570,7 @@ impl ExprEncoder<'_> {
                 }
                 self.encode(source)?;
                 self.word(6, ta_code(*func)?, *ta_slot, *input)?;
+                self.engine_lanes += engine_lanes(*func);
             }
             // A length calculated from `input.int` values: the formula
             // follows the header inline and the module evaluates it over the
@@ -604,6 +613,7 @@ impl ExprEncoder<'_> {
                 self.encode(source)?;
                 self.word(7, code, *ta_slot, u32::try_from(formula.len()).ok()?)?;
                 self.out.extend_from_slice(&formula);
+                self.engine_lanes += engine_lanes(*func);
             }
             // A boolean result, the secondary context's `barstate.*`, and a
             // history offset computed from inputs are not carried by the
@@ -619,21 +629,39 @@ impl ExprEncoder<'_> {
 }
 
 /// The runtime's code for a secondary-context `ta.*`. EMA, SMA and change
-/// are evaluated by the module; the windowed functions (`ta.atr`, `ta.hma`,
-/// `ta.vwma`) are not, so a request using one stays a host site.
+/// have their own evaluators; RSI, WMA, HMA, VWMA and ATR run on the shared
+/// TA engine, whose market-data view in the runtime (`BucketLanes` in
+/// `runtime/src/standalone_wasm.rs`) serves only what those five read. Any
+/// other function leaves the request a host site.
 fn ta_code(func: TaFunc) -> Option<u8> {
     match func {
         TaFunc::Ema => Some(0),
         TaFunc::Sma => Some(1),
         TaFunc::Change => Some(2),
+        TaFunc::Rsi => Some(3),
+        TaFunc::Wma => Some(4),
+        TaFunc::Hma => Some(5),
+        TaFunc::Vwma => Some(6),
+        TaFunc::Atr => Some(7),
         _ => None,
+    }
+}
+
+/// Lanes of TA engine cells one secondary-context `ta.*` node needs: enough
+/// for the engine's rings at any length up to the number of buckets, which
+/// is at most the number of bars. RSI and ATR keep constant-size state.
+fn engine_lanes(func: TaFunc) -> u32 {
+    match func {
+        TaFunc::Wma => 1,
+        TaFunc::Hma | TaFunc::Vwma => 2,
+        _ => 0,
     }
 }
 
 impl SecuritySpec {
     /// Lanes this spec occupies: its output lane plus its scratch lanes.
     pub fn lanes(&self) -> u32 {
-        1 + self.ta_slots + self.history_slots
+        1 + self.ta_slots + self.history_slots + self.engine_lanes
     }
 
     /// The spec for a `ReadSecurity`/`ReadSecurityExpr` instruction, or
@@ -670,6 +698,7 @@ impl SecuritySpec {
                 program: Vec::new(),
                 ta_slots: 0,
                 history_slots: 0,
+                engine_lanes: 0,
                 time_open: None,
             }),
             CsilInstr::ReadSecurityExpr {
@@ -692,9 +721,10 @@ impl SecuritySpec {
                     out: Vec::new(),
                     depth: 0,
                     max_depth: 0,
+                    engine_lanes: 0,
                 };
                 encoder.encode(expr)?;
-                if encoder.max_depth > MAX_EXPR_STACK {
+                if encoder.max_depth > MAX_EXPR_STACK || encoder.engine_lanes > 2 * MAX_EXPR_SLOTS {
                     return None;
                 }
                 let spec = Self {
@@ -705,6 +735,7 @@ impl SecuritySpec {
                     program: encoder.out,
                     ta_slots,
                     history_slots,
+                    engine_lanes: encoder.engine_lanes,
                     time_open: None,
                 };
                 Some(spec)
@@ -739,9 +770,9 @@ impl SecuritySpec {
     }
 
     /// The entry's payload, a whole number of 8-byte words: a header word
-    /// (option count and ta slot count, both LE u16), one LE i64 of seconds
-    /// per option of an input-selected timeframe, then the expression
-    /// program.
+    /// (option count, ta slot count, engine lane count and history slot
+    /// count, each LE u16), one LE i64 of seconds per option of an
+    /// input-selected timeframe, then the expression program.
     pub fn payload(&self) -> Vec<u8> {
         let options: &[i64] = match &self.timeframe {
             SecurityTimeframe::Fixed(_) => &[],
@@ -750,7 +781,8 @@ impl SecuritySpec {
         let mut payload = Vec::with_capacity(8 + options.len() * 8 + self.program.len());
         payload.extend_from_slice(&(options.len() as u16).to_le_bytes());
         payload.extend_from_slice(&(self.ta_slots as u16).to_le_bytes());
-        payload.extend_from_slice(&[0u8; 4]);
+        payload.extend_from_slice(&(self.engine_lanes as u16).to_le_bytes());
+        payload.extend_from_slice(&(self.history_slots as u16).to_le_bytes());
         for seconds in options {
             payload.extend_from_slice(&seconds.to_le_bytes());
         }
@@ -1859,6 +1891,148 @@ mod cycle_tests {
         let on_cycle = blocks_on_cycles(&term, blocks);
         assert!(on_cycle[..blocks / 2].iter().all(|flag| !flag));
         assert!(on_cycle[blocks / 2..].iter().all(|flag| *flag));
+    }
+}
+
+/// The request lane reservation and the payload header the runtime reads it
+/// back from.
+#[cfg(test)]
+mod security_spec_tests {
+    use super::{engine_lanes, SecuritySpec, SecurityTimeframe, SECURITY_SOURCE_EXPR};
+    use pinewasm_csil::{CsilInstr, CsilProgram};
+    use pinewasm_hir::HtfExpr;
+    use std::collections::BTreeMap;
+
+    fn program(source: &str) -> CsilProgram {
+        let result = pinewasm_compiler::compile(source, pinewasm_compiler::CompileOptions::all());
+        result.program.expect("program")
+    }
+
+    /// Engine lanes summed over every `ta.*` node, walked independently of
+    /// the encoder.
+    fn engine_sum(expr: &HtfExpr) -> u32 {
+        match expr {
+            HtfExpr::Ta { func, source, .. }
+            | HtfExpr::TaInput { func, source, .. }
+            | HtfExpr::TaFormula { func, source, .. } => engine_lanes(*func) + engine_sum(source),
+            HtfExpr::BoolResult(inner)
+            | HtfExpr::Neg(inner)
+            | HtfExpr::History { source: inner, .. }
+            | HtfExpr::HistoryInput { source: inner, .. }
+            | HtfExpr::HistoryRealtime { source: inner, .. } => engine_sum(inner),
+            HtfExpr::Binary { lhs, rhs, .. } => engine_sum(lhs) + engine_sum(rhs),
+            _ => 0,
+        }
+    }
+
+    fn u16_at(payload: &[u8], at: usize) -> u32 {
+        u32::from(u16::from_le_bytes([payload[at], payload[at + 1]]))
+    }
+
+    #[test]
+    fn the_reserved_lanes_are_exactly_the_counts_the_payload_header_encodes() {
+        let expressions = [
+            ("close", 0),
+            ("ta.ema(close, 5) + close[2]", 0),
+            ("ta.rsi(close, 14)", 0),
+            ("ta.atr(14)", 0),
+            ("ta.wma(close, 9)", 1),
+            ("ta.hma(close, 9)", 2),
+            ("ta.vwma(close, 9)", 2),
+            ("ta.wma(close, 5)[2] + ta.hma(close, 4)", 3),
+            (
+                "ta.rsi(ta.wma(close, 5), 7) - ta.vwma(hl2, 4)[1] + ta.sma(close, 3)",
+                3,
+            ),
+            (
+                "ta.hma(close, n) + ta.wma(close, n)[3] + ta.change(close, 2)[1]",
+                3,
+            ),
+        ];
+        let mut seen = 0;
+        for (expression, expected_engine) in expressions {
+            let source = format!(
+                "indicator(\"S\")\nn = input.int(5)\nh = request.security(syminfo.tickerid, \"240\", {expression})\nplot(h)\n"
+            );
+            let program = program(&source);
+            let mut found = false;
+            for instr in &program.main().code {
+                let expr = match instr {
+                    CsilInstr::ReadSecurityExpr { expr, .. } => Some(expr),
+                    CsilInstr::ReadSecurity { .. } => None,
+                    _ => continue,
+                };
+                let spec = SecuritySpec::of(instr, &program, &BTreeMap::new(), &BTreeMap::new())
+                    .unwrap_or_else(|| panic!("{expression}: servable"));
+                found = true;
+                if let Some(expr) = expr {
+                    assert_eq!(spec.source, SECURITY_SOURCE_EXPR);
+                    assert_eq!(spec.ta_slots, expr.ta_slot_count(), "{expression}");
+                    assert_eq!(
+                        spec.history_slots,
+                        expr.history_slot_count(),
+                        "{expression}"
+                    );
+                    assert_eq!(spec.engine_lanes, engine_sum(expr), "{expression}");
+                }
+                assert_eq!(spec.engine_lanes, expected_engine, "{expression}");
+                assert_eq!(
+                    spec.lanes(),
+                    1 + spec.ta_slots + spec.history_slots + spec.engine_lanes,
+                    "{expression}"
+                );
+                let payload = spec.payload();
+                assert_eq!(u16_at(&payload, 0), 0, "{expression}: no options");
+                assert_eq!(u16_at(&payload, 2), spec.ta_slots, "{expression}");
+                assert_eq!(u16_at(&payload, 4), spec.engine_lanes, "{expression}");
+                assert_eq!(u16_at(&payload, 6), spec.history_slots, "{expression}");
+            }
+            assert!(found, "{expression}: a request");
+            seen += 1;
+        }
+        assert_eq!(seen, expressions.len());
+    }
+
+    #[test]
+    fn the_payload_header_round_trips_each_count_in_its_own_field() {
+        let spec = SecuritySpec {
+            source: SECURITY_SOURCE_EXPR,
+            timeframe: SecurityTimeframe::Fixed(14_400),
+            gaps_on: false,
+            lookahead_on: false,
+            program: Vec::new(),
+            ta_slots: 3,
+            history_slots: 2,
+            engine_lanes: 4,
+            time_open: None,
+        };
+        assert_eq!(spec.payload(), [0, 0, 3, 0, 4, 0, 2, 0]);
+        assert_eq!(spec.lanes(), 10);
+    }
+
+    #[test]
+    fn a_literal_hma_length_below_two_is_never_encoded() {
+        use pinewasm_hir::{BuiltinSeries, HtfExpr};
+        use pinewasm_ta::TaFunc;
+        let program = program("indicator(\"S\")\nplot(close)\n");
+        let hma = |length| HtfExpr::Ta {
+            func: TaFunc::Hma,
+            ta_slot: 0,
+            length,
+            source: Box::new(HtfExpr::Source(BuiltinSeries::Close)),
+        };
+        let encode = |expr: &HtfExpr| {
+            let mut encoder = super::ExprEncoder {
+                program: &program,
+                out: Vec::new(),
+                depth: 0,
+                max_depth: 0,
+                engine_lanes: 0,
+            };
+            encoder.encode(expr).map(|()| encoder.engine_lanes)
+        };
+        assert_eq!(encode(&hma(1)), None);
+        assert_eq!(encode(&hma(2)), Some(2));
     }
 }
 

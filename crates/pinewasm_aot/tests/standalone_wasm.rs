@@ -4693,3 +4693,726 @@ fn held_unservable_timeframe_refuses_only_the_request() {
     );
     assert_held_matches_interpreter(compared, 0, &[(0, "1W")], "held 1W compared");
 }
+
+// ---------------------------------------------------------------------------
+// `ta.rsi`, `ta.wma`, `ta.hma`, `ta.vwma` and `ta.atr` inside a same-symbol
+// `request.security`, evaluated by the module's own secondary context on the
+// shared TA engine. These compare raw plot values bit for bit.
+
+/// The five engine functions, each in a request expression.
+const REQUEST_ENGINE_EXPRESSIONS: [&str; 5] = [
+    "ta.rsi(close, 14)",
+    "ta.wma(close, 9)",
+    "ta.hma(close, 9)",
+    "ta.vwma(close, 9)",
+    "ta.atr(14)",
+];
+
+/// An indicator-type module: every plot is kept and none is read as a
+/// posture, so the plot lanes can be read back raw.
+fn compile_standalone_wasm_indicator(source: &str) -> Result<Vec<u8>, AotError> {
+    compile_standalone_wasm_program(
+        &compile_csil(source),
+        &StandaloneWasmOptions {
+            signal_plot: None,
+            module_type: StandaloneWasmModuleType::Indicator,
+        },
+    )
+}
+
+impl StandaloneWasm {
+    /// Evaluate `input`, then read the first `bars` values of plot `plot`
+    /// back from the plot region the evaluation wrote.
+    fn evaluate_plot(&mut self, input: &str, plot: usize, bars: usize) -> Result<Vec<f64>, String> {
+        self.evaluate(input)?;
+        let mem = self.memory.data(&self.store);
+        let capacity = read_u32(mem, header::OFF_BARS) as usize;
+        let base = read_u32(mem, header::OFF_PLOTS_BASE) as usize + plot * 8 * capacity;
+        assert!(bars <= capacity, "{bars} bars of {capacity}");
+        Ok((0..bars)
+            .map(|i| f64::from_le_bytes(mem[base + i * 8..base + i * 8 + 8].try_into().unwrap()))
+            .collect())
+    }
+}
+
+fn market_data(bars: &[Bar], timeframe: &str) -> pinewasm_vm::MarketData {
+    pinewasm_vm::MarketData {
+        open: bars.iter().map(|b| b.open).collect(),
+        high: bars.iter().map(|b| b.high).collect(),
+        low: bars.iter().map(|b| b.low).collect(),
+        close: bars.iter().map(|b| b.close).collect(),
+        volume: bars.iter().map(|b| b.volume.unwrap_or(f64::NAN)).collect(),
+        time: bars.iter().map(|b| b.time).collect(),
+        timeframe: timeframe.to_string(),
+        ..pinewasm_vm::MarketData::default()
+    }
+}
+
+/// The interpreter's plot `plot`, `na` as NaN, or its errors.
+fn vm_plot(
+    source: &str,
+    plot: usize,
+    bars: &[Bar],
+    timeframe: &str,
+    inputs: &[(u32, i64)],
+) -> Result<Vec<f64>, Vec<pinewasm_vm::RuntimeError>> {
+    use pinewasm_mir::Value;
+    let mut options = pinewasm_vm::RunOptions::default();
+    for (input, value) in inputs {
+        options
+            .inputs
+            .insert(*input, pinewasm_hir::InputValue::Int(*value));
+    }
+    let outcome = pinewasm_vm::run(
+        &compile_csil(source),
+        &market_data(bars, timeframe),
+        &options,
+    );
+    if !outcome.errors.is_empty() {
+        return Err(outcome.errors);
+    }
+    Ok(outcome.plots[plot]
+        .values
+        .iter()
+        .map(|value| match value {
+            Value::Float(x) => *x,
+            Value::Int(x) => *x as f64,
+            _ => f64::NAN,
+        })
+        .collect())
+}
+
+/// Bit-for-bit equality, every NaN being `na`.
+fn assert_same_values(got: &[f64], expected: &[f64], what: &str) {
+    assert_eq!(got.len(), expected.len(), "{what}: length");
+    for (bar, (g, e)) in got.iter().zip(expected).enumerate() {
+        let same = (g.is_nan() && e.is_nan()) || g.to_bits() == e.to_bits();
+        assert!(same, "{what}: bar {bar}: module {g:?}, interpreter {e:?}");
+    }
+}
+
+/// `spaced_walk` with volume missing on every eleventh bar.
+fn holey_volume_walk(n: usize) -> Vec<Bar> {
+    let mut bars = spaced_walk(n, 3_600_000, true);
+    for (i, b) in bars.iter_mut().enumerate() {
+        if i % 11 == 5 {
+            b.volume = None;
+        }
+    }
+    bars
+}
+
+fn params(inputs: &[(&str, i64)]) -> String {
+    let fields: Vec<String> = inputs.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+    format!("\"params\":{{{}}},", fields.join(","))
+}
+
+#[test]
+fn request_ta_engine_functions_compile_importless_and_match_the_interpreter() {
+    let bars = spaced_walk(420, 3_600_000, true);
+    for expression in REQUEST_ENGINE_EXPRESSIONS {
+        let source = format!(
+            "indicator(\"S\")\nh = request.security(syminfo.tickerid, \"240\", {expression})\nplot(h)\n"
+        );
+        let wasm = compile_standalone_wasm_indicator(&source)
+            .unwrap_or_else(|e| panic!("{expression}: {e:?}"));
+        audit_standalone_wasm(&wasm).expect("importless");
+        let got = StandaloneWasm::new(&wasm)
+            .evaluate_plot(&wire("\"timeframe\":\"60\",", &bars), 0, bars.len())
+            .expect("evaluates");
+        let expected = vm_plot(&source, 0, &bars, "60", &[]).expect("interpreter");
+        assert!(
+            expected.iter().filter(|v| !v.is_nan()).count() > 50,
+            "{expression}: the request must produce values"
+        );
+        assert_same_values(&got, &expected, expression);
+    }
+    // The posture form of the same request, as a strategy signal.
+    let source = concat!(
+        "indicator(\"S\")\n",
+        "h = request.security(syminfo.tickerid, \"240\", ta.rsi(close, 14))\n",
+        "plot(na(h) ? 0 : h > 50 ? 1 : -1, \"Signal\")\n",
+    );
+    let wasm = compile_standalone_wasm_sliced(source, 0, true).expect("compiles");
+    audit_standalone_wasm(&wasm).expect("importless");
+    let expected = vm_posture(source, 0, &bars, "60");
+    assert!(expected.len() > 3, "the fixture must trade");
+    assert_same_signals(&posture_of(&wasm, &bars), &expected, "rsi posture");
+}
+
+#[test]
+fn request_ta_engine_expressions_match_the_interpreter_in_every_mode() {
+    let expressions = [
+        "ta.rsi(close, 14)",
+        "ta.wma(close, 9)",
+        "ta.hma(close, 9)",
+        "ta.vwma(close, 9)",
+        "ta.atr(14)",
+        "ta.rsi(ta.wma(close, 5), 7)",
+        "ta.hma(hl2, 9) - ta.vwma(close, 4)",
+        "ta.atr(5) / close",
+        "ta.wma(close, 5)[2] + ta.hma(close, 4)",
+        "ta.vwma(volume, 3) + ta.ema(close, 4) - ta.sma(close, 3)[1]",
+    ];
+    let feeds = [
+        ("holes", spaced_walk(420, 3_600_000, true)),
+        ("gapless", spaced_walk(300, 3_600_000, false)),
+        ("missing volume", holey_volume_walk(420)),
+    ];
+    let mut compared = 0;
+    for expression in expressions {
+        for (gaps, lookahead) in [(false, false), (true, false), (false, true), (true, true)] {
+            let source = format!(
+                concat!(
+                    "indicator(\"S\")\n",
+                    "h = request.security(syminfo.tickerid, \"240\", {expression}, ",
+                    "gaps = barmerge.{gaps}, lookahead = barmerge.{lookahead})\n",
+                    "plot(h)\n",
+                ),
+                expression = expression,
+                gaps = if gaps { "gaps_on" } else { "gaps_off" },
+                lookahead = if lookahead {
+                    "lookahead_on"
+                } else {
+                    "lookahead_off"
+                },
+            );
+            let wasm = compile_standalone_wasm_indicator(&source)
+                .unwrap_or_else(|e| panic!("{expression}: {e:?}"));
+            audit_standalone_wasm(&wasm).expect("importless");
+            let mut module = StandaloneWasm::new(&wasm);
+            for (feed, bars) in &feeds {
+                let what = format!("{expression} gaps={gaps} lookahead={lookahead} {feed}");
+                let got = module
+                    .evaluate_plot(&wire("\"timeframe\":\"60\",", bars), 0, bars.len())
+                    .expect("evaluates");
+                let expected = vm_plot(&source, 0, bars, "60", &[]).expect("interpreter");
+                assert!(
+                    expected.iter().any(|v| !v.is_nan()),
+                    "{what}: the request must produce values"
+                );
+                assert_same_values(&got, &expected, &what);
+                compared += 1;
+            }
+            // Prefix evaluations on the same resident instance.
+            let (_, bars) = &feeds[0];
+            for fraction in [0.07, 0.5, 0.93] {
+                let n = (bars.len() as f64 * fraction) as usize;
+                let what = format!("{expression} gaps={gaps} lookahead={lookahead} prefix {n}");
+                let got = module
+                    .evaluate_plot(
+                        &wire(
+                            &format!("\"timeframe\":\"60\",\"fraction\":{fraction},"),
+                            bars,
+                        ),
+                        0,
+                        n,
+                    )
+                    .expect("evaluates");
+                let expected = vm_plot(&source, 0, &bars[..n], "60", &[]).expect("interpreter");
+                assert_same_values(&got, &expected, &what);
+            }
+        }
+    }
+    assert!(compared >= 100, "compared {compared}");
+}
+
+#[test]
+fn two_requests_with_engine_lanes_keep_their_own_lanes() {
+    // The first request's engine lanes sit just below the second request's
+    // output lane; an overrun would corrupt one of them.
+    let source = concat!(
+        "indicator(\"S\")\n",
+        "a = request.security(syminfo.tickerid, \"240\", ta.hma(close, 6)[1] + ta.vwma(close, 5))\n",
+        "b = request.security(syminfo.tickerid, \"120\", ta.wma(hl2, 7) - close[2])\n",
+        "c = request.security(syminfo.tickerid, \"D\", ta.rsi(close, 3) + ta.atr(2))\n",
+        "plot(a)\nplot(b)\nplot(c)\n",
+    );
+    let wasm = compile_standalone_wasm_indicator(source).expect("compiles");
+    audit_standalone_wasm(&wasm).expect("importless");
+    let mut module = StandaloneWasm::new(&wasm);
+    for bars in [spaced_walk(420, 3_600_000, true), holey_volume_walk(300)] {
+        let input = wire("\"timeframe\":\"60\",", &bars);
+        for plot in 0..3 {
+            let got = module
+                .evaluate_plot(&input, plot, bars.len())
+                .expect("evaluates");
+            let expected = vm_plot(source, plot, &bars, "60", &[]).expect("interpreter");
+            assert!(expected.iter().any(|v| !v.is_nan()), "plot {plot}");
+            assert_same_values(&got, &expected, &format!("plot {plot}"));
+        }
+    }
+}
+
+#[test]
+fn request_ta_engine_lengths_follow_their_inputs() {
+    let bars = spaced_walk(420, 3_600_000, true);
+    for function in ["ta.rsi", "ta.wma", "ta.hma", "ta.vwma"] {
+        let source = format!(
+            concat!(
+                "indicator(\"S\")\n",
+                "n = input.int(9, \"N\")\n",
+                "h = request.security(syminfo.tickerid, \"240\", {function}(close, n))\n",
+                "plot(h)\n",
+            ),
+            function = function
+        );
+        let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+        audit_standalone_wasm(&wasm).expect("importless");
+        let mut module = StandaloneWasm::new(&wasm);
+        // About 130 buckets: 200 is longer than the request's history.
+        for length in [2_i64, 3, 9, 40, 200] {
+            let what = format!("{function} n={length}");
+            let input = wire(
+                &format!("\"timeframe\":\"60\",{}", params(&[("n", length)])),
+                &bars,
+            );
+            let got = module
+                .evaluate_plot(&input, 0, bars.len())
+                .expect("evaluates");
+            let expected = vm_plot(&source, 0, &bars, "60", &[(0, length)]).expect("interpreter");
+            if length <= 40 {
+                assert!(expected.iter().any(|v| !v.is_nan()), "{what}");
+            } else if function != "ta.rsi" {
+                assert!(expected.iter().all(|v| v.is_nan()), "{what}");
+            }
+            assert_same_values(&got, &expected, &what);
+            let n = bars.len() / 3;
+            let input = wire(
+                &format!(
+                    "\"timeframe\":\"60\",\"fraction\":{},{}",
+                    n as f64 / bars.len() as f64,
+                    params(&[("n", length)])
+                ),
+                &bars,
+            );
+            let got = module.evaluate_plot(&input, 0, n).expect("evaluates");
+            let expected =
+                vm_plot(&source, 0, &bars[..n], "60", &[(0, length)]).expect("interpreter");
+            assert_same_values(&got, &expected, &format!("{what} prefix"));
+        }
+    }
+}
+
+#[test]
+fn a_window_as_long_as_the_buckets_yields_exactly_its_last_value() {
+    // A request on the chart's own timeframe over contiguous bars has one
+    // bucket per bar, so the number of buckets is the number of bars.
+    let bars = spaced_walk(40, 3_600_000, false);
+    let identity = concat!(
+        "indicator(\"S\")\n",
+        "h = request.security(syminfo.tickerid, \"60\", close)\n",
+        "plot(h)\n",
+    );
+    let wasm = compile_standalone_wasm_indicator(identity).expect("compiles");
+    let got = StandaloneWasm::new(&wasm)
+        .evaluate_plot(&wire("\"timeframe\":\"60\",", &bars), 0, bars.len())
+        .expect("evaluates");
+    let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+    assert_same_values(&got, &closes, "one bucket per bar");
+
+    // `ta.hma(n)` smooths its difference over a window of `round(sqrt(n))`
+    // buckets, so its first value needs `n + round(sqrt(n)) - 1` of them.
+    for (function, at_fill) in [("ta.wma", 1), ("ta.hma", 0), ("ta.vwma", 1)] {
+        let source = format!(
+            concat!(
+                "indicator(\"S\")\n",
+                "n = input.int(9, \"N\")\n",
+                "h = request.security(syminfo.tickerid, \"60\", {function}(close, n))\n",
+                "plot(h)\n",
+            ),
+            function = function
+        );
+        let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+        let mut module = StandaloneWasm::new(&wasm);
+        // The whole feed, then a prefix as long as the window.
+        for (fill, fraction) in [(bars.len(), None), (25, Some(25.0 / bars.len() as f64))] {
+            let fill_i = fill as i64;
+            let first_hma = |n: i64| n + (n as f64).sqrt().round() as i64 - 1;
+            let mut cases = vec![(fill_i, at_fill), (fill_i + 1, 0)];
+            if function == "ta.hma" {
+                // The longest length whose first value lands on the last bucket.
+                let n = (2..=fill_i)
+                    .rev()
+                    .find(|n| first_hma(*n) <= fill_i)
+                    .unwrap();
+                cases.push((n, 1 + fill_i - first_hma(n)));
+            }
+            for (length, values) in cases {
+                let what = format!("{function} fill={fill} n={length}");
+                let mut fields = String::from("\"timeframe\":\"60\",");
+                if let Some(fraction) = fraction {
+                    fields.push_str(&format!("\"fraction\":{fraction},"));
+                }
+                fields.push_str(&params(&[("n", length)]));
+                let got = module
+                    .evaluate_plot(&wire(&fields, &bars), 0, fill)
+                    .expect("evaluates");
+                let expected =
+                    vm_plot(&source, 0, &bars[..fill], "60", &[(0, length)]).expect("interpreter");
+                assert_same_values(&got, &expected, &what);
+                let present: Vec<usize> = (0..fill).filter(|i| !got[*i].is_nan()).collect();
+                assert_eq!(present.len() as i64, values, "{what}: {present:?}");
+                if values > 0 {
+                    assert_eq!(present.last(), Some(&(fill - 1)), "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_literal_hma_length_of_one_in_a_request_is_a_compile_error() {
+    let result = compile(
+        "indicator(\"S\")\nh = request.security(syminfo.tickerid, \"240\", ta.hma(close, 1))\nplot(h)\n",
+        CompileOptions::all(),
+    );
+    let error = result
+        .diagnostics
+        .iter()
+        .find(|d| d.is_error())
+        .expect("refused");
+    assert_eq!(error.code.as_deref(), Some("E0219"), "{error:?}");
+    assert!(error.message.contains("must be at least 2"), "{error:?}");
+}
+
+#[test]
+fn an_out_of_range_input_length_stops_the_module_and_the_interpreter() {
+    let bars = spaced_walk(120, 3_600_000, false);
+    for function in ["ta.rsi", "ta.wma", "ta.hma", "ta.vwma", "ta.atr"] {
+        let call = if function == "ta.atr" {
+            "ta.atr(n)".to_string()
+        } else {
+            format!("{function}(close, n)")
+        };
+        let source = format!(
+            "indicator(\"S\")\nn = input.int(9, \"N\")\nh = request.security(syminfo.tickerid, \"240\", {call})\nplot(h)\n"
+        );
+        let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+        let mut module = StandaloneWasm::new(&wasm);
+        let mut lengths = vec![0_i64, 100_001];
+        if function == "ta.hma" {
+            lengths.push(1);
+        }
+        for length in lengths {
+            let what = format!("{function} n={length}");
+            let input = wire(
+                &format!("\"timeframe\":\"60\",{}", params(&[("n", length)])),
+                &bars,
+            );
+            assert_eq!(
+                module.evaluate(&input).expect_err(&what),
+                "Indicator failure: TA input length out of range",
+                "{what}"
+            );
+            let errors = vm_plot(&source, 0, &bars, "60", &[(0, length)]).expect_err(&what);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.kind == pinewasm_vm::RuntimeErrorKind::InvalidTaLength),
+                "{what}: {errors:?}"
+            );
+        }
+        // The same instance still evaluates a valid length.
+        module
+            .evaluate(&wire(
+                &format!("\"timeframe\":\"60\",{}", params(&[("n", 4)])),
+                &bars,
+            ))
+            .expect("recovers");
+    }
+}
+
+/// Replace the single occurrence of `needle` in `wasm` with `patched`.
+fn patch_once(wasm: &[u8], needle: &[u8], patched: &[u8]) -> Vec<u8> {
+    let at: Vec<usize> = wasm
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, w)| *w == needle)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 1, "the payload must occur once");
+    let mut out = wasm.to_vec();
+    out[at[0]..at[0] + needle.len()].copy_from_slice(patched);
+    out
+}
+
+#[test]
+fn a_payload_header_that_disagrees_with_its_program_is_malformed() {
+    let bars = spaced_walk(120, 3_600_000, false);
+    let input = wire("\"timeframe\":\"60\",", &bars);
+    // `ta.hma(close, 9)[2]`: one ta slot, two engine lanes, one history slot.
+    let source = "indicator(\"S\")\nh = request.security(syminfo.tickerid, \"240\", ta.hma(close, 9)[2])\nplot(h)\n";
+    let wasm = compile_standalone_wasm_indicator(source).expect("compiles");
+    let header = [0, 0, 1, 0, 2, 0, 1, 0];
+    let program = [1, 3, 0, 0, 0, 0, 0, 0, 5, 5, 0, 0, 9, 0, 0, 0];
+    let needle: Vec<u8> = header.iter().chain(&program).copied().collect();
+    StandaloneWasm::new(&wasm)
+        .evaluate(&input)
+        .expect("the compiled module evaluates");
+    for (what, field, value) in [
+        ("too few engine lanes", 4, 1),
+        ("too many engine lanes", 4, 3),
+        ("no history slot", 6, 0),
+        ("no ta slot", 2, 0),
+    ] {
+        let mut patched = needle.clone();
+        patched[field] = value;
+        let bad = patch_once(&wasm, &needle, &patched);
+        assert_eq!(
+            StandaloneWasm::new(&bad).evaluate(&input).expect_err(what),
+            "malformed key table",
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn request_ta_engine_charges_match_the_interpreter_budget() {
+    // As for `ta.sma`, a request charges its length per bucket on first
+    // read: 100000 over 700 bars exceeds the per-bar budget, 600 bars fit.
+    for function in ["ta.rsi", "ta.hma"] {
+        let source = format!(
+            "indicator(\"S\")\nh = request.security(syminfo.tickerid, \"240\", {function}(close, 100000))\nplot(na(h) ? 0 : 1)\n"
+        );
+        let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+        let mut module = StandaloneWasm::new(&wasm);
+        let long = spaced_walk(700, 3_600_000, false);
+        assert_eq!(
+            module.evaluate(&wire_v1(&long)).expect_err(function),
+            "Indicator failure: per-bar instruction budget exceeded"
+        );
+        let errors = vm_plot(&source, 0, &long, "60", &[]).expect_err(function);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.kind == pinewasm_vm::RuntimeErrorKind::InstructionLimitExceeded),
+            "{function}: {errors:?}"
+        );
+        let short = spaced_walk(600, 3_600_000, false);
+        module.evaluate(&wire_v1(&short)).expect("600 bars fit");
+        vm_plot(&source, 0, &short, "60", &[]).expect("600 bars fit");
+    }
+}
+
+impl StandaloneWasm {
+    /// A resident instance whose engine meters fuel.
+    fn with_fuel(wasm: &[u8]) -> StandaloneWasm {
+        let mut config = wasmi::Config::default();
+        config.consume_fuel(true);
+        let engine = wasmi::Engine::new(&config);
+        let module = wasmi::Module::new(&engine, wasm).expect("wasmi accepts the module");
+        let mut store = wasmi::Store::new(&engine, ());
+        store.set_fuel(u64::MAX).expect("fuel");
+        let instance = <wasmi::Linker<()>>::new(&engine)
+            .instantiate_and_start(&mut store, &module)
+            .expect("instantiate with an empty linker");
+        let memory = instance
+            .get_memory(&store, "memory")
+            .expect("memory export");
+        StandaloneWasm {
+            store,
+            instance,
+            memory,
+        }
+    }
+
+    /// Evaluate `input` and return its plot `0` and the fuel it consumed.
+    fn evaluate_with_fuel(&mut self, input: &str, bars: usize) -> (Vec<f64>, u64) {
+        let before = self.store.get_fuel().expect("fuel");
+        let plot = self.evaluate_plot(input, 0, bars).expect("evaluates");
+        (plot, before - self.store.get_fuel().expect("fuel"))
+    }
+}
+
+/// The fuel one evaluation of `request.security(..., "240", expression)`
+/// consumes over `bars`, checked against the unmetered instance's plot.
+fn request_fuel(expression: &str, bars: &[Bar]) -> u64 {
+    let source = format!(
+        "indicator(\"S\")\nh = request.security(syminfo.tickerid, \"240\", {expression})\nplot(h)\n"
+    );
+    let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+    let input = wire("\"timeframe\":\"60\",", bars);
+    let (plot, fuel) = StandaloneWasm::with_fuel(&wasm).evaluate_with_fuel(&input, bars.len());
+    let unmetered = StandaloneWasm::new(&wasm)
+        .evaluate_plot(&input, 0, bars.len())
+        .expect("evaluates");
+    assert_same_values(&plot, &unmetered, expression);
+    fuel
+}
+
+#[test]
+fn request_rsi_and_atr_work_does_not_grow_with_their_length() {
+    let bars = spaced_walk(20_000, 3_600_000, false);
+    let baseline = request_fuel("close", &bars);
+    for (short, long) in [
+        ("ta.rsi(close, 14)", "ta.rsi(close, 400)"),
+        ("ta.atr(14)", "ta.atr(400)"),
+    ] {
+        let short_fuel = request_fuel(short, &bars) - baseline;
+        let long_fuel = request_fuel(long, &bars) - baseline;
+        assert!(
+            long_fuel as f64 <= 1.10 * short_fuel as f64,
+            "{long}: {long_fuel} fuel above the baseline, {short}: {short_fuel}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "measurement: prints fuel and wall time for the request engine functions"]
+fn request_ta_engine_cost_report() {
+    let bars = spaced_walk(20_000, 3_600_000, false);
+    let mut expressions = vec!["ta.ema(close, 14)"];
+    expressions.extend(REQUEST_ENGINE_EXPRESSIONS);
+    for expression in expressions {
+        let source = format!(
+            "indicator(\"S\")\nh = request.security(syminfo.tickerid, \"240\", {expression})\nplot(h)\n"
+        );
+        let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+        let input = wire("\"timeframe\":\"60\",", &bars);
+        let fuel = request_fuel(expression, &bars);
+        let mut module = StandaloneWasm::new(&wasm);
+        module.evaluate(&input).expect("warm-up");
+        let mut times: Vec<f64> = (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                module.evaluate(&input).expect("evaluates");
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!("{expression}: fuel {fuel}, median {:.1} ms", times[2]);
+    }
+}
+
+#[test]
+fn requests_with_engine_functions_the_module_cannot_resample_still_refuse() {
+    for expression in REQUEST_ENGINE_EXPRESSIONS {
+        for (what, symbol, timeframe) in [
+            ("another symbol", "\"NASDAQ:AAPL\"", "\"240\""),
+            ("a calendar week", "syminfo.tickerid", "\"W\""),
+            ("a calendar month", "syminfo.tickerid", "\"M\""),
+        ] {
+            let source = format!(
+                "indicator(\"S\")\nh = request.security({symbol}, {timeframe}, {expression})\nplot(na(h) ? 0 : 1)\n"
+            );
+            let error = compile_standalone_wasm_sliced(&source, 0, true)
+                .expect_err(&format!("{expression} {what}"));
+            assert!(
+                matches!(error, AotError::StandaloneWasmNotStandalone(_)),
+                "{expression} {what}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn request_ta_engine_calculated_lengths_follow_their_inputs() {
+    // A length calculated from an int input, inside a same-symbol request
+    // served by the module's TA engine, follows the selected input exactly as
+    // the interpreter does, and the module stays importless.
+    let bars = spaced_walk(420, 3_600_000, true);
+    let calls = [
+        "ta.rsi(close, n + 1)",
+        "ta.wma(close, n * 2)",
+        "ta.hma(close, n % 7 + 2)",
+        "ta.vwma(close, n - 1)",
+        "ta.atr(n + 1)",
+        "smooth(n)",
+    ];
+    for call in calls {
+        let source = format!(
+            concat!(
+                "indicator(\"S\")\n",
+                "n = input.int(5, \"N\")\n",
+                "smooth(simple int k) => ta.hma(close, k * 2 - 1)\n",
+                "h = request.security(syminfo.tickerid, \"240\", {call})\n",
+                "plot(h)\n",
+            ),
+            call = call
+        );
+        let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+        audit_standalone_wasm(&wasm).expect("importless");
+        let mut module = StandaloneWasm::new(&wasm);
+        let mut seen = Vec::new();
+        for n in [5_i64, 12, 3, 5] {
+            let what = format!("{call} n={n}");
+            let input = wire(
+                &format!("\"timeframe\":\"60\",{}", params(&[("n", n)])),
+                &bars,
+            );
+            let got = module
+                .evaluate_plot(&input, 0, bars.len())
+                .expect("evaluates");
+            let expected = vm_plot(&source, 0, &bars, "60", &[(0, n)]).expect("interpreter");
+            assert!(expected.iter().any(|v| !v.is_nan()), "{what}");
+            assert_same_values(&got, &expected, &what);
+            seen.push(got);
+        }
+        let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert!(
+            bits(&seen[0]) == bits(&seen[3]),
+            "{call}: a repeated selection"
+        );
+        // n = 5 and n = 3 give different lengths in every call.
+        assert!(
+            bits(&seen[0]) != bits(&seen[2]),
+            "{call}: the selection changes the length"
+        );
+    }
+}
+
+#[test]
+fn a_calculated_request_length_out_of_range_stops_the_module_and_the_interpreter() {
+    // `ta.hma` needs a length of at least 2 on both paths; the other engine
+    // functions accept 1. A selection that drives a calculated length below
+    // its minimum or past 100000 rejects the run in both.
+    let bars = spaced_walk(120, 3_600_000, false);
+    let cases: [(&str, &[i64], i64); 5] = [
+        ("ta.hma(close, n - 3)", &[4, 3, 100_004], 6),
+        ("ta.wma(close, n - 3)", &[3, 100_004], 4),
+        ("ta.rsi(close, n * 2)", &[0, 50_001], 4),
+        ("ta.vwma(close, n % 7 - 1)", &[1, 7], 3),
+        ("ta.atr(n + 1)", &[-1, 100_000], 4),
+    ];
+    for (call, refused, accepted) in cases {
+        let source = format!(
+            "indicator(\"S\")\nn = input.int(9, \"N\")\nh = request.security(syminfo.tickerid, \"240\", {call})\nplot(h)\n"
+        );
+        let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+        audit_standalone_wasm(&wasm).expect("importless");
+        let mut module = StandaloneWasm::new(&wasm);
+        for &n in refused {
+            let what = format!("{call} n={n}");
+            let input = wire(
+                &format!("\"timeframe\":\"60\",{}", params(&[("n", n)])),
+                &bars,
+            );
+            // The run prelude checks a request formula's table row before
+            // any bar runs, with the same bounds the runtime evaluator uses.
+            assert_eq!(
+                module.evaluate(&input).expect_err(&what),
+                "Indicator failure: TA input length out of range",
+                "{what}"
+            );
+            let errors = vm_plot(&source, 0, &bars, "60", &[(0, n)]).expect_err(&what);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.kind == pinewasm_vm::RuntimeErrorKind::InvalidTaLength),
+                "{what}: {errors:?}"
+            );
+        }
+        // The same instance still evaluates a valid selection, as the
+        // interpreter does.
+        let input = wire(
+            &format!("\"timeframe\":\"60\",{}", params(&[("n", accepted)])),
+            &bars,
+        );
+        let got = module
+            .evaluate_plot(&input, 0, bars.len())
+            .expect("recovers");
+        let expected = vm_plot(&source, 0, &bars, "60", &[(0, accepted)]).expect("interpreter");
+        assert_same_values(&got, &expected, &format!("{call} n={accepted}"));
+    }
+}
