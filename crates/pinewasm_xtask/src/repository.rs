@@ -213,6 +213,10 @@ pub(crate) fn wasm_test(args: &[String]) -> TaskResult {
             "table_identity_package",
             "generated_package_preserves_retired_table_identity",
         ),
+        (
+            "standalone_wasm_package",
+            "generated_package_decodes_held_text_inputs",
+        ),
     ] {
         let command = || -> TaskResult<Command> {
             let mut cargo = pinned_cargo(&root)?;

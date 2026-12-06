@@ -603,7 +603,8 @@ makes one deliberate exception: a finite `input.string(options = [...])` is
 published as an `int` over `0..options.length - 1`, with `step: 1` when there
 is more than one option. The index is declaration order; option labels are not
 added to this fixed schema shape. Unbounded strings stay omitted and cannot
-become standalone WebAssembly parameters. Colors are omitted too, and standalone WebAssembly evaluates their declared
+become standalone WebAssembly parameters, including one the build holds at a
+fixed value (`held_text_inputs`, below). Colors are omitted too, and standalone WebAssembly evaluates their declared
 default.
 
 ## 12. Standalone WebAssembly interfaces
@@ -869,6 +870,27 @@ back to the declaration default. Dynamic strings, unbounded string inputs,
 ordering or content operations, and any noncanonical string value that can
 influence computation keep `host.vm` and make standalone WebAssembly fail closed.
 
+A build may hold free-form text inputs (`input.string`, `input.timeframe` and
+`input.session` without `options=`, `input.symbol`, `input.text_area`) at a
+fixed value with `StandaloneWasmBuildConfig::held_text_inputs`, a map from
+input declaration id to text. The projection interns each held value as a
+canonical constant, taking the first constant-pool handle with the same
+content, and the input read pushes that handle. The read stays the same CSIL
+instruction, so it is charged as the interpreter charges an input read. The
+module then runs as an interpreter run that overrides each held input with the
+same string: equality, inequality and `switch` against string constants
+compile natively, and a held timeframe drives `request.security` (below).
+Content operations on a held value (concatenation, `str.*`, ordering
+comparisons, and `time()` timeframe or session arguments) still need
+`host.vm`. A held input has no wire parameter, and its text is compiled into
+the module (and, for a strategy, into the broker configuration), so it is not
+secret. The build refuses, as `StandaloneWasmInvalidOptions` with an `Input`
+site, an id the program does not declare, an input that is not a text input,
+a text input with an `options=` list, a value over the 64 KiB input-string
+limit, and held values over 1 MiB in total; refusal messages name the input
+id and sizes, never the text. Holding nothing emits the same bytes as before
+the option existed.
+
 The projection erases a drawing or table output effect, or a formatting,
 concatenation, or construction value whose complete use chain ends in such
 effects, only when the instruction has a no-failure certificate: it cannot
@@ -1052,7 +1074,13 @@ the module cannot serve (a calendar week or month, or a timeframe beyond the
 interpreter's hundred-year ceiling) stops the run as `Indicator failure: this
 request.security timeframe is not available in standalone WebAssembly`. A
 free-text timeframe input has no wire lane, so the module runs its declared
-default.
+default, or the value the build holds it at (`held_text_inputs`). A held empty
+string is the chart's own period, as the interpreter substitutes the chart
+timeframe for an empty input value; a held blank value such as `" "` is one
+day on both sides. A held timeframe the module cannot serve (a calendar week
+or month, or beyond the hundred-year ceiling) leaves the `request.security`
+that reads it on `host.vm`, so the build is refused there, as it is for an
+unservable default; the same value used only in a comparison compiles.
 
 A compound expression (`request.security(sym, tf, ta.ema(close, 20))`) is
 encoded as a postfix program in the entry's payload, which is counted in

@@ -1198,6 +1198,12 @@ export interface StandaloneWasmOptions {
   readonly max_collection_elements?: number | null;
   /** Compile only what can reach the designated plot. Defaults to `true`. */
   readonly signal_slice?: boolean | null;
+  /**
+   * Free-form text inputs held at a fixed value, as a native JavaScript Map
+   * keyed by the numeric id from Program.inputs. A held input has no wire
+   * parameter; its text is compiled into the module.
+   */
+  readonly held_text_inputs?: Map<number, string> | null;
 }
 
 export type StandaloneWasmRefusalCode =

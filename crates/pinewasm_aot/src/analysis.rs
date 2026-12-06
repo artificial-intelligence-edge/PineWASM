@@ -4575,7 +4575,9 @@ impl<'p> TypeInference<'p> {
                     .inputs
                     .get(*input as usize)
                     .ok_or_else(|| unsupported(instr))?;
-                // String inputs resolve on the host. The shared type plan
+                // String inputs resolve on the host here; the standalone
+                // projection later clears the site for an options-list or
+                // held string input (`projected_input`). The shared type plan
                 // retains color handling defensively, but the native identity
                 // preflight sends color-input execution to the hosted tier.
                 // A linked host has written both kinds' cells into the input

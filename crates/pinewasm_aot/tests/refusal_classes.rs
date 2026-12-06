@@ -92,6 +92,9 @@ fn declared_limits_are_capability_refusals() {
         AotError::UnsupportedIntegerNaEncoding { pc: 0 },
         AotError::StandaloneWasmNotStandalone("program would import host.vm".into()),
         AotError::StandaloneWasmNoDesignatedPlot("program has 2 plots".into()),
+        AotError::StandaloneWasmInvalidOptions(
+            "held_text_inputs names input 9, which the program does not declare".into(),
+        ),
         AotError::StrategyFeatureUnsupported {
             feature: "currency".into(),
         },

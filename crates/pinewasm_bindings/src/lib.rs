@@ -33,6 +33,7 @@ use pinewasm_search::{
     MAX_SEARCH_RESULTS, MAX_SEARCH_TOTAL_CONTENT_BYTES,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use wasm_bindgen::{prelude::*, JsCast};
 
 mod typescript;
@@ -1482,7 +1483,8 @@ fn aot_result_to_js(
 }
 
 /// The JS `{ signal_plot, module_type, signal_semantics?,
-/// max_collection_elements? }` argument of `compileStandaloneWasmProgram`.
+/// max_collection_elements?, signal_slice?, held_text_inputs? }` argument of
+/// `compileStandaloneWasmProgram`.
 ///
 /// Deliberately `snake_case`: this mirrors `pinewasm_aot::StandaloneWasmOptions` field
 /// for field (it is an options object, not one of the camelCase wire DTOs
@@ -1508,6 +1510,61 @@ struct StandaloneWasmOptionsInput {
     /// way. `false` keeps every instruction and every plot lane.
     #[serde(default)]
     signal_slice: Option<bool>,
+    /// Free-form text inputs held at a fixed value, as a JS
+    /// `Map<number, string>` keyed by input declaration id. Absent or `null`
+    /// holds nothing.
+    #[serde(default, deserialize_with = "held_text_inputs")]
+    held_text_inputs: Option<BTreeMap<u32, String>>,
+}
+
+/// Decodes `held_text_inputs`: `null` or absent is `None`, a map is decoded
+/// entry by entry and refuses a repeated id instead of keeping the last
+/// value, and any other value is refused.
+fn held_text_inputs<'de, D>(deserializer: D) -> Result<Option<BTreeMap<u32, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct HeldMap;
+    impl<'de> serde::de::Visitor<'de> for HeldMap {
+        type Value = BTreeMap<u32, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map from input id to held text")
+        }
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut held = BTreeMap::new();
+            while let Some((id, value)) = map.next_entry::<u32, String>()? {
+                if held.insert(id, value).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "held_text_inputs repeats input id {id}"
+                    )));
+                }
+            }
+            Ok(held)
+        }
+    }
+    struct OptionalHeldMap;
+    impl<'de> serde::de::Visitor<'de> for OptionalHeldMap {
+        type Value = Option<BTreeMap<u32, String>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("null or a map from input id to held text")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_map(HeldMap).map(Some)
+        }
+    }
+    deserializer.deserialize_option(OptionalHeldMap)
 }
 
 /// The standalone WebAssembly consumer-surface classification, as the JS strings `'strategy'` /
@@ -1707,6 +1764,7 @@ fn standalone_wasm_build(
                 .max_collection_elements
                 .map_or(pinewasm_aot::heap_defaults::MAX_ELEMENTS, u64::from),
             signal_slice: options.signal_slice.unwrap_or(true),
+            held_text_inputs: options.held_text_inputs.clone().unwrap_or_default(),
         },
     )
 }
@@ -1760,7 +1818,7 @@ fn compile_standalone_wasm_bytes(
 /// `options` is `{ signal_plot?: number | bigint | null, module_type: 'strategy'
 /// | 'indicator', signal_semantics?: 'position-events' | 'posture-events' |
 /// null, max_collection_elements?: number | null, signal_slice?: boolean |
-/// null }`. Returns `{ wasm: Uint8Array,
+/// null, held_text_inputs?: Map<number, string> | null }`. Returns `{ wasm: Uint8Array,
 /// moduleType, signalPlot, moduleSha256 }` on success, and on refusal the structured
 /// `{ refused: { code, message, imports?, feature?, class, kind, site? } }` — a
 /// value, not a thrown string, because refusal is the ordinary outcome (only
@@ -2553,6 +2611,7 @@ mod tests {
                 signal_semantics: None,
                 max_collection_elements,
                 signal_slice: None,
+                held_text_inputs: None,
             };
             let actual = super::compile_standalone_wasm_bytes(&handle.program, &options);
             let reference = super::compile_standalone_wasm_bytes(&expected, &options);
@@ -2667,6 +2726,7 @@ mod tests {
                 "module_type": "indicator",
                 "signal_semantics": null,
                 "max_collection_elements": 128,
+                "held_text_inputs": {"0": "D"},
             }),
             serde_json::from_str(&program.to_json()).unwrap(),
         ]
@@ -3071,6 +3131,68 @@ mod tests {
 
     fn standalone_options(json: &str) -> StandaloneWasmOptionsInput {
         serde_json::from_str(json).expect("valid standalone WebAssembly options")
+    }
+
+    #[test]
+    fn held_text_inputs_decode_as_an_id_map() {
+        let decode = |held: &str| {
+            serde_json::from_slice::<StandaloneWasmOptionsInput>(
+                format!(r#"{{"module_type":"indicator"{held}}}"#).as_bytes(),
+            )
+            .map(|options| options.held_text_inputs)
+        };
+        assert_eq!(
+            decode(r#","held_text_inputs":{"0":"D","3":""}"#).unwrap(),
+            Some(BTreeMap::from([(0, "D".to_string()), (3, String::new())]))
+        );
+        assert_eq!(decode(r#","held_text_inputs":null"#).unwrap(), None);
+        assert_eq!(decode("").unwrap(), None);
+        for not_a_map in ["5", r#""x""#, "[]", "true"] {
+            assert!(
+                decode(&format!(r#","held_text_inputs":{not_a_map}"#)).is_err(),
+                "{not_a_map} must be refused"
+            );
+        }
+        // A non-string value and a key that is not a u32.
+        for entry in [
+            r#"{"0":5}"#,
+            r#"{"x":"D"}"#,
+            r#"{"1.5":"D"}"#,
+            r#"{"-1":"D"}"#,
+        ] {
+            assert!(
+                decode(&format!(r#","held_text_inputs":{entry}"#)).is_err(),
+                "{entry} must be refused"
+            );
+        }
+        let repeated = decode(r#","held_text_inputs":{"0":"a","0":"b"}"#)
+            .expect_err("a repeated id must be refused");
+        assert!(
+            repeated.to_string().contains("repeats input id 0"),
+            "{repeated}"
+        );
+        // Neither spelling reaches the repeated-id check: serde_json's number
+        // grammar refuses a second leading zero, and reads `-0` as a float.
+        for key in ["00", "-0"] {
+            assert!(
+                decode(&format!(r#","held_text_inputs":{{"0":"a","{key}":"b"}}"#)).is_err(),
+                "{key} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn held_text_inputs_reach_the_build_config() {
+        let options =
+            standalone_options(r#"{"module_type":"indicator","held_text_inputs":{"0":"D"}}"#);
+        let (_, config) = standalone_wasm_build(&options);
+        assert_eq!(
+            config.held_text_inputs,
+            BTreeMap::from([(0, "D".to_string())])
+        );
+        let (_, config) =
+            standalone_wasm_build(&standalone_options(r#"{"module_type":"indicator"}"#));
+        assert!(config.held_text_inputs.is_empty());
     }
 
     /// What the binding returns for a refusal, and the compiler's own error
