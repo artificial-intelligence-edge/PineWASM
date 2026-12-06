@@ -2047,8 +2047,9 @@ Shared rules:
   keep the length that the inputs' defaults give, and each one warns
   `W0010`: a request for another symbol (its host series is chosen by a
   fixed key before the run); a calculation of more than 32 operations or
-  with a constant above 2^53 - 1; and a calculated `ta.ema` length that
-  reads a `series` name, such as a `series int` helper parameter. Pass the
+  with a constant above 2^53 - 1; a calculated `ta.ema` length that
+  reads a `series` name, such as a `series int` helper parameter; and a
+  negated input as a requested `ta.atr` length (`ta.atr(-n)`). Pass the
   input directly to keep such a length adjustable. `ta.change` retains its
   fixed-length restrictions and defaults to length 1. Wrong argument counts
   are `E0204`, and non-numeric sources are `E0205`. See compatibility note 14.
@@ -2778,7 +2779,7 @@ assignment.
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |
 | W0008 | warning | A stateful call is guarded by the lazily evaluated right-hand side of `and` or `or`, so some bars can skip it and its history can drift. Evaluate the call once before the boolean expression and reference its result. |
 | W0009 | warning | A stateful call appears in a ternary branch. Only the selected arm runs, so the call's history can advance unevenly; evaluate it before the conditional and select its saved result. |
-| W0010 | warning | A compile-time argument of a stateful call, such as a window length, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, and for a direct `ta.atr` input inside a request for another symbol. Reported once for each argument and value, and for a request only when the script has no error. |
+| W0010 | warning | A compile-time argument of a stateful call, such as a window length, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length inside any request (`ta.atr(-n)`). Reported once for each argument and value, and for a request only when the script has no error. |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
 canonical meaning as the doc comment); emission sites reference the constants,

@@ -1067,9 +1067,10 @@ slot and the byte length of an inline postfix formula (input, constant,
 negate, add, subtract, multiply, remainder) that the runtime evaluates with
 checked `i64` arithmetic over the input table; overflow, a zero divisor,
 `i64::MIN % -1` or a length outside 1..=100000 stops the run with status 14.
-On the chart a calculated length is evaluated once in the run prelude with
-the same checked arithmetic, and status 12 rejects an invalid selection
-before any bar runs. An
+A calculated length with a formula table row, on the chart or in a request,
+is also evaluated once in the run prelude with the same checked arithmetic,
+and status 12 rejects an invalid selection before any bar runs, so status 14
+is reached by a requested `ta.ema` length, whose formula is only inline. An
 `input.source` inside the expression reads its declared default, as everywhere
 in standalone WebAssembly.
 
