@@ -295,7 +295,11 @@ class PullRequestValidationTests(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertIn(head, self.workflow[name])
         guard = self.workflow['guard']
-        self.assertIn('check-compiler-version --git-range "${BASE_SHA}" "${HEAD_SHA}"', guard)
+        # The version step is checked against main's current head and the
+        # tested merge commit, not the branch range.
+        self.assertIn('PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}', guard)
+        self.assertIn('check-compiler-version --git-range "${PR_BASE_SHA}" "${GITHUB_SHA}"', guard)
+        self.assertNotIn('check-compiler-version --git-range "${BASE_SHA}"', guard)
         self.assertLess(guard.index('[[ "${GITHUB_EVENT_NAME}" == pull_request ]]'),
                         guard.index('check-compiler-version --git-range'))
         self.assertLess(guard.index('check-compiler-version --git-range'),

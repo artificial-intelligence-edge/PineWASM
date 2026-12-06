@@ -49,13 +49,15 @@ a skipped required check as passing, `CI result` still runs for such a pull
 request and fails in its first step, before checkout.
 
 A pull-request run checks the commits from the merge base with `main` to the
-pull request's head:
+pull request's head, and the version step against what the merge would land:
 
 - `check-secrets --git-range BASE HEAD` and
   `check-public-boundary --git-range BASE HEAD`, as on `main`;
-- `check-compiler-version --git-range BASE HEAD`: the pull request as a whole,
-  which merges as one squash commit, must move the version exactly one SemVer
-  step when it changes compiler inputs;
+- `check-compiler-version --git-range MAIN MERGE`, from `main`'s head when the
+  run started to the tested merge commit: what the pull request's squash
+  commit would land must move the version exactly one SemVer step when it
+  changes compiler inputs. A step that `main` has already taken since the
+  branch diverged fails here, so merge `main` and bump again;
 - `check-dco BASE HEAD`, reported as a warning only. The human author's
   `Signed-off-by` is added when the pull request is squash-merged, so its
   branch commits are usually unsigned. The run on `main` after the merge

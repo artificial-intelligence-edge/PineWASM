@@ -296,6 +296,9 @@ jobs:
           BASE_SHA: ${{ needs.plan.outputs.range_base }}
           # A pull request's range ends at its head commit, not the merge commit.
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # A pull request's version step is checked on what its squash commit
+          # would land: from main's current head to the tested merge commit.
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           cargo run --locked -p pinewasm_xtask -- check-public-boundary
           if [[ -z "${BASE_SHA}" ]]; then
@@ -304,10 +307,14 @@ jobs:
           fi
           cargo run --locked -p pinewasm_xtask -- check-public-boundary --git-range "${BASE_SHA}" "${HEAD_SHA}"
           if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
-            # The pull request as a whole, which merges as one squash commit,
-            # must move the version exactly one SemVer step when it changes
-            # compiler inputs.
-            cargo run --locked -p pinewasm_xtask -- check-compiler-version --git-range "${BASE_SHA}" "${HEAD_SHA}"
+            # The pull request merges as one squash commit, so the change it
+            # makes to main's current head (the checked-out merge commit) must
+            # move the version exactly one SemVer step when it changes compiler
+            # inputs. Checking from the merge base instead would pass a step
+            # that main has already taken since the branch diverged.
+            [[ "${PR_BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]
+            git merge-base --is-ancestor "${PR_BASE_SHA}" "${GITHUB_SHA}"
+            cargo run --locked -p pinewasm_xtask -- check-compiler-version --git-range "${PR_BASE_SHA}" "${GITHUB_SHA}"
           else
             # Require one SemVer step per first-parent change.
             cargo run --locked -p pinewasm_xtask -- check-compiler-version --first-parent "${BASE_SHA}" "${HEAD_SHA}"
