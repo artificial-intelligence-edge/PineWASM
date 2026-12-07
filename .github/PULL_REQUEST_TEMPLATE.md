@@ -37,6 +37,9 @@ Write "none" for pure docs/tooling changes.
       described in `docs/fuzzing.md`.
 - [ ] **DCO.** Every commit carries a `Signed-off-by` line
       (`git commit -s`).
+- [ ] **Contributor agreement.** Outside contributors have accepted the
+      Contributor License Agreement in `CLA.md`; the bot's comment on this
+      pull request shows how.
 - [ ] **Original writing.** All prose in this PR — API docs, diagnostics
       help, and documentation — is original writing.
 - [ ] **Provenance.** No external code is included without stating its

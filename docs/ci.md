@@ -118,8 +118,18 @@ commit. Run the same checks on your branch before opening a pull request;
 
 ## Contribution and workflow protection
 
-Outside pull requests remain subject to the separate
-[Contributor acceptance policy](../CONTRIBUTING.md#before-the-first-outside-contribution).
+Outside pull requests must pass the separate `Contributor acceptance policy`
+check, which requires everyone who wrote the commits to accept the
+[contributor agreement](../CONTRIBUTING.md#outside-contributions). A ruleset on
+`main` requires that status from GitHub Actions, so a status posted with a
+personal or other app token does not satisfy it, and workflows from forks need
+approval before they run. The contributor-policy workflow runs
+on `pull_request_target` and `issue_comment` from `main`; it never checks out,
+builds or runs pull request code, and uses no third-party action or secret.
+Before merging a pull request from a fork, the maintainer runs the range
+checks from [CONTRIBUTING.md](../CONTRIBUTING.md) on its commits and confirms
+that the squash commit's author matches a `Signed-off-by` line, because the
+run on `main` after the merge enforces the sign-off.
 A passing acceptance check is not a full CI run, and a pull request from a fork
 does not start validation. Preserve the same-repository
 and identity guards when changing workflows; repository renames or transfers
