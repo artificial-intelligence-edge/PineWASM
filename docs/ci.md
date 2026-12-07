@@ -71,7 +71,9 @@ for 14 days and is never published; the npm publishing workflow accepts only
 successful push or dispatch runs on `main`. After it publishes a new version,
 that workflow creates the matching GitHub release `v<version>`, tagged at the
 CI run's commit, with the same verified archive, `SHA256SUMS` and
-`provenance.txt` attached.
+`provenance.txt` attached. If a later step fails after npm accepted the
+upload, rerunning that workflow run skips the upload and still creates the
+release, provided npm's files match the run's verified archive.
 
 `CI result` rejects failed, cancelled, missing, or unexpectedly skipped
 selected jobs on pull requests as it does on `main`. A maintainer should make

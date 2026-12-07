@@ -59,11 +59,23 @@ jobs:
           version=$(gh api "$api/contents/crates/pinewasm_compiler/VERSION?ref=$sha" --jq .content | base64 -d)
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           latest=$(npm view @aiedge/pinewasm@latest version --registry=https://registry.npmjs.org)
+          publish=true
           if [[ "$version" == "$latest" ]]; then
-            echo "Version $version is already latest."
-            exit 0
-          fi
-          if [[ "$(printf '%s\n' "$version" "$latest" | sort -V | tail -1)" != "$version" ]]; then
+            # A rerun after npm accepted this workflow's upload still owes the
+            # GitHub release. Recover only when npm's provenance names this
+            # workflow's commit; later runs on main stop here.
+            attestations="https://registry.npmjs.org/-/npm/v1/attestations/@aiedge%2fpinewasm@$version"
+            published_from=$(curl -fsSL "$attestations" | jq -r '
+              [.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1")
+               | .bundle.dsseEnvelope.payload | @base64d | fromjson
+               | .predicate.buildDefinition.resolvedDependencies[].digest.gitCommit // empty]
+              | first // empty') || published_from=""
+            if [[ "$published_from" != "$GITHUB_SHA" ]]; then
+              echo "Version $version is already latest."
+              exit 0
+            fi
+            publish=false
+          elif [[ "$(printf '%s\n' "$version" "$latest" | sort -V | tail -1)" != "$version" ]]; then
             echo "Skipping superseded version $version."
             exit 0
           fi
@@ -71,6 +83,42 @@ jobs:
           sha256sum --check SHA256SUMS
           tar -xOzf wasm-pkg.tar.gz ./package.json | jq -e --arg version "$version" '
             .name == "@aiedge/pinewasm" and .version == $version and .publishConfig == {"access":"public"}' >/dev/null
+          if [[ "$publish" == false ]]; then
+            # Release only files identical to the ones npm serves.
+            mkdir npm-published
+            npm pack "@aiedge/pinewasm@$version" --pack-destination npm-published --registry=https://registry.npmjs.org >/dev/null
+            if ! python3 - wasm-pkg.tar.gz npm-published/*.tgz <<'PYTHON'
+          import hashlib
+          import sys
+          import tarfile
+          from pathlib import PurePosixPath
+
+          def files(archive, prefix):
+              found = {}
+              with tarfile.open(archive, "r:gz") as source:
+                  for member in source:
+                      if member.isdir():
+                          continue
+                      if not member.isfile():
+                          raise ValueError(f"invalid package entry: {member.name}")
+                      path = PurePosixPath(member.name)
+                      if prefix:
+                          if path.parts[:1] != (prefix,):
+                              raise ValueError(f"unexpected npm entry: {path}")
+                          path = PurePosixPath(*path.parts[1:])
+                      key = str(PurePosixPath(*[part for part in path.parts if part != "."]))
+                      if key in found:
+                          raise ValueError(f"duplicate package entry: {key}")
+                      found[key] = hashlib.sha256(source.extractfile(member).read()).hexdigest()
+              return found
+
+          sys.exit(0 if files(sys.argv[1], None) == files(sys.argv[2], "package") else 1)
+          PYTHON
+            then
+              echo "Version $version is already latest from a different build."
+              exit 0
+            fi
+          fi
           # Preserve the validated files while applying npm's package/ archive layout.
           python3 - <<'PYTHON'
           import tarfile
@@ -92,6 +140,7 @@ jobs:
                   target.addfile(member, stream)
           PYTHON
           {
+            echo "publish=$publish"
             echo "version=$version"
             echo "sha=$sha"
             echo "run_id=$RUN_ID"
@@ -99,7 +148,7 @@ jobs:
             echo "archive_sha256=$(sha256sum wasm-pkg.tar.gz | cut -d' ' -f1)"
           } >> "$GITHUB_OUTPUT"
       - name: Publish verified archive and check registry integrity
-        if: steps.package.outputs.version != ''
+        if: steps.package.outputs.publish == 'true'
         env:
           VERSION: ${{ steps.package.outputs.version }}
         run: |
