@@ -96,8 +96,8 @@ opening a pull request.
 See [CI](docs/ci.md) for commit-range checks and
 [platform support](docs/platform-support.md) for the tested hosts and targets.
 
-Pull requests from forks do not start this repository's validation checks,
-and outside contributions are not accepted yet; see
+Pull requests from forks do not start this repository's validation checks.
+Outside contributors also accept the contributor agreement; see
 [Outside contributions](#outside-contributions).
 The workflows do not depend on repository visibility and cannot request
 self-hosted runners.
@@ -155,7 +155,9 @@ on a pull request reports unsigned branch commits as a warning, and the run on
 `main` after the merge enforces the sign-off.
 
 Sign-off records provenance; it does not transfer your copyright or grant a
-separate proprietary-relicensing right. Unless you and AI Edge LLC enter a
+separate proprietary-relicensing right. The
+[Contributor License Agreement](CLA.md) that outside contributors accept is
+that separate written agreement. Unless you and AI Edge LLC enter a
 separate written agreement, an accepted contribution is available under the
 repository's AGPL-3.0-only terms and is outside any commercial license AI
 Edge LLC may offer for portions for which AI Edge LLC holds the necessary
@@ -174,8 +176,29 @@ distribution model.
 
 ## Outside contributions
 
-We accept issue reports from everyone. Code changes are currently accepted from
-the project maintainer only, and outside pull requests are not accepted yet.
+We accept issue reports from everyone, and pull requests from contributors who
+accept the [PineWASM Contributor License Agreement](CLA.md). You keep the
+copyright in your work. The agreement lets AI Edge LLC release your
+contribution under this repository's AGPL-3.0-only license and under the other
+terms it offers.
+
+1. Open a pull request into `main` from a branch in your own fork.
+2. The `Contributor acceptance policy` check stays red, and a bot comment on
+   the pull request shows the sentence to post.
+3. Post that sentence as a comment on the pull request, exactly as written.
+   You only accept once; later pull requests pass on their own.
+4. The check turns green once everyone who wrote the pull request's commits
+   has accepted.
+
+Every commit author and co-author must accept. Each commit's email address
+must be linked to its author's GitHub account, and a co-author line must read
+exactly `Co-authored-by: Name <ID+login@users.noreply.github.com>`. Draft pull
+requests are checked once they are marked ready for review.
+
+A passing agreement check is not a CI run. Pull requests from forks do not
+start the validation checks; the maintainer reviews the change, and full CI
+runs on `main` after it merges. The bot records each acceptance in a
+locked issue in this repository.
 
 ## Originality and provenance
 

@@ -1,116 +1,623 @@
 name: Contributor policy
 
-# Native events use the trusted base; manual dispatch uses the selected
-# ref. Neither path checks out candidate files or runs repository scripts.
+# Decides whether a pull request may be merged under the contributor
+# agreement, and records acceptances of the agreement.
+#
+# Every trigger runs this file from the default branch. No step checks out,
+# builds or runs repository code, uses a third-party action, or evaluates
+# text written by a pull request or comment author.
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, closed]
+  issue_comment:
+    types: [created]
+  push:
+    branches: [main]
+    paths: [.github/workflows/contributor-policy.yml]
   workflow_dispatch:
-    inputs:
-      pull_request_number:
-        description: Pull request number to check.
-        required: true
-        type: string
 
-permissions:
-  contents: read
-  pull-requests: read
-  statuses: write
+permissions: {}
 
 jobs:
   contributor-policy:
-    name: Contributor acceptance policy
-    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (github.event_name == 'pull_request_target' || github.event_name == 'workflow_dispatch' && github.actor == 'jdehorty' && github.triggering_actor == 'jdehorty' && github.ref == 'refs/heads/contributor-policy') }}
-    runs-on: "ubuntu-24.04"
-    timeout-minutes: 5
+    name: Contributor policy bot
+    # The comment filter is a cheap prefilter only. The script repeats every
+    # check exactly.
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && (github.event_name == 'pull_request_target' || (github.event_name == 'issue_comment' && github.event.comment.user.type == 'User' && (github.event.issue.pull_request || github.event.issue.number == 32) && contains(github.event.comment.body, 'Contributor License Agreement')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == 'jdehorty' && github.triggering_actor == 'jdehorty') || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      issues: write
+      pull-requests: write
+      statuses: write
     steps:
-      - name: Verify fixed policy execution context
+      - name: Enforce contributor agreement
         shell: bash
         env:
-          POLICY_RUNNER_OS: ${{ runner.os }}
-          POLICY_RUNNER_ARCH: ${{ runner.arch }}
-          POLICY_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          [[ "${POLICY_RUNNER_OS}" == Linux && "${POLICY_RUNNER_ARCH}" == X64 && "${POLICY_RUNNER_ENVIRONMENT}" == github-hosted ]]
-          [[ "${GITHUB_REPOSITORY}" == artificial-intelligence-edge/PineWASM && "${GITHUB_REPOSITORY_ID}" == 1470159731 ]]
-          [[ "${GITHUB_API_URL}" == https://api.github.com && "${GITHUB_SERVER_URL}" == https://github.com ]]
-          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
-            [[ "${GITHUB_ACTOR}" == jdehorty && "${GITHUB_TRIGGERING_ACTOR}" == jdehorty && "${GITHUB_REF}" == refs/heads/contributor-policy ]]
-          else
-            [[ "${GITHUB_EVENT_NAME}" == pull_request_target ]]
-          fi
-      # No checkout, actions, caches, artifacts, or repository code. Outside
-      # pull requests are not accepted yet.
-      - name: Enforce pending outside-contribution policy
-        shell: bash
-        env:
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          PR_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
-          BASE_REPOSITORY_ID: ${{ github.event.repository.id }}
-          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
-          DISPATCH_PR_NUMBER: ${{ inputs.pull_request_number }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          fail_policy() { echo "::error::Contributor policy metadata or execution context is invalid" >&2; exit 1; }
-          [[ -n "${GH_TOKEN:-}" ]] || fail_policy
-          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
-            [[ "${GITHUB_ACTOR}" == jdehorty && "${GITHUB_TRIGGERING_ACTOR}" == jdehorty && "${GITHUB_REF}" == refs/heads/contributor-policy ]] || fail_policy
-            [[ "${GITHUB_SHA}" =~ ^[0-9a-f]{40}$ && "${DISPATCH_PR_NUMBER}" =~ ^[1-9][0-9]*$ && "${#DISPATCH_PR_NUMBER}" -le 10 ]] || fail_policy
-            fetch_current_pr() {
-              curl --fail --silent --show-error \
-                --header "Authorization: Bearer ${GH_TOKEN}" \
-                --header "Accept: application/vnd.github+json" \
-                --header "X-GitHub-Api-Version: 2022-11-28" \
-                "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/pulls/${DISPATCH_PR_NUMBER}"
-            }
-            valid_current_pr() {
-              jq -e --arg repository "${GITHUB_REPOSITORY}" --arg sha "${GITHUB_SHA}" \
-                --argjson number "${DISPATCH_PR_NUMBER}" '
-                type == "object" and .number == $number and .state == "open" and
-                .user.login == "jdehorty" and
-                .head.repo.id == 1470159731 and .head.repo.full_name == $repository and
-                .base.repo.id == 1470159731 and .base.repo.full_name == $repository and
-                .base.ref == "main" and .head.ref == "contributor-policy" and
-                .head.sha == $sha' >/dev/null 2>&1
-            }
-            pr_metadata=$(fetch_current_pr) || fail_policy
-            printf '%s' "${pr_metadata}" | valid_current_pr || fail_policy
-            PR_AUTHOR=$(printf '%s' "${pr_metadata}" | jq -r '.user.login')
-            PR_HEAD_REPOSITORY_ID=$(printf '%s' "${pr_metadata}" | jq -r '.head.repo.id')
-            BASE_REPOSITORY_ID=$(printf '%s' "${pr_metadata}" | jq -r '.base.repo.id')
-            CANDIDATE_SHA=$(printf '%s' "${pr_metadata}" | jq -r '.head.sha')
-          elif [[ "${GITHUB_EVENT_NAME}" != pull_request_target ]]; then
-            fail_policy
-          fi
-          [[ "${CANDIDATE_SHA}" =~ ^[0-9a-f]{40}$ && "${BASE_REPOSITORY_ID}" == 1470159731 ]] || fail_policy
-          acceptance_state=success
-          acceptance_description="Maintainer contribution accepted."
-          if [[ "${PR_AUTHOR}" != "jdehorty" || "${PR_HEAD_REPOSITORY_ID}" != "${BASE_REPOSITORY_ID}" ]]; then
-            acceptance_state=failure
-            acceptance_description="Outside contributions are not accepted by this check."
-          fi
-          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
-            # Recheck immediately before the status write. A later head change
-            # cannot inherit a status addressed to this exact SHA.
-            pr_metadata=$(fetch_current_pr) || fail_policy
-            printf '%s' "${pr_metadata}" | valid_current_pr || fail_policy
-          fi
-          # pull_request_target runs on the base SHA. Publish the result on the
-          # exact candidate SHA so required-status evaluation uses this decision.
-          acceptance_payload=$(jq -n \
-            --arg state "${acceptance_state}" \
-            --arg description "${acceptance_description}" \
-            --arg target_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            '{state: $state, description: $description, context: "Contributor acceptance policy", target_url: $target_url}')
-          curl --fail --silent --show-error \
-            --request POST \
-            --header "Authorization: Bearer ${GH_TOKEN}" \
-            --header "Accept: application/vnd.github+json" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
-            --data "${acceptance_payload}" \
-            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/statuses/${CANDIDATE_SHA}" > /dev/null
-          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
-            pr_metadata=$(fetch_current_pr) || fail_policy
-            printf '%s' "${pr_metadata}" | valid_current_pr || fail_policy
-          fi
-          [[ "${acceptance_state}" == success ]]
+          set -euo pipefail
+          # Command substitutions stop on errors too, so a failed lookup inside
+          # one cannot still print a passing decision.
+          shopt -s inherit_errexit
+          # Nothing here reads standard input by accident.
+          exec </dev/null
+
+          # Rules this script keeps:
+          # - Large API data never travels as a command-line argument (Linux
+          #   caps one argument at 128 KiB). It is passed to jq on stdin or
+          #   in files.
+          # - Every path to a passing decision is computed by an assignment,
+          #   so any error on the way stops the script. A failed test inside
+          #   `if` or `||` may only ever lead to a denial.
+
+          # ---- Reviewed constants ------------------------------------------
+          readonly REPOSITORY='artificial-intelligence-edge/PineWASM'
+          readonly REPOSITORY_ID=1470159731
+          readonly ADMIN_LOGIN='jdehorty'
+          # Pull requests by this account from this repository pass without an
+          # agreement: the maintainer owns the project's copyright.
+          readonly MAINTAINER_LOGIN='jdehorty'
+          readonly MAINTAINER_ID=77113505
+          readonly DEFAULT_BRANCH='main'
+          readonly SIGN_ISSUE=32
+          readonly RECORDS_ISSUE=33
+          readonly AGREEMENT_VERSION='1.0'
+          readonly AGREEMENT_SHA256='7deaf1e936631ab5e083b9997529ce103c2833f41969a47d05cdeb7bf2efa7c2'
+          readonly ACCEPT_SENTENCE="I have read the PineWASM Contributor License Agreement, version ${AGREEMENT_VERSION}, and I agree to it."
+          readonly BOT_LOGIN='github-actions[bot]'
+          readonly BOT_ID=41898282
+          readonly CONTEXT='Contributor acceptance policy'
+          readonly RECORD_PAGES=50 OPEN_PR_PAGES=10 COMMIT_PAGES=3 NOTICE_PAGES=10
+          readonly NOTICE_MARK='<!-- contributor-policy-notice -->'
+          # -------------------------------------------------------------------
+
+          fail_policy() { echo "::error::$1" >&2; exit 1; }
+
+          [[ "${GITHUB_REPOSITORY}" == "${REPOSITORY}" && "${GITHUB_REPOSITORY_ID}" == "${REPOSITORY_ID}" ]] || fail_policy "unexpected repository"
+          [[ "${GITHUB_API_URL}" == https://api.github.com && "${GITHUB_SERVER_URL}" == https://github.com ]] || fail_policy "unexpected GitHub host"
+          [[ -n "${GH_TOKEN:-}" && -r "${GITHUB_EVENT_PATH}" ]] || fail_policy "missing token or event"
+          readonly RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          readonly SIGN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/issues/${SIGN_ISSUE}"
+          readonly CLA_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${DEFAULT_BRANCH}/CLA.md"
+          readonly REPO_API="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}"
+          WORK=$(mktemp -d)
+          readonly WORK SIGNED_FILE="${WORK}/signed.json"
+
+          # One HTTP helper. Never follows redirects, so a moved issue fails.
+          api() {
+            local method=$1 path=$2 data=${3:-}
+            local -a args=(--fail --silent --show-error --max-time 30 --request "$method"
+              --header "Authorization: Bearer ${GH_TOKEN}"
+              --header "Accept: application/vnd.github+json"
+              --header "X-GitHub-Api-Version: 2022-11-28")
+            if [[ "$method" == GET ]]; then args+=(--retry 2); fi
+            if [[ -n "$data" ]]; then args+=(--data "$data"); fi
+            curl "${args[@]}" "${REPO_API}${path}"
+          }
+
+          # Every page of a list endpoint, each item reduced by the jq filter
+          # TRIM, in API order. Fails when the list is too long to verify.
+          api_all() {
+            local path=$1 max=$2 trim=$3 page=1 sep='?' count
+            local -a files=()
+            [[ "$path" == *\?* ]] && sep='&'
+            while :; do
+              files+=("${WORK}/page-${RANDOM}${RANDOM}-${page}.json")
+              api GET "${path}${sep}per_page=100&page=${page}" > "${files[-1]}"
+              count=$(jq 'if type == "array" then length else error("not a list") end' "${files[-1]}")
+              if (( count < 100 )); then break; fi
+              if (( page >= max )); then fail_policy "list too long to verify: ${path}"; fi
+              page=$((page + 1))
+            done
+            jq -cs "add | map(${trim})" "${files[@]}"
+          }
+
+          # The status this workflow last wrote on a commit, as "state|description".
+          current_status() {
+            api GET "/commits/$1/status" | jq -r --arg c "$CONTEXT" \
+              '[.statuses[] | select(.context == $c)] | first | if . == null then "" else "\(.state)|\(.description)" end'
+          }
+
+          # Statuses still owed when the script stops unexpectedly. They are
+          # set to error so an earlier success cannot survive a failed run.
+          declare -A PENDING=()
+          post_status() {
+            local sha=$1 state=$2 description=$3 url=${4:-$RUN_URL} payload now
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail_policy "invalid commit"
+            # Writing the same state again would only use up the commit's
+            # limit of 1000 statuses.
+            now=$(current_status "$sha")
+            if [[ "$now" == "${state}|${description}" ]]; then return 0; fi
+            payload=$(jq -nc --arg s "$state" --arg d "$description" --arg c "$CONTEXT" --arg u "$url" \
+              '{state: $s, description: $d, context: $c, target_url: $u}')
+            api POST "/statuses/${sha}" "$payload" >/dev/null
+          }
+          on_exit() {
+            local rc=$? sha
+            if (( rc != 0 )); then
+              for sha in "${!PENDING[@]}"; do
+                post_status "$sha" error "The policy check failed. A maintainer must rerun it." || true
+              done
+            fi
+            rm -rf "$WORK"
+          }
+          trap on_exit EXIT
+
+          # ---- Acceptance records -------------------------------------------
+          # A record is a comment on the locked records issue written by this
+          # workflow's token, never edited, whose whole body matches the
+          # template exactly. The result is a JSON array of user ids.
+          load_records() {
+            api_all "/issues/${RECORDS_ISSUE}/comments" "$RECORD_PAGES" \
+              '{user: {login: .user.login, id: .user.id, type: .user.type}, body: (.body // ""), created_at, updated_at}' \
+              | jq -c --arg bot "$BOT_LOGIN" --argjson botid "$BOT_ID" \
+                  --arg v "$AGREEMENT_VERSION" --arg h "$AGREEMENT_SHA256" '
+                [ .[]
+                  | select(.user.login == $bot and .user.id == $botid and .user.type == "Bot")
+                  | select(.created_at != null and .created_at == .updated_at)
+                  | .body
+                  | capture("\\A<!-- pinewasm-cla-record v1 version=(?<v>[0-9]+\\.[0-9]+) text_sha256=(?<h>[0-9a-f]{64}) user_id=(?<u>[1-9][0-9]{0,15}) comment_id=(?<c>[1-9][0-9]{0,19}) -->\\nRecorded: @[A-Za-z0-9-]{1,39} accepted the PineWASM Contributor License Agreement, version [0-9]+\\.[0-9]+, on [0-9]{4}-[0-9]{2}-[0-9]{2} \\(https://github\\.com/[A-Za-z0-9_./#-]+\\)\\.\\z")
+                  | select(.v == $v and .h == $h)
+                  | .u | tonumber ] | unique' > "$SIGNED_FILE"
+          }
+          # True only for a listed id. Any error counts as not signed.
+          is_signed() {
+            [[ "$1" =~ ^[1-9][0-9]{0,15}$ ]] && jq -e --argjson id "$1" 'any(.[]; . == $id)' "$SIGNED_FILE" >/dev/null
+          }
+
+          # ---- Pull request decisions ---------------------------------------
+          readonly PR_TRIM='{number, state, draft: (.draft // false), user: {login: .user.login, id: .user.id, type: .user.type}, head: {sha: .head.sha, repo_id: (.head.repo.id // 0), owner_id: (.head.repo.owner.id // 0)}, base_repo_id: .base.repo.id, base_ref: .base.ref}'
+          OPEN_PRS='[]'
+          load_open_prs() { OPEN_PRS=$(api_all "/pulls?state=open" "$OPEN_PR_PAGES" "$PR_TRIM"); }
+
+          # Judges one pull request's author: "maintainer", "pass",
+          # "author-not-user", "author-unsigned" or "foreign-branch".
+          judge_author() {
+            local pr=$1 login id type head_repo head_owner
+            login=$(jq -r '.user.login' <<<"$pr")
+            id=$(jq -r '.user.id' <<<"$pr")
+            type=$(jq -r '.user.type' <<<"$pr")
+            head_repo=$(jq -r '.head.repo_id' <<<"$pr")
+            head_owner=$(jq -r '.head.owner_id' <<<"$pr")
+            if [[ "$MAINTAINER_ID" != 0 && "$login" == "$MAINTAINER_LOGIN" && "$id" == "$MAINTAINER_ID" && "$head_repo" == "$REPOSITORY_ID" ]]; then
+              echo maintainer; return 0
+            fi
+            if [[ "$type" != User ]]; then echo author-not-user; return 0; fi
+            if ! is_signed "$id"; then echo author-unsigned; return 0; fi
+            # Someone else's branch could gain commits the author never saw.
+            if [[ "$head_repo" != "$REPOSITORY_ID" && "$head_owner" != "$id" ]]; then echo foreign-branch; return 0; fi
+            echo pass
+          }
+
+          # Each commit keeps its author's account id and every line of its
+          # message that mentions co-authoring, split at any line break.
+          readonly COMMIT_TRIM='{sha, author_id: (.author.id // null), author_login: (.author.login // null), coauthors: [(.commit.message // "") | splits("[\r\n\u000b\u000c\u0085\u2028\u2029]") | select(test("co-?authored"; "i"))]}'
+
+          # Prints "pass" or a reason code for the commits of pull request
+          # NUMBER at head SHA. A co-author counts only as a line of exactly
+          # "Co-authored-by: Name <ID+login@users.noreply.github.com>".
+          judge_commits() {
+            local number=$1 sha=$2 commits verdict
+            commits=$(api_all "/pulls/${number}/commits" "$COMMIT_PAGES" "$COMMIT_TRIM")
+            verdict=$(jq -r --arg head "$sha" --argjson m "$MAINTAINER_ID" --slurpfile s "$SIGNED_FILE" '
+              def signed($a): ($m != 0 and $a == $m) or ($s[0] | any(.[]; . == $a));
+              def coauthor_id:
+                [capture("^\\s*co-authored-by\\s*:\\s*[^<>@]*<(?<id>[1-9][0-9]{0,15})\\+[A-Za-z0-9-]{1,39}@users\\.noreply\\.github\\.com>\\s*$"; "i")]
+                | if length == 1 then .[0].id | tonumber else null end;
+              if length == 0 then "no-commits"
+              elif length >= 250 then "too-many-commits"
+              elif .[-1].sha != $head then "branch-moved"
+              elif any(.[]; (.author_id | type) != "number") then "unlinked-author"
+              elif any(.[].coauthors[]; coauthor_id == null) then "unverified-coauthor"
+              elif any(.[]; .author_id as $a | signed($a) | not) then "commit-author-unsigned"
+              elif any(.[].coauthors[]; coauthor_id as $c | signed($c) | not) then "commit-author-unsigned"
+              else "pass" end' <<<"$commits")
+            echo "$verdict"
+          }
+
+          # A status belongs to a commit. Every open pull request into the
+          # default branch at that commit contains the same commits, so the
+          # commit passes when every commit author and co-author has accepted
+          # and at least one of those pull requests is by someone who has.
+          # A pull request by anyone else cannot block that, so copying a
+          # signer's commit into a new pull request locks nobody out.
+          evaluate_sha() {
+            local sha=$1 extra=${2:-null} prs count i pr verdict draft sponsor='' first=''
+            # The freshly fetched copy of a pull request, when given, replaces
+            # the listed one, which may lag behind.
+            prs=$(printf '%s\n%s\n' "$OPEN_PRS" "$extra" | jq -cs --arg sha "$sha" '
+              .[1] as $e
+              | [.[0][] | select($e == null or .number != $e.number)] + (if $e == null then [] else [$e] end)
+              | [.[] | select(.head.sha == $sha and .state == "open")]')
+            count=$(jq 'length' <<<"$prs")
+            [[ "$count" =~ ^[0-9]+$ ]] || fail_policy "invalid pull request list"
+            if [[ "$count" == 0 ]]; then echo no-open-pr; return 0; fi
+            prs=$(jq -c --arg b "$DEFAULT_BRANCH" '[.[] | select(.base_ref == $b)]' <<<"$prs")
+            count=$(jq 'length' <<<"$prs")
+            [[ "$count" =~ ^[0-9]+$ ]] || fail_policy "invalid pull request list"
+            if [[ "$count" == 0 ]]; then echo wrong-base; return 0; fi
+            for (( i = 0; i < count; i++ )); do
+              pr=$(jq -c ".[$i]" <<<"$prs")
+              verdict=$(judge_author "$pr")
+              draft=$(jq -r '.draft' <<<"$pr")
+              # A draft is not yet submitted, so it cannot vouch for a commit.
+              if [[ "$verdict" == pass && "$draft" != false ]]; then verdict=draft; fi
+              # A maintainer pull request still needs every commit author to
+              # have accepted, so the maintainer cannot pass someone else's
+              # unaccepted commits by opening the pull request for them.
+              case "$verdict" in
+                maintainer|pass) if [[ -z "$sponsor" ]]; then sponsor=$(jq -r '.number' <<<"$pr"); fi ;;
+                *) if [[ -z "$first" ]]; then first=$verdict; fi ;;
+              esac
+            done
+            if [[ -z "$sponsor" ]]; then echo "${first:-unverifiable}"; return 0; fi
+            [[ "$sponsor" =~ ^[1-9][0-9]*$ ]] || fail_policy "invalid pull request"
+            verdict=$(judge_commits "$sponsor" "$sha")
+            echo "$verdict"
+          }
+
+          describe() {
+            case "$1" in
+              pass) echo "Contributor agreement version ${AGREEMENT_VERSION} accepted." ;;
+              author-unsigned) echo "Accept the contributor agreement. The bot's comment on the pull request says how." ;;
+              commit-author-unsigned) echo "Every commit author must accept the agreement. The bot's comment on the pull request says how." ;;
+              unlinked-author) echo "A commit email is not linked to a GitHub account." ;;
+              author-not-user) echo "Pull request authors must be personal accounts." ;;
+              unverified-coauthor) echo "Co-authors need Co-authored-by: Name <ID+login@users.noreply.github.com>. No other line may mention co-authoring." ;;
+              wrong-base) echo "Pull requests must target ${DEFAULT_BRANCH}." ;;
+              draft) echo "Draft pull requests are checked once marked ready for review." ;;
+              foreign-branch) echo "The pull request branch must be in your own fork." ;;
+              status-limit) echo "This commit has too many status updates. Push a new commit." ;;
+              branch-moved) echo "The branch changed during the check. Push again or ask for a recheck." ;;
+              too-many-commits) echo "Too many commits to verify. Please squash." ;;
+              *) echo "This commit cannot be verified." ;;
+            esac
+          }
+
+          declare -A DECIDED=()
+          decide() {
+            local sha=$1 reason=$2 description late
+            DECIDED[$sha]=$reason
+            if [[ "$reason" == no-open-pr ]]; then echo "No open pull request at ${sha}."; return 0; fi
+            if [[ "$reason" == pass ]]; then
+              # GitHub keeps at most 1000 statuses per commit. A success
+              # written near that limit could never be withdrawn, so none is.
+              late=$(api GET "/commits/${sha}/statuses?per_page=1&page=900" | jq 'if type == "array" then length else error("not a list") end')
+              if [[ "$late" != 0 ]]; then reason=status-limit; DECIDED[$sha]=$reason; fi
+            fi
+            description=$(describe "$reason")
+            if [[ "$reason" == pass ]]; then
+              post_status "$sha" success "$description"
+            else
+              # "Details" on a missing agreement opens the signing issue.
+              case "$reason" in
+                author-unsigned|commit-author-unsigned|unverified-coauthor) post_status "$sha" failure "$description" "$SIGN_URL" ;;
+                *) post_status "$sha" failure "$description" ;;
+              esac
+              echo "Blocked ${sha}: ${reason}"
+            fi
+          }
+
+          # Decide every SHA given on stdin.
+          recheck_shas() {
+            local sha reason
+            local -a shas=()
+            mapfile -t shas
+            for sha in "${shas[@]}"; do
+              if [[ -z "$sha" ]]; then continue; fi
+              [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail_policy "invalid commit"
+              PENDING[$sha]=1
+            done
+            for sha in "${shas[@]}"; do
+              if [[ -z "$sha" ]]; then continue; fi
+              reason=$(evaluate_sha "$sha")
+              decide "$sha" "$reason"
+              unset 'PENDING[$sha]'
+            done
+          }
+
+          recheck_all() {
+            local shas sha
+            load_open_prs
+            shas=$(jq -r '[.[].head.sha] | unique | .[]' <<<"$OPEN_PRS")
+            # Every commit is pending before the records are read, so a failed
+            # read sets an error instead of leaving an older success behind.
+            while IFS= read -r sha; do
+              if [[ -z "$sha" ]]; then continue; fi
+              [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail_policy "invalid commit"
+              PENDING[$sha]=1
+            done <<<"$shas"
+            load_records
+            recheck_shas <<<"$shas"
+            # A new agreement version changes the sentence to post, so every
+            # notice is brought up to date with the new decisions.
+            notify_prs <<<"$(jq -r '[.[].number] | unique | .[]' <<<"$OPEN_PRS")"
+          }
+
+          # ---- Pull request notices -----------------------------------------
+          # One comment per pull request tells contributors what to post. It
+          # never affects a decision: it is written after every status, so a
+          # failure here only fails the job.
+
+          # The people behind pull request PR (trimmed JSON) who have not
+          # accepted yet, as one line of text, or nothing. Only the pull
+          # request author is @-mentioned: commit author emails and co-author
+          # lines are text anyone can write, so naming those accounts must not
+          # notify them. One entry per account, at most ten.
+          missing_people() {
+            local pr=$1 number commits
+            number=$(jq -r '.number' <<<"$pr")
+            [[ "$number" =~ ^[1-9][0-9]*$ ]] || fail_policy "invalid pull request"
+            commits=$(api_all "/pulls/${number}/commits" "$COMMIT_PAGES" "$COMMIT_TRIM")
+            printf '%s\n%s\n' "$pr" "$commits" | jq -rs --argjson m "$MAINTAINER_ID" --slurpfile s "$SIGNED_FILE" '
+              def signed($a): ($m != 0 and $a == $m) or ($s[0] | any(.[]; . == $a));
+              def ok: type == "string" and test("^[A-Za-z0-9-]{1,39}$");
+              .[0] as $pr | .[1] as $c
+              | ( [ if $pr.user.type == "User" and ($pr.user.login | ok) then {id: $pr.user.id, t: "@\($pr.user.login)"} else empty end ]
+                + [ $c[] | select((.author_id | type) == "number")
+                    | {id: .author_id, t: (if (.author_login | ok) then "`\(.author_login)`" else "the commit author with GitHub account ID \(.author_id)" end)} ]
+                + [ $c[].coauthors[]
+                    | capture("^\\s*co-authored-by\\s*:\\s*[^<>@]*<(?<id>[1-9][0-9]{0,15})\\+[A-Za-z0-9-]{1,39}@users\\.noreply\\.github\\.com>\\s*$"; "i")
+                    | .id | tonumber | {id: ., t: "the co-author with GitHub account ID \(.)"} ] )
+              | map(select(.id as $a | signed($a) | not))
+              | reduce .[] as $x ([]; if any(.[]; .id == $x.id) then . else . + [$x] end)
+              | map(.t)
+              | if length == 0 then ""
+                elif length > 10 then (.[0:10] | join(", ")) + ", and \(length - 10) more"
+                else join(", ") end'
+          }
+
+          # Writes or updates the notice on pull request PR for decision REASON.
+          notify() {
+            local pr=$1 reason=$2 number missing body comments existing id own ids_json count create=false
+            local -a lines ids
+            number=$(jq -r '.number' <<<"$pr")
+            [[ "$number" =~ ^[1-9][0-9]*$ ]] || fail_policy "invalid pull request"
+            case "$reason" in
+              pass|no-open-pr|status-limit) ;;
+              *)
+                own=$(OPEN_PRS='[]' evaluate_sha "$(jq -r '.head.sha' <<<"$pr")" "$pr")
+                # A signing problem of this pull request's own comes first.
+                # Otherwise a signing problem of the commit stays, since the
+                # status points people here for it.
+                case "$own" in
+                  pass) ;;
+                  author-unsigned|commit-author-unsigned|unlinked-author|unverified-coauthor) reason=$own ;;
+                  *) case "$reason" in
+                       author-unsigned|commit-author-unsigned|unlinked-author|unverified-coauthor) ;;
+                       *) reason=$own ;;
+                     esac ;;
+                esac ;;
+            esac
+            case "$reason" in
+              pass)
+                lines=("$NOTICE_MARK" "**Contributor License Agreement**" ""
+                  "Everyone who wrote these commits has accepted the agreement. Thank you.") ;;
+              author-unsigned|commit-author-unsigned|unlinked-author|unverified-coauthor)
+                create=true
+                missing=$(missing_people "$pr")
+                lines=("$NOTICE_MARK" "**Contributor License Agreement**" ""
+                  "Thank you for your pull request. Before it can be merged, everyone who wrote its commits must accept the [PineWASM Contributor License Agreement](${CLA_URL}), version ${AGREEMENT_VERSION}. Each person only needs to do this once."
+                  "" "To accept, read the agreement, then post this comment on this pull request, exactly as written:"
+                  "" '```text' "$ACCEPT_SENTENCE" '```')
+                if [[ -n "$missing" ]]; then
+                  lines+=("" "Still needed from: ${missing}")
+                fi
+                if [[ "$reason" == unlinked-author ]]; then
+                  lines+=("" "Some commits use an email address that is not linked to a GitHub account. Link it to the author's account, or rewrite those commits with a linked address, then push again.")
+                fi
+                if [[ "$reason" == unverified-coauthor ]]; then
+                  lines+=("" "Each co-author must be listed exactly as \`Co-authored-by: Name <ID+login@users.noreply.github.com>\`, and no other line of a commit message may mention co-authoring.")
+                fi
+                lines+=("" "The check turns green once everyone has accepted.") ;;
+              no-open-pr) return 0 ;;
+              *)
+                lines=("$NOTICE_MARK" "**Contributor License Agreement**" ""
+                  "The check is not passing yet: $(describe "$reason")") ;;
+            esac
+            body=$(printf '%s\n' "${lines[@]}")
+            comments=$(api_all "/issues/${number}/comments" "$NOTICE_PAGES" \
+              '{id, user: {login: .user.login, id: .user.id, type: .user.type}, body: (.body // "")}')
+            # Runs at the same moment can each post a notice. All are kept
+            # current, so none goes stale.
+            existing=$(jq -c --arg bot "$BOT_LOGIN" --argjson botid "$BOT_ID" --arg mark "$NOTICE_MARK" '
+              [.[] | select(.user.login == $bot and .user.id == $botid and .user.type == "Bot" and (.body | startswith($mark)))]' <<<"$comments")
+            count=$(jq 'length' <<<"$existing")
+            [[ "$count" =~ ^[0-9]+$ ]] || fail_policy "invalid comment list"
+            if [[ "$count" == 0 ]]; then
+              # A notice starts only when someone has to act.
+              if [[ "$create" != true ]]; then return 0; fi
+              api POST "/issues/${number}/comments" "$(jq -nc --arg b "$body" '{body: $b}')" >/dev/null
+              return 0
+            fi
+            ids_json=$(jq -r --arg b "$body" '.[] | select(.body != $b) | .id' <<<"$existing")
+            mapfile -t ids <<<"$ids_json"
+            for id in "${ids[@]}"; do
+              if [[ -z "$id" ]]; then continue; fi
+              [[ "$id" =~ ^[1-9][0-9]{0,19}$ ]] || fail_policy "invalid comment"
+              api PATCH "/issues/comments/${id}" "$(jq -nc --arg b "$body" '{body: $b}')" >/dev/null
+            done
+          }
+
+          # Updates the notices of the open pull requests numbered on stdin,
+          # from the decisions this run made for their commits.
+          notify_prs() {
+            local number pr sha
+            local -a numbers=()
+            local -A seen=()
+            mapfile -t numbers
+            for number in "${numbers[@]}"; do
+              if [[ -z "$number" ]]; then continue; fi
+              [[ "$number" =~ ^[1-9][0-9]*$ ]] || fail_policy "invalid pull request"
+              if [[ -n "${seen[$number]:-}" ]]; then continue; fi
+              seen[$number]=1
+              pr=$(jq -c --argjson n "$number" 'first(.[] | select(.number == $n)) // null' <<<"$OPEN_PRS")
+              if [[ "$pr" == null ]]; then continue; fi
+              sha=$(jq -r '.head.sha' <<<"$pr")
+              if [[ -z "${DECIDED[$sha]:-}" ]]; then continue; fi
+              notify "$pr" "${DECIDED[$sha]}"
+            done
+          }
+
+          check_pull_request() {
+            local number sha action pr head tries reason again
+            number=$(jq -r '.pull_request.number' "$GITHUB_EVENT_PATH")
+            sha=$(jq -r '.pull_request.head.sha' "$GITHUB_EVENT_PATH")
+            action=$(jq -r '.action' "$GITHUB_EVENT_PATH")
+            [[ "$number" =~ ^[1-9][0-9]*$ && "$sha" =~ ^[0-9a-f]{40}$ ]] || fail_policy "invalid pull request event"
+            if [[ "$action" == closed ]]; then
+              # The pull requests left at this commit may not pass without it.
+              # Pending first, so a failed read cannot leave a success behind.
+              PENDING[$sha]=1
+              pr=$(api GET "/pulls/${number}" | jq -c "${PR_TRIM} | .state = \"closed\"")
+              load_records
+              load_open_prs
+              reason=$(evaluate_sha "$sha" "$pr")
+              decide "$sha" "$reason"
+              unset 'PENDING[$sha]'
+              return 0
+            fi
+            if [[ "$action" == edited ]] && ! jq -e '.changes.base != null' "$GITHUB_EVENT_PATH" >/dev/null; then
+              echo "Edited without a base change. Nothing to decide."
+              return 0
+            fi
+            PENDING[$sha]=1
+            # The API can lag behind the event for a moment.
+            for tries in 1 2 3; do
+              pr=$(api GET "/pulls/${number}" | jq -c "$PR_TRIM")
+              head=$(jq -r '.head.sha' <<<"$pr")
+              if [[ "$head" == "$sha" ]]; then break; fi
+              if (( tries < 3 )); then sleep 5; fi
+            done
+            if [[ "$(jq -r '.base_repo_id' <<<"$pr")" != "$REPOSITORY_ID" ]]; then fail_policy "unexpected base repository"; fi
+            if [[ "$head" != "$sha" ]]; then
+              # The branch has moved on. The run for the newer commit decides.
+              unset 'PENDING[$sha]'
+              echo "Skipping stale commit ${sha}."
+              recheck_left_behind "$action" "$sha" "$pr"
+              return 0
+            fi
+            load_records
+            load_open_prs
+            reason=$(evaluate_sha "$sha" "$pr")
+            decide "$sha" "$reason"
+            # A record, close, draft or push that landed while this run was
+            # deciding must not leave a stale decision behind: look once more
+            # with fresh copies of everything, and correct it. Anything that
+            # changes after this look starts its own run.
+            load_records
+            load_open_prs
+            pr=$(api GET "/pulls/${number}" | jq -c "$PR_TRIM")
+            again=$(evaluate_sha "$sha" "$pr")
+            if [[ "$again" != "$reason" ]]; then
+              decide "$sha" "$again"
+              reason=$again
+            fi
+            unset 'PENDING[$sha]'
+            recheck_left_behind "$action" "$sha" "$pr"
+            notify "$pr" "${DECIDED[$sha]:-$reason}"
+          }
+
+          # After a push, judges again the commit the branch left behind,
+          # with this pull request at its new commit.
+          recheck_left_behind() {
+            local action=$1 sha=$2 pr=$3 before reason
+            if [[ "$action" != synchronize ]]; then return 0; fi
+            before=$(jq -r '.before // ""' "$GITHUB_EVENT_PATH")
+            [[ "$before" =~ ^[0-9a-f]{40}$ ]] || fail_policy "invalid push event"
+            if [[ "$before" == "$sha" ]]; then return 0; fi
+            PENDING[$before]=1
+            load_records
+            load_open_prs
+            reason=$(evaluate_sha "$before" "$pr")
+            decide "$before" "$reason"
+            unset 'PENDING[$before]'
+          }
+
+          readonly NORMALIZE='gsub("\r"; "") | gsub("[\u200b\u200c\u200d\u2060\ufeff]"; "") | gsub("[ \t\n\u00a0]+"; " ") | sub("^ "; "") | sub(" $"; "")'
+
+          record_acceptance() {
+            local comment_id user_id login issue on_pr place comment ok html date body shas tries numbers
+            comment_id=$(jq -r '.comment.id' "$GITHUB_EVENT_PATH")
+            user_id=$(jq -r '.comment.user.id' "$GITHUB_EVENT_PATH")
+            login=$(jq -r '.comment.user.login' "$GITHUB_EVENT_PATH")
+            issue=$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")
+            on_pr=$(jq -r '.issue.pull_request != null' "$GITHUB_EVENT_PATH")
+            [[ "$comment_id" =~ ^[1-9][0-9]{0,19}$ && "$user_id" =~ ^[1-9][0-9]{0,15}$ ]] || fail_policy "invalid comment"
+            [[ "$login" =~ ^[A-Za-z0-9-]{1,39}$ ]] || fail_policy "invalid login"
+            [[ "$issue" =~ ^[1-9][0-9]{0,9}$ ]] || fail_policy "invalid issue"
+            if [[ "$on_pr" == true ]]; then
+              # Must really be a pull request into this repository.
+              [[ "$(api GET "/pulls/${issue}" | jq -r '.base.repo.id')" == "$REPOSITORY_ID" ]] || fail_policy "unexpected base repository"
+              place="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${issue}#issuecomment-${comment_id}"
+            elif [[ "$on_pr" == false && "$issue" == "$SIGN_ISSUE" ]]; then
+              place="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/issues/${SIGN_ISSUE}#issuecomment-${comment_id}"
+            else
+              fail_policy "wrong issue"
+            fi
+            # Read the comment back from the API rather than trusting the
+            # event: same author, same issue, written by the person directly,
+            # and still the exact sentence.
+            comment=$(api GET "/issues/comments/${comment_id}")
+            ok=$(jq -r --argjson uid "$user_id" --arg url "${REPO_API}/issues/${issue}" --arg s "$ACCEPT_SENTENCE" "
+                .user.id == \$uid and .user.type == \"User\" and .issue_url == \$url
+                and .performed_via_github_app == null
+                and ((.body // \"\") | ${NORMALIZE}) == \$s" <<<"$comment")
+            if [[ "$ok" != true ]]; then
+              # On a pull request, only a near miss of the sentence gets a
+              # reaction; other talk about the agreement is left alone.
+              if [[ "$on_pr" == false ]] || jq -e "(.body // \"\") | ${NORMALIZE} | ascii_downcase | startswith(\"i have read\")" <<<"$comment" >/dev/null; then
+                api POST "/issues/comments/${comment_id}/reactions" '{"content":"confused"}' >/dev/null || true
+              fi
+              echo "Comment ${comment_id} is not an acceptance."
+              return 0
+            fi
+            html=$(jq -r '.html_url' <<<"$comment")
+            [[ "$html" == "$place" ]] || fail_policy "unexpected comment URL"
+            date=$(jq -r '.created_at[0:10]' <<<"$comment")
+            [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || fail_policy "unexpected comment date"
+            load_records
+            if ! is_signed "$user_id"; then
+              body="<!-- pinewasm-cla-record v1 version=${AGREEMENT_VERSION} text_sha256=${AGREEMENT_SHA256} user_id=${user_id} comment_id=${comment_id} -->
+          Recorded: @${login} accepted the PineWASM Contributor License Agreement, version ${AGREEMENT_VERSION}, on ${date} (${html})."
+              api POST "/issues/${RECORDS_ISSUE}/comments" "$(jq -nc --arg b "$body" '{body: $b}')" >/dev/null
+              api POST "/issues/comments/${comment_id}/reactions" '{"content":"+1"}' >/dev/null || true
+              for tries in 1 2 3; do
+                load_records
+                if is_signed "$user_id"; then break; fi
+                if (( tries < 3 )); then sleep 3; fi
+              done
+              load_open_prs
+              # This person's own open pull requests can change. Others that
+              # contain their commits update on their next event.
+              numbers=$(jq -r --argjson uid "$user_id" '[.[] | select(.user.id == $uid) | .number] | unique | .[]' <<<"$OPEN_PRS")
+            else
+              # Already recorded. Repeating the sentence must not cost a full
+              # recheck, or it becomes a way to flood the API and statuses. On
+              # a pull request, only that one pull request is judged again.
+              api POST "/issues/comments/${comment_id}/reactions" '{"content":"+1"}' >/dev/null || true
+              echo "Already recorded."
+              if [[ "$on_pr" != true ]]; then return 0; fi
+              load_open_prs
+              numbers=''
+            fi
+            # The pull request signed on, even if someone else opened it.
+            if [[ "$on_pr" == true ]]; then numbers=$(printf '%s\n%s\n' "$numbers" "$issue"); fi
+            shas=$(jq -r --arg n "$numbers" '($n | split("\n") | map(select(. != "") | tonumber)) as $ns
+              | [.[] | select(.number as $x | $ns | index($x)) | .head.sha] | unique | .[]' <<<"$OPEN_PRS")
+            recheck_shas <<<"$shas"
+            notify_prs <<<"$numbers"
+          }
+
+          case "${GITHUB_EVENT_NAME}" in
+            pull_request_target) check_pull_request ;;
+            issue_comment) record_acceptance ;;
+            push)
+              [[ "${GITHUB_REF}" == refs/heads/main ]] || fail_policy "push outside main"
+              recheck_all ;;
+            workflow_dispatch)
+              [[ "${GITHUB_REF}" == refs/heads/main && "${GITHUB_ACTOR}" == "${ADMIN_LOGIN}" && "${GITHUB_TRIGGERING_ACTOR}" == "${ADMIN_LOGIN}" ]] || fail_policy "dispatch not allowed"
+              recheck_all ;;
+            *) fail_policy "unsupported event" ;;
+          esac

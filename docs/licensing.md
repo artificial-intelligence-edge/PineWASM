@@ -24,8 +24,9 @@ For commercial licensing inquiries, contact:
 Alternative terms can cover only portions for which AI Edge LLC holds the
 necessary rights. The availability and scope of any offer are confirmed in
 writing, case by case. Contributions remain subject to their applicable rights
-and licenses unless a contributor separately authorizes relicensing. See the
-[current contribution policy](../CONTRIBUTING.md#before-the-first-outside-contribution).
+and licenses unless a contributor separately authorizes relicensing, as the
+[Contributor License Agreement](../CLA.md) does. See the
+[current contribution policy](../CONTRIBUTING.md#outside-contributions).
 
 A commercial license covers only the AGPL-covered PineWASM implementation
 code within that scope. It does not replace or alter the separate Apache-2.0

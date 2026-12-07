@@ -633,17 +633,34 @@ class RunnerTrustTests(unittest.TestCase):
 
     def test_contributor_policy_uses_only_endpoint_driven_minimal_permissions(self):
         policy = (WORKFLOW.parent / 'contributor-policy.yml').read_text()
+        # No default token rights; the one job asks for exactly what it writes:
+        # acceptance records and notices (issues, pull requests) and statuses.
         value, body = block_mapping(policy, 0)['permissions']
+        self.assertEqual(value.strip(), '{}')
+        self.assertFalse(body.strip())
+        job = jobs(policy)
+        self.assertEqual(list(job), ['contributor-policy'])
+        value, body = block_mapping(job['contributor-policy'], 4)['permissions']
         self.assertFalse(value.strip())
-        permissions = block_mapping(body, 2)
+        permissions = block_mapping(body, 6)
         self.assertEqual(
             {key: item[0].strip() for key, item in permissions.items()},
-            {'contents': 'read', 'pull-requests': 'read', 'statuses': 'write'},
+            {'issues': 'write', 'pull-requests': 'write', 'statuses': 'write'},
         )
         self.assertTrue(all(not item[1].strip() for item in permissions.values()))
-        self.assertIn('/pulls/$' + '{DISPATCH_PR_NUMBER}', policy)
-        self.assertIn('/statuses/$' + '{CANDIDATE_SHA}', policy)
-        self.assertNotIn('/pulls?', policy)
+        self.assertNotIn('contents:', policy)
+        self.assertNotIn('secrets.', policy)
+        self.assertEqual(policy.count('${{ github.token }}'), 1)
+        # Only the job filter and the token are expressions. Comment and pull
+        # request text reach the script only through API reads, never as code.
+        self.assertEqual(policy.count('${{'), 2)
+        # Comments start a run only when they are created, never when edited.
+        triggers = block_mapping(block_mapping(policy, 0)['on'][1], 2)
+        self.assertEqual(sorted(triggers), ['issue_comment', 'pull_request_target', 'push', 'workflow_dispatch'])
+        self.assertEqual(block_mapping(triggers['issue_comment'][1], 4)['types'][0].strip(), '[created]')
+        # Every API call goes through the one helper, to this repository only.
+        self.assertEqual(policy.count('curl "$' + '{args[@]}" "$' + '{REPO_API}$' + '{path}"'), 1)
+        self.assertEqual(len(re.findall(r'\bcurl\b', policy)), 1)
 
     def test_package_leaves_the_runner_only_as_a_named_workflow_artifact(self):
         package_job = jobs(WORKFLOW.read_text())['wasm']

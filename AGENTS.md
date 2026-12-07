@@ -5,8 +5,16 @@ rules and commands for contributors.
 
 - Never loosen the repository-identity or same-repository guards. A pull
   request from a fork does not start the validation checks, and outside pull
-  requests are not accepted yet; see
+  requests need the contributor agreement; see
   [Outside contributions](CONTRIBUTING.md#outside-contributions).
+- Never change `CLA.md`, even its wording, without a new agreement version:
+  update `Version`, the acceptance sentence, and `AGREEMENT_VERSION` and
+  `AGREEMENT_SHA256` in `.github/workflows/contributor-policy.yml` together.
+  Every contributor then accepts again. After the change reaches `main`, wait
+  until no older contributor-policy run is in progress, then dispatch the
+  workflow on `main` once: an older run that finishes late can still post a
+  success under the previous version, and the dispatch rechecks every open
+  pull request under the new one.
 - Never add a runner outside the reviewed GitHub-hosted images in
   `.github/ci/test_policy_preflight.py`'s `HOSTED_RUNNERS` table. Self-hosted
   runners and unapproved or configurable images are rejected. A repository
