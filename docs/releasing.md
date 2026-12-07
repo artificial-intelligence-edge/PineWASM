@@ -141,8 +141,10 @@ commit. Download it from that run or use
 the repository. It contains `wasm-pkg.tar.gz`, `SHA256SUMS`, and `provenance.txt`.
 Verify `SHA256SUMS` with `sha256sum --check SHA256SUMS` (or
 `shasum -a 256 -c SHA256SUMS` on macOS) before extraction, and verify the
-provenance names the intended `main` commit. A workflow artifact expires;
-retain the verified package with the release before that happens.
+provenance names the intended `main` commit. A workflow artifact expires.
+When the npm publishing workflow publishes a version, it attaches this package
+to the GitHub release `v<version>` ([CI](ci.md)). For any other release,
+retain the verified package with the release before the artifact expires.
 
 For a local build, run:
 

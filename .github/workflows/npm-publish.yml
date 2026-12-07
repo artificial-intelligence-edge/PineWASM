@@ -29,6 +29,12 @@ jobs:
       contents: read
       actions: read
       id-token: write
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      sha: ${{ steps.package.outputs.sha }}
+      run_id: ${{ steps.package.outputs.run_id }}
+      attempt: ${{ steps.package.outputs.attempt }}
+      archive_sha256: ${{ steps.package.outputs.archive_sha256 }}
     steps:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -53,11 +59,23 @@ jobs:
           version=$(gh api "$api/contents/crates/pinewasm_compiler/VERSION?ref=$sha" --jq .content | base64 -d)
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           latest=$(npm view @aiedge/pinewasm@latest version --registry=https://registry.npmjs.org)
+          publish=true
           if [[ "$version" == "$latest" ]]; then
-            echo "Version $version is already latest."
-            exit 0
-          fi
-          if [[ "$(printf '%s\n' "$version" "$latest" | sort -V | tail -1)" != "$version" ]]; then
+            # A rerun after npm accepted this workflow run's upload still owes
+            # the GitHub release. Recover only when npm's provenance names this
+            # run (any attempt); every other run stops here.
+            attestations="https://registry.npmjs.org/-/npm/v1/attestations/@aiedge%2fpinewasm@$version"
+            published_by=$(curl -fsSL "$attestations" | jq -r '
+              [.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1")
+               | .bundle.dsseEnvelope.payload | @base64d | fromjson
+               | .predicate.runDetails.metadata.invocationId // empty]
+              | first // empty') || published_by=""
+            if [[ "$published_by" != "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/"* ]]; then
+              echo "Version $version is already latest."
+              exit 0
+            fi
+            publish=false
+          elif [[ "$(printf '%s\n' "$version" "$latest" | sort -V | tail -1)" != "$version" ]]; then
             echo "Skipping superseded version $version."
             exit 0
           fi
@@ -65,6 +83,42 @@ jobs:
           sha256sum --check SHA256SUMS
           tar -xOzf wasm-pkg.tar.gz ./package.json | jq -e --arg version "$version" '
             .name == "@aiedge/pinewasm" and .version == $version and .publishConfig == {"access":"public"}' >/dev/null
+          if [[ "$publish" == false ]]; then
+            # Release only files identical to the ones npm serves.
+            mkdir npm-published
+            npm pack "@aiedge/pinewasm@$version" --pack-destination npm-published --registry=https://registry.npmjs.org >/dev/null
+            if ! python3 - wasm-pkg.tar.gz npm-published/*.tgz <<'PYTHON'
+          import hashlib
+          import sys
+          import tarfile
+          from pathlib import PurePosixPath
+
+          def files(archive, prefix):
+              found = {}
+              with tarfile.open(archive, "r:gz") as source:
+                  for member in source:
+                      if member.isdir():
+                          continue
+                      if not member.isfile():
+                          raise ValueError(f"invalid package entry: {member.name}")
+                      path = PurePosixPath(member.name)
+                      if prefix:
+                          if path.parts[:1] != (prefix,):
+                              raise ValueError(f"unexpected npm entry: {path}")
+                          path = PurePosixPath(*path.parts[1:])
+                      key = str(PurePosixPath(*[part for part in path.parts if part != "."]))
+                      if key in found:
+                          raise ValueError(f"duplicate package entry: {key}")
+                      found[key] = hashlib.sha256(source.extractfile(member).read()).hexdigest()
+              return found
+
+          sys.exit(0 if files(sys.argv[1], None) == files(sys.argv[2], "package") else 1)
+          PYTHON
+            then
+              echo "Version $version is already latest from a different build."
+              exit 0
+            fi
+          fi
           # Preserve the validated files while applying npm's package/ archive layout.
           python3 - <<'PYTHON'
           import tarfile
@@ -85,9 +139,16 @@ jobs:
                   member.name = f"package/{path}"
                   target.addfile(member, stream)
           PYTHON
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "publish=$publish"
+            echo "version=$version"
+            echo "sha=$sha"
+            echo "run_id=$RUN_ID"
+            echo "attempt=$attempt"
+            echo "archive_sha256=$(sha256sum wasm-pkg.tar.gz | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
       - name: Publish verified archive and check registry integrity
-        if: steps.package.outputs.version != ''
+        if: steps.package.outputs.publish == 'true'
         env:
           VERSION: ${{ steps.package.outputs.version }}
         run: |
@@ -105,3 +166,78 @@ jobs:
             sleep 10
           done
           exit 1
+
+  # Mirror each npm publication as a GitHub release, so the repository's
+  # Releases list names the same version as the registry. It attaches the CI
+  # archive the publish job verified, tagged at that run's commit. This job
+  # alone may write repository contents; it never sees the npm identity token.
+  github-release:
+    needs: publish
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.head_repository.id == github.event.repository.id)) && needs.publish.outputs.version != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Create the GitHub release for the published version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.publish.outputs.version }}
+          SOURCE_SHA: ${{ needs.publish.outputs.sha }}
+          RUN_ID: ${{ needs.publish.outputs.run_id }}
+          RUN_ATTEMPT: ${{ needs.publish.outputs.attempt }}
+          ARCHIVE_SHA256: ${{ needs.publish.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$RUN_ID" =~ ^[1-9][0-9]*$ && "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          repo="$GITHUB_REPOSITORY"
+          tag="v$VERSION"
+          # gh creates a release with assets as a draft, uploads them, then
+          # publishes it. A rerun finishes a draft left by a failed attempt.
+          draft=false
+          if existing=$(gh release view "$tag" --repo "$repo" --json isDraft,targetCommitish 2>/dev/null); then
+            if [[ "$(jq -r .isDraft <<<"$existing")" != true ]]; then
+              echo "Release $tag already exists."
+              exit 0
+            fi
+            target=$(jq -r .targetCommitish <<<"$existing")
+            if [[ "$target" != "$SOURCE_SHA" ]]; then
+              echo "Draft release $tag targets $target, not the published commit $SOURCE_SHA." >&2
+              exit 1
+            fi
+            draft=true
+          fi
+          # An existing tag must already name the published commit.
+          # gh prints the API error body on a missing tag, so test its status.
+          if tagged=$(gh api "repos/$repo/commits/$tag" --jq .sha 2>/dev/null) && [[ "$tagged" != "$SOURCE_SHA" ]]; then
+            echo "Tag $tag names $tagged, not the published commit $SOURCE_SHA." >&2
+            exit 1
+          fi
+          gh run download "$RUN_ID" --repo "$repo" --dir ci-package \
+            --name "pinewasm-wasm-pkg-$RUN_ID-$RUN_ATTEMPT-$SOURCE_SHA"
+          (
+            cd ci-package
+            sha256sum --check SHA256SUMS
+            [[ "$(sha256sum wasm-pkg.tar.gz | cut -d' ' -f1)" == "$ARCHIVE_SHA256" ]]
+            grep -qx "source_commit=$SOURCE_SHA" provenance.txt
+          )
+          archive="pinewasm-$VERSION-wasm-pkg.tar.gz"
+          mkdir release
+          cp ci-package/wasm-pkg.tar.gz "release/$archive"
+          cp ci-package/provenance.txt release/provenance.txt
+          (cd release && sha256sum "$archive" > SHA256SUMS && sha256sum --check SHA256SUMS)
+          if [[ "$draft" == true ]]; then
+            gh release upload "$tag" "release/$archive" release/provenance.txt release/SHA256SUMS --repo "$repo" --clobber
+            gh release edit "$tag" --repo "$repo" --draft=false --latest
+            exit 0
+          fi
+          previous=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>/dev/null) || previous=""
+          notes="The WebAssembly package was built and verified by the full CI run on the release commit. The same package is available on npm as [\`@aiedge/pinewasm@$VERSION\`](https://www.npmjs.com/package/@aiedge/pinewasm/v/$VERSION)."
+          args=(--repo "$repo" --target "$SOURCE_SHA" --title "PineWASM $tag" --notes "$notes" --generate-notes --latest)
+          if [[ -n "$previous" ]]; then
+            args+=(--notes-start-tag "$previous")
+          fi
+          gh release create "$tag" "release/$archive" release/provenance.txt release/SHA256SUMS "${args[@]}"
