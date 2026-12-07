@@ -68,7 +68,10 @@ change a cache that `main` reads. GitHub also scopes caches by branch: a pull
 request can read caches from `main`, but `main` never reads a pull request's
 caches. The Wasm package from a pull-request run is kept as a workflow artifact
 for 14 days and is never published; the npm publishing workflow accepts only
-successful push or dispatch runs on `main`.
+successful push or dispatch runs on `main`. After it publishes a new version,
+that workflow creates the matching GitHub release `v<version>`, tagged at the
+CI run's commit, with the same verified archive, `SHA256SUMS` and
+`provenance.txt` attached.
 
 `CI result` rejects failed, cancelled, missing, or unexpectedly skipped
 selected jobs on pull requests as it does on `main`. A maintainer should make

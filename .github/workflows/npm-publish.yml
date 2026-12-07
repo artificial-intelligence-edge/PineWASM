@@ -29,6 +29,12 @@ jobs:
       contents: read
       actions: read
       id-token: write
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      sha: ${{ steps.package.outputs.sha }}
+      run_id: ${{ steps.package.outputs.run_id }}
+      attempt: ${{ steps.package.outputs.attempt }}
+      archive_sha256: ${{ steps.package.outputs.archive_sha256 }}
     steps:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -85,7 +91,13 @@ jobs:
                   member.name = f"package/{path}"
                   target.addfile(member, stream)
           PYTHON
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "sha=$sha"
+            echo "run_id=$RUN_ID"
+            echo "attempt=$attempt"
+            echo "archive_sha256=$(sha256sum wasm-pkg.tar.gz | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
       - name: Publish verified archive and check registry integrity
         if: steps.package.outputs.version != ''
         env:
@@ -105,3 +117,62 @@ jobs:
             sleep 10
           done
           exit 1
+
+  # Mirror each npm publication as a GitHub release, so the repository's
+  # Releases list names the same version as the registry. It attaches the CI
+  # archive the publish job verified, tagged at that run's commit. This job
+  # alone may write repository contents; it never sees the npm identity token.
+  github-release:
+    needs: publish
+    if: ${{ github.repository_id == '1470159731' && github.repository == 'artificial-intelligence-edge/PineWASM' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.head_repository.id == github.event.repository.id)) && needs.publish.outputs.version != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Create the GitHub release for the published version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.publish.outputs.version }}
+          SOURCE_SHA: ${{ needs.publish.outputs.sha }}
+          RUN_ID: ${{ needs.publish.outputs.run_id }}
+          RUN_ATTEMPT: ${{ needs.publish.outputs.attempt }}
+          ARCHIVE_SHA256: ${{ needs.publish.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$RUN_ID" =~ ^[1-9][0-9]*$ && "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          repo="$GITHUB_REPOSITORY"
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+          # An existing tag must already name the published commit.
+          # gh prints the API error body on a missing tag, so test its status.
+          if tagged=$(gh api "repos/$repo/commits/$tag" --jq .sha 2>/dev/null) && [[ "$tagged" != "$SOURCE_SHA" ]]; then
+            echo "Tag $tag names $tagged, not the published commit $SOURCE_SHA." >&2
+            exit 1
+          fi
+          gh run download "$RUN_ID" --repo "$repo" --dir ci-package \
+            --name "pinewasm-wasm-pkg-$RUN_ID-$RUN_ATTEMPT-$SOURCE_SHA"
+          (
+            cd ci-package
+            sha256sum --check SHA256SUMS
+            [[ "$(sha256sum wasm-pkg.tar.gz | cut -d' ' -f1)" == "$ARCHIVE_SHA256" ]]
+            grep -qx "source_commit=$SOURCE_SHA" provenance.txt
+          )
+          archive="pinewasm-$VERSION-wasm-pkg.tar.gz"
+          mkdir release
+          cp ci-package/wasm-pkg.tar.gz "release/$archive"
+          cp ci-package/provenance.txt release/provenance.txt
+          (cd release && sha256sum "$archive" > SHA256SUMS && sha256sum --check SHA256SUMS)
+          previous=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>/dev/null) || previous=""
+          notes="The WebAssembly package was built and verified by the full CI run on the release commit. The same package is available on npm as [\`@aiedge/pinewasm@$VERSION\`](https://www.npmjs.com/package/@aiedge/pinewasm/v/$VERSION)."
+          args=(--repo "$repo" --target "$SOURCE_SHA" --title "PineWASM $tag" --notes "$notes" --generate-notes --latest)
+          if [[ -n "$previous" ]]; then
+            args+=(--notes-start-tag "$previous")
+          fi
+          gh release create "$tag" "release/$archive" release/provenance.txt release/SHA256SUMS "${args[@]}"
