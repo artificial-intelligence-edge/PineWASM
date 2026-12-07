@@ -61,16 +61,16 @@ jobs:
           latest=$(npm view @aiedge/pinewasm@latest version --registry=https://registry.npmjs.org)
           publish=true
           if [[ "$version" == "$latest" ]]; then
-            # A rerun after npm accepted this workflow's upload still owes the
-            # GitHub release. Recover only when npm's provenance names this
-            # workflow's commit; later runs on main stop here.
+            # A rerun after npm accepted this workflow run's upload still owes
+            # the GitHub release. Recover only when npm's provenance names this
+            # run (any attempt); every other run stops here.
             attestations="https://registry.npmjs.org/-/npm/v1/attestations/@aiedge%2fpinewasm@$version"
-            published_from=$(curl -fsSL "$attestations" | jq -r '
+            published_by=$(curl -fsSL "$attestations" | jq -r '
               [.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1")
                | .bundle.dsseEnvelope.payload | @base64d | fromjson
-               | .predicate.buildDefinition.resolvedDependencies[].digest.gitCommit // empty]
-              | first // empty') || published_from=""
-            if [[ "$published_from" != "$GITHUB_SHA" ]]; then
+               | .predicate.runDetails.metadata.invocationId // empty]
+              | first // empty') || published_by=""
+            if [[ "$published_by" != "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/"* ]]; then
               echo "Version $version is already latest."
               exit 0
             fi
