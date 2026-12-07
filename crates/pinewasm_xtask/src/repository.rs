@@ -353,11 +353,16 @@ fn configure_adversarial_command(command: &mut Command) {
 pub(crate) fn test(args: &[String]) -> TaskResult {
     no_args("test", args)?;
     let root = repo_root()?;
+    // Like CI's default test stage, run the default-feature suite and the
+    // embedding example with per-pass translation validation on, so a pass
+    // the validator rejects fails here rather than first on CI.
     let mut tests = pinned_cargo(&root)?;
-    run(tests.args(["test", "--workspace", "--locked"]))?;
+    run(tests
+        .env("PINEWASM_VALIDATE_PASSES", "1")
+        .args(["test", "--workspace", "--locked"]))?;
 
     let mut embedding = pinned_cargo(&root)?;
-    run(embedding.args([
+    run(embedding.env("PINEWASM_VALIDATE_PASSES", "1").args([
         "run",
         "--locked",
         "-p",
