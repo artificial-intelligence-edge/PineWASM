@@ -247,9 +247,9 @@ chart	native	ea7555d9ebd58cf37fe2593c3eec8571128682a6c66ec9872c4a7302430b1549	76
 strategy	refused:StandaloneWasmNoDesignatedPlot
 indicator	ok	cb822dc841bbc89692a8a8710e3161aab710ef52741219e71973296e9cdba25d	179	97f8658e262e518e8b52fe50f628d03f668873e0fb3d00e640b54aa44cfd5da0
 P	fixture:compile-pass/golden_cross_input_lengths.pine
-chart	native	14bb7937aa25c4ccd974d7bd0f12a71fa0b86f3723e4dd97350b2b7a46ea53f5	76	3776d7c9197a9d3828144fa20620a0c28ab4db1224a9a0764ff5fdce892ea130
+chart	native	4240008735af0dbdac2b8bc2105c0bad7911fe9ae23025aedbae14928b3456c7	76	e5dda2fc67ad9d9aeae6e05024e4096be8aca8fa22744610d0af1151ec2b1ccd
 strategy	refused:StandaloneWasmNoDesignatedPlot
-indicator	ok	30edcdc09bc848c8ffa2a4b04efa6d46d62032dcc04c0a7e7625fc06d0fbd9e4	179	6d2a46643f346e56eeaddc656cd5e53668a93199221939a4b56907b857778eb2
+indicator	ok	cf1ff9412000639815c7f11c6c060bd0eec3048a3f380a1b47537ef134c260c0	179	3ab6b009c8d7543ea078f5b19ed2f607197f6197e27949b658a6450eec88b73b
 P	fixture:compile-pass/history_user_var.pine
 chart	native	30c3ae138eb7d55fd1b8a228e31d7e5ea395821693f24470fda096171e0834f8	6	a651dcf977cc7cefd2581cb1edb89c76cf3806e2280c0d015c62db6ba033c24a
 strategy	ok	a5f74dc2ec2c634357979280af3e3fba8f9c740eb970e3750a405b3789e827fa	179	0c6b5eeba13b247fa7d4c7db5ef42928af4649ed947994e7074f094e55a3602e
@@ -1722,13 +1722,13 @@ chart	native	bc20eb20c365	6	f10b71e4e60f
 strategy	ok	c630a29db1a6	179	95f6c44b4918
 indicator	ok	7ee8262f856f	179	6537350d980e
 P	matrix:int.input|ta.ema(close,v)|float
-chart	native	78ccdd96e5c7	76	fc77b39fe1c4
-strategy	ok	c87972329e85	179	4bc764739f88
-indicator	ok	93ff1d2f60d4	179	05a27f3616dd
+chart	native	f1e2a96280cb	76	3fb3a647f94d
+strategy	ok	a6244ff9734d	179	bafe4bd68e89
+indicator	ok	a4ad3d397680	179	34bd4ac73086
 P	matrix:int.input|ta.ema(close,v)|direct
-chart	native	fb365212f333	76	a92e7661e53e
-strategy	ok	121ea7a64b7a	179	0b5a68b4664f
-indicator	ok	bf5bec8e1b55	179	90c7308c0394
+chart	native	7e5854bcb530	76	0fbb3e88344d
+strategy	ok	f6dbca5c5c98	179	08e39ffbbb5a
+indicator	ok	560bc4de15e4	179	a8f5709b94ac
 P	matrix:int.input|close[v]|float
 chart	native	b731fe350196	6	31a7ebe230b3
 strategy	ok	d7d0f4795a0a	179	2bd0687f469a
@@ -2498,13 +2498,13 @@ chart	native	2e5a36961514	6	c1c7c2ad947f
 strategy	ok	2ede9bae7175	179	95f6c44b4918
 indicator	ok	78cfd686eca4	179	6537350d980e
 P	matrix:int.input.bounded|ta.ema(close,v)|float
-chart	native	50e0284b5351	76	e8391549507b
-strategy	ok	dbf4bca5c2a3	179	4bc764739f88
-indicator	ok	1a6701d22d99	179	05a27f3616dd
+chart	native	668f356b0706	76	95d273a61e07
+strategy	ok	99494f7e4b37	179	bafe4bd68e89
+indicator	ok	8f8f41dbe77f	179	34bd4ac73086
 P	matrix:int.input.bounded|ta.ema(close,v)|direct
-chart	native	a72a8e4b8aa6	76	6628e39b9c17
-strategy	ok	07e470ffe82b	179	0b5a68b4664f
-indicator	ok	8e1e251965d3	179	90c7308c0394
+chart	native	7caa77b60c64	76	9b807f24dc4c
+strategy	ok	84b7ea1a2134	179	08e39ffbbb5a
+indicator	ok	5b47d863c66f	179	a8f5709b94ac
 P	matrix:int.input.bounded|close[v]|float
 chart	native	e436b212d90a	6	d8705105103d
 strategy	ok	627a7c69b044	179	2bd0687f469a
@@ -36535,11 +36535,11 @@ F	fixture:compile-pass/golden_cross_input_lengths.pine	chart
 68	3	d406912bebabc06f
 69	3	d406912bebabc06f
 70	435	c536d4774bbf4951
-71	223	e68ed7616b3fc6ef
+71	217	25eed97a4ecafc4b
 72	25	dc0e4a2bbcf119bf
 73	18	0a4244d02199cfc3
 74	46	e2034b3413464b40
-75	2725	12a33995ad5325c1
+75	2796	677ae94af4dcd537
 F	fixture:compile-pass/golden_cross_input_lengths.pine	indicator
 0	25	fa7741e36a7d031d
 1	9	e9ff84b101797c6c
@@ -36714,11 +36714,11 @@ F	fixture:compile-pass/golden_cross_input_lengths.pine	indicator
 170	57	f5121bdaf57ffdc9
 171	78	b84040e31dea0a04
 172	459	120bc103a13be102
-173	224	6cb56c8d27bd27d5
+173	218	7d4e1c88fdd4c686
 174	25	dc0e4a2bbcf119bf
 175	19	a072a2567d810f11
 176	47	68ccac473d021593
-177	2273	ba58a0b6b322279d
+177	2346	1e3fc2e5cf3a0cc2
 178	157	bdda100cc3d40ce1
 F	fixture:compile-pass/history_user_var.pine	chart
 0	345	ee6060843754d834

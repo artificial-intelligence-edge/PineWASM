@@ -178,10 +178,18 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   input-table population, so the
   artifact reserves capacity for the builtin's legal maximum (usually 100000)
   for input-backed windows. This can use more memory than the VM's exact
-  allocation; existing artifact memory limits still apply. Invalid lengths
-  return status 12, mapped by standalone WebAssembly to `Indicator failure: TA input length out of
-  range`. Existing compiled artifacts need recompilation once with this
-  compiler to acquire the binding metadata.
+  allocation; existing artifact memory limits still apply. An eagerly
+  rejected parameter returns status 12 before the first bar.
+
+  Direct chart EMA, RMA, WMA, and HMA input lengths compiled with CSIL
+  runtime ABI 4 are checked when the call executes. A native chart module
+  that encounters an invalid length at such a call or at a dynamic
+  highest/lowest call returns status 6 for interpreter replay. Replay
+  reports the error on the failing bar with the preceding effects.
+  Standalone WebAssembly reports an executed length failure as status 12,
+  `Indicator failure: TA input length out of range`. A signal-only strategy
+  slice can remove a call whose result does not contribute to its signals.
+  An eliminated call produces no call-time length error in that slice.
 
   A `ta.ema` length computed from inputs (`n + 1`, `n * 2`, an alias of one)
   is not an input-backed parameter. It is a run-time length
@@ -203,8 +211,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   runtime integer lengths). Variable-length `ta.highest` and `ta.lowest`
   similarly use `WINDOW_EXTREMUM_DYNAMIC`. The dynamic opcodes evaluate length on each
   bar, check 1..=100000, and retain enough source history for any valid
-  window. Native AOT currently uses the VM fallback for
-  these opcodes. Two textually identical calls keep
+  window. Chart and standalone WebAssembly evaluate dynamic extrema natively.
+  Dynamic SMA uses the hosted VM. Two textually identical calls keep
   independent state — **verified by test**
   `ta_call_sites_keep_independent_state`. **Conditional-execution rule:**
   a call site inside an `if` branch stores nothing on bars where the branch

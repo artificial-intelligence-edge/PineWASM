@@ -30,6 +30,25 @@ impl CsilProgram {
         }
     }
 
+    /// A legal initialization value for a direct chart input checked at the
+    /// call site. It cannot reach the engine when the selected input is invalid.
+    pub fn ta_call_input_placeholder(&self, binding: &TaInputBinding) -> Option<i64> {
+        let TaInputTarget::State { state, param: 0 } = binding.target else {
+            return None;
+        };
+        if binding.validate_on_call
+            && self
+                .ta_states
+                .get(state as usize)?
+                .func
+                .validates_chart_input_length_on_call()
+        {
+            self.ta_input_bounds(binding).map(|(min, _)| min)
+        } else {
+            None
+        }
+    }
+
     /// Resolve an override with the same wrong-kind fallback as `READ_INPUT`.
     /// An override outside the engine parameter's rule is an error, never a
     /// clamp. Float parameters are returned as their exact `f64` bits.
@@ -1069,4 +1088,74 @@ mod numeric_selection_tests {
             assert_eq!(selected_bits(&default, Some(&InputValue::Float(7.0))), None);
         }
     }
+}
+
+type SecondaryFormula<'a> = (Option<TaInputTarget>, &'a [TaFormulaOp]);
+
+/// Formula operands in every secondary-context tree, including inline-only EMA.
+pub(crate) fn secondary_formulas(program: &CsilProgram) -> Vec<SecondaryFormula<'_>> {
+    fn collect<'a>(expr: &'a HtfExpr, out: &mut Vec<SecondaryFormula<'a>>) {
+        match expr {
+            HtfExpr::TaFormula {
+                binding_target,
+                ops,
+                source,
+                ..
+            } => {
+                out.push((*binding_target, ops.as_slice()));
+                collect(source, out);
+            }
+            HtfExpr::TaInput { source, .. }
+            | HtfExpr::Ta { source, .. }
+            | HtfExpr::History { source, .. }
+            | HtfExpr::HistoryInput { source, .. }
+            | HtfExpr::HistoryRealtime { source, .. }
+            | HtfExpr::Neg(source)
+            | HtfExpr::BoolResult(source) => collect(source, out),
+            HtfExpr::Binary { lhs, rhs, .. } => {
+                collect(lhs, out);
+                collect(rhs, out);
+            }
+            HtfExpr::EnumSelect {
+                when_equal,
+                otherwise,
+                ..
+            } => {
+                collect(when_equal, out);
+                if let Some(otherwise) = otherwise {
+                    collect(otherwise, out);
+                }
+            }
+            HtfExpr::Const(_)
+            | HtfExpr::Source(_)
+            | HtfExpr::InputSource { .. }
+            | HtfExpr::BarstateIslast
+            | HtfExpr::BarstateIsRealtime => {}
+        }
+    }
+    let mut out = Vec::new();
+    for function in &program.functions {
+        for instr in &function.code {
+            if let crate::CsilInstr::ReadSecurityExpr { expr, .. } = instr {
+                collect(expr, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// The minimum reader version for calculated and call-validated TA parameters.
+pub(crate) fn extended_ta_abi(
+    program: &CsilProgram,
+    inline: &[SecondaryFormula<'_>],
+) -> Option<u32> {
+    if program
+        .ta_input_bindings
+        .iter()
+        .any(|binding| binding.validate_on_call)
+    {
+        return Some(crate::TA_LENGTH_CALL_ABI_VERSION);
+    }
+    (!program.ta_input_formulas.is_empty() || !inline.is_empty())
+        .then_some(crate::TA_INPUT_FORMULA_ABI_VERSION)
 }

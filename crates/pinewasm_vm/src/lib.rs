@@ -2894,6 +2894,8 @@ struct Vm {
     /// One engine state per `ta_states` declaration (`CALL_TA` call site),
     /// over the shared cell region their ring buffers index into.
     ta_state: ta::TaStates,
+    /// Invalid run-constant lengths reported only when their call executes.
+    invalid_ta_calls: Vec<(u32, pinewasm_hir::TaInputBinding)>,
     /// Runtime-simple EMA lengths share the TA engine's smoothing primitive,
     /// keyed by their synthetic call-site slot.
     dynamic_ema: Vec<Option<DynamicEmaState>>,
@@ -5566,12 +5568,20 @@ impl Vm {
                 )
             })
         };
-        let state_bytes = planned_bytes.ok_or_else(|| {
-            vm_memory_limit_error(
-                options.max_vm_bytes_per_run,
-                "VM state size arithmetic overflowed",
-            )
-        })?;
+        let invalid_ta_calls = resolver.invalid_calls();
+        let state_bytes = planned_bytes
+            .and_then(|bytes| {
+                invalid_ta_calls
+                    .capacity()
+                    .checked_mul(size_of::<(u32, pinewasm_hir::TaInputBinding)>())
+                    .and_then(|reserved| bytes.checked_add(reserved))
+            })
+            .ok_or_else(|| {
+                vm_memory_limit_error(
+                    options.max_vm_bytes_per_run,
+                    "VM state size arithmetic overflowed",
+                )
+            })?;
         if vm_memory_reservation::project(0, state_bytes, 0, options.max_vm_bytes_per_run).is_err()
         {
             return Err(vm_memory_limit_error(
@@ -5633,6 +5643,7 @@ impl Vm {
             // One engine state per ta_states declaration; a site's state
             // advances only when its CALL_TA instruction executes.
             ta_state: ta::TaStates::new(&program.ta_states),
+            invalid_ta_calls,
             dynamic_ema: vec![None; program.series_slots.len()],
             sma: sma::States::new(program),
             // Capacity is a hint from untrusted input: clamp it so a corrupted
@@ -14870,6 +14881,23 @@ impl Vm {
                         pc,
                     ));
                 };
+                if let Ok(index) = self
+                    .invalid_ta_calls
+                    .binary_search_by_key(state, |(state, _)| *state)
+                {
+                    let binding = &self.invalid_ta_calls[index].1;
+                    let (min, max) = program
+                        .ta_input_bounds(binding)
+                        .expect("validated chart TA length binding");
+                    return Err(self.fail(
+                        RuntimeErrorKind::InvalidTaLength,
+                        format!(
+                            "input {} is outside the legal TA parameter range {min}..={max}",
+                            binding.input
+                        ),
+                        pc,
+                    ));
+                }
                 // Honest metering: window-rescanning functions cost
                 // their window length in total (one unit was already
                 // charged at dispatch); O(1) functions cost 1.
@@ -17010,6 +17038,8 @@ impl Vm {
             visual_colors: std::mem::take(&mut st.visual_colors),
             fill_colors: std::mem::take(&mut st.fill_colors),
             ta_state: std::mem::take(&mut st.ta_state),
+            // Native CALL_TA instructions perform their check in the module.
+            invalid_ta_calls: Vec::new(),
             dynamic_ema: std::mem::take(&mut st.dynamic_ema),
             sma: std::mem::take(&mut st.sma),
             stack: std::mem::take(&mut st.stack),

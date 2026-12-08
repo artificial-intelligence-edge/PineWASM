@@ -2396,7 +2396,8 @@ impl SlotLayout {
                         history_observed[*slot as usize] = true;
                     }
                     CsilInstr::ReadUserSlotDynamic { slot }
-                    | CsilInstr::WindowMean { slot, .. } => {
+                    | CsilInstr::WindowMean { slot, .. }
+                    | CsilInstr::WindowExtremumDynamic { slot, .. } => {
                         history_observed[*slot as usize] = true;
                     }
                     CsilInstr::JumpIfSlotWritten { slot, .. } => {
@@ -3048,13 +3049,7 @@ fn emit_run(
             }
             _ => {
                 let (min, max) = program.ta_input_bounds(binding).expect("validated binding");
-                f.instruction(&I::LocalGet(locals.ti0))
-                    .instruction(&I::I64Const(min))
-                    .instruction(&I::I64LtS)
-                    .instruction(&I::LocalGet(locals.ti0))
-                    .instruction(&I::I64Const(max))
-                    .instruction(&I::I64GtS)
-                    .instruction(&I::I32Or);
+                emit_ta_integer_out_of_range(&mut f, locals.ti0, min, max);
                 if formula.is_some() {
                     f.instruction(&I::LocalGet(locals.t32c))
                         .instruction(&I::I32Eqz)
@@ -3062,13 +3057,20 @@ fn emit_run(
                 }
             }
         }
-        f.instruction(&I::If(BlockType::Empty))
-            .instruction(&I::I32Const(0))
-            .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
-            .instruction(&I::I32Store(mem_u32(header::OFF_ERR_CODE)))
-            .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
-            .instruction(&I::Return)
-            .instruction(&I::End);
+        f.instruction(&I::If(BlockType::Empty));
+        if let Some(placeholder) = program.ta_call_input_placeholder(binding) {
+            // Initialize every engine state with a legal length. A guarded call
+            // may never run; if it does, the body checks the original selection.
+            f.instruction(&I::I64Const(placeholder))
+                .instruction(&I::LocalSet(locals.ti0));
+        } else {
+            f.instruction(&I::I32Const(0))
+                .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
+                .instruction(&I::I32Store(mem_u32(header::OFF_ERR_CODE)))
+                .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
+                .instruction(&I::Return);
+        }
+        f.instruction(&I::End);
         if let pinewasm_hir::TaInputTarget::State { state, param } = binding.target {
             let offset = ta_decl_addr + state * pinewasm_ta::Decl::SIZE as u32 + 8 + param * 8;
             f.instruction(&I::I32Const(0))
@@ -4155,6 +4157,17 @@ pub(crate) fn emit_ta_binding_value(
         Some(ops) => emit_ta_formula_wrapping(f, ops),
         None => emit_ta_input_value(f, program, binding, ta_input_rule(program, binding)),
     }
+}
+
+/// Push whether the integer in `local` is outside the inclusive bounds.
+pub(crate) fn emit_ta_integer_out_of_range(f: &mut Function, local: u32, min: i64, max: i64) {
+    f.instruction(&I::LocalGet(local))
+        .instruction(&I::I64Const(min))
+        .instruction(&I::I64LtS)
+        .instruction(&I::LocalGet(local))
+        .instruction(&I::I64Const(max))
+        .instruction(&I::I64GtS)
+        .instruction(&I::I32Or);
 }
 
 /// Push a run-constant TA parameter from the host-populated input table.

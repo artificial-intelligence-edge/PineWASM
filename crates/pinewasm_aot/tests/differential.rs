@@ -3911,23 +3911,116 @@ fn dynamic_sma_length_uses_explicit_hosted_wasm_fallback() {
 }
 
 #[test]
-fn dynamic_extremum_length_uses_explicit_hosted_wasm_fallback() {
-    let program = compile_csil("//@version=6\nindicator(\"Dynamic highest\")\nlength = bar_index < 3 ? 2 : 3\nplot(ta.highest(close, length))\n");
-    assert!(matches!(
-        compile_program(&program),
-        Err(AotError::UnsupportedOpcode(ref opcode)) if opcode == "WindowExtremumDynamic"
+fn dynamic_extrema_match_the_vm_through_warmup_missing_cells_and_skipped_calls() {
+    let program = compile_csil(concat!(
+        "//@version=6\nindicator('Dynamic extrema')\n",
+        "length = bar_index % 4 == 0 ? 4 : bar_index % 3 + 1\n",
+        "src = bar_index % 5 == 1 ? na : close\n",
+        "plot(ta.highest(src, length))\n",
+        "plot(ta.lowest(src, length))\n",
+        "plot(bar_index % 2 == 0 ? ta.lowest(bar_index, length) : na)\n",
     ));
-    let artifact =
-        compile_program_to_wasm(&program).expect("valid dynamic extremum uses hosted VM");
+    let aot = compile_program(&program).expect("dynamic extrema lower natively");
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            module_type: StandaloneWasmModuleType::Indicator,
+            signal_plot: None,
+        },
+    )
+    .expect("dynamic extrema compile without host imports");
+    let prices = [2.0, 9.0, 4.0, -0.0, -2.0, 7.0, 3.0, 0.0, 5.0];
+    let bars: Vec<_> = prices.iter().map(|&p| (p, p, p, p)).collect();
+    let data = fixture_data(&bars);
+    let options = RunOptions::default();
+    let reference = run(&program, &data, &options);
+    assert!(reference.errors.is_empty(), "{:?}", reference.errors);
     assert_eq!(
-        artifact.layout.execution_mode,
-        ExecutionMode::InterpreterHosted
+        reference.plots[0].values[..5],
+        [
+            Value::Na,
+            Value::Na,
+            Value::Float(4.0),
+            Value::Float(0.0),
+            Value::Float(4.0)
+        ]
     );
-    let data = synthetic_data(5);
-    let expected = run(&program, &data, &RunOptions::default());
-    let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
-    assert!(expected.errors.is_empty(), "{:?}", expected.errors);
-    assert_eq!(actual.plots[0].values, expected.plots[0].values);
+    let native = run_aot(&aot, &program, &data, &options);
+    assert_eq!(native.status, status::OK);
+    for lane in &native.plots[..2] {
+        assert_eq!(lane[3].to_bits(), 0.0_f64.to_bits());
+    }
+    assert_outcomes_match(&reference, &native, data.bars(), "dynamic extrema");
+    assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "dynamic extrema");
+}
+
+#[test]
+fn dynamic_extrema_charge_the_selected_length_even_during_warmup() {
+    let program = compile_csil(
+        "//@version=6\nindicator('Dynamic length budget')\nplot(ta.lowest(low, bar_index + 100))\n",
+    );
+    let data = synthetic_data(1);
+    let aot = compile_program(&program).expect("native chart lowering");
+    for (per_bar, per_run) in [(50, u64::MAX), (u64::MAX, 50)] {
+        let options = RunOptions {
+            max_instructions_per_bar: per_bar,
+            max_instructions_per_run: per_run,
+            ..RunOptions::default()
+        };
+        let expected = run(&program, &data, &options);
+        let pc = expected.errors[0].instruction_offset.unwrap() as usize;
+        assert!(matches!(
+            program.main().code[pc],
+            pinewasm_csil::CsilInstr::WindowExtremumDynamic { .. }
+        ));
+        assert_eq!(
+            chart_budget_cut_matches(&program, &aot, &data, per_bar, per_run),
+            Some(false)
+        );
+    }
+}
+
+#[test]
+fn dynamic_extrema_only_reject_invalid_lengths_when_the_call_executes() {
+    let data = synthetic_data(7);
+    let options = RunOptions::default();
+    for invalid in ["0", "-1", "100001", "int(na)"] {
+        let source = format!(
+            "//@version=6\nindicator('Reached extremum')\n\
+             n = bar_index >= 2 ? {invalid} : 1\n\
+             plot(bar_index < 2 or bar_index >= 5 ? ta.highest(high, n) : close)\n"
+        );
+        let program = compile_csil(&source);
+        let expected = run(&program, &data, &options);
+        let error = &expected.errors[0];
+        assert_eq!(error.kind, pinewasm_vm::RuntimeErrorKind::InvalidTaLength);
+        assert_eq!(error.bar_index, Some(5));
+        let aot = compile_program(&program).expect("native chart lowering");
+        let actual = run_aot(&aot, &program, &data, &options);
+        assert_eq!(actual.status, status::ABI_MISMATCH, "{invalid}");
+        assert_eq!(Some(actual.err_bar), error.bar_index);
+        assert_eq!(Some(actual.err_pc), error.instruction_offset);
+        assert_outcomes_match(&expected, &actual, 5, "late invalid length");
+
+        let wasm = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                module_type: StandaloneWasmModuleType::Indicator,
+                signal_plot: None,
+            },
+        )
+        .expect("native standalone lowering");
+        let mut host = StandaloneWasmHost::new(&wasm);
+        let before_bad_call = standalone_wasm_wire(&synthetic_data(5), None);
+        let first = host
+            .evaluate(&before_bad_call)
+            .expect("invalid branch skipped");
+        let error = host
+            .evaluate(&standalone_wasm_wire(&data, None))
+            .unwrap_err();
+        assert_eq!(error, "Indicator failure: TA input length out of range");
+        assert_eq!(host.evaluate(&before_bad_call).expect("recovered"), first);
+    }
 }
 
 #[test]
@@ -13571,6 +13664,45 @@ fn a_chart_strategy_stopped_before_its_first_bar_has_no_strategy_results() {
         .expect("drains");
     assert!(drained.is_some());
     strategy_run_matches(&program, &data, &RunOptions::default(), "TA length 5");
+}
+
+/// The v6 chart loader replays a reached invalid WMA on the interpreter.
+/// A failure on the first bar still has a strategy result, and a later
+/// failure includes the round trip completed before that call.
+#[test]
+fn chart_strategy_requests_replay_when_a_reached_ta_call_fails() {
+    let data = walk_data(12, 6);
+    for first_call in [0, 5] {
+        let source = format!(
+            "//@version=6\nstrategy(\"Reached WMA\")\nn = input.int(0)\n\
+             if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n\
+             if bar_index == 2\n    strategy.close(\"L\")\n\
+             plot(bar_index >= {first_call} ? ta.wma(close, n) : close)\n"
+        );
+        let program = compile_csil(&source);
+        let options = RunOptions::default();
+        let aot = compile_program(&program).expect("native chart strategy");
+        let actual = run_aot(&aot, &program, &data, &options);
+        assert_eq!(actual.status, status::ABI_MISMATCH);
+        assert_eq!(actual.err_bar, first_call);
+        let replay = run(&program, &data, &options);
+        assert_eq!(replay.bars_executed, first_call);
+        let [error] = replay.errors.as_slice() else {
+            panic!("expected one runtime error, got {:?}", replay.errors);
+        };
+        assert_eq!(error.kind, pinewasm_vm::RuntimeErrorKind::InvalidTaLength);
+        assert_eq!(error.bar_index, Some(first_call));
+        assert_eq!(error.instruction_offset, Some(actual.err_pc));
+        let strategy = replay.strategy.expect("replay preserves broker results");
+        if first_call == 0 {
+            assert!(strategy.trades.is_empty());
+        } else {
+            let [trade] = strategy.trades.as_slice() else {
+                panic!("expected a single completed trade");
+            };
+            assert_eq!((trade.entry_bar, trade.exit_bar), (1, 3));
+        }
+    }
 }
 
 /// Standalone compilation has no host, so a strategy has no broker there.

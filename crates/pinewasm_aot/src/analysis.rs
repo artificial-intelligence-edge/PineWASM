@@ -4607,7 +4607,26 @@ impl<'p> TypeInference<'p> {
                 stack.push(Cell::Ty(VTy::F64));
             }
             I::WindowMeanDynamic { .. } => return Err(unsupported(instr)),
-            I::WindowExtremumDynamic { .. } => return Err(unsupported(instr)),
+            I::WindowExtremumDynamic { slot, .. } => {
+                let fresh = self.consult(*slot);
+                if self.slot_pin[*slot as usize].is_none()
+                    && self.pin_fresh_slot(*slot, VTy::F64, fresh)?
+                {
+                    return Ok(None);
+                }
+                if !matches!(self.slot_pin[*slot as usize], Some(VTy::F64 | VTy::I64)) {
+                    return Err(AotError::TypeConflict(format!(
+                        "dynamic window extremum over nonnumeric slot {slot}"
+                    )));
+                }
+                let length = pop!();
+                let Some(ty) = self.demand_numeric(&length, pc)? else {
+                    return Ok(None);
+                };
+                ops.push(ty);
+                results.push(VTy::F64);
+                stack.push(Cell::Ty(VTy::F64));
+            }
             I::WindowStatisticDynamic { .. } => return Err(unsupported(instr)),
             I::EmaSimpleDynamic { .. } => {
                 // Only the standalone WebAssembly tier lowers a run-time EMA

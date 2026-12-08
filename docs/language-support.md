@@ -2062,20 +2062,23 @@ Shared rules:
   through `WINDOW_MEAN_DYNAMIC`; invalid runtime values produce
   `InvalidTaLength`. Dynamic SMA history retains up to the maximum legal
   window length, while a fixed window retains its selected capacity.
-  Native WebAssembly supports the literal/direct-input route; dynamic-length
-  routes use the hosted VM. `ta.ema` takes any `simple int` length: a literal
+  Native WebAssembly supports literal and direct-input SMA windows. Dynamic
+  SMA windows use the hosted VM. `ta.ema` takes any `simple int` length: a literal
   or a direct input selects an engine parameter, and an expression computed
   from inputs (`n + 1`, `n * 2`, an alias or helper parameter that holds one),
   like any other `simple int` expression, is evaluated when the call runs
   (`EMA_SIMPLE_DYNAMIC`), so it follows the selected inputs. The interpreter
   and standalone WebAssembly modules run that route natively; a chart-tier
-  WebAssembly module uses the hosted VM. A length that the defaults put out
-  of range is `E0219`, as it is for a direct input with that default. In
+  WebAssembly module uses the hosted VM. A direct integer input used as the
+  length of a chart `ta.ema`, `ta.wma`, `ta.hma`, or `ta.rma` call is
+  checked when execution reaches the call. A zero-default
+  input can therefore disable a guarded moving average. Executing the call
+  with an invalid length raises `InvalidTaLength`. In
   every other function a length calculated from int inputs with `+`, `-`,
   `*`, `%`, a sign, parentheses, an alias or a helper or library parameter
   (`ta.sma(close, n + 1)`, `ta.rsi(close, n * 2)`,
   `ta.highest(high, n + 2)`, `math.sum(close, a + b)`) follows the selected
-  inputs too: the program carries the calculation, and each run evaluates it
+  inputs too. The program carries the calculation, and each run evaluates it
   with checked integer arithmetic. A selection that overflows, divides by
   zero or puts the length out of range rejects the run. The same holds
   inside `request.security()` on the chart's own symbol. A few places still
@@ -2139,7 +2142,7 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `ta.stdev(source, length, biased = true)` | float | Standard deviation from the window's mean. `biased = true` (the default) divides by `length` (population); `false` divides by `length − 1` (sample; `na` for `length` 1). |
 | `ta.dev(source, length)` | float | Mean **absolute** deviation from the window's sma. |
 | `ta.variance(source, length, biased = true)` | float | As `ta.stdev` without the square root. |
-| `ta.highest(source = high, length)` / `ta.lowest(source = low, length)` | float | Highest/lowest source value in the window. The one-argument and named-`length` forms read the default high/low series. |
+| `ta.highest(source = high, length)` / `ta.lowest(source = low, length)` | float | Highest/lowest source value in the window. The one-argument and named-`length` forms read the default high/low series. Runtime integer lengths, including `math.max(nz(n, 0), 1)` and lengths that change on each bar, run in chart and standalone WebAssembly. |
 | `ta.highestbars(source = high, length)` / `ta.lowestbars(source = low, length)` | **int** | Offset (≤ 0) of the highest/lowest bar in the window: 0 = current bar, −1 = one bar back, ... The one-argument and named-`length` forms read the default high/low series. Ties resolve to the most recent bar (*assumed*). |
 | `ta.mom(source, length)` | float | `source − source[length]` (endpoints only; middle `na`s do not poison). |
 | `ta.roc(source, length)` | float | `100 · (source − source[length]) / source[length]`; a zero denominator is `na`. |

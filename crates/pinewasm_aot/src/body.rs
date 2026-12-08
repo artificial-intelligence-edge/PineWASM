@@ -15,6 +15,7 @@ mod aeneas_refactor_tests;
 mod chart_fuel;
 mod chart_time;
 mod ema;
+mod extremum;
 mod plan;
 mod pure;
 mod sma;
@@ -489,6 +490,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             _ => {}
         }
         match &program.main().code[pc] {
+            CsilInstr::WindowExtremumDynamic { .. } => true,
             CsilInstr::WindowMean { .. } | CsilInstr::CallTa { .. } => {
                 !program.ta_input_bindings.is_empty()
             }
@@ -1598,6 +1600,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 self.emit_ta_parameter(TaInputTarget::Sma { slot: *slot }, i64::from(*length));
             }
             CsilInstr::CallTa { state } => {
+                self.emit_ta_call_input_check(*state, pc);
                 let decl = &self.ctx.program.ta_states[*state as usize];
                 let first = decl.params.first().copied().unwrap_or(1);
                 let second = decl.params.get(1).copied().unwrap_or(1);
@@ -1643,6 +1646,42 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         }
         self.f.instruction(&I::LocalSet(self.ctx.locals.ti3));
         self.emit_budget_charge_local(pc);
+    }
+
+    /// An invalid selected length fails only when dispatch reaches the call.
+    /// Charge its dispatch unit before reporting the error at this bar and PC.
+    fn emit_ta_call_input_check(&mut self, state: u32, pc: u32) {
+        let program = self.ctx.program;
+        let target = pinewasm_hir::TaInputTarget::State { state, param: 0 };
+        let Some(binding) = program
+            .ta_input_bindings
+            .iter()
+            .find(|binding| binding.validate_on_call && binding.target == target)
+        else {
+            return;
+        };
+        let (min, max) = program.ta_input_bounds(binding).expect("validated binding");
+        let local = self.ctx.locals.ti0;
+        crate::emit::emit_ta_input_value(self.f, program, binding, None);
+        self.f.instruction(&I::LocalSet(local));
+        crate::emit::emit_ta_integer_out_of_range(self.f, local, min, max);
+        self.f.instruction(&I::If(BlockType::Empty));
+        self.emit_budget_charge(1, pc);
+        self.reached_ta_length_stop(pc);
+        self.f.instruction(&I::End);
+    }
+
+    /// CSAW callers treat status 12 as a pre-run rejection. Preserve that
+    /// contract by requesting interpreter replay for a reached chart call;
+    /// the interpreter reports the exact length error and execution prefix.
+    /// A standalone module has no host to replay it and reports status 12.
+    fn reached_ta_length_stop(&mut self, pc: u32) {
+        let code = if self.ctx.projection.is_some() {
+            status::INVALID_TA_LENGTH
+        } else {
+            status::ABI_MISMATCH
+        };
+        self.err_exit(code, pc);
     }
 
     fn emit_ta_cost_length(&mut self, state: u32, param: u32, default: i64) {
@@ -2652,7 +2691,9 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 self.emit_window_mean(*slot, *length);
             }
             Csil::WindowMeanDynamic { .. } => return Err(self.unsup(instr)),
-            Csil::WindowExtremumDynamic { .. } => return Err(self.unsup(instr)),
+            Csil::WindowExtremumDynamic { slot, highest } => {
+                self.emit_window_extremum_dynamic(pc, *slot, *highest);
+            }
             Csil::WindowStatisticDynamic { .. } => return Err(self.unsup(instr)),
             Csil::EmaSimpleDynamic { slot } => {
                 // The analysis admits this only for the standalone tier.

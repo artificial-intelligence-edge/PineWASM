@@ -1027,6 +1027,9 @@ pub struct TaInputBinding {
     pub input: u32,
     /// Whether to negate the resolved numeric value before checking its rule.
     pub negated: bool,
+    /// An invalid selection fails only if the bound chart TA call executes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub validate_on_call: bool,
     /// Instruction slot or state parameter specialized for the fresh run.
     pub target: TaInputTarget,
 }

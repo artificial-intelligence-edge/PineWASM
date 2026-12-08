@@ -760,14 +760,15 @@ impl<'r> Analyzer<'r> {
         // Anything the secondary context cannot yet evaluate is
         // rejected with `E0244`.
         let pending_start = self.pending_stmts.len();
-        let expr_hirs = if tuple_result {
+        let was_in_request = std::mem::replace(&mut self.in_request_expression, true);
+        let request_expr = if tuple_result {
             // Literal tuples are valid request expressions, but are not a
             // general tuple-declaration RHS in Pine.
             let mut inner = expression_arg;
             while let ast::Expr::Group { inner: grouped, .. } = inner {
                 inner = grouped;
             }
-            let rhs = if let ast::Expr::Tuple { elements, span } = inner {
+            if let ast::Expr::Tuple { elements, span } = inner {
                 let result = self.analyze_tuple_expr(elements, *span, true);
                 match result.kind {
                     HirExprKind::Tuple { elements } => TupleRhs::Elements(elements),
@@ -775,22 +776,23 @@ impl<'r> Analyzer<'r> {
                 }
             } else {
                 self.analyze_tuple_rhs(expression_arg, 0)
-            };
-            match rhs {
-                TupleRhs::Elements(elements) => elements,
-                TupleRhs::TaCall { .. } => {
-                    self.error(
-                        codes::E0244,
-                        "`request.security` tuple TA expression cannot be evaluated in the secondary context",
-                        expression_arg.span(),
-                        "tuple-returning TA calls require secondary-context tuple evaluation",
-                    );
-                    return self.error_expr(span);
-                }
-                TupleRhs::Error => return self.error_expr(span),
             }
         } else {
-            vec![self.analyze_expr(expression_arg)]
+            TupleRhs::Elements(vec![self.analyze_expr(expression_arg)])
+        };
+        self.in_request_expression = was_in_request;
+        let expr_hirs = match request_expr {
+            TupleRhs::Elements(elements) => elements,
+            TupleRhs::TaCall { .. } => {
+                self.error(
+                    codes::E0244,
+                    "`request.security` tuple TA expression cannot be evaluated in the secondary context",
+                    expression_arg.span(),
+                    "tuple-returning TA calls require secondary-context tuple evaluation",
+                );
+                return self.error_expr(span);
+            }
+            TupleRhs::Error => return self.error_expr(span),
         };
         if self.pending_stmts.len() > pending_start {
             // Inlined function locals are origins for the requested-context
@@ -1488,6 +1490,15 @@ impl<'r> Analyzer<'r> {
                 let length = u32::try_from(length).ok().filter(|length| {
                     (*func != TaFunc::Hma || *length >= 2) && (1..=100_000).contains(length)
                 })?;
+                if let Some(binding) = binding.filter(|binding| binding.validate_on_call) {
+                    // An aliased chart call may have a valid length solely
+                    // for engine initialization. Requests need a real default.
+                    if self.inputs.get(binding.input as usize)?.defval
+                        != InputValue::Int(i64::from(length))
+                    {
+                        return None;
+                    }
+                }
                 let src = self.lower_htf_expr(&args[0], next_ta_slot, next_history_slot)?;
                 let ta_slot = *next_ta_slot;
                 *next_ta_slot += 1;

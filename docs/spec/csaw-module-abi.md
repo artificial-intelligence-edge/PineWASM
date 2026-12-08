@@ -712,13 +712,13 @@ The complete v6 status namespace is:
 |    3 | `TOO_MANY_BARS`       | native `prepare` | unsigned `bars` exceeded this module's exact memory32 layout bound         |
 |    4 | `HISTORY_LIMIT`       | native `run`     | dynamic history offset exceeded `max_bars_back`                           |
 |    5 | `HOST_ERROR`          | `host.vm`        | host produced a structured runtime error out of band                      |
-|    6 | `ABI_MISMATCH`        | `host.vm`, native `run` | dynamic value did not fit its static cell: a `host.vm` scratch cell, or a native integer cell that would hold a present `i64::MIN` |
+|    6 | `ABI_MISMATCH`        | `host.vm`, native `run` | value did not fit its static cell (host scratch cell or present `i64::MIN` in a native integer cell), or an executed chart TA call could not use its selected window length |
 |    7 | `HEAP_REROUTE`        | native `run`, `host.vm` | native heap hit a condition whose exact error requires interpreter replay, or a heap budget was spent on the module's counters or on the host's |
 |    8 | `TA_INIT_FAILED`      | native `run`     | linked TA declaration/state initialization failed                         |
 |    9 | `RUN_BUDGET_EXCEEDED` | native `run`     | insufficient cumulative instruction budget                                |
 |   10 | `RUN_BUDGET_REROUTE`  | native `run`     | host site needs interpreter replay to enforce both counters exactly       |
 |   11 | `BROKER_FAILED`       | native standalone WebAssembly `run`  | linked broker reported a named configuration, risk, or capacity failure   |
-|   12 | `INVALID_TA_LENGTH`   | native `run`     | an input-backed TA parameter is outside its legal range                   |
+|   12 | `INVALID_TA_LENGTH`   | native `run`     | input-backed TA parameter outside its legal range, or invalid length at an executed standalone WebAssembly call |
 |   13 | `SECURITY_TIMEFRAME_UNAVAILABLE` | native standalone WebAssembly `run` | an executed `request.security` selected a timeframe the module cannot resample |
 |   14 | `SECURITY_LENGTH_OUT_OF_RANGE`   | native standalone WebAssembly `run` | an executed compound `request.security` has a `ta.*` length outside 1..=100000 |
 |   15 | `INT_FRACTION_RANGE`  | native standalone WebAssembly `run`  | a whole number `f64` cannot hold exactly met a kept `int / int` quotient   |
@@ -727,6 +727,12 @@ For statuses 1, 4, 5, 6, 7, 9, and 10, `run` writes the returned status to
 `err_code`, the failing bar to `err_bar`, and the failing program instruction
 offset to `err_pc`. The instruction offset is opaque to a generic consumer;
 a compatible host may map it through the embedded program's source map.
+
+A chart-tier module returns 6 when an executed TA call cannot represent its
+selected length as a legal native window. This applies to dynamic
+`ta.highest` and `ta.lowest` and to directly input-bound `ta.ema`,
+`ta.rma`, `ta.wma`, and `ta.hma` lengths checked at the call. The usual
+interpreter replay reproduces the error on its bar and the preceding effects.
 
 Status 8 is a module-integrity failure: a correctly emitted module's linked
 engine validates the declaration table produced alongside it. The current v6
@@ -738,20 +744,18 @@ its precise message to the standalone WebAssembly error slot before `run` return
 point preserves that message. Generic CSAW chart-tier consumers do not receive
 this status.
 
-Status 12 is returned by `run` before the bar loop when an input-backed TA
-parameter (for example a length supplied through `input.int`) is outside the
-range the validated binding declares. `run` writes 12 to `err_code` only; it
-does not write `err_bar` or `err_pc`, so consumers MUST NOT read them for this
-status. It corresponds to the interpreter's `RuntimeErrorKind::InvalidTaLength`;
-the standalone WebAssembly glue reports it as "Indicator failure: TA input
-length out of range".
+Chart-tier modules return status 12 only before the bar loop, when an
+eagerly validated input-backed TA parameter is outside its legal range.
+`run` writes 12 to `err_code` only. Consumers MUST NOT read `err_bar` or
+`err_pc` for this chart status.
 
-Inside a standalone WebAssembly artifact, `run` also returns 12 from the bar
-loop, when a `ta.ema` call whose length is computed at run time (for example
-`ta.ema(close, n + 1)`) executes with a length outside 1..=100000. The glue
-reports it with the same message. Generic CSAW chart-tier consumers receive 12
-only before the bar loop: a chart-tier module does not lower that call
-natively.
+A standalone WebAssembly artifact can also return 12 at an executed
+instruction. It records the failing bar and instruction offset for an
+invalid dynamic `ta.highest` or `ta.lowest` length, a directly input-bound
+moving average length checked at the call, or a run-time-length `ta.ema`
+whose length is invalid or changes during the run. In either phase,
+standalone WebAssembly reports "Indicator failure: TA input length out of
+range", corresponding to the interpreter's `RuntimeErrorKind::InvalidTaLength`.
 
 Statuses 13, 14, and 15 are used only inside a standalone WebAssembly
 artifact; generic CSAW chart-tier consumers do not receive them. Each writes

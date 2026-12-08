@@ -15,8 +15,16 @@ enum TaLengthArg {
 pub(crate) enum TaParamInput {
     /// One input, optionally negated.
     Direct(u32, bool),
+    /// A direct input whose engine window is checked when its chart call runs.
+    DirectOnCall(u32, bool),
     /// An integer formula over inputs.
     Formula(Vec<pinewasm_hir::TaFormulaOp>),
+}
+
+#[derive(Default)]
+struct IntArgumentMode {
+    allow_runtime: bool,
+    validate_direct_input_on_call: bool,
 }
 
 /// The outcome of [`Analyzer::ta_int_argument`].
@@ -228,7 +236,9 @@ impl<'r> Analyzer<'r> {
         param: &'static str,
     ) {
         let (input, negated) = match &param_input {
-            TaParamInput::Direct(input, negated) => (*input, *negated),
+            TaParamInput::Direct(input, negated) | TaParamInput::DirectOnCall(input, negated) => {
+                (*input, *negated)
+            }
             TaParamInput::Formula(ops) => (
                 pinewasm_hir::ta_formula_first_input(ops)
                     .expect("a TA formula reads at least one input"),
@@ -238,6 +248,7 @@ impl<'r> Analyzer<'r> {
         self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
             input,
             negated,
+            validate_on_call: matches!(param_input, TaParamInput::DirectOnCall(..)),
             target,
         });
         if let TaParamInput::Formula(ops) = param_input {
@@ -651,12 +662,10 @@ impl<'r> Analyzer<'r> {
         }
         if ta == TaFunc::Ema && args.len() == 2 {
             let length = &args[1];
-            // An input default can determine a length at compile time even
-            // when the selected input changes that length at runtime. Such a
-            // length is a run-time one, with two exceptions that keep the
-            // fixed lowering: a length that reads a `series` name is not a
-            // `simple int`, and a length that the defaults put out of range
-            // is the same `E0219` as a direct input with that default.
+            // Direct inputs bind to the engine. Calculated lengths depending
+            // on input defaults use the simple-int EMA path when eligible.
+            // Keep fixed analysis for series reads and out-of-range calculated
+            // defaults so it can issue the corresponding diagnostic.
             let fixed = match self.ast_known_int(length) {
                 Some((value, uses_input_default)) => {
                     !uses_input_default
@@ -1632,7 +1641,12 @@ impl<'r> Analyzer<'r> {
                             arg,
                             min..=max,
                             true,
-                            allow_runtime_length && param.name == "length",
+                            IntArgumentMode {
+                                allow_runtime: allow_runtime_length && param.name == "length",
+                                validate_direct_input_on_call: param.name == "length"
+                                    && ta.validates_chart_input_length_on_call()
+                                    && !self.in_request_expression,
+                            },
                         ) {
                             IntArgument::Fixed(v, param_input) => {
                                 if let Some(param_input) = param_input {
@@ -1666,6 +1680,7 @@ impl<'r> Analyzer<'r> {
                                 self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
                                     input,
                                     negated,
+                                    validate_on_call: false,
                                     target: pinewasm_hir::TaInputTarget::State {
                                         state: self.ta_states.len() as u32,
                                         param: params.len() as u32,
@@ -1694,6 +1709,7 @@ impl<'r> Analyzer<'r> {
                                 self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
                                     input,
                                     negated,
+                                    validate_on_call: false,
                                     target: pinewasm_hir::TaInputTarget::State {
                                         state: self.ta_states.len() as u32,
                                         param: params.len() as u32,
@@ -2085,7 +2101,14 @@ impl<'r> Analyzer<'r> {
         bounds: std::ops::RangeInclusive<i64>,
         bind_input: bool,
     ) -> Option<(i64, Option<TaParamInput>)> {
-        match self.ta_int_argument(func_name, param_name, arg, bounds, bind_input, false) {
+        match self.ta_int_argument(
+            func_name,
+            param_name,
+            arg,
+            bounds,
+            bind_input,
+            IntArgumentMode::default(),
+        ) {
             IntArgument::Fixed(value, binding) => Some((value, binding)),
             IntArgument::Rejected | IntArgument::Runtime(_) => None,
         }
@@ -2099,15 +2122,16 @@ impl<'r> Analyzer<'r> {
     /// formula. Only when `allow_runtime` holds and an
     /// int-typed argument has no compile-time value does it give
     /// [`IntArgument::Runtime`] instead of `E0219`.
-    pub(crate) fn ta_int_argument(
+    fn ta_int_argument(
         &mut self,
         func_name: &str,
         param_name: &str,
         arg: &ast::Expr,
         bounds: std::ops::RangeInclusive<i64>,
         bind_input: bool,
-        allow_runtime: bool,
+        mode: IntArgumentMode,
     ) -> IntArgument {
+        let allow_runtime = mode.allow_runtime;
         let (min, max) = bounds.into_inner();
         let (negated, literal) = Self::unwrap_const_literal(arg);
         let apply_sign = |value: i64, negated| {
@@ -2154,6 +2178,25 @@ impl<'r> Analyzer<'r> {
                 } else {
                     None
                 };
+                if let Some((input, negated)) = binding.filter(|_| {
+                    mode.validate_direct_input_on_call
+                        && hir.ty == Type::Int
+                        && hir.qualifier <= Qualifier::Simple
+                }) {
+                    let default = match self.inputs.get(input as usize).map(|decl| &decl.defval) {
+                        Some(InputValue::Int(default)) => apply_sign(*default, negated)
+                            .filter(|value| (min..=max).contains(value))
+                            .unwrap_or(min),
+                        _ => return IntArgument::Rejected,
+                    };
+                    if allow_runtime {
+                        self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
+                    }
+                    return IntArgument::Fixed(
+                        default,
+                        Some(TaParamInput::DirectOnCall(input, negated)),
+                    );
+                }
                 let known_int = self.ast_known_int(other);
                 // A calculated int length folds when nothing simpler gives
                 // its value. A kept fraction (`7 / 2`) reads the whole part.
