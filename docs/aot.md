@@ -717,6 +717,16 @@ standalone use is as the argument of the `timeframe.in_seconds` call right
 after it. Any other use that reaches the module's output, such as comparing
 it or choosing between it and another string, keeps `host.vm`.
 
+`timeframe.in_seconds(tf)` of a string known when the module is built is
+answered too, and needs no request timeframe. That holds when every value
+`tf` can take is a literal, an option of a text input with an `options=`
+list, a held text input (below), `na`, or a choice between them, as in
+`timeframe.in_seconds(close > open ? "30S" : "3D")`. The module carries each
+candidate's length in seconds, worked out as the interpreter does, returns
+`na` for `na`, and charges the interpreter's extra unit for each byte after
+the first. Any other string, such as a free-text `input.timeframe` that
+the build does not hold or `syminfo.ticker`, keeps `host.vm`.
+
 `time(timeframe)` over a fixed-width literal (`time("240")`, `time("2D")`),
 with no session, timezone or `bars_back`, is answered by the module too, and
 so is `timeframe.change`, which the compiler lowers onto exactly that call.
@@ -888,7 +898,9 @@ an error, while the module resamples and returns values. A held input has no
 wire parameter. Its text may be compiled into the module (a strategy's broker
 configuration carries it), so do not treat it as secret. A held value that
 matches no string constant in the program is emitted only as a constant-pool
-handle, so the module digest does not tell such values apart. The build
+handle, so the module digest does not tell such values apart, unless the
+value reaches a `timeframe.in_seconds` call, whose length in seconds and byte
+count the module then carries (above). The build
 refuses, as `StandaloneWasmInvalidOptions` with an `Input` site, more than 500
 held entries, an id the program does not declare, an input that is not a text
 input, a text input with an `options=` list, a value over the 64 KiB

@@ -23,7 +23,7 @@
 
 use crate::analysis::{Analysis, IntMinGuard, Term, VTy};
 use crate::AotError;
-use kernel::{FlowError, FlowInput, FlowOp, InstrClass, ResultCanon};
+use kernel::{FlowError, FlowInput, FlowOp, FlowState, InstrClass, ResultCanon, ValueFact};
 use pinewasm_csil::{CsilInstr, CsilProgram};
 use pinewasm_hir::{BinOp, BuiltinSeries, HtfExpr, InputKind, InputValue, PureFunc, TaFormulaOp};
 use pinewasm_ta::TaFunc;
@@ -117,6 +117,9 @@ pub(crate) struct StandaloneWasmProjection {
     /// Chart-timeframe reads and fixed-timezone calendar calls the module
     /// answers itself ([`Self::serve_chart_sites`]).
     pub chart_site: BTreeMap<usize, ChartSite>,
+    /// Each served [`ChartSite::StringSeconds`] call, with one entry per
+    /// string its operand can hold besides `na`.
+    pub timeframe_seconds: BTreeMap<usize, Vec<TimeframeSeconds>>,
     /// Scratch cell index of the first of the four cells the runtime writes
     /// the request's chart timeframe to: its length in seconds, its
     /// multiplier, its `timeframe.is*` bits, and what passing
@@ -141,6 +144,11 @@ pub(crate) enum ChartSite {
     PeriodArgument,
     /// `timeframe.in_seconds` of the chart's own period.
     PeriodSeconds,
+    /// `timeframe.in_seconds` of a string the module knows when it is built:
+    /// a literal, an option of a finite string input or held text, or a
+    /// choice between them. Its results are in
+    /// [`StandaloneWasmProjection::timeframe_seconds`].
+    StringSeconds,
     /// A calendar function (`year`, `dayofmonth`, `weekofyear`, ...) of a
     /// time in the timezone a string literal names.
     Calendar {
@@ -165,6 +173,19 @@ pub(crate) enum ChartSite {
         /// the six fields.
         zoned: bool,
     },
+}
+
+/// What a served `timeframe.in_seconds` call returns for one string its
+/// operand can hold, and what the interpreter charges for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimeframeSeconds {
+    /// The string's canonical constant-pool handle.
+    pub handle: u32,
+    /// The call's result ([`string_timeframe_seconds`]).
+    pub seconds: i64,
+    /// What the call costs the interpreter beyond its dispatch unit: a unit
+    /// per byte of the string after the first (`charge_pure_string_work`).
+    pub extra: u64,
 }
 
 /// Where a `request.security` site finds its value and its status.
@@ -273,6 +294,36 @@ pub fn servable_timeframe_seconds(timeframe: &str) -> i64 {
         UNSERVABLE_TIMEFRAME
     } else {
         seconds
+    }
+}
+
+/// What `timeframe.in_seconds` returns for a string the module knows when it
+/// is built, read exactly as `pinewasm_vm::timeframe_in_seconds` reads it:
+/// the trimmed text's last byte is its unit when it is an ASCII letter, and
+/// the rest is a signed decimal count. A bare count is minutes, `S` seconds,
+/// `D` days, `W` weeks, `M` thirty-day months and any other letter one day;
+/// a count that does not parse is one, and a count below one is one. Text
+/// that trims to nothing is one day.
+pub(crate) fn string_timeframe_seconds(timeframe: &str) -> i64 {
+    let bytes = timeframe.trim().as_bytes();
+    let Some((&last, head)) = bytes.split_last() else {
+        return 86_400;
+    };
+    let (count, unit) = if last.is_ascii_alphabetic() {
+        (head, Some(last.to_ascii_uppercase()))
+    } else {
+        (bytes, None)
+    };
+    let count = pinewasm_hir::parse_i64_decimal_bytes(count)
+        .unwrap_or(1)
+        .max(1);
+    match unit {
+        None => count.saturating_mul(60),
+        Some(b'S') => count,
+        Some(b'D') => count.saturating_mul(86_400),
+        Some(b'W') => count.saturating_mul(7).saturating_mul(86_400),
+        Some(b'M') => count.saturating_mul(30).saturating_mul(86_400),
+        Some(_) => 86_400,
     }
 }
 
@@ -1030,7 +1081,9 @@ impl StandaloneWasmProjection {
             || self.chart_site.values().any(|site| match site {
                 ChartSite::Builtin(source) => *source != BuiltinSeries::TimeframeIsticks,
                 ChartSite::PeriodArgument | ChartSite::PeriodSeconds => true,
-                ChartSite::Calendar { .. } | ChartSite::Timestamp { .. } => false,
+                ChartSite::StringSeconds
+                | ChartSite::Calendar { .. }
+                | ChartSite::Timestamp { .. } => false,
             })
     }
 
@@ -1057,7 +1110,8 @@ impl StandaloneWasmProjection {
     /// Served: `timeframe.multiplier`, the `timeframe.is*` predicates,
     /// `time_close` and `timenow`; `timeframe.in_seconds` of a
     /// `timeframe.period` read right before it, which is what the call with
-    /// no argument compiles to; and `year`, `month`, `dayofmonth`,
+    /// no argument compiles to, and of a string the module knows when it is
+    /// built ([`ChartSite::StringSeconds`]); and `year`, `month`, `dayofmonth`,
     /// `dayofweek`, `hour`, `minute`, `second` and `weekofyear` of a time
     /// with a string literal right before the call as the timezone; and
     /// `timestamp` of six integer fields, in UTC or with a string literal as
@@ -1104,6 +1158,14 @@ impl StandaloneWasmProjection {
                 {
                     served.push((pc, ChartSite::PeriodArgument));
                     served.push((pc + 1, ChartSite::PeriodSeconds));
+                }
+                CsilInstr::CallPure {
+                    func: PureFunc::TimeframeInSeconds,
+                    argc: 1,
+                } if self.timeframe_seconds.contains_key(&pc)
+                    && typed(pc, &[VTy::Str], VTy::I64, analysis) =>
+                {
+                    served.push((pc, ChartSite::StringSeconds));
                 }
                 CsilInstr::CallPure { func, argc: 2 }
                     if typed(pc, &[VTy::I64, VTy::Str], VTy::I64, analysis) =>
@@ -1190,7 +1252,8 @@ impl StandaloneWasmProjection {
             // A host cell needed no guard of its own. A served time reads the
             // time lane, which is exact only below 2^53, so it takes the
             // guard `time` takes; every other served integer is a length, a
-            // multiplier or a calendar part, never the `na` sentinel.
+            // multiplier or a calendar part, never a present `i64::MIN`
+            // (a known string's length is `na` only for `na`).
             match site {
                 ChartSite::Builtin(BuiltinSeries::TimeClose | BuiltinSeries::Timenow) => {
                     analysis.int_min_guards.insert(pc, IntMinGuard::TimeLane);
@@ -1201,6 +1264,10 @@ impl StandaloneWasmProjection {
                 _ => {}
             }
         }
+        // Only the calls served here keep their results.
+        let chart_site = &self.chart_site;
+        self.timeframe_seconds
+            .retain(|pc, _| chart_site.get(pc) == Some(&ChartSite::StringSeconds));
     }
 
     /// Same-symbol requests read a lane the runtime fills, so they stop being
@@ -1283,6 +1350,26 @@ impl StandaloneWasmProjection {
         // the chart-only proof below.
         let flow = FlowFacts::build(program, analysis, self, &classes)?;
         self.canonical_string_cmp = flow.canonical_string_cmp;
+        // What each such call returns and costs, per string. A handle past
+        // the constant pool leaves the call a host site.
+        self.timeframe_seconds = flow
+            .timeframe_handles
+            .into_iter()
+            .filter_map(|(pc, handles)| {
+                let results = handles
+                    .into_iter()
+                    .map(|handle| {
+                        let text = program.constants.get(handle as usize)?;
+                        Some(TimeframeSeconds {
+                            handle,
+                            seconds: string_timeframe_seconds(text),
+                            extra: text.len().saturating_sub(1) as u64,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some((pc, results))
+            })
+            .collect();
 
         // Chart producers are erased only when the use proof says every
         // downstream use is chart-only, and chart sinks and RegisterDrawing
@@ -1621,6 +1708,10 @@ struct FlowFacts {
     /// Consumers of each producer pc, strictly increasing.
     uses: Vec<Vec<usize>>,
     canonical_string_cmp: BTreeSet<usize>,
+    /// Each `timeframe.in_seconds` call whose string operand the module
+    /// knows when it is built, with the handles that operand can hold
+    /// besides `na` ([`known_string_handles`]).
+    timeframe_handles: BTreeMap<usize, BTreeSet<u32>>,
 }
 
 impl FlowFacts {
@@ -1653,7 +1744,34 @@ impl FlowFacts {
         );
         let cap = analysis.blocks.len() + code.len() + program.series_slots.len() + 4;
         kernel::flow_fixpoint(&input, &mut state, cap).map_err(flow_error)?;
+        let mut timeframe_handles = BTreeMap::new();
+        for (pc, instr) in code.iter().enumerate() {
+            let in_seconds = matches!(
+                instr,
+                CsilInstr::CallPure {
+                    func: PureFunc::TimeframeInSeconds,
+                    argc: 1,
+                }
+            ) && analysis.operand_tys[pc] == [VTy::Str];
+            if !in_seconds {
+                continue;
+            }
+            let Some(operands) = operands_at(&input, &state, pc).map_err(flow_error)? else {
+                continue;
+            };
+            let Ok([operand]) = <[ValueFact; 1]>::try_from(operands) else {
+                continue;
+            };
+            let mut handles = BTreeSet::new();
+            let known =
+                known_string_handles(operand, code, &input, &state, projection, &mut handles)
+                    .map_err(flow_error)?;
+            if known {
+                timeframe_handles.insert(pc, handles);
+            }
+        }
         Ok(Self {
+            timeframe_handles,
             uses: state.uses,
             canonical_string_cmp: state
                 .cmp_ok
@@ -1663,6 +1781,101 @@ impl FlowFacts {
                 .collect(),
         })
     }
+}
+
+/// The operands `pc` pops on the converged flow `state`, found by replaying
+/// its block from the block's entry. `None` when no path enters the block.
+fn operands_at(
+    input: &FlowInput,
+    state: &FlowState,
+    pc: usize,
+) -> Result<Option<Vec<ValueFact>>, FlowError> {
+    let Some(block) = input
+        .blocks
+        .iter()
+        .position(|block| block.start <= pc && pc < block.end)
+    else {
+        return Ok(None);
+    };
+    if !state.entry_set[block] {
+        return Ok(None);
+    }
+    // The converged slot facts, and uses and comparison flags that the
+    // replay writes and nothing reads.
+    let mut replay = FlowState {
+        entry: Vec::new(),
+        entry_set: Vec::new(),
+        slots: state.slots.clone(),
+        uses: vec![Vec::new(); input.ops.len()],
+        cmp_ok: vec![false; input.ops.len()],
+    };
+    let mut stack = state.entry[block].clone();
+    for at in input.blocks[block].start..pc {
+        kernel::step_instr(input, &mut replay, &mut stack, at)?;
+    }
+    let pops = input.pops[pc];
+    if stack.len() < pops {
+        return Err(FlowError::StackUnderflow(pc));
+    }
+    Ok(Some(stack.split_off(stack.len() - pops)))
+}
+
+/// Adds to `handles` the canonical handles the string `fact` can hold
+/// besides `na`, and says whether every one of its producers is a string the
+/// module knows when it is built: a literal, `na`, held text, a finite string
+/// input's options, or a `Select` of two such strings. The walk keeps its own
+/// list of facts still to look at, so a long chain of choices through slots
+/// cannot exhaust the stack, and follows each `Select` once, so a choice that
+/// feeds itself through a slot ends.
+fn known_string_handles(
+    fact: ValueFact,
+    code: &[CsilInstr],
+    input: &FlowInput,
+    state: &FlowState,
+    projection: &StandaloneWasmProjection,
+    handles: &mut BTreeSet<u32>,
+) -> Result<bool, FlowError> {
+    let mut pending = vec![fact];
+    let mut selects = BTreeSet::new();
+    while let Some(fact) = pending.pop() {
+        if !fact.canonical_string {
+            return Ok(false);
+        }
+        for producer in fact.producers {
+            match &code[producer] {
+                CsilInstr::PushStr(handle) => {
+                    handles.insert(*handle);
+                }
+                CsilInstr::PushNa => {}
+                // In the order the read is lowered: a held input pushes its
+                // held handle whatever else it declares.
+                CsilInstr::ReadInput { input: id } => {
+                    if let Some(&held) = projection.held_strings.get(id) {
+                        handles.insert(held);
+                    } else if let Some(options) = projection.string_inputs.get(id) {
+                        handles.extend(options.handles.iter().copied());
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                CsilInstr::Select => {
+                    if !selects.insert(producer) {
+                        continue;
+                    }
+                    let Some(operands) = operands_at(input, state, producer)? else {
+                        return Ok(false);
+                    };
+                    let Ok([_, then, otherwise]) = <[ValueFact; 3]>::try_from(operands) else {
+                        return Ok(false);
+                    };
+                    pending.push(then);
+                    pending.push(otherwise);
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The kernel's input tables, and the per-slot canonical and per-pc
@@ -2038,7 +2251,10 @@ mod security_spec_tests {
 
 #[cfg(test)]
 mod held_text_tests {
-    use super::{servable_timeframe_seconds, StandaloneWasmProjection, UNSERVABLE_TIMEFRAME};
+    use super::{
+        servable_timeframe_seconds, string_timeframe_seconds, StandaloneWasmProjection,
+        UNSERVABLE_TIMEFRAME,
+    };
     use std::collections::BTreeMap;
 
     /// The module's reading of a timeframe string against the interpreter's,
@@ -2112,6 +2328,94 @@ mod held_text_tests {
         // substitutes the chart timeframe first.
         assert_eq!(servable_timeframe_seconds(""), 0);
         assert_eq!(pinewasm_vm::timeframe_in_seconds(""), 86_400);
+    }
+
+    #[test]
+    fn string_timeframe_seconds_agrees_with_the_interpreter() {
+        // Every unit and case, padding the interpreter trims (Unicode
+        // whitespace included), signs, zero, numerals that do not parse or
+        // overflow, counts that saturate, a non-ASCII last byte, and text
+        // that trims to nothing.
+        let timeframes = [
+            "",
+            " ",
+            "\t\n",
+            "\u{3000}",
+            "1",
+            "60",
+            "240",
+            " 240 ",
+            "\u{3000}60\u{3000}",
+            "1S",
+            "30s",
+            "D",
+            "1D",
+            "3d",
+            "W",
+            "1W",
+            "2w",
+            "M",
+            "1M",
+            "12M",
+            "3m",
+            "1H",
+            "4h",
+            "Q",
+            "1Y",
+            "X",
+            "+5",
+            "-5",
+            "+2D",
+            "-2W",
+            "0",
+            "0D",
+            "0S",
+            "-0",
+            "1x5",
+            "1 0",
+            "5é",
+            "é",
+            "S1",
+            "99999999999999999999",
+            "9223372036854775807",
+            "9223372036854775807W",
+            "9223372036854775807M",
+            "106751991167300D",
+            "153722867280912931",
+        ];
+        for timeframe in timeframes {
+            assert_eq!(
+                string_timeframe_seconds(timeframe),
+                pinewasm_vm::timeframe_in_seconds(timeframe),
+                "{timeframe:?}"
+            );
+        }
+        // And a fixed sweep of short strings over the characters the
+        // parsers tell apart, so the two cannot drift on a case the list
+        // above misses.
+        let alphabet = [
+            "0", "1", "7", "9", "+", "-", " ", "\t", "\u{3000}", "S", "s", "D", "d", "W", "w", "M",
+            "m", "H", "x", "é", ".",
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..20_000 {
+            let mut timeframe = String::new();
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let length = state % 7;
+            for _ in 0..length {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                timeframe.push_str(alphabet[(state % alphabet.len() as u64) as usize]);
+            }
+            assert_eq!(
+                string_timeframe_seconds(&timeframe),
+                pinewasm_vm::timeframe_in_seconds(&timeframe),
+                "{timeframe:?}"
+            );
+        }
     }
 
     #[test]
