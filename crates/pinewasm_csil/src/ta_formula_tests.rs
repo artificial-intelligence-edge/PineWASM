@@ -259,6 +259,60 @@ fn runtime_abi_admission() {
 }
 
 #[test]
+fn clamped_lengths_require_the_extended_runtime_abi() {
+    let mut p = compile("plot(ta.highest(high, math.min(n, b)))");
+    assert_eq!(
+        p.header.runtime_abi_version,
+        crate::TA_LENGTH_CALL_ABI_VERSION
+    );
+    validate(&p).unwrap();
+    p.header.runtime_abi_version = crate::TA_INPUT_FORMULA_ABI_VERSION;
+    assert!(rejected(&p).contains("requires runtime ABI 4"));
+}
+
+#[test]
+fn call_validated_lengths_reject_invalid_serialized_bindings() {
+    let base = compile("plot(ta.wma(close, b))");
+    assert!(base.ta_input_bindings[0].validate_on_call);
+    for abi in 0..crate::TA_LENGTH_CALL_ABI_VERSION {
+        let mut p = base.clone();
+        p.header.runtime_abi_version = abi;
+        assert!(rejected(&p).contains("requires runtime ABI 4"));
+    }
+    let mut absent = base.clone();
+    absent.ta_input_bindings[0].input = u32::MAX;
+    assert!(rejected(&absent).contains("input kind"));
+
+    for body in ["plot(ta.sma(close, n))", "plot(ta.rsi(close, n))"] {
+        let mut p = compile(body);
+        p.ta_input_bindings[0].validate_on_call = true;
+        p.header.runtime_abi_version = crate::TA_LENGTH_CALL_ABI_VERSION;
+        assert!(rejected(&p).contains("requires an eligible chart length"));
+    }
+    let mut formula = compile("plot(ta.wma(close, n + 1))");
+    formula.ta_input_bindings[0].validate_on_call = true;
+    formula.header.runtime_abi_version = crate::TA_LENGTH_CALL_ABI_VERSION;
+    assert!(rejected(&formula).contains("target needs exactly one binding"));
+}
+
+#[test]
+fn request_lengths_cannot_inherit_a_chart_initialization_placeholder() {
+    let mut p =
+        compile("x = ta.wma(close, b)\nplot(x)\nplot(request.security(syminfo.tickerid, '1D', x))");
+    assert_eq!(p.ta_input_bindings.len(), 1);
+    let binding = p.ta_input_bindings[0];
+    validate(&p).unwrap();
+    p.inputs[binding.input as usize].defval = InputValue::Int(0);
+    p.ta_input_bindings[0].validate_on_call = true;
+    p.header.runtime_abi_version = crate::TA_LENGTH_CALL_ABI_VERSION;
+    let TaInputTarget::State { state, param } = binding.target else {
+        panic!("WMA state target");
+    };
+    p.ta_states[state as usize].params[param as usize] = 1;
+    assert!(rejected(&p).contains("requires an eligible chart length"));
+}
+
+#[test]
 fn validator_rejects_malformed_formulas() {
     let base = compile("plot(ta.sma(close, n + b))");
     assert_eq!(

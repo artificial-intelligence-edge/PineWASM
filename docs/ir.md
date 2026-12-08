@@ -701,7 +701,7 @@ An `CsilProgram` contains:
 - `ta_input_formulas` — optional calculated integer TA parameters. Each
   entry carries a target, as above, and `ops`: a postfix formula of at most
   32 operations over int inputs (`Input(i)`, `Const(c)` with
-  `|c| <= 2^53 - 1`, `Neg`, `Add`, `Sub`, `Mul`, `Rem`), such as
+  `|c| <= 2^53 - 1`, `Neg`, `Add`, `Sub`, `Mul`, `Rem`, `Min`, `Max`), such as
   `[Input(0), Const(2), Mul]` for `n * 2`. The same target also has exactly
   one `ta_input_bindings` entry, not negated, whose input is the formula's
   first input. At run start the formula is evaluated over the selected int
@@ -713,8 +713,10 @@ An `CsilProgram` contains:
   target to have a `CALL_TA` or same-feed request user. A binding's `input`
   names only the first input a formula reads: a host that reports which
   inputs a program depends on must read the formula table too. Programs with
-  formulas (or with an inline `HtfExpr::TaFormula`) require runtime ABI 3;
-  programs without them serialize as before.
+  arithmetic formulas, including an inline `HtfExpr::TaFormula`, require runtime ABI 3.
+  Integer minimum and maximum operations require ABI 4. This ABI also supports
+  `validate_on_call` on direct chart moving-average length bindings. That flag
+  delays an invalid-length error until execution reaches the call.
 - `ta_states` — engine-backed stateful call-site declarations
   (`TaStateDecl { func, params }`), indexed by the state id that
   `CALL_TA { state }` carries; rendered as `TA_STATE i func [params]` in

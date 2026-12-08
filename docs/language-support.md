@@ -2069,13 +2069,21 @@ Shared rules:
   like any other `simple int` expression, is evaluated when the call runs
   (`EMA_SIMPLE_DYNAMIC`), so it follows the selected inputs. The interpreter
   and standalone WebAssembly modules run that route natively; a chart-tier
-  WebAssembly module uses the hosted VM. A length that the defaults put out
-  of range is `E0219`, as it is for a direct input with that default. In
+  WebAssembly module uses the hosted VM. A direct integer input used as the
+  length of a chart `ta.ema`, `ta.wma`, `ta.hma`, or `ta.rma` call is
+  checked when execution reaches the call. A zero-default
+  input can therefore disable a guarded moving average. Executing the call
+  with an invalid length raises `InvalidTaLength`. In
   every other function a length calculated from int inputs with `+`, `-`,
   `*`, `%`, a sign, parentheses, an alias or a helper or library parameter
   (`ta.sma(close, n + 1)`, `ta.rsi(close, n * 2)`,
   `ta.highest(high, n + 2)`, `math.sum(close, a + b)`) follows the selected
-  inputs too: the program carries the calculation, and each run evaluates it
+  inputs too. Integer `math.min` and `math.max` can participate in these
+  formulas. For example, `ta.lowest(low, math.max(nz(n, 0), 1))[1]`
+  uses the selected input in both the interpreter and standalone strategy.
+  `nz` preserves a known nonmissing integer input when its replacement
+  is also a total integer expression.
+  The program carries the calculation, and each run evaluates it
   with checked integer arithmetic. A selection that overflows, divides by
   zero or puts the length out of range rejects the run. The same holds
   inside `request.security()` on the chart's own symbol. A few places still

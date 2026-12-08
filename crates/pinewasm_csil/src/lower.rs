@@ -821,51 +821,20 @@ fn finish_ta_input_tables(program: &mut CsilProgram) {
     program.header.runtime_abi_version = required_runtime_abi(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 3 for a calculated TA
+/// The lowest runtime ABI an assembled program needs: 4 for Min/Max formulas or call-validated lengths, 3 for a calculated TA
 /// parameter (a formula row or a secondary-context `TaFormula`), 2 for an
 /// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
 /// includes everything the lower ones allow.
 pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
-    fn has_inline_formula(expr: &pinewasm_hir::HtfExpr) -> bool {
-        use pinewasm_hir::HtfExpr;
-        match expr {
-            HtfExpr::TaFormula { .. } => true,
-            HtfExpr::TaInput { source, .. }
-            | HtfExpr::Ta { source, .. }
-            | HtfExpr::History { source, .. }
-            | HtfExpr::HistoryInput { source, .. }
-            | HtfExpr::HistoryRealtime { source, .. }
-            | HtfExpr::Neg(source)
-            | HtfExpr::BoolResult(source) => has_inline_formula(source),
-            HtfExpr::Binary { lhs, rhs, .. } => has_inline_formula(lhs) || has_inline_formula(rhs),
-            HtfExpr::EnumSelect {
-                when_equal,
-                otherwise,
-                ..
-            } => {
-                has_inline_formula(when_equal)
-                    || otherwise
-                        .as_ref()
-                        .is_some_and(|otherwise| has_inline_formula(otherwise))
-            }
-            HtfExpr::Const(_)
-            | HtfExpr::Source(_)
-            | HtfExpr::InputSource { .. }
-            | HtfExpr::BarstateIslast
-            | HtfExpr::BarstateIsRealtime => false,
-        }
-    }
     let code = || {
         program
             .functions
             .iter()
             .flat_map(|function| function.code.iter())
     };
-    let inline_formula = code().any(|instr| {
-        matches!(instr, CsilInstr::ReadSecurityExpr { expr, .. } if has_inline_formula(expr))
-    });
-    if !program.ta_input_formulas.is_empty() || inline_formula {
-        crate::TA_INPUT_FORMULA_ABI_VERSION
+    let inline = crate::ta_inputs::secondary_formulas(program);
+    if let Some(abi) = crate::ta_inputs::extended_ta_abi(program, &inline) {
+        abi
     } else if code().any(|instr| {
         matches!(
             instr,

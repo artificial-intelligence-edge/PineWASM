@@ -718,6 +718,10 @@ pub fn rendering_contract() -> serde_json::Value {
                     "taInputFormulas",
                     json(pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION),
                 ),
+                (
+                    "taLengthCalls",
+                    json(pinewasm_csil::TA_LENGTH_CALL_ABI_VERSION),
+                ),
             ]),
         ),
         (
@@ -1261,7 +1265,9 @@ mod tests {
         );
         assert_eq!(
             fields("TaInputBinding"),
-            ["input", "negated", "target"].into_iter().collect()
+            ["input", "negated", "validate_on_call", "target"]
+                .into_iter()
+                .collect()
         );
         assert_eq!(
             fields("TaInputFormula"),
@@ -1291,7 +1297,8 @@ mod tests {
                 "default": pinewasm_csil::RUNTIME_ABI_VERSION,
                 "taInputBindings": pinewasm_csil::TA_INPUT_ABI_VERSION,
                 "distanceScans": pinewasm_csil::INDEXED_SCAN_ABI_VERSION,
-                "taInputFormulas": pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION
+                "taInputFormulas": pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION,
+                "taLengthCalls": pinewasm_csil::TA_LENGTH_CALL_ABI_VERSION
             })
         );
         assert_eq!(
@@ -1344,7 +1351,7 @@ mod tests {
         }
 
         let input_backed_ta = crate::compile(
-            "indicator(\"input-backed TA ABI\")\nlength = input.int(10)\nplot(ta.ema(close, length))",
+            "indicator(\"input-backed TA ABI\")\nlength = input.int(10)\nplot(ta.highest(close, length))",
             crate::CompileOptions::default(),
         );
         assert!(input_backed_ta.success, "{:?}", input_backed_ta.diagnostics);

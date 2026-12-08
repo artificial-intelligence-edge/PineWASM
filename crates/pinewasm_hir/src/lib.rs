@@ -3008,6 +3008,8 @@ impl HtfExpr {
                             TaFormulaOp::Sub => write!(out, "s"),
                             TaFormulaOp::Mul => write!(out, "m"),
                             TaFormulaOp::Rem => write!(out, "r"),
+                            TaFormulaOp::Min => write!(out, "min"),
+                            TaFormulaOp::Max => write!(out, "max"),
                         };
                     }
                     out.push('(');

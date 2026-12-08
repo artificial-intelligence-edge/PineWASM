@@ -1027,6 +1027,9 @@ pub struct TaInputBinding {
     pub input: u32,
     /// Whether to negate the resolved numeric value before checking its rule.
     pub negated: bool,
+    /// An invalid selection fails only if the bound chart TA call executes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub validate_on_call: bool,
     /// Instruction slot or state parameter specialized for the fresh run.
     pub target: TaInputTarget,
 }
@@ -1088,6 +1091,10 @@ pub enum TaFormulaOp {
     Mul,
     /// Pop `rhs`, pop `lhs`, push the truncating remainder `lhs % rhs`.
     Rem,
+    /// Pop two integers and push their signed minimum.
+    Min,
+    /// Pop two integers and push their signed maximum.
+    Max,
 }
 
 /// An integer TA parameter calculated from one or more integer inputs
@@ -1143,7 +1150,12 @@ pub fn eval_ta_formula(
                     None => return None,
                 };
             }
-            TaFormulaOp::Add | TaFormulaOp::Sub | TaFormulaOp::Mul | TaFormulaOp::Rem => {
+            TaFormulaOp::Add
+            | TaFormulaOp::Sub
+            | TaFormulaOp::Mul
+            | TaFormulaOp::Rem
+            | TaFormulaOp::Min
+            | TaFormulaOp::Max => {
                 if depth < 2 {
                     return None;
                 }
@@ -1153,6 +1165,8 @@ pub fn eval_ta_formula(
                     TaFormulaOp::Add => lhs.checked_add(rhs),
                     TaFormulaOp::Sub => lhs.checked_sub(rhs),
                     TaFormulaOp::Mul => lhs.checked_mul(rhs),
+                    TaFormulaOp::Min => Some(lhs.min(rhs)),
+                    TaFormulaOp::Max => Some(lhs.max(rhs)),
                     // Guard MIN % -1 explicitly, as the interpreter's integer
                     // operations do: the Aeneas std model of signed
                     // `checked_rem` returns `Some(0)` there, so a proof over
@@ -1221,7 +1235,12 @@ pub fn ta_formula_shape_error(ops: &[TaFormulaOp]) -> Option<&'static str> {
                     return Some("negates an empty stack");
                 }
             }
-            TaFormulaOp::Add | TaFormulaOp::Sub | TaFormulaOp::Mul | TaFormulaOp::Rem => {
+            TaFormulaOp::Add
+            | TaFormulaOp::Sub
+            | TaFormulaOp::Mul
+            | TaFormulaOp::Rem
+            | TaFormulaOp::Min
+            | TaFormulaOp::Max => {
                 if depth < 2 {
                     return Some("has a binary operation without two operands");
                 }

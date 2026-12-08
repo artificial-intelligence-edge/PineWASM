@@ -933,6 +933,59 @@ fn a_float_input_in_int_arithmetic_is_not_frozen() {
     assert!(codes(&rejected).contains(&"E0219".to_string()));
 }
 
+/// Both extrema follow a normalized length even through an alias. The
+/// previous-bar read must retain its warm-up NA and the selected window.
+#[test]
+fn normalized_extrema_match_literal_windows_across_selections() {
+    let source = r#"//@version=6
+indicator("normalized extrema")
+n = input.int(20, minval=0)
+int len = math.max(nz(replacement = -1, source = n), 1)
+plot(ta.lowest(low, len)[1])
+plot(ta.highest(high, math.min(len, 10, 15)))
+"#;
+    assert_eq!(program(source).ta_input_formulas.len(), 2);
+    for selection in [0_i64, 3, 20] {
+        let length = selection.max(1);
+        let reference = script(
+            "",
+            &format!(
+                "plot(ta.lowest(low, {length})[1])\nplot(ta.highest(high, {}))",
+                length.min(10),
+            ),
+        );
+        let actual = run(source, &[(0, selection)]);
+        assert_eq!(warnings(&actual, "W0010"), 0);
+        assert_eq!(plots(&actual), plots(&run(&reference, &[])));
+    }
+}
+
+#[test]
+fn normalized_extremum_in_a_library_export_follows_its_caller_input() {
+    let libraries = [(
+        "me/Norm/1".into(),
+        "//@version=6\nlibrary(\"Norm\")\nexport f(float src, simple int len) =>\n    length = math.max(nz(len, 0), 1)\n    ta.highest(src, length)\n".into(),
+    )];
+    let source = "//@version=6\nindicator(\"Library extremum\")\nimport me/Norm/1 as L\nn = input.int(20, minval=0)\nplot(L.f(high, n))\n";
+    assert_eq!(program_with(source, &libraries).ta_input_formulas.len(), 1);
+    for selection in [0_i64, 3, 20] {
+        let reference = script("", &format!("plot(ta.highest(high, {}))", selection.max(1)));
+        assert_eq!(
+            plots(&run_with(source, &libraries, &[(0, selection)])),
+            plots(&run(&reference, &[]))
+        );
+    }
+}
+
+#[test]
+fn nz_with_a_series_source_preserves_missing_values_and_reads_its_replacement() {
+    let source = script("", "plot(ta.highest(high, nz(n[1], 3)))");
+    assert!(program(&source).ta_input_formulas.is_empty());
+    let result = run(&source, &[(0, 4)]);
+    let expected = script("", "plot(ta.highest(high, bar_index == 0 ? 3 : 4))");
+    assert_eq!(plots(&result), plots(&run(&expected, &[])));
+}
+
 /// Lengths that no formula can express keep their existing route: a run-time
 /// length where the function has one. Where it has none, a calculation that
 /// folds at compile time keeps the value the input defaults give (`W0010`),
@@ -942,9 +995,7 @@ fn calculated_lengths_that_do_not_fold_keep_their_existing_route() {
     for (length, rsi_codes) in [
         ("n / 2", ["W0010"]),
         ("int(n / 2)", ["W0010"]),
-        ("math.max(n, 3)", ["W0010"]),
         ("n > 5 ? n : 5", ["E0219"]),
-        ("nz(n)", ["E0219"]),
     ] {
         let source = script("", &format!("plot(ta.sma(close, {length}))"));
         let result = compiled(&source);

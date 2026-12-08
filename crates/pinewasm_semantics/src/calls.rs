@@ -1516,12 +1516,19 @@ impl<'r> Analyzer<'r> {
                 let value = self.symbols[id.0 as usize].const_int?;
                 Some((value, self.ints_from_input_defaults.contains(&id)))
             }
+            ast::Expr::Call { .. } => {
+                let mut ops = Vec::new();
+                self.push_int_formula(expr, &mut ops)?;
+                let value = self.formula_at_defaults(&ops)?;
+                Some((value, pinewasm_hir::ta_formula_first_input(&ops).is_some()))
+            }
             _ => None,
         }
     }
 
     /// The integer formula over inputs that [`Self::ast_known_int`] folds at
-    /// the input defaults, arm by arm: groups, signs, `+ - * %`, int
+    /// the input defaults: groups, signs, `+ - * %`, integer min/max,
+    /// `nz` of definitely present integers, int
     /// literals, symbols with a known value that does not come from an input
     /// default, direct int inputs and stamped formula aliases. `None` when
     /// the expression has any other form, reads no input, has more than
@@ -1577,6 +1584,10 @@ impl<'r> Analyzer<'r> {
             ast::Expr::Int { value, .. } => push_const(ops, *value)?,
             ast::Expr::Ident(ident) => {
                 let id = self.lookup_variable(&ident.name)?;
+                let symbol = &self.symbols[id.0 as usize];
+                if symbol.ty != Type::Int || symbol.qualifier > Qualifier::Simple {
+                    return None;
+                }
                 if let Some(&(input, negated)) = self.ta_int_inputs.get(&id) {
                     ops.push(TaFormulaOp::Input(input));
                     if negated {
@@ -1588,12 +1599,99 @@ impl<'r> Analyzer<'r> {
                     // Calculated from an input with no recorded formula.
                     return None;
                 } else {
-                    push_const(ops, self.symbols[id.0 as usize].const_int?)?;
+                    push_const(ops, symbol.const_int?)?;
                 }
+            }
+            ast::Expr::Call {
+                callee,
+                args,
+                type_args,
+                ..
+            } if type_args.is_empty() => {
+                self.push_int_call_formula(&callee.name, args, ops)?;
             }
             _ => return None,
         }
         (ops.len() <= pinewasm_hir::TA_FORMULA_MAX_OPS).then_some(())
+    }
+
+    fn push_int_call_formula(
+        &self,
+        name: &str,
+        args: &[ast::CallArg],
+        ops: &mut Vec<pinewasm_hir::TaFormulaOp>,
+    ) -> Option<()> {
+        use pinewasm_hir::TaFormulaOp;
+
+        let signature = self.registry.lookup_function(name)?;
+        let BuiltinFunctionKind::Pure(
+            pure @ (PureFunc::MathMin | PureFunc::MathMax | PureFunc::Nz),
+        ) = signature.kind
+        else {
+            return None;
+        };
+        if pure != PureFunc::Nz
+            && (self.lookup_variable("math").is_some() || self.resolve_alias("math").is_some())
+        {
+            return None;
+        }
+        let required = signature
+            .params
+            .iter()
+            .filter(|param| param.required)
+            .count();
+        let max = signature.variadic_max.unwrap_or(signature.params.len());
+        if !(required..=max).contains(&args.len()) {
+            return None;
+        }
+        let names: Vec<_> = signature.params.iter().map(|param| param.name).collect();
+        let shapes = binder::arg_shapes(&names, args);
+        let bound = binder::bind(names.len(), &shapes, &[]).ok()?;
+        let mut ordered = bound.iter().filter_map(|choice| match *choice {
+            binder::Choice::Arg(index) => Some(&args[index].value),
+            // No parameter of these functions has an interior gap default.
+            binder::Choice::Default(_) => None,
+        });
+        let source_start = ops.len();
+        self.push_int_formula(ordered.next()?, ops)?;
+        if pure == PureFunc::Nz {
+            // An integer input is always present. Erase nz only when both
+            // operands are total; retaining the original call otherwise
+            // preserves missing-value handling and replacement side effects.
+            let total = |ops: &[TaFormulaOp]| {
+                ops.iter().all(|op| {
+                    matches!(
+                        op,
+                        TaFormulaOp::Input(_)
+                            | TaFormulaOp::Const(_)
+                            | TaFormulaOp::Min
+                            | TaFormulaOp::Max
+                    )
+                }) || pinewasm_hir::eval_ta_formula(ops, |_| None).is_some()
+            };
+            if !total(&ops[source_start..]) {
+                return None;
+            }
+            if let Some(replacement) = ordered.next() {
+                let end = ops.len();
+                self.push_int_formula(replacement, ops)?;
+                if !total(&ops[end..]) {
+                    return None;
+                }
+                ops.truncate(end);
+            }
+        } else {
+            let op = if pure == PureFunc::MathMin {
+                TaFormulaOp::Min
+            } else {
+                TaFormulaOp::Max
+            };
+            for arg in ordered {
+                self.push_int_formula(arg, ops)?;
+                ops.push(op);
+            }
+        }
+        Some(())
     }
 
     /// The formula of a value folded from input defaults, checked against
@@ -1604,18 +1702,20 @@ impl<'r> Analyzer<'r> {
         value: i64,
     ) -> Option<Vec<pinewasm_hir::TaFormulaOp>> {
         let ops = self.ast_int_formula(expr)?;
-        let at_defaults = pinewasm_hir::eval_ta_formula(&ops, |input| {
-            match self.inputs.get(input as usize)?.defval {
-                InputValue::Int(value) => Some(value),
-                _ => None,
-            }
-        });
+        let at_defaults = self.formula_at_defaults(&ops);
         let () = debug_assert_eq!(
             at_defaults,
             Some(value),
             "a TA formula must agree with the compile-time fold at the input defaults"
         );
         (at_defaults == Some(value)).then_some(ops)
+    }
+
+    fn formula_at_defaults(&self, ops: &[pinewasm_hir::TaFormulaOp]) -> Option<i64> {
+        pinewasm_hir::eval_ta_formula(ops, |input| match self.inputs.get(input as usize)?.defval {
+            InputValue::Int(value) => Some(value),
+            _ => None,
+        })
     }
 
     /// Whether `expr` has a shape whose number may be folded at compile time

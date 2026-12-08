@@ -388,6 +388,11 @@ fn a_requested_calculated_length_follows_the_input_like_the_chart() {
         ("ta.sma(close, n * 2 + m)", "ta.sma(close, 3)", |n, m| {
             n * 2 + m
         }),
+        (
+            "ta.sma(close, math.min(math.max(n, m), 10))",
+            "ta.sma(close, 3)",
+            |n, m| n.max(m).min(10),
+        ),
         ("close + ta.change(close, n * m)", "close", |n, m| n * m),
     ] {
         let source = requested_formula(request, fast);
@@ -409,7 +414,8 @@ fn a_requested_calculated_length_follows_the_input_like_the_chart() {
                 &request
                     .replace("n + 1", &literal)
                     .replace("n * 2 + m", &literal)
-                    .replace("n * m", &literal),
+                    .replace("n * m", &literal)
+                    .replace("math.min(math.max(n, m), 10)", &literal),
                 &fast.replace("n + 1", &literal),
             );
             assert_eq!(

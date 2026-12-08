@@ -752,6 +752,7 @@ fn ta_input_resolution_matches_baseline() {
                     let binding = TaInputBinding {
                         input,
                         negated,
+                        validate_on_call: false,
                         target: *target,
                     };
                     assert_eq!(

@@ -100,6 +100,8 @@ pub const INDEXED_SCAN_ABI_VERSION: u32 = 2;
 /// 1 and 2 allow. Readers without it reject such programs instead of running
 /// the defaults.
 pub const TA_INPUT_FORMULA_ABI_VERSION: u32 = 3;
+/// Input lengths validated at the call site and integer min/max formulas require this ABI.
+pub const TA_LENGTH_CALL_ABI_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {

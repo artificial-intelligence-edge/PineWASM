@@ -133,10 +133,9 @@ pub mod gc_site {
     pub const COLLECT_IF_DUE: u32 = 0x7FFF_FFFD;
 }
 
-/// The `run` statuses a module returns before its first bar, so the run
-/// executed none. [`VmHost::drain_strategy`] reads them: the interpreter
-/// rejects the same requests before its first bar, with an empty outcome
-/// that has no strategy results. Equal to `pinewasm_aot`'s
+/// Run statuses that may stop the module before its first bar, leaving
+/// no strategy results. Invalid TA lengths can also fail on a reached
+/// call. Equal to `pinewasm_aot`'s
 /// `status::TA_INIT_FAILED` and `status::INVALID_TA_LENGTH`.
 pub mod pre_bar_status {
     /// The linked `ta.*` engine refused the module's declaration table.
@@ -668,13 +667,27 @@ impl VmHost {
         if let Some(why) = self.strategy_refusal() {
             return Err(why.to_string());
         }
-        // A zero `bars_executed` also follows an error on the first bar,
-        // whose pre-script broker work ran; only the status tells them apart.
-        if matches!(
-            status,
-            pre_bar_status::TA_INIT_FAILED | pre_bar_status::INVALID_TA_LENGTH
-        ) {
+        // Status 12 can also come from a reached call on bar zero, after
+        // the broker started. Reuse the prelude's binding resolution to
+        // distinguish that case from an input rejected before the first bar.
+        if status == pre_bar_status::TA_INIT_FAILED {
             return Ok(None);
+        }
+        if status == pre_bar_status::INVALID_TA_LENGTH && bars_executed == 0 {
+            use crate::ta_input_install::{ProgramInputs, Resolve};
+            let resolver = ProgramInputs {
+                program: &self.core.program,
+                inputs: &self.core.options.inputs,
+            };
+            if self
+                .core
+                .program
+                .ta_input_bindings
+                .iter()
+                .any(|binding| resolver.resolve(binding).is_none())
+            {
+                return Ok(None);
+            }
         }
         let bars = self.core.bars;
         let mut open = self.core.state.broker_open;

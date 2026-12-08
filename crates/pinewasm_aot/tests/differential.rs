@@ -13573,6 +13573,34 @@ fn a_chart_strategy_stopped_before_its_first_bar_has_no_strategy_results() {
     strategy_run_matches(&program, &data, &RunOptions::default(), "TA length 5");
 }
 
+/// A reached, invalid direct WMA window preserves the broker's bar effects,
+/// even when the call first runs on bar zero (the same completed-bar count
+/// as a prelude failure).
+#[test]
+fn chart_strategy_keeps_results_when_a_reached_ta_call_fails() {
+    let data = walk_data(12, 6);
+    for first_call in [0, 5] {
+        let source = format!(
+            "//@version=6\nstrategy(\"Reached WMA\")\nn = input.int(0)\n\
+             if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n\
+             plot(bar_index >= {first_call} ? ta.wma(close, n) : close)\n"
+        );
+        let program = compile_csil(&source);
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        assert!(expected.strategy.is_some());
+        assert_eq!(
+            expected.errors[0].kind,
+            pinewasm_vm::RuntimeErrorKind::InvalidTaLength
+        );
+        let aot = compile_program(&program).expect("native chart strategy");
+        let actual = run_aot(&aot, &program, &data, &options);
+        assert_eq!(actual.status, status::INVALID_TA_LENGTH);
+        assert_eq!(actual.err_bar, first_call);
+        assert_strategy_match(&expected, &actual, "reached invalid WMA length");
+    }
+}
+
 /// Standalone compilation has no host, so a strategy has no broker there.
 #[test]
 fn standalone_compilation_refuses_strategies() {
@@ -14298,6 +14326,13 @@ fn calculated_ta_lengths_match_native_wasm() {
                 (1, wrapped),
                 (2, wrapped.wrapping_mul(wrapped) - 10),
             ]],
+        ),
+        (
+            "math.min(math.max(a * b, 1), c)",
+            [4, 2, 12],
+            vec![vec![(0, -3)], vec![(0, 20)], vec![(2, 2)]],
+            // Clamping cannot erase an overflow in the calculated product.
+            vec![vec![(0, wrapped), (1, wrapped)]],
         ),
         (
             "(a - 30) % 7 + 8",

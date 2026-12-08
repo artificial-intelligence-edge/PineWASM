@@ -368,6 +368,8 @@ fn htf_expr_text(expr: &pinewasm_hir::HtfExpr) -> String {
                     pinewasm_hir::TaFormulaOp::Sub => "-".to_owned(),
                     pinewasm_hir::TaFormulaOp::Mul => "*".to_owned(),
                     pinewasm_hir::TaFormulaOp::Rem => "%".to_owned(),
+                    pinewasm_hir::TaFormulaOp::Min => "min".to_owned(),
+                    pinewasm_hir::TaFormulaOp::Max => "max".to_owned(),
                 })
                 .collect::<Vec<_>>()
                 .join(" ");

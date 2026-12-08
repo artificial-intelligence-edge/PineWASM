@@ -46,9 +46,9 @@ impl Emitter<Vec<ValidationError>> for PrefixContext<'_> {
             Issue::LanguageVersion => ValidationError::Header(format!(
                 "source-language version {} is not supported (expected {LANGUAGE_VERSION})", h.language_version)),
             Issue::RuntimeAbiVersion => ValidationError::Header(format!(
-                "runtime ABI version {} is not supported (expected {RUNTIME_ABI_VERSION}, {}, {}, or {})",
+                "runtime ABI version {} is not supported (expected {RUNTIME_ABI_VERSION}, {}, {}, {}, or {})",
                 h.runtime_abi_version, crate::TA_INPUT_ABI_VERSION, crate::INDEXED_SCAN_ABI_VERSION,
-                crate::TA_INPUT_FORMULA_ABI_VERSION)),
+                crate::TA_INPUT_FORMULA_ABI_VERSION, crate::TA_LENGTH_CALL_ABI_VERSION)),
             Issue::RenderingContractVersion => ValidationError::Metadata(format!(
                 "rendering contract version {} is not supported (expected 0 or {})",
                 self.program.metadata.rendering_contract_version, crate::RENDERING_CONTRACT_VERSION)),
@@ -191,10 +191,10 @@ mod tests {
         }
         if header_issues.runtime_abi_version {
             errors.push(ValidationError::Header(format!(
-                "runtime ABI version {} is not supported (expected {RUNTIME_ABI_VERSION}, {}, {}, or {})",
+                "runtime ABI version {} is not supported (expected {RUNTIME_ABI_VERSION}, {}, {}, {}, or {})",
                 h.runtime_abi_version,
                 crate::TA_INPUT_ABI_VERSION, crate::INDEXED_SCAN_ABI_VERSION,
-                crate::TA_INPUT_FORMULA_ABI_VERSION
+                crate::TA_INPUT_FORMULA_ABI_VERSION, crate::TA_LENGTH_CALL_ABI_VERSION
             )));
         }
         if program.metadata.rendering_contract_version > 1 {

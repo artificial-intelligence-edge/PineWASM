@@ -468,7 +468,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number };
 }
 
 export type DisplayKind =
@@ -745,13 +745,14 @@ export type TaInputTarget =
 export interface TaInputBinding {
   readonly input: number;
   readonly negated: boolean;
+  readonly validate_on_call?: boolean;
   readonly target: TaInputTarget;
 }
 
 /**
  * An integer TA parameter calculated from integer inputs. `ops` is postfix:
  * `{ Input: i }` pushes input `i`, `{ Const: c }` pushes `c`, `"Neg"` negates
- * the top value and `"Add"`, `"Sub"`, `"Mul"`, `"Rem"` combine the top two.
+ * the top value. `"Add"`, `"Sub"`, `"Mul"`, `"Rem"`, `"Min"`, and `"Max"` combine the top two.
  */
 export interface TaInputFormula {
   readonly target: TaInputTarget;

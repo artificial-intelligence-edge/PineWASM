@@ -3048,13 +3048,7 @@ fn emit_run(
             }
             _ => {
                 let (min, max) = program.ta_input_bounds(binding).expect("validated binding");
-                f.instruction(&I::LocalGet(locals.ti0))
-                    .instruction(&I::I64Const(min))
-                    .instruction(&I::I64LtS)
-                    .instruction(&I::LocalGet(locals.ti0))
-                    .instruction(&I::I64Const(max))
-                    .instruction(&I::I64GtS)
-                    .instruction(&I::I32Or);
+                emit_ta_integer_out_of_range(&mut f, locals.ti0, min, max);
                 if formula.is_some() {
                     f.instruction(&I::LocalGet(locals.t32c))
                         .instruction(&I::I32Eqz)
@@ -3062,13 +3056,20 @@ fn emit_run(
                 }
             }
         }
-        f.instruction(&I::If(BlockType::Empty))
-            .instruction(&I::I32Const(0))
-            .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
-            .instruction(&I::I32Store(mem_u32(header::OFF_ERR_CODE)))
-            .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
-            .instruction(&I::Return)
-            .instruction(&I::End);
+        f.instruction(&I::If(BlockType::Empty));
+        if let Some(placeholder) = program.ta_call_input_placeholder(binding) {
+            // Initialize every engine state with a legal length. A guarded call
+            // may never run; if it does, the body checks the original selection.
+            f.instruction(&I::I64Const(placeholder))
+                .instruction(&I::LocalSet(locals.ti0));
+        } else {
+            f.instruction(&I::I32Const(0))
+                .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
+                .instruction(&I::I32Store(mem_u32(header::OFF_ERR_CODE)))
+                .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
+                .instruction(&I::Return);
+        }
+        f.instruction(&I::End);
         if let pinewasm_hir::TaInputTarget::State { state, param } = binding.target {
             let offset = ta_decl_addr + state * pinewasm_ta::Decl::SIZE as u32 + 8 + param * 8;
             f.instruction(&I::I32Const(0))
@@ -4037,6 +4038,17 @@ pub(crate) struct FormulaLocals {
     pub ok: u32,
 }
 
+/// Select between two signed integer operands without converting through f64.
+fn emit_formula_extremum(f: &mut Function, lhs: u32, rhs: u32, min: bool) {
+    f.instruction(&I::LocalSet(rhs))
+        .instruction(&I::LocalTee(lhs))
+        .instruction(&I::LocalGet(rhs))
+        .instruction(&I::LocalGet(lhs))
+        .instruction(&I::LocalGet(rhs))
+        .instruction(if min { &I::I64LtS } else { &I::I64GtS })
+        .instruction(&I::Select);
+}
+
 /// Push a calculated TA parameter evaluated with the checked integer
 /// emitters, and AND each step's validity into `l.ok`. An invalid step
 /// leaves the canonical value 0, so no later step can trap, even as a
@@ -4080,6 +4092,10 @@ pub(crate) fn emit_ta_formula_checked(
                 );
                 None
             }
+            TaFormulaOp::Min | TaFormulaOp::Max => {
+                emit_formula_extremum(f, l.lhs, l.rhs, matches!(op, TaFormulaOp::Min));
+                continue;
+            }
             TaFormulaOp::Add => Some(BinaryOp::Add),
             TaFormulaOp::Sub => Some(BinaryOp::Subtract),
             TaFormulaOp::Mul => Some(BinaryOp::Multiply),
@@ -4108,13 +4124,13 @@ pub(crate) fn emit_ta_formula_checked(
     }
 }
 
-/// Push a calculated TA parameter with wrapping operations and no locals,
+/// Push a calculated TA parameter with wrapping arithmetic and two i64 scratch locals,
 /// for body sites. Valid only after the run prelude: it evaluated the same
 /// formula over the same run-constant input cells with checked arithmetic
 /// and rejected the run on any overflow, zero divisor or out-of-range
 /// result, so these operations compute the same exact value and
 /// `i64.rem_s` never sees a zero divisor.
-pub(crate) fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::TaFormulaOp]) {
+fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::TaFormulaOp], locals: &Locals) {
     use pinewasm_hir::TaFormulaOp;
     for op in ops {
         match op {
@@ -4140,6 +4156,9 @@ pub(crate) fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::Ta
             TaFormulaOp::Rem => {
                 f.instruction(&I::I64RemS);
             }
+            TaFormulaOp::Min | TaFormulaOp::Max => {
+                emit_formula_extremum(f, locals.ti1, locals.ti2, matches!(op, TaFormulaOp::Min));
+            }
         }
     }
 }
@@ -4148,13 +4167,25 @@ pub(crate) fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::Ta
 /// calculated from inputs, or its input.
 pub(crate) fn emit_ta_binding_value(
     f: &mut Function,
+    locals: &Locals,
     program: &CsilProgram,
     binding: &pinewasm_hir::TaInputBinding,
 ) {
     match program.ta_input_formula(binding.target) {
-        Some(ops) => emit_ta_formula_wrapping(f, ops),
+        Some(ops) => emit_ta_formula_wrapping(f, ops, locals),
         None => emit_ta_input_value(f, program, binding, ta_input_rule(program, binding)),
     }
+}
+
+/// Push whether the integer in `local` is outside the inclusive bounds.
+pub(crate) fn emit_ta_integer_out_of_range(f: &mut Function, local: u32, min: i64, max: i64) {
+    f.instruction(&I::LocalGet(local))
+        .instruction(&I::I64Const(min))
+        .instruction(&I::I64LtS)
+        .instruction(&I::LocalGet(local))
+        .instruction(&I::I64Const(max))
+        .instruction(&I::I64GtS)
+        .instruction(&I::I32Or);
 }
 
 /// Push a run-constant TA parameter from the host-populated input table.
