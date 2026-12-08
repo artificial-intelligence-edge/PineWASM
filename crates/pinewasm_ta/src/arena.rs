@@ -833,12 +833,12 @@ fn gt_at(slice: &[f64], a: usize, b: usize) -> bool {
     }
 }
 
-/// Rearrange `slice` so that `slice[k]` holds the cell [`sort_total`] would
+/// Rearrange `slice` so that `slice[k]` holds the cell `sort_total` would
 /// put at index `k`, in expected linear time and without allocating. Does
 /// nothing when `k` is out of bounds.
 ///
 /// A hand-written introselect rather than `slice::select_nth_unstable_by`,
-/// for the reason [`sort_total`] is a hand-written heapsort: the standard
+/// for the reason `sort_total` is a hand-written heapsort: the standard
 /// one panics with a formatted message on an out-of-range index, and a
 /// reachable panic drags `core::fmt` into the runtime blobs. Every read here
 /// is a `get` and every swap is bounds-guarded, so no panic path exists.
@@ -849,7 +849,7 @@ fn gt_at(slice: &[f64], a: usize, b: usize) -> bool {
 /// worst case at `O(n log n)`. Under `total_cmp`, cells that compare equal
 /// are bit-equal, so the selected cell is bit-identical to the sorted
 /// window's cell at `k`, including signed zeros, infinities and NaN payloads.
-pub(crate) fn select_total(slice: &mut [f64], k: usize) {
+pub fn select_total(slice: &mut [f64], k: usize) {
     let n = slice.len();
     if k >= n {
         return;
@@ -917,6 +917,45 @@ pub(crate) fn select_total(slice: &mut [f64], k: usize) {
             j -= 1;
         }
         i += 1;
+    }
+}
+
+/// Rearrange `slice` so that `slice[a]` and `slice[b]` each hold the cell
+/// `sort_total` would put at that index, bit for bit. An index at or past
+/// `slice.len()` is left alone, and nothing outside `slice` is touched, so a
+/// caller that reads such an index from a wider region reads the same cell
+/// it would have read after a full sort of `slice`.
+///
+/// For the two adjacent ranks the TA arms read (an even-length median's
+/// `mid - 1` and `mid`, linear interpolation's `floor` and `ceil`): select
+/// the lower rank; if the upper rank is the same index, it is already in
+/// place; if it is the next index, every cell above the lower rank is at
+/// least as large under `total_cmp`, so the upper cell is the minimum of the
+/// rest, swapped into place. Any wider gap selects again inside the rest.
+/// Like [`select_total`], every read is a `get` and every swap is guarded.
+pub fn select_pair_total(slice: &mut [f64], a: usize, b: usize) {
+    let (lower, upper) = if a <= b { (a, b) } else { (b, a) };
+    select_total(slice, lower);
+    if upper == lower || upper >= slice.len() {
+        return;
+    }
+    // Here lower < upper < len, so the rest is non-empty.
+    let Some(rest) = slice.get_mut(lower + 1..) else {
+        return;
+    };
+    let rank = upper - lower - 1;
+    if rank == 0 {
+        let mut min = 0usize;
+        let mut i = 1usize;
+        while i < rest.len() {
+            if gt_at(rest, min, i) {
+                min = i;
+            }
+            i += 1;
+        }
+        swap_in(rest, 0, min);
+    } else {
+        select_total(rest, rank);
     }
 }
 
@@ -1135,6 +1174,102 @@ mod tests {
                 assert!(selected[k + 1..]
                     .iter()
                     .all(|x| x.total_cmp(&selected[k]).is_ge()));
+            }
+        }
+    }
+
+    /// `select_pair_total` leaves at both indices the cells `sort_total`
+    /// puts there, bit for bit, for every pair of ranks (adjacent, equal,
+    /// reversed, far apart, at or past the length), on windows with ties,
+    /// signed zeros, infinities and NaN payloads (the VM's run-time median
+    /// window can hold na), and never touches an index past the slice.
+    #[test]
+    fn select_pair_total_matches_sorted_cells_at_both_ranks() {
+        let mut state = 0x6a09_e667_f3bc_c908u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_0000),
+            1.0,
+            -1.0,
+        ];
+        for len in [0usize, 1, 2, 3, 4, 5, 16, 17, 18, 33, 100, 257, 2000] {
+            for kind in 0..4 {
+                let window: Vec<f64> = (0..len)
+                    .map(|_| match kind {
+                        0 => (next() % 1_000_000) as f64 / 7.0,
+                        1 => (next() % 3) as f64,
+                        2 => specials[(next() % specials.len() as u64) as usize],
+                        _ => {
+                            if next() % 2 == 0 {
+                                0.0
+                            } else {
+                                -0.0
+                            }
+                        }
+                    })
+                    .collect();
+                let mut sorted = window.clone();
+                super::sort_total(&mut sorted);
+                let mut pairs: Vec<(usize, usize)> = Vec::new();
+                let picks: Vec<usize> = if len <= 18 {
+                    (0..=len + 1).collect()
+                } else {
+                    vec![
+                        0,
+                        1,
+                        len / 2 - 1,
+                        len / 2,
+                        len / 2 + 1,
+                        len - 2,
+                        len - 1,
+                        len,
+                        len + 5,
+                    ]
+                };
+                for &a in &picks {
+                    pairs.push((a, a));
+                    pairs.push((a, a + 1));
+                    pairs.push((a + 1, a));
+                    for &b in &picks {
+                        pairs.push((a, b));
+                    }
+                }
+                for (a, b) in pairs {
+                    let mut selected = window.clone();
+                    super::select_pair_total(&mut selected, a, b);
+                    for k in [a, b] {
+                        if k < len {
+                            assert_eq!(
+                                selected[k].to_bits(),
+                                sorted[k].to_bits(),
+                                "len={len} kind={kind} a={a} b={b}"
+                            );
+                        }
+                    }
+                    if a >= len && b >= len {
+                        assert!(selected
+                            .iter()
+                            .zip(&window)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()));
+                    }
+                    let mut resorted = selected.clone();
+                    super::sort_total(&mut resorted);
+                    assert!(resorted
+                        .iter()
+                        .zip(&sorted)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
             }
         }
     }

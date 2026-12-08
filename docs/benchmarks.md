@@ -294,4 +294,36 @@ Constant pushes, about 12%, may be worth fusing into their consumers. Each
 candidate needs a timed profile on a quiet host before any change, and any
 change must keep results identical.
 
+## Rank-based window functions
+
+`ta.median`, `ta.percentile_nearest_rank` and
+`ta.percentile_linear_interpolation` read one or two order statistics of
+their window on every bar. The engine selects those ranks instead of sorting
+the window ([issue #11](https://github.com/artificial-intelligence-edge/PineWASM/issues/11)).
+The interpreter's run-time-length `ta.median` does the same. A dedicated
+contributor harness times these functions and records a digest of every
+output, so a build before a change and a build after it can be compared for
+bit-identical results:
+
+```sh
+cargo run --release -p pinewasm_aot --example rank_selection_bench
+cargo run --release -p pinewasm_aot --example rank_selection_bench -- --bars 10000 --lengths 5,50
+```
+
+Each script plots one call over the synthetic feed (40,000 bars by default)
+at window lengths 5, 50 and 2,000:
+
+- the fixed-length arms (`ta.median`, and both percentile functions at
+  p = 50 and p = 90) run on the interpreter, the linked chart module and the
+  standalone module, and every route of a row must report the same digest;
+- the run-time-length `ta.median` runs on the interpreter only. The chart and
+  standalone builders must refuse it (`WindowStatisticDynamic`), and the
+  harness fails if either accepts it.
+
+A row's digest is the SHA-256 of its plot lane's bits. The chart route needs
+a compiler built with `PINEWASM_AOT_CHART_RUNTIME` (see [AOT](aot.md));
+without it that route prints the refusal. Chart and standalone run times are
+`wasmi` interpreter times. Each cell runs once, so run the harness on a quiet
+machine.
+
 [benchmark-repo]: https://github.com/artificial-intelligence-edge/pinewasm-benchmarks/tree/61a0deef9237d2934cb012c372fc366317ad774f
