@@ -25,8 +25,8 @@ use crate::analysis::{Analysis, IntMinGuard, Term, VTy};
 use crate::AotError;
 use kernel::{FlowError, FlowInput, FlowOp, InstrClass, ResultCanon};
 use pinewasm_csil::{CsilInstr, CsilProgram};
-use pinewasm_hir::{BinOp, BuiltinSeries, HtfExpr, InputKind, InputValue, PureFunc, TaFormulaOp};
-use pinewasm_ta::TaFunc;
+use pinewasm_hir::htf_shape::{check_htf_payload, htf_expr_shape, htf_source_code, HtfShapeError};
+use pinewasm_hir::{BuiltinSeries, InputKind, InputValue, PureFunc};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod kernel;
@@ -103,6 +103,9 @@ pub(crate) struct StandaloneWasmProjection {
     /// `ReadSecurity`/`ReadSecurityExpr` site → the lane it reads, and a
     /// `time(timeframe)` call's site ([`Self::time_open_site`]).
     pub security_site: BTreeMap<usize, SecuritySite>,
+    /// `ReadSecurity`/`ReadSecurityExpr` sites the module cannot serve, and
+    /// why. Each stays a host site; a refusal names the reason.
+    pub security_refusals: BTreeMap<usize, SecurityRefusal>,
     /// The served `CallPure(TimeOpen)` sites, with the length in seconds
     /// their timeframe literal names. Each drops its five operands and
     /// compares that length with the chart's (`body.rs`): a shorter
@@ -211,11 +214,6 @@ const SECURITY_SOURCE_EXPR: u8 = 9;
 /// the open time of the bucket's first bar (`runtime/src/standalone_wasm.rs`,
 /// `security_source::TIME_OPEN`).
 const SECURITY_SOURCE_TIME_OPEN: u8 = 10;
-/// Limits of the runtime evaluator's fixed state.
-const MAX_EXPR_SLOTS: u32 = 16;
-const MAX_EXPR_STACK: u32 = 32;
-/// A kind-4 payload is counted in 8-byte words in a one-byte length.
-const MAX_SECURITY_PAYLOAD: usize = 255 * 8;
 
 /// Where a request's timeframe comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,232 +427,70 @@ fn pushed_literal(
     None
 }
 
-/// The runtime's code for a plain price series, or `None` for a series the
-/// secondary context does not read.
-fn security_source_code(source: BuiltinSeries) -> Option<u8> {
-    Some(match source {
-        BuiltinSeries::Open => 0,
-        BuiltinSeries::High => 1,
-        BuiltinSeries::Low => 2,
-        BuiltinSeries::Close => 3,
-        BuiltinSeries::Volume => 4,
-        BuiltinSeries::Hl2 => 5,
-        BuiltinSeries::Hlc3 => 6,
-        BuiltinSeries::Ohlc4 => 7,
-        BuiltinSeries::Hlcc4 => 8,
-        _ => return None,
-    })
+/// Why the module cannot serve a `request.security` read itself, so the
+/// read stays a host site. Its text completes "request.security: " in a
+/// refusal message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SecurityRefusal {
+    /// The instruction is not a `request.security` read.
+    NotARequest,
+    /// It reads another symbol's feed.
+    OtherSymbol,
+    /// Its timeframe is calendar weeks. The front end carries a `W`
+    /// literal in `timeframe_expr`, with its nominal seconds.
+    CalendarWeeks,
+    /// Its timeframe is an expression over inputs (`timeframe_expr` with no
+    /// nominal seconds).
+    TimeframeExpr,
+    /// Its timeframe is a number of calendar months.
+    CalendarMonths,
+    /// [`SecurityTimeframe::of`] refused its timeframe.
+    Timeframe,
+    /// The shared shape check refused it.
+    Shape(HtfShapeError),
 }
 
-/// Encodes a compound expression as the runtime's postfix program, tracking
-/// the evaluation stack depth it needs.
-struct ExprEncoder<'a> {
-    program: &'a CsilProgram,
-    out: Vec<u8>,
-    depth: u32,
-    max_depth: u32,
-    /// Engine lanes the encoded `ta.*` nodes need (`engine_lanes`).
-    engine_lanes: u32,
-}
-
-impl ExprEncoder<'_> {
-    fn word(&mut self, op: u8, a: u8, b: u32, c: u32) -> Option<()> {
-        let b = u16::try_from(b).ok()?;
-        self.out.push(op);
-        self.out.push(a);
-        self.out.extend_from_slice(&b.to_le_bytes());
-        self.out.extend_from_slice(&c.to_le_bytes());
-        Some(())
-    }
-
-    fn pushed(&mut self) {
-        self.depth += 1;
-        self.max_depth = self.max_depth.max(self.depth);
-    }
-
-    /// `None` when the expression uses something the runtime evaluator does
-    /// not carry; the request then stays a host site.
-    fn encode(&mut self, expr: &HtfExpr) -> Option<()> {
-        match expr {
-            HtfExpr::Const(value) => {
-                // `NaN` is the evaluator's `na`; a literal NaN constant is refused here.
-                if value.is_nan() {
-                    return None;
-                }
-                self.word(0, 0, 0, 0)?;
-                self.out.extend_from_slice(&value.to_le_bytes());
-                self.pushed();
-            }
-            HtfExpr::Source(source) => {
-                self.word(1, security_source_code(*source)?, 0, 0)?;
-                self.pushed();
-            }
-            HtfExpr::InputSource { input } => {
-                // Standalone WebAssembly pins every `input.source` to its
-                // declared default.
-                let decl = self.program.inputs.get(*input as usize)?;
-                let InputValue::Source(source) = &decl.defval else {
-                    return None;
-                };
-                self.word(1, security_source_code(*source)?, 0, 0)?;
-                self.pushed();
-            }
-            HtfExpr::History {
-                history_slot,
-                offset,
-                source,
-            } => {
-                self.encode(source)?;
-                self.word(4, 0, *history_slot, *offset)?;
-            }
-            // Standalone WebAssembly evaluates history only: the realtime arm
-            // never runs.
-            HtfExpr::HistoryRealtime {
-                history_slot,
-                history_offset,
-                source,
-                ..
-            } => {
-                self.encode(source)?;
-                self.word(4, 0, *history_slot, *history_offset)?;
-            }
-            HtfExpr::Neg(inner) => {
-                self.encode(inner)?;
-                self.word(2, 0, 0, 0)?;
-            }
-            HtfExpr::Binary { op, lhs, rhs, .. } => {
-                self.encode(lhs)?;
-                self.encode(rhs)?;
-                let code = match op {
-                    BinOp::Add => 0,
-                    BinOp::Sub => 1,
-                    BinOp::Mul => 2,
-                    BinOp::Div => 3,
-                    BinOp::Rem => 4,
-                    BinOp::Lt => 5,
-                    BinOp::Le => 6,
-                    BinOp::Gt => 7,
-                    BinOp::Ge => 8,
-                    BinOp::Eq => 9,
-                    BinOp::Ne => 10,
-                    BinOp::And | BinOp::Or => 11,
-                };
-                self.word(3, code, 0, 0)?;
-                self.depth -= 1;
-            }
-            HtfExpr::Ta {
-                func,
-                ta_slot,
-                length,
-                source,
-            } => {
-                // The front end refuses a literal `ta.hma` length below 2.
-                let min = if *func == TaFunc::Hma { 2 } else { 1 };
-                if !(min..=100_000).contains(length) {
-                    return None;
-                }
-                self.encode(source)?;
-                self.word(5, ta_code(*func)?, *ta_slot, *length)?;
-                self.engine_lanes += engine_lanes(*func);
-            }
-            HtfExpr::TaInput {
-                func,
-                ta_slot,
-                input,
-                source,
-                ..
-            } => {
-                let decl = self.program.inputs.get(*input as usize)?;
-                if decl.kind != InputKind::Int {
-                    return None;
-                }
-                self.encode(source)?;
-                self.word(6, ta_code(*func)?, *ta_slot, *input)?;
-                self.engine_lanes += engine_lanes(*func);
-            }
-            // A length calculated from `input.int` values: the formula
-            // follows the header inline and the module evaluates it over the
-            // selected inputs.
-            HtfExpr::TaFormula {
-                func,
-                ta_slot,
-                ops,
-                source,
-                ..
-            } => {
-                if pinewasm_hir::ta_formula_shape_error(ops).is_some() {
-                    return None;
-                }
-                let mut formula = Vec::new();
-                for op in ops {
-                    let (code, c, constant) = match op {
-                        TaFormulaOp::Input(input) => {
-                            let decl = self.program.inputs.get(*input as usize)?;
-                            if decl.kind != InputKind::Int {
-                                return None;
-                            }
-                            (0u8, *input, None)
-                        }
-                        TaFormulaOp::Const(value) => (1, 0, Some(*value)),
-                        TaFormulaOp::Neg => (2, 0, None),
-                        TaFormulaOp::Add => (3, 0, None),
-                        TaFormulaOp::Sub => (4, 0, None),
-                        TaFormulaOp::Mul => (5, 0, None),
-                        TaFormulaOp::Rem => (6, 0, None),
-                    };
-                    formula.push(code);
-                    formula.extend_from_slice(&[0, 0, 0]);
-                    formula.extend_from_slice(&c.to_le_bytes());
-                    if let Some(value) = constant {
-                        formula.extend_from_slice(&value.to_le_bytes());
-                    }
-                }
-                let code = ta_code(*func)?;
-                self.encode(source)?;
-                self.word(7, code, *ta_slot, u32::try_from(formula.len()).ok()?)?;
-                self.out.extend_from_slice(&formula);
-                self.engine_lanes += engine_lanes(*func);
-            }
-            // A boolean result, the secondary context's `barstate.*`, and a
-            // history offset computed from inputs are not carried by the
-            // runtime evaluator: the request stays a host site.
-            HtfExpr::BoolResult(_)
-            | HtfExpr::BarstateIslast
-            | HtfExpr::BarstateIsRealtime
-            | HtfExpr::HistoryInput { .. }
-            | HtfExpr::EnumSelect { .. } => return None,
+impl SecurityRefusal {
+    fn of_feed(
+        other_symbol: bool,
+        htf_seconds: i64,
+        timeframe_expr: bool,
+        calendar_months: bool,
+    ) -> Result<(), Self> {
+        if other_symbol {
+            Err(Self::OtherSymbol)
+        } else if timeframe_expr && htf_seconds > 0 {
+            Err(Self::CalendarWeeks)
+        } else if timeframe_expr {
+            Err(Self::TimeframeExpr)
+        } else if calendar_months {
+            Err(Self::CalendarMonths)
+        } else {
+            Ok(())
         }
-        Some(())
     }
 }
 
-/// The runtime's code for a secondary-context `ta.*`. EMA, SMA and change
-/// have their own evaluators; RSI, WMA, HMA, VWMA and ATR run on the shared
-/// TA engine, whose market-data view in the runtime (`BucketLanes` in
-/// `runtime/src/standalone_wasm.rs`) serves only what those five read. Any
-/// other function leaves the request a host site.
-fn ta_code(func: TaFunc) -> Option<u8> {
-    match func {
-        TaFunc::Ema => Some(0),
-        TaFunc::Sma => Some(1),
-        TaFunc::Change => Some(2),
-        TaFunc::Rsi => Some(3),
-        TaFunc::Wma => Some(4),
-        TaFunc::Hma => Some(5),
-        TaFunc::Vwma => Some(6),
-        TaFunc::Atr => Some(7),
-        _ => None,
-    }
-}
-
-/// Lanes of TA engine cells one secondary-context `ta.*` node needs: enough
-/// for the engine's rings at any length up to the number of buckets, which
-/// is at most the number of bars. RSI and ATR keep constant-size state.
-fn engine_lanes(func: TaFunc) -> u32 {
-    match func {
-        TaFunc::Wma => 1,
-        TaFunc::Hma | TaFunc::Vwma => 2,
-        _ => 0,
+impl std::fmt::Display for SecurityRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotARequest => f.write_str("not a request.security read"),
+            Self::OtherSymbol => f.write_str("it reads another symbol"),
+            Self::CalendarWeeks => {
+                f.write_str("its timeframe is calendar weeks, which need the exchange time zone")
+            }
+            Self::TimeframeExpr => {
+                f.write_str("its timeframe is chosen by an expression rather than one input")
+            }
+            Self::CalendarMonths => {
+                f.write_str("its timeframe is calendar months, which need the exchange time zone")
+            }
+            Self::Timeframe => f.write_str(
+                "the module cannot serve its timeframe; it serves fixed lengths up to 100 years, \
+                 not calendar weeks or months",
+            ),
+            Self::Shape(error) => write!(f, "{error}"),
+        }
     }
 }
 
@@ -664,85 +500,88 @@ impl SecuritySpec {
         1 + self.ta_slots + self.history_slots + self.engine_lanes
     }
 
-    /// The spec for a `ReadSecurity`/`ReadSecurityExpr` instruction, or
-    /// `None` when the read needs something the module does not have:
-    /// another symbol's feed, a calendar month (which needs the exchange
-    /// timezone), a timeframe computed by an input expression, a timeframe
-    /// input none of whose values can be served, or an expression beyond the
-    /// runtime evaluator.
+    /// The spec for a `ReadSecurity`/`ReadSecurityExpr` instruction, or why
+    /// the module cannot serve the read: another symbol's feed, a calendar
+    /// month (which needs the exchange timezone), a timeframe computed by an
+    /// input expression, a timeframe input none of whose values can be
+    /// served, or an expression the shared shape check
+    /// ([`pinewasm_hir::htf_shape::htf_expr_shape`]) refuses.
     fn of(
         instr: &CsilInstr,
         program: &CsilProgram,
         string_inputs: &BTreeMap<u32, StringOptions>,
         held_values: &BTreeMap<u32, String>,
-    ) -> Option<Self> {
-        match instr {
+    ) -> Result<Self, SecurityRefusal> {
+        let timeframe = |htf_seconds: i64| {
+            SecurityTimeframe::of(htf_seconds, program, string_inputs, held_values)
+                .ok_or(SecurityRefusal::Timeframe)
+        };
+        let spec = match instr {
             CsilInstr::ReadSecurity {
-                selector: None,
+                selector,
                 source,
                 htf_seconds,
-                timeframe_expr: None,
-                calendar_months: None,
-                gaps_on,
-                lookahead_on,
-            } => Some(Self {
-                source: security_source_code(*source)?,
-                timeframe: SecurityTimeframe::of(
-                    *htf_seconds,
-                    program,
-                    string_inputs,
-                    held_values,
-                )?,
-                gaps_on: *gaps_on,
-                lookahead_on: *lookahead_on,
-                program: Vec::new(),
-                ta_slots: 0,
-                history_slots: 0,
-                engine_lanes: 0,
-                time_open: None,
-            }),
-            CsilInstr::ReadSecurityExpr {
-                expr,
-                htf_seconds,
-                timeframe_expr: None,
-                calendar_months: None,
+                timeframe_expr,
+                calendar_months,
                 gaps_on,
                 lookahead_on,
             } => {
-                let timeframe =
-                    SecurityTimeframe::of(*htf_seconds, program, string_inputs, held_values)?;
-                let ta_slots = expr.ta_slot_count();
-                let history_slots = expr.history_slot_count();
-                if ta_slots > MAX_EXPR_SLOTS || history_slots > MAX_EXPR_SLOTS {
-                    return None;
-                }
-                let mut encoder = ExprEncoder {
-                    program,
-                    out: Vec::new(),
-                    depth: 0,
-                    max_depth: 0,
+                SecurityRefusal::of_feed(
+                    selector.is_some(),
+                    *htf_seconds,
+                    timeframe_expr.is_some(),
+                    calendar_months.is_some(),
+                )?;
+                let source = htf_source_code(*source)
+                    .ok_or(SecurityRefusal::Shape(HtfShapeError::Series(*source)))?;
+                Self {
+                    source,
+                    timeframe: timeframe(*htf_seconds)?,
+                    gaps_on: *gaps_on,
+                    lookahead_on: *lookahead_on,
+                    program: Vec::new(),
+                    ta_slots: 0,
+                    history_slots: 0,
                     engine_lanes: 0,
-                };
-                encoder.encode(expr)?;
-                if encoder.max_depth > MAX_EXPR_STACK || encoder.engine_lanes > 2 * MAX_EXPR_SLOTS {
-                    return None;
+                    time_open: None,
                 }
-                let spec = Self {
+            }
+            CsilInstr::ReadSecurityExpr {
+                expr,
+                htf_seconds,
+                timeframe_expr,
+                calendar_months,
+                gaps_on,
+                lookahead_on,
+            } => {
+                SecurityRefusal::of_feed(
+                    false,
+                    *htf_seconds,
+                    timeframe_expr.is_some(),
+                    calendar_months.is_some(),
+                )?;
+                let timeframe = timeframe(*htf_seconds)?;
+                let shape = htf_expr_shape(expr, &program.inputs, timeframe.option_count())
+                    .map_err(SecurityRefusal::Shape)?;
+                Self {
                     source: SECURITY_SOURCE_EXPR,
                     timeframe,
                     gaps_on: *gaps_on,
                     lookahead_on: *lookahead_on,
-                    program: encoder.out,
-                    ta_slots,
-                    history_slots,
-                    engine_lanes: encoder.engine_lanes,
+                    program: shape.program,
+                    ta_slots: shape.ta_slots,
+                    history_slots: shape.history_slots,
+                    engine_lanes: shape.engine_lanes,
                     time_open: None,
-                };
-                Some(spec)
+                }
             }
-            _ => None,
-        }
-        .filter(|spec| spec.payload().len() <= MAX_SECURITY_PAYLOAD)
+            _ => return Err(SecurityRefusal::NotARequest),
+        };
+        // A plain read's payload is its header and option table; an
+        // expression's was checked with its program above.
+        check_htf_payload(spec.timeframe.option_count(), spec.program.len())
+            .map_err(SecurityRefusal::Shape)?;
+        Ok(spec)
     }
 
     /// The eight key-table cell bytes the runtime decodes. `status_cell` is
@@ -792,6 +631,15 @@ impl SecuritySpec {
 }
 
 impl SecurityTimeframe {
+    /// Options of an input-selected timeframe, each one word of the
+    /// payload; 0 for a fixed timeframe.
+    fn option_count(&self) -> usize {
+        match self {
+            Self::Fixed(_) => 0,
+            Self::Input { seconds, .. } => seconds.len(),
+        }
+    }
+
     /// The timeframe a request's `htf_seconds` operand names, or `None`
     /// when the module cannot serve any value it may take.
     fn of(
@@ -1225,8 +1073,12 @@ impl StandaloneWasmProjection {
                 None => {
                     match SecuritySpec::of(instr, program, &self.string_inputs, &self.held_values.0)
                     {
-                        Some(spec) => (spec, false),
-                        None => continue,
+                        Ok(spec) => (spec, false),
+                        Err(SecurityRefusal::NotARequest) => continue,
+                        Err(refusal) => {
+                            self.security_refusals.insert(pc, refusal);
+                            continue;
+                        }
                     }
                 }
             };
@@ -1898,8 +1750,9 @@ mod cycle_tests {
 /// back from.
 #[cfg(test)]
 mod security_spec_tests {
-    use super::{engine_lanes, SecuritySpec, SecurityTimeframe, SECURITY_SOURCE_EXPR};
+    use super::{SecuritySpec, SecurityTimeframe, SECURITY_SOURCE_EXPR};
     use pinewasm_csil::{CsilInstr, CsilProgram};
+    use pinewasm_hir::htf_shape::htf_engine_lanes as engine_lanes;
     use pinewasm_hir::HtfExpr;
     use std::collections::BTreeMap;
 
@@ -1963,7 +1816,7 @@ mod security_spec_tests {
                     _ => continue,
                 };
                 let spec = SecuritySpec::of(instr, &program, &BTreeMap::new(), &BTreeMap::new())
-                    .unwrap_or_else(|| panic!("{expression}: servable"));
+                    .unwrap_or_else(|refusal| panic!("{expression}: servable, got {refusal}"));
                 found = true;
                 if let Some(expr) = expr {
                     assert_eq!(spec.source, SECURITY_SOURCE_EXPR);
@@ -2012,6 +1865,7 @@ mod security_spec_tests {
 
     #[test]
     fn a_literal_hma_length_below_two_is_never_encoded() {
+        use pinewasm_hir::htf_shape::{htf_expr_shape, HtfShapeError};
         use pinewasm_hir::{BuiltinSeries, HtfExpr};
         use pinewasm_ta::TaFunc;
         let program = program("indicator(\"S\")\nplot(close)\n");
@@ -2022,17 +1876,17 @@ mod security_spec_tests {
             source: Box::new(HtfExpr::Source(BuiltinSeries::Close)),
         };
         let encode = |expr: &HtfExpr| {
-            let mut encoder = super::ExprEncoder {
-                program: &program,
-                out: Vec::new(),
-                depth: 0,
-                max_depth: 0,
-                engine_lanes: 0,
-            };
-            encoder.encode(expr).map(|()| encoder.engine_lanes)
+            htf_expr_shape(expr, &program.inputs, 0).map(|shape| shape.engine_lanes)
         };
-        assert_eq!(encode(&hma(1)), None);
-        assert_eq!(encode(&hma(2)), Some(2));
+        assert_eq!(
+            encode(&hma(1)),
+            Err(HtfShapeError::TaLength {
+                func: TaFunc::Hma,
+                length: 1,
+                min: 2
+            })
+        );
+        assert_eq!(encode(&hma(2)), Ok(2));
     }
 }
 

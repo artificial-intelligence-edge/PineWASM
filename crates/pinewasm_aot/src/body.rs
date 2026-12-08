@@ -3315,6 +3315,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             let (field, ty) = strategy_snap_field(source).ok_or_else(|| {
                 AotError::StrategyFeatureUnsupported {
                     feature: source.name().to_string(),
+                    reason: None,
                 }
             })?;
             let getter = self.ctx.hosts.broker_fn(match ty {
