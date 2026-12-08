@@ -1792,7 +1792,9 @@ yield `1.0`/`0.0` (the secondary context is float-typed).
 
 **Verified subset.** OHLCV/derived price reads; int/float literals; unary neg;
 binary arithmetic (`+ - * / %`) and comparison (`< <= > >= == !=`); the
-slot-based `ta.sma`/`ta.change` and engine-backed `ta.ema`/`ta.hma`/`ta.vwma`, including direct
+slot-based `ta.sma`/`ta.change` and engine-backed `ta.ema`/`ta.hma`/`ta.vwma`
+(and `ta.macd` with constant lengths in a destructured request, rewritten into
+`ta.ema` trees as described below), including direct
 `input.source` and `input.int` selections on the same feed, plus unchanged
 ordinary numeric declarations whose initializer is supported in the secondary
 context; and requested-timeframe
@@ -1834,10 +1836,28 @@ separate host selector for each component. Tests cover weekly open/close/SMA,
 input length overrides, component order, history, and missing external lanes
 (`security_tuple_function_reevaluates_each_component_in_requested_context`,
 `security_literal_tuple_preserves_component_order_and_history`,
-`security_tuple_external_components_use_distinct_host_lanes`). Tuple-returning
-TA calls, components other than float/bool, persistent helper state, effectful prefixes,
-and components outside the supported secondary-expression grammar still
-produce `E0244`.
+`security_tuple_external_components_use_distinct_host_lanes`).
+
+`ta.macd` called directly as the expression,
+`[m, s, h] = request.security(sym, tf, ta.macd(source, fast, slow, signal))`,
+is rewritten by the front end into the `ta.ema` trees that define it: the line
+`ta.ema(source, fast) - ta.ema(source, slow)`, the signal
+`ta.ema(line, signal)` and the histogram `line - ta.ema(line, signal)`, each
+its own component tree with its own state. No new runtime node is involved.
+The values equal the hand-written `ta.ema` form bit for bit in the interpreter
+and in the standalone module, warm-up `na` and `na` bars in the feed included,
+and on the chart's own timeframe they equal the chart's `ta.macd`
+(`crates/pinewasm_compiler/tests/request_ta_macd.rs`,
+`crates/pinewasm_aot/tests/request_ta_macd.rs`). Its lengths must be
+constants: an input length is `E0244`, and the message points to the
+hand-written `ta.ema` form, which accepts input lengths. Only that direct form
+is rewritten. A chart-level `ta.macd` component read through a request, a
+helper that destructures `ta.macd` (`E0244`), and a helper that returns the
+`ta.macd` tuple (`E0225`) keep their refusals.
+
+Other tuple-returning TA calls, components other than float/bool, persistent
+helper state, effectful prefixes, and components outside the supported
+secondary-expression grammar still produce `E0244`.
 
 **Assumptions.** Boundary alignment, `1M`=30d, and `lookahead_on` repaint
 carry over unchanged from the plain-series path above. Each moving average warms up
