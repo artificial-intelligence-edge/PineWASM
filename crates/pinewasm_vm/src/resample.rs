@@ -814,8 +814,8 @@ impl MarketData {
     /// - a requested feed the host supplies (`requestBars`,
     ///   `requestTimeClose`) settles its own timeframe, when the caller
     ///   reads it (`host_feeds`);
-    /// - a timeframe no longer than the chart's puts each bar in its own
-    ///   bucket, wherever buckets start.
+    /// - a timeframe no longer than the chart's is never refused. (A
+    ///   chart-relative request reads the chart's own bars and skips this.)
     ///
     /// Sub-day buckets are also refused when the exchange's clock changes
     /// during the bars: a repeated or skipped hour has no defined bucket
@@ -1217,6 +1217,15 @@ pub(crate) fn resample_aligned_security(
         }
         CalendarAlignment::Fixed => resample(data, seconds),
     }
+}
+
+/// The chart's own bars as requested bars: each chart bar is its own bucket,
+/// confirmed on that bar. This is what a chart-relative request (`""`,
+/// `timeframe.period`, or a timeframe input selecting `""`) reads, whatever
+/// the chart timeframe, the exchange clock or the session, and whatever
+/// requested lanes the host supplies.
+pub(crate) fn resample_chart_bars(data: &MarketData) -> Resampled {
+    resample_by_bucket(data, |bar| bar as i64)
 }
 
 /// Resample a compiled `request.security` timeframe. `calendar_months`

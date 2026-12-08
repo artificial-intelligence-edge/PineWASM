@@ -758,8 +758,15 @@ carries no time zone database: it reads only a fixed-offset `timezone`
 request fills it, and acted on only when a site reading it executes, as in
 the interpreter:
 
-- a lane no longer than the chart's timeframe: each bar is its own bucket,
-  whatever the session or timezone, as in the interpreter;
+- a chart-relative lane (`""`, `timeframe.period`, or a timeframe input
+  that selects `""`): each bar is its own bucket, whatever the session or
+  timezone, as in the interpreter;
+- a literal no longer than the chart's timeframe: never refused, whatever
+  the session or timezone. It still groups on its own grid, so a literal
+  equal to the chart period puts two bars that open within one slot of that
+  grid in one bucket. On a fixed-offset clock the interpreter groups it the
+  same way; under any other timezone the module groups it on UTC, where the
+  interpreter uses the exchange's clock;
 - a fixed offset, with buckets the session settles (`docs/runtime.md`'s
   table, without a `tradingDay` lane, which requests do not carry): grouped
   from local midnight, bar for bar as the interpreter groups them;
@@ -1122,13 +1129,12 @@ A request carries the chart's own bars and none of the other feeds or clocks
 the interpreter's host can supply, which leaves these documented differences
 from the interpreter:
 
-- `request.security` does not use the request's `timeframe`. For the chart's
-  own period every bar is its own bucket, where the interpreter walks
-  period-wide buckets from the first bar; the two agree wherever no two bars
-  open within one period of each other. And the interpreter's error for a
-  request below the chart timeframe cannot be raised: such a request
-  resamples into its own narrower buckets, which on regular bars reads the
-  chart bar itself.
+- A chart-relative request (`""`, `timeframe.period`, or a timeframe input
+  that selects `""`) reads the chart's own bars, each bar its own bucket, on
+  both routes. A literal timeframe groups on its own grid on both routes (see
+  "The exchange clock and session"). The interpreter's error for a request
+  below the chart timeframe cannot be raised: such a request resamples into
+  its own narrower buckets, which on regular bars reads the chart bar itself.
 - Host-supplied request clocks and feeds (`request_time_close`,
   `request_bars`) do not exist, so confirmation is never deferred past a
   bucket's last supplied bar.
@@ -1137,8 +1143,10 @@ from the interpreter:
 - Plain requests share a lane, and its one-time charge, only when they are
   written identically. The interpreter shares by resolved timeframe, so the
   same series requested once with a literal timeframe and once through an
-  input (or the chart period) that resolves to it is billed once there and
-  once per spelling here: one extra unit per bar.
+  input that selects that literal is billed once there and once per spelling
+  here: one extra unit per bar. A chart-relative request never shares with a
+  literal of the same width in the interpreter, because it reads other
+  buckets.
 - The runtime fills every request lane before the run; only the budget charge
   waits for the first read. A request that never executes, or one whose charge
   the budget then refuses, has therefore already done its resample, so the
