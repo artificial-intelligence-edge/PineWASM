@@ -755,7 +755,7 @@ export interface TaInputBinding {
  */
 export interface TaInputFormula {
   readonly target: TaInputTarget;
-  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: number } | string>;
+  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: number } | "Neg" | "Add" | "Sub" | "Mul" | "Rem">;
 }
 
 export interface StyleColorPaletteEntry {
@@ -2377,6 +2377,151 @@ mod rendering_contract_tests {
         } else {
             Err(errors.join("\n"))
         }
+    }
+
+    /// The alternatives `TaInputFormula.ops` declares, between
+    /// `ReadonlyArray<` and the closing `>;`.
+    fn ta_formula_op_alternatives(declarations: &str) -> Result<BTreeSet<String>, String> {
+        let (_, tail) = declarations
+            .split_once("export interface TaInputFormula {")
+            .ok_or("missing declaration TaInputFormula")?;
+        let body = tail.split("\n}\n").next().unwrap();
+        let line = body
+            .lines()
+            .map(str::trim)
+            .find_map(|line| line.strip_prefix("readonly ops: ReadonlyArray<"))
+            .ok_or("TaInputFormula declares no `readonly ops: ReadonlyArray<...>`")?;
+        let inner = line
+            .strip_suffix(">;")
+            .ok_or_else(|| format!("unterminated ops declaration {line:?}"))?;
+        let alternatives = union_alternatives(inner)
+            .ok_or_else(|| format!("ops is not a union of literals and objects: {inner:?}"))?;
+        Ok(alternatives.into_iter().map(str::to_string).collect())
+    }
+
+    /// The declaration of every `TaFormulaOp` as serde writes it: a data
+    /// variant `Input(u32)` is `{"Input": 0}`, declared
+    /// `{ readonly Input: number }`, and a unit variant `Neg` is the bare
+    /// string `"Neg"`, declared as that literal.
+    fn serialized_ta_formula_ops() -> BTreeSet<String> {
+        use pinewasm_compiler::TaFormulaOp;
+        // One value of each variant. The exhaustive match makes a new variant
+        // a compile error here until it is declared.
+        let samples = [
+            TaFormulaOp::Input(0),
+            TaFormulaOp::Const(0),
+            TaFormulaOp::Neg,
+            TaFormulaOp::Add,
+            TaFormulaOp::Sub,
+            TaFormulaOp::Mul,
+            TaFormulaOp::Rem,
+        ];
+        for sample in samples {
+            match sample {
+                TaFormulaOp::Input(_)
+                | TaFormulaOp::Const(_)
+                | TaFormulaOp::Neg
+                | TaFormulaOp::Add
+                | TaFormulaOp::Sub
+                | TaFormulaOp::Mul
+                | TaFormulaOp::Rem => {}
+            }
+        }
+        samples
+            .iter()
+            .map(|op| match serde_json::to_value(op).unwrap() {
+                serde_json::Value::String(name) => format!("\"{name}\""),
+                serde_json::Value::Object(map) => {
+                    assert_eq!(map.len(), 1, "{map:?}");
+                    let (tag, payload) = map.into_iter().next().unwrap();
+                    assert!(payload.is_number(), "{tag} payload {payload:?}");
+                    format!("{{ readonly {tag}: number }}")
+                }
+                other => panic!("unexpected TaFormulaOp serialization {other:?}"),
+            })
+            .collect()
+    }
+
+    fn check_ta_formula_op_declaration(declarations: &str) -> Result<(), String> {
+        let declared = ta_formula_op_alternatives(declarations)?;
+        let serialized = serialized_ta_formula_ops();
+        if declared == serialized {
+            Ok(())
+        } else {
+            Err(format!(
+                "stale TaInputFormula.ops: declared {declared:?}, serialized {serialized:?}"
+            ))
+        }
+    }
+
+    #[test]
+    fn ta_formula_op_declaration_names_every_serialized_operation() {
+        if let Err(error) = check_ta_formula_op_declaration(*CONTRACT) {
+            panic!("{error}");
+        }
+    }
+
+    /// `Const` and `Input` are declared `number`. Their payloads serialize as
+    /// JSON integers that a JavaScript number holds exactly: an input index is
+    /// a `u32`, and the validator refuses a constant beyond `2^53 - 1` in
+    /// magnitude (`TA_FORMULA_MAX_CONST`).
+    #[test]
+    fn ta_formula_op_payloads_are_exact_javascript_numbers() {
+        use pinewasm_compiler::TaFormulaOp;
+        let max = (1_i64 << 53) - 1;
+        for (op, expected) in [
+            (TaFormulaOp::Const(max), serde_json::json!({ "Const": max })),
+            (
+                TaFormulaOp::Const(-max),
+                serde_json::json!({ "Const": -max }),
+            ),
+            (
+                TaFormulaOp::Input(u32::MAX),
+                serde_json::json!({ "Input": u32::MAX }),
+            ),
+        ] {
+            let value = serde_json::to_value(op).unwrap();
+            assert_eq!(value, expected);
+            let text = serde_json::to_string(&op).unwrap();
+            let payload = value.as_object().unwrap().values().next().unwrap();
+            let exact = payload.as_i64().unwrap();
+            assert_eq!(
+                exact as f64 as i64, exact,
+                "{text} is not exact in a double"
+            );
+            assert_eq!(serde_json::from_str::<TaFormulaOp>(&text).unwrap(), op);
+        }
+    }
+
+    #[test]
+    fn ta_formula_op_declaration_check_rejects_drift() {
+        let line = "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\">;";
+        assert_eq!(CONTRACT.matches(line).count(), 1);
+        for (to, why) in [
+            ("| string>;", "a bare string"),
+            (
+                "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\">;",
+                "a dropped name",
+            ),
+            (
+                "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\" | \"Div\">;",
+                "an extra name",
+            ),
+        ] {
+            let error =
+                check_ta_formula_op_declaration(&CONTRACT.replacen(line, to, 1)).expect_err(why);
+            assert!(
+                error.contains("TaInputFormula.ops") || error.contains("ops is not a union"),
+                "{why}: {error}"
+            );
+        }
+        let renamed = CONTRACT.replacen(
+            "{ readonly Const: number }",
+            "{ readonly Constant: number }",
+            1,
+        );
+        let error = check_ta_formula_op_declaration(&renamed).unwrap_err();
+        assert!(error.contains("stale TaInputFormula.ops"), "{error}");
     }
 
     #[test]
