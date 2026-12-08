@@ -272,15 +272,48 @@ fn assert_matches_interpreter_on(
     timezone: &str,
     session: &str,
 ) -> usize {
+    assert_matches_interpreter_choosing(source, wasm, bars, timeframe, timezone, session, &[])
+}
+
+/// One option of a finite string input: the module's parameter name and
+/// option index, and the input's id and option text for the interpreter.
+struct Choice<'a> {
+    param: &'a str,
+    index: usize,
+    input: u32,
+    text: &'a str,
+}
+
+/// [`assert_matches_interpreter_on`] with each of `choices` selected.
+fn assert_matches_interpreter_choosing(
+    source: &str,
+    wasm: &[u8],
+    bars: &[Bar],
+    timeframe: &str,
+    timezone: &str,
+    session: &str,
+    choices: &[Choice],
+) -> usize {
     let mut data = market_data(bars, timeframe);
     data.syminfo.timezone = timezone.to_string();
     data.syminfo.session_hours = session.to_string();
-    let expected = run(&compile_csil(source), &data, &RunOptions::default());
+    let mut options = RunOptions::default();
+    for choice in choices {
+        options.inputs.insert(
+            choice.input,
+            pinewasm_hir::InputValue::String(choice.text.to_string()),
+        );
+    }
+    let expected = run(&compile_csil(source), &data, &options);
     assert!(
         expected.errors.is_empty(),
         "{timeframe:?} {timezone:?} {session:?}: {:?}",
         expected.errors
     );
+    let params: Vec<String> = choices
+        .iter()
+        .map(|choice| format!("{}:{}", serde_json::Value::from(choice.param), choice.index))
+        .collect();
     let input = request(
         bars,
         &format!(
@@ -289,6 +322,11 @@ fn assert_matches_interpreter_on(
             serde_json::Value::from(timezone),
             serde_json::Value::from(session),
         ),
+    )
+    .replacen(
+        "\"params\":{}",
+        &format!("\"params\":{{{}}}", params.join(",")),
+        1,
     );
     let out = evaluate(wasm, input.as_bytes()).unwrap_or_else(|e| panic!("{timeframe:?}: {e}"));
     let actual: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
@@ -1148,6 +1186,307 @@ fn timeframe_period_as_a_string_still_needs_a_host() {
             }
             other => panic!("{condition}: {other:?}"),
         }
+    }
+}
+
+/// `timeframe.in_seconds` of strings the module knows when it is built: a
+/// literal, a timeframe input with an options list, a choice between
+/// literals, a choice between the input and a literal, and a choice of
+/// `na`; then a
+/// strategy that trades only while the input's timeframe is longer than
+/// the chart's.
+const KNOWN_TIMEFRAMES: &str = concat!(
+    "strategy(\"Higher timeframe\", initial_capital = 100000)\n",
+    "higher = input.timeframe(\"240\", \"Higher timeframe\", options = [\"60\", \"240\", \"D\", \"1W\", \" 2h \", \"3M\", \"30S\", \"\"])\n",
+    "plot(timeframe.in_seconds(\"240\"), \"literal\")\n",
+    "plot(timeframe.in_seconds(higher), \"input\")\n",
+    "plot(timeframe.in_seconds(close > open ? \"30S\" : \"3D\"), \"choice\")\n",
+    "plot(timeframe.in_seconds(bar_index % 3 == 0 ? higher : \"W\"), \"choice with the input\")\n",
+    "plot(timeframe.in_seconds(bar_index < 0 ? \"D\" : na), \"na\")\n",
+    "var string kept = \"D\"\n",
+    "for i = 0 to 2\n",
+    "    kept := i == 1 and close > open ? higher : kept\n",
+    "plot(timeframe.in_seconds(kept), \"through a slot\")\n",
+    "plot(timeframe.in_seconds(kept[1]), \"from history\")\n",
+    "if timeframe.in_seconds(higher) > timeframe.in_seconds() and close > open\n",
+    "    strategy.entry(\"L\", strategy.long)\n",
+    "if close < open\n",
+    "    strategy.close(\"L\")\n",
+);
+
+const KNOWN_TIMEFRAME_OPTIONS: [&str; 8] = ["60", "240", "D", "1W", " 2h ", "3M", "30S", ""];
+
+#[test]
+fn timeframe_in_seconds_of_a_known_string_matches_the_interpreter() {
+    for module_type in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let wasm = build_as(KNOWN_TIMEFRAMES, module_type)
+            .unwrap_or_else(|error| panic!("{module_type:?}: {error:?}"));
+        let bars = walk(300, JAN_2024, HOUR);
+        let mut traded = 0;
+        for chart in ["60", "240", "D", "1W"] {
+            // The declared default, then every option chosen.
+            traded += assert_matches_interpreter(KNOWN_TIMEFRAMES, &wasm, &bars, chart);
+            for (index, text) in KNOWN_TIMEFRAME_OPTIONS.into_iter().enumerate() {
+                traded += assert_matches_interpreter_choosing(
+                    KNOWN_TIMEFRAMES,
+                    &wasm,
+                    &bars,
+                    chart,
+                    "UTC",
+                    "",
+                    &[Choice {
+                        param: "higher_timeframe",
+                        index,
+                        input: 0,
+                        text,
+                    }],
+                );
+            }
+        }
+        if module_type == StandaloneWasmModuleType::Strategy {
+            assert!(traded > 100, "the fixture must trade: {traded}");
+        }
+    }
+}
+
+#[test]
+fn timeframe_in_seconds_of_held_text_matches_the_interpreter() {
+    // A free timeframe input the caller holds at a fixed value.
+    let source = concat!(
+        "strategy(\"Held timeframe\", initial_capital = 100000)\n",
+        "higher = input.timeframe(\"240\", \"Higher timeframe\")\n",
+        "plot(timeframe.in_seconds(higher), \"held\")\n",
+        "if timeframe.in_seconds(higher) > timeframe.in_seconds() and close > open\n",
+        "    strategy.entry(\"L\", strategy.long)\n",
+        "if close < open\n",
+        "    strategy.close(\"L\")\n",
+    );
+    let bars = walk(200, JAN_2024, HOUR);
+    for held in ["240", "D", " 15 ", "2W", "x"] {
+        let wasm = compile_standalone_wasm_program_with_config(
+            &compile_csil(source),
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Strategy,
+            },
+            &StandaloneWasmBuildConfig {
+                signal_slice: true,
+                held_text_inputs: [(0, held.to_string())].into_iter().collect(),
+                ..StandaloneWasmBuildConfig::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{held:?}: {error:?}"));
+        for chart in ["60", "D"] {
+            let mut data = market_data(&bars, chart);
+            data.syminfo.timezone = "UTC".to_string();
+            let mut options = RunOptions::default();
+            options
+                .inputs
+                .insert(0, pinewasm_hir::InputValue::String(held.to_string()));
+            let expected = run(&compile_csil(source), &data, &options);
+            assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+            let fields = format!(
+                "\"timeframe\":\"{chart}\",\"include_results\":true,\"mincontract\":0.001,"
+            );
+            let out = evaluate(&wasm, request(&bars, &fields).as_bytes())
+                .unwrap_or_else(|error| panic!("{held:?} on {chart}: {error}"));
+            let actual: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
+            let lane = actual["plots"][0].as_array().expect("plot lane");
+            for (bar, (actual, expected)) in lane.iter().zip(&expected.plots[0].values).enumerate()
+            {
+                assert_eq!(
+                    actual.as_f64(),
+                    cell(expected),
+                    "{held:?} on {chart} at bar {bar}"
+                );
+            }
+            let strategy = expected.strategy.expect("strategy outcome");
+            assert_eq!(
+                actual["strategy"]["trades"].as_array().map(Vec::len),
+                Some(strategy.trades.len()),
+                "{held:?} on {chart}: trades"
+            );
+            assert_eq!(
+                actual["strategy"]["netProfit"].as_f64(),
+                Some(strategy.net_profit),
+                "{held:?} on {chart}: net profit"
+            );
+        }
+    }
+}
+
+/// Finds the first `knob` in `lo..=hi` at which the interpreter stops on the
+/// first bar for the per-bar budget, and checks that the module gives the
+/// interpreter's plots one step below it and stops for the per-bar budget at
+/// it.
+fn assert_same_budget_boundary(
+    (lo, hi): (i64, i64),
+    interpreter: impl Fn(i64) -> pinewasm_vm::RunOutcome,
+    module: impl Fn(i64) -> Result<Vec<u8>, String>,
+) {
+    let stops = |knob: i64| {
+        let errors = interpreter(knob).errors;
+        assert!(
+            errors.is_empty()
+                || errors.iter().any(|e| {
+                    e.kind == RuntimeErrorKind::InstructionLimitExceeded && e.bar_index == Some(0)
+                }),
+            "{knob}: {errors:?}"
+        );
+        !errors.is_empty()
+    };
+    let (mut fits, mut over) = (lo, hi);
+    assert!(!stops(fits) && stops(over), "{lo}..={hi}");
+    while over - fits > 1 {
+        let middle = (fits + over) / 2;
+        if stops(middle) {
+            over = middle;
+        } else {
+            fits = middle;
+        }
+    }
+    let out: serde_json::Value =
+        serde_json::from_slice(&module(fits).expect("fits")).expect("output JSON");
+    let expected = interpreter(fits);
+    let lane = out["plots"][0].as_array().expect("plot lane");
+    assert_eq!(lane.len(), expected.plots[0].values.len(), "{fits}");
+    for (actual, expected) in lane.iter().zip(&expected.plots[0].values) {
+        assert_eq!(actual.as_f64(), cell(expected), "{fits}");
+    }
+    let got = module(over);
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.contains("per-bar instruction budget exceeded")),
+        "{over}: {got:?}"
+    );
+}
+
+/// A loop of `calls` calls to `timeframe.in_seconds` a bar, of a held input,
+/// of a choice that never picks it, and of a choice of it or `na` that picks
+/// `na`.
+const HELD_BUDGET: &str = concat!(
+    "strategy(\"Budget\")\n",
+    "calls = input.int(900, \"Calls\")\n",
+    "higher = input.timeframe(\"60\", \"Higher timeframe\")\n",
+    "int s = 0\n",
+    "for i = 1 to calls\n",
+    "    s += timeframe.in_seconds(higher)\n",
+    "    s += nz(timeframe.in_seconds(close > 1e12 ? higher : \"1\"))\n",
+    "    s += nz(timeframe.in_seconds(close > 1e12 ? higher : na), 1)\n",
+    "plot(s)\n",
+);
+
+fn held_budget_module(program: &pinewasm_csil::CsilProgram, held: &str) -> Vec<u8> {
+    compile_standalone_wasm_program_with_config(
+        program,
+        &StandaloneWasmOptions {
+            signal_plot: None,
+            module_type: StandaloneWasmModuleType::Strategy,
+        },
+        &StandaloneWasmBuildConfig {
+            signal_slice: true,
+            held_text_inputs: [(1, held.to_string())].into_iter().collect(),
+            ..StandaloneWasmBuildConfig::default()
+        },
+    )
+    .expect("compiles")
+}
+
+fn held_budget_interpreter(
+    program: &pinewasm_csil::CsilProgram,
+    bars: &[Bar],
+    calls: i64,
+    held: &str,
+) -> pinewasm_vm::RunOutcome {
+    let mut options = RunOptions::default();
+    options
+        .inputs
+        .insert(0, pinewasm_hir::InputValue::Int(calls));
+    options
+        .inputs
+        .insert(1, pinewasm_hir::InputValue::String(held.to_string()));
+    run(program, &market_data(bars, "60"), &options)
+}
+
+fn held_budget_request(bars: &[Bar], calls: i64) -> String {
+    request(bars, "\"timeframe\":\"60\",\"include_results\":true,").replacen(
+        "\"params\":{}",
+        &format!("\"params\":{{\"calls\":{calls}}}"),
+        1,
+    )
+}
+
+#[test]
+fn timeframe_in_seconds_of_a_known_string_is_charged_for_its_length() {
+    // A held timeframe that reads as one minute and is 65,536 bytes long, the
+    // most a held input takes. The interpreter stops on the first bar at
+    // some count of calls; the module must run one call fewer and stop at
+    // that count. The choices that do not pick the held text cost no more
+    // than the dispatch.
+    let held = format!("{}1", "0".repeat(65_535));
+    let program = compile_csil(HELD_BUDGET);
+    let wasm = held_budget_module(&program, &held);
+    let bars = walk(2, JAN_2024, HOUR);
+    assert_same_budget_boundary(
+        (1, 4_000),
+        |calls| held_budget_interpreter(&program, &bars, calls, &held),
+        |calls| evaluate(&wasm, held_budget_request(&bars, calls).as_bytes()),
+    );
+}
+
+#[test]
+fn timeframe_in_seconds_of_a_known_string_is_charged_for_each_byte() {
+    // A fixed count of calls and a held timeframe that grows a byte at a
+    // time: a charge one unit off for each call moves the boundary.
+    let program = compile_csil(HELD_BUDGET);
+    let bars = walk(2, JAN_2024, HOUR);
+    let held = |length: i64| format!("{}1", "0".repeat(length as usize - 1));
+    let calls = 1_200;
+    assert_same_budget_boundary(
+        (2, 65_536),
+        |length| held_budget_interpreter(&program, &bars, calls, &held(length)),
+        |length| {
+            let wasm = held_budget_module(&program, &held(length));
+            evaluate(&wasm, held_budget_request(&bars, calls).as_bytes())
+        },
+    );
+}
+
+#[test]
+fn timeframe_in_seconds_of_an_unknown_string_still_needs_a_host() {
+    // Text the module cannot know when it is built keeps the call a host
+    // site: a free input nobody held, and a symbol field.
+    for (operand, features) in [
+        (
+            "input.timeframe(\"60\", \"Free\")",
+            "input.timeframe with no options list, timeframe.in_seconds",
+        ),
+        ("syminfo.ticker", "syminfo.ticker, timeframe.in_seconds"),
+        (
+            "close > open ? \"D\" : syminfo.ticker",
+            "syminfo.ticker, timeframe.in_seconds",
+        ),
+    ] {
+        let source = format!(
+            "strategy(\"Unknown\")\nif timeframe.in_seconds({operand}) > 60\n    strategy.entry(\"L\", strategy.long)\n"
+        );
+        match build(&source) {
+            Err(AotError::StrategyFeatureUnsupported { feature }) => {
+                assert_eq!(feature, features, "{operand}");
+            }
+            other => panic!("{operand}: {other:?}"),
+        }
+    }
+    // A slot that is sometimes given such text.
+    let slot = "strategy(\"Unknown\")\nvar string kept = \"D\"\nif close > open\n    kept := syminfo.ticker\nif timeframe.in_seconds(kept) > 60\n    strategy.entry(\"L\", strategy.long)\n";
+    match build(slot) {
+        Err(AotError::StrategyFeatureUnsupported { feature }) => {
+            assert_eq!(feature, "syminfo.ticker, timeframe.in_seconds");
+        }
+        other => panic!("{other:?}"),
     }
 }
 

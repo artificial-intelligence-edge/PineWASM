@@ -14,7 +14,9 @@
 //! first (`charge_pure_string_work`), so a budget runs out at the same
 //! instruction. For a calendar call that is the timezone literal's length,
 //! known now; for `timeframe.in_seconds` of the chart's period it is the
-//! trimmed timeframe's, which the runtime leaves in the fourth cell.
+//! trimmed timeframe's, which the runtime leaves in the fourth cell; and for
+//! `timeframe.in_seconds` of a string known when the module is built it is
+//! that string's, picked by its handle with the result.
 
 use super::{mem_f64, BodyEmitter, Loc, NA_I64, NA_STR};
 use crate::analysis::{host_builtin_vty, VTy};
@@ -58,9 +60,10 @@ impl BodyEmitter<'_, '_> {
     pub(super) fn chart_builtin_vty(&self, pc: usize, source: BuiltinSeries) -> Option<VTy> {
         match self.chart_site(pc)? {
             ChartSite::Builtin(_) | ChartSite::PeriodArgument => host_builtin_vty(source),
-            ChartSite::PeriodSeconds | ChartSite::Calendar { .. } | ChartSite::Timestamp { .. } => {
-                None
-            }
+            ChartSite::PeriodSeconds
+            | ChartSite::StringSeconds
+            | ChartSite::Calendar { .. }
+            | ChartSite::Timestamp { .. } => None,
         }
     }
 
@@ -146,7 +149,10 @@ impl BodyEmitter<'_, '_> {
                     .instruction(&I::I32Const(1))
                     .instruction(&I::I32Shl);
             }
-            ChartSite::PeriodSeconds | ChartSite::Calendar { .. } | ChartSite::Timestamp { .. } => {
+            ChartSite::PeriodSeconds
+            | ChartSite::StringSeconds
+            | ChartSite::Calendar { .. }
+            | ChartSite::Timestamp { .. } => {
                 return Err(AotError::InvalidProgram(format!(
                     "served call at pc {pc} lowered as a builtin read"
                 )));
@@ -168,8 +174,9 @@ impl BodyEmitter<'_, '_> {
     }
 
     /// Lower the call the projection serves at `pc`: `timeframe.in_seconds`
-    /// of the chart's own period, a calendar part of a time in a fixed
-    /// timezone, or a `timestamp` in UTC or a fixed timezone.
+    /// of the chart's own period or of a string known when the module is
+    /// built, a calendar part of a time in a fixed timezone, or a
+    /// `timestamp` in UTC or a fixed timezone.
     pub(super) fn emit_chart_call(&mut self, pc: usize, site: ChartSite) -> Result<(), AotError> {
         let l = self.ctx.locals;
         match site {
@@ -180,6 +187,58 @@ impl BodyEmitter<'_, '_> {
                 // The `timeframe.period` placeholder.
                 self.discard_top();
                 self.timeframe_cell(SECONDS);
+                self.pushed(VTy::I64);
+            }
+            ChartSite::StringSeconds => {
+                let ctx = self.ctx;
+                let results = ctx
+                    .projection
+                    .and_then(|projection| projection.timeframe_seconds.get(&pc))
+                    .ok_or_else(|| {
+                        AotError::InvalidProgram(format!(
+                            "timeframe.in_seconds at pc {pc} without its results"
+                        ))
+                    })?;
+                // The operand's handle: one of `results`, or `na`, whose
+                // result is `na` and which costs nothing beyond the dispatch.
+                // Any other handle means the projection missed a value, so
+                // the run stops rather than return one the interpreter would
+                // not.
+                self.want(1);
+                self.consumed();
+                self.f
+                    .instruction(&I::LocalSet(l.t32a))
+                    .instruction(&I::I64Const(NA_I64))
+                    .instruction(&I::LocalSet(l.ti0))
+                    .instruction(&I::I64Const(0))
+                    .instruction(&I::LocalSet(l.ti3));
+                for result in results {
+                    self.f
+                        .instruction(&I::LocalGet(l.t32a))
+                        .instruction(&I::I32Const(result.handle as i32))
+                        .instruction(&I::I32Eq)
+                        .instruction(&I::If(BlockType::Empty))
+                        .instruction(&I::I64Const(result.seconds))
+                        .instruction(&I::LocalSet(l.ti0))
+                        .instruction(&I::I64Const(result.extra as i64))
+                        .instruction(&I::LocalSet(l.ti3))
+                        .instruction(&I::End);
+                }
+                // A stored result is at least one second, so `ti0` is still
+                // `na` only when no handle matched.
+                self.f
+                    .instruction(&I::LocalGet(l.t32a))
+                    .instruction(&I::I32Const(NA_STR))
+                    .instruction(&I::I32Ne)
+                    .instruction(&I::LocalGet(l.ti0))
+                    .instruction(&I::I64Const(NA_I64))
+                    .instruction(&I::I64Eq)
+                    .instruction(&I::I32And)
+                    .instruction(&I::If(BlockType::Empty));
+                self.err_exit(crate::status::ABI_MISMATCH, pc as u32);
+                self.f.instruction(&I::End);
+                self.emit_budget_charge_local(pc as u32);
+                self.f.instruction(&I::LocalGet(l.ti0));
                 self.pushed(VTy::I64);
             }
             ChartSite::Calendar {
