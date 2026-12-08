@@ -37,13 +37,23 @@ pub fn root_alloc_flags(count: usize) -> Vec<bool> {
 
 /// Root for `vm_layout::alloc_layout`.
 pub fn root_alloc_layout<T: Clone>(
-    nslots: usize,
-    ring: usize,
+    rings: &[usize],
+    program_ring: usize,
     nplots: usize,
     bars: usize,
     fill: T,
 ) -> LayoutCells<T> {
-    vm_layout::alloc_layout(nslots, ring, nplots, bars, fill)
+    vm_layout::alloc_layout(rings, program_ring, nplots, bars, fill)
+}
+
+/// Root for `vm_layout::slot_ring_cells`.
+pub fn root_slot_ring_cells(depth: u32, program_ring: usize) -> usize {
+    vm_layout::slot_ring_cells(depth, program_ring)
+}
+
+/// Root for `vm_layout::ring_cell`.
+pub fn root_ring_cell(cell: usize, len: usize) -> usize {
+    vm_layout::ring_cell(cell, len)
 }
 
 /// Root for `vm_layout::append_cells`.

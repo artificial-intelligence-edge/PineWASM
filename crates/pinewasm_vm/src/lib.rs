@@ -2856,7 +2856,17 @@ struct Vm {
     /// borrowing the caller's immutable data. The clone is one-time per run.
     data: MarketData,
     options: Arc<RunOptions>,
-    /// One history ring per user series slot, indexed by `bar & slot_mask`.
+    /// One history ring per user series slot. Slot `s` keeps the bar `b`
+    /// cell at `b & (user_slots[s].len() - 1)`; [`vm_layout::ring_cell`]
+    /// reduces a program-wide cell (`b & slot_mask`) to it.
+    ///
+    /// Each ring is sized from that slot's own deepest read
+    /// ([`pinewasm_csil::slot_history_depths_with_ta_inputs`], at least
+    /// [`pinewasm_csil::MIN_HISTORY_DEPTH`], never above the program ring;
+    /// [`vm_layout::slot_rings`]). One program-wide depth
+    /// for every slot gave a large script thousands of 128-cell rings when one
+    /// slot read 100 bars back, and the per-bar preamble then touched one
+    /// page per slot (issue #11).
     ///
     /// A ring rather than one cell per bar because nothing deeper than
     /// [`CsilProgram::history_depth`] is observable: dynamic offsets past
@@ -2873,7 +2883,10 @@ struct Vm {
     /// tests compare them bar for bar and would catch a ring-indexing slip
     /// immediately.
     user_slots: Vec<Vec<Value>>,
-    /// `ring - 1`, for `bar & slot_mask`. The ring is a power of two.
+    /// `ring - 1` of the program-wide ring ([`CsilProgram::history_depth`]),
+    /// a power of two: `bar & slot_mask` is a bar's program-wide cell. Every
+    /// slot ring is a power of two no larger than it, so reducing that cell
+    /// by a slot's own mask names the same bar.
     slot_mask: usize,
     /// Only these per-slot historical cells may be read after a bar boundary.
     /// The global ring can be much deeper because of an unrelated numeric
@@ -5580,6 +5593,14 @@ impl Vm {
             ));
         }
         let gc_history_depths = user_slot_gc_depths(program, &ta_values);
+        // Each slot's ring covers that slot's own deepest read, by the same
+        // classifier as the program-wide ring (`history_binding_walk::observer`
+        // in `pinewasm_csil`), so the two cannot disagree about which
+        // instruction reads how far back.
+        let slot_rings = vm_layout::slot_rings(
+            &pinewasm_csil::slot_history_depths_with_ta_inputs(program, &ta_values),
+            history_ring,
+        );
         // Admit the selected windows and the complete owned payload before
         // cloning any program metadata or allocating history/engine storage.
         let program_owner =
@@ -5600,7 +5621,7 @@ impl Vm {
             .as_ref()
             .map(|base| options.strategy.applied_to(base));
         let layout = vm_layout::alloc_layout(
-            program.series_slots.len(),
+            &slot_rings,
             history_ring,
             program.plots.len(),
             bars,
@@ -5773,13 +5794,9 @@ impl Vm {
             // plenty of cells go unwritten on any given bar. `pinewasm_aot`
             // emits exactly this preamble for the same reason.
             for (slot, def) in program.series_slots.iter().enumerate() {
-                vm_history_step::history_cell_current(
-                    &mut self.user_slots[slot],
-                    def.persistent,
-                    bar,
-                    self.slot_mask,
-                    Value::Na,
-                );
+                let row = &mut self.user_slots[slot];
+                let mask = vm_layout::ring_mask(row.len());
+                vm_history_step::history_cell_current(row, def.persistent, bar, mask, Value::Na);
             }
             // Collect here and nowhere else: the preamble has just dropped the
             // last reference to every bar-local collection the previous bar
@@ -5854,7 +5871,7 @@ impl Vm {
                 visible_bars.checked_sub(1).and_then(|bar| {
                     self.user_slots
                         .get(slot as usize)
-                        .and_then(|slot| slot.get(bar & self.slot_mask))
+                        .and_then(|ring| ring.get(vm_layout::ring_cell(bar, ring.len())))
                 })
             },
             |input| {
@@ -9541,7 +9558,7 @@ impl Vm {
         for (slot, history) in self.user_slots.iter().enumerate() {
             let depth = (self.gc_history_depths[slot] as usize).min(self.bar);
             for offset in 0..=depth {
-                let index = (self.bar - offset) & self.slot_mask;
+                let index = vm_layout::ring_cell(self.bar - offset, history.len());
                 vm_gc_roots::push_value_root(&mut roots, &history[index]);
             }
         }
@@ -14153,7 +14170,7 @@ impl Vm {
                 pc,
             ));
         }
-        let source = match &history[self.bar & self.slot_mask] {
+        let source = match &history[vm_layout::ring_cell(self.bar, history.len())] {
             Value::Float(value) => Some(*value),
             Value::Int(value) => Some(*value as f64),
             Value::Na => None,
@@ -14198,12 +14215,14 @@ impl Vm {
             )
         })?;
         let len = length as usize;
-        let value = if self.bar + 1 < len || history[self.bar & self.slot_mask].is_na() {
+        let value = if self.bar + 1 < len
+            || history[vm_layout::ring_cell(self.bar, history.len())].is_na()
+        {
             Value::Na
         } else {
             let mut best = None;
             for offset in (0..len).rev() {
-                let cell = &history[(self.bar - offset) & self.slot_mask];
+                let cell = &history[vm_layout::ring_cell(self.bar - offset, history.len())];
                 let value = match cell {
                     Value::Float(value) => *value,
                     Value::Int(value) => *value as f64,
@@ -14256,8 +14275,10 @@ impl Vm {
                 pc,
             )
         })?;
-        // The cell conversion of `exec_window_statistic_dynamic`.
-        let source = match &history[self.bar & self.slot_mask] {
+        // The cell conversion of `exec_window_statistic_dynamic`. The slot's
+        // ring may be the two-cell minimum (this instruction reads no
+        // history), so reduce the cell by that ring, not the program's.
+        let source = match &history[vm_layout::ring_cell(self.bar, history.len())] {
             Value::Float(value) => *value,
             Value::Int(value) => *value as f64,
             Value::Na | Value::DisplacedTable(_) => f64::NAN,
@@ -14307,7 +14328,7 @@ impl Vm {
             let mut offset = length;
             while offset > 0 {
                 offset -= 1;
-                let cell = &history[(self.bar - offset) & self.slot_mask];
+                let cell = &history[vm_layout::ring_cell(self.bar - offset, history.len())];
                 let value = match cell {
                     Value::Float(value) => *value,
                     Value::Int(value) => *value as f64,
@@ -15644,7 +15665,8 @@ impl Vm {
             if def.varip {
                 slot_cells.push(Value::Na);
             } else {
-                slot_cells.push(self.user_slots[slot][bar & self.slot_mask].clone());
+                let ring = &self.user_slots[slot];
+                slot_cells.push(ring[bar & vm_layout::ring_mask(ring.len())].clone());
             }
         }
         let base = vm_rollback::Snapshot {
@@ -15695,7 +15717,9 @@ impl Vm {
             if def.varip {
                 continue;
             }
-            self.user_slots[slot][bar & self.slot_mask] = cells.slots.cells[slot].clone();
+            let ring = &mut self.user_slots[slot];
+            let cell = bar & vm_layout::ring_mask(ring.len());
+            ring[cell] = cells.slots.cells[slot].clone();
             self.written[slot] = cells.slots.written[slot];
         }
         for (plot, cell) in cells.plot_cells.iter().enumerate() {
@@ -16011,15 +16035,16 @@ impl Vm {
                     // *re-run*, which would clobber its established session value.
                     // Only carry a varip slot forward on a genuine append, where
                     // its fresh cell is `na`.
-                    let cur = bar & self.slot_mask;
-                    let prev = bar.wrapping_sub(1) & self.slot_mask;
                     if opening_new_bar {
                         // A genuinely fresh bar, so its ring cell still holds
                         // bar - ring and must be cleared or carried, exactly
                         // like a historical bar.
                         for (slot, def) in self.program.series_slots.iter().enumerate() {
-                            self.user_slots[slot][cur] = if def.persistent && bar > 0 {
-                                self.user_slots[slot][prev].clone()
+                            let row = &mut self.user_slots[slot];
+                            let mask = vm_layout::ring_mask(row.len());
+                            let (cur, prev) = (bar & mask, bar.wrapping_sub(1) & mask);
+                            row[cur] = if def.persistent && bar > 0 {
+                                row[prev].clone()
                             } else {
                                 Value::Na
                             };
@@ -16039,7 +16064,10 @@ impl Vm {
                         // snapshot/restore owns. Carry forward, clear nothing.
                         for (slot, def) in self.program.series_slots.iter().enumerate() {
                             if def.persistent && !def.varip {
-                                self.user_slots[slot][cur] = self.user_slots[slot][prev].clone();
+                                let row = &mut self.user_slots[slot];
+                                let mask = vm_layout::ring_mask(row.len());
+                                let (cur, prev) = (bar & mask, bar.wrapping_sub(1) & mask);
+                                row[cur] = row[prev].clone();
                             }
                         }
                     }

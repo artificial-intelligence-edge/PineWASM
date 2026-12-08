@@ -1,7 +1,7 @@
 //! Successful store/current-read pairs. Both logical charges and the
 //! store's failure path are preserved; allocating or reference reads delegate.
 
-use crate::{vm_charge, vm_dispatch, vm_slots, Vm};
+use crate::{vm_charge, vm_dispatch, vm_layout, vm_slots, Vm};
 use pinewasm_csil::{CsilInstr, CsilProgram};
 use pinewasm_mir::Value;
 
@@ -119,7 +119,8 @@ impl Vm {
         let cell = self.bar & self.slot_mask;
         // A refused store must pop and report its error before any
         // following charge. Validate the complete successful write footprint.
-        self.user_slots.get(slot as usize)?.get(cell)?;
+        let ring = self.user_slots.get(slot as usize)?;
+        ring.get(vm_layout::ring_cell(cell, ring.len()))?;
         self.written.get(slot as usize)?;
         let read = if *read_slot == slot {
             primitive(self.stack.last()?)?
@@ -127,7 +128,7 @@ impl Vm {
             let value = self
                 .user_slots
                 .get(*read_slot as usize)
-                .and_then(|ring| ring.get(cell))
+                .and_then(|ring| ring.get(vm_layout::ring_cell(cell, ring.len())))
                 .unwrap_or(&Value::Na);
             primitive(value)?
         };

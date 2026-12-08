@@ -11,8 +11,11 @@
 //!
 //! The `Vm` methods delegate here and keep the heap, drawing-registry,
 //! TA-engine and event-log handling, so the observable behavior is unchanged.
-//! The ring index (`bar & slot_mask`) and the `varip` mask (read from the
-//! program's `SlotDef`s) are computed by the caller.
+//! The program-wide ring index (`bar & slot_mask`) and the `varip` mask (read
+//! from the program's `SlotDef`s) are computed by the caller. Each slot ring
+//! may be smaller than the program ring, so the slot kernels reduce that
+//! cell by the slot's own mask (`vm_layout::ring_cell`); every slot ring is a
+//! power of two no larger than the program ring, so this names the same bar.
 
 /// The captured non-`varip` user-slot cells and written flags of one
 /// snapshot.
@@ -41,7 +44,8 @@ pub(crate) fn snapshot_slot_cells<T: Clone>(
         if varip[i] {
             out.push(placeholder.clone());
         } else {
-            out.push(slots[i][cell].clone());
+            let ring = &slots[i];
+            out.push(ring[crate::vm_layout::ring_cell(cell, ring.len())].clone());
         }
         i += 1;
     }
@@ -87,7 +91,8 @@ pub(crate) fn restore_slots<T: Clone>(
     let mut i = 0;
     while i < varip.len() {
         if !varip[i] {
-            slots[i][cell] = snap.cells[i].clone();
+            let at = crate::vm_layout::ring_cell(cell, slots[i].len());
+            slots[i][at] = snap.cells[i].clone();
             written[i] = snap.written[i];
         }
         i += 1;
