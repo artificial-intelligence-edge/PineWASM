@@ -712,7 +712,7 @@ The complete v6 status namespace is:
 |    3 | `TOO_MANY_BARS`       | native `prepare` | unsigned `bars` exceeded this module's exact memory32 layout bound         |
 |    4 | `HISTORY_LIMIT`       | native `run`     | dynamic history offset exceeded `max_bars_back`                           |
 |    5 | `HOST_ERROR`          | `host.vm`        | host produced a structured runtime error out of band                      |
-|    6 | `ABI_MISMATCH`        | `host.vm`, native `run` | dynamic value did not fit its static cell, or an executed chart TA call could not use its selected window length |
+|    6 | `ABI_MISMATCH`        | `host.vm`, native `run` | value did not fit its static cell (host scratch cell or present `i64::MIN` in a native integer cell), or an executed chart TA call could not use its selected window length |
 |    7 | `HEAP_REROUTE`        | native `run`, `host.vm` | native heap hit a condition whose exact error requires interpreter replay, or a heap budget was spent on the module's counters or on the host's |
 |    8 | `TA_INIT_FAILED`      | native `run`     | linked TA declaration/state initialization failed                         |
 |    9 | `RUN_BUDGET_EXCEEDED` | native `run`     | insufficient cumulative instruction budget                                |
