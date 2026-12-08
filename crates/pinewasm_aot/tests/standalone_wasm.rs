@@ -3915,6 +3915,166 @@ fn a_timeframe_input_with_no_servable_option_still_refuses() {
     );
 }
 
+/// The `request_timeframes` entry of a module's `pinewasm_capabilities`
+/// section, `Value::Null` when absent.
+fn request_timeframes(wasm: &[u8]) -> serde_json::Value {
+    custom_json(wasm, "pinewasm_capabilities")
+        .get("request_timeframes")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
+#[test]
+fn request_timeframes_publish_the_smallest_request_timeframes() {
+    use serde_json::{json, Value};
+    let signal = "plot(na(h) ? 0 : close > h ? 1 : -1, \"Signal\")\n";
+    for (what, body, expected) in [
+        ("no request", "h = ta.sma(close, 5)\n", Value::Null),
+        (
+            "a literal at top level",
+            "h = request.security(syminfo.tickerid, \"240\", close)\n",
+            json!({"smallest_always_executed_literal": 14_400, "smallest_overall": 14_400}),
+        ),
+        (
+            "a literal under a condition",
+            concat!(
+                "float h = na\n",
+                "if close > open\n",
+                "    h := request.security(syminfo.tickerid, \"240\", close)\n",
+            ),
+            json!({"smallest_overall": 14_400}),
+        ),
+        (
+            "a literal in a ternary",
+            "h = close > open ? request.security(syminfo.tickerid, \"240\", close) : open\n",
+            json!({"smallest_overall": 14_400}),
+        ),
+        (
+            "an input with options counts its smallest servable option",
+            concat!(
+                "tf = input.string(\"240\", \"Trend Timeframe\", options=[\"240\", \"60\", \"D\", \"\", \"W\"])\n",
+                "h = request.security(syminfo.tickerid, tf, close)\n",
+            ),
+            json!({"smallest_overall": 3_600}),
+        ),
+        (
+            "an unheld free-text input runs its declared default",
+            concat!(
+                "tf = input.timeframe(\"240\", \"Trend Timeframe\")\n",
+                "h = request.security(syminfo.tickerid, tf, close)\n",
+            ),
+            json!({"smallest_always_executed_literal": 14_400, "smallest_overall": 14_400}),
+        ),
+        (
+            "chart-relative requests only",
+            concat!(
+                "a = request.security(syminfo.tickerid, timeframe.period, close)\n",
+                "b = request.security(syminfo.tickerid, \"\", open)\n",
+                "h = a - b\n",
+            ),
+            Value::Null,
+        ),
+        (
+            "a chart-relative option and a calendar option only",
+            concat!(
+                "tf = input.string(\"\", \"Trend Timeframe\", options=[\"\", \"W\"])\n",
+                "h = request.security(syminfo.tickerid, tf, close)\n",
+            ),
+            Value::Null,
+        ),
+        (
+            "a time(timeframe) lane is not a request",
+            "h = time(\"240\") > 0 ? close : open\n",
+            Value::Null,
+        ),
+        (
+            "a literal behind `and`",
+            concat!(
+                "up = close > open and request.security(syminfo.tickerid, \"240\", close) > open\n",
+                "h = up ? close : open\n",
+            ),
+            json!({"smallest_overall": 14_400}),
+        ),
+        (
+            "a literal in a switch arm",
+            concat!(
+                "h = switch\n",
+                "    close > open => request.security(syminfo.tickerid, \"240\", close)\n",
+                "    => open\n",
+            ),
+            json!({"smallest_overall": 14_400}),
+        ),
+        (
+            "a literal inside a loop",
+            concat!(
+                "float h = 0.0\n",
+                "for i = 0 to 1\n",
+                "    h += request.security(syminfo.tickerid, \"240\", close)\n",
+            ),
+            json!({"smallest_overall": 14_400}),
+        ),
+        (
+            "a literal behind a var initializer",
+            "var float h = request.security(syminfo.tickerid, \"240\", close)\n",
+            json!({"smallest_overall": 14_400}),
+        ),
+        (
+            "sub-hour and daily requests at top level",
+            concat!(
+                "a = request.security(syminfo.tickerid, \"D\", close)\n",
+                "b = request.security(syminfo.tickerid, \"15\", ta.sma(close, 3))\n",
+                "h = a + b\n",
+            ),
+            json!({"smallest_always_executed_literal": 900, "smallest_overall": 900}),
+        ),
+        (
+            "a daily request at top level and a sub-hour one under a condition",
+            concat!(
+                "a = request.security(syminfo.tickerid, \"1D\", close)\n",
+                "float b = 0.0\n",
+                "if close > open\n",
+                "    b := request.security(syminfo.tickerid, \"30S\", close)\n",
+                "h = a + b\n",
+            ),
+            json!({"smallest_always_executed_literal": 86_400, "smallest_overall": 30}),
+        ),
+    ] {
+        let source = format!("indicator(\"SEC-TF\")\n{body}{signal}");
+        let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+            .unwrap_or_else(|error| panic!("{what}: compiles: {error:?}"));
+        assert_eq!(request_timeframes(&wasm), expected, "{what}");
+        // The section is a function of the program alone.
+        let again = compile_standalone_wasm_sliced(&source, 0, true).expect("compiles again");
+        assert_eq!(wasm, again, "{what}: deterministic bytes");
+    }
+}
+
+#[test]
+fn request_timeframes_read_a_held_timeframe_input_as_a_literal() {
+    let source = concat!(
+        "indicator(\"SEC-HELD\")\n",
+        "tf = input.timeframe(\"D\", \"Trend Timeframe\")\n",
+        "h = request.security(syminfo.tickerid, tf, close)\n",
+        "plot(na(h) ? 0 : close > h ? 1 : -1, \"Signal\")\n",
+    );
+    for (held, expected) in [
+        (
+            "60",
+            serde_json::json!({"smallest_always_executed_literal": 3_600, "smallest_overall": 3_600}),
+        ),
+        (
+            "5S",
+            serde_json::json!({"smallest_always_executed_literal": 5, "smallest_overall": 5}),
+        ),
+        // Held at the chart's own period: no request qualifies.
+        ("", serde_json::Value::Null),
+    ] {
+        let wasm = compile_held(source, 0, &[(0, held)], true)
+            .unwrap_or_else(|error| panic!("held {held:?}: compiles: {error:?}"));
+        assert_eq!(request_timeframes(&wasm), expected, "held {held:?}");
+    }
+}
+
 #[test]
 fn a_compound_request_security_expression_matches_the_reference_interpreter() {
     // Each expression is evaluated once per higher-timeframe bucket by the

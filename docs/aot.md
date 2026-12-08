@@ -814,7 +814,9 @@ string budget, for a timezone literal as for any other constant.
 ### Resident primary data for sweeps
 
 The optional `pinewasm_capabilities` custom section (schema version 1)
-advertises `input_protocols`. A host must check for `PWSWBIN2` and `PWSWREF1`
+advertises `input_protocols`. Its optional entries `max_bars`,
+`required_fields` and `request_timeframes` are described where they apply; a
+host ignores entries it does not know. A host must check for `PWSWBIN2` and `PWSWREF1`
 before using resident data. Existing JSON-v1 and `PWSWBIN1` calls, metadata,
 and the five function exports retain their contracts.
 
@@ -1128,7 +1130,8 @@ from the interpreter:
   open within one period of each other. And the interpreter's error for a
   request below the chart timeframe cannot be raised: such a request
   resamples into its own narrower buckets, which on regular bars reads the
-  chart bar itself.
+  chart bar itself. A host can find such requests before a run from
+  `request_timeframes` in `pinewasm_capabilities` (below).
 - Host-supplied request clocks and feeds (`request_time_close`,
   `request_bars`) do not exist, so confirmation is never deferred past a
   bucket's last supplied bar.
@@ -1144,6 +1147,36 @@ from the interpreter:
   the budget then refuses, has therefore already done its resample, so the
   instruction budget does not bound that work. It is bounded by the bar count
   times the expression's ta lengths (each at most 100000, at most 16 slots).
+
+The module publishes its smallest request timeframes as `request_timeframes`
+in the `pinewasm_capabilities` section, in seconds, so a host can compare them
+with the chart timeframe it evaluates on before a run:
+
+```json
+"request_timeframes":{"smallest_always_executed_literal":14400,"smallest_overall":900}
+```
+
+- `smallest_always_executed_literal` counts the requests that run on every
+  bar: outside every loop, in a block that every path through the bar passes
+  (not behind `if`, a ternary, `and`/`or`, a `var` initializer or a `switch`),
+  whose timeframe the module bytes fix. A literal, a held input and an unheld
+  free-text input's declared default each fix it. When the chart timeframe is
+  above this value, every bar's result reads a request below the chart.
+- `smallest_overall` counts every served request. An input with options counts
+  its smallest option the module can serve. When the chart timeframe is above
+  this value only, some selections or some bars read a request below the
+  chart.
+
+Both leave out requests for the chart's own period (`""`, `timeframe.period`,
+or an option or held value naming it), which can never be below the chart,
+`time(timeframe)` lanes, which are not requests, and requests the projection
+erased as chart-only, which never run. `smallest_always_executed_literal` is
+absent when no request qualifies for it, and the whole entry is absent when no
+request qualifies for `smallest_overall`; the first is never smaller than the
+second. Calendar weeks and months are never among them, because the module
+refuses them. `request.security_lower_tf` reads a host table and keeps
+`host.vm`, so a module never serves it. The entry is metadata only: the module
+behaves as before, and nothing is refused because of it.
 
 These keep `host.vm` and fail closed: another symbol's feed; a calendar month
 (it needs the exchange timezone); a timeframe computed by an input expression;
