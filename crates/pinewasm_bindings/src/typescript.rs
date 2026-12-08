@@ -752,7 +752,7 @@ export interface TaInputBinding {
 /**
  * An integer TA parameter calculated from integer inputs. `ops` is postfix:
  * `{ Input: i }` pushes input `i`, `{ Const: c }` pushes `c`, `"Neg"` negates
- * the top value. `"Add"`, `"Sub"`, `"Mul"`, `"Rem"`, `"Min"`, and `"Max"` combine the top two.
+ * the top value and `"Add"`, `"Sub"`, `"Mul"`, `"Rem"` combine the top two.
  */
 export interface TaInputFormula {
   readonly target: TaInputTarget;

@@ -821,7 +821,7 @@ fn finish_ta_input_tables(program: &mut CsilProgram) {
     program.header.runtime_abi_version = required_runtime_abi(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 4 for Min/Max formulas or call-validated lengths, 3 for a calculated TA
+/// The lowest runtime ABI an assembled program needs: 4 for call-validated lengths, 3 for a calculated TA
 /// parameter (a formula row or a secondary-context `TaFormula`), 2 for an
 /// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
 /// includes everything the lower ones allow.

@@ -297,15 +297,15 @@ site makes `cargo xtask check` fail until a reviewer runs
 | [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:1781:1`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L1781) | unsafe attribute | `#[no_mangle]` |
 | [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:1782:5`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L1782) | unsafe function | `pub unsafe extern "C" fn standalone_wasm_fill_timeframe(` |
 | [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:1794:16`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L1794) | unsafe block | `let text = unsafe { core::slice::from_raw_parts(json_ptr, json_len) };` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:2777:13`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L2777) | unsafe block | `unsafe { core::slice::from_raw_parts_mut(base as *mut f64, len as usize) }` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:2785:14`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L2785) | unsafe block | `let st = unsafe { state() };` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3134:9`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3134) | unsafe block | `unsafe { copy_bytes(bytes.as_ptr(), self.pos as *mut u8, bytes.len()) };` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3196:1`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3196) | unsafe attribute | `#[no_mangle]` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3204:14`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3204) | unsafe block | `let st = unsafe { arena_init() };` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3214:22`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3214) | unsafe block | `let st = unsafe { state() };` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3401:18`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3401) | unsafe block | `let st = unsafe { state() };` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3615:9`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3615) | unsafe block | `unsafe {` |
-| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3625:9`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3625) | unsafe block | `unsafe {` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:2768:13`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L2768) | unsafe block | `unsafe { core::slice::from_raw_parts_mut(base as *mut f64, len as usize) }` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:2776:14`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L2776) | unsafe block | `let st = unsafe { state() };` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3125:9`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3125) | unsafe block | `unsafe { copy_bytes(bytes.as_ptr(), self.pos as *mut u8, bytes.len()) };` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3187:1`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3187) | unsafe attribute | `#[no_mangle]` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3195:14`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3195) | unsafe block | `let st = unsafe { arena_init() };` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3205:22`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3205) | unsafe block | `let st = unsafe { state() };` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3392:18`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3392) | unsafe block | `let st = unsafe { state() };` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3604:9`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3604) | unsafe block | `unsafe {` |
+| [`crates/pinewasm_aot/runtime/src/standalone_wasm.rs:3614:9`](../crates/pinewasm_aot/runtime/src/standalone_wasm.rs#L3614) | unsafe block | `unsafe {` |
 | [`crates/pinewasm_aot/runtime/src/ta.rs:83:8`](../crates/pinewasm_aot/runtime/src/ta.rs#L83) | mutable static | `static mut CTX: Ctx = EMPTY;` |
 | [`crates/pinewasm_aot/runtime/src/ta.rs:107:9`](../crates/pinewasm_aot/runtime/src/ta.rs#L107) | unsafe block | `unsafe { core::ptr::read_unaligned(offset as *const f64) }` |
 | [`crates/pinewasm_aot/runtime/src/ta.rs:156:1`](../crates/pinewasm_aot/runtime/src/ta.rs#L156) | unsafe attribute | `#[no_mangle]` |

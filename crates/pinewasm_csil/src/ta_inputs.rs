@@ -1156,20 +1156,6 @@ pub(crate) fn extended_ta_abi(
     {
         return Some(crate::TA_LENGTH_CALL_ABI_VERSION);
     }
-    program
-        .ta_input_formulas
-        .iter()
-        .map(|row| row.ops.as_slice())
-        .chain(inline.iter().map(|(_, ops)| *ops))
-        .map(|ops| {
-            if ops
-                .iter()
-                .any(|op| matches!(op, TaFormulaOp::Min | TaFormulaOp::Max))
-            {
-                crate::TA_LENGTH_CALL_ABI_VERSION
-            } else {
-                crate::TA_INPUT_FORMULA_ABI_VERSION
-            }
-        })
-        .max()
+    (!program.ta_input_formulas.is_empty() || !inline.is_empty())
+        .then_some(crate::TA_INPUT_FORMULA_ABI_VERSION)
 }

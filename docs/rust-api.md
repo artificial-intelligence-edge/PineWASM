@@ -1077,8 +1077,6 @@ variant Severity::Warning
 variant TaFormulaOp::Add
 variant TaFormulaOp::Const
 variant TaFormulaOp::Input
-variant TaFormulaOp::Max
-variant TaFormulaOp::Min
 variant TaFormulaOp::Mul
 variant TaFormulaOp::Neg
 variant TaFormulaOp::Rem

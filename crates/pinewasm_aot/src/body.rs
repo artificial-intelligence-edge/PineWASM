@@ -15,6 +15,7 @@ mod aeneas_refactor_tests;
 mod chart_fuel;
 mod chart_time;
 mod ema;
+mod extremum;
 mod plan;
 mod pure;
 mod sma;
@@ -489,6 +490,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             _ => {}
         }
         match &program.main().code[pc] {
+            CsilInstr::WindowExtremumDynamic { .. } => true,
             CsilInstr::WindowMean { .. } | CsilInstr::CallTa { .. } => {
                 !program.ta_input_bindings.is_empty()
             }
@@ -1575,7 +1577,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             .iter()
             .find(|b| b.target == target)
         {
-            crate::emit::emit_ta_binding_value(self.f, self.ctx.locals, self.ctx.program, binding);
+            crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding);
         } else {
             self.f.instruction(&I::I64Const(default));
         }
@@ -1665,8 +1667,21 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         crate::emit::emit_ta_integer_out_of_range(self.f, local, min, max);
         self.f.instruction(&I::If(BlockType::Empty));
         self.emit_budget_charge(1, pc);
-        self.err_exit(status::INVALID_TA_LENGTH, pc);
+        self.reached_ta_length_stop(pc);
         self.f.instruction(&I::End);
+    }
+
+    /// CSAW callers treat status 12 as a pre-run rejection. Preserve that
+    /// contract by requesting interpreter replay for a reached chart call;
+    /// the interpreter reports the exact length error and execution prefix.
+    /// A standalone module has no host to replay it and reports status 12.
+    fn reached_ta_length_stop(&mut self, pc: u32) {
+        let code = if self.ctx.projection.is_some() {
+            status::INVALID_TA_LENGTH
+        } else {
+            status::ABI_MISMATCH
+        };
+        self.err_exit(code, pc);
     }
 
     fn emit_ta_cost_length(&mut self, state: u32, param: u32, default: i64) {
@@ -2596,12 +2611,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                         binding.target == pinewasm_hir::TaInputTarget::Change { slot: *slot }
                     })
                 {
-                    crate::emit::emit_ta_binding_value(
-                        self.f,
-                        self.ctx.locals,
-                        self.ctx.program,
-                        binding,
-                    );
+                    crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding);
                     self.f
                         .instruction(&I::LocalSet(l.ti0))
                         .instruction(&I::LocalGet(l.bar))
@@ -2681,7 +2691,9 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 self.emit_window_mean(*slot, *length);
             }
             Csil::WindowMeanDynamic { .. } => return Err(self.unsup(instr)),
-            Csil::WindowExtremumDynamic { .. } => return Err(self.unsup(instr)),
+            Csil::WindowExtremumDynamic { slot, highest } => {
+                self.emit_window_extremum_dynamic(pc, *slot, *highest);
+            }
             Csil::WindowStatisticDynamic { .. } => return Err(self.unsup(instr)),
             Csil::EmaSimpleDynamic { slot } => {
                 // The analysis admits this only for the standalone tier.

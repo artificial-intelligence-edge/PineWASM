@@ -3843,7 +3843,7 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
         None if abi == crate::TA_LENGTH_CALL_ABI_VERSION => {
             bad(
                 errors,
-                "runtime ABI 4 requires a minimum/maximum formula or call-validated length".into(),
+                "runtime ABI 4 requires a call-validated length".into(),
             );
         }
         _ => {}

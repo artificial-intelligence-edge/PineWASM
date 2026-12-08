@@ -601,8 +601,6 @@ impl ExprEncoder<'_> {
                         TaFormulaOp::Sub => (4, 0, None),
                         TaFormulaOp::Mul => (5, 0, None),
                         TaFormulaOp::Rem => (6, 0, None),
-                        TaFormulaOp::Min => (7, 0, None),
-                        TaFormulaOp::Max => (8, 0, None),
                     };
                     formula.push(code);
                     formula.extend_from_slice(&[0, 0, 0]);

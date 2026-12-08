@@ -170,9 +170,6 @@ impl<'r> Analyzer<'r> {
             ast::Expr::Binary { lhs, rhs, .. } => {
                 self.ast_reads_series_name(lhs) || self.ast_reads_series_name(rhs)
             }
-            ast::Expr::Call { args, .. } => args
-                .iter()
-                .any(|arg| self.ast_reads_series_name(&arg.value)),
             ast::Expr::Ident(name) => self.lookup_variable(&name.name).is_some_and(|symbol| {
                 self.symbols[symbol.0 as usize].qualifier > Qualifier::Simple
             }),
@@ -665,12 +662,10 @@ impl<'r> Analyzer<'r> {
         }
         if ta == TaFunc::Ema && args.len() == 2 {
             let length = &args[1];
-            // An input default can determine a length at compile time even
-            // when the selected input changes that length at runtime. Such a
-            // length is a run-time one, with two exceptions that keep the
-            // fixed lowering: a length that reads a `series` name is not a
-            // `simple int`, and a length that the defaults put out of range
-            // is the same `E0219` as a direct input with that default.
+            // Direct inputs bind to the engine. Calculated lengths depending
+            // on input defaults use the simple-int EMA path when eligible.
+            // Keep fixed analysis for series reads and out-of-range calculated
+            // defaults so it can issue the corresponding diagnostic.
             let fixed = match self.ast_known_int(length) {
                 Some((value, uses_input_default)) => {
                     !uses_input_default

@@ -259,18 +259,6 @@ fn runtime_abi_admission() {
 }
 
 #[test]
-fn clamped_lengths_require_the_extended_runtime_abi() {
-    let mut p = compile("plot(ta.highest(high, math.min(n, b)))");
-    assert_eq!(
-        p.header.runtime_abi_version,
-        crate::TA_LENGTH_CALL_ABI_VERSION
-    );
-    validate(&p).unwrap();
-    p.header.runtime_abi_version = crate::TA_INPUT_FORMULA_ABI_VERSION;
-    assert!(rejected(&p).contains("requires runtime ABI 4"));
-}
-
-#[test]
 fn call_validated_lengths_reject_invalid_serialized_bindings() {
     let base = compile("plot(ta.wma(close, b))");
     assert!(base.ta_input_bindings[0].validate_on_call);

@@ -944,7 +944,7 @@ int len = math.max(nz(replacement = -1, source = n), 1)
 plot(ta.lowest(low, len)[1])
 plot(ta.highest(high, math.min(len, 10, 15)))
 "#;
-    assert_eq!(program(source).ta_input_formulas.len(), 2);
+    assert!(program(source).ta_input_formulas.is_empty());
     for selection in [0_i64, 3, 20] {
         let length = selection.max(1);
         let reference = script(
@@ -967,7 +967,9 @@ fn normalized_extremum_in_a_library_export_follows_its_caller_input() {
         "//@version=6\nlibrary(\"Norm\")\nexport f(float src, simple int len) =>\n    length = math.max(nz(len, 0), 1)\n    ta.highest(src, length)\n".into(),
     )];
     let source = "//@version=6\nindicator(\"Library extremum\")\nimport me/Norm/1 as L\nn = input.int(20, minval=0)\nplot(L.f(high, n))\n";
-    assert_eq!(program_with(source, &libraries).ta_input_formulas.len(), 1);
+    assert!(program_with(source, &libraries)
+        .ta_input_formulas
+        .is_empty());
     for selection in [0_i64, 3, 20] {
         let reference = script("", &format!("plot(ta.highest(high, {}))", selection.max(1)));
         assert_eq!(
@@ -986,6 +988,34 @@ fn nz_with_a_series_source_preserves_missing_values_and_reads_its_replacement() 
     assert_eq!(plots(&result), plots(&run(&expected, &[])));
 }
 
+/// Folding an input default here would reject the unreachable zero-length
+/// call; the reached call must still validate the selected length.
+#[test]
+fn a_skipped_wrapped_extremum_does_not_validate_the_zero_default() {
+    let source = "//@version=6\nindicator(\"guarded extremum\")\nn = input.int(0)\nplot(n > 0 ? ta.highest(high, math.min(n, 10)) : close)";
+    assert_eq!(
+        plots(&run(source, &[])),
+        plots(&run(&script("", "plot(close)"), &[]))
+    );
+    for n in [3_i64, 20] {
+        let literal = script("", &format!("plot(ta.highest(high, {}))", n.min(10)));
+        assert_eq!(plots(&run(source, &[(0, n)])), plots(&run(&literal, &[])));
+    }
+}
+
+#[test]
+fn a_wrapped_extremum_exceeding_the_formula_budget_still_follows_its_input() {
+    // 33 postfix operations, one beyond the limit for a run-constant formula.
+    let length = format!("math.min(n, 10){}", " + 1".repeat(15));
+    let source = script("", &format!("plot(ta.lowest(low, {length}))"));
+    for n in [2_i64, 9] {
+        let literal = script("", &format!("plot(ta.lowest(low, {}))", n + 15));
+        let result = run(&source, &[(0, n)]);
+        assert_eq!(warnings(&result, "W0010"), 0);
+        assert_eq!(plots(&result), plots(&run(&literal, &[])));
+    }
+}
+
 /// Lengths that no formula can express keep their existing route: a run-time
 /// length where the function has one. Where it has none, a calculation that
 /// folds at compile time keeps the value the input defaults give (`W0010`),
@@ -995,7 +1025,9 @@ fn calculated_lengths_that_do_not_fold_keep_their_existing_route() {
     for (length, rsi_codes) in [
         ("n / 2", ["W0010"]),
         ("int(n / 2)", ["W0010"]),
+        ("math.max(n, 3)", ["W0010"]),
         ("n > 5 ? n : 5", ["E0219"]),
+        ("nz(n)", ["E0219"]),
     ] {
         let source = script("", &format!("plot(ta.sma(close, {length}))"));
         let result = compiled(&source);

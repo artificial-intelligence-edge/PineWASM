@@ -2396,7 +2396,8 @@ impl SlotLayout {
                         history_observed[*slot as usize] = true;
                     }
                     CsilInstr::ReadUserSlotDynamic { slot }
-                    | CsilInstr::WindowMean { slot, .. } => {
+                    | CsilInstr::WindowMean { slot, .. }
+                    | CsilInstr::WindowExtremumDynamic { slot, .. } => {
                         history_observed[*slot as usize] = true;
                     }
                     CsilInstr::JumpIfSlotWritten { slot, .. } => {
@@ -4038,17 +4039,6 @@ pub(crate) struct FormulaLocals {
     pub ok: u32,
 }
 
-/// Select between two signed integer operands without converting through f64.
-fn emit_formula_extremum(f: &mut Function, lhs: u32, rhs: u32, min: bool) {
-    f.instruction(&I::LocalSet(rhs))
-        .instruction(&I::LocalTee(lhs))
-        .instruction(&I::LocalGet(rhs))
-        .instruction(&I::LocalGet(lhs))
-        .instruction(&I::LocalGet(rhs))
-        .instruction(if min { &I::I64LtS } else { &I::I64GtS })
-        .instruction(&I::Select);
-}
-
 /// Push a calculated TA parameter evaluated with the checked integer
 /// emitters, and AND each step's validity into `l.ok`. An invalid step
 /// leaves the canonical value 0, so no later step can trap, even as a
@@ -4092,10 +4082,6 @@ pub(crate) fn emit_ta_formula_checked(
                 );
                 None
             }
-            TaFormulaOp::Min | TaFormulaOp::Max => {
-                emit_formula_extremum(f, l.lhs, l.rhs, matches!(op, TaFormulaOp::Min));
-                continue;
-            }
             TaFormulaOp::Add => Some(BinaryOp::Add),
             TaFormulaOp::Sub => Some(BinaryOp::Subtract),
             TaFormulaOp::Mul => Some(BinaryOp::Multiply),
@@ -4124,13 +4110,13 @@ pub(crate) fn emit_ta_formula_checked(
     }
 }
 
-/// Push a calculated TA parameter with wrapping arithmetic and two i64 scratch locals,
+/// Push a calculated TA parameter with wrapping operations and no locals,
 /// for body sites. Valid only after the run prelude: it evaluated the same
 /// formula over the same run-constant input cells with checked arithmetic
 /// and rejected the run on any overflow, zero divisor or out-of-range
 /// result, so these operations compute the same exact value and
 /// `i64.rem_s` never sees a zero divisor.
-fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::TaFormulaOp], locals: &Locals) {
+pub(crate) fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::TaFormulaOp]) {
     use pinewasm_hir::TaFormulaOp;
     for op in ops {
         match op {
@@ -4156,9 +4142,6 @@ fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::TaFormulaOp],
             TaFormulaOp::Rem => {
                 f.instruction(&I::I64RemS);
             }
-            TaFormulaOp::Min | TaFormulaOp::Max => {
-                emit_formula_extremum(f, locals.ti1, locals.ti2, matches!(op, TaFormulaOp::Min));
-            }
         }
     }
 }
@@ -4167,12 +4150,11 @@ fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::TaFormulaOp],
 /// calculated from inputs, or its input.
 pub(crate) fn emit_ta_binding_value(
     f: &mut Function,
-    locals: &Locals,
     program: &CsilProgram,
     binding: &pinewasm_hir::TaInputBinding,
 ) {
     match program.ta_input_formula(binding.target) {
-        Some(ops) => emit_ta_formula_wrapping(f, ops, locals),
+        Some(ops) => emit_ta_formula_wrapping(f, ops),
         None => emit_ta_input_value(f, program, binding, ta_input_rule(program, binding)),
     }
 }

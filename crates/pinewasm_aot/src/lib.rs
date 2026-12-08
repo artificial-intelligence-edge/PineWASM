@@ -182,8 +182,9 @@ pub mod status {
     /// `run`: a value did not fit its static cell. The interpreter host
     /// returns it from a `host.vm` site, and native code raises it where an
     /// integer operation produced a present `i64::MIN`, the bit pattern the
-    /// `I64` lane reserves for `na`. The loader reruns the request on the
-    /// interpreter.
+    /// `I64` lane reserves for `na`. Chart code also returns it when a TA
+    /// call cannot use the selected window length. The loader reruns the
+    /// request on the interpreter.
     pub const ABI_MISMATCH: i32 = 6;
     /// `run`: the linked `ta.*` engine refused the artifact's own declaration
     /// table. Unreachable for a module this compiler emitted — the table is
@@ -210,7 +211,8 @@ pub mod status {
     /// an invalid risk directive. The blob wrote the precise message to the
     /// standalone WebAssembly error slot before returning; the glue's status mapping preserves it.
     pub const BROKER_FAILED: i32 = 11;
-    /// `run`: an input-backed TA parameter is outside its legal range.
+    /// `run`: an eager TA input parameter is invalid before the bar loop, or
+    /// a standalone WebAssembly TA call rejects its length on the recorded bar.
     pub const INVALID_TA_LENGTH: i32 = 12;
     /// Standalone WebAssembly: an executed `request.security` selected a
     /// timeframe the module cannot resample (a calendar week or month, or
