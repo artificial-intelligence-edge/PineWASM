@@ -521,8 +521,17 @@ pub enum AotError {
     UnsupportedInputKind(String),
     #[error("strategy metadata requires the interpreter-hosted Wasm tier")]
     StrategyRequiresInterpreter,
-    #[error("strategy feature unsupported for standalone WebAssembly: {feature}")]
-    StrategyFeatureUnsupported { feature: String },
+    #[error(
+        "strategy feature unsupported for standalone WebAssembly: {feature}{}",
+        reason_suffix(.reason.as_deref())
+    )]
+    StrategyFeatureUnsupported {
+        feature: String,
+        /// Why, when the compiler can say more than the feature's name: for
+        /// example, which limit a `request.security` expression exceeds.
+        /// It extends the message only; `feature` is unchanged.
+        reason: Option<String>,
+    },
     #[error("AOT supports single-function programs, found {0}")]
     MultipleFunctions(usize),
     #[error("program has no functions")]
@@ -555,6 +564,14 @@ pub enum AotError {
     StandaloneWasmInvalidOptions(String),
     #[error("this compiler build does not link the chart runtime")]
     ChartRuntimeUnavailable,
+}
+
+/// `"; reason"`, or nothing: the tail a refusal message gains when the
+/// compiler can say why a feature keeps the program out.
+fn reason_suffix(reason: Option<&str>) -> String {
+    reason
+        .map(|reason| format!("; {reason}"))
+        .unwrap_or_default()
 }
 
 /// What a refusal says about the program and about the backend.
@@ -676,6 +693,7 @@ fn preflight_standalone_wasm(program: &CsilProgram) -> Result<(), AotError> {
     if let Some(info) = &program.metadata.strategy {
         let feature = |feature: &str| AotError::StrategyFeatureUnsupported {
             feature: feature.to_string(),
+            reason: None,
         };
         // Requires intra-bar script re-execution with state rollback, an
         // emitter structural change, deferred.
@@ -1786,6 +1804,33 @@ fn supplied_argument(program: &CsilProgram, analysis: &analysis::Analysis, pc: u
         && source_map.get(pc) == source_map.get(pc + 1)
 }
 
+/// Why each `request.security` host site in `layout` stays one, as
+/// `"request.security: <reason>"` clauses joined by `"; "`, in site order
+/// without repeats; `None` when no such site has a recorded reason. A site
+/// left to the call that takes it as an argument is skipped, as in
+/// [`standalone_host_features`].
+fn security_refusal_reasons(
+    program: &CsilProgram,
+    analysis: &analysis::Analysis,
+    layout: &Layout,
+    projection: &projection::StandaloneWasmProjection,
+) -> Option<String> {
+    let mut reasons: Vec<String> = Vec::new();
+    for site in &layout.host_sites {
+        let pc = site.pc as usize;
+        if supplied_argument(program, analysis, pc) {
+            continue;
+        }
+        if let Some(refusal) = projection.security_refusals.get(&pc) {
+            let reason = format!("request.security: {refusal}");
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+    }
+    (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
 /// What [`StandaloneRefusal::host_features`] reports for a projected,
 /// analyzed program whose layout still imports `host.vm`.
 fn standalone_host_features(
@@ -2406,14 +2451,20 @@ fn standalone_wasm_preflight_as_written(
             return Err(StandaloneRefusal::new(
                 AotError::StrategyFeatureUnsupported {
                     feature: names.join(", "),
+                    reason: security_refusal_reasons(&program, &analysis, &layout, &projection),
                 },
                 first_host_site,
             ));
         }
         // `host.vm` names a mechanism. The refusal also carries the calls
-        // that need it, the way a strategy refusal names them in its error.
+        // that need it, the way a strategy refusal names them in its error,
+        // and why a `request.security` the module cannot serve needs it.
+        let mut detail = "program would import host.vm".to_string();
+        detail.push_str(&reason_suffix(
+            security_refusal_reasons(&program, &analysis, &layout, &projection).as_deref(),
+        ));
         return Err(StandaloneRefusal::new(
-            AotError::StandaloneWasmNotStandalone("program would import host.vm".to_string()),
+            AotError::StandaloneWasmNotStandalone(detail),
             first_host_site,
         )
         .with_host_features(standalone_host_features(&program, &analysis, &layout)));
