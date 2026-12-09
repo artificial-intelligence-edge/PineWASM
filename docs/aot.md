@@ -1168,9 +1168,11 @@ with the chart timeframe it evaluates on before a run:
   chart.
 
 Both leave out requests for the chart's own period (`""`, `timeframe.period`,
-or an option or held value naming it), which can never be below the chart,
-`time(timeframe)` lanes, which are not requests, and requests the projection
-erased as chart-only, which never run. `smallest_always_executed_literal` is
+or an empty option or held value), which can never be below the chart, and
+`time(timeframe)` lanes, which are not requests. They describe the module's
+own program: with the signal slice on, a request that reaches only display
+plots is sliced away and not counted; with it off, and for a strategy, which
+is always compiled whole first, every request counts. `smallest_always_executed_literal` is
 absent when no request qualifies for it, and the whole entry is absent when no
 request qualifies for `smallest_overall`; the first is never smaller than the
 second. Calendar weeks and months are never among them, because the module

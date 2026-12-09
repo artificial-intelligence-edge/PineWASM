@@ -138,10 +138,10 @@ pub(crate) struct StandaloneWasmProjection {
 /// the chart's own bars in the module, where the interpreter stops.
 ///
 /// Both leave out a request for the chart's own period (`""`,
-/// `timeframe.period`, or an option or held value naming it), which can
-/// never be below the chart, and a `time(timeframe)` lane, which is not a
-/// request. A read the projection erased as chart-only never executes, so it
-/// is left out too. `None` means no request qualifies.
+/// `timeframe.period`, or an empty option or held value), which can never be
+/// below the chart, and a `time(timeframe)` lane, which is not a request.
+/// They describe the program the module carries, so a request the signal
+/// slice removed is not counted. `None` means no request qualifies.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RequestTimeframes {
     /// Over the requests that run on every bar: a read in a block that every
