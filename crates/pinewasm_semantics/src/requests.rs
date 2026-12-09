@@ -794,11 +794,19 @@ impl<'r> Analyzer<'r> {
                 } => match self.request_macd_elements(state, args, call_span) {
                     Some(elements) => elements,
                     None => {
+                        // Only the chart's own symbol takes input lengths in
+                        // a hand-written `ta.ema` MACD; another symbol's
+                        // expression refuses input-selected values.
+                        let hint = if external_symbol.is_some() {
+                            "write the lengths as literals; a request for another symbol cannot take input lengths"
+                        } else {
+                            "write the lengths as literals, or write the MACD as `ta.ema` calls, which accept input lengths"
+                        };
                         self.error(
                             codes::E0244,
                             "`request.security` `ta.macd` lengths must be constants in the secondary context",
                             expression_arg.span(),
-                            "write the lengths as literals, or write the MACD as `ta.ema` calls, which accept input lengths",
+                            hint,
                         );
                         return self.error_expr(span);
                     }

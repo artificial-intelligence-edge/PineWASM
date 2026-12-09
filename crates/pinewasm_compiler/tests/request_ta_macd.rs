@@ -135,6 +135,43 @@ fn input_lengths_are_refused_with_the_ema_form_as_the_way_out() {
     ));
 }
 
+/// The label under an input-length refusal names the way out only where it
+/// exists: the hand-written `ta.ema` form takes input lengths on the chart's
+/// own symbol, but a request for another symbol refuses input-selected values
+/// in either form.
+#[test]
+fn the_input_length_hint_depends_on_the_symbol() {
+    let label = |symbol: &str| {
+        let source = format!(
+            "//@version=6\nindicator(\"M\")\n[m, s, h] = request.security({symbol}, \"D\", ta.macd(close, input.int(12, \"F\"), 26, 9))\nplot(m)\n"
+        );
+        compile(&source, CompileOptions::all())
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code.as_deref() == Some("E0244"))
+            .and_then(|diagnostic| diagnostic.labels.first())
+            .map(|label| label.message.clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        label("syminfo.tickerid").contains("accept input lengths"),
+        "{}",
+        label("syminfo.tickerid")
+    );
+    let external = label("\"NASDAQ:AAPL\"");
+    assert!(
+        external.contains("another symbol cannot take input lengths"),
+        "{external}"
+    );
+    // The hand-written form is refused for another symbol too.
+    assert!(!errors(concat!(
+        "fast = input.int(12, \"Fast\")\n",
+        "line = request.security(\"NASDAQ:AAPL\", \"D\", ta.ema(close, fast) - ta.ema(close, 26))\n",
+        "plot(line)\n",
+    ))
+    .is_empty());
+}
+
 /// A deterministic walk on one-hour bars with `na` closes at about 3% of bars
 /// (never at bar 0), when `holes` is set.
 fn feed(n: usize, holes: bool) -> MarketData {

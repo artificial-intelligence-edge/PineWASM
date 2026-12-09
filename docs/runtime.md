@@ -1844,13 +1844,15 @@ is rewritten by the front end into the `ta.ema` trees that define it: the line
 `ta.ema(source, fast) - ta.ema(source, slow)`, the signal
 `ta.ema(line, signal)` and the histogram `line - ta.ema(line, signal)`, each
 its own component tree with its own state. No new runtime node is involved.
-The values equal the hand-written `ta.ema` form bit for bit in the interpreter
-and in the standalone module, warm-up `na` and `na` bars in the feed included,
-and on the chart's own timeframe they equal the chart's `ta.macd`
-(`crates/pinewasm_compiler/tests/request_ta_macd.rs`,
+On each route the values equal the hand-written `ta.ema` form bit for bit,
+warm-up `na` and `na` bars in the feed included. With a plain series source
+such as `close`, the interpreter and the standalone module agree, and on the
+chart's own timeframe they equal the chart's `ta.macd` while the line stays
+finite (`crates/pinewasm_compiler/tests/request_ta_macd.rs`,
 `crates/pinewasm_aot/tests/request_ta_macd.rs`). Its lengths must be
-constants: an input length is `E0244`, and the message points to the
-hand-written `ta.ema` form, which accepts input lengths. Only that direct form
+constants: an input length is `E0244`. On the chart's own symbol the message
+points to the hand-written `ta.ema` form, which accepts input lengths there;
+a request for another symbol cannot take input lengths in either form. Only that direct form
 is rewritten. A chart-level `ta.macd` component read through a request, a
 helper that destructures `ta.macd` (`E0244`), and a helper that returns the
 `ta.macd` tuple (`E0225`) keep their refusals.
