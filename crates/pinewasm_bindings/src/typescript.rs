@@ -752,10 +752,11 @@ export interface TaInputBinding {
  * An integer TA parameter calculated from integer inputs. `ops` is postfix:
  * `{ Input: i }` pushes input `i`, `{ Const: c }` pushes `c`, `"Neg"` negates
  * the top value and `"Add"`, `"Sub"`, `"Mul"`, `"Rem"` combine the top two.
+ * `c` is a 64-bit integer, so it crosses the binding as a `bigint`.
  */
 export interface TaInputFormula {
   readonly target: TaInputTarget;
-  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: number } | string>;
+  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: bigint } | "Neg" | "Add" | "Sub" | "Mul" | "Rem">;
 }
 
 export interface StyleColorPaletteEntry {
@@ -2377,6 +2378,168 @@ mod rendering_contract_tests {
         } else {
             Err(errors.join("\n"))
         }
+    }
+
+    /// The alternatives `TaInputFormula.ops` declares, between
+    /// `ReadonlyArray<` and the closing `>;`.
+    fn ta_formula_op_alternatives(declarations: &str) -> Result<BTreeSet<String>, String> {
+        let (_, tail) = declarations
+            .split_once("export interface TaInputFormula {")
+            .ok_or("missing declaration TaInputFormula")?;
+        let body = tail.split("\n}\n").next().unwrap();
+        let line = body
+            .lines()
+            .map(str::trim)
+            .find_map(|line| line.strip_prefix("readonly ops: ReadonlyArray<"))
+            .ok_or("TaInputFormula declares no `readonly ops: ReadonlyArray<...>`")?;
+        let inner = line
+            .strip_suffix(">;")
+            .ok_or_else(|| format!("unterminated ops declaration {line:?}"))?;
+        let alternatives = union_alternatives(inner)
+            .ok_or_else(|| format!("ops is not a union of literals and objects: {inner:?}"))?;
+        Ok(alternatives.into_iter().map(str::to_string).collect())
+    }
+
+    /// The variant names serde knows for `T`, read from its derived
+    /// `Deserialize`, which passes them to `deserialize_enum`.
+    fn serde_variant_names<'de, T: serde::Deserialize<'de>>() -> BTreeSet<&'static str> {
+        use serde::de::value::Error;
+        struct Capture(Option<&'static [&'static str]>);
+        impl<'de> serde::Deserializer<'de> for &mut Capture {
+            type Error = Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Error> {
+                Err(serde::de::Error::custom("not an enum"))
+            }
+            fn deserialize_enum<V: serde::de::Visitor<'de>>(
+                self,
+                _: &'static str,
+                variants: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Error> {
+                self.0 = Some(variants);
+                Err(serde::de::Error::custom("captured"))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct identifier ignored_any
+            }
+        }
+        let mut capture = Capture(None);
+        let _ = T::deserialize(&mut capture);
+        capture
+            .0
+            .expect("expected a serde enum")
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// The declaration of every `TaFormulaOp` as the binding hands it to
+    /// JavaScript: a data variant is a one-key object and a unit variant `Neg`
+    /// is the bare string `"Neg"`, declared as that literal. `to_js` sends
+    /// 64-bit integers as `bigint` (`serialize_large_number_types_as_bigints`),
+    /// so `Const(i64)` is declared `bigint` and `Input(u32)` is `number`.
+    fn serialized_ta_formula_ops() -> BTreeSet<String> {
+        use pinewasm_compiler::TaFormulaOp;
+        // One value of each variant, checked against serde's own variant list
+        // so a new variant cannot be left out of the samples.
+        let samples = [
+            TaFormulaOp::Input(0),
+            TaFormulaOp::Const(0),
+            TaFormulaOp::Neg,
+            TaFormulaOp::Add,
+            TaFormulaOp::Sub,
+            TaFormulaOp::Mul,
+            TaFormulaOp::Rem,
+        ];
+        let sampled: BTreeSet<String> = samples
+            .iter()
+            .map(|op| match serde_json::to_value(op).unwrap() {
+                serde_json::Value::String(name) => name,
+                serde_json::Value::Object(map) => map.into_iter().next().unwrap().0,
+                other => panic!("unexpected TaFormulaOp serialization {other:?}"),
+            })
+            .collect();
+        let known: BTreeSet<String> = serde_variant_names::<TaFormulaOp>()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(sampled, known, "sample every TaFormulaOp variant");
+        samples
+            .iter()
+            .map(|op| {
+                let payload = match op {
+                    TaFormulaOp::Input(_) => Some("number"),
+                    TaFormulaOp::Const(_) => Some("bigint"),
+                    TaFormulaOp::Neg
+                    | TaFormulaOp::Add
+                    | TaFormulaOp::Sub
+                    | TaFormulaOp::Mul
+                    | TaFormulaOp::Rem => None,
+                };
+                match (serde_json::to_value(op).unwrap(), payload) {
+                    (serde_json::Value::String(name), None) => format!("\"{name}\""),
+                    (serde_json::Value::Object(map), Some(ty)) => {
+                        assert_eq!(map.len(), 1, "{map:?}");
+                        let (tag, value) = map.into_iter().next().unwrap();
+                        assert!(value.is_number(), "{tag} payload {value:?}");
+                        format!("{{ readonly {tag}: {ty} }}")
+                    }
+                    (other, _) => panic!("unexpected TaFormulaOp serialization {other:?}"),
+                }
+            })
+            .collect()
+    }
+
+    fn check_ta_formula_op_declaration(declarations: &str) -> Result<(), String> {
+        let declared = ta_formula_op_alternatives(declarations)?;
+        let serialized = serialized_ta_formula_ops();
+        if declared == serialized {
+            Ok(())
+        } else {
+            Err(format!(
+                "stale TaInputFormula.ops: declared {declared:?}, serialized {serialized:?}"
+            ))
+        }
+    }
+
+    #[test]
+    fn ta_formula_op_declaration_names_every_serialized_operation() {
+        if let Err(error) = check_ta_formula_op_declaration(*CONTRACT) {
+            panic!("{error}");
+        }
+    }
+
+    #[test]
+    fn ta_formula_op_declaration_check_rejects_drift() {
+        let line = "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\">;";
+        assert_eq!(CONTRACT.matches(line).count(), 1);
+        for (to, why) in [
+            ("| string>;", "a bare string"),
+            (
+                "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\">;",
+                "a dropped name",
+            ),
+            (
+                "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\" | \"Div\">;",
+                "an extra name",
+            ),
+        ] {
+            let error =
+                check_ta_formula_op_declaration(&CONTRACT.replacen(line, to, 1)).expect_err(why);
+            assert!(
+                error.contains("TaInputFormula.ops") || error.contains("ops is not a union"),
+                "{why}: {error}"
+            );
+        }
+        let renamed = CONTRACT.replacen(
+            "{ readonly Const: bigint }",
+            "{ readonly Constant: bigint }",
+            1,
+        );
+        let error = check_ta_formula_op_declaration(&renamed).unwrap_err();
+        assert!(error.contains("stale TaInputFormula.ops"), "{error}");
     }
 
     #[test]
