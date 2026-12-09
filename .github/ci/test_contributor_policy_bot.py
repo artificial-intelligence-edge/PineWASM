@@ -53,7 +53,7 @@ def find_bash():
 BASH = find_bash()
 JQ = shutil.which("jq")
 SHA256 = constant("AGREEMENT_SHA256")
-SENTENCE = "I have read the PineWASM Contributor License Agreement, version 1.0, and I agree to it."
+SENTENCE = "I have read the PineWASM Contributor License Agreement, version 1.1, and I agree to it."
 BOT = {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"}
 ALICE = {"login": "alice", "id": 101, "type": "User"}
 BOB = {"login": "bob", "id": 202, "type": "User"}
@@ -86,7 +86,7 @@ def script_text():
     return text
 
 
-def record(user, comment_id=500, version="1.0", sha=SHA256, author=BOT, extra="", edited=False):
+def record(user, comment_id=500, version="1.1", sha=SHA256, author=BOT, extra="", edited=False):
     body = (f"<!-- pinewasm-cla-record v1 version={version} text_sha256={sha} "
             f"user_id={user['id']} comment_id={comment_id} -->\n"
             f"Recorded: @{user['login']} accepted the PineWASM Contributor License Agreement, "
@@ -594,7 +594,7 @@ class Bot(unittest.TestCase):
 
     def test_wrong_sentences_are_rejected_with_a_reaction(self):
         for body in [SENTENCE[:-1], SENTENCE.lower(), "> " + SENTENCE, SENTENCE + " Not really.",
-                     SENTENCE.replace("1.0", "1.1"), "`" + SENTENCE + "`",
+                     SENTENCE.replace("1.1", "1.0"), "`" + SENTENCE + "`",
                      SENTENCE.replace("a", "а", 1), "I agree"]:
             with self.subTest(repr(body)):
                 self.state = fresh_state()
@@ -643,7 +643,7 @@ class Bot(unittest.TestCase):
 
     def test_version_bump_invalidates_old_records(self):
         self.setup_pr(5, ALICE, SHA_A, signed=[ALICE])
-        bumped = self.script.replace("AGREEMENT_VERSION='1.0'", "AGREEMENT_VERSION='1.1'")
+        bumped = self.script.replace("AGREEMENT_VERSION='1.1'", "AGREEMENT_VERSION='1.2'")
         self.run_bot("push", {}, script=bumped)
         self.assertEqual(self.states(SHA_A), ["failure"])
 
@@ -651,21 +651,21 @@ class Bot(unittest.TestCase):
         pr = self.setup_pr(5, ALICE, SHA_A)
         bob_pr = self.setup_pr(6, BOB, SHA_B, signed=[BOB])
         self.run_bot("pull_request_target", self.pr_event(pr))
-        self.assertIn("version 1.0, and I agree", self.notice(5))
-        bumped = self.script.replace("AGREEMENT_VERSION='1.0'", "AGREEMENT_VERSION='1.1'")
-        self.run_bot("push", {}, script=bumped)
         self.assertIn("version 1.1, and I agree", self.notice(5))
-        self.assertNotIn("version 1.0", self.notice(5))
+        bumped = self.script.replace("AGREEMENT_VERSION='1.1'", "AGREEMENT_VERSION='1.2'")
+        self.run_bot("push", {}, script=bumped)
+        self.assertIn("version 1.2, and I agree", self.notice(5))
+        self.assertNotIn("version 1.1", self.notice(5))
         # Bob's old acceptance no longer counts, so he is now asked too.
         self.assertEqual(self.states(SHA_B), ["failure"])
-        self.assertIn("version 1.1, and I agree", self.notice(6))
+        self.assertIn("version 1.2, and I agree", self.notice(6))
         self.assertIsNotNone(bob_pr)
 
     def test_failed_record_read_during_a_recheck_withdraws_old_successes(self):
         pr = self.setup_pr(5, ALICE, SHA_A, signed=[ALICE])
         self.run_bot("pull_request_target", self.pr_event(pr))
         self.assertEqual(self.states(SHA_A), ["success"])
-        bumped = self.script.replace("AGREEMENT_VERSION='1.0'", "AGREEMENT_VERSION='1.1'")
+        bumped = self.script.replace("AGREEMENT_VERSION='1.1'", "AGREEMENT_VERSION='1.2'")
         self.state["fail"] = ["GET /issues/2/comments"]
         r = self.run_bot("push", {}, script=bumped)
         self.assertNotEqual(r.returncode, 0)
@@ -678,7 +678,7 @@ class Bot(unittest.TestCase):
         self.assertIsNone(self.notice(5))
 
     def test_version_bump_changes_the_sentence_too(self):
-        bumped = self.script.replace("AGREEMENT_VERSION='1.0'", "AGREEMENT_VERSION='1.1'")
+        bumped = self.script.replace("AGREEMENT_VERSION='1.1'", "AGREEMENT_VERSION='1.2'")
         self.sign(sign_comment(ALICE), script=bumped)
         self.assertEqual(self.records(), [])
 
@@ -1002,7 +1002,7 @@ class RealConstants(unittest.TestCase):
                          "CLA.md changed: update AGREEMENT_SHA256, and AGREEMENT_VERSION if the terms changed")
         version = constant("AGREEMENT_VERSION")
         self.assertIn(f"\nVersion {version}\n", text.decode())
-        sentence = SENTENCE.replace("1.0", version)
+        sentence = SENTENCE.replace("1.1", version)
         self.assertIn(f"\n{sentence}\n", text.decode())
         self.assertIn('readonly ACCEPT_SENTENCE="I have read the PineWASM Contributor License Agreement, '
                       'version ${AGREEMENT_VERSION}, and I agree to it."', real_script_text())

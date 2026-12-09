@@ -1,6 +1,6 @@
 # PineWASM Individual Contributor License Agreement
 
-Version 1.0
+Version 1.1
 
 This agreement is between you and AI Edge LLC ("AI Edge"). It records the
 rights you give AI Edge in your contributions to PineWASM, and what AI Edge
@@ -16,7 +16,7 @@ Read this agreement, then post this comment, exactly as written, on a pull
 request in this repository:
 
 ```text
-I have read the PineWASM Contributor License Agreement, version 1.0, and I agree to it.
+I have read the PineWASM Contributor License Agreement, version 1.1, and I agree to it.
 ```
 
 Posting that comment from your GitHub account is your signature. You only

@@ -61,8 +61,8 @@ jobs:
           readonly MAINTAINER_ID=77113505
           readonly DEFAULT_BRANCH='main'
           readonly RECORDS_ISSUE=33
-          readonly AGREEMENT_VERSION='1.0'
-          readonly AGREEMENT_SHA256='4a02e0a22aa8473d6d3ea84ff719705b34c743a5203db40923606a2cf5a208b1'
+          readonly AGREEMENT_VERSION='1.1'
+          readonly AGREEMENT_SHA256='1f199e9d377a2d7d997fbb33551393710bdfac2998e2a545316b7cf4b001ae53'
           readonly ACCEPT_SENTENCE="I have read the PineWASM Contributor License Agreement, version ${AGREEMENT_VERSION}, and I agree to it."
           readonly BOT_LOGIN='github-actions[bot]'
           readonly BOT_ID=41898282
