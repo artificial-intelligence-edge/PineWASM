@@ -13,8 +13,7 @@ Contributions, you and AI Edge agree as follows.
 ## How to accept
 
 Read this agreement, then post this comment, exactly as written, on a pull
-request in this repository or on the repository's contributor agreement
-issue:
+request in this repository:
 
 ```text
 I have read the PineWASM Contributor License Agreement, version 1.0, and I agree to it.
