@@ -516,7 +516,7 @@ fn a_calendar_call_without_a_literal_timezone_still_needs_a_host() {
             "strategy(\"Exchange\")\nif {call} == 1\n    strategy.entry(\"L\", strategy.long)\n"
         );
         match build(&source) {
-            Err(AotError::StrategyFeatureUnsupported { feature: named }) => {
+            Err(AotError::StrategyFeatureUnsupported { feature: named, .. }) => {
                 assert_eq!(named, feature, "{call}");
             }
             other => panic!("{call}: {other:?}"),
@@ -659,7 +659,7 @@ fn a_timestamp_without_a_fixed_literal_timezone_still_needs_a_host() {
         match build(&source) {
             // `syminfo.timezone` is named too: the module has no exchange
             // timezone as a string either.
-            Err(AotError::StrategyFeatureUnsupported { feature }) => {
+            Err(AotError::StrategyFeatureUnsupported { feature, .. }) => {
                 assert!(
                     feature.split(", ").any(|f| f == "timestamp"),
                     "{call}: {feature}"
@@ -1143,7 +1143,7 @@ fn timeframe_period_as_a_string_still_needs_a_host() {
             "strategy(\"Period\")\nif {condition}\n    strategy.entry(\"L\", strategy.long)\n"
         );
         match build(&source) {
-            Err(AotError::StrategyFeatureUnsupported { feature }) => {
+            Err(AotError::StrategyFeatureUnsupported { feature, .. }) => {
                 assert_eq!(feature, features, "{condition}");
             }
             other => panic!("{condition}: {other:?}"),
@@ -1157,7 +1157,7 @@ fn a_strategy_refusal_names_the_call_not_the_argument_the_compiler_supplied() {
     // argument; the script wrote only the call.
     let supplied = "strategy(\"Supplied\")\nif str.length(ticker.standard()) > 3\n    strategy.entry(\"L\", strategy.long)\n";
     match build(supplied) {
-        Err(AotError::StrategyFeatureUnsupported { feature }) => {
+        Err(AotError::StrategyFeatureUnsupported { feature, .. }) => {
             assert_eq!(feature, "str.length, ticker.standard");
         }
         other => panic!("{other:?}"),
@@ -1165,7 +1165,7 @@ fn a_strategy_refusal_names_the_call_not_the_argument_the_compiler_supplied() {
     // Written out, the argument is the script's own and is named too.
     let written = "strategy(\"Written\")\nif str.length(ticker.standard(syminfo.tickerid)) > 3\n    strategy.entry(\"L\", strategy.long)\n";
     match build(written) {
-        Err(AotError::StrategyFeatureUnsupported { feature }) => {
+        Err(AotError::StrategyFeatureUnsupported { feature, .. }) => {
             assert_eq!(feature, "str.length, syminfo.tickerid, ticker.standard");
         }
         other => panic!("{other:?}"),

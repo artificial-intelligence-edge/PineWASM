@@ -1122,6 +1122,28 @@ lengths reaches the module as three `ta.ema` programs, one per component, as
 the compiler rewrites it (`docs/runtime.md`), so it needs no node of its own
 and gives the bits of the hand-written `ta.ema` form.
 
+Whether the evaluator carries an expression is one shared check,
+`pinewasm_hir::htf_shape::htf_expr_shape`, which works on the expression and
+the program's input declarations only, so the front end can call it as well
+as this backend. It refuses, in this order: more than 16 ta slots or 16
+history slots; a node the evaluator has no operation for (a true/false result,
+`barstate.islast`, `barstate.isrealtime`, a history offset taken from an
+input, a branch chosen by an `input.enum`, the `na` literal, a series that is
+not a price or volume, a `ta.*` other than the eight above, a length that is
+not a literal in range, an `input.int` or a calculated length); a stack deeper
+than 32 cells or more than 32 engine lanes; and a payload over 255 words. The
+payload counts its header word and every option of an input-selected
+timeframe, so it does not depend on which option is selected. A request the
+module cannot serve stays a `host.vm` site, and the refusal says why: the
+message of `StandaloneWasmNotStandalone` (`program would import host.vm`) and
+of a strategy's `StrategyFeatureUnsupported` gains one
+`; request.security: <reason>` clause per distinct reason, in site order, for
+example `; request.security: the expression has 17 ta.* calls; the module
+carries at most 16`. The reasons also cover a plain series read from another
+symbol, a calendar week or month, a timeframe chosen by an expression, and a
+timeframe no option of which the module can serve. The error's kind, class, site and feature are unchanged.
+A true/false request result is still refused earlier, as a type conflict.
+
 A request carries the chart's own bars and none of the other feeds or clocks
 the interpreter's host can supply, which leaves these documented differences
 from the interpreter:
