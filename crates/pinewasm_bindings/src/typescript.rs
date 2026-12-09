@@ -752,10 +752,11 @@ export interface TaInputBinding {
  * An integer TA parameter calculated from integer inputs. `ops` is postfix:
  * `{ Input: i }` pushes input `i`, `{ Const: c }` pushes `c`, `"Neg"` negates
  * the top value and `"Add"`, `"Sub"`, `"Mul"`, `"Rem"` combine the top two.
+ * `c` is a 64-bit integer, so it crosses the binding as a `bigint`.
  */
 export interface TaInputFormula {
   readonly target: TaInputTarget;
-  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: number } | "Neg" | "Add" | "Sub" | "Mul" | "Rem">;
+  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: bigint } | "Neg" | "Add" | "Sub" | "Mul" | "Rem">;
 }
 
 export interface StyleColorPaletteEntry {
@@ -2399,14 +2400,50 @@ mod rendering_contract_tests {
         Ok(alternatives.into_iter().map(str::to_string).collect())
     }
 
-    /// The declaration of every `TaFormulaOp` as serde writes it: a data
-    /// variant `Input(u32)` is `{"Input": 0}`, declared
-    /// `{ readonly Input: number }`, and a unit variant `Neg` is the bare
-    /// string `"Neg"`, declared as that literal.
+    /// The variant names serde knows for `T`, read from its derived
+    /// `Deserialize`, which passes them to `deserialize_enum`.
+    fn serde_variant_names<'de, T: serde::Deserialize<'de>>() -> BTreeSet<&'static str> {
+        use serde::de::value::Error;
+        struct Capture(Option<&'static [&'static str]>);
+        impl<'de> serde::Deserializer<'de> for &mut Capture {
+            type Error = Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Error> {
+                Err(serde::de::Error::custom("not an enum"))
+            }
+            fn deserialize_enum<V: serde::de::Visitor<'de>>(
+                self,
+                _: &'static str,
+                variants: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Error> {
+                self.0 = Some(variants);
+                Err(serde::de::Error::custom("captured"))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct identifier ignored_any
+            }
+        }
+        let mut capture = Capture(None);
+        let _ = T::deserialize(&mut capture);
+        capture
+            .0
+            .expect("expected a serde enum")
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// The declaration of every `TaFormulaOp` as the binding hands it to
+    /// JavaScript: a data variant is a one-key object and a unit variant `Neg`
+    /// is the bare string `"Neg"`, declared as that literal. `to_js` sends
+    /// 64-bit integers as `bigint` (`serialize_large_number_types_as_bigints`),
+    /// so `Const(i64)` is declared `bigint` and `Input(u32)` is `number`.
     fn serialized_ta_formula_ops() -> BTreeSet<String> {
         use pinewasm_compiler::TaFormulaOp;
-        // One value of each variant. The exhaustive match makes a new variant
-        // a compile error here until it is declared.
+        // One value of each variant, checked against serde's own variant list
+        // so a new variant cannot be left out of the samples.
         let samples = [
             TaFormulaOp::Input(0),
             TaFormulaOp::Const(0),
@@ -2416,28 +2453,41 @@ mod rendering_contract_tests {
             TaFormulaOp::Mul,
             TaFormulaOp::Rem,
         ];
-        for sample in samples {
-            match sample {
-                TaFormulaOp::Input(_)
-                | TaFormulaOp::Const(_)
-                | TaFormulaOp::Neg
-                | TaFormulaOp::Add
-                | TaFormulaOp::Sub
-                | TaFormulaOp::Mul
-                | TaFormulaOp::Rem => {}
-            }
-        }
-        samples
+        let sampled: BTreeSet<String> = samples
             .iter()
             .map(|op| match serde_json::to_value(op).unwrap() {
-                serde_json::Value::String(name) => format!("\"{name}\""),
-                serde_json::Value::Object(map) => {
-                    assert_eq!(map.len(), 1, "{map:?}");
-                    let (tag, payload) = map.into_iter().next().unwrap();
-                    assert!(payload.is_number(), "{tag} payload {payload:?}");
-                    format!("{{ readonly {tag}: number }}")
-                }
+                serde_json::Value::String(name) => name,
+                serde_json::Value::Object(map) => map.into_iter().next().unwrap().0,
                 other => panic!("unexpected TaFormulaOp serialization {other:?}"),
+            })
+            .collect();
+        let known: BTreeSet<String> = serde_variant_names::<TaFormulaOp>()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(sampled, known, "sample every TaFormulaOp variant");
+        samples
+            .iter()
+            .map(|op| {
+                let payload = match op {
+                    TaFormulaOp::Input(_) => Some("number"),
+                    TaFormulaOp::Const(_) => Some("bigint"),
+                    TaFormulaOp::Neg
+                    | TaFormulaOp::Add
+                    | TaFormulaOp::Sub
+                    | TaFormulaOp::Mul
+                    | TaFormulaOp::Rem => None,
+                };
+                match (serde_json::to_value(op).unwrap(), payload) {
+                    (serde_json::Value::String(name), None) => format!("\"{name}\""),
+                    (serde_json::Value::Object(map), Some(ty)) => {
+                        assert_eq!(map.len(), 1, "{map:?}");
+                        let (tag, value) = map.into_iter().next().unwrap();
+                        assert!(value.is_number(), "{tag} payload {value:?}");
+                        format!("{{ readonly {tag}: {ty} }}")
+                    }
+                    (other, _) => panic!("unexpected TaFormulaOp serialization {other:?}"),
+                }
             })
             .collect()
     }
@@ -2458,38 +2508,6 @@ mod rendering_contract_tests {
     fn ta_formula_op_declaration_names_every_serialized_operation() {
         if let Err(error) = check_ta_formula_op_declaration(*CONTRACT) {
             panic!("{error}");
-        }
-    }
-
-    /// `Const` and `Input` are declared `number`. Their payloads serialize as
-    /// JSON integers that a JavaScript number holds exactly: an input index is
-    /// a `u32`, and the validator refuses a constant beyond `2^53 - 1` in
-    /// magnitude (`TA_FORMULA_MAX_CONST`).
-    #[test]
-    fn ta_formula_op_payloads_are_exact_javascript_numbers() {
-        use pinewasm_compiler::TaFormulaOp;
-        let max = (1_i64 << 53) - 1;
-        for (op, expected) in [
-            (TaFormulaOp::Const(max), serde_json::json!({ "Const": max })),
-            (
-                TaFormulaOp::Const(-max),
-                serde_json::json!({ "Const": -max }),
-            ),
-            (
-                TaFormulaOp::Input(u32::MAX),
-                serde_json::json!({ "Input": u32::MAX }),
-            ),
-        ] {
-            let value = serde_json::to_value(op).unwrap();
-            assert_eq!(value, expected);
-            let text = serde_json::to_string(&op).unwrap();
-            let payload = value.as_object().unwrap().values().next().unwrap();
-            let exact = payload.as_i64().unwrap();
-            assert_eq!(
-                exact as f64 as i64, exact,
-                "{text} is not exact in a double"
-            );
-            assert_eq!(serde_json::from_str::<TaFormulaOp>(&text).unwrap(), op);
         }
     }
 
@@ -2516,8 +2534,8 @@ mod rendering_contract_tests {
             );
         }
         let renamed = CONTRACT.replacen(
-            "{ readonly Const: number }",
-            "{ readonly Constant: number }",
+            "{ readonly Const: bigint }",
+            "{ readonly Constant: bigint }",
             1,
         );
         let error = check_ta_formula_op_declaration(&renamed).unwrap_err();
