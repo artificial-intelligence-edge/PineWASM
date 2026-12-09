@@ -18,19 +18,21 @@ run(program, data, options):
     validate market data (equal-length OHLCV arrays,   # else MalformedMarketData
                           finite positive mintick)
     bars = min(data.bars, options.max_bars?)
-    slot_ring = program.history_ring()  # power of two; covers max_bars_back,
-                                        # literal slot offsets, and window lengths
-    user_slots = [ [na; slot_ring] for each series slot ]
+    program_ring = program.history_ring()  # power of two; covers max_bars_back,
+                                           # literal slot offsets, and window lengths
+    ring[s] = min(program_ring,            # power of two; covers slot s's own
+                  (max(depth[s], 1) + 1).next_power_of_two())  # deepest read
+    user_slots = [ [na; ring[s]] for each series slot s ]
     written    = [ false      for each series slot ]   # "ever stored", persists across bars
     plots      = [ [na; bars] for each plot slot ]
     for bar in 0..bars:
         if bar > 0:
             for each persistent (`var`) slot s:        # carry-forward
-                user_slots[s][bar & (slot_ring - 1)] =
-                    user_slots[s][(bar - 1) & (slot_ring - 1)]
+                user_slots[s][bar & (ring[s] - 1)] =
+                    user_slots[s][(bar - 1) & (ring[s] - 1)]
                 # carry-forward does NOT set written[s]
         for each non-persistent slot s:
-            user_slots[s][bar & (slot_ring - 1)] = na  # clear recycled cell
+            user_slots[s][bar & (ring[s] - 1)] = na    # clear recycled cell
         stack.clear()
         pc = 0
         budget = options.max_instructions_per_bar
@@ -1592,11 +1594,21 @@ redraws identically after a rollback (the draw counter is snapshotted).
 ## Bounded user-slot history
 
 The interpreter and AOT runtime store each user series slot in a bounded,
-power-of-two ring rather than allocating one cell per chart bar. The ring size
-is `(program.history_depth() + 1).next_power_of_two()`, where `history_depth()`
-is the maximum of the effective `max_bars_back`, literal user-slot offsets, and
-`WINDOW_MEAN` lengths minus one. Slot-storage memory is therefore independent
-of chart length. Reads still implement `bar - offset` and return `na` before bar
+power-of-two ring rather than allocating one cell per chart bar. The program
+ring is `(program.history_depth() + 1).next_power_of_two()`, where
+`history_depth()` is the maximum of the effective `max_bars_back` (when a slot
+is read at a runtime offset), literal user-slot offsets, and `WINDOW_MEAN`
+lengths minus one. The interpreter gives each slot a ring sized from that
+slot's own deepest read instead (at least one bar, never larger than the
+program ring), as the AOT layout does; a slot read only at the current bar
+keeps two cells however deep another slot reads. The per-slot depths come from
+`pinewasm_csil::slot_history_depths_with_ta_inputs`, which classifies each
+instruction exactly as `history_depth()` does. Slot `s` holds bar `b` at
+`b & (ring[s] - 1)`, and because every slot ring is a power of two no larger
+than the program ring, `(b & (program_ring - 1)) & (ring[s] - 1)` names the
+same cell. The memory preflight still charges every slot at the program ring.
+Slot-storage memory is therefore independent of chart length. Reads still
+implement `bar - offset` and return `na` before bar
 0; realtime snapshots capture and restore only the current ring cell for each
 non-`varip` slot. Ring reuse and realtime rollback are verified by
 `slot_history_is_a_ring_not_one_cell_per_bar` and the realtime tests in
