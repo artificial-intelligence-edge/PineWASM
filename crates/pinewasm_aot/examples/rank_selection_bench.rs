@@ -174,8 +174,34 @@ fn main() {
                 .filter(|row| row["status"] == "ok")
                 .map(|row| &row["digest"])
                 .collect();
+            if digests.len() < 2 {
+                failures.push(format!(
+                    "{}: fewer than two routes ran, so nothing was compared",
+                    case.name
+                ));
+            }
             if digests.windows(2).any(|pair| pair[0] != pair[1]) {
                 failures.push(format!("{}: routes disagree: {digests:?}", case.name));
+            }
+        }
+        // Every route must run, or refuse for one of the expected reasons:
+        // the run-time median is refused by both builders, and without the
+        // chart runtime linked the chart builder refuses every program. A
+        // budget stop or any other error fails the benchmark.
+        for row in &rows {
+            let status = row["status"].as_str().unwrap_or("");
+            let expected = status == "ok"
+                || status == "refused (WindowStatisticDynamic)"
+                || status == "refused (ChartRuntimeUnavailable)"
+                || (row["route"] == "chart"
+                    && !chart_runtime_linked()
+                    && status.contains("ChartRuntimeUnavailable"));
+            if !expected {
+                failures.push(format!(
+                    "{}: the {} route failed: {status}",
+                    case.name,
+                    row["route"].as_str().unwrap_or("?")
+                ));
             }
         }
         for row in &rows {
