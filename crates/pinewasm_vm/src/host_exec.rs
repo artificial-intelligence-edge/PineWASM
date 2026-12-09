@@ -1421,7 +1421,7 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
-        let (htf_seconds, calendar) = self.resolve_security_timeframe(
+        let (htf_seconds, calendar, chart_relative) = self.resolve_security_timeframe(
             spec.htf_seconds,
             spec.timeframe_expr,
             spec.calendar_months,
@@ -1435,6 +1435,7 @@ impl Vm {
             spec.source,
             htf_seconds,
             calendar,
+            chart_relative,
             spec.gaps_on,
             spec.lookahead_on,
             pc,
@@ -1456,13 +1457,14 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
-        let (htf_seconds, calendar) =
+        let (htf_seconds, calendar, chart_relative) =
             self.resolve_security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security_expr(
             expr,
             htf_seconds,
             calendar,
+            chart_relative,
             gaps_on,
             lookahead_on,
             pc,

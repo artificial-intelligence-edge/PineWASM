@@ -49,8 +49,19 @@ use thiserror::Error;
 
 mod primary_samples;
 
-type SecurityMemoKey = (BuiltinSeries, i64, resample::CalendarAlignment, bool, bool);
-type SecurityExprMemoKey = (usize, i64, resample::CalendarAlignment, bool, bool);
+// The `bool` after the alignment is `chart_relative`: a request for the
+// chart's own timeframe (operand 0 or a timeframe resolving to `""`) reads the
+// chart's bars, so it must not share a cached series with a literal that
+// resolves to the same seconds and groups on that literal's grid.
+type SecurityMemoKey = (
+    BuiltinSeries,
+    i64,
+    resample::CalendarAlignment,
+    bool,
+    bool,
+    bool,
+);
+type SecurityExprMemoKey = (usize, i64, resample::CalendarAlignment, bool, bool, bool);
 type SecurityMemo = HashMap<SecurityMemoKey, Vec<Option<f64>>>;
 type SecurityExprMemo = HashMap<SecurityExprMemoKey, Vec<Option<f64>>>;
 
@@ -7173,13 +7184,19 @@ impl Vm {
     /// Request timeframes are run-constant: positive seconds are literals,
     /// zero means the chart period, and `-(input_id + 1)` names a string input.
     /// Resolve the latter on each run so host overrides affect resampling.
+    ///
+    /// The returned flag is `true` for a chart-relative request: operand 0
+    /// (`""` or `timeframe.period` written in the call), or an input or input
+    /// expression whose selected timeframe is exactly `""`. Such a request
+    /// reads the chart's own bars, one bucket per bar, instead of grouping
+    /// on the chart period's grid. A blank `" "` is not chart-relative.
     fn resolve_security_timeframe(
         &self,
         htf_seconds: i64,
         timeframe_expr: Option<&str>,
         calendar_months: Option<u32>,
         pc: usize,
-    ) -> Result<(i64, resample::CalendarAlignment), RuntimeError> {
+    ) -> Result<(i64, resample::CalendarAlignment, bool), RuntimeError> {
         if timeframe_expr.is_none() && htf_seconds > 0 {
             return Ok((
                 htf_seconds,
@@ -7187,6 +7204,7 @@ impl Vm {
                     resample::CalendarAlignment::Fixed,
                     resample::CalendarAlignment::Months,
                 ),
+                false,
             ));
         }
         let selected_expression = if let Some(encoded) = timeframe_expr {
@@ -7236,14 +7254,10 @@ impl Vm {
         } else {
             None
         };
-        let timeframe = if let Some(ref selected) = selected_expression {
-            if selected.is_empty() {
-                self.data.timeframe.as_str()
-            } else {
-                selected.as_str()
-            }
+        let selected = if let Some(ref selected) = selected_expression {
+            selected.as_str()
         } else if htf_seconds == 0 {
-            self.data.timeframe.as_str()
+            ""
         } else {
             let input = u32::try_from(-i128::from(htf_seconds) - 1).map_err(|_| {
                 self.fail(
@@ -7252,13 +7266,19 @@ impl Vm {
                     pc,
                 )
             })?;
-            self.security_input_timeframe(input).ok_or_else(|| {
+            self.security_input_selection(input).ok_or_else(|| {
                 self.fail(
                     RuntimeErrorKind::InvalidProgram,
                     format!("request.security timeframe input {input} is unavailable"),
                     pc,
                 )
             })?
+        };
+        let chart_relative = selected.is_empty();
+        let timeframe = if chart_relative {
+            self.data.timeframe.as_str()
+        } else {
+            selected
         };
         let seconds = timeframe_in_seconds(timeframe);
         const MAX_TF_SECONDS: i64 = 100 * 366 * 86_400;
@@ -7269,7 +7289,7 @@ impl Vm {
                 pc,
             ));
         }
-        Ok((seconds, chart_calendar_alignment(timeframe)))
+        Ok((seconds, chart_calendar_alignment(timeframe), chart_relative))
     }
 
     /// Stop the run when the feed's bars cannot be grouped into `seconds`
@@ -7293,21 +7313,27 @@ impl Vm {
     }
 
     fn security_input_timeframe(&self, input: u32) -> Option<&str> {
+        let selected = self.security_input_selection(input)?;
+        Some(if selected.is_empty() {
+            self.data.timeframe.as_str()
+        } else {
+            selected
+        })
+    }
+
+    /// The timeframe string input `input` selects this run (the host's value,
+    /// else the declared default), as written: `""` stays empty.
+    fn security_input_selection(&self, input: u32) -> Option<&str> {
         let decl = self.program.inputs.get(input as usize)?;
         if decl.kind != InputKind::String {
             return None;
         }
-        let selected = match self.options.inputs.get(&input) {
+        Some(match self.options.inputs.get(&input) {
             Some(InputValue::String(value)) => value.as_str(),
             _ => match &decl.defval {
                 InputValue::String(value) => value.as_str(),
                 _ => return None,
             },
-        };
-        Some(if selected.is_empty() {
-            self.data.timeframe.as_str()
-        } else {
-            selected
         })
     }
 
@@ -7317,8 +7343,10 @@ impl Vm {
     /// `source` is evaluated over each HTF bar, then mapped back per chart bar
     /// honoring `gaps_on`/`lookahead_on` (see
     /// [`resample::Resampled::map_to_chart_bars`]). The whole back-mapped
-    /// series is memoized per `(source, htf_seconds, gaps_on, lookahead_on)`
-    /// site on first use, so the resample runs once per run, not once per bar.
+    /// series is memoized per `(source, htf_seconds, calendar, chart_relative,
+    /// gaps_on, lookahead_on)` site on first use, so the resample runs once
+    /// per run, not once per bar. A chart-relative request reads the chart's
+    /// own bars ([`resample::resample_chart_bars`]).
     /// A gap / not-yet-available bucket, or a non-finite aggregate, reads `na`.
     // The arguments intentionally mirror the validated ReadSecurity opcode.
     #[allow(clippy::too_many_arguments)]
@@ -7328,6 +7356,7 @@ impl Vm {
         source: BuiltinSeries,
         htf_seconds: i64,
         calendar: resample::CalendarAlignment,
+        chart_relative: bool,
         gaps_on: bool,
         lookahead_on: bool,
         pc: usize,
@@ -7336,9 +7365,18 @@ impl Vm {
         if let Some(selector) = selector {
             return Ok(self.read_request(selector));
         }
-        let key = (source, htf_seconds, calendar, gaps_on, lookahead_on);
+        let key = (
+            source,
+            htf_seconds,
+            calendar,
+            chart_relative,
+            gaps_on,
+            lookahead_on,
+        );
         if !self.security_memo.contains_key(&key) {
-            self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
+            if !chart_relative {
+                self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
+            }
             self.charge_extra_work(budget, self.bars as u64, pc)?;
             self.charge_extra_work(
                 budget,
@@ -7355,6 +7393,7 @@ impl Vm {
                 source,
                 htf_seconds,
                 calendar,
+                chart_relative,
                 gaps_on,
                 lookahead_on,
             );
@@ -7382,6 +7421,7 @@ impl Vm {
         expr: &HtfExpr,
         htf_seconds: i64,
         calendar: resample::CalendarAlignment,
+        chart_relative: bool,
         gaps_on: bool,
         lookahead_on: bool,
         pc: usize,
@@ -7393,11 +7433,14 @@ impl Vm {
             std::ptr::from_ref::<HtfExpr>(expr) as usize,
             htf_seconds,
             calendar,
+            chart_relative,
             gaps_on,
             lookahead_on,
         );
         if !self.security_expr_memo.contains_key(&key) {
-            self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
+            if !chart_relative {
+                self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
+            }
             self.charge_extra_work(
                 budget,
                 (self.data.request_time_close.len() as u64).saturating_mul(32),
@@ -7450,6 +7493,7 @@ impl Vm {
                 &resolved,
                 htf_seconds,
                 calendar,
+                chart_relative,
                 gaps_on,
                 lookahead_on,
                 self.realtime_active.then_some(self.bar),
@@ -7870,16 +7914,19 @@ impl Vm {
     /// per-bucket values are computed once — carrying the secondary context's
     /// own `ta.*` state across HTF bars — then indexed back through
     /// [`resample::Resampled::map_to_chart_bars`].
+    // The arguments mirror the resolved ReadSecurityExpr operands.
+    #[allow(clippy::too_many_arguments)]
     fn compute_security_expr_series(
         data: &MarketData,
         expr: &HtfExpr,
         htf_seconds: i64,
         calendar: resample::CalendarAlignment,
+        chart_relative: bool,
         gaps_on: bool,
         lookahead_on: bool,
         realtime_chart_bar: Option<usize>,
     ) -> Vec<Option<f64>> {
-        let r = resample::resample_aligned_security(data, htf_seconds, calendar);
+        let r = Self::security_buckets(data, htf_seconds, calendar, chart_relative);
         let realtime_bucket = realtime_chart_bar
             .and_then(|chart_bar| r.bucket_of.get(chart_bar).copied())
             .and_then(|bucket| u32::try_from(bucket).ok());
@@ -9020,6 +9067,23 @@ impl Vm {
         Ok(Value::Na)
     }
 
+    /// The buckets a request reads. A chart-relative request reads the
+    /// chart's own bars, one bucket per bar, on every chart timeframe and
+    /// without a host's `requestBars` or `requestTimeClose` lane, as the
+    /// standalone module does. Any other request groups on its timeframe.
+    fn security_buckets(
+        data: &MarketData,
+        htf_seconds: i64,
+        calendar: resample::CalendarAlignment,
+        chart_relative: bool,
+    ) -> resample::Resampled {
+        if chart_relative {
+            resample::resample_chart_bars(data)
+        } else {
+            resample::resample_aligned_security(data, htf_seconds, calendar)
+        }
+    }
+
     /// Resample `data` to `htf_seconds` and back-map builtin `source` per chart
     /// bar under `gaps_on`/`lookahead_on`. Pure over the feed (no `self`
     /// state), so it is deterministic and cacheable.
@@ -9028,10 +9092,11 @@ impl Vm {
         source: BuiltinSeries,
         htf_seconds: i64,
         calendar: resample::CalendarAlignment,
+        chart_relative: bool,
         gaps_on: bool,
         lookahead_on: bool,
     ) -> Vec<Option<f64>> {
-        let r = resample::resample_aligned_security(data, htf_seconds, calendar);
+        let r = Self::security_buckets(data, htf_seconds, calendar, chart_relative);
         let gaps = if gaps_on {
             resample::Gaps::On
         } else {
