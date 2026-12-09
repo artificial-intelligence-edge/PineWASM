@@ -61,6 +61,9 @@ pub mod text_format;
 
 pub mod footprint;
 
+// The standalone module's request evaluator: which `HtfExpr` it carries.
+pub mod htf_shape;
+
 // ---------------------------------------------------------------------------
 // Types and qualifiers
 // ---------------------------------------------------------------------------
