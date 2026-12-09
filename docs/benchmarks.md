@@ -318,7 +318,9 @@ at window lengths 5, 50 and 2,000:
   standalone module, and every route of a row must report the same digest;
 - the run-time-length `ta.median` runs on the interpreter only. The chart and
   standalone builders must refuse it (`WindowStatisticDynamic`), and the
-  harness fails if either accepts it.
+  harness fails if either accepts it. A chart builder without the linked
+  runtime refuses every program first (`ChartRuntimeUnavailable`), and the
+  harness records that refusal instead.
 
 A row's digest is the SHA-256 of its plot lane's bits. The chart route needs
 a compiler built with `PINEWASM_AOT_CHART_RUNTIME` (see [AOT](aot.md));

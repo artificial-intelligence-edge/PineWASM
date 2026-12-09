@@ -148,6 +148,18 @@ fn main() {
                             "status": "refused (WindowStatisticDynamic)",
                         }));
                     }
+                    // Without the chart runtime linked, the chart builder
+                    // refuses every program before it looks at the code.
+                    Some(reason)
+                        if route == "chart"
+                            && !chart_runtime_linked()
+                            && reason.contains("ChartRuntimeUnavailable") =>
+                    {
+                        rows.push(json!({
+                            "case": case.name, "route": route,
+                            "status": "refused (ChartRuntimeUnavailable)",
+                        }));
+                    }
                     other => failures.push(format!(
                         "{}: the {route} builder must refuse WindowStatisticDynamic, got {other:?}",
                         case.name
