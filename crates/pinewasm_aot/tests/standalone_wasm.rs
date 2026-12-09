@@ -611,7 +611,7 @@ fn a_source_language_strategy_compiles_to_standalone_wasm_with_named_feature_gat
     assert!(
         matches!(
             &error,
-            AotError::StrategyFeatureUnsupported { feature } if feature == "calc_on_order_fills"
+            AotError::StrategyFeatureUnsupported { feature, .. } if feature == "calc_on_order_fills"
         ),
         "expected the named feature gate, got {error:?}"
     );
@@ -3916,6 +3916,196 @@ fn a_timeframe_input_with_no_servable_option_still_refuses() {
     assert!(
         matches!(error, AotError::StandaloneWasmNotStandalone(_)),
         "got {error:?}"
+    );
+    assert!(
+        error.to_string().ends_with(
+            "program would import host.vm; request.security: the module cannot serve its \
+             timeframe; it serves fixed lengths up to 100 years, not calendar weeks or months"
+        ),
+        "{error}"
+    );
+}
+
+/// A same-symbol request the module cannot serve keeps its refusal: the
+/// same code, kind, class and host feature as before. The message now ends
+/// with which condition failed, for an indicator and a `strategy()` source.
+#[test]
+fn a_request_the_module_cannot_serve_names_the_failed_condition() {
+    let terms = |n: usize, term: &str| vec![term; n].join(" + ");
+    let smas = |n: usize| {
+        (0..n)
+            .map(|i| format!("ta.sma(close, {})", i + 2))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+    let nested = |depth: usize| {
+        (1..depth).fold("close".to_string(), |inner, _| format!("close + ({inner})"))
+    };
+    let cases: Vec<(String, String, &str)> = vec![
+        (
+            "\"240\"".into(),
+            terms(128, "close"),
+            "the request encodes to 256 words with its header and timeframe options; the module carries at most 255",
+        ),
+        (
+            "\"240\"".into(),
+            smas(17),
+            "the expression has 17 ta.* calls; the module carries at most 16",
+        ),
+        (
+            "\"240\"".into(),
+            (1..=17)
+                .map(|offset| format!("close[{offset}]"))
+                .collect::<Vec<_>>()
+                .join(" + "),
+            "the expression has 17 history reads; the module carries at most 16",
+        ),
+        (
+            "\"240\"".into(),
+            nested(33),
+            "the expression nests 33 values deep; the module carries at most 32",
+        ),
+        (
+            "\"240\"".into(),
+            "close[off]".into(),
+            "the expression uses a history offset taken from an input",
+        ),
+        (
+            "\"1W\"".into(),
+            "close".into(),
+            "its timeframe is calendar weeks, which need the exchange time zone",
+        ),
+        (
+            "\"3M\"".into(),
+            "close".into(),
+            "its timeframe is calendar months, which need the exchange time zone",
+        ),
+    ];
+    for (timeframe, expression, reason) in &cases {
+        for declaration in ["indicator(\"SHAPE\")", "strategy(\"SHAPE\")"] {
+            let source = format!(
+                "{declaration}\noff = input.int(2)\nx = request.security(syminfo.tickerid, {timeframe}, {expression})\nplot(close > x ? 1 : -1, \"Signal\")\n"
+            );
+            let strategy = declaration.starts_with("strategy");
+            let error = compile_standalone_wasm_program(
+                &compile_csil(&source),
+                &StandaloneWasmOptions {
+                    signal_plot: (!strategy).then_some(0),
+                    module_type: StandaloneWasmModuleType::Strategy,
+                },
+            )
+            .expect_err("the module cannot serve the request");
+            let expected = if strategy {
+                format!(
+                    "strategy feature unsupported for standalone WebAssembly: request.security; \
+                     request.security: {reason}"
+                )
+            } else {
+                format!(
+                    "standalone WebAssembly export requires a standalone-eligible program: \
+                     program would import host.vm; request.security: {reason}"
+                )
+            };
+            assert_eq!(error.to_string(), expected, "{declaration} {expression}");
+            match &error {
+                AotError::StrategyFeatureUnsupported { feature, .. } => {
+                    assert!(strategy);
+                    assert_eq!(feature, "request.security");
+                }
+                AotError::StandaloneWasmNotStandalone(_) => assert!(!strategy),
+                other => panic!("{declaration} {expression}: {other:?}"),
+            }
+            assert_eq!(error.class(), pinewasm_aot::RefusalClass::Capability);
+        }
+    }
+
+    // Another symbol's feed needs a host whatever the expression.
+    let error = compile_standalone_wasm_sliced(
+        "indicator(\"OTHER\")\nx = request.security(\"NASDAQ:AAPL\", \"240\", close)\nplot(close > x ? 1 : -1, \"Signal\")\n",
+        0,
+        true,
+    )
+    .expect_err("another symbol");
+    assert!(
+        error
+            .to_string()
+            .ends_with("host.vm; request.security: it reads another symbol"),
+        "{error}"
+    );
+
+    // Two requests that fail differently are both named, in site order.
+    let source = format!(
+        "indicator(\"TWO\")\nx = request.security(syminfo.tickerid, \"1W\", close)\ny = request.security(syminfo.tickerid, \"240\", {})\nplot(close > x + y ? 1 : -1, \"Signal\")\n",
+        smas(17)
+    );
+    let error = compile_standalone_wasm_sliced(&source, 0, true).expect_err("two requests");
+    assert!(
+        error.to_string().ends_with(
+            "host.vm; request.security: its timeframe is calendar weeks, which need the exchange \
+             time zone; request.security: the expression has 17 ta.* calls; the module carries \
+             at most 16"
+        ),
+        "{error}"
+    );
+
+    // A true/false result is still the type conflict it was, until the module
+    // carries boolean request results.
+    let error = compile_standalone_wasm_sliced(
+        "indicator(\"BOOL\")\nx = request.security(syminfo.tickerid, \"240\", close > open)\nplot(x ? 1 : -1, \"Signal\")\n",
+        0,
+        true,
+    )
+    .expect_err("a boolean request result");
+    assert!(matches!(error, AotError::TypeConflict(_)), "{error:?}");
+    assert_eq!(error.class(), pinewasm_aot::RefusalClass::Internal);
+}
+
+/// The payload limit counts an input-selected timeframe's whole option table,
+/// so a request at the 255-word edge builds once and serves every selection;
+/// one more option refuses it by name.
+#[test]
+fn a_request_payload_at_the_edge_builds_and_serves_every_selection() {
+    // A header word, four option words and `-(close + ... + close)` over
+    // 125 terms (250 words): 255 words.
+    let sum = vec!["close"; 125].join(" + ");
+    let source = |options: &str| {
+        format!(
+            "indicator(\"EDGE\")\ntf = input.string(\"60\", \"Trend Timeframe\", options=[{options}])\nh = request.security(syminfo.tickerid, tf, -({sum}))\nplot(na(h) ? 0 : close * 125 + h > 0 ? 1 : -1, \"Signal\")\n"
+        )
+    };
+    let edge = source("\"60\", \"240\", \"D\", \"W\"");
+    let wasm = compile_standalone_wasm_sliced(&edge, 0, true).expect("255 words build");
+    let bars = spaced_walk(400, 3_600_000, true);
+    let mut module = StandaloneWasm::new(&wasm);
+    for (index, option) in ["60", "240", "D"].into_iter().enumerate() {
+        let got = module
+            .evaluate(&wire(
+                &format!("\"params\":{{\"trend_timeframe\":{index}}},"),
+                &bars,
+            ))
+            .expect("a servable option");
+        let expected = vm_posture_with(&edge, 0, &bars, "60", &[(0, option)]);
+        assert_same_signals(
+            &posture_signals(&got),
+            &expected,
+            &format!("option {option:?}"),
+        );
+    }
+    assert_eq!(
+        module
+            .evaluate(&wire("\"params\":{\"trend_timeframe\":3},", &bars))
+            .expect_err("a calendar week"),
+        "Indicator failure: this request.security timeframe is not available in standalone WebAssembly"
+    );
+
+    let over = source("\"60\", \"240\", \"D\", \"W\", \"120\"");
+    let error = compile_standalone_wasm_sliced(&over, 0, true).expect_err("256 words");
+    assert!(
+        error.to_string().ends_with(
+            "host.vm; request.security: the request encodes to 256 words with its header and \
+             timeframe options; the module carries at most 255"
+        ),
+        "{error}"
     );
 }
 

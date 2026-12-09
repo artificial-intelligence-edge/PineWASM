@@ -605,7 +605,15 @@ is stored as both an integer and a float:
 `class`, `kind` and `site` are additional properties. A
 `StandaloneWasmNotStandalone` refusal's `feature` names the Pine calls that
 need `host.vm`, for the program the refusal reports on (the signal slice when
-one applies). A strategy refusal's `feature` names the unsupported feature and
+one applies). When one of them is a `request.security` the module cannot
+serve, `message` usually also says why, after the imports, as
+`; request.security: <reason>` (for example `program would import host.vm;
+request.security: the request encodes to 256 words with its header and
+timeframe options; the module carries at most 255`). An expression requested
+from another symbol does not carry a reason yet. A strategy's `StandaloneWasmStrategyFeatureUnsupported` message
+gains the same clauses. `code`, `imports`, `feature`, `class`, `kind` and
+`site` do not change; the reason is for people, so classify on the properties,
+not on the text. A strategy refusal's `feature` names the unsupported feature and
 never an argument the compiler supplied for a call, such as the
 `timeframe.period` that `timeframe.in_seconds()` reads. Collection and object operations that
 have a native lowering are left out while any other call is named, because
