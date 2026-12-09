@@ -1116,7 +1116,11 @@ on the chart or in a request, is also evaluated once in the run prelude with
 the same checked arithmetic, and status 12 rejects an invalid selection before
 any bar runs, so status 14 is reached by a requested `ta.ema` length, whose
 formula is only inline. An `input.source` inside the expression reads its
-declared default, as everywhere in standalone WebAssembly.
+declared default, as everywhere in standalone WebAssembly. A destructured
+`request.security(sym, tf, ta.macd(source, fast, slow, signal))` with constant
+lengths reaches the module as three `ta.ema` programs, one per component, as
+the compiler rewrites it (`docs/runtime.md`), so it needs no node of its own
+and gives the bits of the hand-written `ta.ema` form.
 
 A request carries the chart's own bars and none of the other feeds or clocks
 the interpreter's host can supply, which leaves these documented differences
