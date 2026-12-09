@@ -491,7 +491,7 @@ only where the session leaves no doubt:
 | Buckets | Grouped when | Otherwise |
 | --- | --- | --- |
 | A chart-relative `request.security` (`""`, `timeframe.period`, or a timeframe input that selects `""`) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
-| Any other timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket | — |
+| Any other timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket, and a `W` or `M` literal groups each bar by its nominal close date, so bars that open in different weeks or months can merge | — |
 | Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused |
 | One day | as above, or the session opens and closes within one local day, or the host supplies a `tradingDay` lane (which then groups the days) | refused |
 | Several days (`2D`) | the session is `24x7`, or none is declared and the exchange keeps UTC | refused |
@@ -1673,7 +1673,7 @@ ordinary alias. Those forms use `MarketData::timeframe` at run time, including
 in external-symbol host selectors. On the chart's own feed they read the
 chart's own bars, one requested bar per chart bar. Direct string inputs, including
 `input.timeframe()`, use the selected host override on each run; an empty
-selection uses the chart timeframe. A const-qualified nonempty string alias
+selection is chart-relative and reads the chart's own bars. A const-qualified nonempty string alias
 retains its literal selector. Input-stable ternaries can also choose a
 timeframe from string or boolean inputs. The VM resolves the chosen timeframe
 once per run, including for compound same-feed expressions and external host

@@ -766,7 +766,7 @@ the interpreter:
   equal to the chart period puts two bars that open within one slot of that
   grid in one bucket. On a fixed-offset clock the interpreter groups it the
   same way; under any other timezone the module groups it on UTC, where the
-  interpreter uses the exchange's clock;
+  interpreter holds the exchange's offset at the first bar;
 - a fixed offset, with buckets the session settles (`docs/runtime.md`'s
   table, without a `tradingDay` lane, which requests do not carry): grouped
   from local midnight, bar for bar as the interpreter groups them;

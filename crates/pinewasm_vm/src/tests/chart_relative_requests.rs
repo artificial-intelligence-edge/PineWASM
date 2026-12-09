@@ -269,3 +269,34 @@ fn weekly_and_monthly_charts_read_their_own_bars_with_or_without_a_trading_day_l
         }
     }
 }
+
+/// State carried across bars inside a chart-relative request (`ta.ema`, a
+/// history read) and `gaps_on` follow the chart's own series bar for bar, on
+/// an off-grid feed with holes in the 5-minute grid.
+#[test]
+fn chart_relative_requests_carry_state_and_gaps_like_the_chart() {
+    let data = feed(
+        &[4, 5, 6, 11, 12, 13, 20, 21, 22, 23].map(|m| T0 + m * MINUTE),
+        "5",
+    );
+    for timeframe in ["\"\"", "timeframe.period"] {
+        let source = format!(
+            "//@version=6\nindicator(\"Chart-relative state\")\n\
+             plot(ta.ema(close, 3))\n\
+             plot(request.security(syminfo.tickerid, {timeframe}, ta.ema(close, 3)))\n\
+             plot(close[1])\n\
+             plot(request.security(syminfo.tickerid, {timeframe}, close[1]))\n\
+             plot(request.security(syminfo.tickerid, {timeframe}, ta.ema(close, 3), gaps = barmerge.gaps_on))\n\
+             plot(request.security(syminfo.tickerid, {timeframe}, close, gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_on))\n"
+        );
+        let plots = plots(&source, &data);
+        assert_eq!(plots[1], plots[0], "ta.ema: {timeframe}");
+        assert_eq!(plots[3], plots[2], "close[1]: {timeframe}");
+        assert_eq!(plots[4], plots[0], "gaps_on ta.ema: {timeframe}");
+        assert_eq!(
+            plots[5],
+            own_bars(&data),
+            "gaps_on lookahead_on close: {timeframe}"
+        );
+    }
+}

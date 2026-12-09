@@ -656,7 +656,9 @@ pub(crate) fn resample_fixed_kernel<T: TimeAxis, B, S: BarSource<B>>(
 /// not the feed's first bar. `htf_seconds` must be positive; a feed with zero
 /// bars yields an empty result.
 pub fn resample(data: &MarketData, htf_seconds: i64) -> Resampled {
-    // A bucket no longer than the chart's period holds one chart bar. Read
+    // A bucket no longer than the chart's period groups on its own grid, so
+    // on an off-grid feed two chart bars can share one; a chart-relative
+    // request reads the chart's own bars instead of these buckets. Read
     // on the first bar's offset, so a repeated wall-clock hour (clocks going
     // back) cannot merge two bars into one bucket.
     let (bars, bucket_of) = if htf_seconds <= timeframe_in_seconds(&data.timeframe) {
