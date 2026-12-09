@@ -168,7 +168,7 @@ impl fmt::Display for HtfShapeError {
             ),
             HtfShapeError::PayloadWords(words) => write!(
                 f,
-                "the expression encodes to {words} words; the module carries at most {MAX_HTF_PAYLOAD_WORDS}"
+                "the request encodes to {words} words with its header and timeframe options; the module carries at most {MAX_HTF_PAYLOAD_WORDS}"
             ),
         }
     }

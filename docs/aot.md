@@ -1135,9 +1135,9 @@ message of `StandaloneWasmNotStandalone` (`program would import host.vm`) and
 of a strategy's `StrategyFeatureUnsupported` gains one
 `; request.security: <reason>` clause per distinct reason, in site order, for
 example `; request.security: the expression has 17 ta.* calls; the module
-carries at most 16`. The reasons also cover another symbol, a calendar week or
-month, a timeframe chosen by an expression, and a timeframe no option of which
-the module can serve. The error's kind, class, site and feature are unchanged.
+carries at most 16`. The reasons also cover a plain series read from another
+symbol, a calendar week or month, a timeframe chosen by an expression, and a
+timeframe no option of which the module can serve. The error's kind, class, site and feature are unchanged.
 A true/false request result is still refused earlier, as a type conflict.
 
 A request carries the chart's own bars and none of the other feeds or clocks

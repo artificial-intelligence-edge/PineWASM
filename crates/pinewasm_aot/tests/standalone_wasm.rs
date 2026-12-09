@@ -3941,7 +3941,7 @@ fn a_request_the_module_cannot_serve_names_the_failed_condition() {
         (
             "\"240\"".into(),
             terms(128, "close"),
-            "the expression encodes to 256 words; the module carries at most 255",
+            "the request encodes to 256 words with its header and timeframe options; the module carries at most 255",
         ),
         (
             "\"240\"".into(),
@@ -4098,8 +4098,8 @@ fn a_request_payload_at_the_edge_builds_and_serves_every_selection() {
     let error = compile_standalone_wasm_sliced(&over, 0, true).expect_err("256 words");
     assert!(
         error.to_string().ends_with(
-            "host.vm; request.security: the expression encodes to 256 words; the module \
-             carries at most 255"
+            "host.vm; request.security: the request encodes to 256 words with its header and \
+             timeframe options; the module carries at most 255"
         ),
         "{error}"
     );
