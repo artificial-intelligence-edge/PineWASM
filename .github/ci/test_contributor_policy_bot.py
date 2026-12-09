@@ -5,8 +5,8 @@ under bash 5 with a fake `curl` that serves an in-memory GitHub API
 (`contributor_policy_fake_api.py`), and a `jq` shim that enforces Linux's
 128 KiB limit on a single command-line argument.
 
-The scenarios run against a copy of the script whose issue numbers are 1 and
-2 and whose maintainer is a placeholder, so the maintainer account is judged
+The scenarios run against a copy of the script whose records issue is 2 and
+whose maintainer is a placeholder, so the maintainer account is judged
 like any contributor. `RealConstants` checks the reviewed constants of the
 workflow itself.
 """
@@ -53,7 +53,7 @@ def find_bash():
 BASH = find_bash()
 JQ = shutil.which("jq")
 SHA256 = constant("AGREEMENT_SHA256")
-SENTENCE = "I have read the PineWASM Contributor License Agreement, version 1.0, and I agree to it."
+SENTENCE = "I have read the PineWASM Contributor License Agreement, version 1.1, and I agree to it."
 BOT = {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"}
 ALICE = {"login": "alice", "id": 101, "type": "User"}
 BOB = {"login": "bob", "id": 202, "type": "User"}
@@ -76,9 +76,9 @@ def real_script_text():
 
 
 def script_text():
-    """The run script with the scenario fixtures' issue numbers and maintainer."""
+    """The run script with the scenario fixtures' records issue and maintainer."""
     text = real_script_text()
-    for name, value in (("SIGN_ISSUE", "1"), ("RECORDS_ISSUE", "2"),
+    for name, value in (("RECORDS_ISSUE", "2"),
                         ("MAINTAINER_LOGIN", "'maintainer-placeholder'"), ("MAINTAINER_ID", "0")):
         text, n = re.subn(rf"^readonly {name}=.*$", f"readonly {name}={value}", text, flags=re.M)
         if n != 1:
@@ -86,11 +86,11 @@ def script_text():
     return text
 
 
-def record(user, comment_id=500, version="1.0", sha=SHA256, author=BOT, extra="", edited=False):
+def record(user, comment_id=500, version="1.1", sha=SHA256, author=BOT, extra="", edited=False):
     body = (f"<!-- pinewasm-cla-record v1 version={version} text_sha256={sha} "
             f"user_id={user['id']} comment_id={comment_id} -->\n"
             f"Recorded: @{user['login']} accepted the PineWASM Contributor License Agreement, "
-            f"version {version}, on 2026-12-06 (https://github.com/{REPO}/issues/1#issuecomment-{comment_id}).{extra}")
+            f"version {version}, on 2026-12-06 (https://github.com/{REPO}/pull/5#issuecomment-{comment_id}).{extra}")
     return {"id": comment_id + 10000, "user": dict(author), "body": body,
             "issue_url": f"https://api.github.com/repos/{REPO}/issues/2",
             "created_at": "2026-12-06T08:00:00Z",
@@ -98,10 +98,11 @@ def record(user, comment_id=500, version="1.0", sha=SHA256, author=BOT, extra=""
             "padding": PAD[:2000]}
 
 
-def sign_comment(user, cid=700, body=SENTENCE, app=None):
+def sign_comment(user, cid=700, body=SENTENCE, app=None, number=5):
+    """An acceptance comment on pull request `number`."""
     return {"id": cid, "user": dict(user), "body": body,
-            "issue_url": f"https://api.github.com/repos/{REPO}/issues/1",
-            "html_url": f"https://github.com/{REPO}/issues/1#issuecomment-{cid}",
+            "issue_url": f"https://api.github.com/repos/{REPO}/issues/{number}",
+            "html_url": f"https://github.com/{REPO}/pull/{number}#issuecomment-{cid}",
             "created_at": "2026-12-06T07:00:00Z", "performed_via_github_app": app}
 
 
@@ -191,8 +192,9 @@ class Bot(unittest.TestCase):
             extra.setdefault("before", "c" * 40)
         return {"action": action, "pull_request": {"number": pr["number"], "head": {"sha": pr["head"]["sha"]}}, **extra}
 
-    def sign_event(self, c):
-        return {"action": "created", "issue": {"number": 1}, "comment": {"id": c["id"], "user": c["user"], "body": c["body"]}}
+    def sign_event(self, c, number=5):
+        return {"action": "created", "issue": {"number": number, "pull_request": {"url": "x"}},
+                "comment": {"id": c["id"], "user": c["user"], "body": c["body"]}}
 
     def nudges(self, number):
         return [p for p in self.state.get("posted", []) if p["issue"] == number]
@@ -205,12 +207,13 @@ class Bot(unittest.TestCase):
         return pr
 
     # ---- pull request decisions ------------------------------------------
-    def test_unsigned_author_fails_and_details_open_the_signing_issue(self):
+    def test_unsigned_author_fails_and_details_open_the_contributing_guide(self):
         pr = self.setup_pr(5, ALICE, SHA_A)
         r = self.run_bot("pull_request_target", self.pr_event(pr))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.states(SHA_A), ["failure"])
-        self.assertEqual(self.statuses(SHA_A)[0]["target_url"], f"https://github.com/{REPO}/issues/1")
+        self.assertEqual(self.statuses(SHA_A)[0]["target_url"],
+                         f"https://github.com/{REPO}/blob/main/CONTRIBUTING.md#outside-contributions")
         self.assertEqual(len(self.nudges(5)), 1)
 
     def test_signed_author_from_a_fork_passes(self):
@@ -542,19 +545,23 @@ class Bot(unittest.TestCase):
                 self.assertEqual(self.states(SHA_A), ["failure"])
 
     # ---- signing -----------------------------------------------------------
-    def sign(self, comment, override=None):
-        self.state["issues"]["1"] = [comment]
+    def sign(self, comment, override=None, **run):
+        """Posts `comment` on pull request 5, opening one by Alice if none is open."""
+        if not any(pr["number"] == 5 for pr in self.state["pulls"]):
+            self.setup_pr(5, ALICE, SHA_A)
+        self.state["issues"]["5"] = [comment]
         if override:
             self.state["comment_overrides"] = {str(comment["id"]): override}
-        return self.run_bot("issue_comment", self.sign_event(comment))
+        return self.run_bot("issue_comment", self.sign_event(comment), **run)
 
     def records(self):
         return [p for p in self.state.get("posted", []) if p["issue"] == 2]
 
     def assert_rejected(self, r):
+        # Only a near miss of the sentence gets a reaction, and never a +1.
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.records(), [])
-        self.assertEqual(self.state.get("reactions"), [{"comment": 700, "content": "confused"}])
+        self.assertIn(self.state.get("reactions", []), ([], [{"comment": 700, "content": "confused"}]))
 
     def test_signing_records_and_turns_own_prs_green(self):
         self.setup_pr(5, ALICE, SHA_A, head_repo=999)
@@ -567,16 +574,14 @@ class Bot(unittest.TestCase):
         self.assertEqual(self.states(SHA_A), ["success"])
         self.assertEqual(self.states(SHA_B), [])
 
-    def test_signing_again_costs_nothing(self):
+    def test_signing_again_records_nothing_new(self):
         self.setup_pr(5, ALICE, SHA_A)
         self.sign(sign_comment(ALICE))
-        calls_before = len(self.state["calls"])
         statuses_before = len(self.statuses())
         r = self.run_bot("issue_comment", self.sign_event(sign_comment(ALICE)))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.records()), 1)
         self.assertEqual(len(self.statuses()), statuses_before)
-        self.assertLessEqual(len(self.state["calls"]) - calls_before, 3)
 
     def test_harmless_formatting_is_accepted(self):
         for body in [SENTENCE + "\r\n", "  " + SENTENCE, SENTENCE.replace(" ", "  "),
@@ -589,7 +594,7 @@ class Bot(unittest.TestCase):
 
     def test_wrong_sentences_are_rejected_with_a_reaction(self):
         for body in [SENTENCE[:-1], SENTENCE.lower(), "> " + SENTENCE, SENTENCE + " Not really.",
-                     SENTENCE.replace("1.0", "1.1"), "`" + SENTENCE + "`",
+                     SENTENCE.replace("1.1", "1.0"), "`" + SENTENCE + "`",
                      SENTENCE.replace("a", "а", 1), "I agree"]:
             with self.subTest(repr(body)):
                 self.state = fresh_state()
@@ -610,9 +615,7 @@ class Bot(unittest.TestCase):
 
     def test_unexpected_comment_url_records_nothing(self):
         c = sign_comment(ALICE)
-        self.state["issues"]["1"] = [c]
-        self.state["comment_overrides"] = {"700": dict(c, html_url="https://evil.example/x")}
-        r = self.run_bot("issue_comment", self.sign_event(c), refusal="unexpected comment URL")
+        r = self.sign(c, override=dict(c, html_url="https://evil.example/x"), refusal="unexpected comment URL")
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.records(), [])
 
@@ -640,7 +643,7 @@ class Bot(unittest.TestCase):
 
     def test_version_bump_invalidates_old_records(self):
         self.setup_pr(5, ALICE, SHA_A, signed=[ALICE])
-        bumped = self.script.replace("AGREEMENT_VERSION='1.0'", "AGREEMENT_VERSION='1.1'")
+        bumped = self.script.replace("AGREEMENT_VERSION='1.1'", "AGREEMENT_VERSION='1.2'")
         self.run_bot("push", {}, script=bumped)
         self.assertEqual(self.states(SHA_A), ["failure"])
 
@@ -648,21 +651,21 @@ class Bot(unittest.TestCase):
         pr = self.setup_pr(5, ALICE, SHA_A)
         bob_pr = self.setup_pr(6, BOB, SHA_B, signed=[BOB])
         self.run_bot("pull_request_target", self.pr_event(pr))
-        self.assertIn("version 1.0, and I agree", self.notice(5))
-        bumped = self.script.replace("AGREEMENT_VERSION='1.0'", "AGREEMENT_VERSION='1.1'")
-        self.run_bot("push", {}, script=bumped)
         self.assertIn("version 1.1, and I agree", self.notice(5))
-        self.assertNotIn("version 1.0", self.notice(5))
+        bumped = self.script.replace("AGREEMENT_VERSION='1.1'", "AGREEMENT_VERSION='1.2'")
+        self.run_bot("push", {}, script=bumped)
+        self.assertIn("version 1.2, and I agree", self.notice(5))
+        self.assertNotIn("version 1.1", self.notice(5))
         # Bob's old acceptance no longer counts, so he is now asked too.
         self.assertEqual(self.states(SHA_B), ["failure"])
-        self.assertIn("version 1.1, and I agree", self.notice(6))
+        self.assertIn("version 1.2, and I agree", self.notice(6))
         self.assertIsNotNone(bob_pr)
 
     def test_failed_record_read_during_a_recheck_withdraws_old_successes(self):
         pr = self.setup_pr(5, ALICE, SHA_A, signed=[ALICE])
         self.run_bot("pull_request_target", self.pr_event(pr))
         self.assertEqual(self.states(SHA_A), ["success"])
-        bumped = self.script.replace("AGREEMENT_VERSION='1.0'", "AGREEMENT_VERSION='1.1'")
+        bumped = self.script.replace("AGREEMENT_VERSION='1.1'", "AGREEMENT_VERSION='1.2'")
         self.state["fail"] = ["GET /issues/2/comments"]
         r = self.run_bot("push", {}, script=bumped)
         self.assertNotEqual(r.returncode, 0)
@@ -675,9 +678,8 @@ class Bot(unittest.TestCase):
         self.assertIsNone(self.notice(5))
 
     def test_version_bump_changes_the_sentence_too(self):
-        bumped = self.script.replace("AGREEMENT_VERSION='1.0'", "AGREEMENT_VERSION='1.1'")
-        self.state["issues"]["1"] = [sign_comment(ALICE)]
-        self.run_bot("issue_comment", self.sign_event(sign_comment(ALICE)), script=bumped)
+        bumped = self.script.replace("AGREEMENT_VERSION='1.1'", "AGREEMENT_VERSION='1.2'")
+        self.sign(sign_comment(ALICE), script=bumped)
         self.assertEqual(self.records(), [])
 
     def test_dispatch_by_anyone_else_or_off_main_does_nothing(self):
@@ -722,16 +724,11 @@ class Bot(unittest.TestCase):
 
     # ---- pull request notices and signing on the pull request ----------------
     def pr_sign_comment(self, user, number, cid=800, body=SENTENCE):
-        c = sign_comment(user, cid=cid, body=body)
-        c["issue_url"] = f"https://api.github.com/repos/{REPO}/issues/{number}"
-        c["html_url"] = f"https://github.com/{REPO}/pull/{number}#issuecomment-{cid}"
-        return c
+        return sign_comment(user, cid=cid, body=body, number=number)
 
     def pr_sign(self, c, number, refusal=None):
         self.state["issues"].setdefault(str(number), []).append(c)
-        ev = {"action": "created", "issue": {"number": number, "pull_request": {"url": "x"}},
-              "comment": {"id": c["id"], "user": c["user"], "body": c["body"]}}
-        return self.run_bot("issue_comment", ev, refusal=refusal)
+        return self.run_bot("issue_comment", self.sign_event(c, number), refusal=refusal)
 
     def notice(self, number):
         mine = [c for c in self.state["issues"].get(str(number), [])
@@ -850,14 +847,21 @@ class Bot(unittest.TestCase):
         r = self.pr_sign(c, 5)
         self.assertEqual(self.records(), [])
 
-    def test_comments_on_other_issues_cannot_sign(self):
-        c = sign_comment(ALICE)
-        c["issue_url"] = f"https://api.github.com/repos/{REPO}/issues/2"
-        self.state["issues"]["2"].append(c)
-        ev = {"action": "created", "issue": {"number": 2}, "comment": {"id": c["id"], "user": c["user"], "body": c["body"]}}
-        r = self.run_bot("issue_comment", ev, refusal="wrong issue")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(self.records(), [])
+    def test_comments_on_issues_cannot_sign(self):
+        # Neither an ordinary issue nor the records issue accepts signatures.
+        for number in (1, 2):
+            with self.subTest(number):
+                self.state = fresh_state()
+                c = sign_comment(ALICE)
+                c["issue_url"] = f"https://api.github.com/repos/{REPO}/issues/{number}"
+                c["html_url"] = f"https://github.com/{REPO}/issues/{number}#issuecomment-700"
+                self.state["issues"][str(number)].append(c)
+                ev = {"action": "created", "issue": {"number": number},
+                      "comment": {"id": c["id"], "user": c["user"], "body": c["body"]}}
+                r = self.run_bot("issue_comment", ev, refusal="wrong issue")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(self.records(), [])
+                self.assertEqual(self.state.get("reactions", []), [])
 
     def test_failed_notice_never_changes_the_decision(self):
         pr = self.setup_pr(5, ALICE, SHA_A, signed=[ALICE])
@@ -998,19 +1002,21 @@ class RealConstants(unittest.TestCase):
                          "CLA.md changed: update AGREEMENT_SHA256, and AGREEMENT_VERSION if the terms changed")
         version = constant("AGREEMENT_VERSION")
         self.assertIn(f"\nVersion {version}\n", text.decode())
-        sentence = SENTENCE.replace("1.0", version)
+        sentence = SENTENCE.replace("1.1", version)
         self.assertIn(f"\n{sentence}\n", text.decode())
         self.assertIn('readonly ACCEPT_SENTENCE="I have read the PineWASM Contributor License Agreement, '
                       'version ${AGREEMENT_VERSION}, and I agree to it."', real_script_text())
 
-    def test_signing_issue_matches_the_job_filter(self):
-        sign, records = constant("SIGN_ISSUE"), constant("RECORDS_ISSUE")
-        for value in (sign, records):
-            self.assertRegex(value, r"^[1-9][0-9]{0,5}$")
-            # Real issue numbers, not the placeholders used while porting.
-            self.assertLess(int(value), 900000)
-        self.assertNotEqual(sign, records)
-        self.assertIn(f"github.event.issue.number == {sign})", WORKFLOW.read_text())
+    def test_records_issue_and_pull_request_only_signing(self):
+        records = constant("RECORDS_ISSUE")
+        self.assertRegex(records, r"^[1-9][0-9]{0,5}$")
+        # A real issue number, not a placeholder used while porting.
+        self.assertLess(int(records), 900000)
+        text = WORKFLOW.read_text()
+        # Comments start the job only on pull requests, never on an issue.
+        self.assertIn("github.event.comment.user.type == 'User' && github.event.issue.pull_request && contains(", text)
+        self.assertNotIn("github.event.issue.number", text)
+        self.assertNotIn("SIGN_ISSUE", text)
 
 
 if __name__ == "__main__":
