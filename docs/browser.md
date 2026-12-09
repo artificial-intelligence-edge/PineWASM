@@ -174,6 +174,8 @@ carry timestamps only; the VM derives requested values from OHLCV.
 `requestBars` maps timeframe keys to complete OHLCV/time feeds for same-symbol
 requested bars, preserving higher-timeframe history omitted by sparse chart
 bars. These feeds require aligned, ordered arrays spanning the chart history.
+A chart-relative request (`""`, `timeframe.period`, or a timeframe input that
+selects `""`) reads the chart's own bars and ignores both lanes.
 An incremental append with authoritative clocks requires rebuilding a complete
 history snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
@@ -529,6 +531,14 @@ timeframe and the market data's `syminfo.timezone` and
 bars on a fixed-offset clock only, and an executed site stops on an IANA
 timezone or an unsettled session with an `Indicator failure` message; see
 [the exchange clock and session](aot.md#the-exchange-clock-and-session).
+A module with a request also lists `request_timeframes`, the smallest
+timeframes in seconds of its requests that are not for the chart's own period:
+`smallest_always_executed_literal` over the requests that run on every bar at
+a fixed timeframe, and `smallest_overall` over all of them. A request below
+the chart timeframe returns the chart's own bars in the module, where the
+interpreter stops, so a host can warn when the chart timeframe is above either
+value; see [the request differences](aot.md#12-standalone-webassembly-interfaces).
+`pinewasm.d.ts` declares the section's JSON as `StandaloneWasmCapabilities`.
 
 For native `strategy()` modules, `include_results: true` adds numeric `plots`
 and a `strategy` object alongside the existing signals. The strategy object

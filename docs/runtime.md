@@ -398,6 +398,8 @@ arrays, ordered oldest first and spanning the full chart history. When present,
 it supplies actual requested-bar values and history, including periods omitted
 from a sparse chart feed; an equivalent `requestTimeClose` lane must agree with
 its close times. These feeds are validated and included in VM memory accounting.
+A chart-relative request (`""`, `timeframe.period`, or a timeframe input that
+selects `""`) reads the chart's own bars and does not read either lane.
 Realtime append requires rebuilding the complete snapshot. — **verified**:
 `security_uses_complete_host_htf_bars_when_chart_history_is_sparse`.
 - `syminfo` — the symbol-metadata table; the defaults given here are PineWASM's own host defaults. Strings `ticker`, `currency`,
@@ -488,7 +490,8 @@ only where the session leaves no doubt:
 
 | Buckets | Grouped when | Otherwise |
 | --- | --- | --- |
-| No longer than the chart's timeframe | always: each bar is its own bucket | — |
+| A chart-relative `request.security` (`""`, `timeframe.period`, or a timeframe input that selects `""`) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
+| Any other timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket, and a `W` or `M` literal groups each bar by its nominal close date, so bars that open in different weeks or months can merge | — |
 | Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused |
 | One day | as above, or the session opens and closes within one local day, or the host supplies a `tradingDay` lane (which then groups the days) | refused |
 | Several days (`2D`) | the session is `24x7`, or none is declared and the exchange keeps UTC | refused |
@@ -1679,9 +1682,10 @@ currency for each run (for example, `EUR` plus `USD` reads `EURUSD`). A
 reassigned or persistent alias is not treated as a fixed chart symbol.
 The timeframe may also be `timeframe.period`, an empty string, or an unchanged
 ordinary alias. Those forms use `MarketData::timeframe` at run time, including
-in external-symbol host selectors. Direct string inputs, including
+in external-symbol host selectors. On the chart's own feed they read the
+chart's own bars, one requested bar per chart bar. Direct string inputs, including
 `input.timeframe()`, use the selected host override on each run; an empty
-selection uses the chart timeframe. A const-qualified nonempty string alias
+selection is chart-relative and reads the chart's own bars. A const-qualified nonempty string alias
 retains its literal selector. Input-stable ternaries can also choose a
 timeframe from string or boolean inputs. The VM resolves the chosen timeframe
 once per run, including for compound same-feed expressions and external host
@@ -1804,7 +1808,9 @@ yield `1.0`/`0.0` (the secondary context is float-typed).
 
 **Verified subset.** OHLCV/derived price reads; int/float literals; unary neg;
 binary arithmetic (`+ - * / %`) and comparison (`< <= > >= == !=`); the
-slot-based `ta.sma`/`ta.change` and engine-backed `ta.ema`/`ta.hma`/`ta.vwma`, including direct
+slot-based `ta.sma`/`ta.change` and engine-backed `ta.ema`/`ta.hma`/`ta.vwma`
+(and `ta.macd` with constant lengths in a destructured request, rewritten into
+`ta.ema` trees as described below), including direct
 `input.source` and `input.int` selections on the same feed, plus unchanged
 ordinary numeric declarations whose initializer is supported in the secondary
 context; and requested-timeframe
@@ -1846,10 +1852,30 @@ separate host selector for each component. Tests cover weekly open/close/SMA,
 input length overrides, component order, history, and missing external lanes
 (`security_tuple_function_reevaluates_each_component_in_requested_context`,
 `security_literal_tuple_preserves_component_order_and_history`,
-`security_tuple_external_components_use_distinct_host_lanes`). Tuple-returning
-TA calls, components other than float/bool, persistent helper state, effectful prefixes,
-and components outside the supported secondary-expression grammar still
-produce `E0244`.
+`security_tuple_external_components_use_distinct_host_lanes`).
+
+`ta.macd` called directly as the expression,
+`[m, s, h] = request.security(sym, tf, ta.macd(source, fast, slow, signal))`,
+is rewritten by the front end into the `ta.ema` trees that define it: the line
+`ta.ema(source, fast) - ta.ema(source, slow)`, the signal
+`ta.ema(line, signal)` and the histogram `line - ta.ema(line, signal)`, each
+its own component tree with its own state. No new runtime node is involved.
+On each route the values equal the hand-written `ta.ema` form bit for bit,
+warm-up `na` and `na` bars in the feed included. With a plain series source
+such as `close`, the interpreter and the standalone module agree, and on the
+chart's own timeframe they equal the chart's `ta.macd` while the line stays
+finite (`crates/pinewasm_compiler/tests/request_ta_macd.rs`,
+`crates/pinewasm_aot/tests/request_ta_macd.rs`). Its lengths must be
+constants: an input length is `E0244`. On the chart's own symbol the message
+points to the hand-written `ta.ema` form, which accepts input lengths there;
+a request for another symbol cannot take input lengths in either form. Only that direct form
+is rewritten. A chart-level `ta.macd` component read through a request, a
+helper that destructures `ta.macd` (`E0244`), and a helper that returns the
+`ta.macd` tuple (`E0225`) keep their refusals.
+
+Other tuple-returning TA calls, components other than float/bool, persistent
+helper state, effectful prefixes, and components outside the supported
+secondary-expression grammar still produce `E0244`.
 
 **Assumptions.** Boundary alignment, `1M`=30d, and `lookahead_on` repaint
 carry over unchanged from the plain-series path above. Each moving average warms up
