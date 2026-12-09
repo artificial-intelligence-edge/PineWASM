@@ -1273,6 +1273,229 @@ plot(x[offset])\n",
     assert_eq!(without.history_ring(), 2);
 }
 
+/// Issue #11, defect 1: each slot's ring is sized from that slot's own
+/// deepest read (at least `MIN_HISTORY_DEPTH`, never above the program ring),
+/// not from the program-wide depth. Reads, the `var` carry-forward and a
+/// realtime rollback over mixed ring sizes give the same values as a run
+/// whose final bar is historical.
+#[test]
+fn slot_rings_are_sized_per_slot() {
+    let source = "indicator(\"R\")\n\
+var float acc = 0.0\n\
+acc := acc + close\n\
+varip int ticks = 0\n\
+ticks := ticks + 1\n\
+x = close * 2\n\
+y = close + 1\n\
+plot(x[20])\n\
+plot(acc[3])\n\
+plot(acc)\n\
+plot(y)\n";
+    let program = compile(source);
+    assert_eq!(program.history_depth(), 20);
+    assert_eq!(program.history_ring(), 32);
+    let closes: Vec<f64> = (0..40).map(|i| 100.0 + f64::from(i)).collect();
+    let data = data_from_close(&closes);
+    let vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    assert_eq!(vm.slot_mask + 1, 32);
+    let ring_of = |name: &str| {
+        let slot = program
+            .series_slots
+            .iter()
+            .position(|def| def.name == name)
+            .unwrap_or_else(|| panic!("slot {name}"));
+        vm.user_slots[slot].len()
+    };
+    // `x` is read 20 bars back: the whole program ring.
+    assert_eq!(ring_of("x"), 32);
+    // `acc` is read 3 bars back (and carried forward one bar).
+    assert_eq!(ring_of("acc"), 4);
+    // Slots read only at the current bar keep the minimum ring.
+    assert_eq!(ring_of("y"), 2);
+    assert_eq!(ring_of("ticks"), 2);
+    for ring in vm.user_slots.iter().map(Vec::len) {
+        assert!(ring.is_power_of_two() && (2..=32).contains(&ring));
+    }
+
+    let historical = run(&program, &data, &RunOptions::default());
+    assert!(historical.errors.is_empty(), "{:?}", historical.errors);
+    let sums: Vec<f64> = closes
+        .iter()
+        .scan(0.0, |acc, close| {
+            *acc += close;
+            Some(*acc)
+        })
+        .collect();
+    let lagged = |values: &[f64], lag: usize| -> Vec<Option<f64>> {
+        (0..values.len())
+            .map(|bar| bar.checked_sub(lag).map(|b| values[b]))
+            .collect()
+    };
+    let doubled: Vec<f64> = closes.iter().map(|c| c * 2.0).collect();
+    assert_eq!(floats(&historical.plots[0].values), lagged(&doubled, 20));
+    assert_eq!(floats(&historical.plots[1].values), lagged(&sums, 3));
+    assert_eq!(floats(&historical.plots[2].values), lagged(&sums, 0));
+
+    // Re-run the last bar in realtime and append one more, with rollback
+    // between ticks. The committed values match a run that saw the closing
+    // ticks as history.
+    let mut extended = closes.clone();
+    extended.push(150.0);
+    let mut short = closes.clone();
+    short.pop();
+    let options = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: vec![
+                tick(39, 500.0, false),
+                tick(39, 139.0, true),
+                tick(40, 900.0, false),
+                tick(40, 700.0, false),
+                tick(40, 150.0, true),
+            ],
+        }),
+        ..RunOptions::default()
+    };
+    let realtime = run(&program, &data_from_close(&short), &options);
+    assert!(realtime.errors.is_empty(), "{:?}", realtime.errors);
+    let expected = run(
+        &program,
+        &data_from_close(&extended),
+        &RunOptions::default(),
+    );
+    for plot in 0..4 {
+        assert_eq!(
+            floats(&realtime.plots[plot].values),
+            floats(&expected.plots[plot].values),
+            "plot {plot}"
+        );
+    }
+}
+
+/// The ring of the slot named `name` in a fresh VM for `program` over `data`.
+fn slot_ring_of(program: &CsilProgram, data: &MarketData, name: &str) -> (usize, usize) {
+    let vm = crate::Vm::new(program, data, &RunOptions::default()).unwrap();
+    let slot = program
+        .series_slots
+        .iter()
+        .position(|def| def.name == name)
+        .unwrap_or_else(|| panic!("slot {name}"));
+    (vm.user_slots[slot].len(), vm.slot_mask + 1)
+}
+
+/// A run-time `ta.wma` reads only the current cell of its source slot, so
+/// that slot keeps the two-cell minimum ring while an unrelated slot read 100
+/// bars back makes the program ring 128. The window's current-cell read must
+/// reduce the program-wide cell by the slot's own ring; indexing the small
+/// ring with `bar & slot_mask` reads out of bounds from bar 2 on.
+#[test]
+fn p2_port_runtime_wma_with_deep_unrelated_history_read() {
+    let body = "src = close + 1.0\n\
+plot(ta.wma(src, bar_index % 5 + 1))\n";
+    let deep = format!("indicator(\"W\")\ndeep = close * 2\nplot(deep[100])\n{body}");
+    let shallow = format!("indicator(\"W\")\ndeep = close * 2\nplot(deep)\n{body}");
+    let closes: Vec<f64> = (0..300).map(|i| 50.0 + f64::from(i % 17) * 1.5).collect();
+    let data = data_from_close(&closes);
+    let deep_program = compile(&deep);
+    assert_eq!(slot_ring_of(&deep_program, &data, "src"), (2, 128));
+    assert_eq!(slot_ring_of(&deep_program, &data, "deep"), (128, 128));
+    let with_deep = run(&deep_program, &data, &RunOptions::default());
+    assert!(with_deep.errors.is_empty(), "{:?}", with_deep.errors);
+    let without = run(&compile(&shallow), &data, &RunOptions::default());
+    assert!(without.errors.is_empty(), "{:?}", without.errors);
+    let wma = floats(&with_deep.plots[1].values);
+    assert_eq!(wma, floats(&without.plots[1].values));
+    assert_eq!(wma.len(), closes.len());
+    assert!(wma.iter().skip(5).all(Option::is_some));
+}
+
+/// A plot style bound to a run-time value (`display` chosen by an input)
+/// is read from its slot's cell for the last visible bar after the run. That
+/// slot is read only at the current bar, so it keeps the two-cell minimum
+/// ring beside an unrelated 100-bar read: the style reader must reduce the
+/// last bar by the slot's own ring. With `bar & slot_mask` it finds no cell
+/// and leaves the style unresolved.
+#[test]
+fn p2_port_input_bound_plot_style_with_deep_unrelated_history_read() {
+    let body = "sel = input.bool(true)\n\
+X = if sel\n    display.pane\nelse\n    display.status_line\n\
+plot(close, display = X + display.price_scale)\n";
+    let deep = format!("//@version=6\nindicator(\"S\")\ndeep = close * 2\nplot(deep[100])\n{body}");
+    let shallow = format!("//@version=6\nindicator(\"S\")\ndeep = close * 2\nplot(deep)\n{body}");
+    let deep_program = compile(&deep);
+    let shallow_program = compile(&shallow);
+    assert!(deep_program.plots[1]
+        .style
+        .runtime_scalars
+        .iter()
+        .any(|binding| binding.field == "display"));
+    // 150 bars: the last bar's program-wide cell (149 & 127 = 21) lies
+    // outside a two-cell ring.
+    let closes: Vec<f64> = (0..150).map(|i| 10.0 + f64::from(i)).collect();
+    let data = data_from_close(&closes);
+    let style_slot = deep_program.plots[1]
+        .style
+        .runtime_scalars
+        .iter()
+        .find(|binding| binding.field == "display")
+        .unwrap()
+        .slot
+        .0 as usize;
+    let vm = crate::Vm::new(&deep_program, &data, &RunOptions::default()).unwrap();
+    assert_eq!(vm.slot_mask + 1, 128);
+    assert_eq!(vm.user_slots[style_slot].len(), 2);
+    drop(vm);
+    for selected in [true, false] {
+        let options = RunOptions {
+            inputs: std::collections::HashMap::from([(
+                0,
+                pinewasm_hir::InputValue::Bool(selected),
+            )]),
+            ..RunOptions::default()
+        };
+        let with_deep = run(&deep_program, &data, &options);
+        assert!(with_deep.errors.is_empty(), "{:?}", with_deep.errors);
+        let without = run(&shallow_program, &data, &options);
+        assert!(without.errors.is_empty(), "{:?}", without.errors);
+        assert_eq!(
+            serde_json::to_value(&with_deep.plots[1].style).unwrap(),
+            serde_json::to_value(&without.plots[1].style).unwrap(),
+            "selected={selected}"
+        );
+        assert_ne!(
+            serde_json::to_value(&with_deep.plots[1].style).unwrap(),
+            serde_json::to_value(&deep_program.plots[1].style).unwrap(),
+            "the display binding resolved (selected={selected})"
+        );
+    }
+}
+
+/// `vm_ops::user_slot_dynamic` gets the program-wide cell from
+/// `vm_offset::dynamic_read`. A slot read at a run-time offset is sized for
+/// `max_bars_back`, which can be far below the program ring when another
+/// slot is read deeper, so the read must reduce that cell by the slot's own
+/// ring. Every offset up to `max_bars_back` names the right bar. (A literal
+/// offset raises `max_bars_back`, so the deep read here is a fixed-length
+/// window, which does not.)
+#[test]
+fn dynamic_slot_read_with_a_ring_below_the_program_ring() {
+    let source = "indicator(\"D\")\n\
+max_bars_back(close, 10)\n\
+x = close + 1.0\n\
+deep = close * 2\n\
+plot(ta.sma(deep, 100))\n\
+plot(x[bar_index % 11])\n";
+    let program = compile(source);
+    let closes: Vec<f64> = (0..300).map(|i| 1000.0 + f64::from(i)).collect();
+    let data = data_from_close(&closes);
+    assert_eq!(slot_ring_of(&program, &data, "x"), (16, 128));
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let want: Vec<Option<f64>> = (0..closes.len())
+        .map(|bar| Some(closes[bar - bar % 11] + 1.0))
+        .collect();
+    assert_eq!(floats(&outcome.plots[1].values), want);
+}
+
 #[test]
 fn dynamic_user_slot_history_offset_beyond_max_bars_back_errors() {
     let program = compile(

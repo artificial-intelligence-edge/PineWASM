@@ -83,7 +83,7 @@ impl Vm {
             number(
                 self.user_slots
                     .get(slot as usize)
-                    .and_then(|ring| ring.get(cell))
+                    .and_then(|ring| ring.get(crate::vm_layout::ring_cell(cell, ring.len())))
                     .unwrap_or(&Value::Na),
             )
         };

@@ -17,7 +17,7 @@ fn lookup_ta_override<S: std::hash::BuildHasher>(
     values.get(&target).copied()
 }
 
-impl Lookup for HashMap<TaInputTarget, i64> {
+impl<S: std::hash::BuildHasher> Lookup for HashMap<TaInputTarget, i64, S> {
     #[inline]
     fn value(&self, target: TaInputTarget) -> Option<i64> {
         lookup_ta_override(self, target)
@@ -141,6 +141,60 @@ pub(crate) fn observers<L: Lookup>(
         f += 1;
     }
     result
+}
+
+/// The user slot whose history `instr` reads, for exactly the instructions
+/// that reach backwards: those with an [`observer`] and
+/// `ReadUserSlotDynamic`. Every other instruction (a current-cell read or
+/// store, a run-time `ta.wma`, which keeps its own window) reads no history.
+pub(crate) fn history_read_slot(instr: &CsilInstr) -> Option<u32> {
+    match instr {
+        CsilInstr::ReadUserSlotDynamic { slot } => Some(*slot),
+        CsilInstr::ReadUserSlot { slot, .. }
+        | CsilInstr::WindowMean { slot, .. }
+        | CsilInstr::WindowMeanDynamic { slot }
+        | CsilInstr::WindowExtremumDynamic { slot, .. }
+        | CsilInstr::WindowStatisticDynamic { slot, .. } => Some(*slot),
+        _ => None,
+    }
+}
+
+/// The deepest history each user slot's own reads reach, by the same
+/// classifier as the program-wide depth ([`observer`] folded by
+/// `history::observer_depth`; `ReadUserSlotDynamic` reaches
+/// `history::history_depth_base(max_bars_back, true)`). A slot no
+/// instruction reads back gets `0`. The program-wide depth is the largest of
+/// these and its own base, so no slot's depth exceeds it.
+pub(crate) fn slot_history_depths<L: Lookup>(
+    functions: &[CsilFunction],
+    slots: usize,
+    max_bars_back: u32,
+    values: &L,
+) -> Vec<u32> {
+    let mut depths = vec![0_u32; slots];
+    let mut f = 0;
+    while f < functions.len() {
+        let mut i = 0;
+        while i < functions[f].code.len() {
+            let instr = &functions[f].code[i];
+            i += 1;
+            let Some(slot) = history_read_slot(instr) else {
+                continue;
+            };
+            let Some(entry) = depths.get_mut(slot as usize) else {
+                continue;
+            };
+            *entry = match (instr, observer(instr, values)) {
+                (CsilInstr::ReadUserSlotDynamic { .. }, _) => {
+                    (*entry).max(history::history_depth_base(max_bars_back, true))
+                }
+                (_, Some(observation)) => history::observer_depth(*entry, observation),
+                (_, None) => *entry,
+            };
+        }
+        f += 1;
+    }
+    depths
 }
 
 /// Whether any instruction reads a user slot at a runtime offset
@@ -549,6 +603,214 @@ mod tests {
                 slot: 8,
                 offset: 999
             }]
+        );
+    }
+
+    /// Independent specification of how far back each instruction reads a
+    /// user slot: `Some((slot, reach))` for every instruction that names a
+    /// user slot's history, `None` for every other one. The match has no
+    /// wildcard, so a new instruction does not compile here until it is
+    /// classified.
+    fn slot_reach(
+        instr: &CsilInstr,
+        max_bars_back: u32,
+        values: &HashMap<TaInputTarget, i64>,
+    ) -> Option<(u32, u32)> {
+        use CsilInstr as I;
+        let resolve = |target| values.get(&target).map(|v| history::ta_override_u32(*v));
+        match instr {
+            I::ReadUserSlot { slot, offset } => Some((
+                *slot,
+                if *offset == 0 {
+                    0
+                } else {
+                    resolve(TaInputTarget::Change { slot: *slot }).unwrap_or(*offset)
+                },
+            )),
+            I::ReadUserSlotDynamic { slot } => Some((*slot, max_bars_back.max(1))),
+            I::WindowMean { slot, length } => Some((
+                *slot,
+                resolve(TaInputTarget::Sma { slot: *slot })
+                    .unwrap_or(*length)
+                    .saturating_sub(1),
+            )),
+            I::WindowStatisticDynamic {
+                func: TaFunc::Wma, ..
+            } => None,
+            I::WindowMeanDynamic { slot }
+            | I::WindowExtremumDynamic { slot, .. }
+            | I::WindowStatisticDynamic { slot, .. } => {
+                Some((*slot, crate::MAX_DYNAMIC_WINDOW_DEPTH))
+            }
+            // Current-cell only: a store, the written flag, and the
+            // run-time `ta.ema` (its `slot` is an EMA state, not a series).
+            I::StoreUserSlotCurrent { .. }
+            | I::JumpIfSlotWritten { .. }
+            | I::EmaSimpleDynamic { .. } => None,
+            I::PushNa
+            | I::PushBool(..)
+            | I::PushI64(..)
+            | I::PushF64(..)
+            | I::PushStr(..)
+            | I::PushColor { .. }
+            | I::Dup
+            | I::Pop
+            | I::ReadBuiltin { .. }
+            | I::ReadBuiltinDynamic { .. }
+            | I::ReadInput { .. }
+            | I::ReadSecurity { .. }
+            | I::ReadSecurityExpr { .. }
+            | I::ReadRequest { .. }
+            | I::BuildFootprint { .. }
+            | I::ReadSecurityLowerTf { .. }
+            | I::ReadPivotLevels { .. }
+            | I::CallPivotPointLevels { .. }
+            | I::ReadTimeTf { .. }
+            | I::FootprintRowByPrice
+            | I::CallPure { .. }
+            | I::CallCollection { .. }
+            | I::CallTa { .. }
+            | I::IntAdd
+            | I::IntSub
+            | I::IntMul
+            | I::IntDiv
+            | I::PineIntDiv
+            | I::IntRem
+            | I::IntNeg
+            | I::F64Add
+            | I::F64Sub
+            | I::F64Mul
+            | I::F64Div
+            | I::F64Rem
+            | I::F64Neg
+            | I::IntToF64
+            | I::StrConcat
+            | I::Select
+            | I::CmpGt
+            | I::CmpGe
+            | I::CmpLt
+            | I::CmpLe
+            | I::CmpEq
+            | I::CmpNe
+            | I::BoolAnd
+            | I::BoolOr
+            | I::BoolNot
+            | I::Jump { .. }
+            | I::JumpIfFalse { .. }
+            | I::JumpIfExact { .. }
+            | I::PlotF64 { .. }
+            | I::PlotStyledF64 { .. }
+            | I::VisualColor { .. }
+            | I::FillColor { .. }
+            | I::RuntimeError
+            | I::NewObject { .. }
+            | I::CopyObject { .. }
+            | I::GetField { .. }
+            | I::SetField { .. }
+            | I::RegisterDrawing { .. }
+            | I::ReadDrawingsAll { .. }
+            | I::DeleteDrawing { .. }
+            | I::SetCell { .. }
+            | I::ClearCells
+            | I::MergeCells
+            | I::Log { .. }
+            | I::Alert
+            | I::AlertCondition
+            | I::Order { .. }
+            | I::Return => None,
+        }
+    }
+
+    /// Every instruction that reads a user slot at a nonzero offset is
+    /// covered by its own slot's depth, the depth is exactly the deepest such
+    /// read, no other slot is charged for it, and no slot's depth exceeds the
+    /// program-wide depth from the same observers.
+    #[test]
+    fn slot_history_depths_cover_every_backward_slot_read() {
+        let slot_reads = |slot: u32| {
+            let mut out = vec![
+                CsilInstr::ReadUserSlot { slot, offset: 0 },
+                CsilInstr::ReadUserSlot { slot, offset: 1 },
+                CsilInstr::ReadUserSlot { slot, offset: 7 },
+                CsilInstr::ReadUserSlot { slot, offset: 300 },
+                CsilInstr::ReadUserSlotDynamic { slot },
+                CsilInstr::StoreUserSlotCurrent { slot },
+                CsilInstr::JumpIfSlotWritten { slot, target: 0 },
+                CsilInstr::WindowMean { slot, length: 1 },
+                CsilInstr::WindowMean { slot, length: 20 },
+                CsilInstr::WindowMeanDynamic { slot },
+                CsilInstr::WindowExtremumDynamic {
+                    slot,
+                    highest: true,
+                },
+                CsilInstr::EmaSimpleDynamic { slot },
+            ];
+            for func in [TaFunc::Wma, TaFunc::Median, TaFunc::Stdev] {
+                out.push(CsilInstr::WindowStatisticDynamic { slot, func });
+            }
+            out
+        };
+        let overrides = [
+            HashMap::new(),
+            HashMap::from([
+                (TaInputTarget::Change { slot: 0 }, 40),
+                (TaInputTarget::Sma { slot: 0 }, 90),
+            ]),
+            HashMap::from([(TaInputTarget::Change { slot: 1 }, -1)]),
+        ];
+        let mut checked = 0;
+        for values in &overrides {
+            for max_bars_back in [0_u32, 1, 5, 4999] {
+                for instr in slot_reads(0) {
+                    // Slot 0 holds the read under test, slot 1 a shallow
+                    // unrelated read, slot 2 nothing.
+                    let code = vec![
+                        instr.clone(),
+                        CsilInstr::ReadUserSlot { slot: 1, offset: 2 },
+                    ];
+                    let functions = vec![function(code, None)];
+                    let depths = slot_history_depths(&functions, 3, max_bars_back, values);
+                    let want_0 = slot_reach(&instr, max_bars_back, values).map_or(0, |(s, r)| {
+                        assert_eq!(s, 0, "{instr:?}");
+                        r
+                    });
+                    let want_1 = values
+                        .get(&TaInputTarget::Change { slot: 1 })
+                        .map_or(2, |v| history::ta_override_u32(*v));
+                    assert_eq!(depths, vec![want_0, want_1, 0], "{instr:?} {values:?}");
+                    let program = history::history_depth_scan(
+                        history::history_depth_base(
+                            max_bars_back,
+                            reads_slot_dynamically(&functions),
+                        ),
+                        &observers(&functions, values),
+                    );
+                    assert!(depths.iter().all(|&d| d <= program), "{instr:?}");
+                    assert_eq!(depths.iter().copied().max().unwrap().max(1), program.max(1));
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 3 * 4 * 15);
+        // Reads of a slot past the declared count charge nothing (the
+        // validator rejects them before any run).
+        let functions = vec![function(
+            vec![CsilInstr::ReadUserSlot { slot: 9, offset: 4 }],
+            None,
+        )];
+        assert_eq!(
+            slot_history_depths(&functions, 1, 0, &HashMap::new()),
+            vec![0]
+        );
+        // Budget-reference code is not executed and is not scanned, as for
+        // the program-wide depth.
+        let functions = vec![function(
+            vec![],
+            Some(vec![CsilInstr::ReadUserSlot { slot: 0, offset: 4 }]),
+        )];
+        assert_eq!(
+            slot_history_depths(&functions, 1, 0, &HashMap::new()),
+            vec![0]
         );
     }
 }

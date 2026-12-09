@@ -13,9 +13,12 @@ use crate::vm_charge;
 
 /// The slot rings, written flags and plot rows of a fresh run.
 pub(crate) struct LayoutCells<T> {
-    /// One ring of `ring` cells per user series slot.
+    /// One ring per user series slot, each sized by [`slot_ring_cells`]: a
+    /// power of two no larger than the program ring.
     pub(crate) user_slots: Vec<Vec<T>>,
-    /// `ring - 1`, the mask for `bar & slot_mask`.
+    /// `program_ring - 1`, the program-wide mask. `bar & slot_mask` is the
+    /// program-wide cell of `bar`; a slot reduces it to its own ring with
+    /// [`ring_cell`].
     pub(crate) slot_mask: usize,
     /// One `false` flag per user series slot.
     pub(crate) written: Vec<bool>,
@@ -52,6 +55,52 @@ pub(crate) fn ring_mask(ring: usize) -> usize {
     ring - 1
 }
 
+/// The ring size of one user slot whose deepest read reaches `depth` bars
+/// back: the ring for `max(depth, MIN_HISTORY_DEPTH)`, never larger than
+/// `program_ring` (the ring for the program-wide history depth, which is at
+/// least as deep as any one slot's reads).
+///
+/// Both are powers of two, so the result divides `program_ring`, and
+/// `(bar & (program_ring - 1)) & (ring - 1) == bar & (ring - 1)`: reducing a
+/// program-wide cell by a slot's own mask names the same bar
+/// ([`ring_cell`]).
+pub(crate) fn slot_ring_cells(depth: u32, program_ring: usize) -> usize {
+    let depth = if depth < pinewasm_csil::MIN_HISTORY_DEPTH {
+        pinewasm_csil::MIN_HISTORY_DEPTH
+    } else {
+        depth
+    };
+    match ring_cells(depth) {
+        Some(ring) if ring < program_ring => ring,
+        _ => program_ring,
+    }
+}
+
+/// [`slot_ring_cells`] for every slot, from the per-slot deepest reads.
+pub(crate) fn slot_rings(depths: &[u32], program_ring: usize) -> Vec<usize> {
+    let mut rings = Vec::new();
+    let mut i = 0;
+    while i < depths.len() {
+        rings.push(slot_ring_cells(depths[i], program_ring));
+        i += 1;
+    }
+    rings
+}
+
+/// The cell of a ring of `len` cells that holds the bar whose program-wide
+/// cell is `cell`: `cell & (len - 1)` for a power-of-two ring, which is every
+/// ring [`slot_rings`] plans. Any other length (an empty ring, or one a test
+/// built by hand) keeps `cell` unchanged, so the caller's bounds check sees
+/// exactly the index it saw when every slot shared one ring.
+#[inline]
+pub(crate) fn ring_cell(cell: usize, len: usize) -> usize {
+    if len.is_power_of_two() {
+        cell & (len - 1)
+    } else {
+        cell
+    }
+}
+
 /// `count` lanes of `len` copies of `fill`.
 pub(crate) fn alloc_lanes<T: Clone>(count: usize, len: usize, fill: T) -> Vec<Vec<T>> {
     vec![vec![fill; len]; count]
@@ -62,19 +111,30 @@ pub(crate) fn alloc_flags(count: usize) -> Vec<bool> {
     vec![false; count]
 }
 
-/// The slot rings (`nslots` rings of `ring` cells), the ring mask, the
-/// written flags (one per slot) and the plot rows (`nplots` rows of `bars`
-/// cells), every cell `fill`.
+/// One ring of `rings[i]` copies of `fill` per slot.
+pub(crate) fn alloc_rings<T: Clone>(rings: &[usize], fill: T) -> Vec<Vec<T>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rings.len() {
+        out.push(vec![fill.clone(); rings[i]]);
+        i += 1;
+    }
+    out
+}
+
+/// The slot rings (one ring of `rings[i]` cells per slot), the program-wide
+/// ring mask (`program_ring - 1`), the written flags (one per slot) and the
+/// plot rows (`nplots` rows of `bars` cells), every cell `fill`.
 pub(crate) fn alloc_layout<T: Clone>(
-    nslots: usize,
-    ring: usize,
+    rings: &[usize],
+    program_ring: usize,
     nplots: usize,
     bars: usize,
     fill: T,
 ) -> LayoutCells<T> {
-    let user_slots = alloc_lanes(nslots, ring, fill.clone());
-    let slot_mask = ring_mask(ring);
-    let written = alloc_flags(nslots);
+    let user_slots = alloc_rings(rings, fill.clone());
+    let slot_mask = ring_mask(program_ring);
+    let written = alloc_flags(rings.len());
     let plots = alloc_lanes(nplots, bars, fill);
     LayoutCells {
         user_slots,
@@ -97,7 +157,8 @@ pub(crate) fn append_cells<T: Clone>(lanes: &mut [Vec<T>], fill: T) {
 #[cfg(test)]
 mod tests {
     use super::{
-        alloc_flags, alloc_lanes, alloc_layout, append_cells, ring_cells, ring_mask, run_bars,
+        alloc_flags, alloc_lanes, alloc_layout, alloc_rings, append_cells, ring_cell, ring_cells,
+        ring_mask, run_bars, slot_ring_cells, slot_rings,
     };
     use crate::vm_charge;
 
@@ -191,7 +252,7 @@ mod tests {
         }
         for (nslots, ring, nplots, bars) in cases {
             let fill = (next(&mut state) % 1000) as i64 - 500;
-            let got = alloc_layout(nslots, ring, nplots, bars, fill);
+            let got = alloc_layout(&vec![ring; nslots], ring, nplots, bars, fill);
             let want = layout_reference(nslots, ring, nplots, bars, fill);
             assert_eq!(got.user_slots, want.0);
             assert_eq!(got.slot_mask, want.1);
@@ -205,6 +266,62 @@ mod tests {
             assert_eq!(got.written.len(), nslots);
             assert!(got.plots.iter().all(|r| r.len() == bars));
         }
+    }
+
+    /// Per-slot rings: each covers its slot's own deepest read (and
+    /// `MIN_HISTORY_DEPTH`), is a power of two no larger than the program
+    /// ring, and reducing a program-wide cell by its mask names the same bar
+    /// as indexing the slot ring directly.
+    #[test]
+    fn slot_rings_cover_their_depth_within_the_program_ring() {
+        let mut state = 0x51ed_270b_9e37_79b9_u64;
+        let mut depths: Vec<u32> = (0..=300).collect();
+        depths.extend([511, 512, 513, 4095, 4096, 99_999, 100_000, u32::MAX]);
+        for &program_depth in &[1_u32, 2, 3, 7, 100, 127, 128, 4096, 99_999] {
+            let program_ring = ring_cells(program_depth).unwrap();
+            for &depth in depths.iter().filter(|&&d| d <= program_depth) {
+                let ring = slot_ring_cells(depth, program_ring);
+                assert!(ring.is_power_of_two(), "depth={depth}");
+                assert!(ring <= program_ring, "depth={depth}");
+                assert!(ring > depth.max(pinewasm_csil::MIN_HISTORY_DEPTH) as usize);
+                assert_eq!(program_ring % ring, 0);
+                // Never larger than the depth needs.
+                assert_eq!(
+                    ring,
+                    ring_cells(depth.max(pinewasm_csil::MIN_HISTORY_DEPTH)).unwrap()
+                );
+                for _ in 0..16 {
+                    let bar = next(&mut state) as usize;
+                    let program_cell = bar & ring_mask(program_ring);
+                    assert_eq!(ring_cell(program_cell, ring), bar & (ring - 1));
+                    // Every bar within the slot's depth has its own cell.
+                    let offset = (next(&mut state) % (u64::from(depth) + 1)) as usize;
+                    if offset > 0 && offset <= bar {
+                        assert_ne!(
+                            (bar - offset) & (ring - 1),
+                            bar & (ring - 1),
+                            "depth={depth}"
+                        );
+                    }
+                }
+            }
+            // A depth past the program's (which `user_slot_gc_depths` never
+            // plans) and an overflowing one stay at the program ring.
+            assert_eq!(slot_ring_cells(u32::MAX, program_ring), program_ring);
+        }
+        let rings = slot_rings(&[0, 1, 2, 5, 100], 128);
+        assert_eq!(rings, vec![2, 2, 4, 8, 128]);
+        let cells = alloc_rings(&rings, 7_i64);
+        assert_eq!(
+            cells.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![2, 2, 4, 8, 128]
+        );
+        let layout = alloc_layout(&rings, 128, 1, 3, 0_i64);
+        assert_eq!(layout.slot_mask, 127);
+        assert_eq!(layout.written, vec![false; 5]);
+        // A non-power-of-two (here empty) ring keeps the cell as it is.
+        assert_eq!(ring_cell(5, 0), 5);
+        assert_eq!(ring_cell(5, 3), 5);
     }
 
     #[test]

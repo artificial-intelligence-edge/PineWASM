@@ -899,17 +899,17 @@ impl Vm {
 
         let mut roots = Vec::new();
         let realtime_active = self.realtime_active;
-        let current_index = self.bar & self.slot_mask;
         let mut journal_additions = 0usize;
         for (slot, history) in self.user_slots.iter().enumerate() {
             if history.is_empty() {
                 continue;
             }
+            let current_index = crate::vm_layout::ring_cell(self.bar, history.len());
             let depth = (self.gc_history_depths[slot] as usize)
                 .min(self.bar)
                 .min(history.len() - 1);
             for offset in 0..=depth {
-                let index = (self.bar - offset) & self.slot_mask;
+                let index = crate::vm_layout::ring_cell(self.bar - offset, history.len());
                 if let Some(Value::Ref(handle)) = history.get(index) {
                     roots.push(*handle);
                     if realtime_active
@@ -969,11 +969,12 @@ impl Vm {
             if history.is_empty() {
                 continue;
             }
+            let current_index = crate::vm_layout::ring_cell(self.bar, history.len());
             let depth = (self.gc_history_depths[slot] as usize)
                 .min(self.bar)
                 .min(history.len() - 1);
             for offset in 0..=depth {
-                let index = (self.bar - offset) & self.slot_mask;
+                let index = crate::vm_layout::ring_cell(self.bar - offset, history.len());
                 if let Some(value) = history.get_mut(index) {
                     if matches!(value, Value::Ref(handle) if *handle == table) {
                         if realtime_active && index != current_index {
