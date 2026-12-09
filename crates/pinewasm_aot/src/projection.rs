@@ -130,6 +130,100 @@ pub(crate) struct StandaloneWasmProjection {
     /// constructors made the no-failure certificate depend on a heap bound
     /// ([`certify`]). The standalone entry point refuses a longer request.
     pub max_bars: Option<u32>,
+    /// The smallest request timeframes the module can run, published in the
+    /// `pinewasm_capabilities` section ([`Self::serve_security_sites`]).
+    pub request_timeframes: RequestTimeframes,
+}
+
+/// The smallest timeframes, in seconds, among the module's served
+/// `request.security` reads. A host compares them with the chart
+/// timeframe it evaluates on: a request below the chart timeframe reads
+/// the chart's own bars in the module, where the interpreter stops.
+///
+/// Both leave out a request for the chart's own period (`""`,
+/// `timeframe.period`, or an empty option or held value), which can never be
+/// below the chart, and a `time(timeframe)` lane, which is not a request.
+/// They describe the program the module carries, so a request the signal
+/// slice removed is not counted. `None` means no request qualifies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RequestTimeframes {
+    /// Over the requests that run on every bar: a read in a block that every
+    /// path through the bar passes, outside any loop, whose timeframe the
+    /// module bytes fix (a literal, a held input, or a free-text input's
+    /// declared default).
+    pub smallest_always_executed_literal: Option<i64>,
+    /// Over every request, where an input with options counts its smallest
+    /// servable option.
+    pub smallest_overall: Option<i64>,
+}
+
+impl RequestTimeframes {
+    /// Fold one served request in. `always` says whether its read runs on
+    /// every bar.
+    fn add(&mut self, timeframe: &SecurityTimeframe, always: bool) {
+        let smallest = |current: Option<i64>, seconds: i64| {
+            Some(current.map_or(seconds, |current| current.min(seconds)))
+        };
+        match timeframe {
+            SecurityTimeframe::Fixed(seconds) if *seconds > 0 => {
+                self.smallest_overall = smallest(self.smallest_overall, *seconds);
+                if always {
+                    self.smallest_always_executed_literal =
+                        smallest(self.smallest_always_executed_literal, *seconds);
+                }
+            }
+            SecurityTimeframe::Fixed(_) => {}
+            // 0 is the chart's own period and a negative entry an option
+            // the module refuses when selected; neither can run below the
+            // chart.
+            SecurityTimeframe::Input { seconds, .. } => {
+                if let Some(least) = seconds.iter().copied().filter(|value| *value > 0).min() {
+                    self.smallest_overall = smallest(self.smallest_overall, least);
+                }
+            }
+        }
+    }
+}
+
+/// Whether block `block` runs on every bar: it lies on no cycle
+/// (`on_cycle`, from [`blocks_on_cycles`]), the entry block reaches it, and
+/// with it removed the entry reaches no `Return`, so every path through the
+/// bar passes it.
+fn runs_every_bar(analysis: &Analysis, on_cycle: &[bool], block: usize) -> bool {
+    if on_cycle[block] {
+        return false;
+    }
+    // Whether a walk from the entry, never entering `avoid`, finds a block
+    // that `found` accepts.
+    let reaches = |avoid: Option<usize>, found: &dyn Fn(usize) -> bool| {
+        let mut seen = vec![false; analysis.blocks.len()];
+        if let Some(avoid) = avoid {
+            seen[avoid] = true;
+        }
+        if seen[0] {
+            return false;
+        }
+        seen[0] = true;
+        let mut pending = vec![0];
+        while let Some(node) = pending.pop() {
+            if found(node) {
+                return true;
+            }
+            let next = match analysis.term[node] {
+                Term::Fall(next) | Term::Jump(next) => [Some(next), None],
+                Term::Branch { taken, fall } => [Some(taken), Some(fall)],
+                Term::Return => [None, None],
+            };
+            for next in next.into_iter().flatten() {
+                if next < seen.len() && !std::mem::replace(&mut seen[next], true) {
+                    pending.push(next);
+                }
+            }
+        }
+        false
+    };
+    reaches(None, &|node| node == block)
+        && !reaches(Some(block), &|node| analysis.term[node] == Term::Return)
 }
 
 /// A host read the module answers from the request's `timeframe` field, or
@@ -1056,6 +1150,8 @@ impl StandaloneWasmProjection {
     /// sees them as the host values they are everywhere else.
     fn serve_security_sites(&mut self, program: &CsilProgram, analysis: &mut Analysis) {
         let leaders: BTreeSet<usize> = analysis.blocks.iter().map(|block| block.start).collect();
+        // Which blocks lie on a cycle, computed at the first request.
+        let mut on_cycle: Option<Vec<bool>> = None;
         for (pc, instr) in program.main().code.iter().enumerate() {
             if self.chart_only.contains(&pc) {
                 continue;
@@ -1117,6 +1213,16 @@ impl StandaloneWasmProjection {
                 // time is a bar's open time, exact only below 2^53, so it
                 // takes the guard `time` takes.
                 analysis.int_min_guards.insert(pc, IntMinGuard::TimeLane);
+            } else {
+                let on_cycle = on_cycle
+                    .get_or_insert_with(|| blocks_on_cycles(&analysis.term, analysis.blocks.len()));
+                let always = analysis
+                    .blocks
+                    .iter()
+                    .position(|block| (block.start..block.end).contains(&pc))
+                    .is_some_and(|block| runs_every_bar(analysis, on_cycle, block));
+                self.request_timeframes
+                    .add(&self.security_specs[index].timeframe, always);
             }
         }
     }

@@ -1271,6 +1271,53 @@ export interface RefusedStandaloneWasmModule {
   readonly refused: StandaloneWasmRefusal;
 }
 
+/**
+ * The JSON text of a standalone module's optional `pinewasm_capabilities`
+ * custom section (`docs/aot.md`). Read it from `wasm`, for example with
+ * `WebAssembly.Module.customSections`. Entries a host does not know are
+ * ignored; each optional entry is absent when it does not apply.
+ */
+export interface StandaloneWasmCapabilities {
+  readonly schema_version: 1;
+  readonly input_protocols: ReadonlyArray<string>;
+  /** Strategy modules only. */
+  readonly output_projections?: ReadonlyArray<string>;
+  /** Strategy modules only. */
+  readonly strategy?: StandaloneWasmBrokerCapabilities;
+  /** The most bars a request may execute; the entry point refuses more. */
+  readonly max_bars?: number;
+  /** Request fields beyond `version`, `params` and `bars` that the entry point requires. */
+  readonly required_fields?: ReadonlyArray<"timeframe" | "timezone" | "session_hours">;
+  /** Present when a served `request.security` names a timeframe other than the chart's own. */
+  readonly request_timeframes?: StandaloneWasmRequestTimeframes;
+}
+
+/** The broker settings a strategy module was compiled with. */
+export interface StandaloneWasmBrokerCapabilities {
+  readonly initial_capital: number;
+  readonly slippage_ticks: number;
+  readonly commission_type: "percent" | "cash_per_contract" | "cash_per_order";
+  readonly commission_value: number;
+  readonly account_currency?: string;
+}
+
+/**
+ * The smallest timeframes, in seconds, of a module's `request.security`
+ * reads that are not for the chart's own period. A request below the chart
+ * timeframe returns the chart's own bars in the module, where the
+ * interpreter stops. Nothing is refused because of these values.
+ */
+export interface StandaloneWasmRequestTimeframes {
+  /**
+   * Over the requests that run on every bar (outside every loop and every
+   * condition) at a timeframe the bytes fix: a literal, a held input or a
+   * free-text input's declared default. Absent when none qualifies.
+   */
+  readonly smallest_always_executed_literal?: number;
+  /** Over every request; an input with options counts its smallest servable option. */
+  readonly smallest_overall: number;
+}
+
 export type StandaloneWasmCompileResult = StandaloneWasmModule | RefusedStandaloneWasmModule;
 
 export interface VersionInfo {
@@ -2319,6 +2366,9 @@ mod rendering_contract_tests {
         ("StandaloneWasmRefusal", "Built by hand in the compileStandaloneWasmProgram binding from the AOT refusal."),
         ("StandaloneWasmModule", "Built by hand in the compileStandaloneWasmProgram binding."),
         ("RefusedStandaloneWasmModule", "Built by hand in the compileStandaloneWasmProgram binding."),
+        ("StandaloneWasmCapabilities", "JSON written by hand in pinewasm_aot's emitter; capability_declarations_match_the_emitted_keys holds its keys."),
+        ("StandaloneWasmBrokerCapabilities", "JSON written by hand in pinewasm_aot's emitter; capability_declarations_match_the_emitted_keys holds its keys."),
+        ("StandaloneWasmRequestTimeframes", "JSON written by hand in pinewasm_aot's emitter; capability_declarations_match_the_emitted_keys holds its keys."),
     ];
 
     /// Each listed interface declares exactly its Rust struct's Serde wire
@@ -2669,6 +2719,62 @@ mod rendering_contract_tests {
                 "{name} declaration differs from aot_result_to_js"
             );
         }
+    }
+
+    /// The `pinewasm_capabilities` declarations name exactly the JSON keys
+    /// the emitter writes: the broker object's keys from
+    /// `broker_capabilities_json`, and every key of the section from the
+    /// emitter block that builds it.
+    #[test]
+    fn capability_declarations_match_the_emitted_keys() {
+        let source = include_str!("../../pinewasm_aot/src/emit.rs");
+        // Every `"key":` in `text`, escaped or in a raw string.
+        let keys = |text: &str| -> BTreeSet<String> {
+            let text = text.replace('\\', "");
+            text.split('"')
+                .collect::<Vec<_>>()
+                .windows(2)
+                .filter(|pair| {
+                    pair[1].starts_with(':')
+                        && !pair[0].is_empty()
+                        && pair[0].bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                })
+                .map(|pair| pair[0].to_string())
+                .collect()
+        };
+        let (_, block) = source
+            .split_once("let mut capabilities = if spec.strategy_source {")
+            .unwrap();
+        let block = block
+            .split_once("name: \"pinewasm_capabilities\".into(),")
+            .unwrap()
+            .0;
+        let (_, broker) = source.split_once("\nfn broker_capabilities_json(").unwrap();
+        let broker = broker.split("\n}\n").next().unwrap();
+        let mut broker_keys = keys(broker);
+        assert!(
+            broker_keys.remove("strategy"),
+            "the broker object is `strategy`"
+        );
+        let declared = |name: &str| -> BTreeSet<String> {
+            interface_fields(*CONTRACT, name)
+                .unwrap()
+                .into_keys()
+                .collect()
+        };
+        assert_eq!(
+            declared("StandaloneWasmBrokerCapabilities"),
+            broker_keys,
+            "StandaloneWasmBrokerCapabilities differs from broker_capabilities_json"
+        );
+        let mut emitted = keys(block);
+        emitted.insert("strategy".to_string());
+        let mut section = declared("StandaloneWasmCapabilities");
+        section.extend(declared("StandaloneWasmRequestTimeframes"));
+        assert_eq!(
+            section, emitted,
+            "StandaloneWasmCapabilities differs from the emitted section"
+        );
     }
 
     /// The boundary check fails when a declaration drifts from its struct.
