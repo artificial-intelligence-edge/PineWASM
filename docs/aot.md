@@ -821,7 +821,9 @@ string budget, for a timezone literal as for any other constant.
 ### Resident primary data for sweeps
 
 The optional `pinewasm_capabilities` custom section (schema version 1)
-advertises `input_protocols`. A host must check for `PWSWBIN2` and `PWSWREF1`
+advertises `input_protocols`. Its optional entries `max_bars`,
+`required_fields` and `request_timeframes` are described where they apply; a
+host ignores entries it does not know. A host must check for `PWSWBIN2` and `PWSWREF1`
 before using resident data. Existing JSON-v1 and `PWSWBIN1` calls, metadata,
 and the five function exports retain their contracts.
 
@@ -1123,7 +1125,33 @@ on the chart or in a request, is also evaluated once in the run prelude with
 the same checked arithmetic, and status 12 rejects an invalid selection before
 any bar runs, so status 14 is reached by a requested `ta.ema` length, whose
 formula is only inline. An `input.source` inside the expression reads its
-declared default, as everywhere in standalone WebAssembly.
+declared default, as everywhere in standalone WebAssembly. A destructured
+`request.security(sym, tf, ta.macd(source, fast, slow, signal))` with constant
+lengths reaches the module as three `ta.ema` programs, one per component, as
+the compiler rewrites it (`docs/runtime.md`), so it needs no node of its own
+and gives the bits of the hand-written `ta.ema` form.
+
+Whether the evaluator carries an expression is one shared check,
+`pinewasm_hir::htf_shape::htf_expr_shape`, which works on the expression and
+the program's input declarations only, so the front end can call it as well
+as this backend. It refuses, in this order: more than 16 ta slots or 16
+history slots; a node the evaluator has no operation for (a true/false result,
+`barstate.islast`, `barstate.isrealtime`, a history offset taken from an
+input, a branch chosen by an `input.enum`, the `na` literal, a series that is
+not a price or volume, a `ta.*` other than the eight above, a length that is
+not a literal in range, an `input.int` or a calculated length); a stack deeper
+than 32 cells or more than 32 engine lanes; and a payload over 255 words. The
+payload counts its header word and every option of an input-selected
+timeframe, so it does not depend on which option is selected. A request the
+module cannot serve stays a `host.vm` site, and the refusal says why: the
+message of `StandaloneWasmNotStandalone` (`program would import host.vm`) and
+of a strategy's `StrategyFeatureUnsupported` gains one
+`; request.security: <reason>` clause per distinct reason, in site order, for
+example `; request.security: the expression has 17 ta.* calls; the module
+carries at most 16`. The reasons also cover a plain series read from another
+symbol, a calendar week or month, a timeframe chosen by an expression, and a
+timeframe no option of which the module can serve. The error's kind, class, site and feature are unchanged.
+A true/false request result is still refused earlier, as a type conflict.
 
 A request carries the chart's own bars and none of the other feeds or clocks
 the interpreter's host can supply, which leaves these documented differences
@@ -1135,6 +1163,8 @@ from the interpreter:
   "The exchange clock and session"). The interpreter's error for a request
   below the chart timeframe cannot be raised: such a request resamples into
   its own narrower buckets, which on regular bars reads the chart bar itself.
+  A host can find such requests before a run from `request_timeframes` in
+  `pinewasm_capabilities` (below).
 - Host-supplied request clocks and feeds (`request_time_close`,
   `request_bars`) do not exist, so confirmation is never deferred past a
   bucket's last supplied bar.
@@ -1152,6 +1182,38 @@ from the interpreter:
   the budget then refuses, has therefore already done its resample, so the
   instruction budget does not bound that work. It is bounded by the bar count
   times the expression's ta lengths (each at most 100000, at most 16 slots).
+
+The module publishes its smallest request timeframes as `request_timeframes`
+in the `pinewasm_capabilities` section, in seconds, so a host can compare them
+with the chart timeframe it evaluates on before a run:
+
+```json
+"request_timeframes":{"smallest_always_executed_literal":14400,"smallest_overall":900}
+```
+
+- `smallest_always_executed_literal` counts the requests that run on every
+  bar: outside every loop, in a block that every path through the bar passes
+  (not behind `if`, a ternary, `and`/`or`, a `var` initializer or a `switch`),
+  whose timeframe the module bytes fix. A literal, a held input and an unheld
+  free-text input's declared default each fix it. When the chart timeframe is
+  above this value, every bar's result reads a request below the chart.
+- `smallest_overall` counts every served request. An input with options counts
+  its smallest option the module can serve. When the chart timeframe is above
+  this value only, some selections or some bars read a request below the
+  chart.
+
+Both leave out requests for the chart's own period (`""`, `timeframe.period`,
+or an empty option or held value), which can never be below the chart, and
+`time(timeframe)` lanes, which are not requests. They describe the module's
+own program: with the signal slice on, a request that reaches only display
+plots is sliced away and not counted; with it off, and for a strategy, which
+is always compiled whole first, every request counts. `smallest_always_executed_literal` is
+absent when no request qualifies for it, and the whole entry is absent when no
+request qualifies for `smallest_overall`; the first is never smaller than the
+second. Calendar weeks and months are never among them, because the module
+refuses them. `request.security_lower_tf` reads a host table and keeps
+`host.vm`, so a module never serves it. The entry is metadata only: the module
+behaves as before, and nothing is refused because of it.
 
 These keep `host.vm` and fail closed: another symbol's feed; a calendar month
 (it needs the exchange timezone); a timeframe computed by an input expression;

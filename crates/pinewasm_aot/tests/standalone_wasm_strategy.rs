@@ -977,7 +977,7 @@ fn display_code_around_orders_is_erased_and_plots_are_kept() {
     )
     .expect_err("the whole program needs a host");
     match error {
-        AotError::StrategyFeatureUnsupported { feature } => {
+        AotError::StrategyFeatureUnsupported { feature, .. } => {
             for name in ["month", "str.format", "str.tostring", "syminfo.ticker"] {
                 assert!(feature.contains(name), "{name} missing from: {feature}");
             }
@@ -1171,7 +1171,7 @@ fn strategy_feature_gates_refuse_by_name() {
         )
         .expect_err("gated feature must refuse");
         match error {
-            AotError::StrategyFeatureUnsupported { feature } => feature,
+            AotError::StrategyFeatureUnsupported { feature, .. } => feature,
             other => panic!("expected StrategyFeatureUnsupported, got {other:?}"),
         }
     };
@@ -1296,7 +1296,7 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
         )
         .expect_err("host-site feature must refuse");
         match error {
-            AotError::StrategyFeatureUnsupported { feature } => feature,
+            AotError::StrategyFeatureUnsupported { feature, .. } => feature,
             other => panic!("expected StrategyFeatureUnsupported, got {other:?}"),
         }
     };
@@ -2562,7 +2562,7 @@ fn a_drawing_constructor_inside_a_loop_is_still_refused() {
     )
     .expect_err("a looped constructor must be refused");
     match error {
-        AotError::StrategyFeatureUnsupported { feature } => {
+        AotError::StrategyFeatureUnsupported { feature, .. } => {
             assert!(feature.contains("line"), "{feature}");
         }
         other => panic!("unexpected refusal {other:?}"),

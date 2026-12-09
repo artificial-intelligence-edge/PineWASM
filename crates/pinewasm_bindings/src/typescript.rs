@@ -752,10 +752,11 @@ export interface TaInputBinding {
  * An integer TA parameter calculated from integer inputs. `ops` is postfix:
  * `{ Input: i }` pushes input `i`, `{ Const: c }` pushes `c`, `"Neg"` negates
  * the top value and `"Add"`, `"Sub"`, `"Mul"`, `"Rem"` combine the top two.
+ * `c` is a 64-bit integer, so it crosses the binding as a `bigint`.
  */
 export interface TaInputFormula {
   readonly target: TaInputTarget;
-  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: number } | string>;
+  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: bigint } | "Neg" | "Add" | "Sub" | "Mul" | "Rem">;
 }
 
 export interface StyleColorPaletteEntry {
@@ -1268,6 +1269,53 @@ export interface StandaloneWasmModule {
 
 export interface RefusedStandaloneWasmModule {
   readonly refused: StandaloneWasmRefusal;
+}
+
+/**
+ * The JSON text of a standalone module's optional `pinewasm_capabilities`
+ * custom section (`docs/aot.md`). Read it from `wasm`, for example with
+ * `WebAssembly.Module.customSections`. Entries a host does not know are
+ * ignored; each optional entry is absent when it does not apply.
+ */
+export interface StandaloneWasmCapabilities {
+  readonly schema_version: 1;
+  readonly input_protocols: ReadonlyArray<string>;
+  /** Strategy modules only. */
+  readonly output_projections?: ReadonlyArray<string>;
+  /** Strategy modules only. */
+  readonly strategy?: StandaloneWasmBrokerCapabilities;
+  /** The most bars a request may execute; the entry point refuses more. */
+  readonly max_bars?: number;
+  /** Request fields beyond `version`, `params` and `bars` that the entry point requires. */
+  readonly required_fields?: ReadonlyArray<"timeframe" | "timezone" | "session_hours">;
+  /** Present when a served `request.security` names a timeframe other than the chart's own. */
+  readonly request_timeframes?: StandaloneWasmRequestTimeframes;
+}
+
+/** The broker settings a strategy module was compiled with. */
+export interface StandaloneWasmBrokerCapabilities {
+  readonly initial_capital: number;
+  readonly slippage_ticks: number;
+  readonly commission_type: "percent" | "cash_per_contract" | "cash_per_order";
+  readonly commission_value: number;
+  readonly account_currency?: string;
+}
+
+/**
+ * The smallest timeframes, in seconds, of a module's `request.security`
+ * reads that are not for the chart's own period. A request below the chart
+ * timeframe returns the chart's own bars in the module, where the
+ * interpreter stops. Nothing is refused because of these values.
+ */
+export interface StandaloneWasmRequestTimeframes {
+  /**
+   * Over the requests that run on every bar (outside every loop and every
+   * condition) at a timeframe the bytes fix: a literal, a held input or a
+   * free-text input's declared default. Absent when none qualifies.
+   */
+  readonly smallest_always_executed_literal?: number;
+  /** Over every request; an input with options counts its smallest servable option. */
+  readonly smallest_overall: number;
 }
 
 export type StandaloneWasmCompileResult = StandaloneWasmModule | RefusedStandaloneWasmModule;
@@ -2318,6 +2366,9 @@ mod rendering_contract_tests {
         ("StandaloneWasmRefusal", "Built by hand in the compileStandaloneWasmProgram binding from the AOT refusal."),
         ("StandaloneWasmModule", "Built by hand in the compileStandaloneWasmProgram binding."),
         ("RefusedStandaloneWasmModule", "Built by hand in the compileStandaloneWasmProgram binding."),
+        ("StandaloneWasmCapabilities", "JSON written by hand in pinewasm_aot's emitter; capability_declarations_match_the_emitted_keys holds its keys."),
+        ("StandaloneWasmBrokerCapabilities", "JSON written by hand in pinewasm_aot's emitter; capability_declarations_match_the_emitted_keys holds its keys."),
+        ("StandaloneWasmRequestTimeframes", "JSON written by hand in pinewasm_aot's emitter; capability_declarations_match_the_emitted_keys holds its keys."),
     ];
 
     /// Each listed interface declares exactly its Rust struct's Serde wire
@@ -2377,6 +2428,168 @@ mod rendering_contract_tests {
         } else {
             Err(errors.join("\n"))
         }
+    }
+
+    /// The alternatives `TaInputFormula.ops` declares, between
+    /// `ReadonlyArray<` and the closing `>;`.
+    fn ta_formula_op_alternatives(declarations: &str) -> Result<BTreeSet<String>, String> {
+        let (_, tail) = declarations
+            .split_once("export interface TaInputFormula {")
+            .ok_or("missing declaration TaInputFormula")?;
+        let body = tail.split("\n}\n").next().unwrap();
+        let line = body
+            .lines()
+            .map(str::trim)
+            .find_map(|line| line.strip_prefix("readonly ops: ReadonlyArray<"))
+            .ok_or("TaInputFormula declares no `readonly ops: ReadonlyArray<...>`")?;
+        let inner = line
+            .strip_suffix(">;")
+            .ok_or_else(|| format!("unterminated ops declaration {line:?}"))?;
+        let alternatives = union_alternatives(inner)
+            .ok_or_else(|| format!("ops is not a union of literals and objects: {inner:?}"))?;
+        Ok(alternatives.into_iter().map(str::to_string).collect())
+    }
+
+    /// The variant names serde knows for `T`, read from its derived
+    /// `Deserialize`, which passes them to `deserialize_enum`.
+    fn serde_variant_names<'de, T: serde::Deserialize<'de>>() -> BTreeSet<&'static str> {
+        use serde::de::value::Error;
+        struct Capture(Option<&'static [&'static str]>);
+        impl<'de> serde::Deserializer<'de> for &mut Capture {
+            type Error = Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Error> {
+                Err(serde::de::Error::custom("not an enum"))
+            }
+            fn deserialize_enum<V: serde::de::Visitor<'de>>(
+                self,
+                _: &'static str,
+                variants: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Error> {
+                self.0 = Some(variants);
+                Err(serde::de::Error::custom("captured"))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct identifier ignored_any
+            }
+        }
+        let mut capture = Capture(None);
+        let _ = T::deserialize(&mut capture);
+        capture
+            .0
+            .expect("expected a serde enum")
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// The declaration of every `TaFormulaOp` as the binding hands it to
+    /// JavaScript: a data variant is a one-key object and a unit variant `Neg`
+    /// is the bare string `"Neg"`, declared as that literal. `to_js` sends
+    /// 64-bit integers as `bigint` (`serialize_large_number_types_as_bigints`),
+    /// so `Const(i64)` is declared `bigint` and `Input(u32)` is `number`.
+    fn serialized_ta_formula_ops() -> BTreeSet<String> {
+        use pinewasm_compiler::TaFormulaOp;
+        // One value of each variant, checked against serde's own variant list
+        // so a new variant cannot be left out of the samples.
+        let samples = [
+            TaFormulaOp::Input(0),
+            TaFormulaOp::Const(0),
+            TaFormulaOp::Neg,
+            TaFormulaOp::Add,
+            TaFormulaOp::Sub,
+            TaFormulaOp::Mul,
+            TaFormulaOp::Rem,
+        ];
+        let sampled: BTreeSet<String> = samples
+            .iter()
+            .map(|op| match serde_json::to_value(op).unwrap() {
+                serde_json::Value::String(name) => name,
+                serde_json::Value::Object(map) => map.into_iter().next().unwrap().0,
+                other => panic!("unexpected TaFormulaOp serialization {other:?}"),
+            })
+            .collect();
+        let known: BTreeSet<String> = serde_variant_names::<TaFormulaOp>()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(sampled, known, "sample every TaFormulaOp variant");
+        samples
+            .iter()
+            .map(|op| {
+                let payload = match op {
+                    TaFormulaOp::Input(_) => Some("number"),
+                    TaFormulaOp::Const(_) => Some("bigint"),
+                    TaFormulaOp::Neg
+                    | TaFormulaOp::Add
+                    | TaFormulaOp::Sub
+                    | TaFormulaOp::Mul
+                    | TaFormulaOp::Rem => None,
+                };
+                match (serde_json::to_value(op).unwrap(), payload) {
+                    (serde_json::Value::String(name), None) => format!("\"{name}\""),
+                    (serde_json::Value::Object(map), Some(ty)) => {
+                        assert_eq!(map.len(), 1, "{map:?}");
+                        let (tag, value) = map.into_iter().next().unwrap();
+                        assert!(value.is_number(), "{tag} payload {value:?}");
+                        format!("{{ readonly {tag}: {ty} }}")
+                    }
+                    (other, _) => panic!("unexpected TaFormulaOp serialization {other:?}"),
+                }
+            })
+            .collect()
+    }
+
+    fn check_ta_formula_op_declaration(declarations: &str) -> Result<(), String> {
+        let declared = ta_formula_op_alternatives(declarations)?;
+        let serialized = serialized_ta_formula_ops();
+        if declared == serialized {
+            Ok(())
+        } else {
+            Err(format!(
+                "stale TaInputFormula.ops: declared {declared:?}, serialized {serialized:?}"
+            ))
+        }
+    }
+
+    #[test]
+    fn ta_formula_op_declaration_names_every_serialized_operation() {
+        if let Err(error) = check_ta_formula_op_declaration(*CONTRACT) {
+            panic!("{error}");
+        }
+    }
+
+    #[test]
+    fn ta_formula_op_declaration_check_rejects_drift() {
+        let line = "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\">;";
+        assert_eq!(CONTRACT.matches(line).count(), 1);
+        for (to, why) in [
+            ("| string>;", "a bare string"),
+            (
+                "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\">;",
+                "a dropped name",
+            ),
+            (
+                "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\" | \"Div\">;",
+                "an extra name",
+            ),
+        ] {
+            let error =
+                check_ta_formula_op_declaration(&CONTRACT.replacen(line, to, 1)).expect_err(why);
+            assert!(
+                error.contains("TaInputFormula.ops") || error.contains("ops is not a union"),
+                "{why}: {error}"
+            );
+        }
+        let renamed = CONTRACT.replacen(
+            "{ readonly Const: bigint }",
+            "{ readonly Constant: bigint }",
+            1,
+        );
+        let error = check_ta_formula_op_declaration(&renamed).unwrap_err();
+        assert!(error.contains("stale TaInputFormula.ops"), "{error}");
     }
 
     #[test]
@@ -2506,6 +2719,62 @@ mod rendering_contract_tests {
                 "{name} declaration differs from aot_result_to_js"
             );
         }
+    }
+
+    /// The `pinewasm_capabilities` declarations name exactly the JSON keys
+    /// the emitter writes: the broker object's keys from
+    /// `broker_capabilities_json`, and every key of the section from the
+    /// emitter block that builds it.
+    #[test]
+    fn capability_declarations_match_the_emitted_keys() {
+        let source = include_str!("../../pinewasm_aot/src/emit.rs");
+        // Every `"key":` in `text`, escaped or in a raw string.
+        let keys = |text: &str| -> BTreeSet<String> {
+            let text = text.replace('\\', "");
+            text.split('"')
+                .collect::<Vec<_>>()
+                .windows(2)
+                .filter(|pair| {
+                    pair[1].starts_with(':')
+                        && !pair[0].is_empty()
+                        && pair[0].bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                })
+                .map(|pair| pair[0].to_string())
+                .collect()
+        };
+        let (_, block) = source
+            .split_once("let mut capabilities = if spec.strategy_source {")
+            .unwrap();
+        let block = block
+            .split_once("name: \"pinewasm_capabilities\".into(),")
+            .unwrap()
+            .0;
+        let (_, broker) = source.split_once("\nfn broker_capabilities_json(").unwrap();
+        let broker = broker.split("\n}\n").next().unwrap();
+        let mut broker_keys = keys(broker);
+        assert!(
+            broker_keys.remove("strategy"),
+            "the broker object is `strategy`"
+        );
+        let declared = |name: &str| -> BTreeSet<String> {
+            interface_fields(*CONTRACT, name)
+                .unwrap()
+                .into_keys()
+                .collect()
+        };
+        assert_eq!(
+            declared("StandaloneWasmBrokerCapabilities"),
+            broker_keys,
+            "StandaloneWasmBrokerCapabilities differs from broker_capabilities_json"
+        );
+        let mut emitted = keys(block);
+        emitted.insert("strategy".to_string());
+        let mut section = declared("StandaloneWasmCapabilities");
+        section.extend(declared("StandaloneWasmRequestTimeframes"));
+        assert_eq!(
+            section, emitted,
+            "StandaloneWasmCapabilities differs from the emitted section"
+        );
     }
 
     /// The boundary check fails when a declaration drifts from its struct.

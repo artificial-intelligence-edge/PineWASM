@@ -97,6 +97,7 @@ fn declared_limits_are_capability_refusals() {
         ),
         AotError::StrategyFeatureUnsupported {
             feature: "currency".into(),
+            reason: None,
         },
     ] {
         assert_eq!(error.class(), RefusalClass::Capability, "{error}");
