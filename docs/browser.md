@@ -536,6 +536,7 @@ a fixed timeframe, and `smallest_overall` over all of them. A request below
 the chart timeframe returns the chart's own bars in the module, where the
 interpreter stops, so a host can warn when the chart timeframe is above either
 value; see [the request differences](aot.md#12-standalone-webassembly-interfaces).
+`pinewasm.d.ts` declares the section's JSON as `StandaloneWasmCapabilities`.
 
 For native `strategy()` modules, `include_results: true` adds numeric `plots`
 and a `strategy` object alongside the existing signals. The strategy object

@@ -3809,6 +3809,10 @@ fn requests_the_module_cannot_resample_still_refuse() {
             "indicator(\"SEC\")\nh = request.security(syminfo.tickerid, \"W\", close)\nplot(close > h ? 1 : -1)\n",
         ),
         (
+            "a calendar month",
+            "indicator(\"SEC\")\nh = request.security(syminfo.tickerid, \"1M\", close)\nplot(close > h ? 1 : -1)\n",
+        ),
+        (
             "an expression over a calendar week",
             "indicator(\"SEC\")\nh = request.security(syminfo.tickerid, \"W\", ta.ema(close, 5))\nplot(close > h ? 1 : -1)\n",
         ),
