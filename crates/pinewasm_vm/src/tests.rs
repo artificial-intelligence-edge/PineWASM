@@ -8468,6 +8468,8 @@ fn request_security_memo_is_invalidated_on_a_realtime_appended_bar() {
     );
 }
 
+#[path = "tests/chart_relative_requests.rs"]
+mod chart_relative_requests;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
 #[path = "tests/time_htf_realtime.rs"]

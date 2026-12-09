@@ -174,6 +174,8 @@ carry timestamps only; the VM derives requested values from OHLCV.
 `requestBars` maps timeframe keys to complete OHLCV/time feeds for same-symbol
 requested bars, preserving higher-timeframe history omitted by sparse chart
 bars. These feeds require aligned, ordered arrays spanning the chart history.
+A chart-relative request (`""`, `timeframe.period`, or a timeframe input that
+selects `""`) reads the chart's own bars and ignores both lanes.
 An incremental append with authoritative clocks requires rebuilding a complete
 history snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.

@@ -398,6 +398,8 @@ arrays, ordered oldest first and spanning the full chart history. When present,
 it supplies actual requested-bar values and history, including periods omitted
 from a sparse chart feed; an equivalent `requestTimeClose` lane must agree with
 its close times. These feeds are validated and included in VM memory accounting.
+A chart-relative request (`""`, `timeframe.period`, or a timeframe input that
+selects `""`) reads the chart's own bars and does not read either lane.
 Realtime append requires rebuilding the complete snapshot. — **verified**:
 `security_uses_complete_host_htf_bars_when_chart_history_is_sparse`.
 - `syminfo` — the symbol-metadata table; the defaults given here are PineWASM's own host defaults. Strings `ticker`, `currency`,
@@ -488,7 +490,8 @@ only where the session leaves no doubt:
 
 | Buckets | Grouped when | Otherwise |
 | --- | --- | --- |
-| No longer than the chart's timeframe | always: each bar is its own bucket | — |
+| A chart-relative `request.security` (`""`, `timeframe.period`, or a timeframe input that selects `""`) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
+| Any other timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket, and a `W` or `M` literal groups each bar by its nominal close date, so bars that open in different weeks or months can merge | — |
 | Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused |
 | One day | as above, or the session opens and closes within one local day, or the host supplies a `tradingDay` lane (which then groups the days) | refused |
 | Several days (`2D`) | the session is `24x7`, or none is declared and the exchange keeps UTC | refused |
@@ -1667,9 +1670,10 @@ currency for each run (for example, `EUR` plus `USD` reads `EURUSD`). A
 reassigned or persistent alias is not treated as a fixed chart symbol.
 The timeframe may also be `timeframe.period`, an empty string, or an unchanged
 ordinary alias. Those forms use `MarketData::timeframe` at run time, including
-in external-symbol host selectors. Direct string inputs, including
+in external-symbol host selectors. On the chart's own feed they read the
+chart's own bars, one requested bar per chart bar. Direct string inputs, including
 `input.timeframe()`, use the selected host override on each run; an empty
-selection uses the chart timeframe. A const-qualified nonempty string alias
+selection is chart-relative and reads the chart's own bars. A const-qualified nonempty string alias
 retains its literal selector. Input-stable ternaries can also choose a
 timeframe from string or boolean inputs. The VM resolves the chosen timeframe
 once per run, including for compound same-feed expressions and external host
