@@ -44,6 +44,7 @@ mod engine;
 mod func;
 mod state;
 
+pub use arena::{select_pair_total, select_total};
 pub use engine::{Engine, Lanes, Out};
 pub use func::{TaCost, TaFunc, TaOperand, TaParamRule, TaResult};
 pub use state::{cells_for, scratch_for, Layout, Smoother, State, STATE_BYTES};

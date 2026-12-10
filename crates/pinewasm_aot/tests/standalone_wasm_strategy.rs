@@ -589,17 +589,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "a1277291e2b4381be3eca1c9ff93c6ce20c1c0dcd96bf6576cd562156cb778cc",
+        "f9db5b558bd80919e7e9f848c0421c849f258c1b428cfd9964c06cff1130ee8b",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "800c795c3d94c958d856f768efcd6b7f634dd20e5be27b5afa2220c799911cc6",
+        "caf5040805147ab05ab88cb32d8bc289198ba78517c8d302fc76961536e30b07",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "5bfa94d9b5faa1c95d2482bb09e9e438881b1e9ac4aaa6a09e186d6ea802211d",
+        "38067e246dca3b8a70e9c1b8fd682c5e2eb834095b166a59d4f29f94782c8e5d",
     ),
 ];
 
@@ -640,7 +640,7 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "1112061f35599ec92df25cf0f028506d2ac128fc2b9abcc1a15718cd1ddf61ad".to_owned(),
+        "5102bdb6a9a5675a4b9ca80100316bf2b38becc4c13ea0ee221dcd68706e94ab".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }

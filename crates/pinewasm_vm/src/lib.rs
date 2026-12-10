@@ -14414,11 +14414,15 @@ impl Vm {
             }
             match func {
                 TaFunc::Median | TaFunc::MedianInt => {
-                    scratch.sort_by(f64::total_cmp);
+                    // Select the middle rank(s) instead of sorting the
+                    // window: `select_pair_total` leaves at each index the
+                    // cell `sort_by(f64::total_cmp)` would, bit for bit.
                     let mid = scratch.len() / 2;
                     let result = if scratch.len() % 2 == 1 {
+                        pinewasm_ta::select_pair_total(&mut scratch, mid, mid);
                         scratch[mid]
                     } else {
+                        pinewasm_ta::select_pair_total(&mut scratch, mid - 1, mid);
                         f64::midpoint(scratch[mid - 1], scratch[mid])
                     };
                     ta::decode(func, result)

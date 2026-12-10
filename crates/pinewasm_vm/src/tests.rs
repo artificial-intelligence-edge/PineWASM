@@ -27249,3 +27249,94 @@ fn runtime_wma_ring_is_admitted_before_execution() {
         RuntimeErrorKind::VmMemoryLimitExceeded
     );
 }
+
+/// The interpreter's run-time-length `ta.median` (`WindowStatisticDynamic`)
+/// selects the middle rank(s) instead of sorting. At a length that changes
+/// every bar (odd and even, 1 to 23), over windows with ties, signed zeros,
+/// extreme magnitudes and na, each plotted value matches, bit for bit, the median the
+/// sorted window gives, for a float and an int source.
+#[test]
+fn runtime_median_selection_matches_the_sorted_window_at_changing_lengths() {
+    let source = "//@version=6\nindicator(\"Run-time median\")\n\
+         n = 1 + (bar_index * 7) % 23\n\
+         x = bar_index % 13 == 5 ? na : close\n\
+         xi = math.round(close)\n\
+         plot(ta.median(x, n))\nplot(ta.median(xi, n))\n";
+    let program = compile(source);
+    let dynamic = program
+        .main()
+        .code
+        .iter()
+        .filter(|instruction| {
+            matches!(
+                instruction,
+                pinewasm_csil::CsilInstr::WindowStatisticDynamic {
+                    func: pinewasm_hir::TaFunc::Median | pinewasm_hir::TaFunc::MedianInt,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(dynamic, 2, "both medians take the run-time path");
+    let mut state = 0x243f_6a88_85a3_08d3u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let specials = [0.0, -0.0, 1e15, -1e15, 2.0, -2.0];
+    let close: Vec<f64> = (0..400)
+        .map(|i| match i / 100 {
+            0 => (next() % 10_000) as f64 / 8.0,
+            1 => (next() % 3) as f64,
+            2 => specials[(next() % specials.len() as u64) as usize],
+            _ => (next() % 7) as f64 - 3.0,
+        })
+        .collect();
+    let outcome = run(&program, &data_from_close(&close), &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let reference = |values: &[f64], func: pinewasm_hir::TaFunc| {
+        let mut window = values.to_vec();
+        window.sort_by(f64::total_cmp);
+        let mid = window.len() / 2;
+        let median = if window.len() % 2 == 1 {
+            window[mid]
+        } else {
+            f64::midpoint(window[mid - 1], window[mid])
+        };
+        crate::ta::decode(func, median)
+    };
+    let mut checked = 0usize;
+    for bar in 0..close.len() {
+        let n = 1 + (bar * 7) % 23;
+        if bar + 1 < n {
+            continue;
+        }
+        let window = bar + 1 - n..=bar;
+        let x: Vec<f64> = window
+            .clone()
+            .map(|i| if i % 13 == 5 { f64::NAN } else { close[i] })
+            .collect();
+        let xi: Vec<f64> = window.map(|i| close[i].round()).collect();
+        for (plot, values, func) in [
+            (0usize, &x, pinewasm_hir::TaFunc::Median),
+            (1, &xi, pinewasm_hir::TaFunc::MedianInt),
+        ] {
+            let expected = reference(values, func);
+            let actual = &outcome.plots[plot].values[bar];
+            let same = match (actual, &expected) {
+                (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+                (Value::Float(a), Value::Int(b)) => a.to_bits() == (*b as f64).to_bits(),
+                (Value::Na, Value::Na) => true,
+                _ => false,
+            };
+            assert!(
+                same,
+                "bar {bar} n {n} plot {plot}: {actual:?} vs {expected:?}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 700, "checked {checked}");
+}

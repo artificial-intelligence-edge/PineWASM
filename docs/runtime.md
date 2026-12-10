@@ -1244,6 +1244,18 @@ appended bar at a time instead of calling that Aeneas-extractable kernel, so
 differential tests against the full resample (`resample::bucket_opens_tests`),
 not the extracted kernel, hold the two groupings equal.
 
+The shipped `ta.median` and `ta.percentile_*` arms select the ranks they read
+(`select_total`, `select_pair_total` in `crates/pinewasm_ta/src/arena.rs`)
+instead of sorting the window. Aeneas does not extract those selection
+functions; it extracts each arm's sorted twin (`median_arm_generic`,
+`percentile_linear_interpolation_arm_generic`,
+`percentile_nearest_rank_arm_generic`, built on `sort_total_generic`).
+Rust tests, not the extraction, hold the two equal: they check that the
+selected cell matches the sorted window's cell bit for bit at every rank the
+arms read (`select_total_matches_sorted_cell_at_every_rank`,
+`select_pair_total_matches_sorted_cells_at_both_ranks`,
+`rank_selection_arms_match_the_sorted_arms_bit_for_bit`).
+
 A feed supplied without a `tradingDay` lane stays without one while its ticks
 omit `tradingDay`. The appended bar's `time_tradingday` is still derived from
 its own time, and calendar (`W`/`M`) buckets keep reading each bar's close

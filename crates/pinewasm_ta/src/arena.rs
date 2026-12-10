@@ -810,6 +810,173 @@ sort_total_fn!(
 
 sift_down_fn!(f64_op, f64, fn sift_down[]);
 
+/// Ranges at or below this length finish with an insertion sort.
+const SELECT_SMALL: usize = 16;
+
+/// Swap `slice[a]` and `slice[b]` when both are in bounds. The guard keeps
+/// the call panic-free by construction, so `slice::swap`'s own bounds check
+/// is provably dead and no panic path (and no `core::fmt`) reaches the blob.
+#[inline(always)]
+fn swap_in(slice: &mut [f64], a: usize, b: usize) {
+    if a < slice.len() && b < slice.len() {
+        slice.swap(a, b);
+    }
+}
+
+/// `slice[a].total_cmp(&slice[b]).is_gt()`, false when either is out of
+/// bounds.
+#[inline(always)]
+fn gt_at(slice: &[f64], a: usize, b: usize) -> bool {
+    match (slice.get(a), slice.get(b)) {
+        (Some(x), Some(y)) => x.total_cmp(y).is_gt(),
+        _ => false,
+    }
+}
+
+/// Rearrange `slice` so that `slice[k]` holds the cell `sort_total` would
+/// put at index `k`, without allocating: expected linear time on random
+/// input; worst case `O(n log n)` through the heapsort fallback. Does
+/// nothing when `k` is out of bounds.
+///
+/// A hand-written introselect rather than `slice::select_nth_unstable_by`,
+/// for the reason `sort_total` is a hand-written heapsort: the standard
+/// one panics with a formatted message on an out-of-range index, and a
+/// reachable panic drags `core::fmt` into the runtime blobs. Every read here
+/// is a `get` and every swap is bounds-guarded, so no panic path exists.
+///
+/// Median-of-three quickselect with a three-way partition, so runs of equal
+/// cells (common in price windows) end in one step. The three samples sit at
+/// the quartiles and the middle of the range, not at its ends: the partition
+/// leaves the upper band of a rising window rotated by one cell, so an
+/// endpoint sample on the next round would pick the second-smallest cell and
+/// trending, sawtooth and organ-pipe windows would shed about two cells per
+/// round. After `2·log2(n)` rounds without converging it heap-sorts the
+/// remaining range, which bounds the worst case at `O(n log n)`. Under `total_cmp`, cells that compare equal
+/// are bit-equal, so the selected cell is bit-identical to the sorted
+/// window's cell at `k`, including signed zeros, infinities and NaN payloads.
+pub fn select_total(slice: &mut [f64], k: usize) {
+    select_total_reporting_fallback(slice, k);
+}
+
+/// [`select_total`], returning whether it ran out of partition rounds and
+/// heap-sorted the remaining range. Tests use the flag to bound how often
+/// realistic window shapes reach the fallback.
+#[inline(always)]
+fn select_total_reporting_fallback(slice: &mut [f64], k: usize) -> bool {
+    let n = slice.len();
+    if k >= n {
+        return false;
+    }
+    let (mut lo, mut hi) = (0usize, n);
+    let mut budget = 2 * (usize::BITS - n.leading_zeros()) as usize;
+    while hi - lo > SELECT_SMALL {
+        if budget == 0 {
+            if let Some(range) = slice.get_mut(lo..hi) {
+                sort_total(range);
+            }
+            return true;
+        }
+        budget -= 1;
+        // Median of the quartile and middle samples into `mid`:
+        // order first <= mid <= third. `hi - lo > SELECT_SMALL`, so the three
+        // indices are distinct and inside [lo, hi).
+        let len = hi - lo;
+        let first = lo + len / 4;
+        let mid = lo + len / 2;
+        let third = lo + len / 4 * 3 + len % 4 * 3 / 4;
+        if gt_at(slice, first, mid) {
+            swap_in(slice, first, mid);
+        }
+        if gt_at(slice, mid, third) {
+            swap_in(slice, mid, third);
+            if gt_at(slice, first, mid) {
+                swap_in(slice, first, mid);
+            }
+        }
+        let Some(&pivot) = slice.get(mid) else {
+            return false;
+        };
+        // Three-way partition of [lo, hi): [lo, lt) < pivot,
+        // [lt, gt) == pivot, [gt, hi) > pivot. The pivot is in the range, so
+        // the middle band is never empty and every round shrinks the range.
+        let (mut lt, mut i, mut gt) = (lo, lo, hi);
+        while i < gt {
+            let Some(&x) = slice.get(i) else {
+                return false;
+            };
+            match x.total_cmp(&pivot) {
+                core::cmp::Ordering::Less => {
+                    swap_in(slice, lt, i);
+                    lt += 1;
+                    i += 1;
+                }
+                core::cmp::Ordering::Greater => {
+                    gt -= 1;
+                    swap_in(slice, i, gt);
+                }
+                core::cmp::Ordering::Equal => i += 1,
+            }
+        }
+        if k < lt {
+            hi = lt;
+        } else if k >= gt {
+            lo = gt;
+        } else {
+            return false;
+        }
+    }
+    // Insertion sort of the short remainder.
+    let mut i = lo + 1;
+    while i < hi {
+        let mut j = i;
+        while j > lo && gt_at(slice, j - 1, j) {
+            swap_in(slice, j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Rearrange `slice` so that `slice[a]` and `slice[b]` each hold the cell
+/// `sort_total` would put at that index, bit for bit. An index at or past
+/// `slice.len()` is left alone, and nothing outside `slice` is touched, so a
+/// caller that reads such an index from a wider region reads the same cell
+/// it would have read after a full sort of `slice`.
+///
+/// For the two adjacent ranks the TA arms read (an even-length median's
+/// `mid - 1` and `mid`, linear interpolation's `floor` and `ceil`): select
+/// the lower rank; if the upper rank is the same index, it is already in
+/// place; if it is the next index, every cell above the lower rank is at
+/// least as large under `total_cmp`, so the upper cell is the minimum of the
+/// rest, swapped into place. Any wider gap selects again inside the rest.
+/// Like [`select_total`], every read is a `get` and every swap is guarded.
+pub fn select_pair_total(slice: &mut [f64], a: usize, b: usize) {
+    let (lower, upper) = if a <= b { (a, b) } else { (b, a) };
+    select_total(slice, lower);
+    if upper == lower || upper >= slice.len() {
+        return;
+    }
+    // Here lower < upper < len, so the rest is non-empty.
+    let Some(rest) = slice.get_mut(lower + 1..) else {
+        return;
+    };
+    let rank = upper - lower - 1;
+    if rank == 0 {
+        let mut min = 0usize;
+        let mut i = 1usize;
+        while i < rest.len() {
+            if gt_at(rest, min, i) {
+                min = i;
+            }
+            i += 1;
+        }
+        swap_in(rest, 0, min);
+    } else {
+        select_total(rest, rank);
+    }
+}
+
 #[cfg(any(test, feature = "aeneas"))]
 sort_total_fn!(
     generic_op,
@@ -906,6 +1073,286 @@ mod tests {
             };
         }
         values
+    }
+
+    /// `select_total` puts at `k` the bit-identical cell `sort_total` puts
+    /// there, for every `k`, on many windows: random, sorted, reversed,
+    /// all-equal, few distinct values, and windows of signed zeros,
+    /// infinities and NaN payloads (the selection must also hold on cells
+    /// the engine's na-free windows never contain).
+    #[test]
+    fn select_total_matches_sorted_cell_at_every_rank() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+            5e-324,
+            -5e-324,
+            1.0,
+            -1.0,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_0000),
+        ];
+        let mut windows: Vec<Vec<f64>> = Vec::new();
+        for len in [0usize, 1, 2, 3, 15, 16, 17, 18, 33, 64, 100, 257, 2000] {
+            windows.push(
+                (0..len)
+                    .map(|_| (next() % 1_000_000) as f64 / 7.0)
+                    .collect(),
+            );
+            windows.push((0..len).map(|_| (next() % 3) as f64).collect());
+            windows.push((0..len).map(|i| i as f64).collect());
+            windows.push((0..len).rev().map(|i| i as f64).collect());
+            windows.push(vec![4.25; len]);
+            windows.push(
+                (0..len)
+                    .map(|_| specials[(next() % specials.len() as u64) as usize])
+                    .collect(),
+            );
+            windows.push(
+                (0..len)
+                    .map(|_| if next() % 2 == 0 { 0.0 } else { -0.0 })
+                    .collect(),
+            );
+            // Organ pipe: ascending then descending, a classic median-of-3
+            // adversary.
+            windows.push((0..len).map(|i| i.min(len - i) as f64).collect());
+        }
+        for _ in 0..400 {
+            let len = (next() % 300) as usize;
+            let distinct = 1 + next() % 40;
+            windows.push(
+                (0..len)
+                    .map(|_| match next() % 10 {
+                        0 => specials[(next() % specials.len() as u64) as usize],
+                        _ => (next() % distinct) as f64 - (distinct / 2) as f64,
+                    })
+                    .collect(),
+            );
+        }
+        for window in &windows {
+            let mut sorted = window.clone();
+            super::sort_total(&mut sorted);
+            let ks: Vec<usize> = if window.len() <= 64 {
+                (0..=window.len()).collect()
+            } else {
+                let n = window.len();
+                vec![
+                    0,
+                    1,
+                    n / 10,
+                    n / 2,
+                    n * 9 / 10,
+                    n - 2,
+                    n - 1,
+                    n,
+                    (next() as usize) % n,
+                ]
+            };
+            for k in ks {
+                let mut selected = window.clone();
+                super::select_total(&mut selected, k);
+                if k >= window.len() {
+                    assert_eq!(
+                        selected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        window.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "out-of-range k must leave the slice untouched"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    selected[k].to_bits(),
+                    sorted[k].to_bits(),
+                    "len={}, k={k}",
+                    window.len()
+                );
+                // It is a permutation, partitioned around k.
+                let mut resorted = selected.clone();
+                super::sort_total(&mut resorted);
+                assert!(resorted
+                    .iter()
+                    .zip(&sorted)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                assert!(selected[..k]
+                    .iter()
+                    .all(|x| x.total_cmp(&selected[k]).is_le()));
+                assert!(selected[k + 1..]
+                    .iter()
+                    .all(|x| x.total_cmp(&selected[k]).is_ge()));
+            }
+        }
+    }
+
+    /// `select_pair_total` leaves at both indices the cells `sort_total`
+    /// puts there, bit for bit, for every pair of ranks (adjacent, equal,
+    /// reversed, far apart, at or past the length), on windows with ties,
+    /// signed zeros, infinities and NaN payloads (the VM's run-time median
+    /// window can hold na), and never touches an index past the slice.
+    #[test]
+    fn select_pair_total_matches_sorted_cells_at_both_ranks() {
+        let mut state = 0x6a09_e667_f3bc_c908u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_0000),
+            1.0,
+            -1.0,
+        ];
+        for len in [0usize, 1, 2, 3, 4, 5, 16, 17, 18, 33, 100, 257, 2000] {
+            for kind in 0..4 {
+                let window: Vec<f64> = (0..len)
+                    .map(|_| match kind {
+                        0 => (next() % 1_000_000) as f64 / 7.0,
+                        1 => (next() % 3) as f64,
+                        2 => specials[(next() % specials.len() as u64) as usize],
+                        _ => {
+                            if next() % 2 == 0 {
+                                0.0
+                            } else {
+                                -0.0
+                            }
+                        }
+                    })
+                    .collect();
+                let mut sorted = window.clone();
+                super::sort_total(&mut sorted);
+                let mut pairs: Vec<(usize, usize)> = Vec::new();
+                let picks: Vec<usize> = if len <= 18 {
+                    (0..=len + 1).collect()
+                } else {
+                    vec![
+                        0,
+                        1,
+                        len / 2 - 1,
+                        len / 2,
+                        len / 2 + 1,
+                        len - 2,
+                        len - 1,
+                        len,
+                        len + 5,
+                    ]
+                };
+                for &a in &picks {
+                    pairs.push((a, a));
+                    pairs.push((a, a + 1));
+                    pairs.push((a + 1, a));
+                    for &b in &picks {
+                        pairs.push((a, b));
+                    }
+                }
+                for (a, b) in pairs {
+                    let mut selected = window.clone();
+                    super::select_pair_total(&mut selected, a, b);
+                    for k in [a, b] {
+                        if k < len {
+                            assert_eq!(
+                                selected[k].to_bits(),
+                                sorted[k].to_bits(),
+                                "len={len} kind={kind} a={a} b={b}"
+                            );
+                        }
+                    }
+                    if a >= len && b >= len {
+                        assert!(selected
+                            .iter()
+                            .zip(&window)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()));
+                    }
+                    let mut resorted = selected.clone();
+                    super::sort_total(&mut resorted);
+                    assert!(resorted
+                        .iter()
+                        .zip(&sorted)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
+            }
+        }
+    }
+
+    /// Window shapes that defeat an endpoint-sampled median of three
+    /// (strictly rising and falling, sawtooth, organ pipe) and all-equal
+    /// windows converge by partitioning alone at n = 2,000: no rank the TA
+    /// arms read reaches the heapsort fallback, and every result still
+    /// matches the sorted cell bit for bit.
+    #[test]
+    fn select_total_avoids_the_heapsort_fallback_on_trending_windows() {
+        let n = 2000usize;
+        /// Cell `i` of a series shaped for window length `n`.
+        type Shape = fn(usize, usize) -> f64;
+        let shapes: [(&str, Shape); 9] = [
+            ("rising", |i, _| i as f64),
+            ("falling", |i, _| -(i as f64)),
+            ("rising with noise", |i, _| {
+                let x = i as f64;
+                100.0 + x * 0.05 + (x * 0.7).sin() * 2.0 + (x * 1.3).cos() * 0.5
+            }),
+            ("sawtooth n/2", |i, n| (i % (n / 2)) as f64),
+            ("sawtooth n+1", |i, n| (i % (n + 1)) as f64),
+            ("organ pipe 2n", |i, n| {
+                let m = i % (2 * n);
+                m.min(2 * n - m) as f64
+            }),
+            ("organ pipe n", |i, n| {
+                let m = i % n;
+                m.min(n - m) as f64
+            }),
+            ("all equal", |_, _| 4.25),
+            (
+                "two levels",
+                |i, n| if (i / n) % 2 == 0 { 1.0 } else { 2.0 },
+            ),
+        ];
+        // The ranks the median, nearest-rank and interpolated percentile
+        // arms read at p = 50 and p = 90.
+        let ranks = [0, n / 2 - 1, n / 2, 899 * n / 1000, 9 * n / 10 - 1, n - 1];
+        for (name, shape) in shapes {
+            let series: Vec<f64> = (0..3 * n).map(|i| shape(i, n)).collect();
+            let mut fallbacks = 0usize;
+            let mut calls = 0usize;
+            for start in (0..2 * n).step_by(37) {
+                let window = &series[start..start + n];
+                let mut sorted = window.to_vec();
+                super::sort_total(&mut sorted);
+                for k in ranks {
+                    let mut selected = window.to_vec();
+                    fallbacks +=
+                        usize::from(super::select_total_reporting_fallback(&mut selected, k));
+                    calls += 1;
+                    assert_eq!(
+                        selected[k].to_bits(),
+                        sorted[k].to_bits(),
+                        "{name} start={start} k={k}"
+                    );
+                }
+            }
+            assert_eq!(
+                fallbacks, 0,
+                "{name}: {fallbacks} of {calls} selections reached the heapsort fallback"
+            );
+        }
     }
 
     #[test]
