@@ -1887,6 +1887,94 @@ fn standalone_host_features(
     named.into_iter().collect()
 }
 
+/// What a `strategy()` refusal names for a layout that still imports
+/// `host.vm`. See [`strategy_host_features`].
+struct StrategyHostFeatures {
+    /// The names the refusal lists, sorted and without repeats.
+    names: Vec<String>,
+    /// A clause for the refusal's reason when some calls are left out.
+    note: Option<String>,
+    /// The first host site, in pc order, that is not left out.
+    first_named_pc: Option<usize>,
+}
+
+/// The names a `strategy()` refusal lists for a layout that still imports
+/// `host.vm`, and a note when some are left out.
+///
+/// The native heap takes every collection call in a program or none of them,
+/// and a collection call with no native form makes it take none
+/// (`analysis::plan_native_heap`). The collection calls that do have a native
+/// form then stay on the host as well. When the compiler shows that the calls
+/// with no native form are the only thing that keeps the heap on the host
+/// (`held_by_shapes`, which runs only when such a call is named), listing the
+/// others would ask the reader to rework calls the module can build, so they
+/// are left out and the note lists them and says why. Otherwise every
+/// collection call is named as before. Every other host site is always named,
+/// so the same programs are refused and only the list changes.
+fn strategy_host_features(
+    program: &CsilProgram,
+    analysis: &analysis::Analysis,
+    layout: &Layout,
+    held_by_shapes: impl FnOnce() -> bool,
+) -> StrategyHostFeatures {
+    let code = &program.main().code;
+    let mut causes = BTreeSet::new();
+    let mut breakers = false;
+    // The collection calls with a native form, by pc.
+    let mut lowering: Vec<(usize, String)> = Vec::new();
+    for site in &layout.host_sites {
+        let pc = site.pc as usize;
+        if supplied_argument(program, analysis, pc) {
+            continue;
+        }
+        let name = host_site_feature_at(program, pc);
+        if let Some(CsilInstr::CallCollection { func, argc }) = code.get(pc) {
+            let lowers =
+                analysis::native_coll_op(*func, *argc, analysis::pushes_literal_int(code, pc, 0))
+                    .is_some();
+            if lowers {
+                lowering.push((pc, name));
+                continue;
+            }
+            breakers = true;
+        }
+        causes.insert(name);
+    }
+    let mut note = None;
+    let mut held_pcs = BTreeSet::new();
+    if breakers && !lowering.is_empty() && held_by_shapes() {
+        // A name that is also a cause at another site stays named, at every
+        // site that has it.
+        let mut left_out = BTreeSet::new();
+        for (pc, name) in lowering {
+            if !causes.contains(&name) {
+                held_pcs.insert(pc);
+                left_out.insert(name);
+            }
+        }
+        if !left_out.is_empty() {
+            note = Some(format!(
+                "the module runs a script's array, matrix and map calls all together or \
+                 not at all, so these calls, which the module can build, stay on the host \
+                 until the collection calls named here are replaced: {}",
+                left_out.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    } else {
+        causes.extend(lowering.into_iter().map(|(_, name)| name));
+    }
+    let first_named_pc = layout
+        .host_sites
+        .iter()
+        .map(|site| site.pc as usize)
+        .find(|pc| !supplied_argument(program, analysis, *pc) && !held_pcs.contains(pc));
+    StrategyHostFeatures {
+        names: causes.into_iter().collect(),
+        note,
+        first_named_pc,
+    }
+}
+
 /// Compile a validated program to a standalone WebAssembly v1 consumer artifact. See
 /// `docs/aot.md` for the public contract and eligibility model.
 ///
@@ -2440,20 +2528,29 @@ fn standalone_wasm_preflight_as_written(
         // As for an indicator, an argument the compiler supplied is left to
         // the call that takes it.
         if strategy_source {
-            let mut names: Vec<String> = layout
-                .host_sites
-                .iter()
-                .filter(|site| !supplied_argument(&program, &analysis, site.pc as usize))
-                .map(|site| host_site_feature_at(&program, site.pc as usize))
-                .collect();
-            names.sort();
-            names.dedup();
+            let named = strategy_host_features(&program, &analysis, &layout, || {
+                analysis::heap_held_by_shapes(
+                    &program,
+                    attempt.strategy_heap,
+                    analysis::StrategyBroker::Linked,
+                )
+            });
+            let reasons: Vec<String> =
+                security_refusal_reasons(&program, &analysis, &layout, &projection)
+                    .into_iter()
+                    .chain(named.note)
+                    .collect();
+            // Point at a call the list names, not one it leaves out.
+            let site = named
+                .first_named_pc
+                .map(|pc| StandaloneRefusalSite::HostSite { pc })
+                .or(first_host_site);
             return Err(StandaloneRefusal::new(
                 AotError::StrategyFeatureUnsupported {
-                    feature: names.join(", "),
-                    reason: security_refusal_reasons(&program, &analysis, &layout, &projection),
+                    feature: named.names.join(", "),
+                    reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
                 },
-                first_host_site,
+                site,
             ));
         }
         // `host.vm` names a mechanism. The refusal also carries the calls
