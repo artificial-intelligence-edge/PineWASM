@@ -3749,6 +3749,145 @@ fn tampered_slot_ring_is_rejected_before_nested_allocation() {
     );
 }
 
+/// A script with nearly a thousand series slots and one run-time-length
+/// window. The window makes the program ring 131,072 cells
+/// (`MAX_DYNAMIC_WINDOW_DEPTH`), but only the window's source slot reads that
+/// far back; every other slot keeps a small ring. The preflight used to charge
+/// every slot the program ring (131,072 cells of `size_of::<Value>()` bytes
+/// each), so this script was refused before bar 0 under the 256 MiB default
+/// although its rings take a few MB.
+#[test]
+fn preflight_charges_each_slot_its_own_ring() {
+    let mut source = String::from(
+        "indicator(\"Many slots\")\nlen = input.int(5)\nh = ta.highest(high, math.max(nz(len, 0), 1))\nx0 = close\n",
+    );
+    let chain = 990u32;
+    for i in 1..chain {
+        source.push_str(&format!("x{i} = x{} + 1\n", i - 1));
+    }
+    source.push_str(&format!("plot(x{} + h)\n", chain - 1));
+    let program = compile(&source);
+    let slots = program.series_slots.len();
+    assert!(slots >= chain as usize, "fixture has {slots} series slots");
+    let program_ring = program.history_ring() as usize;
+    assert_eq!(
+        program_ring,
+        (pinewasm_csil::MAX_DYNAMIC_WINDOW_DEPTH as usize + 1).next_power_of_two()
+    );
+    let closes: Vec<f64> = (0..8).map(|i| 10.0 + f64::from(i)).collect();
+    let data = data_from_close(&closes);
+    let defaults = RunOptions::default();
+    // Charging every slot the program ring would exceed the default limit.
+    assert!(slots * program_ring * std::mem::size_of::<Value>() > defaults.max_vm_bytes_per_run);
+
+    let outcome = run(&program, &data, &defaults);
+    assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+    assert_eq!(outcome.bars_executed as usize, closes.len());
+    let expected: Vec<Option<f64>> = closes
+        .iter()
+        .enumerate()
+        .map(|(bar, close)| {
+            // `ta.highest` is `na` until its five-bar window is full.
+            let start = bar.checked_sub(4)?;
+            let highest = closes[start..=bar].iter().copied().fold(f64::MIN, f64::max);
+            Some(close + f64::from(chain - 1) + highest)
+        })
+        .collect();
+    assert_eq!(floats(&outcome.plots[0].values), expected);
+
+    // The VM allocates exactly the planned ring of every slot, and the
+    // preflight's ring term is exactly those cells. The ring term is measured
+    // on its own (the same preflight with every ring set to zero, subtracted),
+    // so output lanes in the total cannot hide a ring undercharge.
+    let no_ta_values = std::collections::HashMap::new();
+    let planned = crate::planned_slot_rings(&program, &no_ta_values, program_ring);
+    assert_eq!(planned.len(), slots);
+    let vm = crate::Vm::new(&program, &data, &defaults).expect("admitted initial state");
+    let allocated: Vec<usize> = vm.user_slots.iter().map(Vec::len).collect();
+    assert_eq!(allocated, planned);
+    let ring_cells: usize = planned.iter().sum();
+    assert!(ring_cells < slots * program_ring);
+    let ta_bytes =
+        crate::ta::TaStates::allocation_bytes(&program.ta_states).expect("bounded TA bytes");
+    let preflight = |rings: &[usize]| {
+        crate::vm_preallocation_bytes_for_rings(
+            &program,
+            &data,
+            &defaults,
+            data.bars(),
+            rings,
+            ta_bytes,
+            &no_ta_values,
+        )
+        .expect("bounded state arithmetic")
+    };
+    let bytes = preflight(&planned);
+    let ring_term = bytes - preflight(&vec![0; slots]);
+    assert_eq!(ring_term, ring_cells * std::mem::size_of::<Value>());
+    // The full preflight is what the VM reserves, and its exact figure is the
+    // admission edge.
+    assert_eq!(
+        crate::vm_preallocation_bytes(&program, &data, &defaults, data.bars(), program_ring),
+        Some(bytes)
+    );
+    assert_eq!(vm.bytes_reserved, bytes);
+    let at_edge = RunOptions {
+        max_vm_bytes_per_run: bytes,
+        ..defaults.clone()
+    };
+    assert!(crate::Vm::new(&program, &data, &at_edge).is_ok());
+    let short = RunOptions {
+        max_vm_bytes_per_run: bytes - 1,
+        ..defaults
+    };
+    let outcome = run(&program, &data, &short);
+    assert_eq!(outcome.bars_executed, 0);
+    assert_eq!(
+        outcome.errors[0].kind,
+        RuntimeErrorKind::VmMemoryLimitExceeded
+    );
+}
+
+/// Per-slot charging still refuses a script whose rings really exceed the
+/// limit: here every one of 100 slots feeds its own run-time-length window,
+/// so each slot needs the full 131,072-cell ring: 100 x 131,072 x
+/// `size_of::<Value>()` bytes, more than the 256 MiB default.
+#[test]
+fn preflight_still_refuses_many_deep_slot_rings() {
+    let mut source = String::from(
+        "indicator(\"Deep slots\")\nlen = input.int(5)\nn = math.max(nz(len, 0), 1)\nacc = 0.0\n",
+    );
+    let deep = 100;
+    for i in 0..deep {
+        source.push_str(&format!(
+            "s{i} = close + {i}\nacc := acc + ta.highest(s{i}, n)\n"
+        ));
+    }
+    source.push_str("plot(acc)\n");
+    let program = compile(&source);
+    let program_ring = program.history_ring() as usize;
+    let data = data_from_close(&[1.0, 2.0, 3.0]);
+    let defaults = RunOptions::default();
+    let vm_rings = pinewasm_csil::slot_history_depths_with_ta_inputs(
+        &program,
+        &std::collections::HashMap::new(),
+    );
+    let deep_slots = vm_rings
+        .iter()
+        .filter(|depth| **depth == pinewasm_csil::MAX_DYNAMIC_WINDOW_DEPTH)
+        .count();
+    assert!(deep_slots >= deep, "fixture has {deep_slots} deep slots");
+    assert!(
+        deep_slots * program_ring * std::mem::size_of::<Value>() > defaults.max_vm_bytes_per_run
+    );
+    let outcome = run(&program, &data, &defaults);
+    assert_eq!(outcome.bars_executed, 0);
+    assert_eq!(
+        outcome.errors[0].kind,
+        RuntimeErrorKind::VmMemoryLimitExceeded
+    );
+}
+
 /// A large generated program with many exported functions inlines each
 /// function's locals at each call site, so it can carry tens of thousands of
 /// slots that nothing reads back. Those slots used to get a `max_bars_back`-deep
