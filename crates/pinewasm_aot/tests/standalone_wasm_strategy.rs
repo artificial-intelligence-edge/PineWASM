@@ -1584,6 +1584,40 @@ fn a_failure_beside_a_matrix_value_keeps_the_array_calls_named() {
 }
 
 #[test]
+fn refusal_site_skips_compiler_supplied_arguments_when_array_calls_are_left_out() {
+    // When native-capable array calls precede `ticker.standard()` and a
+    // heap-gate breaker such as `matrix.new`, leaving out the array calls
+    // must not move the refusal site onto the compiler-supplied
+    // `syminfo.tickerid` argument that is omitted from `feature`.
+    let source = concat!(
+        "strategy(\"S\")\n",
+        "var float[] xs = array.new_float(0)\n",
+        "array.push(xs, close)\n",
+        "mean = array.avg(xs)\n",
+        "t = ticker.standard()\n",
+        "var matrix<float> m = matrix.new<float>(1, 1, 1.0)\n",
+        "v = matrix.get(m, 0, 0)\n",
+        "if close > mean and v > 0 and str.length(t) > 0\n",
+        "    strategy.entry(\"L\", strategy.long)\n",
+    );
+    let (feature, reason, site) = strategy_refusal(source);
+    assert_eq!(
+        feature,
+        "matrix.get, matrix.new, str.length, ticker.standard"
+    );
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("array.new_float") && r.contains("array.push")),
+        "{reason:?}"
+    );
+    assert!(
+        matches!(site, pinewasm_csil::CsilInstr::CallPure { .. }),
+        "refusal site should be ticker.standard() CallPure, not compiler-supplied ReadBuiltin: {site:?}"
+    );
+}
+
+#[test]
 fn a_resident_strategy_instance_is_byte_stable_across_a_thousand_evaluations() {
     // Resident-instance statelessness at the strict baseline (the indicator
     // twin lives in tests/standalone_wasm.rs): the broker is rebuilt fresh per run

@@ -1967,7 +1967,7 @@ fn strategy_host_features(
         .host_sites
         .iter()
         .map(|site| site.pc as usize)
-        .find(|pc| !held_pcs.contains(pc));
+        .find(|pc| !supplied_argument(program, analysis, *pc) && !held_pcs.contains(pc));
     StrategyHostFeatures {
         names: causes.into_iter().collect(),
         note,
