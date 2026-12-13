@@ -4478,6 +4478,7 @@ impl<'p> TypeInference<'p> {
                             None => {
                                 return Err(AotError::StrategyFeatureUnsupported {
                                     feature: source.name().to_string(),
+                                    reason: None,
                                 })
                             }
                         }
@@ -4723,6 +4724,7 @@ impl<'p> TypeInference<'p> {
                         if let Some(feature) = strategy_pure_feature(*func) {
                             return Err(AotError::StrategyFeatureUnsupported {
                                 feature: feature.to_string(),
+                                reason: None,
                             });
                         }
                     }
@@ -5640,6 +5642,7 @@ impl<'p> TypeInference<'p> {
                 let (_, result) = strategy_trade_field(field).ok_or_else(|| {
                     AotError::StrategyFeatureUnsupported {
                         feature: func.name().to_string(),
+                        reason: None,
                     }
                 })?;
                 match self.demand(&args[0], VTy::I64, pc)? {

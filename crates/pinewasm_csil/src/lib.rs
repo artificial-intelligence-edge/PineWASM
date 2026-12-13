@@ -200,6 +200,25 @@ pub(crate) fn budget_reference_version_known(version: u32) -> bool {
 /// Maximum counted resident and JSON-encoded reference payload.
 pub const MAX_BUDGET_REFERENCE_BYTES: usize = 16 * 1024 * 1024;
 
+/// The deepest history each user series slot's own reads reach (one entry per
+/// [`CsilProgram::series_slots`] entry), with the same TA overrides as
+/// [`CsilProgram::history_depth_with_ta_inputs`] and the same per-instruction
+/// classifier, so no entry exceeds that depth. A slot nothing reads back gets
+/// `0`; callers floor it at [`MIN_HISTORY_DEPTH`]. `pinewasm_vm` sizes each
+/// slot's ring from this; it is not part of the supported facade.
+#[doc(hidden)]
+pub fn slot_history_depths_with_ta_inputs<S: std::hash::BuildHasher>(
+    program: &CsilProgram,
+    values: &std::collections::HashMap<pinewasm_hir::TaInputTarget, i64, S>,
+) -> Vec<u32> {
+    history_binding_walk::slot_history_depths(
+        &program.functions,
+        program.series_slots.len(),
+        program.metadata.max_bars_back,
+        values,
+    )
+}
+
 /// Count reserved instruction storage and opcode-owned dynamic allocations.
 /// This is an admission estimate, not a process allocator or RSS measurement.
 #[doc(hidden)]

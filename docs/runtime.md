@@ -18,19 +18,21 @@ run(program, data, options):
     validate market data (equal-length OHLCV arrays,   # else MalformedMarketData
                           finite positive mintick)
     bars = min(data.bars, options.max_bars?)
-    slot_ring = program.history_ring()  # power of two; covers max_bars_back,
-                                        # literal slot offsets, and window lengths
-    user_slots = [ [na; slot_ring] for each series slot ]
+    program_ring = program.history_ring()  # power of two; covers max_bars_back,
+                                           # literal slot offsets, and window lengths
+    ring[s] = min(program_ring,            # power of two; covers slot s's own
+                  (max(depth[s], 1) + 1).next_power_of_two())  # deepest read
+    user_slots = [ [na; ring[s]] for each series slot s ]
     written    = [ false      for each series slot ]   # "ever stored", persists across bars
     plots      = [ [na; bars] for each plot slot ]
     for bar in 0..bars:
         if bar > 0:
             for each persistent (`var`) slot s:        # carry-forward
-                user_slots[s][bar & (slot_ring - 1)] =
-                    user_slots[s][(bar - 1) & (slot_ring - 1)]
+                user_slots[s][bar & (ring[s] - 1)] =
+                    user_slots[s][(bar - 1) & (ring[s] - 1)]
                 # carry-forward does NOT set written[s]
         for each non-persistent slot s:
-            user_slots[s][bar & (slot_ring - 1)] = na  # clear recycled cell
+            user_slots[s][bar & (ring[s] - 1)] = na    # clear recycled cell
         stack.clear()
         pc = 0
         budget = options.max_instructions_per_bar
@@ -398,6 +400,8 @@ arrays, ordered oldest first and spanning the full chart history. When present,
 it supplies actual requested-bar values and history, including periods omitted
 from a sparse chart feed; an equivalent `requestTimeClose` lane must agree with
 its close times. These feeds are validated and included in VM memory accounting.
+A chart-relative request (`""`, `timeframe.period`, or a timeframe input that
+selects `""`) reads the chart's own bars and does not read either lane.
 Realtime append requires rebuilding the complete snapshot. — **verified**:
 `security_uses_complete_host_htf_bars_when_chart_history_is_sparse`.
 - `syminfo` — the symbol-metadata table; the defaults given here are PineWASM's own host defaults. Strings `ticker`, `currency`,
@@ -488,7 +492,8 @@ only where the session leaves no doubt:
 
 | Buckets | Grouped when | Otherwise |
 | --- | --- | --- |
-| No longer than the chart's timeframe | always: each bar is its own bucket | — |
+| A chart-relative `request.security` (`""`, `timeframe.period`, or a timeframe input that selects `""`) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
+| Any other timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket, and a `W` or `M` literal groups each bar by its nominal close date, so bars that open in different weeks or months can merge | — |
 | Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused |
 | One day | as above, or the session opens and closes within one local day, or the host supplies a `tradingDay` lane (which then groups the days) | refused |
 | Several days (`2D`) | the session is `24x7`, or none is declared and the exchange keeps UTC | refused |
@@ -1239,6 +1244,18 @@ appended bar at a time instead of calling that Aeneas-extractable kernel, so
 differential tests against the full resample (`resample::bucket_opens_tests`),
 not the extracted kernel, hold the two groupings equal.
 
+The shipped `ta.median` and `ta.percentile_*` arms select the ranks they read
+(`select_total`, `select_pair_total` in `crates/pinewasm_ta/src/arena.rs`)
+instead of sorting the window. Aeneas does not extract those selection
+functions; it extracts each arm's sorted twin (`median_arm_generic`,
+`percentile_linear_interpolation_arm_generic`,
+`percentile_nearest_rank_arm_generic`, built on `sort_total_generic`).
+Rust tests, not the extraction, hold the two equal: they check that the
+selected cell matches the sorted window's cell bit for bit at every rank the
+arms read (`select_total_matches_sorted_cell_at_every_rank`,
+`select_pair_total_matches_sorted_cells_at_both_ranks`,
+`rank_selection_arms_match_the_sorted_arms_bit_for_bit`).
+
 A feed supplied without a `tradingDay` lane stays without one while its ticks
 omit `tradingDay`. The appended bar's `time_tradingday` is still derived from
 its own time, and calendar (`W`/`M`) buckets keep reading each bar's close
@@ -1380,7 +1397,7 @@ the script through indexed accessor functions:
 | `max_instructions_per_bar` | 64,000,000            | one unit charged per executed instruction, with honest extra charges for work inside an instruction. `WINDOW_MEAN` and rescanning `CALL_TA` functions charge their window work; O(n) collection calls charge their element work; numeric `CALL_PURE` functions cost one unit, while string-bearing pure calls precharge the UTF-8 bytes inspected plus a conservative projected output size. `STR_CONCAT` likewise charges its projected result bytes. Exhaustion aborts with `InstructionLimitExceeded` before a projected string allocation — **verified**: `instruction_limit_is_enforced`, `window_mean_metering_charges_length_units`, `call_ta_metering_charges_the_window_cost`, `call_pure_costs_one_budget_unit`, `str_repeat_large_projection_exhausts_tiny_instruction_budget_before_allocating`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `max_instructions_per_run` | 4,000,000,000         | independent cumulative counter shared by all historical bars and realtime ticks. Every dispatch and honest extra charge decrements both counters before effects; exhaustion aborts with `RunInstructionLimitExceeded` — **verified**: `cumulative_instruction_budget_is_exact_across_bars` and the native and VM-backed AOT budget tests in `crates/pinewasm_aot/tests/differential.rs`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `max_string_bytes_per_run` | 268,435,456 (256 MiB) | cumulative bytes reserved for runtime-created scalar strings from constant pushes, `CALL_PURE`/`STR_CONCAT`, collection clones/splits/joins, broker-retained order metadata, and textual regex compilation/cache storage. Projectable outputs reserve before allocation; reservations are conservative and are never returned, so allocation churn is bounded as well as retained output. Exceeding the cap aborts with `StringLimitExceeded`. `str.match` additionally limits patterns to 16 KiB, its memo to 64 entries and 256 KiB of textual keys/errors, regex backtracking to 100,000 steps, and delegated NFA/DFA construction to 256 KiB each — **verified**: `string_allocation_budget_is_cumulative_across_bars`, `pushing_owned_string_constants_is_charged_before_each_clone`, `array_new_string_charges_every_clone_without_double_charging_elements`, `str_split_rejects_100001_pieces_before_collecting_or_reserving_strings`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `max_vm_bytes_per_run`     | 268,435,456 (256 MiB) | overflow-safe logical-payload preflight covers slot rings, written flags, TA state, output/result copies, stack/profile buffers, nested feed/run-option/program clones, strategy bar state, realtime traces, synthesized identity lanes, and incremental feed/output growth before large nested allocation. Script-selected security/pivot/time memo caches charge their projected storage and O(bars) construction before compute. Sparse table cells and log/alert/order growth reserve conservative cumulative bytes before effects, so clear/cancel churn cannot recycle the cap. The counter is not a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot allocations—including duplicated slot/output cells, retained TA-engine payload, the heap arena (including collected slots), drawing/table state, and alert-dedup state—are outside this byte counter. Other collection/string/object and drawing limits constrain portions of the source state, but snapshot duplication can make peak process memory exceed `max_vm_bytes_per_run`. Exhaustion aborts with `VmMemoryLimitExceeded` — **verified**: `vm_preallocation_budget_accepts_exact_limit_and_rejects_one_byte_over`, `nested_market_data_and_run_options_are_rejected_before_vm_cloning`, `realtime_trace_is_included_in_the_preallocation_budget`, `realtime_preallocation_reserves_synthesized_identity_lanes`, `incremental_advance_uses_the_one_shot_realtime_memory_budget`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`, `tampered_slot_ring_is_rejected_before_nested_allocation`, `script_selected_resample_caches_respect_the_vm_memory_budget`, `table_merge_cells_respects_cumulative_vm_memory_budget`, `event_stream_respects_cumulative_vm_memory_budget`, and the public-API every-bar order test `a_per_order_reservation_bounds_every_bar_orders` in `crates/pinewasm_aot/tests/order_reservation_bound.rs`                                                                |
+| `max_vm_bytes_per_run`     | 268,435,456 (256 MiB) | overflow-safe logical-payload preflight covers slot rings, written flags, TA state, output/result copies, stack/profile buffers, nested feed/run-option/program clones, strategy bar state, realtime traces, synthesized identity lanes, and incremental feed/output growth before large nested allocation. Script-selected security/pivot/time memo caches charge their projected storage and O(bars) construction before compute. Sparse table cells and log/alert/order growth reserve conservative cumulative bytes before effects, so clear/cancel churn cannot recycle the cap. The counter is not a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot allocations—including duplicated slot/output cells, retained TA-engine payload, the heap arena (including collected slots), drawing/table state, and alert-dedup state—are outside this byte counter. Other collection/string/object and drawing limits constrain portions of the source state, but snapshot duplication can make peak process memory exceed `max_vm_bytes_per_run`. Exhaustion aborts with `VmMemoryLimitExceeded` — **verified**: `vm_preallocation_budget_accepts_exact_limit_and_rejects_one_byte_over`, `nested_market_data_and_run_options_are_rejected_before_vm_cloning`, `realtime_trace_is_included_in_the_preallocation_budget`, `realtime_preallocation_reserves_synthesized_identity_lanes`, `incremental_advance_uses_the_one_shot_realtime_memory_budget`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`, `tampered_slot_ring_is_rejected_before_nested_allocation`, `preflight_charges_each_slot_its_own_ring`, `preflight_still_refuses_many_deep_slot_rings`, `script_selected_resample_caches_respect_the_vm_memory_budget`, `table_merge_cells_respects_cumulative_vm_memory_budget`, `event_stream_respects_cumulative_vm_memory_budget`, and the public-API every-bar order test `a_per_order_reservation_bounds_every_bar_orders` in `crates/pinewasm_aot/tests/order_reservation_bound.rs`                                                                |
 | `max_stack_depth`          | 4,096                 | checked on every push; exceeding it aborts with `StackOverflow` — assumed (no dedicated test; guard is unconditional in `Vm::push`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `max_bars`                 | none                  | caps a history-only bar loop at `min(max_bars, data bars)`. A nonempty realtime segment requires the complete supplied history and rejects a truncating value before execution — **verified**: `max_bars_limits_execution`, `realtime_rejects_a_truncated_historical_feed`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `max_collection_elements` | 100,000 | A budget of live collection elements (array items, matrix cells, map entries). Constructors and growth preflight the cap; explicit shrink returns budget. The VM collects unreachable objects at bar boundaries under arena or element pressure, marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, and heap reserve/collect tests. |
@@ -1589,11 +1606,22 @@ redraws identically after a rollback (the draw counter is snapshotted).
 ## Bounded user-slot history
 
 The interpreter and AOT runtime store each user series slot in a bounded,
-power-of-two ring rather than allocating one cell per chart bar. The ring size
-is `(program.history_depth() + 1).next_power_of_two()`, where `history_depth()`
-is the maximum of the effective `max_bars_back`, literal user-slot offsets, and
-`WINDOW_MEAN` lengths minus one. Slot-storage memory is therefore independent
-of chart length. Reads still implement `bar - offset` and return `na` before bar
+power-of-two ring rather than allocating one cell per chart bar. The program
+ring is `(program.history_depth() + 1).next_power_of_two()`, where
+`history_depth()` is the maximum of the effective `max_bars_back` (when a slot
+is read at a runtime offset), literal user-slot offsets, and `WINDOW_MEAN`
+lengths minus one. The interpreter gives each slot a ring sized from that
+slot's own deepest read instead (at least one bar, never larger than the
+program ring), as the AOT layout does; a slot read only at the current bar
+keeps two cells however deep another slot reads. The per-slot depths come from
+`pinewasm_csil::slot_history_depths_with_ta_inputs`, which classifies each
+instruction exactly as `history_depth()` does. Slot `s` holds bar `b` at
+`b & (ring[s] - 1)`, and because every slot ring is a power of two no larger
+than the program ring, `(b & (program_ring - 1)) & (ring[s] - 1)` names the
+same cell. The memory preflight charges each slot the ring it allocates, so one
+run-time-length window no longer charges every slot the program ring.
+Slot-storage memory is therefore independent of chart length. Reads still
+implement `bar - offset` and return `na` before bar
 0; realtime snapshots capture and restore only the current ring cell for each
 non-`varip` slot. Ring reuse and realtime rollback are verified by
 `slot_history_is_a_ring_not_one_cell_per_bar` and the realtime tests in
@@ -1667,9 +1695,10 @@ currency for each run (for example, `EUR` plus `USD` reads `EURUSD`). A
 reassigned or persistent alias is not treated as a fixed chart symbol.
 The timeframe may also be `timeframe.period`, an empty string, or an unchanged
 ordinary alias. Those forms use `MarketData::timeframe` at run time, including
-in external-symbol host selectors. Direct string inputs, including
+in external-symbol host selectors. On the chart's own feed they read the
+chart's own bars, one requested bar per chart bar. Direct string inputs, including
 `input.timeframe()`, use the selected host override on each run; an empty
-selection uses the chart timeframe. A const-qualified nonempty string alias
+selection is chart-relative and reads the chart's own bars. A const-qualified nonempty string alias
 retains its literal selector. Input-stable ternaries can also choose a
 timeframe from string or boolean inputs. The VM resolves the chosen timeframe
 once per run, including for compound same-feed expressions and external host
@@ -1792,7 +1821,9 @@ yield `1.0`/`0.0` (the secondary context is float-typed).
 
 **Verified subset.** OHLCV/derived price reads; int/float literals; unary neg;
 binary arithmetic (`+ - * / %`) and comparison (`< <= > >= == !=`); the
-slot-based `ta.sma`/`ta.change` and engine-backed `ta.ema`/`ta.hma`/`ta.vwma`, including direct
+slot-based `ta.sma`/`ta.change` and engine-backed `ta.ema`/`ta.hma`/`ta.vwma`
+(and `ta.macd` with constant lengths in a destructured request, rewritten into
+`ta.ema` trees as described below), including direct
 `input.source` and `input.int` selections on the same feed, plus unchanged
 ordinary numeric declarations whose initializer is supported in the secondary
 context; and requested-timeframe
@@ -1834,10 +1865,30 @@ separate host selector for each component. Tests cover weekly open/close/SMA,
 input length overrides, component order, history, and missing external lanes
 (`security_tuple_function_reevaluates_each_component_in_requested_context`,
 `security_literal_tuple_preserves_component_order_and_history`,
-`security_tuple_external_components_use_distinct_host_lanes`). Tuple-returning
-TA calls, components other than float/bool, persistent helper state, effectful prefixes,
-and components outside the supported secondary-expression grammar still
-produce `E0244`.
+`security_tuple_external_components_use_distinct_host_lanes`).
+
+`ta.macd` called directly as the expression,
+`[m, s, h] = request.security(sym, tf, ta.macd(source, fast, slow, signal))`,
+is rewritten by the front end into the `ta.ema` trees that define it: the line
+`ta.ema(source, fast) - ta.ema(source, slow)`, the signal
+`ta.ema(line, signal)` and the histogram `line - ta.ema(line, signal)`, each
+its own component tree with its own state. No new runtime node is involved.
+On each route the values equal the hand-written `ta.ema` form bit for bit,
+warm-up `na` and `na` bars in the feed included. With a plain series source
+such as `close`, the interpreter and the standalone module agree, and on the
+chart's own timeframe they equal the chart's `ta.macd` while the line stays
+finite (`crates/pinewasm_compiler/tests/request_ta_macd.rs`,
+`crates/pinewasm_aot/tests/request_ta_macd.rs`). Its lengths must be
+constants: an input length is `E0244`. On the chart's own symbol the message
+points to the hand-written `ta.ema` form, which accepts input lengths there;
+a request for another symbol cannot take input lengths in either form. Only that direct form
+is rewritten. A chart-level `ta.macd` component read through a request, a
+helper that destructures `ta.macd` (`E0244`), and a helper that returns the
+`ta.macd` tuple (`E0225`) keep their refusals.
+
+Other tuple-returning TA calls, components other than float/bool, persistent
+helper state, effectful prefixes, and components outside the supported
+secondary-expression grammar still produce `E0244`.
 
 **Assumptions.** Boundary alignment, `1M`=30d, and `lookahead_on` repaint
 carry over unchanged from the plain-series path above. Each moving average warms up

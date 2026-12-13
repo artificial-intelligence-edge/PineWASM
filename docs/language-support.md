@@ -1692,7 +1692,9 @@ no tuple type. Supported tuple producers include:
   tuple), including an `if`/`switch` value tail;
 - an **`if` or `switch` value structure** whose local blocks end in tuple
   expressions or in calls to tuple-returning user functions;
-- a supported float/boolean tuple from **`request.security`** (see `runtime.md`).
+- a supported float/boolean tuple from **`request.security`**, including a
+  direct `ta.macd(...)` request expression with constant lengths (see
+  `runtime.md`).
 
 Rules:
 
@@ -2858,7 +2860,7 @@ assignment.
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
 | E0242 | error | A request in a local scope or unresolved if/switch control when `indicator`, `strategy` or `library` sets `dynamic_requests=false`, or a `request.security(...)` restriction: a non-constant symbol/timeframe, an out-of-range timeframe, a bad `barmerge.*` flag, or `gaps`/`lookahead` requested `_on` together with an external (host-backed) symbol — see the [`request.security` runtime contract](runtime.md#requestsecurity-and-secondary-contexts) |
 | E0243 | error | Library/import/export error: an unresolved `import` (path absent from the provided source map), an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, or a library source that fails to parse/oversized |
-| E0244 | error | A `request.security(...)` compound sub-expression uses a construct the secondary higher-timeframe context cannot evaluate. The supported tree includes constants, resampled OHLCV/derived sources, direct input-selected sources, fixed history reads (including history of supported compounds), unary negation, arithmetic/comparison, and `ta.sma`/`ta.ema`/`ta.hma`/`ta.vwma`/`ta.change` with supported literal or direct input-selected lengths on the same feed, including unchanged numeric expression aliases; see the [`request.security` runtime contract](runtime.md#requestsecurity-and-secondary-contexts). |
+| E0244 | error | A `request.security(...)` compound sub-expression uses a construct the secondary higher-timeframe context cannot evaluate. The supported tree includes constants, resampled OHLCV/derived sources, direct input-selected sources, fixed history reads (including history of supported compounds), unary negation, arithmetic/comparison, and `ta.sma`/`ta.ema`/`ta.hma`/`ta.vwma`/`ta.change` with supported literal or direct input-selected lengths on the same feed, including unchanged numeric expression aliases. `[m, s, h] = request.security(sym, tf, ta.macd(...))` with constant lengths is rewritten into `ta.ema` trees; `ta.macd` with an input length, other tuple-returning `ta.*` calls, and `ta.macd` reached through a helper or a chart-level component stay `E0244` (a helper that returns the tuple is `E0225`); see the [`request.security` runtime contract](runtime.md#requestsecurity-and-secondary-contexts). |
 | E0245 | error | Order-flow footprint accessor error (`footprint.*` / `volume_row.*`): wrong arity, a receiver that is not the expected footprint/volume-row object, or named arguments where the interface is positional |
 | E0246 | error | Restriction on a chart-feed-only `request.*` interface. `request.footprint` is positional; `request.security_lower_tf` accepts its seven canonical positional/named parameters but requires the chart's own symbol, a constant timeframe, and a plain price-source expression. |
 | E0247 | error | `ta.pivot_point_levels` pivot-system argument error: the type argument is not a constant string literal, or names an unsupported pivot system |

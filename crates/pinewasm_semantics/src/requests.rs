@@ -778,6 +778,39 @@ impl<'r> Analyzer<'r> {
             };
             match rhs {
                 TupleRhs::Elements(elements) => elements,
+                TupleRhs::TaCall {
+                    call:
+                        HirExpr {
+                            kind:
+                                HirExprKind::CallTaState {
+                                    func: TaFunc::Macd,
+                                    state,
+                                    args,
+                                },
+                            span: call_span,
+                            ..
+                        },
+                    ..
+                } => match self.request_macd_elements(state, args, call_span) {
+                    Some(elements) => elements,
+                    None => {
+                        // Only the chart's own symbol takes input lengths in
+                        // a hand-written `ta.ema` MACD; another symbol's
+                        // expression refuses input-selected values.
+                        let hint = if external_symbol.is_some() {
+                            "write the lengths as literals; a request for another symbol cannot take input lengths"
+                        } else {
+                            "write the lengths as literals, or write the MACD as `ta.ema` calls, which accept input lengths"
+                        };
+                        self.error(
+                            codes::E0244,
+                            "`request.security` `ta.macd` lengths must be constants in the secondary context",
+                            expression_arg.span(),
+                            hint,
+                        );
+                        return self.error_expr(span);
+                    }
+                },
                 TupleRhs::TaCall { .. } => {
                     self.error(
                         codes::E0244,
@@ -1154,6 +1187,77 @@ impl<'r> Analyzer<'r> {
             self.request_default_lengths.borrow_mut().truncate(recorded);
         }
         lowered
+    }
+
+    /// Rewrite `ta.macd(source, fast, slow, signal)` in a request expression
+    /// into the `ta.ema` trees that define it, one per tuple component:
+    ///
+    /// - line: `ta.ema(source, fast) - ta.ema(source, slow)`;
+    /// - signal: `ta.ema(line, signal)`;
+    /// - histogram: `line - ta.ema(line, signal)`.
+    ///
+    /// The secondary context has no tuple TA node, but it evaluates these
+    /// trees. The engine's MACD state is the same three emas, and the trees
+    /// give its values bit for bit, warm-up and `na` bars included
+    /// (`pinewasm_compiler/tests/request_ta_macd.rs`,
+    /// `pinewasm_aot/tests/request_ta_macd.rs`). Each component is its own
+    /// tree, exactly as if it had been written by hand. The three `ta.ema`
+    /// declarations only carry the lengths: lowering gives every `ta.ema`
+    /// node its own secondary-context slot.
+    ///
+    /// Returns `None` when an input supplies a length. Those bindings target
+    /// the MACD's own state parameters, which no `ta.ema` node can carry.
+    fn request_macd_elements(
+        &mut self,
+        state: u32,
+        args: Vec<HirExpr>,
+        span: Span,
+    ) -> Option<Vec<HirExpr>> {
+        if self.ta_input_bindings.iter().any(|binding| {
+            matches!(binding.target,
+                pinewasm_hir::TaInputTarget::State { state: target, .. } if target == state)
+        }) {
+            return None;
+        }
+        let [fast, slow, signal] = self.ta_states.get(state as usize)?.params[..] else {
+            return None;
+        };
+        let [source] = <[HirExpr; 1]>::try_from(args).ok()?;
+        let mut ema_state = |length: i64| {
+            let id = self.ta_states.len() as u32;
+            self.ta_states.push(TaStateDecl {
+                func: TaFunc::Ema,
+                params: vec![length],
+            });
+            id
+        };
+        let (fast, slow, signal) = (ema_state(fast), ema_state(slow), ema_state(signal));
+        let series = |kind| HirExpr {
+            kind,
+            ty: Type::Float,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let ema = |state, source: HirExpr| {
+            series(HirExprKind::CallTaState {
+                func: TaFunc::Ema,
+                state,
+                args: vec![source],
+            })
+        };
+        let sub = |lhs, rhs| {
+            series(HirExprKind::Binary {
+                op: BinOp::Sub,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        };
+        let line = || sub(ema(fast, source.clone()), ema(slow, source.clone()));
+        Some(vec![
+            line(),
+            ema(signal, line()),
+            sub(line(), ema(signal, line())),
+        ])
     }
 
     /// Lower the expression of a `request.security()` call. For another

@@ -1,6 +1,6 @@
 //! Store/current-read pairs compared with the unfused store arm and full frames.
 use super::{compile, data_from_close};
-use crate::{vm_charge, vm_dispatch, vm_slots, RunBarHost, RunOptions, RuntimeError, Vm};
+use crate::{vm_charge, vm_dispatch, RunBarHost, RunOptions, RuntimeError, Vm};
 use pinewasm_csil::{CsilInstr, CsilProgram};
 use pinewasm_mir::{HandleId, HeapObj, Value};
 
@@ -37,14 +37,17 @@ impl vm_dispatch::DispatchHost for ReferenceHost<'_> {
                     profile.count[pc] += 1;
                     profile.units[pc] += 1;
                 }
-                let value = vm_slots::slot_read(
-                    &vm.user_slots,
-                    vm.bar,
-                    *offset as usize,
-                    vm.slot_mask,
-                    *slot as usize,
-                )
-                .unwrap_or(Value::Na);
+                // Each slot has its own power-of-two ring: index it with the
+                // ring's own mask, not the program-wide one.
+                let value = vm
+                    .bar
+                    .checked_sub(*offset as usize)
+                    .and_then(|target| {
+                        let ring = vm.user_slots.get(*slot as usize)?;
+                        ring.get(target & ring.len().wrapping_sub(1))
+                    })
+                    .cloned()
+                    .unwrap_or(Value::Na);
                 vm.push(value, pc)?;
                 return Ok(vm_dispatch::Flow::Next);
             }
@@ -56,14 +59,15 @@ impl vm_dispatch::DispatchHost for ReferenceHost<'_> {
                 profile.units[pc] += 1;
             }
             let value = vm.pop(pc)?;
-            if !vm_slots::slot_store(
-                &mut vm.user_slots,
-                &mut vm.written,
-                vm.bar,
-                vm.slot_mask,
-                *slot as usize,
-                value,
-            ) {
+            let bar = vm.bar;
+            let cell = vm.user_slots.get_mut(*slot as usize).and_then(|ring| {
+                let mask = ring.len().wrapping_sub(1);
+                ring.get_mut(bar & mask)
+            });
+            if let Some(cell) = cell {
+                *cell = value;
+                vm.written[*slot as usize] = true;
+            } else {
                 return Err(vm.fail(
                     crate::RuntimeErrorKind::InvalidProgram,
                     format!("series slot {slot} out of range"),

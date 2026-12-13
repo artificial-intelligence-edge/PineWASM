@@ -2694,10 +2694,10 @@ Applies to:
   - Cargo: quote@1.0.47 (MIT OR Apache-2.0); LICENSE-MIT
   - Cargo: rustversion@1.0.23 (MIT OR Apache-2.0); LICENSE-MIT
   - Cargo: semver@1.0.28 (MIT OR Apache-2.0); LICENSE-MIT
-  - Cargo: serde@1.0.229 (MIT OR Apache-2.0); LICENSE-MIT
-  - Cargo: serde_core@1.0.229 (MIT OR Apache-2.0); LICENSE-MIT
-  - Cargo: serde_derive@1.0.229 (MIT OR Apache-2.0); LICENSE-MIT
-  - Cargo: serde_json@1.0.151 (MIT OR Apache-2.0); LICENSE-MIT
+  - Cargo: serde@1.0.230 (MIT OR Apache-2.0); LICENSE-MIT
+  - Cargo: serde_core@1.0.230 (MIT OR Apache-2.0); LICENSE-MIT
+  - Cargo: serde_derive@1.0.230 (MIT OR Apache-2.0); LICENSE-MIT
+  - Cargo: serde_json@1.0.157 (MIT OR Apache-2.0); LICENSE-MIT
   - Cargo: serde_repr@0.1.21 (MIT OR Apache-2.0); LICENSE-MIT
   - Cargo: syn@2.0.119 (MIT OR Apache-2.0); LICENSE-MIT
   - Cargo: syn@3.0.3 (MIT OR Apache-2.0); LICENSE-MIT
@@ -3314,10 +3314,10 @@ Applies to:
   - Cargo: rustversion@1.0.23 (MIT OR Apache-2.0); LICENSE-APACHE
   - Cargo: ryu@1.0.23 (Apache-2.0 OR BSL-1.0); LICENSE-APACHE
   - Cargo: semver@1.0.28 (MIT OR Apache-2.0); LICENSE-APACHE
-  - Cargo: serde@1.0.229 (MIT OR Apache-2.0); LICENSE-APACHE
-  - Cargo: serde_core@1.0.229 (MIT OR Apache-2.0); LICENSE-APACHE
-  - Cargo: serde_derive@1.0.229 (MIT OR Apache-2.0); LICENSE-APACHE
-  - Cargo: serde_json@1.0.151 (MIT OR Apache-2.0); LICENSE-APACHE
+  - Cargo: serde@1.0.230 (MIT OR Apache-2.0); LICENSE-APACHE
+  - Cargo: serde_core@1.0.230 (MIT OR Apache-2.0); LICENSE-APACHE
+  - Cargo: serde_derive@1.0.230 (MIT OR Apache-2.0); LICENSE-APACHE
+  - Cargo: serde_json@1.0.157 (MIT OR Apache-2.0); LICENSE-APACHE
   - Cargo: serde_repr@0.1.21 (MIT OR Apache-2.0); LICENSE-APACHE
   - Cargo: syn@2.0.119 (MIT OR Apache-2.0); LICENSE-APACHE
   - Cargo: syn@3.0.3 (MIT OR Apache-2.0); LICENSE-APACHE
