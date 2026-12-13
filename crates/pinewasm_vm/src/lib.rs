@@ -5067,7 +5067,11 @@ fn input_value_matches_decl(value: &InputValue, decl: &InputDecl) -> bool {
 /// Conservative heap payload requested by predictable [`Vm::new`] state.
 /// `Vec`/`String` headers and the second output snapshot built by `outcome`
 /// are included so a small tampered CSIL document cannot amplify into an
-/// unmetered slot ring or nested output allocation.
+/// unmetered slot ring or nested output allocation. `Vm::new_owned` calls
+/// [`vm_preallocation_bytes_for_rings`] directly with its own ring plan; this
+/// wrapper and [`vm_preallocation_bytes_with_ta`] plan the rings themselves
+/// for tests that compute the preflight on its own.
+#[cfg(test)]
 fn vm_preallocation_bytes(
     program: &CsilProgram,
     data: &MarketData,
@@ -5086,12 +5090,52 @@ fn vm_preallocation_bytes(
     )
 }
 
+/// The history ring of every user series slot, in cells: each slot's ring is
+/// sized from its own deepest read ([`vm_layout::slot_rings`]), never larger
+/// than `history_ring`, the program ring. The memory preflight charges these
+/// rings and `Vm::new_owned` allocates them, from one plan.
+fn planned_slot_rings(
+    program: &CsilProgram,
+    ta_values: &HashMap<TaInputTarget, i64>,
+    history_ring: usize,
+) -> Vec<usize> {
+    vm_layout::slot_rings(
+        &pinewasm_csil::slot_history_depths_with_ta_inputs(program, ta_values),
+        history_ring,
+    )
+}
+
+#[cfg(test)]
 fn vm_preallocation_bytes_with_ta(
     program: &CsilProgram,
     data: &MarketData,
     options: &RunOptions,
     bars: usize,
     history_ring: usize,
+    ta_bytes: usize,
+    ta_values: &HashMap<TaInputTarget, i64>,
+) -> Option<usize> {
+    vm_preallocation_bytes_for_rings(
+        program,
+        data,
+        options,
+        bars,
+        &planned_slot_rings(program, ta_values, history_ring),
+        ta_bytes,
+        ta_values,
+    )
+}
+
+/// The preflight for a given slot-ring plan. `slot_rings` must be
+/// [`planned_slot_rings`] for the same program, TA values and program ring;
+/// `Vm::new_owned` computes that plan once and passes it both here and to the
+/// allocator, so the ring charge is the allocated ring cells.
+fn vm_preallocation_bytes_for_rings(
+    program: &CsilProgram,
+    data: &MarketData,
+    options: &RunOptions,
+    bars: usize,
+    slot_rings: &[usize],
     ta_bytes: usize,
     ta_values: &HashMap<TaInputTarget, i64>,
 ) -> Option<usize> {
@@ -5171,13 +5215,14 @@ fn vm_preallocation_bytes_with_ta(
     )?;
 
     // History rings, per-slot GC depths, written flags, and the bounded stack.
+    // Each slot is charged the ring `Vm::new_owned` allocates for it, from the
+    // same plan, so the charge is exactly the allocated ring cells.
     let slots = program.series_slots.len();
+    let ring_cells = slot_rings
+        .iter()
+        .try_fold(0usize, |sum, ring| sum.checked_add(*ring))?;
     add_product(&mut bytes, slots, size_of::<Vec<Value>>())?;
-    add_product(
-        &mut bytes,
-        slots.checked_mul(history_ring)?,
-        size_of::<Value>(),
-    )?;
+    add_product(&mut bytes, ring_cells, size_of::<Value>())?;
     add_product(&mut bytes, slots, size_of::<u32>())?;
     add_product(&mut bytes, slots, size_of::<bool>())?;
     // Dynamic EMA call sites are indexed by series slot. Realtime rollback
@@ -5569,27 +5614,34 @@ impl Vm {
                     "history-ring size arithmetic overflowed",
                 )
             })?;
-        let planned_bytes = if ta_values.is_empty() {
-            vm_preallocation_bytes(program, data, options, bars, history_ring)
+        // Each slot's ring covers that slot's own deepest read, by the same
+        // classifier as the program-wide ring (`history_binding_walk::observer`
+        // in `pinewasm_csil`), so the two cannot disagree about which
+        // instruction reads how far back. The plan is one cell count per slot;
+        // the preflight below charges it and `alloc_layout` allocates it only
+        // after admission.
+        let slot_rings = planned_slot_rings(program, &ta_values, history_ring);
+        let ta_bytes = if ta_values.is_empty() {
+            ta::TaStates::allocation_bytes(&program.ta_states)
         } else {
-            let ta_bytes = ta::TaStates::allocation_bytes_with_params(
+            ta::TaStates::allocation_bytes_with_params(
                 &program.ta_states,
                 |state, param, default| {
                     ta_params::state_param_value(&ta_values, state, param, default)
                 },
-            );
-            ta_bytes.and_then(|bytes| {
-                vm_preallocation_bytes_with_ta(
-                    program,
-                    data,
-                    options,
-                    bars,
-                    history_ring,
-                    bytes,
-                    &ta_values,
-                )
-            })
+            )
         };
+        let planned_bytes = ta_bytes.and_then(|ta_bytes| {
+            vm_preallocation_bytes_for_rings(
+                program,
+                data,
+                options,
+                bars,
+                &slot_rings,
+                ta_bytes,
+                &ta_values,
+            )
+        });
         let state_bytes = planned_bytes.ok_or_else(|| {
             vm_memory_limit_error(
                 options.max_vm_bytes_per_run,
@@ -5604,14 +5656,6 @@ impl Vm {
             ));
         }
         let gc_history_depths = user_slot_gc_depths(program, &ta_values);
-        // Each slot's ring covers that slot's own deepest read, by the same
-        // classifier as the program-wide ring (`history_binding_walk::observer`
-        // in `pinewasm_csil`), so the two cannot disagree about which
-        // instruction reads how far back.
-        let slot_rings = vm_layout::slot_rings(
-            &pinewasm_csil::slot_history_depths_with_ta_inputs(program, &ta_values),
-            history_ring,
-        );
         // Admit the selected windows and the complete owned payload before
         // cloning any program metadata or allocating history/engine storage.
         let program_owner =
