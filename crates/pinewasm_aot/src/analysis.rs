@@ -1632,6 +1632,72 @@ pub(crate) fn analyze_chart(program: &CsilProgram) -> Result<Analysis, AotError>
     )
 }
 
+/// The element facts, the host-site typing and, when it plans, the native
+/// heap plan of `program`, before the native typing that may still drop the
+/// plan. [`analyze_mode`] continues from them, and so does
+/// [`heap_held_by_shapes`], which must see what the build saw.
+struct HeapFacts {
+    elem_facts: ElemFacts,
+    typed_phase_c: TypedOut,
+    plan: Option<HeapPlan>,
+    /// See [`Analysis::heap_ops_present`].
+    heap_ops_present: bool,
+}
+
+/// See [`HeapFacts`]. `heap_allowed` is whether the program may have the
+/// native heap at all.
+fn heap_facts(
+    program: &CsilProgram,
+    blocks: &[Block],
+    term: &[Term],
+    rpo_order: &[usize],
+    mode: InferenceMode,
+    heap_allowed: bool,
+) -> Result<HeapFacts, AotError> {
+    let mut elem_facts = infer_collection_elems(program, blocks, term, rpo_order, &BTreeMap::new());
+    let heap_ops_present = elem_facts.gate.any_heap;
+    let infer = TypeInference::new(program, blocks, term, rpo_order, &elem_facts, None, mode)?;
+    let typed_phase_c = infer.run()?;
+    // Residual field reads need the same storage-side lane evidence as a
+    // native heap. A field observed only by na() has no consumer lane hint.
+    elem_facts.field_vty = stored_field_lanes(program, &elem_facts, &typed_phase_c);
+    let typed_phase_c =
+        TypeInference::new(program, blocks, term, rpo_order, &elem_facts, None, mode)?.run()?;
+
+    let plan = if heap_allowed {
+        plan_native_heap(program, &elem_facts, &typed_phase_c, None)
+    } else {
+        None
+    };
+    if std::env::var_os("PINEWASM_AOT_DEBUG_HEAP").is_some() {
+        eprintln!(
+            "[heap] any={} flow_ok={} plan={}",
+            elem_facts.gate.any_heap,
+            elem_facts.gate.flow_ok,
+            plan.is_some()
+        );
+    }
+    // A gate the first element pass failed may pass once `array.from` arrays
+    // carry their lanes. Stable lane facts also refine residual host sites:
+    // a color/string element must not fall back to an f64 result cell merely
+    // because another heap operation cannot be lowered natively.
+    let (elem_facts, typed_phase_c, plan) = match plan {
+        None if heap_allowed && elem_facts.gate.any_heap => {
+            match refine_from_lanes(program, blocks, term, rpo_order, &typed_phase_c, mode) {
+                Some((facts, typed, plan)) => (facts, typed, plan),
+                None => (elem_facts, typed_phase_c, None),
+            }
+        }
+        plan => (elem_facts, typed_phase_c, plan),
+    };
+    Ok(HeapFacts {
+        elem_facts,
+        typed_phase_c,
+        plan,
+        heap_ops_present,
+    })
+}
+
 fn analyze_mode(
     program: &CsilProgram,
     inputs: IntInputBoundary,
@@ -1684,17 +1750,6 @@ fn analyze_mode(
     }
 
     // ---- type inference -----------------------------------------------------
-    let mut elem_facts =
-        infer_collection_elems(program, &blocks, &term, &rpo_order, &BTreeMap::new());
-    let heap_ops_present = elem_facts.gate.any_heap;
-    let infer = TypeInference::new(program, &blocks, &term, &rpo_order, &elem_facts, None, mode)?;
-    let typed_phase_c = infer.run()?;
-    // Residual field reads need the same storage-side lane evidence as a
-    // native heap. A field observed only by na() has no consumer lane hint.
-    elem_facts.field_vty = stored_field_lanes(program, &elem_facts, &typed_phase_c);
-    let typed_phase_c =
-        TypeInference::new(program, &blocks, &term, &rpo_order, &elem_facts, None, mode)?.run()?;
-
     // Native heap (docs/aot.md §13): when the whole-program heap gate passes,
     // retype with the native heap. A type conflict under native typing (a
     // dynamically-mixed field the widening join cannot express) keeps the
@@ -1708,32 +1763,12 @@ fn analyze_mode(
     // A host broker allocates nothing in the module.
     let heap_allowed =
         program.metadata.strategy.is_none() || strategy_heap || broker == StrategyBroker::Host;
-    let plan = if heap_allowed {
-        plan_native_heap(program, &elem_facts, &typed_phase_c)
-    } else {
-        None
-    };
-    if std::env::var_os("PINEWASM_AOT_DEBUG_HEAP").is_some() {
-        eprintln!(
-            "[heap] any={} flow_ok={} plan={}",
-            elem_facts.gate.any_heap,
-            elem_facts.gate.flow_ok,
-            plan.is_some()
-        );
-    }
-    // A gate the first element pass failed may pass once `array.from` arrays
-    // carry their lanes. Stable lane facts also refine residual host sites:
-    // a color/string element must not fall back to an f64 result cell merely
-    // because another heap operation cannot be lowered natively.
-    let (elem_facts, typed_phase_c, plan) = match plan {
-        None if heap_allowed && elem_facts.gate.any_heap => {
-            match refine_from_lanes(program, &blocks, &term, &rpo_order, &typed_phase_c, mode) {
-                Some((facts, typed, plan)) => (facts, typed, plan),
-                None => (elem_facts, typed_phase_c, None),
-            }
-        }
-        plan => (elem_facts, typed_phase_c, plan),
-    };
+    let HeapFacts {
+        elem_facts,
+        typed_phase_c,
+        plan,
+        heap_ops_present,
+    } = heap_facts(program, &blocks, &term, &rpo_order, mode, heap_allowed)?;
     let (typed, heap) = if let Some(plan) = plan {
         match TypeInference::new(
             program,
@@ -2085,6 +2120,8 @@ pub(crate) mod fixpoint;
 #[cfg(test)]
 mod gc_tests;
 #[cfg(test)]
+mod held_by_shapes_tests;
+#[cfg(test)]
 mod restart_tests;
 #[cfg(test)]
 mod rewind_tests;
@@ -2143,6 +2180,12 @@ struct ElemFacts {
     host_types: BTreeSet<u32>,
     /// The whole-program heap gate.
     gate: HeapGate,
+    /// Where the flow half of the gate failed for a reason other than a
+    /// collection call with no native form, and on which operand. `None`
+    /// when a failure cannot be pinned on one site (malformed or unconverged
+    /// input, an invalid stack effect). Only refusals read it
+    /// ([`heap_held_by_shapes`]).
+    gate_violations: Option<BTreeSet<GateViolation>>,
     /// The final provenance of every slot and object field, which the
     /// collector plan reads ([`gc_plan`]).
     gc_cells: GcCells,
@@ -2298,6 +2341,32 @@ fn native_lane(elem: VTy) -> bool {
     matches!(elem, VTy::F64 | VTy::I64 | VTy::Bool3 | VTy::Color)
 }
 
+/// One failure of the flow half of the heap gate, for
+/// [`heap_held_by_shapes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GateViolation {
+    pc: usize,
+    /// The operand whose value failed the check, counted from the deepest
+    /// of the instruction's `pops` operands. `None` when the failure is not
+    /// about one operand's value.
+    operand: Option<usize>,
+    /// How many operands the gate popped at `pc`.
+    pops: usize,
+}
+
+/// [`gate_fail`], recording the failure and the operand it is about in the
+/// round's gate violations.
+fn violate(
+    violations: &mut Option<BTreeSet<GateViolation>>,
+    violation: GateViolation,
+    why: &str,
+) -> bool {
+    if let Some(violations) = violations {
+        violations.insert(violation);
+    }
+    gate_fail(violation.pc, why)
+}
+
 /// Record one heap-gate violation (env-gated diagnostics) and return the
 /// cleared flag.
 fn gate_fail(pc: usize, why: &str) -> bool {
@@ -2327,6 +2396,8 @@ struct ElemRound<'a> {
     from_lanes: &'a BTreeMap<usize, VTy>,
     /// Cleared by any gate violation.
     flow_ok: bool,
+    /// See [`ElemFacts::gate_violations`].
+    violations: Option<BTreeSet<GateViolation>>,
     /// Set on the checking round by a possible native handle stored into a
     /// host object ([`GcCells::native_into_host`]).
     native_into_host: bool,
@@ -2351,6 +2422,7 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
             host_types,
             from_lanes,
             flow_ok,
+            violations,
             native_into_host,
         } = self;
         let program: &CsilProgram = program;
@@ -2437,7 +2509,17 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                 Elem::Obj(tid) if tid == *type_id => {
                                     site_obj.insert(pc, tid);
                                 }
-                                _ => *flow_ok = gate_fail(pc, "CopyObject receiver unproven"),
+                                _ => {
+                                    *flow_ok = violate(
+                                        violations,
+                                        GateViolation {
+                                            pc,
+                                            operand: Some(0),
+                                            pops: 1,
+                                        },
+                                        "CopyObject receiver unproven",
+                                    );
+                                }
                             }
                         }
                         stack.push(if host_types.contains(type_id) {
@@ -2468,7 +2550,17 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                         *native_into_host = true;
                                     }
                                 }
-                                _ => *flow_ok = gate_fail(pc, "SetField receiver unproven"),
+                                _ => {
+                                    *flow_ok = violate(
+                                        violations,
+                                        GateViolation {
+                                            pc,
+                                            operand: Some(0),
+                                            pops: 2,
+                                        },
+                                        "SetField receiver unproven",
+                                    );
+                                }
                             }
                         }
                     }
@@ -2497,7 +2589,17 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                 }
                                 // Registered drawing handles are host objects.
                                 Elem::Opaque => {}
-                                _ => *flow_ok = gate_fail(pc, "GetField receiver unproven"),
+                                _ => {
+                                    *flow_ok = violate(
+                                        violations,
+                                        GateViolation {
+                                            pc,
+                                            operand: Some(0),
+                                            pops: 1,
+                                        },
+                                        "GetField receiver unproven",
+                                    );
+                                }
                             }
                         }
                         stack.push(field);
@@ -2544,8 +2646,13 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                             if op.numeric_aggregate()
                                                 && !matches!(e, VTy::F64 | VTy::I64)
                                             {
-                                                *flow_ok = gate_fail(
-                                                    pc,
+                                                *flow_ok = violate(
+                                                    violations,
+                                                    GateViolation {
+                                                        pc,
+                                                        operand: takes_receiver.then_some(0),
+                                                        pops,
+                                                    },
                                                     "aggregate over a non-numeric lane",
                                                 );
                                             }
@@ -2561,7 +2668,15 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                             site_any.insert(pc);
                                         }
                                         _ => {
-                                            *flow_ok = gate_fail(pc, "receiver lane unproven");
+                                            *flow_ok = violate(
+                                                violations,
+                                                GateViolation {
+                                                    pc,
+                                                    operand: takes_receiver.then_some(0),
+                                                    pops,
+                                                },
+                                                "receiver lane unproven",
+                                            );
                                         }
                                     }
                                 }
@@ -2655,7 +2770,15 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                 changed = true;
                             }
                         } else if checking && obj.maybe_native() {
-                            *flow_ok = gate_fail(pc, "RegisterDrawing operand unproven");
+                            *flow_ok = violate(
+                                violations,
+                                GateViolation {
+                                    pc,
+                                    operand: Some(0),
+                                    pops: 1,
+                                },
+                                "RegisterDrawing operand unproven",
+                            );
                         }
                         stack.push(Elem::Opaque);
                     }
@@ -2663,6 +2786,7 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                         let (pops, pushes) = match effect(other) {
                             Ok(effect) => effect,
                             Err(error) => {
+                                *violations = None;
                                 *flow_ok = gate_fail(pc, &format!("invalid stack effect: {error}"));
                                 break;
                             }
@@ -2673,11 +2797,20 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                         // handle-safe.
                         let handle_safe =
                             matches!(other, CsilInstr::Pop | CsilInstr::CmpEq | CsilInstr::CmpNe);
-                        for _ in 0..pops {
+                        // Popped top first: the `i`th pop is operand
+                        // `pops - 1 - i`, counted from the deepest.
+                        for i in 0..pops {
                             let cell = stack.pop().unwrap_or(Elem::Mixed);
                             if checking && !handle_safe && cell.maybe_native() {
-                                *flow_ok =
-                                    gate_fail(pc, &format!("native handle at non-heap {other:?}"));
+                                *flow_ok = violate(
+                                    violations,
+                                    GateViolation {
+                                        pc,
+                                        operand: Some(pops - 1 - i),
+                                        pops,
+                                    },
+                                    &format!("native handle at non-heap {other:?}"),
+                                );
                             }
                         }
                         for _ in 0..pushes {
@@ -2782,6 +2915,7 @@ fn infer_collection_elems(
         from_lanes,
         // Evaluated on the post-convergence checking round.
         flow_ok: any_heap,
+        violations: Some(BTreeSet::new()),
         native_into_host: false,
     };
 
@@ -2808,10 +2942,12 @@ fn infer_collection_elems(
                 any_heap,
                 flow_ok: false,
             },
+            gate_violations: None,
             gc_cells: GcCells::default(),
         };
     }
     let flow_ok = state.flow_ok && outcome.converged;
+    let gate_violations = state.violations.filter(|_| outcome.converged);
 
     ElemFacts {
         field_vty: BTreeMap::new(),
@@ -2830,6 +2966,7 @@ fn infer_collection_elems(
         site_any: state.site_any,
         host_types: state.host_types,
         gate: HeapGate { any_heap, flow_ok },
+        gate_violations,
         gc_cells: GcCells {
             slot_elems: state.slot_elems,
             field_elems: state.field_elems,
@@ -3069,7 +3206,7 @@ fn refine_from_lanes(
         let lanes = from_site_lanes(program, &typed);
         let fields = stored_field_lanes(program, &facts, &typed);
         if lanes == from_lanes && fields == facts.field_vty {
-            let plan = plan_native_heap(program, &facts, &typed);
+            let plan = plan_native_heap(program, &facts, &typed, None);
             if std::env::var_os("PINEWASM_AOT_DEBUG_HEAP").is_some() {
                 eprintln!(
                     "[heap] array.from lanes {from_lanes:?}: flow_ok={} plan={}",
@@ -3156,16 +3293,250 @@ fn stored_field_lanes(
         .collect()
 }
 
+/// Whether the collection calls with no native form are the only thing that
+/// keeps `program`'s native heap from planning, for the `strategy()` refusal
+/// that leaves out the collection calls they hold back. `strategy_heap` and
+/// `broker` are the ones the program was analyzed with ([`analyze_with`]).
+///
+/// It answers `false` whenever it cannot show that, so the refusal then names
+/// every collection call. Those calls are set aside, with the values that
+/// come only from them ([`SetAside`]). Every failure of the gate's flow half
+/// must then be about an operand whose value is set aside, the plan must
+/// succeed with only the checks that read a set-aside value skipped, and the
+/// native typing must accept that plan. Only the refusal calls this, so the
+/// build pays nothing for it.
+pub(crate) fn heap_held_by_shapes(
+    program: &CsilProgram,
+    strategy_heap: bool,
+    broker: StrategyBroker,
+) -> bool {
+    let heap_allowed =
+        program.metadata.strategy.is_none() || strategy_heap || broker == StrategyBroker::Host;
+    if !heap_allowed {
+        return false;
+    }
+    let code = &program.main().code;
+    let seeds: BTreeSet<usize> = code
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, instr)| match instr {
+            CsilInstr::CallCollection { func, argc }
+                if native_coll_op(*func, *argc, pushes_literal_int(code, pc, 0)).is_none() =>
+            {
+                Some(pc)
+            }
+            _ => None,
+        })
+        .collect();
+    if seeds.is_empty() {
+        return false;
+    }
+    let Ok(CfgParts {
+        blocks,
+        term,
+        rpo_order,
+        ..
+    }) = recover_cfg(code)
+    else {
+        return false;
+    };
+    // The mode `analyze_with` gives a program with no linked chart.
+    let mode = InferenceMode::imported_host(broker);
+    let Ok(HeapFacts {
+        elem_facts,
+        typed_phase_c,
+        plan,
+        ..
+    }) = heap_facts(program, &blocks, &term, &rpo_order, mode, heap_allowed)
+    else {
+        return false;
+    };
+    if plan.is_some() {
+        return false;
+    }
+    let Some(set_aside) = SetAside::new(program, seeds) else {
+        return false;
+    };
+    let Some(plan) = plan_native_heap(program, &elem_facts, &typed_phase_c, Some(&set_aside))
+    else {
+        return false;
+    };
+    TypeInference::new(
+        program,
+        &blocks,
+        &term,
+        &rpo_order,
+        &elem_facts,
+        Some(&plan),
+        mode,
+    )
+    .and_then(TypeInference::run)
+    .is_ok()
+}
+
+/// Whether a collection call takes a receiver: its deepest operand.
+fn takes_receiver(func: pinewasm_csil::CollectionFunc, argc: u8) -> bool {
+    func.operand_reqs(argc)
+        .last()
+        .is_some_and(|req| matches!(req, pinewasm_hir::CollectionAbstract::Ref))
+}
+
+/// The collection calls with no native form, and the values that come only
+/// from them, which [`heap_held_by_shapes`] sets aside.
+///
+/// A value is set aside when every pc that may have pushed it is a set-aside
+/// value or `na`, and at least one is not `na`. Values move to other pcs only
+/// the way the heap gate moves them: a user slot read gets what
+/// `StoreUserSlotCurrent` stored, a `Select` gets one of its two arms (never
+/// its condition), and a collection call over a receiver gets what it reads
+/// from the receiver. Any other instruction keeps its value, and a value read
+/// back from an object field is never set aside. Every uncertain case keeps
+/// a value, so the refusal names a call rather than leaving it out.
+struct SetAside {
+    seeds: BTreeSet<usize>,
+    /// Indexed by pc: whether the value that pc pushes is set aside.
+    values: Vec<bool>,
+    flow: crate::slice::ValueFlow,
+    /// Indexed by pc: whether the instruction is `PushNa`.
+    na: Vec<bool>,
+}
+
+impl SetAside {
+    fn new(program: &CsilProgram, seeds: BTreeSet<usize>) -> Option<Self> {
+        let flow = crate::slice::value_flow(program)?;
+        let code = &program.main().code;
+        let n = code.len();
+        let na: Vec<bool> = code
+            .iter()
+            .map(|instr| matches!(instr, CsilInstr::PushNa))
+            .collect();
+        // For each pc that passes a value on, the pcs it may get it from,
+        // `na` left out.
+        let mut sources: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        for (pc, instr) in code.iter().enumerate() {
+            let operands = flow.operands.get(pc)?;
+            let from: BTreeSet<usize> = match instr {
+                CsilInstr::ReadUserSlot { slot, .. } | CsilInstr::ReadUserSlotDynamic { slot } => {
+                    flow.slots.get(*slot as usize)?.clone()
+                }
+                CsilInstr::Select if operands.len() == 3 => {
+                    operands[1].union(&operands[2]).copied().collect()
+                }
+                CsilInstr::CallCollection { func, argc }
+                    if takes_receiver(*func, *argc) && operands.len() == *argc as usize =>
+                {
+                    operands.first().cloned().unwrap_or_default()
+                }
+                _ => continue,
+            };
+            sources[pc] = from
+                .into_iter()
+                .filter(|&p| !na.get(p).copied().unwrap_or(false))
+                .collect();
+            if sources[pc].iter().any(|&p| p >= n) {
+                return None;
+            }
+        }
+        // A worklist over the reverse edges: each pc waits for the sources it
+        // has not yet seen set aside, so every edge is followed once.
+        let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut waiting: Vec<usize> = vec![0; n];
+        for (pc, from) in sources.iter().enumerate() {
+            waiting[pc] = from.len();
+            for &p in from {
+                consumers[p].push(pc);
+            }
+        }
+        let mut values = vec![false; n];
+        let mut work = Vec::new();
+        for &seed in &seeds {
+            *values.get_mut(seed)? = true;
+            work.push(seed);
+        }
+        while let Some(p) = work.pop() {
+            for &consumer in &consumers[p] {
+                if values[consumer] {
+                    continue;
+                }
+                waiting[consumer] -= 1;
+                if waiting[consumer] == 0 {
+                    values[consumer] = true;
+                    work.push(consumer);
+                }
+            }
+        }
+        Some(Self {
+            seeds,
+            values,
+            flow,
+            na,
+        })
+    }
+
+    /// Whether `pc` is a collection call with no native form.
+    fn is_seed(&self, pc: usize) -> bool {
+        self.seeds.contains(&pc)
+    }
+
+    /// Whether operand `operand` (counted from the deepest) of the `pops`
+    /// operands `pc` pops is set aside. `false` when the value flow does not
+    /// record exactly `pops` operands there.
+    fn operand(&self, pc: usize, operand: usize, pops: usize) -> bool {
+        let Some(operands) = self.flow.operands.get(pc).filter(|o| o.len() == pops) else {
+            return false;
+        };
+        let Some(from) = operands.get(operand) else {
+            return false;
+        };
+        let mut any = false;
+        for &p in from {
+            if self.na.get(p).copied().unwrap_or(false) {
+                continue;
+            }
+            if !self.values.get(p).copied().unwrap_or(false) {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Whether a gate failure is about a set-aside value.
+    fn excuses(&self, violation: &GateViolation) -> bool {
+        violation
+            .operand
+            .is_some_and(|operand| self.operand(violation.pc, operand, violation.pops))
+    }
+}
+
 /// Judge the typing half of the native-heap gate against the host-site typed
 /// pass, producing the plan when every heap site lowers natively.
+///
+/// With `set_aside`, the flow half's failures about set-aside values are
+/// excused, the calls with no native form are skipped, and so is each check
+/// that reads only a set-aside value: a collection call over a set-aside
+/// receiver, and the field type a set-aside value would give. That plan is
+/// never emitted; it only answers [`heap_held_by_shapes`].
 fn plan_native_heap(
     program: &CsilProgram,
     facts: &ElemFacts,
     typed: &TypedOut,
+    set_aside: Option<&SetAside>,
 ) -> Option<HeapPlan> {
-    if !facts.gate.any_heap || !facts.gate.flow_ok {
+    let flow_ok = match set_aside {
+        None => facts.gate.flow_ok,
+        Some(set_aside) => facts
+            .gate_violations
+            .as_ref()
+            .is_some_and(|violations| violations.iter().all(|v| set_aside.excuses(v))),
+    };
+    if !facts.gate.any_heap || !flow_ok {
         return None;
     }
+    let seed_at = |pc: usize| set_aside.is_some_and(|set_aside| set_aside.is_seed(pc));
+    let set_aside_operand = |pc: usize, operand: usize, pops: usize| {
+        set_aside.is_some_and(|set_aside| set_aside.operand(pc, operand, pops))
+    };
     let code = &program.main().code;
     // A hosted allocation of unknown size cannot be charged to the module's
     // budgets, so the two heaps could together hold more than the
@@ -3194,7 +3565,12 @@ fn plan_native_heap(
         unify_field(field_cells.entry((tid, idx)).or_insert(None), seen)
     };
     for (pc, instr) in code.iter().enumerate() {
+        if seed_at(pc) {
+            continue;
+        }
         match instr {
+            CsilInstr::CallCollection { func, argc }
+                if takes_receiver(*func, *argc) && set_aside_operand(pc, 0, *argc as usize) => {}
             CsilInstr::CallCollection { func, argc } => {
                 let op = native_coll_op(*func, *argc, pushes_literal_int(code, pc, 0))?;
                 let elem = match op {
@@ -3240,6 +3616,9 @@ fn plan_native_heap(
                     return None;
                 }
                 for (idx, &ty) in ops.iter().enumerate() {
+                    if set_aside_operand(pc, idx, ops.len()) {
+                        continue;
+                    }
                     if !unify(&mut field_cells, *type_id, idx as u32, ty) {
                         return None;
                     }
@@ -3273,7 +3652,7 @@ fn plan_native_heap(
                     continue;
                 };
                 let ty = *typed.operand_tys.get(pc)?.get(1)?;
-                if !unify(&mut field_cells, tid, *field_idx, ty) {
+                if !set_aside_operand(pc, 1, 2) && !unify(&mut field_cells, tid, *field_idx, ty) {
                     return None;
                 }
             }

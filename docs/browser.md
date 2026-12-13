@@ -620,7 +620,19 @@ never an argument the compiler supplied for a call, such as the
 `timeframe.period` that `timeframe.in_seconds()` reads. Collection and object operations that
 have a native lowering are left out while any other call is named, because
 they usually stay on the host only on its account; they are named when nothing
-else is.
+else is. A strategy refusal is narrower. A script's array, matrix and map
+calls run in the module all together or not at all, so one collection call
+with no native form (a `matrix.*` call, for example) keeps the others on the
+host too. The refusal leaves out those others only when the compiler shows
+that the calls with no native form are the only reason: with them, and the
+values that come only from them, set aside, every check that keeps the rest of
+the script's collection calls on the host passes, including the typing the
+build runs. When the compiler cannot show that, every collection call is
+named. When some are left out, the message gains one clause that lists
+them, for example `; the module runs a script's array, matrix and map calls
+all together or not at all, so these calls, which the module can build, stay
+on the host until the collection calls named here are replaced: array.get,
+array.push`, and the refusal's `site` points at a call that `feature` names.
 
 Artifact bytes, layout fields, loader obligations, and the `AotHost` import
 contract are documented in [Ahead-of-time compilation](aot.md) and the

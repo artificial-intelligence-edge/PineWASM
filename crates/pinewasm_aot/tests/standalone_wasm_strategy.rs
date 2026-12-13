@@ -1304,12 +1304,13 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
         |value: &str| format!("{value}if x > 1\n    strategy.entry(\"L\", strategy.long)\n");
 
     // An array operation the native heap has no lowering for, was
-    // "CallCollection".
+    // "CallCollection". `array.from` has one and is held back only by
+    // `array.median`, so it is not named.
     assert_eq!(
         feature_of(&gated(
             "xs = array.from(close, open)\nx = array.median(xs)\n"
         )),
-        "array.from, array.median"
+        "array.median"
     );
     // A drawing read back into the signal, was "NewObject".
     assert_eq!(
@@ -1383,6 +1384,237 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
             );
         }
     }
+}
+
+/// The `feature` and `reason` of a sliced strategy refusal, and the
+/// instruction its site points at.
+fn strategy_refusal(source: &str) -> (String, Option<String>, pinewasm_csil::CsilInstr) {
+    let program = compile_csil(source);
+    let refusal = pinewasm_aot::standalone_eligibility(&program, &strategy_options(), &sliced())
+        .expect_err("the strategy is refused");
+    let AotError::StrategyFeatureUnsupported { feature, reason } = refusal.as_aot_error() else {
+        panic!("expected StrategyFeatureUnsupported, got {refusal:?}");
+    };
+    let Some(pinewasm_aot::StandaloneRefusalSite::HostSite { pc }) = refusal.site() else {
+        panic!("expected a host site, got {:?}", refusal.site());
+    };
+    (
+        feature.clone(),
+        reason.clone(),
+        program.main().code[pc].clone(),
+    )
+}
+
+/// The clause a strategy refusal's reason gains when it leaves out `calls`.
+fn held_back_note(calls: &str) -> String {
+    format!(
+        "the module runs a script's array, matrix and map calls all together or not at all, \
+         so these calls, which the module can build, stay on the host until the collection \
+         calls named here are replaced: {calls}"
+    )
+}
+
+#[test]
+fn a_collection_call_with_no_native_form_is_named_without_the_array_calls_it_holds_back() {
+    // A script's collection calls run in the module all together or not at
+    // all. One call with no native form (here the matrix) keeps every other
+    // array call on the host too, but those array calls are not what blocks
+    // the build: replacing the matrix is enough. The refusal names only the
+    // calls that block it, and its reason lists the rest.
+    const ARRAYS: &str = concat!(
+        "strategy(\"S\")\n",
+        "var float[] xs = array.new_float(0)\n",
+        "array.push(xs, close)\n",
+        "if array.size(xs) > 5\n",
+        "    array.shift(xs)\n",
+        "first = array.get(xs, 0)\n",
+        "mean = array.avg(xs)\n",
+    );
+    const ORDER: &str =
+        "if close > mean and first > 0 and held > 0\n    strategy.entry(\"L\", strategy.long)\n";
+    const ALL_ARRAYS: &str =
+        "array.avg, array.get, array.new_float, array.push, array.shift, array.size";
+    // The array calls alone build a module.
+    compile_strategy_sliced(&format!("{ARRAYS}held = 1.0\n{ORDER}"));
+
+    // The same script with one matrix feeding the same order is refused. The
+    // array calls come first, but the site points at a call the list names.
+    let (feature, reason, site) = strategy_refusal(&format!(
+        "{ARRAYS}var matrix<float> grid = matrix.new<float>(1, 2, 0.0)\n\
+         matrix.set(grid, 0, 0, close)\n\
+         held = array.get(matrix.row(grid, 0), 0)\n{ORDER}"
+    ));
+    assert_eq!(feature, "matrix.new, matrix.row, matrix.set");
+    assert_eq!(reason, Some(held_back_note(ALL_ARRAYS)));
+    // `matrix.new` is the first named call in the code.
+    assert!(
+        is_call(&site, pinewasm_csil::CollectionFunc::MatrixNew),
+        "the site must be the first named call, not {site:?}"
+    );
+
+    // A name that is both held back at one site and a cause at another stays
+    // named, and the note does not list it. `array.min(xs)` has a native
+    // form; `array.min(xs, 1)` does not.
+    let source = format!("{ARRAYS}held = array.min(xs) + array.min(xs, 1)\n{ORDER}");
+    let (feature, reason, _) = strategy_refusal(&source);
+    assert_eq!(feature, "array.min");
+    assert_eq!(reason, Some(held_back_note(ALL_ARRAYS)));
+    // The site is the first call the list names: `array.min(xs)`, which
+    // comes before `array.min(xs, 1)` and takes the default `nth` of 0.
+    let program = compile_csil(&source);
+    let refusal = pinewasm_aot::standalone_eligibility(&program, &strategy_options(), &sliced())
+        .expect_err("the strategy is refused");
+    let Some(pinewasm_aot::StandaloneRefusalSite::HostSite { pc }) = refusal.site() else {
+        panic!("expected a host site, got {:?}", refusal.site());
+    };
+    let code = &program.main().code;
+    assert!(
+        is_call(&code[pc], pinewasm_csil::CollectionFunc::ArrayMin)
+            && code[pc - 1] == pinewasm_csil::CsilInstr::PushI64(0),
+        "the site must be the first named call, not {:?}",
+        &code[pc - 1..=pc]
+    );
+
+    // When every collection call has a native form, the array calls run in
+    // the module and only what needs the host is named, with no note.
+    let (feature, reason, _) = strategy_refusal(&format!("{ARRAYS}held = month\n{ORDER}"));
+    assert_eq!(feature, "month");
+    assert_eq!(reason, None);
+}
+
+/// Whether `site` is a call to `func`.
+fn is_call(site: &pinewasm_csil::CsilInstr, func: pinewasm_csil::CollectionFunc) -> bool {
+    matches!(site, pinewasm_csil::CsilInstr::CallCollection { func: f, .. } if *f == func)
+}
+
+#[test]
+fn array_calls_stay_named_when_something_else_also_keeps_the_heap_on_the_host() {
+    // Pivot levels allocate a host array of a size the module cannot bound,
+    // so the heap stays on the host whatever else the script does. Replacing
+    // a matrix would not let the array calls build, so they are named, and
+    // no note claims otherwise.
+    const ARRAYS: &str = concat!(
+        "strategy(\"S\")\n",
+        "var float[] xs = array.new_float(0)\n",
+        "array.push(xs, close)\n",
+        "mean = array.avg(xs)\n",
+        "levels = ta.pivot_point_levels(\"Traditional\", timeframe.change(\"D\"))\n",
+        "pivot = array.get(levels, 0)\n",
+    );
+    const ORDER: &str =
+        "if close > mean and pivot > 0 and held > 0\n    strategy.entry(\"L\", strategy.long)\n";
+    // With no call that lacks a native form, every array call is named.
+    let (feature, reason, site) = strategy_refusal(&format!("{ARRAYS}held = 1.0\n{ORDER}"));
+    assert_eq!(
+        feature,
+        "array.avg, array.get, array.new_float, array.push, ta.pivot_point_levels"
+    );
+    assert_eq!(reason, None);
+    assert!(
+        is_call(&site, pinewasm_csil::CollectionFunc::ArrayNewFloat),
+        "{site:?}"
+    );
+    // With a matrix as well, the array calls are still named, beside it, and
+    // the site is still the first host call.
+    let (feature, reason, site) = strategy_refusal(&format!(
+        "{ARRAYS}var matrix<float> grid = matrix.new<float>(1, 2, 0.0)\n\
+         held = matrix.get(grid, 0, 0)\n{ORDER}"
+    ));
+    assert_eq!(
+        feature,
+        "array.avg, array.get, array.new_float, array.push, matrix.get, matrix.new, \
+         ta.pivot_point_levels"
+    );
+    assert_eq!(reason, None);
+    assert!(
+        is_call(&site, pinewasm_csil::CollectionFunc::ArrayNewFloat),
+        "{site:?}"
+    );
+}
+
+#[test]
+fn a_failure_beside_a_matrix_value_keeps_the_array_calls_named() {
+    // Each script below feeds a value from a call with no native form into
+    // an instruction that also fails the heap gate for a reason that has
+    // nothing to do with that call: `label.all`, which the module never
+    // builds. Replacing the call would not let the array calls build, so
+    // they stay named and no note claims otherwise.
+    const ARRAYS: &str = concat!(
+        "strategy(\"S\")\n",
+        "var float[] xs = array.new_float(0)\n",
+        "array.push(xs, close)\n",
+        "mean = array.avg(xs)\n",
+        "var matrix<float> m = matrix.new<float>(2, 2, 1.0)\n",
+    );
+    const ORDER: &str = "if close > mean and x > 0\n    strategy.entry(\"L\", strategy.long)\n";
+    // The index of an array read comes from the matrix, through a user slot,
+    // but its receiver is `label.all`.
+    let (feature, reason, site) = strategy_refusal(&format!(
+        "{ARRAYS}k = int(matrix.get(m, 0, 0))\n\
+         x = label.get_x(array.get(label.all, k))\n{ORDER}"
+    ));
+    assert_eq!(
+        feature,
+        "array.avg, array.get, array.new_float, array.push, label, matrix.get, matrix.new, \
+         user-defined type fields"
+    );
+    assert_eq!(reason, None);
+    assert!(
+        is_call(&site, pinewasm_csil::CollectionFunc::ArrayNewFloat),
+        "{site:?}"
+    );
+    // A user slot holds a label array that has no native form on one path
+    // and `label.all` on the other, and the matrix picks the path. Only one
+    // of the slot's stores goes with the calls that have no native form.
+    let (feature, reason, site) = strategy_refusal(&format!(
+        "{ARRAYS}var label[] mine = array.new<label>()\n\
+         pick = matrix.get(m, 0, 0) > 0 ? mine : label.all\n\
+         x = label.get_x(array.get(pick, 0))\n{ORDER}"
+    ));
+    assert_eq!(
+        feature,
+        "array.avg, array.get, array.new_float, array.new_object, array.push, label, \
+         matrix.get, matrix.new, user-defined type fields"
+    );
+    assert_eq!(reason, None);
+    assert!(
+        is_call(&site, pinewasm_csil::CollectionFunc::ArrayNewFloat),
+        "{site:?}"
+    );
+}
+
+#[test]
+fn refusal_site_skips_compiler_supplied_arguments_when_array_calls_are_left_out() {
+    // When native-capable array calls precede `ticker.standard()` and a
+    // heap-gate breaker such as `matrix.new`, leaving out the array calls
+    // must not move the refusal site onto the compiler-supplied
+    // `syminfo.tickerid` argument that is omitted from `feature`.
+    let source = concat!(
+        "strategy(\"S\")\n",
+        "var float[] xs = array.new_float(0)\n",
+        "array.push(xs, close)\n",
+        "mean = array.avg(xs)\n",
+        "t = ticker.standard()\n",
+        "var matrix<float> m = matrix.new<float>(1, 1, 1.0)\n",
+        "v = matrix.get(m, 0, 0)\n",
+        "if close > mean and v > 0 and str.length(t) > 0\n",
+        "    strategy.entry(\"L\", strategy.long)\n",
+    );
+    let (feature, reason, site) = strategy_refusal(source);
+    assert_eq!(
+        feature,
+        "matrix.get, matrix.new, str.length, ticker.standard"
+    );
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("array.new_float") && r.contains("array.push")),
+        "{reason:?}"
+    );
+    assert!(
+        matches!(site, pinewasm_csil::CsilInstr::CallPure { .. }),
+        "refusal site should be ticker.standard() CallPure, not compiler-supplied ReadBuiltin: {site:?}"
+    );
 }
 
 #[test]
