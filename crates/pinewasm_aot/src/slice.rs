@@ -534,6 +534,28 @@ impl Flow {
     }
 }
 
+/// Where the values on the operand stack come from, for the refusal that
+/// names the calls blocking a strategy's native heap
+/// (`analysis::heap_held_by_shapes`).
+pub(crate) struct ValueFlow {
+    /// For each pc, the pcs that may have pushed each operand it pops,
+    /// deepest operand first. `Dup` passes its operand on and records none.
+    pub(crate) operands: Vec<Vec<BTreeSet<usize>>>,
+    /// For each user slot, the pcs that may have pushed a value that
+    /// `StoreUserSlotCurrent` stores in it.
+    pub(crate) slots: Vec<BTreeSet<usize>>,
+}
+
+/// The [`ValueFlow`] of `program`'s main function. `None` when the flow
+/// cannot be traced (an opcode with a stack effect this pass does not know,
+/// or a malformed stack).
+pub(crate) fn value_flow(program: &CsilProgram) -> Option<ValueFlow> {
+    let Flow {
+        operands, slots, ..
+    } = Flow::build(program)?;
+    Some(ValueFlow { operands, slots })
+}
+
 /// The block holding `pc`, given ascending block starts beginning at 0.
 fn block_at(starts: &[usize], pc: usize) -> usize {
     starts.partition_point(|&start| start <= pc) - 1
