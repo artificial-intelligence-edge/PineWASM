@@ -934,6 +934,24 @@ fn a_float_input_in_int_arithmetic_is_not_frozen() {
 }
 
 #[test]
+fn a_series_parameter_forwarding_a_direct_input_preserves_the_length_guard() {
+    for func in ["wma", "ema", "hma", "rma"] {
+        let source = format!(
+            "//@version=6\nindicator('Guarded length')\nn = input.int(0)\n\
+             f(series int len) => len >= 2 ? ta.{func}(close, len) : close\nplot(f(n))\n"
+        );
+        let reference = plots(&run(
+            &script("", &format!("plot(close)\nplot(ta.{func}(close, 3))")),
+            &[],
+        ));
+        assert_eq!(plots(&run(&source, &[]))[0], reference[0], "{func}");
+        assert_eq!(plots(&run(&source, &[(0, 3)]))[0], reference[1], "{func}");
+        let enabled = source.replace("input.int(0)", "input.int(3)");
+        assert_eq!(plots(&run(&enabled, &[(0, 0)]))[0], reference[0], "{func}");
+    }
+}
+
+#[test]
 fn a_macd_request_restores_chart_length_checks_for_the_next_call() {
     let source = r#"//@version=6
 indicator("request then chart")

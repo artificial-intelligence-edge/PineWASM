@@ -3913,7 +3913,7 @@ fn dynamic_sma_length_uses_explicit_hosted_wasm_fallback() {
 #[test]
 fn dynamic_extrema_match_the_vm_through_warmup_missing_cells_and_skipped_calls() {
     let program = compile_csil(concat!(
-        "//@version=6\nindicator('Dynamic extrema')\n",
+        "//@version=6\nindicator('Dynamic extrema', max_bars_back=2)\n",
         "length = bar_index % 4 == 0 ? 4 : bar_index % 3 + 1\n",
         "src = bar_index % 5 == 1 ? na : close\n",
         "plot(ta.highest(src, length))\n",
@@ -3921,6 +3921,10 @@ fn dynamic_extrema_match_the_vm_through_warmup_missing_cells_and_skipped_calls()
         "plot(bar_index % 2 == 0 ? ta.lowest(bar_index, length) : na)\n",
     ));
     let aot = compile_program(&program).expect("dynamic extrema lower natively");
+    assert_eq!(
+        aot.layout.ring,
+        pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two()
+    );
     let wasm = compile_standalone_wasm_program(
         &program,
         &StandaloneWasmOptions {

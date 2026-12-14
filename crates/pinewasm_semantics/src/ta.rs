@@ -2178,11 +2178,11 @@ impl<'r> Analyzer<'r> {
                 } else {
                     None
                 };
-                if let Some((input, negated)) = binding.filter(|_| {
-                    mode.validate_direct_input_on_call
-                        && hir.ty == Type::Int
-                        && hir.qualifier <= Qualifier::Simple
-                }) {
+                // A helper can declare a series parameter while forwarding a
+                // direct input. The binding already proves its origin.
+                if let Some((input, negated)) =
+                    binding.filter(|_| mode.validate_direct_input_on_call && hir.ty == Type::Int)
+                {
                     let default = match self.inputs.get(input as usize).map(|decl| &decl.defval) {
                         Some(InputValue::Int(default)) => apply_sign(*default, negated)
                             .filter(|value| (min..=max).contains(value))

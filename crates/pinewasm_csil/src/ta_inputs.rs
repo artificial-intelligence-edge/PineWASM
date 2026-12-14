@@ -84,7 +84,9 @@ impl CsilProgram {
     /// parameter is calculated from inputs, otherwise through
     /// [`Self::resolve_ta_input`]. Each formula input uses the same
     /// wrong-kind fallback as a direct binding; the result must lie inside
-    /// the target's engine bounds. `None` rejects the run.
+    /// the target's engine bounds. `None` rejects the run unless the binding
+    /// has a [placeholder](Self::ta_call_input_placeholder) for allocation.
+    /// In that case the error is reported only if the chart call executes.
     pub fn resolve_ta_binding(
         &self,
         binding: &TaInputBinding,
