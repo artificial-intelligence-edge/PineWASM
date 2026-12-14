@@ -948,6 +948,11 @@ fn a_series_parameter_forwarding_a_direct_input_preserves_the_length_guard() {
         assert_eq!(plots(&run(&source, &[(0, 3)]))[0], reference[1], "{func}");
         let enabled = source.replace("input.int(0)", "input.int(3)");
         assert_eq!(plots(&run(&enabled, &[(0, 0)]))[0], reference[0], "{func}");
+        let inline = source
+            .replace("n = input.int(0)\n", "")
+            .replace("f(n)", "f(input.int(0))");
+        assert_eq!(plots(&run(&inline, &[]))[0], reference[0], "{func}");
+        assert_eq!(plots(&run(&inline, &[(0, 3)]))[0], reference[1], "{func}");
     }
 }
 
