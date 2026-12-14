@@ -1358,8 +1358,9 @@ pub fn cells_for(decl: &Decl) -> u32 {
     }
 }
 
-/// Scratch cells one declaration needs for a sorted copy of its window
-/// (`ta.median`, `ta.mode`, the percentiles, `ta.rci`). The region is shared
+/// Scratch cells one declaration needs for a working copy of its window:
+/// `ta.median` and the percentiles select ranks in it, `ta.mode` and
+/// `ta.rci` sort it. The region is shared
 /// across sites, so the engine reserves the maximum rather than the sum.
 pub fn scratch_for(decl: &Decl) -> u32 {
     match decl.func() {

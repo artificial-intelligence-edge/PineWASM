@@ -481,7 +481,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             return true;
         }
         match self.chart_site(pc) {
-            Some(ChartSite::PeriodSeconds) => return true,
+            Some(ChartSite::PeriodSeconds | ChartSite::StringSeconds) => return true,
             Some(ChartSite::Calendar { extra, .. } | ChartSite::Timestamp { extra, .. })
                 if extra > 0 =>
             {
@@ -2403,6 +2403,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
 
         if let Some(
             site @ (ChartSite::PeriodSeconds
+            | ChartSite::StringSeconds
             | ChartSite::Calendar { .. }
             | ChartSite::Timestamp { .. }),
         ) = self.chart_site(pc)
@@ -3356,6 +3357,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             let (field, ty) = strategy_snap_field(source).ok_or_else(|| {
                 AotError::StrategyFeatureUnsupported {
                     feature: source.name().to_string(),
+                    reason: None,
                 }
             })?;
             let getter = self.ctx.hosts.broker_fn(match ty {

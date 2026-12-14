@@ -1741,7 +1741,11 @@ fn classify_standalone_wasm_refusal(
         AotError::StandaloneWasmNotStandalone(detail) => {
             let names = detail
                 // `compile_standalone_wasm_program`'s up-front planner check.
+                // Any "; reason" clauses after the imports say why (for
+                // example, why a `request.security` needs the host), and
+                // are not import names.
                 .strip_prefix("program would import ")
+                .map(|tail| tail.split_once("; ").map_or(tail, |(imports, _)| imports))
                 // `audit_standalone_wasm`'s bytes-not-flags backstop.
                 .or_else(|| detail.strip_prefix("module imports "))
                 .map(|tail| tail.split(", ").map(str::to_string).collect());
@@ -1766,7 +1770,7 @@ fn classify_standalone_wasm_refusal(
         // currency, the per-trade accessors — each named so the dialog can
         // say exactly which declaration argument to change. This narrowed
         // code replaces the former blanket strategy refusal.
-        AotError::StrategyFeatureUnsupported { feature } => (
+        AotError::StrategyFeatureUnsupported { feature, .. } => (
             "StandaloneWasmStrategyFeatureUnsupported",
             None,
             Some(feature.clone()),
@@ -3654,6 +3658,7 @@ mod tests {
             AotError::StandaloneWasmExportSurface("missing export".into()),
             AotError::StrategyFeatureUnsupported {
                 feature: "currency".into(),
+                reason: None,
             },
         ] {
             let (code, imports, feature) = classify_standalone_wasm_refusal(&error);
@@ -3669,5 +3674,49 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// A refusal that says why a `request.security` needs the host keeps the
+    /// same `code`, `imports`, `feature`, `class` and `kind` as one that does
+    /// not; only `message` is longer.
+    #[test]
+    fn a_request_reason_extends_only_the_message() {
+        use pinewasm_aot::AotError;
+        let reason =
+            "request.security: the expression has 17 ta.* calls; the module carries at most 16";
+        for (plain, named) in [
+            (
+                AotError::StandaloneWasmNotStandalone("program would import host.vm".into()),
+                AotError::StandaloneWasmNotStandalone(format!(
+                    "program would import host.vm; {reason}"
+                )),
+            ),
+            (
+                AotError::StrategyFeatureUnsupported {
+                    feature: "request.security".into(),
+                    reason: None,
+                },
+                AotError::StrategyFeatureUnsupported {
+                    feature: "request.security".into(),
+                    reason: Some(reason.into()),
+                },
+            ),
+        ] {
+            let before = StandaloneWasmRefusalDetail::new(&plain, None);
+            let after = StandaloneWasmRefusalDetail::new(&named, None);
+            assert_eq!(after.code, before.code);
+            assert_eq!(after.imports, before.imports);
+            assert_eq!(after.feature, before.feature);
+            assert_eq!((after.class, after.kind), (before.class, before.kind));
+            assert_eq!(after.message, format!("{}; {reason}", before.message));
+        }
+        let detail = StandaloneWasmRefusalDetail::new(
+            &AotError::StandaloneWasmNotStandalone(format!(
+                "program would import host.vm; {reason}"
+            )),
+            None,
+        );
+        assert_eq!(detail.imports, Some(vec!["host.vm".to_string()]));
+        assert_eq!(detail.class, "capability");
     }
 }

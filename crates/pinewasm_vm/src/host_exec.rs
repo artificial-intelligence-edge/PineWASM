@@ -899,17 +899,17 @@ impl Vm {
 
         let mut roots = Vec::new();
         let realtime_active = self.realtime_active;
-        let current_index = self.bar & self.slot_mask;
         let mut journal_additions = 0usize;
         for (slot, history) in self.user_slots.iter().enumerate() {
             if history.is_empty() {
                 continue;
             }
+            let current_index = crate::vm_layout::ring_cell(self.bar, history.len());
             let depth = (self.gc_history_depths[slot] as usize)
                 .min(self.bar)
                 .min(history.len() - 1);
             for offset in 0..=depth {
-                let index = (self.bar - offset) & self.slot_mask;
+                let index = crate::vm_layout::ring_cell(self.bar - offset, history.len());
                 if let Some(Value::Ref(handle)) = history.get(index) {
                     roots.push(*handle);
                     if realtime_active
@@ -969,11 +969,12 @@ impl Vm {
             if history.is_empty() {
                 continue;
             }
+            let current_index = crate::vm_layout::ring_cell(self.bar, history.len());
             let depth = (self.gc_history_depths[slot] as usize)
                 .min(self.bar)
                 .min(history.len() - 1);
             for offset in 0..=depth {
-                let index = (self.bar - offset) & self.slot_mask;
+                let index = crate::vm_layout::ring_cell(self.bar - offset, history.len());
                 if let Some(value) = history.get_mut(index) {
                     if matches!(value, Value::Ref(handle) if *handle == table) {
                         if realtime_active && index != current_index {
@@ -1420,7 +1421,7 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
-        let (htf_seconds, calendar) = self.resolve_security_timeframe(
+        let (htf_seconds, calendar, chart_relative) = self.resolve_security_timeframe(
             spec.htf_seconds,
             spec.timeframe_expr,
             spec.calendar_months,
@@ -1434,6 +1435,7 @@ impl Vm {
             spec.source,
             htf_seconds,
             calendar,
+            chart_relative,
             spec.gaps_on,
             spec.lookahead_on,
             pc,
@@ -1455,13 +1457,14 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
-        let (htf_seconds, calendar) =
+        let (htf_seconds, calendar, chart_relative) =
             self.resolve_security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security_expr(
             expr,
             htf_seconds,
             calendar,
+            chart_relative,
             gaps_on,
             lookahead_on,
             pc,

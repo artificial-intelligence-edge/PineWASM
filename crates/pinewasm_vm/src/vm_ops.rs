@@ -537,6 +537,9 @@ pub(crate) fn user_slot_dynamic<T: Clone>(
         crate::vm_offset::DynamicRead::Cell(cell) => {
             if slot < slots.len() {
                 let history = &slots[slot];
+                // `cell` is the program-wide cell; reduce it to this slot's
+                // ring (the same bar: see `vm_layout::ring_cell`).
+                let cell = crate::vm_layout::ring_cell(cell, history.len());
                 if cell < history.len() {
                     Ok(Some(history[cell].clone()))
                 } else {
@@ -1908,6 +1911,47 @@ mod tests {
                             new.as_ref().map(key),
                             old.as_ref().map(key),
                             "{offset:?} limit={limit} bar={bar} slot={slot}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A slot ring smaller than the program ring (per-slot sizing): the
+    /// read gets the program-wide cell and must reduce it by the slot's own
+    /// ring. Every offset the slot's ring covers names the bar it would name
+    /// in a full program ring; an offset past `limit` is still refused.
+    #[test]
+    fn user_slot_dynamic_reduces_the_program_cell_by_the_slot_ring() {
+        let program_ring = 64usize;
+        let mask = program_ring - 1;
+        for slot_ring in [2usize, 4, 16, 64] {
+            for bar in 0..200usize {
+                // Both rings hold, at each bar's cell, that bar's number.
+                let mut small = vec![Value::Na; slot_ring];
+                let mut full = vec![Value::Na; program_ring];
+                for b in bar.saturating_sub(program_ring - 1)..=bar {
+                    small[b & (slot_ring - 1)] = Value::Int(b as i64);
+                    full[b & mask] = Value::Int(b as i64);
+                }
+                let slots = vec![small, full];
+                let limit = (slot_ring - 1) as u32;
+                for offset in 0..=limit as i64 + 1 {
+                    let got = user_slot_dynamic(&slots, &Value::Int(offset), limit, bar, mask, 0);
+                    let reference =
+                        user_slot_dynamic(&slots, &Value::Int(offset), limit, bar, mask, 1);
+                    assert_eq!(
+                        got.as_ref().map(|cell| cell.as_ref().map(key)),
+                        reference.as_ref().map(|cell| cell.as_ref().map(key)),
+                        "slot_ring={slot_ring} bar={bar} offset={offset}"
+                    );
+                    if offset as u32 > limit {
+                        assert_eq!(got.map(|_| ()), Err(offset as u64));
+                    } else if offset as usize <= bar {
+                        assert_eq!(
+                            got.map(|cell| cell.map(|v| key(&v))),
+                            Ok(Some(key(&Value::Int(bar as i64 - offset))))
                         );
                     }
                 }

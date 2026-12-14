@@ -174,6 +174,8 @@ carry timestamps only; the VM derives requested values from OHLCV.
 `requestBars` maps timeframe keys to complete OHLCV/time feeds for same-symbol
 requested bars, preserving higher-timeframe history omitted by sparse chart
 bars. These feeds require aligned, ordered arrays spanning the chart history.
+A chart-relative request (`""`, `timeframe.period`, or a timeframe input that
+selects `""`) reads the chart's own bars and ignores both lanes.
 An incremental append with authoritative clocks requires rebuilding a complete
 history snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
@@ -529,6 +531,14 @@ timeframe and the market data's `syminfo.timezone` and
 bars on a fixed-offset clock only, and an executed site stops on an IANA
 timezone or an unsettled session with an `Indicator failure` message; see
 [the exchange clock and session](aot.md#the-exchange-clock-and-session).
+A module with a request also lists `request_timeframes`, the smallest
+timeframes in seconds of its requests that are not for the chart's own period:
+`smallest_always_executed_literal` over the requests that run on every bar at
+a fixed timeframe, and `smallest_overall` over all of them. A request below
+the chart timeframe returns the chart's own bars in the module, where the
+interpreter stops, so a host can warn when the chart timeframe is above either
+value; see [the request differences](aot.md#12-standalone-webassembly-interfaces).
+`pinewasm.d.ts` declares the section's JSON as `StandaloneWasmCapabilities`.
 
 For native `strategy()` modules, `include_results: true` adds numeric `plots`
 and a `strategy` object alongside the existing signals. The strategy object
@@ -597,12 +607,32 @@ is stored as both an integer and a float:
 `class`, `kind` and `site` are additional properties. A
 `StandaloneWasmNotStandalone` refusal's `feature` names the Pine calls that
 need `host.vm`, for the program the refusal reports on (the signal slice when
-one applies). A strategy refusal's `feature` names the unsupported feature and
+one applies). When one of them is a `request.security` the module cannot
+serve, `message` usually also says why, after the imports, as
+`; request.security: <reason>` (for example `program would import host.vm;
+request.security: the request encodes to 256 words with its header and
+timeframe options; the module carries at most 255`). An expression requested
+from another symbol does not carry a reason yet. A strategy's `StandaloneWasmStrategyFeatureUnsupported` message
+gains the same clauses. `code`, `imports`, `feature`, `class`, `kind` and
+`site` do not change; the reason is for people, so classify on the properties,
+not on the text. A strategy refusal's `feature` names the unsupported feature and
 never an argument the compiler supplied for a call, such as the
 `timeframe.period` that `timeframe.in_seconds()` reads. Collection and object operations that
 have a native lowering are left out while any other call is named, because
 they usually stay on the host only on its account; they are named when nothing
-else is.
+else is. A strategy refusal is narrower. A script's array, matrix and map
+calls run in the module all together or not at all, so one collection call
+with no native form (a `matrix.*` call, for example) keeps the others on the
+host too. The refusal leaves out those others only when the compiler shows
+that the calls with no native form are the only reason: with them, and the
+values that come only from them, set aside, every check that keeps the rest of
+the script's collection calls on the host passes, including the typing the
+build runs. When the compiler cannot show that, every collection call is
+named. When some are left out, the message gains one clause that lists
+them, for example `; the module runs a script's array, matrix and map calls
+all together or not at all, so these calls, which the module can build, stay
+on the host until the collection calls named here are replaced: array.get,
+array.push`, and the refusal's `site` points at a call that `feature` names.
 
 Artifact bytes, layout fields, loader obligations, and the `AotHost` import
 contract are documented in [Ahead-of-time compilation](aot.md) and the

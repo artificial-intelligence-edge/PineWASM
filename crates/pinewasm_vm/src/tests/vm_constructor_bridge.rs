@@ -225,7 +225,9 @@ fn specialized_window_and_change(vm: &Vm) -> (u32, u32) {
 
 fn physical_history_read(vm: &Vm, slot: u32, bar: usize, offset: usize) -> &crate::Value {
     assert!(bar >= offset, "reads only initialized historical bars");
-    &vm.user_slots[slot as usize][(bar - offset) & vm.slot_mask]
+    // Each slot keeps its own ring, sized from its own deepest read.
+    let ring = &vm.user_slots[slot as usize];
+    &ring[(bar - offset) & (ring.len() - 1)]
 }
 
 fn run_and_check_fixture_case(request_name: &str, expected: u32) {
@@ -260,10 +262,22 @@ fn run_and_check_fixture_case(request_name: &str, expected: u32) {
     assert_eq!(specialized_window_and_change(&vm), (sma, change));
     assert_eq!(vm.program.history_depth(), expected_depth);
     assert_eq!(vm.slot_mask + 1, expected_capacity as usize);
+    // Slot rings are sized per slot: powers of two no larger than the program
+    // ring. The Change slot reads `expected` bars back, the program's deepest
+    // read, so it gets the whole program ring; the SMA window reaches
+    // `expected - 1` back.
     assert!(vm
         .user_slots
         .iter()
-        .all(|slot| slot.len() == expected_capacity as usize));
+        .all(|slot| slot.len().is_power_of_two() && slot.len() <= expected_capacity as usize));
+    assert_eq!(
+        vm.user_slots[CHANGE_SLOT as usize].len(),
+        expected_capacity as usize
+    );
+    assert_eq!(
+        vm.user_slots[SMA_SLOT as usize].len(),
+        (expected as usize).next_power_of_two().max(2)
+    );
 
     let (bars, errors) = vm.run_history();
     assert!(errors.is_empty(), "VM history execution errors: {errors:?}");

@@ -139,6 +139,20 @@ fn append_metadata_sections(
             let names: Vec<String> = required.iter().map(|name| format!("\"{name}\"")).collect();
             capabilities.push_str(&format!(r#","required_fields":[{}]"#, names.join(",")));
         }
+        // Present only when a served request names a timeframe other than
+        // the chart's own: the smallest such timeframes in seconds, so a
+        // host can tell before a run whether a request would fall below the
+        // chart timeframe (`projection::RequestTimeframes`).
+        let timeframes = spec.projection.request_timeframes;
+        if let Some(overall) = timeframes.smallest_overall {
+            let always = timeframes
+                .smallest_always_executed_literal
+                .map(|seconds| format!(r#""smallest_always_executed_literal":{seconds},"#))
+                .unwrap_or_default();
+            capabilities.push_str(&format!(
+                r#","request_timeframes":{{{always}"smallest_overall":{overall}}}"#
+            ));
+        }
         capabilities.push('}');
         module.section(&CustomSection {
             name: "pinewasm_capabilities".into(),

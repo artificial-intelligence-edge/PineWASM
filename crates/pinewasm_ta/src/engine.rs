@@ -15,7 +15,9 @@
 //!   inputs, then recurse; an na input yields na that bar but does **not**
 //!   reset the state.
 
-use crate::arena::{sort_total, tie_block, window_extremum_arm, Ring};
+use crate::arena::{
+    select_pair_total, select_total, sort_total, tie_block, window_extremum_arm, Ring,
+};
 #[cfg(any(test, feature = "aeneas"))]
 use crate::arena::{sort_total_generic, tie_block_generic, PairRing};
 #[cfg(any(test, feature = "aeneas"))]
@@ -1356,7 +1358,10 @@ macro_rules! pivot_arm {
 /// The `ta.median` case of `window_value` once the window is ready: sort a
 /// copy into the scratch region; the middle value, or the midpoint of the
 /// two middle values for an even length. `$sorted`/`$at` are the sorted copy
-/// and the slice read the dictionary pairs with.
+/// and the slice read the dictionary pairs with. The shipped `f64` engine
+/// uses `median_select_arm!`; this sorted form is the generic (extracted) arm
+/// and the reference the selection is tested against.
+#[cfg(any(test, feature = "aeneas"))]
 macro_rules! median_arm {
     ($op:ident, $sorted:ident, $at:ident, $ring:expr, $cells:expr, $scratch:expr) => {{
         // Average of the two middle values for even lengths.
@@ -1368,6 +1373,34 @@ macro_rules! median_arm {
         if len % 2 == 1 {
             $op!(norm $at($scratch, mid))
         } else {
+            $op!(norm $op!(midpoint $at($scratch, mid - 1), $at($scratch, mid)))
+        }
+    }};
+}
+
+/// The shipped `f64` form of `median_arm!`: the window is copied unsorted
+/// and only the middle rank (odd length) or the two middle ranks (even
+/// length) are selected with `$select2` (`select_pair_total`), which leaves
+/// at those indices the cells a full sort would, bit for bit.
+macro_rules! median_select_arm {
+    (
+        $op:ident, $copied:ident, $select2:ident, $at:ident, $ring:expr, $cells:expr,
+        $scratch:expr
+    ) => {{
+        let len = $copied($ring, $cells, $scratch);
+        if len == 0 {
+            return $op!(nan);
+        }
+        let mid = len / 2;
+        if len % 2 == 1 {
+            if let Some(head) = $scratch.get_mut(..len) {
+                $select2(head, mid, mid);
+            }
+            $op!(norm $at($scratch, mid))
+        } else {
+            if let Some(head) = $scratch.get_mut(..len) {
+                $select2(head, mid - 1, mid);
+            }
             $op!(norm $op!(midpoint $at($scratch, mid - 1), $at($scratch, mid)))
         }
     }};
@@ -2374,7 +2407,10 @@ macro_rules! mode_arm {
 /// The `ta.percentile_nearest_rank` case of `window_value` once the window
 /// is ready: the smallest window value with at least `$p`% of the data at or
 /// below it; percentage 0 selects the smallest value. `$p` is the percentage
-/// float; `$sorted`/`$at` as for `mode_arm!`.
+/// float; `$sorted`/`$at` as for `mode_arm!`. The shipped `f64` engine uses
+/// `percentile_nearest_rank_select_arm!`; this sorted form is the generic
+/// (extracted) arm and the reference the selection is tested against.
+#[cfg(any(test, feature = "aeneas"))]
 macro_rules! percentile_nearest_rank_arm {
     (
         $op:ident, $sorted:ident, $at:ident, $ring:expr, $cells:expr, $scratch:expr,
@@ -2389,6 +2425,31 @@ macro_rules! percentile_nearest_rank_arm {
         }
         let rank = $op!(to_usize $op!(ceil $op!(mul $op!(div p, $op!(hundred)), $op!(from_usize len))));
         $op!(norm $at($scratch, rank.max(1) - 1))
+    }};
+}
+
+/// The shipped `f64` form of `percentile_nearest_rank_arm!`: the same
+/// rank, but the window is copied unsorted and only the one order
+/// statistic the rank names is selected (`select_total`), in linear
+/// rather than `n log n` time. `select_total` leaves at that index the cell
+/// `sort_total` would, bit for bit, so the result is unchanged;
+/// `percentile_nearest_rank_arm!` over the sorted copy stays the reference.
+macro_rules! percentile_nearest_rank_select_arm {
+    (
+        $op:ident, $copied:ident, $select:ident, $at:ident, $ring:expr, $cells:expr,
+        $scratch:expr, $p:expr
+    ) => {{
+        let p = $p;
+        let len = $copied($ring, $cells, $scratch);
+        if len == 0 {
+            return $op!(nan);
+        }
+        let rank = $op!(to_usize $op!(ceil $op!(mul $op!(div p, $op!(hundred)), $op!(from_usize len))));
+        let k = rank.max(1) - 1;
+        if let Some(head) = $scratch.get_mut(..len) {
+            $select(head, k);
+        }
+        $op!(norm $at($scratch, k))
     }};
 }
 
@@ -2469,7 +2530,10 @@ macro_rules! cmo_arm {
 /// The `ta.percentile_linear_interpolation` case of `window_value` once the
 /// window is ready: linear interpolation between the two nearest ranks over
 /// rank positions `0 ..= n−1` (the inclusive method). `$p` is the percentage
-/// float; `$sorted`/`$at` as for `mode_arm!`.
+/// float; `$sorted`/`$at` as for `mode_arm!`. The shipped `f64` engine uses
+/// `percentile_linear_interpolation_select_arm!`; this sorted form is the
+/// generic (extracted) arm and the reference the selection is tested against.
+#[cfg(any(test, feature = "aeneas"))]
 macro_rules! percentile_linear_interpolation_arm {
     (
         $op:ident, $sorted:ident, $at:ident, $ring:expr, $cells:expr, $scratch:expr,
@@ -2486,6 +2550,34 @@ macro_rules! percentile_linear_interpolation_arm {
         let lo = $op!(to_usize $op!(floor rank));
         let hi = $op!(to_usize $op!(ceil rank));
         let frac = $op!(sub rank, $op!(from_usize lo));
+        $op!(norm $op!(add
+            $at($scratch, lo),
+            $op!(mul frac, $op!(sub $at($scratch, hi), $at($scratch, lo)))))
+    }};
+}
+
+/// The shipped `f64` form of `percentile_linear_interpolation_arm!`: the
+/// same ranks, but the window is copied unsorted and only the `floor` and
+/// `ceil` ranks are selected with `$select2` (`select_pair_total`). An
+/// index at or past the window length is not touched by the selection, so
+/// it reads the same scratch cell the sorted form reads.
+macro_rules! percentile_linear_interpolation_select_arm {
+    (
+        $op:ident, $copied:ident, $select2:ident, $at:ident, $ring:expr, $cells:expr,
+        $scratch:expr, $p:expr
+    ) => {{
+        let p = $p;
+        let len = $copied($ring, $cells, $scratch);
+        if len == 0 {
+            return $op!(nan);
+        }
+        let rank = $op!(mul $op!(div p, $op!(hundred)), $op!(from_usize (len - 1)));
+        let lo = $op!(to_usize $op!(floor rank));
+        let hi = $op!(to_usize $op!(ceil rank));
+        let frac = $op!(sub rank, $op!(from_usize lo));
+        if let Some(head) = $scratch.get_mut(..len) {
+            $select2(head, lo, hi);
+        }
         $op!(norm $op!(add
             $at($scratch, lo),
             $op!(mul frac, $op!(sub $at($scratch, hi), $at($scratch, lo)))))
@@ -3425,6 +3517,20 @@ sorted_window_fn!(
     fn sorted_window[]
 );
 
+/// The no-op "sort" `copied_window` passes to `sorted_window_fn!`.
+#[inline(always)]
+fn leave_unsorted(_: &mut [f64]) {}
+
+sorted_window_fn!(
+    f64,
+    get,
+    leave_unsorted,
+    /// Copy the (na-free, full) window into `scratch` without sorting it, for
+    /// arms that select one order statistic. Returns the number of cells
+    /// written, 0 when the scratch region is too small (as `sorted_window`).
+    fn copied_window[]
+);
+
 #[cfg(any(test, feature = "aeneas"))]
 sorted_window_fn!(
     F,
@@ -4120,24 +4226,32 @@ fn window_value(func: TaFunc, decl: &Decl, ring: Ring, cells: &[f64], scratch: &
         TaFunc::Cci => cci_arm!(f64_op, get, last, window_sum, ring, cells, count, n),
         TaFunc::Cmo => cmo_arm!(f64_op, get, ring, cells, count),
         TaFunc::Cog => cog_arm!(f64_op, get, window_sum, ring, cells, count),
-        TaFunc::Median | TaFunc::MedianInt => {
-            median_arm!(f64_op, sorted_window, at, ring, cells, scratch)
-        }
+        TaFunc::Median | TaFunc::MedianInt => median_select_arm!(
+            f64_op,
+            copied_window,
+            select_pair_total,
+            at,
+            ring,
+            cells,
+            scratch
+        ),
         TaFunc::Mode | TaFunc::ModeInt => {
             mode_arm!(f64_op, sorted_window, at, ring, cells, scratch)
         }
-        TaFunc::PercentileLinearInterpolation => percentile_linear_interpolation_arm!(
+        TaFunc::PercentileLinearInterpolation => percentile_linear_interpolation_select_arm!(
             f64_op,
-            sorted_window,
+            copied_window,
+            select_pair_total,
             at,
             ring,
             cells,
             scratch,
             f64::from_bits(decl.param(1).unwrap_or(0) as u64)
         ),
-        TaFunc::PercentileNearestRank => percentile_nearest_rank_arm!(
+        TaFunc::PercentileNearestRank => percentile_nearest_rank_select_arm!(
             f64_op,
-            sorted_window,
+            copied_window,
+            select_total,
             at,
             ring,
             cells,
@@ -4172,6 +4286,34 @@ fn window_value(func: TaFunc, decl: &Decl, ring: Ring, cells: &[f64], scratch: &
     }
 }
 
+/// The sorted rank arms the shipped selection replaced (`ta.median` in both
+/// source types, `ta.percentile_linear_interpolation`,
+/// `ta.percentile_nearest_rank`), over the same ring, cells and scratch as
+/// `window_value`: the reference the selection is tested against bit for
+/// bit. The ring must already hold a ready window.
+#[cfg(test)]
+fn sorted_rank_reference(
+    func: TaFunc,
+    decl: &Decl,
+    ring: Ring,
+    cells: &[f64],
+    scratch: &mut [f64],
+) -> f64 {
+    let p = f64::from_bits(decl.param(1).unwrap_or(0) as u64);
+    match func {
+        TaFunc::Median | TaFunc::MedianInt => {
+            median_arm!(f64_op, sorted_window, at, ring, cells, scratch)
+        }
+        TaFunc::PercentileLinearInterpolation => {
+            percentile_linear_interpolation_arm!(f64_op, sorted_window, at, ring, cells, scratch, p)
+        }
+        TaFunc::PercentileNearestRank => {
+            percentile_nearest_rank_arm!(f64_op, sorted_window, at, ring, cells, scratch, p)
+        }
+        _ => f64::NAN,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -4195,6 +4337,160 @@ mod tests {
     /// payload of arithmetic unspecified; see `state::tests::same_f64`).
     fn same_f64(a: f64, b: f64) -> bool {
         a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+    }
+
+    /// The shipped selection arms (`ta.median` float and int,
+    /// `ta.percentile_linear_interpolation`, `ta.percentile_nearest_rank`)
+    /// return, bit for bit, what the sorted arms they replaced return:
+    /// lengths 1, 2, 3, 4, 5, 16, 17, 50, 257 and 2,000 (even and odd
+    /// medians); percentages 0, 100, integral, fractional, above 100, below
+    /// 0, NaN and ±∞; windows with ties, signed zeros and infinities; and a
+    /// scratch region wider than the window, prefilled with distinct cells, so
+    /// a rank at or past the window length reads the same stale cell in both.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rank_selection_arms_match_the_sorted_arms_bit_for_bit() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let percents = [
+            0.0,
+            -0.0,
+            100.0,
+            50.0,
+            90.0,
+            25.0,
+            1.0,
+            99.0,
+            12.5,
+            33.3,
+            66.67,
+            99.999,
+            1e-300,
+            150.0,
+            100.0000001,
+            -10.0,
+            -1e-12,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            f64::MIN,
+        ];
+        let specials = [
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            -5e-324,
+            1.0,
+            -1.0,
+        ];
+        let bits = |x: f64| x.to_bits() as i64;
+        let mut compared = 0usize;
+        for len in [1u32, 2, 3, 4, 5, 16, 17, 50, 257, 2000] {
+            let mut decls = vec![
+                Decl::new(TaFunc::Median, &[i64::from(len)]).unwrap(),
+                Decl::new(TaFunc::MedianInt, &[i64::from(len)]).unwrap(),
+            ];
+            for &p in &percents {
+                decls.push(
+                    Decl::new(
+                        TaFunc::PercentileLinearInterpolation,
+                        &[i64::from(len), bits(p)],
+                    )
+                    .unwrap(),
+                );
+                decls.push(
+                    Decl::new(TaFunc::PercentileNearestRank, &[i64::from(len), bits(p)]).unwrap(),
+                );
+            }
+            // Bars per window kind: enough to fill the window and roll it.
+            let bars = (len as usize) + if len >= 257 { 24 } else { 64 };
+            for kind in 0..6u32 {
+                let series: Vec<f64> = (0..bars)
+                    .map(|i| match kind {
+                        // Random prices.
+                        0 => (next() % 1_000_000) as f64 / 7.0,
+                        // Few distinct values: long tie runs.
+                        1 => (next() % 3) as f64 - 1.0,
+                        // Signed zeros only.
+                        2 => {
+                            if next() % 2 == 0 {
+                                0.0
+                            } else {
+                                -0.0
+                            }
+                        }
+                        // Specials mixed with small integers.
+                        3 => {
+                            if next() % 3 == 0 {
+                                specials[(next() % specials.len() as u64) as usize]
+                            } else {
+                                (next() % 9) as f64 - 4.0
+                            }
+                        }
+                        // Monotone rising, then organ pipe.
+                        4 => i as f64,
+                        _ => (i.min(bars - i)) as f64 * 0.5,
+                    })
+                    .collect();
+                for decl in &decls {
+                    let func = decl.func().unwrap();
+                    let mut ring = crate::arena::Ring::new(0, len);
+                    let mut cells = vec![0.0f64; len as usize];
+                    // Scratch wider than the window, with distinct stale
+                    // cells past it (a percentage above 100 or ±∞ reads one).
+                    let width = len as usize + 3;
+                    let stale = |i: usize| -1.0e6 - i as f64;
+                    for &x in &series {
+                        ring.push(&mut cells, x);
+                        if !ring.window_ready(&cells) {
+                            continue;
+                        }
+                        let mut shipped_scratch: Vec<f64> = (0..width).map(stale).collect();
+                        let mut sorted_scratch = shipped_scratch.clone();
+                        let shipped =
+                            super::window_value(func, decl, ring, &cells, &mut shipped_scratch);
+                        let sorted = super::sorted_rank_reference(
+                            func,
+                            decl,
+                            ring,
+                            &cells,
+                            &mut sorted_scratch,
+                        );
+                        assert_eq!(
+                            shipped.to_bits(),
+                            sorted.to_bits(),
+                            "{func:?} len={len} kind={kind} p={:?}: {shipped} vs {sorted}",
+                            f64::from_bits(decl.param(1).unwrap_or(0) as u64)
+                        );
+                        // Exact-width scratch: out-of-range ranks read na.
+                        let mut shipped_exact = vec![0.0f64; len as usize];
+                        let mut sorted_exact = vec![0.0f64; len as usize];
+                        let shipped =
+                            super::window_value(func, decl, ring, &cells, &mut shipped_exact);
+                        let sorted = super::sorted_rank_reference(
+                            func,
+                            decl,
+                            ring,
+                            &cells,
+                            &mut sorted_exact,
+                        );
+                        assert_eq!(shipped.to_bits(), sorted.to_bits());
+                        compared += 2;
+                    }
+                }
+            }
+        }
+        assert!(compared > 100_000, "compared {compared}");
     }
 
     #[test]

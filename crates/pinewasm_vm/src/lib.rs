@@ -49,8 +49,19 @@ use thiserror::Error;
 
 mod primary_samples;
 
-type SecurityMemoKey = (BuiltinSeries, i64, resample::CalendarAlignment, bool, bool);
-type SecurityExprMemoKey = (usize, i64, resample::CalendarAlignment, bool, bool);
+// The `bool` after the alignment is `chart_relative`: a request for the
+// chart's own timeframe (operand 0 or a timeframe resolving to `""`) reads the
+// chart's bars, so it must not share a cached series with a literal that
+// resolves to the same seconds and groups on that literal's grid.
+type SecurityMemoKey = (
+    BuiltinSeries,
+    i64,
+    resample::CalendarAlignment,
+    bool,
+    bool,
+    bool,
+);
+type SecurityExprMemoKey = (usize, i64, resample::CalendarAlignment, bool, bool, bool);
 type SecurityMemo = HashMap<SecurityMemoKey, Vec<Option<f64>>>;
 type SecurityExprMemo = HashMap<SecurityExprMemoKey, Vec<Option<f64>>>;
 
@@ -2856,7 +2867,17 @@ struct Vm {
     /// borrowing the caller's immutable data. The clone is one-time per run.
     data: MarketData,
     options: Arc<RunOptions>,
-    /// One history ring per user series slot, indexed by `bar & slot_mask`.
+    /// One history ring per user series slot. Slot `s` keeps the bar `b`
+    /// cell at `b & (user_slots[s].len() - 1)`; [`vm_layout::ring_cell`]
+    /// reduces a program-wide cell (`b & slot_mask`) to it.
+    ///
+    /// Each ring is sized from that slot's own deepest read
+    /// ([`pinewasm_csil::slot_history_depths_with_ta_inputs`], at least
+    /// [`pinewasm_csil::MIN_HISTORY_DEPTH`], never above the program ring;
+    /// [`vm_layout::slot_rings`]). One program-wide depth
+    /// for every slot gave a large script thousands of 128-cell rings when one
+    /// slot read 100 bars back, and the per-bar preamble then touched one
+    /// page per slot (issue #11).
     ///
     /// A ring rather than one cell per bar because nothing deeper than
     /// [`CsilProgram::history_depth`] is observable: dynamic offsets past
@@ -2873,7 +2894,10 @@ struct Vm {
     /// tests compare them bar for bar and would catch a ring-indexing slip
     /// immediately.
     user_slots: Vec<Vec<Value>>,
-    /// `ring - 1`, for `bar & slot_mask`. The ring is a power of two.
+    /// `ring - 1` of the program-wide ring ([`CsilProgram::history_depth`]),
+    /// a power of two: `bar & slot_mask` is a bar's program-wide cell. Every
+    /// slot ring is a power of two no larger than it, so reducing that cell
+    /// by a slot's own mask names the same bar.
     slot_mask: usize,
     /// Only these per-slot historical cells may be read after a bar boundary.
     /// The global ring can be much deeper because of an unrelated numeric
@@ -5045,7 +5069,11 @@ fn input_value_matches_decl(value: &InputValue, decl: &InputDecl) -> bool {
 /// Conservative heap payload requested by predictable [`Vm::new`] state.
 /// `Vec`/`String` headers and the second output snapshot built by `outcome`
 /// are included so a small tampered CSIL document cannot amplify into an
-/// unmetered slot ring or nested output allocation.
+/// unmetered slot ring or nested output allocation. `Vm::new_owned` calls
+/// [`vm_preallocation_bytes_for_rings`] directly with its own ring plan; this
+/// wrapper and [`vm_preallocation_bytes_with_ta`] plan the rings themselves
+/// for tests that compute the preflight on its own.
+#[cfg(test)]
 fn vm_preallocation_bytes(
     program: &CsilProgram,
     data: &MarketData,
@@ -5064,12 +5092,52 @@ fn vm_preallocation_bytes(
     )
 }
 
+/// The history ring of every user series slot, in cells: each slot's ring is
+/// sized from its own deepest read ([`vm_layout::slot_rings`]), never larger
+/// than `history_ring`, the program ring. The memory preflight charges these
+/// rings and `Vm::new_owned` allocates them, from one plan.
+fn planned_slot_rings(
+    program: &CsilProgram,
+    ta_values: &HashMap<TaInputTarget, i64>,
+    history_ring: usize,
+) -> Vec<usize> {
+    vm_layout::slot_rings(
+        &pinewasm_csil::slot_history_depths_with_ta_inputs(program, ta_values),
+        history_ring,
+    )
+}
+
+#[cfg(test)]
 fn vm_preallocation_bytes_with_ta(
     program: &CsilProgram,
     data: &MarketData,
     options: &RunOptions,
     bars: usize,
     history_ring: usize,
+    ta_bytes: usize,
+    ta_values: &HashMap<TaInputTarget, i64>,
+) -> Option<usize> {
+    vm_preallocation_bytes_for_rings(
+        program,
+        data,
+        options,
+        bars,
+        &planned_slot_rings(program, ta_values, history_ring),
+        ta_bytes,
+        ta_values,
+    )
+}
+
+/// The preflight for a given slot-ring plan. `slot_rings` must be
+/// [`planned_slot_rings`] for the same program, TA values and program ring;
+/// `Vm::new_owned` computes that plan once and passes it both here and to the
+/// allocator, so the ring charge is the allocated ring cells.
+fn vm_preallocation_bytes_for_rings(
+    program: &CsilProgram,
+    data: &MarketData,
+    options: &RunOptions,
+    bars: usize,
+    slot_rings: &[usize],
     ta_bytes: usize,
     ta_values: &HashMap<TaInputTarget, i64>,
 ) -> Option<usize> {
@@ -5149,13 +5217,14 @@ fn vm_preallocation_bytes_with_ta(
     )?;
 
     // History rings, per-slot GC depths, written flags, and the bounded stack.
+    // Each slot is charged the ring `Vm::new_owned` allocates for it, from the
+    // same plan, so the charge is exactly the allocated ring cells.
     let slots = program.series_slots.len();
+    let ring_cells = slot_rings
+        .iter()
+        .try_fold(0usize, |sum, ring| sum.checked_add(*ring))?;
     add_product(&mut bytes, slots, size_of::<Vec<Value>>())?;
-    add_product(
-        &mut bytes,
-        slots.checked_mul(history_ring)?,
-        size_of::<Value>(),
-    )?;
+    add_product(&mut bytes, ring_cells, size_of::<Value>())?;
     add_product(&mut bytes, slots, size_of::<u32>())?;
     add_product(&mut bytes, slots, size_of::<bool>())?;
     // Dynamic EMA call sites are indexed by series slot. Realtime rollback
@@ -5547,27 +5616,34 @@ impl Vm {
                     "history-ring size arithmetic overflowed",
                 )
             })?;
-        let planned_bytes = if ta_values.is_empty() {
-            vm_preallocation_bytes(program, data, options, bars, history_ring)
+        // Each slot's ring covers that slot's own deepest read, by the same
+        // classifier as the program-wide ring (`history_binding_walk::observer`
+        // in `pinewasm_csil`), so the two cannot disagree about which
+        // instruction reads how far back. The plan is one cell count per slot;
+        // the preflight below charges it and `alloc_layout` allocates it only
+        // after admission.
+        let slot_rings = planned_slot_rings(program, &ta_values, history_ring);
+        let ta_bytes = if ta_values.is_empty() {
+            ta::TaStates::allocation_bytes(&program.ta_states)
         } else {
-            let ta_bytes = ta::TaStates::allocation_bytes_with_params(
+            ta::TaStates::allocation_bytes_with_params(
                 &program.ta_states,
                 |state, param, default| {
                     ta_params::state_param_value(&ta_values, state, param, default)
                 },
-            );
-            ta_bytes.and_then(|bytes| {
-                vm_preallocation_bytes_with_ta(
-                    program,
-                    data,
-                    options,
-                    bars,
-                    history_ring,
-                    bytes,
-                    &ta_values,
-                )
-            })
+            )
         };
+        let planned_bytes = ta_bytes.and_then(|ta_bytes| {
+            vm_preallocation_bytes_for_rings(
+                program,
+                data,
+                options,
+                bars,
+                &slot_rings,
+                ta_bytes,
+                &ta_values,
+            )
+        });
         let invalid_ta_calls = resolver.invalid_calls();
         let state_bytes = planned_bytes
             .and_then(|bytes| {
@@ -5610,7 +5686,7 @@ impl Vm {
             .as_ref()
             .map(|base| options.strategy.applied_to(base));
         let layout = vm_layout::alloc_layout(
-            program.series_slots.len(),
+            &slot_rings,
             history_ring,
             program.plots.len(),
             bars,
@@ -5784,13 +5860,9 @@ impl Vm {
             // plenty of cells go unwritten on any given bar. `pinewasm_aot`
             // emits exactly this preamble for the same reason.
             for (slot, def) in program.series_slots.iter().enumerate() {
-                vm_history_step::history_cell_current(
-                    &mut self.user_slots[slot],
-                    def.persistent,
-                    bar,
-                    self.slot_mask,
-                    Value::Na,
-                );
+                let row = &mut self.user_slots[slot];
+                let mask = vm_layout::ring_mask(row.len());
+                vm_history_step::history_cell_current(row, def.persistent, bar, mask, Value::Na);
             }
             // Collect here and nowhere else: the preamble has just dropped the
             // last reference to every bar-local collection the previous bar
@@ -5865,7 +5937,7 @@ impl Vm {
                 visible_bars.checked_sub(1).and_then(|bar| {
                     self.user_slots
                         .get(slot as usize)
-                        .and_then(|slot| slot.get(bar & self.slot_mask))
+                        .and_then(|ring| ring.get(vm_layout::ring_cell(bar, ring.len())))
                 })
             },
             |input| {
@@ -7167,13 +7239,19 @@ impl Vm {
     /// Request timeframes are run-constant: positive seconds are literals,
     /// zero means the chart period, and `-(input_id + 1)` names a string input.
     /// Resolve the latter on each run so host overrides affect resampling.
+    ///
+    /// The returned flag is `true` for a chart-relative request: operand 0
+    /// (`""` or `timeframe.period` written in the call), or an input or input
+    /// expression whose selected timeframe is exactly `""`. Such a request
+    /// reads the chart's own bars, one bucket per bar, instead of grouping
+    /// on the chart period's grid. A blank `" "` is not chart-relative.
     fn resolve_security_timeframe(
         &self,
         htf_seconds: i64,
         timeframe_expr: Option<&str>,
         calendar_months: Option<u32>,
         pc: usize,
-    ) -> Result<(i64, resample::CalendarAlignment), RuntimeError> {
+    ) -> Result<(i64, resample::CalendarAlignment, bool), RuntimeError> {
         if timeframe_expr.is_none() && htf_seconds > 0 {
             return Ok((
                 htf_seconds,
@@ -7181,6 +7259,7 @@ impl Vm {
                     resample::CalendarAlignment::Fixed,
                     resample::CalendarAlignment::Months,
                 ),
+                false,
             ));
         }
         let selected_expression = if let Some(encoded) = timeframe_expr {
@@ -7230,14 +7309,10 @@ impl Vm {
         } else {
             None
         };
-        let timeframe = if let Some(ref selected) = selected_expression {
-            if selected.is_empty() {
-                self.data.timeframe.as_str()
-            } else {
-                selected.as_str()
-            }
+        let selected = if let Some(ref selected) = selected_expression {
+            selected.as_str()
         } else if htf_seconds == 0 {
-            self.data.timeframe.as_str()
+            ""
         } else {
             let input = u32::try_from(-i128::from(htf_seconds) - 1).map_err(|_| {
                 self.fail(
@@ -7246,13 +7321,19 @@ impl Vm {
                     pc,
                 )
             })?;
-            self.security_input_timeframe(input).ok_or_else(|| {
+            self.security_input_selection(input).ok_or_else(|| {
                 self.fail(
                     RuntimeErrorKind::InvalidProgram,
                     format!("request.security timeframe input {input} is unavailable"),
                     pc,
                 )
             })?
+        };
+        let chart_relative = selected.is_empty();
+        let timeframe = if chart_relative {
+            self.data.timeframe.as_str()
+        } else {
+            selected
         };
         let seconds = timeframe_in_seconds(timeframe);
         const MAX_TF_SECONDS: i64 = 100 * 366 * 86_400;
@@ -7263,7 +7344,7 @@ impl Vm {
                 pc,
             ));
         }
-        Ok((seconds, chart_calendar_alignment(timeframe)))
+        Ok((seconds, chart_calendar_alignment(timeframe), chart_relative))
     }
 
     /// Stop the run when the feed's bars cannot be grouped into `seconds`
@@ -7287,21 +7368,27 @@ impl Vm {
     }
 
     fn security_input_timeframe(&self, input: u32) -> Option<&str> {
+        let selected = self.security_input_selection(input)?;
+        Some(if selected.is_empty() {
+            self.data.timeframe.as_str()
+        } else {
+            selected
+        })
+    }
+
+    /// The timeframe string input `input` selects this run (the host's value,
+    /// else the declared default), as written: `""` stays empty.
+    fn security_input_selection(&self, input: u32) -> Option<&str> {
         let decl = self.program.inputs.get(input as usize)?;
         if decl.kind != InputKind::String {
             return None;
         }
-        let selected = match self.options.inputs.get(&input) {
+        Some(match self.options.inputs.get(&input) {
             Some(InputValue::String(value)) => value.as_str(),
             _ => match &decl.defval {
                 InputValue::String(value) => value.as_str(),
                 _ => return None,
             },
-        };
-        Some(if selected.is_empty() {
-            self.data.timeframe.as_str()
-        } else {
-            selected
         })
     }
 
@@ -7311,8 +7398,10 @@ impl Vm {
     /// `source` is evaluated over each HTF bar, then mapped back per chart bar
     /// honoring `gaps_on`/`lookahead_on` (see
     /// [`resample::Resampled::map_to_chart_bars`]). The whole back-mapped
-    /// series is memoized per `(source, htf_seconds, gaps_on, lookahead_on)`
-    /// site on first use, so the resample runs once per run, not once per bar.
+    /// series is memoized per `(source, htf_seconds, calendar, chart_relative,
+    /// gaps_on, lookahead_on)` site on first use, so the resample runs once
+    /// per run, not once per bar. A chart-relative request reads the chart's
+    /// own bars ([`resample::resample_chart_bars`]).
     /// A gap / not-yet-available bucket, or a non-finite aggregate, reads `na`.
     // The arguments intentionally mirror the validated ReadSecurity opcode.
     #[allow(clippy::too_many_arguments)]
@@ -7322,6 +7411,7 @@ impl Vm {
         source: BuiltinSeries,
         htf_seconds: i64,
         calendar: resample::CalendarAlignment,
+        chart_relative: bool,
         gaps_on: bool,
         lookahead_on: bool,
         pc: usize,
@@ -7330,9 +7420,18 @@ impl Vm {
         if let Some(selector) = selector {
             return Ok(self.read_request(selector));
         }
-        let key = (source, htf_seconds, calendar, gaps_on, lookahead_on);
+        let key = (
+            source,
+            htf_seconds,
+            calendar,
+            chart_relative,
+            gaps_on,
+            lookahead_on,
+        );
         if !self.security_memo.contains_key(&key) {
-            self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
+            if !chart_relative {
+                self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
+            }
             self.charge_extra_work(budget, self.bars as u64, pc)?;
             self.charge_extra_work(
                 budget,
@@ -7349,6 +7448,7 @@ impl Vm {
                 source,
                 htf_seconds,
                 calendar,
+                chart_relative,
                 gaps_on,
                 lookahead_on,
             );
@@ -7376,6 +7476,7 @@ impl Vm {
         expr: &HtfExpr,
         htf_seconds: i64,
         calendar: resample::CalendarAlignment,
+        chart_relative: bool,
         gaps_on: bool,
         lookahead_on: bool,
         pc: usize,
@@ -7387,11 +7488,14 @@ impl Vm {
             std::ptr::from_ref::<HtfExpr>(expr) as usize,
             htf_seconds,
             calendar,
+            chart_relative,
             gaps_on,
             lookahead_on,
         );
         if !self.security_expr_memo.contains_key(&key) {
-            self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
+            if !chart_relative {
+                self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
+            }
             self.charge_extra_work(
                 budget,
                 (self.data.request_time_close.len() as u64).saturating_mul(32),
@@ -7444,6 +7548,7 @@ impl Vm {
                 &resolved,
                 htf_seconds,
                 calendar,
+                chart_relative,
                 gaps_on,
                 lookahead_on,
                 self.realtime_active.then_some(self.bar),
@@ -7864,16 +7969,19 @@ impl Vm {
     /// per-bucket values are computed once — carrying the secondary context's
     /// own `ta.*` state across HTF bars — then indexed back through
     /// [`resample::Resampled::map_to_chart_bars`].
+    // The arguments mirror the resolved ReadSecurityExpr operands.
+    #[allow(clippy::too_many_arguments)]
     fn compute_security_expr_series(
         data: &MarketData,
         expr: &HtfExpr,
         htf_seconds: i64,
         calendar: resample::CalendarAlignment,
+        chart_relative: bool,
         gaps_on: bool,
         lookahead_on: bool,
         realtime_chart_bar: Option<usize>,
     ) -> Vec<Option<f64>> {
-        let r = resample::resample_aligned_security(data, htf_seconds, calendar);
+        let r = Self::security_buckets(data, htf_seconds, calendar, chart_relative);
         let realtime_bucket = realtime_chart_bar
             .and_then(|chart_bar| r.bucket_of.get(chart_bar).copied())
             .and_then(|bucket| u32::try_from(bucket).ok());
@@ -9014,6 +9122,23 @@ impl Vm {
         Ok(Value::Na)
     }
 
+    /// The buckets a request reads. A chart-relative request reads the
+    /// chart's own bars, one bucket per bar, on every chart timeframe and
+    /// without a host's `requestBars` or `requestTimeClose` lane, as the
+    /// standalone module does. Any other request groups on its timeframe.
+    fn security_buckets(
+        data: &MarketData,
+        htf_seconds: i64,
+        calendar: resample::CalendarAlignment,
+        chart_relative: bool,
+    ) -> resample::Resampled {
+        if chart_relative {
+            resample::resample_chart_bars(data)
+        } else {
+            resample::resample_aligned_security(data, htf_seconds, calendar)
+        }
+    }
+
     /// Resample `data` to `htf_seconds` and back-map builtin `source` per chart
     /// bar under `gaps_on`/`lookahead_on`. Pure over the feed (no `self`
     /// state), so it is deterministic and cacheable.
@@ -9022,10 +9147,11 @@ impl Vm {
         source: BuiltinSeries,
         htf_seconds: i64,
         calendar: resample::CalendarAlignment,
+        chart_relative: bool,
         gaps_on: bool,
         lookahead_on: bool,
     ) -> Vec<Option<f64>> {
-        let r = resample::resample_aligned_security(data, htf_seconds, calendar);
+        let r = Self::security_buckets(data, htf_seconds, calendar, chart_relative);
         let gaps = if gaps_on {
             resample::Gaps::On
         } else {
@@ -9552,7 +9678,7 @@ impl Vm {
         for (slot, history) in self.user_slots.iter().enumerate() {
             let depth = (self.gc_history_depths[slot] as usize).min(self.bar);
             for offset in 0..=depth {
-                let index = (self.bar - offset) & self.slot_mask;
+                let index = vm_layout::ring_cell(self.bar - offset, history.len());
                 vm_gc_roots::push_value_root(&mut roots, &history[index]);
             }
         }
@@ -14164,7 +14290,7 @@ impl Vm {
                 pc,
             ));
         }
-        let source = match &history[self.bar & self.slot_mask] {
+        let source = match &history[vm_layout::ring_cell(self.bar, history.len())] {
             Value::Float(value) => Some(*value),
             Value::Int(value) => Some(*value as f64),
             Value::Na => None,
@@ -14209,12 +14335,14 @@ impl Vm {
             )
         })?;
         let len = length as usize;
-        let value = if self.bar + 1 < len || history[self.bar & self.slot_mask].is_na() {
+        let value = if self.bar + 1 < len
+            || history[vm_layout::ring_cell(self.bar, history.len())].is_na()
+        {
             Value::Na
         } else {
             let mut best = None;
             for offset in (0..len).rev() {
-                let cell = &history[(self.bar - offset) & self.slot_mask];
+                let cell = &history[vm_layout::ring_cell(self.bar - offset, history.len())];
                 let value = match cell {
                     Value::Float(value) => *value,
                     Value::Int(value) => *value as f64,
@@ -14267,8 +14395,10 @@ impl Vm {
                 pc,
             )
         })?;
-        // The cell conversion of `exec_window_statistic_dynamic`.
-        let source = match &history[self.bar & self.slot_mask] {
+        // The cell conversion of `exec_window_statistic_dynamic`. The slot's
+        // ring may be the two-cell minimum (this instruction reads no
+        // history), so reduce the cell by that ring, not the program's.
+        let source = match &history[vm_layout::ring_cell(self.bar, history.len())] {
             Value::Float(value) => *value,
             Value::Int(value) => *value as f64,
             Value::Na | Value::DisplacedTable(_) => f64::NAN,
@@ -14318,7 +14448,7 @@ impl Vm {
             let mut offset = length;
             while offset > 0 {
                 offset -= 1;
-                let cell = &history[(self.bar - offset) & self.slot_mask];
+                let cell = &history[vm_layout::ring_cell(self.bar - offset, history.len())];
                 let value = match cell {
                     Value::Float(value) => *value,
                     Value::Int(value) => *value as f64,
@@ -14339,11 +14469,15 @@ impl Vm {
             }
             match func {
                 TaFunc::Median | TaFunc::MedianInt => {
-                    scratch.sort_by(f64::total_cmp);
+                    // Select the middle rank(s) instead of sorting the
+                    // window: `select_pair_total` leaves at each index the
+                    // cell `sort_by(f64::total_cmp)` would, bit for bit.
                     let mid = scratch.len() / 2;
                     let result = if scratch.len() % 2 == 1 {
+                        pinewasm_ta::select_pair_total(&mut scratch, mid, mid);
                         scratch[mid]
                     } else {
+                        pinewasm_ta::select_pair_total(&mut scratch, mid - 1, mid);
                         f64::midpoint(scratch[mid - 1], scratch[mid])
                     };
                     ta::decode(func, result)
@@ -15672,7 +15806,8 @@ impl Vm {
             if def.varip {
                 slot_cells.push(Value::Na);
             } else {
-                slot_cells.push(self.user_slots[slot][bar & self.slot_mask].clone());
+                let ring = &self.user_slots[slot];
+                slot_cells.push(ring[bar & vm_layout::ring_mask(ring.len())].clone());
             }
         }
         let base = vm_rollback::Snapshot {
@@ -15723,7 +15858,9 @@ impl Vm {
             if def.varip {
                 continue;
             }
-            self.user_slots[slot][bar & self.slot_mask] = cells.slots.cells[slot].clone();
+            let ring = &mut self.user_slots[slot];
+            let cell = bar & vm_layout::ring_mask(ring.len());
+            ring[cell] = cells.slots.cells[slot].clone();
             self.written[slot] = cells.slots.written[slot];
         }
         for (plot, cell) in cells.plot_cells.iter().enumerate() {
@@ -16039,15 +16176,16 @@ impl Vm {
                     // *re-run*, which would clobber its established session value.
                     // Only carry a varip slot forward on a genuine append, where
                     // its fresh cell is `na`.
-                    let cur = bar & self.slot_mask;
-                    let prev = bar.wrapping_sub(1) & self.slot_mask;
                     if opening_new_bar {
                         // A genuinely fresh bar, so its ring cell still holds
                         // bar - ring and must be cleared or carried, exactly
                         // like a historical bar.
                         for (slot, def) in self.program.series_slots.iter().enumerate() {
-                            self.user_slots[slot][cur] = if def.persistent && bar > 0 {
-                                self.user_slots[slot][prev].clone()
+                            let row = &mut self.user_slots[slot];
+                            let mask = vm_layout::ring_mask(row.len());
+                            let (cur, prev) = (bar & mask, bar.wrapping_sub(1) & mask);
+                            row[cur] = if def.persistent && bar > 0 {
+                                row[prev].clone()
                             } else {
                                 Value::Na
                             };
@@ -16067,7 +16205,10 @@ impl Vm {
                         // snapshot/restore owns. Carry forward, clear nothing.
                         for (slot, def) in self.program.series_slots.iter().enumerate() {
                             if def.persistent && !def.varip {
-                                self.user_slots[slot][cur] = self.user_slots[slot][prev].clone();
+                                let row = &mut self.user_slots[slot];
+                                let mask = vm_layout::ring_mask(row.len());
+                                let (cur, prev) = (bar & mask, bar.wrapping_sub(1) & mask);
+                                row[cur] = row[prev].clone();
                             }
                         }
                     }

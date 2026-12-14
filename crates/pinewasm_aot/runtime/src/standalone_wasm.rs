@@ -1869,8 +1869,8 @@ impl Exchange {
     /// offset to group on, or the status a reading site stops with.
     fn grouping(self, seconds: i64) -> Result<i64, SecurityError> {
         use pinewasm_tz::SessionShape as S;
-        // No longer than the chart's: each bar is its own bucket, wherever
-        // buckets start or the clock reads.
+        // No longer than the chart's: never refused. A literal still groups on
+        // its grid; the chart's own period (`own_period`) never reaches here.
         if seconds <= self.chart_seconds {
             return Ok(self.offset.map_or(0, i64::from));
         }

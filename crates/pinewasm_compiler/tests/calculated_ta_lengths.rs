@@ -933,6 +933,27 @@ fn a_float_input_in_int_arithmetic_is_not_frozen() {
     assert!(codes(&rejected).contains(&"E0219".to_string()));
 }
 
+#[test]
+fn a_macd_request_restores_chart_length_checks_for_the_next_call() {
+    let source = r#"//@version=6
+indicator("request then chart")
+n = input.int(0, minval=0)
+[m, s, h] = request.security(syminfo.tickerid, "D", ta.macd(close, 3, 10, 5))
+plot(h)
+plot(n > 0 ? ta.wma(close, n) : close)
+"#;
+    let skipped = plots(&run(source, &[]));
+    assert!(has_values(&skipped[0]));
+    let selected = plots(&run(source, &[(0, 3)]));
+    assert_eq!(selected[0], skipped[0]);
+    let reference = plots(&run(
+        &script("", "plot(close)\nplot(ta.wma(close, 3))"),
+        &[],
+    ));
+    assert_eq!(skipped[1], reference[0]);
+    assert_eq!(selected[1], reference[1]);
+}
+
 /// Both extrema follow a normalized length even through an alias. The
 /// previous-bar read must retain its warm-up NA and the selected window.
 #[test]

@@ -675,6 +675,7 @@ fn old_infer_collection_elems(
                                     any_heap,
                                     flow_ok: false,
                                 },
+                                gate_violations: None,
                                 gc_cells: GcCells::default(),
                             };
                         }
@@ -721,6 +722,7 @@ fn old_infer_collection_elems(
         site_any,
         host_types,
         gate: HeapGate { any_heap, flow_ok },
+        gate_violations: None,
         gc_cells: GcCells::default(),
     }
 }
@@ -1066,6 +1068,7 @@ fn elem_round_stable_round_can_change_state() {
         host_types: BTreeSet::new(),
         from_lanes: &BTreeMap::new(),
         flow_ok: true,
+        violations: Some(BTreeSet::new()),
         native_into_host: false,
     };
     assert!(state.field_elems.is_empty());
