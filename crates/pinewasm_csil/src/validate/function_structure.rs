@@ -319,6 +319,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                     | pinewasm_hir::CollectionFunc::InternalDistanceScanEligible
             ) && program.header.runtime_abi_version != crate::INDEXED_SCAN_ABI_VERSION
                 && program.header.runtime_abi_version != crate::TA_INPUT_FORMULA_ABI_VERSION
+                && program.header.runtime_abi_version != crate::TA_LENGTH_CALL_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }

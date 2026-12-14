@@ -635,6 +635,7 @@ field TaFormulaOp::Input.0
 field TaInputBinding::input
 field TaInputBinding::negated
 field TaInputBinding::target
+field TaInputBinding::validate_on_call
 field TaInputFormula::ops
 field TaInputFormula::target
 field TaInputTarget::Change.slot
@@ -748,6 +749,7 @@ method Program::resolve_ta_binding
 method Program::resolve_ta_input
 method Program::set_ta_inputs
 method Program::ta_binding_inputs
+method Program::ta_call_input_placeholder
 method Program::ta_input_bounds
 method Program::ta_input_formula
 method Program::to_json

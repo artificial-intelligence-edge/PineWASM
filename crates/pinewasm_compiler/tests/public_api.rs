@@ -62,6 +62,7 @@ fn program_ta_binding_types_are_available_through_the_facade() {
     let binding = TaInputBinding {
         input: 3,
         negated: false,
+        validate_on_call: false,
         target: TaInputTarget::State { state: 4, param: 1 },
     };
     assert_eq!(binding.input, 3);

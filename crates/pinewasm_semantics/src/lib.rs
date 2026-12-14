@@ -300,6 +300,8 @@ struct Analyzer<'r> {
     /// another symbol is lowered. A host series for another symbol is
     /// selected by a fixed key, so calculated TA lengths keep their defaults.
     request_external_lowering: std::cell::Cell<bool>,
+    /// TA inside a secondary expression retains the request ABI's eager bindings.
+    in_request_expression: bool,
     /// Arguments that already carry a `W0010`. An inlined helper is analyzed
     /// once per call, and each call would repeat the same warning.
     input_default_warnings: HashSet<(Span, String)>,
@@ -967,6 +969,7 @@ impl<'r> Analyzer<'r> {
             input_formula_ema_lengths: HashMap::new(),
             request_default_lengths: std::cell::RefCell::new(Vec::new()),
             request_external_lowering: std::cell::Cell::new(false),
+            in_request_expression: false,
             input_default_warnings: HashSet::new(),
             held_input_display_bits: HashMap::new(),
             default_display_masks: HashMap::new(),

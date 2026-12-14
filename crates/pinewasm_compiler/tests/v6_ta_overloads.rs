@@ -1,7 +1,7 @@
 //! Targeted overload coverage for TA windows that take series
 //! integer lengths and type-preserving integer results.
 use pinewasm_compiler::{
-    compile, compile_and_run, CompileOptions, InputValue, MarketData, RunOptions,
+    compile, compile_and_run, CompileOptions, InputValue, MarketData, RunOptions, RuntimeErrorKind,
 };
 use std::collections::HashMap;
 
@@ -418,8 +418,8 @@ fn wma_selected_input_lengths_keep_the_fixed_route_and_binding() {
             "{body}"
         );
     }
-    // A known out-of-range value stays a compile-time rejection.
-    let result = csil_compile("plot(ta.wma(close, -input.int(3)))");
+    // A literal out-of-range length stays a compile-time rejection.
+    let result = csil_compile("plot(ta.wma(close, -3))");
     assert!(!result.success);
     assert_eq!(diagnostic_codes(&result), ["E0219"]);
     assert!(
@@ -429,6 +429,30 @@ fn wma_selected_input_lengths_keep_the_fixed_route_and_binding() {
         "{:?}",
         result.diagnostics
     );
+
+    for (length, input) in [("input.int(3)", -3), ("-input.int(-3)", 3)] {
+        let source =
+            format!("//@version=6\nindicator(\"WMA bounds\")\nplot(ta.wma(close, {length}))\n");
+        let result = compile_and_run(
+            &source,
+            &wma_market(&WMA_CLOSE[..3]),
+            CompileOptions::default(),
+            &RunOptions {
+                inputs: HashMap::from([(0, InputValue::Int(input))]),
+                ..RunOptions::default()
+            },
+        );
+        let compiled = result.compile.as_ref().expect("compiled");
+        assert!(compiled.success, "{length}: {:?}", compiled.diagnostics);
+        let [error] = result.runtime_errors.as_slice() else {
+            panic!(
+                "{length}: expected one TA length error: {:?}",
+                result.runtime_errors
+            );
+        };
+        assert_eq!(error.kind, RuntimeErrorKind::InvalidTaLength, "{length}");
+        assert_eq!(error.bar_index, Some(0), "{length}");
+    }
 }
 
 /// A run-time length that always equals 3 gives the bits of `ta.wma(x, 3)`.

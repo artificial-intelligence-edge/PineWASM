@@ -812,6 +812,139 @@ fn a_strategy_with_computed_ema_lengths_follows_the_selected_inputs() {
     );
 }
 
+// Expected moving averages and extrema use the synthetic windows ending on bar 4.
+// An order on that bar fills on bar 5 and exposes the result through the same
+// standalone strategy interface that an optimizer trial consumes.
+fn length_probe_bars() -> Vec<Bar> {
+    [
+        (11.0, 12.0, 2.0),
+        (15.0, 22.0, 14.0),
+        (10.0, 18.0, 5.0),
+        (7.0, 9.0, 6.0),
+        (13.0, 14.0, 12.0),
+        (11.0, 12.0, 10.0),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (close, high, low))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open: close,
+        high,
+        low,
+        close,
+        volume: 100.0,
+    })
+    .collect()
+}
+
+fn evaluate_length_probe(
+    module: &mut StandaloneWasm,
+    bars: &[Bar],
+    params: serde_json::Value,
+) -> Result<Vec<Signal>, String> {
+    let mut req: serde_json::Value = serde_json::from_str(&wire(bars)).unwrap();
+    req["params"] = params;
+    let out = module.evaluate(&req.to_string())?;
+    Ok(posture_signals(&out, bars, bars.len()))
+}
+
+#[test]
+fn strategy_length_guard_skips_zero_and_unguarded_wma_errors() {
+    let source = concat!(
+        "strategy('Guarded WMA')\n",
+        "len = input.int(0, 'Length', minval=0)\n",
+        "expected = input.float(13, 'Expected')\n",
+        "v = len >= 2 ? ta.wma(close, len) : close\n",
+        "if bar_index == 4 and v == expected\n",
+        "    strategy.entry('L', strategy.long)\n",
+    );
+    let bars = length_probe_bars();
+    let entry = vec![(bars[5].time, 1, bars[5].close)];
+    let mut guarded = StandaloneWasm::new(&compile_strategy_sliced(source));
+    for (length, value) in [(0, 13.0), (2, 11.0), (3, 10.5), (4, 10.8), (0, 13.0)] {
+        let params = serde_json::json!({"length": length, "expected": value});
+        assert_eq!(
+            evaluate_length_probe(&mut guarded, &bars, params).unwrap(),
+            entry
+        );
+    }
+
+    let mismatch = serde_json::json!({"length": 3, "expected": 13});
+    assert!(evaluate_length_probe(&mut guarded, &bars, mismatch)
+        .unwrap()
+        .is_empty());
+
+    let unguarded = source.replace(
+        "len >= 2 ? ta.wma(close, len) : close",
+        "ta.wma(close, len)",
+    );
+    let mut unguarded = StandaloneWasm::new(&compile_strategy_sliced(&unguarded));
+    let err = evaluate_length_probe(&mut unguarded, &bars, serde_json::json!({})).unwrap_err();
+    assert_eq!(err, "Indicator failure: TA input length out of range");
+    let valid = serde_json::json!({"length": 3, "expected": 10.5});
+    assert_eq!(
+        evaluate_length_probe(&mut unguarded, &bars, valid).unwrap(),
+        entry
+    );
+}
+
+#[test]
+fn strategy_length_guard_applies_to_ema_rma_and_hma() {
+    let bars = length_probe_bars();
+    let entry = vec![(bars[5].time, 1, bars[5].close)];
+    for (func, length, value) in [("ema", 3, 11.25), ("rma", 3, 101.0 / 9.0), ("hma", 2, 15.0)] {
+        let source = format!(
+            "strategy('Guarded average')\n\
+             len = input.int(0, 'Length', minval=0)\n\
+             expected = input.float(13, 'Expected')\n\
+             v = len >= 2 ? ta.{func}(close, len) : close\n\
+             if bar_index == 4 and math.abs(v - expected) < 0.00000001\n    strategy.entry('L', strategy.long)\n"
+        );
+        let mut module = StandaloneWasm::new(&compile_strategy_sliced(&source));
+        for (len, expected) in [(0, 13.0), (length, value), (0, 13.0)] {
+            let params = serde_json::json!({"length": len, "expected": expected});
+            assert_eq!(
+                evaluate_length_probe(&mut module, &bars, params).unwrap(),
+                entry,
+                "{func}({len})"
+            );
+        }
+    }
+}
+
+#[test]
+fn strategy_length_wrapped_extrema_follow_the_trial_inputs() {
+    let source = concat!(
+        "strategy('Wrapped extrema')\n",
+        "len = input.int(0, 'Length', minval=0)\n",
+        "expectedLow = input.float(6, 'Expected low')\n",
+        "expectedHigh = input.float(14, 'Expected high')\n",
+        "clamped = math.max(nz(len, 0), 1)\n",
+        "priorLow = ta.lowest(low, clamped)[1]\n",
+        "currentHigh = ta.highest(high, math.min(clamped, 3))\n",
+        "if bar_index == 4 and priorLow == expectedLow and currentHigh == expectedHigh\n",
+        "    strategy.entry('L', strategy.long)\n",
+    );
+    let bars = length_probe_bars();
+    let mut module = StandaloneWasm::new(&compile_strategy_sliced(source));
+    for (length, low, high) in [(0, 6, 14), (2, 5, 14), (3, 5, 18), (4, 2, 18), (0, 6, 14)] {
+        let params =
+            serde_json::json!({"length": length, "expected_low": low, "expected_high": high});
+        let signals = evaluate_length_probe(&mut module, &bars, params).unwrap();
+        assert_eq!(
+            signals,
+            [(bars[5].time, 1, bars[5].close)],
+            "length {length}"
+        );
+    }
+    for (low, high) in [(6, 18), (5, 14)] {
+        let mismatch = serde_json::json!({"length": 3, "expected_low": low, "expected_high": high});
+        assert!(evaluate_length_probe(&mut module, &bars, mismatch)
+            .unwrap()
+            .is_empty());
+    }
+}
+
 /// Strategies that each trade on one decimal TA factor set by an `input.int`:
 /// a Supertrend factor, a Bollinger multiplier and a Keltner multiplier. The
 /// int parameter's cell holds the integer, so the module converts it to the

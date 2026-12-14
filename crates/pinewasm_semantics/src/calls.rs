@@ -1858,6 +1858,13 @@ impl<'r> Analyzer<'r> {
             // strengthens the argument's qualifier. Host-valued literals are
             // not source-closed even when their binding has no input leaves.
             let source_closed_active_origin = self.source_closed_active_expr_is_proven(&value);
+            // Keep the caller's direct integer input even when a series
+            // parameter strengthens its qualifier. This also covers an
+            // inline input.int(...) with no caller-side name.
+            let arg_ta_input = arg_ta_input.or_else(|| {
+                self.selected_ta_int_input(&value)
+                    .map(|input| (input, false))
+            });
             // An explicit value-type qualifier is both an argument ceiling
             // and the parameter's qualifier inside the function. Inheriting
             // a const argument for a `series` parameter would incorrectly
@@ -1998,10 +2005,7 @@ impl<'r> Analyzer<'r> {
             if matches!(value.ty, Type::Bool | Type::Int | Type::Float) {
                 self.htf_expr_origins.insert(temp_id, value.clone());
             }
-            if let Some(origin) = arg_ta_input.or_else(|| {
-                self.selected_ta_int_input(&value)
-                    .map(|input| (input, false))
-            }) {
+            if let Some(origin) = arg_ta_input {
                 self.ta_int_inputs.insert(temp_id, origin);
             }
             if let Some(series) = current_feed_symbol {

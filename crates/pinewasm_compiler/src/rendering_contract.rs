@@ -687,6 +687,7 @@ pub fn rendering_contract() -> serde_json::Value {
                     "CsilProgram",
                     json(["ta_input_bindings", "ta_input_formulas"]),
                 ),
+                ("TaInputBinding", json(["validate_on_call"])),
                 (
                     "VmProfile",
                     json(["combinedDispatchCount", "combinedDispatchByPc"]),
@@ -717,6 +718,10 @@ pub fn rendering_contract() -> serde_json::Value {
                 (
                     "taInputFormulas",
                     json(pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION),
+                ),
+                (
+                    "taLengthCalls",
+                    json(pinewasm_csil::TA_LENGTH_CALL_ABI_VERSION),
                 ),
             ]),
         ),
@@ -1261,7 +1266,9 @@ mod tests {
         );
         assert_eq!(
             fields("TaInputBinding"),
-            ["input", "negated", "target"].into_iter().collect()
+            ["input", "negated", "validate_on_call", "target"]
+                .into_iter()
+                .collect()
         );
         assert_eq!(
             fields("TaInputFormula"),
@@ -1273,6 +1280,7 @@ mod tests {
             serde_json::json!({
                 "CompileResult": ["timings"],
                 "CsilProgram": ["ta_input_bindings", "ta_input_formulas"],
+                "TaInputBinding": ["validate_on_call"],
                 "VmProfile": ["combinedDispatchCount", "combinedDispatchByPc"]
             })
         );
@@ -1291,7 +1299,8 @@ mod tests {
                 "default": pinewasm_csil::RUNTIME_ABI_VERSION,
                 "taInputBindings": pinewasm_csil::TA_INPUT_ABI_VERSION,
                 "distanceScans": pinewasm_csil::INDEXED_SCAN_ABI_VERSION,
-                "taInputFormulas": pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION
+                "taInputFormulas": pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION,
+                "taLengthCalls": pinewasm_csil::TA_LENGTH_CALL_ABI_VERSION
             })
         );
         assert_eq!(
@@ -1344,14 +1353,25 @@ mod tests {
         }
 
         let input_backed_ta = crate::compile(
-            "indicator(\"input-backed TA ABI\")\nlength = input.int(10)\nplot(ta.ema(close, length))",
+            "indicator(\"input-backed TA ABI\")\nlength = input.int(10)\nplot(ta.highest(close, length))",
             crate::CompileOptions::default(),
         );
         assert!(input_backed_ta.success, "{:?}", input_backed_ta.diagnostics);
         let input_backed_ta = serde_json::to_value(input_backed_ta).unwrap();
-        assert!(input_backed_ta["program"]["ta_input_bindings"]
-            .as_array()
-            .is_some_and(|bindings| !bindings.is_empty()));
+        let eager = &input_backed_ta["program"]["ta_input_bindings"][0];
+        assert!(eager.get("validate_on_call").is_none());
+        let eager: pinewasm_hir::TaInputBinding = serde_json::from_value(eager.clone()).unwrap();
+        assert!(!eager.validate_on_call);
+        let on_call = crate::compile(
+            "indicator(\"guarded TA ABI\")\nlength = input.int(0)\nplot(length >= 2 ? ta.wma(close, length) : close)",
+            crate::CompileOptions::default(),
+        );
+        assert!(on_call.success, "{:?}", on_call.diagnostics);
+        let on_call = serde_json::to_value(on_call).unwrap();
+        assert_eq!(
+            on_call["program"]["ta_input_bindings"][0]["validate_on_call"],
+            true
+        );
         assert_eq!(
             input_backed_ta["program"]["header"]["runtime_abi_version"],
             pinewasm_csil::TA_INPUT_ABI_VERSION

@@ -24,6 +24,35 @@ impl Resolve for ProgramInputs<'_> {
     fn resolve(&self, binding: &TaInputBinding) -> Option<i64> {
         self.program
             .resolve_ta_binding(binding, |input| self.inputs.get(&input).cloned())
+            .or_else(|| self.program.ta_call_input_placeholder(binding))
+    }
+}
+
+impl ProgramInputs<'_> {
+    /// Invalid selections still need a legal engine allocation. Retain
+    /// their state and binding separately so only an executed call fails.
+    pub(crate) fn invalid_calls(&self) -> Vec<(u32, TaInputBinding)> {
+        let mut invalid: Vec<_> = self
+            .program
+            .ta_input_bindings
+            .iter()
+            .filter_map(|binding| {
+                if !binding.validate_on_call
+                    || self
+                        .program
+                        .resolve_ta_input(binding, self.inputs.get(&binding.input))
+                        .is_some()
+                {
+                    return None;
+                }
+                match binding.target {
+                    TaInputTarget::State { state, .. } => Some((state, *binding)),
+                    _ => None,
+                }
+            })
+            .collect();
+        invalid.sort_unstable_by_key(|(state, _)| *state);
+        invalid
     }
 }
 
@@ -71,6 +100,7 @@ mod tests {
         TaInputBinding {
             input,
             negated: false,
+            validate_on_call: false,
             target,
         }
     }
@@ -91,6 +121,85 @@ mod tests {
 
     fn program() -> CsilProgram {
         compile("//@version=6\nindicator('Bindings')\nn=input.int(2)\nm=input.int(3)\nplot(ta.sma(close,n))\nplot(ta.change(close,m))\nplot(ta.ema(close,n))\n")
+    }
+
+    #[test]
+    fn direct_chart_ta_inputs_fail_only_when_the_call_runs() {
+        let close = vec![10.0, 12.0, 8.0, 11.0, 13.0, 9.0];
+        let data = crate::MarketData {
+            open: close.clone(),
+            high: close.clone(),
+            low: close.clone(),
+            volume: vec![1.0; close.len()],
+            close,
+            ..Default::default()
+        };
+        for (func, min) in [("ema", 1), ("rma", 1), ("wma", 1), ("hma", 2)] {
+            let source = |default, expr: &str| {
+                format!(
+                    "//@version=6\nindicator('conditional length')\nlen = input.int({default}, minval=0)\nplot({expr})\n"
+                )
+            };
+            let direct = format!("ta.{func}(close, len)");
+            let compare = compile(&source(0, &format!("len >= {min} ? {direct} : close")));
+            assert!(compare.ta_input_bindings[0].validate_on_call);
+            assert_eq!(compare.ta_states[0].params, [min]);
+            let skipped = crate::run(&compare, &data, &crate::RunOptions::default());
+            assert!(skipped.errors.is_empty(), "{func}: {:?}", skipped.errors);
+            assert_eq!(
+                skipped.plots[0].values,
+                data.close
+                    .iter()
+                    .copied()
+                    .map(crate::Value::Float)
+                    .collect::<Vec<_>>(),
+                "{func}"
+            );
+
+            let selected = crate::RunOptions {
+                inputs: HashMap::from([(0, InputValue::Int(3))]),
+                ..Default::default()
+            };
+            let actual = crate::run(&compare, &data, &selected);
+            let fixed = crate::run(
+                &compile(&source(0, &format!("ta.{func}(close, 3)"))),
+                &data,
+                &crate::RunOptions::default(),
+            );
+            assert!(actual.errors.is_empty(), "{func}: {:?}", actual.errors);
+            assert_eq!(actual.plots[0].values, fixed.plots[0].values, "{func}");
+
+            let unguarded = compile(&source(0, &direct));
+            let error = crate::run(&unguarded, &data, &crate::RunOptions::default())
+                .errors
+                .remove(0);
+            assert_eq!(error.kind, crate::RuntimeErrorKind::InvalidTaLength);
+            assert_eq!(error.bar_index, Some(0));
+
+            let late = compile(&source(0, &format!("bar_index >= 2 ? {direct} : close")));
+            let error = crate::run(&late, &data, &crate::RunOptions::default())
+                .errors
+                .remove(0);
+            assert_eq!(error.kind, crate::RuntimeErrorKind::InvalidTaLength);
+            assert_eq!(error.bar_index, Some(2));
+            assert!(error.span.is_some(), "{func}");
+
+            let positive_default = compile(&source(3, &format!("len >= {min} ? {direct} : close")));
+            let disabled = crate::RunOptions {
+                inputs: HashMap::from([(0, InputValue::Int(0))]),
+                ..Default::default()
+            };
+            let overridden = crate::run(&positive_default, &data, &disabled);
+            assert!(
+                overridden.errors.is_empty(),
+                "{func}: {:?}",
+                overridden.errors
+            );
+            assert_eq!(
+                overridden.plots[0].values, skipped.plots[0].values,
+                "{func}"
+            );
+        }
     }
 
     // Test-only sequential copy of the resolution/insertion loop, as the comparison baseline.

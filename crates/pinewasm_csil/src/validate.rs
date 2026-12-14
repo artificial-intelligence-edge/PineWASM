@@ -3757,71 +3757,9 @@ fn expected_binding_default(
             let (min, max) = program.ta_input_bounds(binding)?;
             (min <= value && value <= max).then_some(value)
         }
-        None => ta_binding_default(&program.ta_states, &program.inputs, binding),
+        None => ta_binding_default(&program.ta_states, &program.inputs, binding)
+            .or_else(|| program.ta_call_input_placeholder(binding)),
     }
-}
-
-/// Every [`pinewasm_hir::HtfExpr::TaFormula`] in the secondary-context trees,
-/// in code order.
-fn secondary_formulas(
-    program: &CsilProgram,
-) -> Vec<(
-    Option<pinewasm_hir::TaInputTarget>,
-    Vec<pinewasm_hir::TaFormulaOp>,
-)> {
-    use pinewasm_hir::HtfExpr;
-    type Formulas = Vec<(
-        Option<pinewasm_hir::TaInputTarget>,
-        Vec<pinewasm_hir::TaFormulaOp>,
-    )>;
-    fn collect(expr: &HtfExpr, out: &mut Formulas) {
-        match expr {
-            HtfExpr::TaFormula {
-                binding_target,
-                ops,
-                source,
-                ..
-            } => {
-                out.push((*binding_target, ops.clone()));
-                collect(source, out);
-            }
-            HtfExpr::TaInput { source, .. }
-            | HtfExpr::Ta { source, .. }
-            | HtfExpr::History { source, .. }
-            | HtfExpr::HistoryInput { source, .. }
-            | HtfExpr::HistoryRealtime { source, .. }
-            | HtfExpr::Neg(source)
-            | HtfExpr::BoolResult(source) => collect(source, out),
-            HtfExpr::Binary { lhs, rhs, .. } => {
-                collect(lhs, out);
-                collect(rhs, out);
-            }
-            HtfExpr::EnumSelect {
-                when_equal,
-                otherwise,
-                ..
-            } => {
-                collect(when_equal, out);
-                if let Some(otherwise) = otherwise {
-                    collect(otherwise, out);
-                }
-            }
-            HtfExpr::Const(_)
-            | HtfExpr::Source(_)
-            | HtfExpr::InputSource { .. }
-            | HtfExpr::BarstateIslast
-            | HtfExpr::BarstateIsRealtime => {}
-        }
-    }
-    let mut out = Vec::new();
-    for function in &program.functions {
-        for instr in &function.code {
-            if let CsilInstr::ReadSecurityExpr { expr, .. } = instr {
-                collect(expr, &mut out);
-            }
-        }
-    }
-    out
 }
 
 /// Every [`pinewasm_hir::HtfExpr::TaInput`] target in the secondary-context
@@ -3883,23 +3821,32 @@ fn collect_input_targets(program: &CsilProgram) -> Vec<pinewasm_hir::TaInputTarg
 /// rule, and appear at most once per target. Inline request formulas must
 /// equal their table row, a `TaInput` must not read only the first input of
 /// a formula target, a `State` formula target needs a user, and a program
-/// declares runtime ABI 3 exactly when it has a formula.
+/// declares the ABI required by its formulas and call-validated lengths.
 fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
     let bad = |errors: &mut Vec<ValidationError>, detail: String| {
         errors.push(ValidationError::Header(format!(
             "invalid TA input formula: {detail}"
         )));
     };
-    let inline = secondary_formulas(program);
-    let uses_formula = !program.ta_input_formulas.is_empty() || !inline.is_empty();
+    let inline = crate::ta_inputs::secondary_formulas(program);
     let abi = program.header.runtime_abi_version;
-    if uses_formula && abi != crate::TA_INPUT_FORMULA_ABI_VERSION {
-        bad(errors, "requires runtime ABI 3".into());
-    }
-    if !uses_formula && abi == crate::TA_INPUT_FORMULA_ABI_VERSION {
-        errors.push(ValidationError::Header(
-            "runtime ABI 3 requires a TA input formula".into(),
-        ));
+    match crate::ta_inputs::extended_ta_abi(program, &inline) {
+        Some(required) if abi != required => {
+            bad(errors, format!("requires runtime ABI {required}"));
+        }
+        None if abi == crate::TA_INPUT_FORMULA_ABI_VERSION => {
+            bad(
+                errors,
+                format!("runtime ABI {abi} requires a TA input formula"),
+            );
+        }
+        None if abi == crate::TA_LENGTH_CALL_ABI_VERSION => {
+            bad(
+                errors,
+                "runtime ABI 4 requires a call-validated length".into(),
+            );
+        }
+        _ => {}
     }
     let mut targets = std::collections::HashSet::new();
     for formula in &program.ta_input_formulas {
@@ -3917,7 +3864,9 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
             .filter(|binding| binding.target == formula.target);
         let binding = bindings.next();
         if bindings.next().is_some()
-            || !binding.is_some_and(|binding| Some(binding.input) == first && !binding.negated)
+            || !binding.is_some_and(|binding| {
+                Some(binding.input) == first && !binding.negated && !binding.validate_on_call
+            })
         {
             bad(
                 errors,
@@ -3998,6 +3947,19 @@ mod tests {
 type SecondaryMap = std::collections::HashMap<pinewasm_hir::TaInputTarget, (u32, u32, usize)>;
 type SlotsMap = std::collections::HashMap<pinewasm_hir::TaInputTarget, (usize, u32)>;
 type BindingTargets = std::collections::HashSet<pinewasm_hir::TaInputTarget>;
+
+fn invalid_call_binding(
+    program: &CsilProgram,
+    binding: &pinewasm_hir::TaInputBinding,
+    secondary: &SecondaryMap,
+) -> bool {
+    binding.validate_on_call
+        && (program.ta_call_input_placeholder(binding).is_none()
+            // A shared request may reuse the old eagerly valid default, but
+            // must never read the chart engine's initialization placeholder.
+            || (secondary.contains_key(&binding.target)
+                && program.resolve_ta_input(binding, None).is_none()))
+}
 
 struct BindingContext<'a> {
     program: &'a CsilProgram,
@@ -4154,6 +4116,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::TA_INPUT_ABI_VERSION,
             crate::INDEXED_SCAN_ABI_VERSION,
             crate::TA_INPUT_FORMULA_ABI_VERSION,
+            crate::TA_LENGTH_CALL_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
         {
@@ -4161,6 +4124,12 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
         }
         if !targets.insert(binding.target) {
             bad(errors, "duplicate target");
+        }
+        if invalid_call_binding(program, binding, secondary) {
+            bad(
+                errors,
+                "call-time validation requires an eligible chart length",
+            );
         }
         let float_rule = matches!(
             program.ta_input_rule(binding),
@@ -4348,6 +4317,7 @@ fn ta_input_bindings_slice_check(program: &CsilProgram, errors: &mut Vec<Validat
             crate::TA_INPUT_ABI_VERSION,
             crate::INDEXED_SCAN_ABI_VERSION,
             crate::TA_INPUT_FORMULA_ABI_VERSION,
+            crate::TA_LENGTH_CALL_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
         {
@@ -4355,6 +4325,12 @@ fn ta_input_bindings_slice_check(program: &CsilProgram, errors: &mut Vec<Validat
         }
         if !targets.insert(binding.target) {
             bad(errors, "duplicate target");
+        }
+        if invalid_call_binding(program, binding, &secondary) {
+            bad(
+                errors,
+                "call-time validation requires an eligible chart length",
+            );
         }
         let float_rule = matches!(
             program.ta_input_rule(binding),
@@ -4545,6 +4521,7 @@ mod glue_diff_tests {
                         let binding = TaInputBinding {
                             input,
                             negated,
+                            validate_on_call: false,
                             target: *target,
                         };
                         // This extracted kernel covers integer TA defaults;
@@ -4983,6 +4960,7 @@ mod owned_rule_diff_tests {
                             let binding = TaInputBinding {
                                 input,
                                 negated,
+                                validate_on_call: false,
                                 target,
                             };
                             assert_eq!(
@@ -5021,6 +4999,7 @@ mod owned_rule_diff_tests {
         let mut b = TaInputBinding {
             input: 0,
             negated: false,
+            validate_on_call: false,
             target: TaInputTarget::State { state: 0, param: 0 },
         };
         assert_eq!(ta_binding_default(&states, &[None], &b), None);

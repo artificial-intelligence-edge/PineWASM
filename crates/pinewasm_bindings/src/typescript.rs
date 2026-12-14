@@ -468,7 +468,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number };
 }
 
 export type DisplayKind =
@@ -745,6 +745,7 @@ export type TaInputTarget =
 export interface TaInputBinding {
   readonly input: number;
   readonly negated: boolean;
+  readonly validate_on_call?: boolean;
   readonly target: TaInputTarget;
 }
 

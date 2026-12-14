@@ -105,7 +105,7 @@ itoa = { version = "=1.0.18", optional = true }
 pinewasm_vm = { path = "../../pinewasm_vm", optional = true }
 pinewasm_csil = { path = "../../pinewasm_csil", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", features = ["float_roundtrip"], optional = true }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"], optional = true }
 
 [profile.release]
 # Size first: these bytes ride along in every artifact that touches a
