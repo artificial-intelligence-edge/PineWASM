@@ -13,6 +13,7 @@ mod array_math;
 mod array_math_store_read;
 mod constant_pow;
 mod dispatch_profile;
+mod kernel_edges;
 mod loop_bound;
 mod math_chain;
 mod numeric_stack;
