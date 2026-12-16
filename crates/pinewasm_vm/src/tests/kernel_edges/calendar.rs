@@ -28,7 +28,9 @@ fn days_from_civil_is_none_on_each_overflowing_step() {
 
 /// `epoch_ms_from_civil` (the arithmetic behind `timestamp(...)`) is `None`
 /// at each overflowing step after the month normalization, from the day of
-/// year to the timezone subtraction; never a panic or a wrapped value.
+/// year to the timezone subtraction; never a panic or a wrapped value. Each
+/// case overflows at its step only: wrapping there instead would give a
+/// small, valid-looking epoch, so every check is observable on its own.
 #[test]
 fn epoch_ms_from_civil_is_none_on_each_overflowing_step() {
     assert_eq!(epoch_ms_from_civil(1970, 1, 1, 0, 0, 0, 0), Some(0));
@@ -36,27 +38,32 @@ fn epoch_ms_from_civil_is_none_on_each_overflowing_step() {
         epoch_ms_from_civil(1970, 1, 2, 1, 1, 1, 3600),
         Some(86_400_000 + 61_000)
     );
-    // The first era whose day count still fits `i64`.
-    let era = i64::MIN / 146_097;
+    // Eras whose day count is just inside `i64`, either sign.
+    let era = i64::MAX / 146_097;
+    let low_era = i64::MIN / 146_097;
+    // An hour count whose seconds are just inside `i64`.
+    let hours = i64::MAX / 3600;
     let cases = [
-        // `doy - 1`.
-        (2020, 3, i64::MIN, 0, 0, 0, 0),
+        // `doy - 1` (wrapping would give `i64::MAX`, cancelled by the era).
+        (-era * 400, 3, i64::MIN, 0, 0, 0, 0),
+        // The day of year.
+        (era * 400 - 400, 4, i64::MAX, 0, 0, 0, 0),
         // The day of era.
-        (2020, 3, i64::MAX, 0, 0, 0, 0),
+        (era * 400 - 399, 3, i64::MAX, 0, 0, 0, 0),
         // `era_days + doe`.
-        (2020, 3, i64::MAX - 7304, 0, 0, 0, 0),
-        // `days - 719_468`.
-        (era * 400, 3, 1, 0, 0, 0, 0),
+        (low_era * 400, 3, i64::MIN + 1, 0, 0, 0, 0),
+        // `days - 719_468` (the seconds step would overflow next anyway).
+        (low_era * 400, 3, 1, 0, 0, 0, 0),
         // `day_secs + hour_secs`.
-        (2020, 1, 1, i64::MAX / 3600, 0, 0, 0),
+        (1970, 1, i64::MAX / 86_400 + 1, hours, 0, 0, 0),
         // `minute * 60`.
         (2020, 1, 1, 0, i64::MAX, 0, 0),
         // `secs + minute_secs`.
-        (2020, 1, 1, 0, i64::MAX / 60, 0, 0),
+        (1970, 1, 1, hours, i64::MAX / 60, 0, 0),
         // `secs + second`.
-        (2020, 1, 1, 0, 0, i64::MAX, 0),
+        (1970, 1, 1, hours, 0, i64::MAX, 0),
         // `secs - offset`.
-        (2020, 1, 1, 0, 0, 0, i64::MIN),
+        (1970, 1, 1, hours, 0, 0, i64::MIN),
     ];
     for (y, mo, d, h, mi, s, tz) in cases {
         assert_eq!(
@@ -65,4 +72,10 @@ fn epoch_ms_from_civil_is_none_on_each_overflowing_step() {
             "({y}, {mo}, {d}, {h}, {mi}, {s}, {tz})"
         );
     }
+    // The largest hour count whose milliseconds fit still gives a value.
+    let ms_hours = i64::MAX / 3_600_000;
+    assert_eq!(
+        epoch_ms_from_civil(1970, 1, 1, ms_hours, 0, 0, 0),
+        Some(ms_hours * 3_600_000)
+    );
 }
