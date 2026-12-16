@@ -193,9 +193,9 @@ fn zero_tie_check(
             tally.tied.insert(func.name());
         }
         if matches!(func, TaFunc::Highest | TaFunc::Lowest) {
-            // Window extrema never return `-0.0`.
+            // Window extrema never return `-0.0`, in any output element.
             assert!(
-                !(out[0] == 0.0 && out[0].is_sign_negative()),
+                !out.iter().any(|v| *v == 0.0 && v.is_sign_negative()),
                 "{func:?} {label} bar {}: {out:?}",
                 i / funcs.len()
             );
