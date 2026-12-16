@@ -153,3 +153,19 @@ fn a_plan_past_the_u32_range_saturates_every_size() {
     assert_eq!(layout.total_cells(), u32::MAX);
     assert_eq!(layout.region_bytes(), u32::MAX);
 }
+
+#[test]
+fn a_saturated_plan_still_takes_the_largest_scratch_and_saturates_the_total() {
+    // The same saturated ring sum, plus two median windows: scratch is the
+    // shared maximum (100000), not the sum (100007), and adding it to the
+    // pinned cell count must saturate rather than wrap to 99999.
+    let mut decls = vec![decl(TaFunc::Vwma, MAX_LENGTH); 25_000];
+    decls.push(decl(TaFunc::Median, MAX_LENGTH));
+    decls.push(decl(TaFunc::Median, 7));
+    let layout = Layout::plan(&decls);
+    assert_eq!(layout.states, 25_002);
+    assert_eq!(layout.cells, u32::MAX);
+    assert_eq!(layout.scratch, 100_000);
+    assert_eq!(layout.total_cells(), u32::MAX);
+    assert_eq!(layout.region_bytes(), u32::MAX);
+}
