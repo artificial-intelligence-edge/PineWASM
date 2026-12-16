@@ -174,12 +174,6 @@ pub(crate) fn fmin_full(a: f64, b: f64) -> f64 {
 ///   [`fmax_raw`]/[`fmin_raw`], hence also inside the shortcut of
 ///   [`fmax_det`]/[`fmin_det`]) by a model of another target's tie-break.
 ///   The engine's outputs must not depend on it.
-/// * [`set_plain_max_min`] turns the deterministic helpers back into plain
-///   `f64::max`/`f64::min` and [`canon_zero`] into the identity. Every
-///   signed-zero decision goes through one of the two, so with the switch on,
-///   max/min use plain `f64::max`/`f64::min` and `canon_zero` is the
-///   identity. (The engine's `long_window_zero` reads the same flag and runs
-///   the ordered zero fold of the long windows again.)
 /// * [`set_ieee`] makes every `max`/`min` deterministic, the raw ones
 ///   included: the definition that the shipped mixture of raw and deterministic
 ///   sites must equal.
