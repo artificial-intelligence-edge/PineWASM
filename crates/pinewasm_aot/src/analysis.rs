@@ -6666,3 +6666,5 @@ fn polyline_snapshot_allocation_is_not_a_fixed_field_charge() {
 mod gate_rejection_tests;
 #[cfg(test)]
 mod replay_agreement_tests;
+#[cfg(test)]
+mod resume_state_tests;
