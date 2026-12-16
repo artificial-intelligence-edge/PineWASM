@@ -109,6 +109,23 @@ fn a_float_history_offset_stops_below_two_to_the_64() {
         vm_ops::history_offset(&Value::Float(1e19)),
         Some(10_000_000_000_000_000_000)
     );
+    // Below the edge a float truncates toward zero; a negative truncation,
+    // a non-finite float, a negative int and a non-number are `na`.
+    for (v, expected) in [
+        (Value::Float(0.0), Some(0)),
+        (Value::Float(-0.5), Some(0)),
+        (Value::Float(2.9), Some(2)),
+        (Value::Float(-1.0), None),
+        (Value::Float(f64::NAN), None),
+        (Value::Float(f64::INFINITY), None),
+        (Value::Int(0), Some(0)),
+        (Value::Int(i64::MAX), Some(9_223_372_036_854_775_807)),
+        (Value::Int(-1), None),
+        (Value::Na, None),
+        (Value::Bool(true), None),
+    ] {
+        assert_eq!(vm_ops::history_offset(&v), expected, "{v:?}");
+    }
     // An offset one past the `u32` range is too deep for any limit, rather
     // than truncating to 0.
     assert_eq!(
@@ -240,6 +257,121 @@ fn an_element_mismatch_wins_over_a_spent_budget_without_side_effects() {
     assert_eq!(allocated, 0);
 }
 
+/// A string clone over the budget fails after the cell charge, so the cell
+/// is given back: the heap, its element count and the counter are unchanged.
+/// A clone that exactly fills the budget succeeds and charges both.
+#[test]
+fn a_string_budget_failure_gives_the_cell_back() {
+    let mut heap = Heap::with_limits(8, 16);
+    let h = heap
+        .alloc(HeapObj::Array {
+            elem_ty: ElemType::String,
+            items: vec![text("a")],
+        })
+        .expect("room for the array");
+    let recv = Value::Ref(h);
+    let before = heap.clone();
+    let max_string = 5;
+    let mut allocated = 4;
+    // Two bytes on top of four: the attempted total is 6 > 5.
+    let two = text("xy");
+    let over = Err(HeapOpError::StringLimit { attempted: 6 });
+    assert_eq!(
+        vm_heap_ops::array_push(&mut heap, &mut allocated, max_string, &recv, &two),
+        over
+    );
+    assert_eq!(
+        vm_heap_ops::array_unshift(&mut heap, &mut allocated, max_string, &recv, &two),
+        over
+    );
+    assert_eq!(
+        vm_heap_ops::array_insert(
+            &mut heap,
+            &mut allocated,
+            max_string,
+            &recv,
+            &Value::Int(1),
+            &two
+        ),
+        over
+    );
+    assert_eq!(
+        vm_heap_ops::array_set(
+            &mut heap,
+            &mut allocated,
+            max_string,
+            &recv,
+            &Value::Int(0),
+            &two
+        ),
+        over
+    );
+    assert_eq!(heap.live_elements(), 1);
+    assert_eq!(allocated, 4);
+    assert_eq!(heap, before);
+
+    // One byte reaches the budget exactly.
+    vm_heap_ops::array_push(&mut heap, &mut allocated, max_string, &recv, &text("x")).unwrap();
+    assert_eq!(items(&heap, h), vec![text("a"), text("x")]);
+    assert_eq!(heap.live_elements(), 2);
+    assert_eq!(allocated, 5);
+}
+
+/// `insert` at `len` appends, `unshift` prepends, and `set` at `-len` writes
+/// the first element.
+#[test]
+fn insert_at_len_appends_and_set_at_minus_len_writes_the_first_element() {
+    let mut heap = Heap::with_limits(16, 16);
+    let h = heap
+        .alloc(HeapObj::Array {
+            elem_ty: ElemType::Float,
+            items: vec![Value::Float(1.0), Value::Float(2.0)],
+        })
+        .expect("room for the array");
+    let recv = Value::Ref(h);
+    let mut allocated = 0;
+    vm_heap_ops::array_insert(
+        &mut heap,
+        &mut allocated,
+        0,
+        &recv,
+        &Value::Int(2),
+        &Value::Float(3.0),
+    )
+    .unwrap();
+    vm_heap_ops::array_unshift(&mut heap, &mut allocated, 0, &recv, &Value::Int(0)).unwrap();
+    vm_heap_ops::array_insert(
+        &mut heap,
+        &mut allocated,
+        0,
+        &recv,
+        &Value::Int(1),
+        &Value::Float(0.5),
+    )
+    .unwrap();
+    vm_heap_ops::array_set(
+        &mut heap,
+        &mut allocated,
+        0,
+        &recv,
+        &Value::Int(-5),
+        &Value::Float(-1.0),
+    )
+    .unwrap();
+    assert_eq!(
+        items(&heap, h),
+        vec![
+            Value::Float(-1.0),
+            Value::Float(0.5),
+            Value::Float(1.0),
+            Value::Float(2.0),
+            Value::Float(3.0),
+        ]
+    );
+    assert_eq!(heap.live_elements(), 5);
+    assert_eq!(allocated, 0);
+}
+
 /// `insert` accepts `[0, len]` and `set` accepts `[-len, len)`; an index
 /// outside, or an `na` index, fails before any charge or write.
 #[test]
@@ -354,8 +486,9 @@ fn cell_roots_skip_unset_and_scalar_attributes() {
 }
 
 /// A collection after a run with a table cell that sets only its text (every
-/// other attribute unset) keeps the table, its cells and a `var` array, and
-/// frees an unreachable per-bar temporary.
+/// other attribute unset) keeps the table, its cells, a `var` array and an
+/// array referenced from a cell attribute, and frees an unreachable per-bar
+/// temporary.
 #[test]
 fn a_collection_keeps_a_table_with_unset_cell_attributes() {
     let source = "indicator(\"G\")\n\
@@ -405,10 +538,22 @@ fn a_collection_keeps_a_table_with_unset_cell_attributes() {
         !roots.contains(&temps[0]),
         "bar 0's temporary is unreachable"
     );
+    // No script can store a `Ref` in a cell today, but the walk keeps one
+    // alive if it is there: hang bar 1's temporary on cell (1, 0).
+    vm.drawings
+        .table_cells
+        .get_mut(&table)
+        .expect("the table's grid")
+        .cells
+        .get_mut(&(1, 0))
+        .expect("cell (1, 0)")
+        .tooltip = Some(Value::Ref(temps[1]));
+    assert!(vm.gc_roots().contains(&temps[1]));
     vm.gc_threshold = 0;
     vm.gc_elem_threshold = 0;
     vm.maybe_collect_heap();
     assert!(vm.heap.get(temps[0]).is_none());
+    assert_eq!(items(&vm.heap, temps[1]), vec![Value::Float(0.0); 3]);
     assert_eq!(items(&vm.heap, keep[0]), vec![Value::Float(1.5); 7]);
     assert!(vm.heap.get(HandleId(table)).is_some());
     assert_eq!(vm.drawings.table_cells[&table].cells.len(), 2);
