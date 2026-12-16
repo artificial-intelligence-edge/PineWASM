@@ -88,6 +88,42 @@ fn ta_state_integer_parameter_outside_its_range_is_rejected() {
     }
 }
 
+/// A TA state's window length is accepted up to and including
+/// `MAX_WINDOW_LENGTH`, and rejected one past it.
+#[test]
+fn ta_state_window_length_is_accepted_up_to_the_cap() {
+    let base = compile("plot(ta.rsi(close, 14))");
+    let (index, min) = base
+        .ta_states
+        .iter()
+        .enumerate()
+        .find_map(|(index, state)| match state.func.engine_param_rules() {
+            [TaParamRule::Length { min }, ..] => Some((index, *min)),
+            _ => None,
+        })
+        .expect("ta.rsi declares a window length");
+    let name = base.ta_states[index].func.name();
+    let cap = i64::from(crate::MAX_WINDOW_LENGTH);
+    for value in [min, cap] {
+        let mut p = base.clone();
+        p.ta_states[index].params[0] = value;
+        validate_program(&p).expect("in range");
+    }
+    for value in [min - 1, cap + 1] {
+        let mut p = base.clone();
+        p.ta_states[index].params[0] = value;
+        assert_eq!(
+            rejections(&p),
+            vec![ValidationError::TaState {
+                index,
+                message: format!(
+                    "`{name}` param 0: window length {value} out of range ({min}..={cap})"
+                ),
+            }]
+        );
+    }
+}
+
 #[test]
 fn nonfinite_and_transparent_options_report_their_domain() {
     let mut p = program();
