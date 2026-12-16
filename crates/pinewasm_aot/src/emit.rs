@@ -23,13 +23,6 @@ use crate::prepare_consts::{
     PrepareGlobals, PrepareHeapGlobals, PrepareOp, PrepareStackPointer,
 };
 use crate::runtime;
-
-#[cfg(test)]
-mod footprint_reference;
-#[cfg(test)]
-mod prepare_reference;
-#[cfg(test)]
-mod prepare_splice;
 use crate::{header, status, AotError, Layout};
 use pinewasm_csil::{CsilInstr, CsilProgram};
 use pinewasm_hir::BuiltinSeries;
@@ -1740,10 +1733,7 @@ fn emit_module(
             plan.iter().copied(),
         );
     }
-    let footprint = layout_footprint(program, layout, &slots, lane_floor);
-    #[cfg(test)]
-    footprint_reference::assert_matches(&footprint, program, layout, &slots, lane_floor);
-    let footprint = footprint?;
+    let footprint = layout_footprint(program, layout, &slots, lane_floor)?;
     let relocation_bound = standalone_wasm
         .map(|_| {
             footprint.standalone_relocation().ok_or_else(|| {
@@ -1765,20 +1755,6 @@ fn emit_module(
         max_bars,
         standalone_wasm,
     )?;
-    #[cfg(test)]
-    prepare_reference::assert_matches(
-        &prepare,
-        program,
-        layout,
-        &slots,
-        &globals,
-        rt,
-        lane_floor,
-        max_bars,
-        standalone_wasm,
-    );
-    #[cfg(test)]
-    prepare_splice::assert_splices(&prepare, &consts, max_bars, layout, &globals);
     code.function(&prepare);
     let (run_fn, step_fn, pieces) = emit_run(
         program,

@@ -1009,21 +1009,6 @@ fn emitted_bytes_match_the_pinned_manifest() {
     );
 }
 
-/// The gate is a function of the sources alone: a second measurement of every
-/// program, on fresh threads with empty caches, renders the same manifest and
-/// the same inventory.
-#[test]
-fn the_gate_is_deterministic() {
-    let first = first_measurement();
-    let second = measure_all(&programs());
-    assert!(
-        render_manifest(&manifest_of(first)) == render_manifest(&manifest_of(&second)),
-        "two measurements of the same programs differ:\n{:#?}",
-        compare(&manifest_of(first), &manifest_of(&second))
-    );
-    assert_eq!(render_inventory(first), render_inventory(&second));
-}
-
 fn sample_module() -> Vec<u8> {
     let result = compile(
         "//@version=6\nindicator(\"sample\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",

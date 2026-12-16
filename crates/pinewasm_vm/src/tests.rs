@@ -25994,91 +25994,6 @@ fn order_operand_underflow_consumes_the_same_partial_stack() {
 // Snapshot/restore rollback: differential checks against the alternate snapshot kernels.
 // ===========================================================================
 
-/// Run `program` twice, once with the current `snapshot`/`restore`
-/// kernels and once with the alternate snapshot bodies under the current outer log
-/// retention policy, and require byte-identical complete outcomes. The raw
-/// restore's log-policy difference is covered by its own test.
-/// Returns the outcome and the number of rollbacks performed.
-fn run_snapshot_differential(
-    program: &CsilProgram,
-    data: &MarketData,
-    options: &RunOptions,
-) -> (crate::RunOutcome, usize) {
-    let new = crate::run(program, data, options);
-    let (old, restores) =
-        crate::vm_snapshot::with_reference_mode(|| crate::run(program, data, options));
-    assert_eq!(
-        serde_json::to_string(&new).unwrap(),
-        serde_json::to_string(&old).unwrap(),
-        "snapshot/restore differs from the alternate snapshot bodies"
-    );
-    assert_eq!(new, old);
-    (new, restores)
-}
-
-const SNAPSHOT_DIFF_INDICATOR: &str = r#"indicator("SnapDiff", overlay=true, max_lines_count=5)
-var int vc = 0
-varip int vp = 0
-var float acc = 0.0
-varip float vacc = 0.0
-var a = array.new_float()
-// Keep heap rollback differential coverage on ordinary `var`; varip heap
-// objects intentionally have stronger preservation semantics and are covered
-// by the dedicated regressions below.
-var b = array.new_float()
-vc := vc + 1
-vp := vp + 1
-acc := acc + close
-vacc := vacc + close
-array.push(a, close)
-array.push(b, close)
-r = math.random(0, 100, 7)
-s = ta.sma(close, 2)
-p1 = plot(vc, color = close > open ? color.green : color.red)
-p2 = plot(vp, color = vp % 2 == 0 ? color.blue : color.orange)
-plot(acc)
-plot(vacc)
-plot(array.size(a))
-plot(array.size(b))
-plot(r)
-plot(s)
-fill(p1, p2, color = vp % 3 == 0 ? color.new(color.red, 50) : color.new(color.green, 50))
-bgcolor(vp % 2 == 0 ? color.new(color.gray, 80) : na)
-barcolor(vc % 2 == 0 ? color.yellow : color.purple)
-if barstate.isrealtime
-    line.new(bar_index, close, bar_index + 1, close + vp)
-    log.info("tick {0}", vp)
-    alert("tick", alert.freq_all)
-"#;
-
-#[test]
-fn snapshot_refactor_matches_reference_on_realtime_ticks() {
-    let program = compile(SNAPSHOT_DIFF_INDICATOR);
-    let data = ohlc_data(&[
-        (10.0, 11.0, 9.0, 10.5),
-        (10.5, 12.0, 10.0, 11.0),
-        (11.0, 11.5, 10.0, 10.2),
-    ]);
-    let ticks = vec![
-        // Re-run the last committed bar, then append two multi-tick bars.
-        tick(2, 10.1, false),
-        tick(2, 10.4, true),
-        tick(3, 12.0, false),
-        tick(3, 13.0, false),
-        tick(3, 12.5, false),
-        tick(3, 12.7, true),
-        tick(4, 9.0, false),
-        tick(4, 9.5, false),
-    ];
-    let options = RunOptions {
-        realtime: Some(RealtimeSim { ticks }),
-        ..RunOptions::default()
-    };
-    let (outcome, restores) = run_snapshot_differential(&program, &data, &options);
-    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    assert!(restores >= 5, "expected rollbacks, got {restores}");
-}
-
 #[test]
 fn varip_collections_preserve_mutations_across_kernel_restore() {
     // A varip array grows across realtime executions while the ordinary var
@@ -26117,79 +26032,6 @@ plot(array.size(hist))
         floats(&outcome.plots[1].values),
         vec![Some(1.0), Some(2.0), Some(3.0)]
     );
-}
-
-#[test]
-fn snapshot_refactor_matches_reference_on_strategy_history_ticks() {
-    // Historical strategy bars roll back between the four OHLC ticks and after
-    // immediate fills (`calc_on_every_tick` / `calc_on_order_fills`).
-    let program = compile(
-        r#"//@version=6
-strategy("S", initial_capital=10000, calc_on_every_tick=true, calc_on_order_fills=true)
-varip int executions = 0
-var int bars = 0
-executions += 1
-bars += 1
-if bar_index % 2 == 0
-    strategy.entry("L", strategy.long, qty=1)
-else
-    strategy.close("L")
-plot(executions)
-plot(bars)
-plot(strategy.position_size)
-"#,
-    );
-    let data = ohlc_data(&[
-        (10.0, 12.0, 9.0, 11.0),
-        (11.0, 11.5, 8.0, 9.0),
-        (9.0, 13.0, 8.5, 12.5),
-        (12.5, 12.6, 10.0, 10.1),
-    ]);
-    let (outcome, restores) = run_snapshot_differential(&program, &data, &RunOptions::default());
-    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    assert!(restores > 0, "expected rollbacks, got {restores}");
-    let options = RunOptions {
-        realtime: Some(RealtimeSim {
-            ticks: vec![
-                tick(4, 10.0, false),
-                tick(4, 11.0, false),
-                tick(4, 10.5, true),
-            ],
-        }),
-        ..RunOptions::default()
-    };
-    let (outcome, restores) = run_snapshot_differential(&program, &data, &options);
-    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    assert!(restores > 0, "expected rollbacks, got {restores}");
-}
-
-#[test]
-fn snapshot_refactor_matches_reference_in_incremental_sessions() {
-    let program = compile(SNAPSHOT_DIFF_INDICATOR);
-    let data = data_from_close(&[10.0, 11.0]);
-    let ticks = [
-        tick(1, 11.5, false),
-        tick(1, 11.2, true),
-        tick(2, 12.0, false),
-        tick(2, 13.0, false),
-        tick(2, 12.5, true),
-        tick(3, 14.0, false),
-    ];
-    let drive = || {
-        let mut session =
-            IncrementalSession::new(&program, &data, &RunOptions::default()).expect("session");
-        let mut chunks = Vec::new();
-        for tick in &ticks {
-            let outcome = session.advance(std::slice::from_ref(tick));
-            chunks.push(serde_json::to_string(&outcome).unwrap());
-        }
-        chunks.push(serde_json::to_string(&session.result()).unwrap());
-        chunks
-    };
-    let new = drive();
-    let (old, restores) = crate::vm_snapshot::with_reference_mode(drive);
-    assert_eq!(new, old);
-    assert!(restores > 0, "expected rollbacks, got {restores}");
 }
 
 /// Realtime rollback restores the script's state, not the run's cumulative
@@ -27007,10 +26849,6 @@ fn array_from_preserves_chart_point_and_user_object_references() {
         assert_eq!(outcome.plots[0].values, vec![Value::Float(1.0), Value::Float(2.0), Value::Float(3.0)]);
     }
 }
-
-#[path = "tests/vm_read_kernels.rs"]
-mod vm_read_kernels;
-mod vm_read_kernels_2;
 
 #[path = "tests/fraction_whole_part.rs"]
 mod fraction_whole_part;

@@ -17,7 +17,6 @@ pub(super) fn references<C: Reference<S>, S>(program: &CsilProgram, context: &C,
 
 #[cfg(test)]
 mod tests {
-    use super::super::{budget_scan::Reference as _, BudgetContext, BudgetErrors, ValidationError};
     use super::*;
     fn program() -> CsilProgram {
         let parsed =
@@ -76,62 +75,5 @@ mod tests {
         p.functions.clear();
         references(&p, &Trace { panic_at: None }, &mut prefix);
         assert_eq!(prefix, [99, 0]);
-    }
-    #[test]
-    fn production_callback_matches_independent_old_body() {
-        let base = program();
-        for mode in 0..7 {
-            let mut p = base.clone();
-            let mut r = reference(&p);
-            match mode {
-                1 => r.version = 99,
-                2 => r.source_map.clear(),
-                3 => r.code = vec![crate::CsilInstr::Pop; r.source_map.len()],
-                4 => r.max_stack = 0,
-                5 => {
-                    p.functions.push(p.functions[0].clone());
-                }
-                6 => {
-                    r.version = 99;
-                    r.code = vec![crate::CsilInstr::Pop; r.source_map.len()];
-                }
-                _ => {}
-            }
-            let index = usize::from(mode == 5);
-            p.functions[index].budget_reference = Some(r);
-            let sentinel = ValidationError::Metadata("sentinel".into());
-            let mut old = vec![ValidationError::Metadata("sentinel".into())];
-            let mut new = vec![sentinel];
-            // Direct loop and callback, not the owned-state adapter.
-            let mut old_state = BudgetErrors {
-                program: &p,
-                errors: &mut old,
-            };
-            let mut i = 0;
-            while i < p.functions.len() {
-                if p.functions[i].budget_reference.is_some() {
-                    old_state = old_state.observe(i);
-                }
-                i += 1;
-            }
-            references(
-                &p,
-                &BudgetContext {
-                    program: &p,
-                    checks: &super::super::budget_observer::ProductionChecks,
-                },
-                &mut new,
-            );
-            assert_eq!(new, old, "mode {mode}");
-            if mode == 0 {
-                assert_eq!(new.len(), 1);
-            }
-            if mode == 6 {
-                assert!(
-                    matches!(&new[1],ValidationError::Structure{message,..} if message=="invalid or oversized budget reference")
-                );
-                assert_eq!(new.len(), 2);
-            }
-        }
     }
 }

@@ -229,6 +229,10 @@ impl Ring {
 impl Ring {
     ring_push_fn!(generic_op, push_generic, F: FloatOps; F);
     ring_window_ready_fn!(window_ready_generic, F; F);
+}
+
+#[cfg(feature = "aeneas")]
+impl Ring {
     ring_get_fn!(generic_op, get_generic, F: FloatOps; F);
     ring_last_window_ready_fn!(generic_op, last_window_ready_generic, get_generic,
         F: FloatOps; F);
@@ -718,7 +722,7 @@ impl PairRing {
 
 /// The extracted generic twins of the `f64` pair-ring methods
 /// (`ta.stoch`).
-#[cfg(any(test, feature = "aeneas"))]
+#[cfg(feature = "aeneas")]
 impl PairRing {
     pair_push_fn!(generic_op, push_generic, F: FloatOps; F);
     pair_get_fn!(generic_op, get_generic, F: FloatOps; F);
@@ -977,7 +981,7 @@ pub fn select_pair_total(slice: &mut [f64], a: usize, b: usize) {
     }
 }
 
-#[cfg(any(test, feature = "aeneas"))]
+#[cfg(feature = "aeneas")]
 sort_total_fn!(
     generic_op,
     F,
@@ -986,7 +990,7 @@ sort_total_fn!(
     pub(crate) fn sort_total_generic[F: FloatOps]
 );
 
-#[cfg(any(test, feature = "aeneas"))]
+#[cfg(feature = "aeneas")]
 sift_down_fn!(
     generic_op,
     F,
@@ -1037,7 +1041,7 @@ tie_block_fn!(
     pub(crate) fn tie_block[]
 );
 
-#[cfg(any(test, feature = "aeneas"))]
+#[cfg(feature = "aeneas")]
 tie_block_fn!(
     generic_op,
     F,

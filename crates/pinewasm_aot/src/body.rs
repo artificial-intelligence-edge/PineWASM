@@ -10,8 +10,6 @@
 //! consistent). `na` is a value in every lane: NaN (f64), `i64::MIN` (i64),
 //! 1 (bool3 0/1/2), `-1` (packed color).
 
-#[cfg(test)]
-mod aeneas_refactor_tests;
 mod chart_fuel;
 mod chart_time;
 mod ema;

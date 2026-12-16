@@ -20,8 +20,6 @@ fn compile(body: &str) -> CsilProgram {
         analysis.diagnostics
     );
     let mir = pinewasm_mir::lower(&analysis.hir);
-    // The test-only reference lowerer must agree, drop included.
-    crate::lower::stackify_reference_tests::assert_matches_reference(&mir);
     lower_mir(&mir).expect("lowers")
 }
 

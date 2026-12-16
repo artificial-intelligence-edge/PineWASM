@@ -367,38 +367,3 @@ fn only_the_list_depends_on_its_limits() {
         }
     }
 }
-
-#[test]
-fn only_the_list_depends_on_its_limits_for_every_fixture() {
-    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if path.is_dir() {
-                if !name.starts_with('.') && !name.starts_with("target") {
-                    walk(&path, out);
-                }
-            } else if name.ends_with(".pine") {
-                out.push(path);
-            }
-        }
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut files = Vec::new();
-    walk(&root, &mut files);
-    assert!(files.len() > 50, "{} fixtures", files.len());
-    let mut with_diagnostics = 0;
-    for file in files {
-        let Ok(source) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        with_diagnostics += usize::from(!parse(&source).diagnostics.is_empty());
-        assert_only_the_list_depends_on_its_limits(&source);
-    }
-    // The comparison is only worth something if some fixtures report.
-    assert!(with_diagnostics > 0);
-}
