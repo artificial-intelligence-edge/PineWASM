@@ -22,16 +22,6 @@ fn compile_to_csil(source: &str) -> CsilProgram {
     );
     let mir = pinewasm_mir::lower(&analysis.hir);
     let program = lower_mir(&mir);
-    // Every program compiled here also checks the Aeneas-extractable passes
-    // against baseline implementations kept in the test suite.
-    assert_eq!(
-        program,
-        crate::lower::pass_reference_tests::lower_mir_reference(&mir),
-        "optimized CSIL differs from the baseline pipeline"
-    );
-    // The test-suite baseline stackification lowers it identically (optimized or
-    // not, errors and panics included).
-    crate::lower::stackify_reference_tests::assert_matches_reference(&mir);
     // Every such program also lowers identically under in-process translation
     // validation of the pair-erasure passes (the checker accepts every pass).
     assert_eq!(

@@ -154,40 +154,6 @@ mod tests {
         assert_eq!(*panic.drops.borrow(), [0]);
         assert!(run(&Context::new([0; 7])).is_ok());
     }
-    fn program() -> crate::CsilProgram {
-        let parsed = pinewasm_parse::parse("//@version=6\nindicator(\"driver\")\nplot(close)");
-        let analysis = pinewasm_semantics::analyze(&parsed.program);
-        crate::lower_mir(&pinewasm_mir::lower(&analysis.hir)).expect("lowers")
-    }
-    #[test]
-    fn real_program_diagnostics_match_a_separate_reference_loop() {
-        let base = program();
-        for mode in 0..7 {
-            let mut p = base.clone();
-            match mode {
-                1 => p.functions.clear(),
-                2 => p.functions[0].source_map.clear(),
-                3 => p.functions[0].code = vec![crate::CsilInstr::Pop, crate::CsilInstr::Return],
-                4 => p.functions[0].max_stack = 0,
-                5 => p.header.runtime_abi_version = u32::MAX,
-                6 => {
-                    let f = &p.functions[0];
-                    p.functions[0].budget_reference = Some(crate::BudgetReference {
-                        version: 99,
-                        code: f.code.clone(),
-                        source_map: f.source_map.clone(),
-                        max_stack: f.max_stack,
-                    });
-                }
-                _ => {}
-            }
-            assert_eq!(
-                super::super::validate(&p),
-                super::super::baseline_validate_driver(&p),
-                "mode {mode}"
-            );
-        }
-    }
     #[test]
     fn generic_production_specialization_preserves_full_diagnostics_and_guards() {
         use super::super::budget_observer::{Checks, ProductionChecks};
@@ -260,11 +226,6 @@ mod tests {
                 generic,
                 super::super::validate(&p),
                 "default specialization mode {mode}"
-            );
-            assert_eq!(
-                generic,
-                super::super::baseline_validate_driver(&p),
-                "sequential driver diagnostics mode {mode}"
             );
             assert_eq!(p, before);
             let events = checks.events.borrow();

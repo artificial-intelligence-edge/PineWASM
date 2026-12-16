@@ -2845,3 +2845,8 @@ mod held_text_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod corpus_flow_tests;
+#[cfg(test)]
+mod kernel_pin_tests;

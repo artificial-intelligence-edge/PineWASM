@@ -3390,10 +3390,6 @@ pub(crate) mod vm_rollback {
         /// drawing creations/deletions must be undone. Cost is O(live
         /// drawings) per tick.
         pub(crate) drawings: D,
-        /// Test-only log length at snapshot time.
-        /// Logs are cumulative observations, not rollback state.
-        #[cfg(test)]
-        pub(crate) logs_len: usize,
         /// The alert length and once-per-bar fired-site set at snapshot time.
         /// Their existing rollback policy is independent of log retention.
         pub(crate) alerts_len: usize,
@@ -3444,8 +3440,7 @@ pub(crate) mod vm_rollback {
         alert_fired_sites: &S,
     ) -> Snapshot<T, Ta, H, D, S> {
         // Keep the helper's argument shape;
-        // production snapshots do not retain a log checkpoint.
-        #[cfg(not(test))]
+        // snapshots do not retain a log checkpoint.
         let _ = reference_logs;
         let varip = varip_mask(defs);
         let cells = vm_snapshot::snapshot_cells(
@@ -3466,8 +3461,6 @@ pub(crate) mod vm_rollback {
             random_draws,
             heap: heap.clone(),
             drawings: drawings.clone(),
-            #[cfg(test)]
-            logs_len: reference_logs.len(),
             alerts_len: alerts.len(),
             alert_fired_sites: alert_fired_sites.clone(),
         }
@@ -6715,8 +6708,7 @@ impl Vm {
         }
         // OHLCV, the derived averages, `bar_index`, `time`, `last_bar_*`,
         // `barstate.isfirst` and `bid`/`ask`: the pure feed kernel, called
-        // with a constant series per arm so that its own dispatch folds away
-        // (this table is `vm_ops::feed_series_of`; the tests check both).
+        // with a constant series per arm so that its own dispatch folds away.
         match source {
             BuiltinSeries::Open => return self.read_feed(vm_ops::FeedSeries::Open, offset),
             BuiltinSeries::High => return self.read_feed(vm_ops::FeedSeries::High, offset),
@@ -15669,10 +15661,6 @@ impl Vm {
     }
 
     fn snapshot(&self, bar: usize) -> StateSnapshot {
-        #[cfg(test)]
-        if vm_snapshot::reference_mode() {
-            return self.snapshot_reference(bar);
-        }
         // varip cells are NOT captured: they survive rollback. The kernel
         // stores a placeholder `Na` so indices line up; restore skips them.
         let base = vm_rollback::snapshot_state(
@@ -15708,22 +15696,6 @@ impl Vm {
     fn restore(&mut self, bar: usize, snap: &StateSnapshot) -> Result<(), RuntimeError> {
         // A rollback can replace an appended row without changing its handle or length.
         self.distance_cache = distance_scan::Cache::default();
-        #[cfg(test)]
-        if vm_snapshot::reference_mode() {
-            // Run the direct restore body while applying
-            // the cumulative-log policy outside it. Differential runs
-            // still compare complete outcomes, including exact log events.
-            let cumulative_logs = self.logs.clone();
-            self.restore_reference(bar, snap);
-            let () = assert_eq!(
-                self.logs,
-                cumulative_logs[..snap.base.logs_len.min(cumulative_logs.len())],
-                "restore must only truncate the exact log prefix"
-            );
-            self.logs = cumulative_logs;
-            self.restore_historical_aliases();
-            return Ok(());
-        }
         // Prepare the merged heap and every root rewrite before changing any
         // VM field. A dangling edge or budget failure therefore leaves the
         // pre-restore state intact. `varip` references survive rollback, and
@@ -15796,102 +15768,6 @@ impl Vm {
             instruction_offset: None,
             span: None,
         }
-    }
-
-    /// The raw `snapshot` body, kept for comparison tests.
-    #[cfg(test)]
-    fn snapshot_reference(&self, bar: usize) -> StateSnapshot {
-        let mut slot_cells = Vec::with_capacity(self.user_slots.len());
-        for (slot, def) in self.program.series_slots.iter().enumerate() {
-            if def.varip {
-                slot_cells.push(Value::Na);
-            } else {
-                let ring = &self.user_slots[slot];
-                slot_cells.push(ring[bar & vm_layout::ring_mask(ring.len())].clone());
-            }
-        }
-        let base = vm_rollback::Snapshot {
-            cells: vm_snapshot::CellSnapshot {
-                slots: vm_snapshot::SlotCells {
-                    cells: slot_cells,
-                    written: self.written.clone(),
-                },
-                plot_cells: self.plots.iter().map(|p| p[bar].clone()).collect(),
-                plot_color_cells: self
-                    .plot_colors
-                    .iter()
-                    .map(|channels| channels.iter().map(|values| values[bar].clone()).collect())
-                    .collect(),
-                visual_color_cells: self
-                    .visual_colors
-                    .iter()
-                    .map(|channels| channels.iter().map(|values| values[bar].clone()).collect())
-                    .collect(),
-                fill_color_cells: self
-                    .fill_colors
-                    .iter()
-                    .map(|channels| channels.iter().map(|values| values[bar].clone()).collect())
-                    .collect(),
-            },
-            ta_state: self.ta_state.clone(),
-            random_draws: self.random_draws,
-            heap: self.heap.clone(),
-            drawings: self.drawings.clone(),
-            logs_len: self.logs.len(),
-            alerts_len: self.alerts.len(),
-            alert_fired_sites: self.alert_fired_sites.clone(),
-        };
-        StateSnapshot {
-            base,
-            dynamic_ema: self.dynamic_ema.clone(),
-            sma: self.sma.clone(),
-            pivot_states: self.pivot_states.clone(),
-        }
-    }
-
-    /// The raw `restore` body, kept for comparison tests.
-    #[cfg(test)]
-    fn restore_reference(&mut self, bar: usize, snap: &StateSnapshot) {
-        vm_snapshot::note_reference_restore();
-        let cells = &snap.base.cells;
-        for (slot, def) in self.program.series_slots.iter().enumerate() {
-            if def.varip {
-                continue;
-            }
-            let ring = &mut self.user_slots[slot];
-            let cell = bar & vm_layout::ring_mask(ring.len());
-            ring[cell] = cells.slots.cells[slot].clone();
-            self.written[slot] = cells.slots.written[slot];
-        }
-        for (plot, cell) in cells.plot_cells.iter().enumerate() {
-            self.plots[plot][bar] = cell.clone();
-        }
-        for (plot, channels) in cells.plot_color_cells.iter().enumerate() {
-            for (channel, cell) in channels.iter().enumerate() {
-                self.plot_colors[plot][channel][bar] = cell.clone();
-            }
-        }
-        for (visual, channels) in cells.visual_color_cells.iter().enumerate() {
-            for (channel, cell) in channels.iter().enumerate() {
-                self.visual_colors[visual][channel][bar] = cell.clone();
-            }
-        }
-        for (fill, channels) in cells.fill_color_cells.iter().enumerate() {
-            for (channel, cell) in channels.iter().enumerate() {
-                self.fill_colors[fill][channel][bar] = cell.clone();
-            }
-        }
-        self.ta_state = snap.base.ta_state.clone();
-        self.dynamic_ema.clone_from(&snap.dynamic_ema);
-        self.sma.clone_from(&snap.sma);
-        self.pivot_states.clone_from(&snap.pivot_states);
-        self.random_draws = snap.base.random_draws;
-        self.heap = snap.base.heap.clone();
-        self.drawings = snap.base.drawings.clone();
-        self.logs.truncate(snap.base.logs_len);
-        self.alerts.truncate(snap.base.alerts_len);
-        self.alert_fired_sites
-            .clone_from(&snap.base.alert_fired_sites);
     }
 
     /// Schedule the additional execution required when an immediate close
@@ -17365,1021 +17241,6 @@ impl Vm {
 #[cfg(test)]
 mod tests;
 
-/// Differential tests for the extracted kernels (`vm_int`, `vm_offset`,
-/// `vm_tick`): each kernel against a direct model of the same operation,
-/// on random and edge-case inputs.
-#[cfg(test)]
-mod fin_vmkern_differential {
-    use super::{vm_charge, vm_int, vm_offset, vm_tick};
-
-    /// A small deterministic xorshift64* stream (no `rand` dependency).
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        }
-        fn i64_edge(&mut self) -> i64 {
-            const EDGES: [i64; 9] = [
-                i64::MIN,
-                i64::MIN + 1,
-                -2,
-                -1,
-                0,
-                1,
-                2,
-                i64::MAX - 1,
-                i64::MAX,
-            ];
-            match self.next() % 4 {
-                0 => EDGES[(self.next() % EDGES.len() as u64) as usize],
-                1 => (self.next() % 2001) as i64 - 1000,
-                2 => (self.next() as i64) >> (self.next() % 63),
-                _ => self.next() as i64,
-            }
-        }
-        fn opt_i64(&mut self) -> Option<i64> {
-            if self.next() % 8 == 0 {
-                None
-            } else {
-                Some(self.i64_edge())
-            }
-        }
-    }
-
-    /// Direct model of the `IntAdd`..`IntRem` handler body.
-    fn int_binop_reference(
-        op: vm_int::IntBinOp,
-        lhs: Option<i64>,
-        rhs: Option<i64>,
-    ) -> Option<i64> {
-        match (lhs, rhs) {
-            (Some(l), Some(r)) => match op {
-                vm_int::IntBinOp::Add => l.checked_add(r),
-                vm_int::IntBinOp::Sub => l.checked_sub(r),
-                vm_int::IntBinOp::Mul => l.checked_mul(r),
-                vm_int::IntBinOp::Div => l.checked_div(r),
-                vm_int::IntBinOp::Rem => l.checked_rem(r),
-            },
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn int_kernels_match_reference() {
-        use vm_int::IntBinOp::*;
-        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
-        let mut some = 0usize;
-        for _ in 0..400_000 {
-            let (l, r) = (rng.opt_i64(), rng.opt_i64());
-            for op in [Add, Sub, Mul, Div, Rem] {
-                let got = vm_int::int_binop(op, l, r);
-                assert_eq!(got, int_binop_reference(op, l, r), "{op:?} {l:?} {r:?}");
-                some += usize::from(got.is_some());
-            }
-            assert_eq!(
-                vm_int::int_neg(l),
-                l.and_then(i64::checked_neg),
-                "neg {l:?}"
-            );
-        }
-        assert!(some > 1_000_000, "coverage floor: {some}");
-        assert_eq!(vm_int::int_binop(Div, Some(i64::MIN), Some(-1)), None);
-        assert_eq!(vm_int::int_binop(Rem, Some(i64::MIN), Some(-1)), None);
-        assert_eq!(vm_int::int_binop(Rem, Some(-7), Some(2)), Some(-1));
-        assert_eq!(vm_int::int_neg(Some(i64::MIN)), None);
-    }
-
-    /// Direct model of the `ReadUserSlotDynamic` decode, check and cell lookup
-    /// (`Err(offset)` is the `max_bars_back` error).
-    fn dynamic_read_reference(
-        raw: Option<i64>,
-        limit: u32,
-        bar: usize,
-        mask: usize,
-    ) -> Result<Option<usize>, u64> {
-        let decoded = match raw {
-            Some(v) if v >= 0 => u64::try_from(v).ok(),
-            _ => None,
-        };
-        match decoded {
-            Some(offset) => {
-                if offset > u64::from(limit) {
-                    return Err(offset);
-                }
-                let offset = offset as u32 as usize;
-                Ok(vm_charge::ring_read(bar, offset, mask))
-            }
-            None => Ok(None),
-        }
-    }
-
-    #[test]
-    fn dynamic_read_matches_reference() {
-        let mut rng = Rng(0x0DDB_A11C_AFE0_0001);
-        let (mut cells, mut deep, mut na) = (0usize, 0usize, 0usize);
-        for _ in 0..400_000 {
-            let raw = match rng.next() % 3 {
-                0 => rng.opt_i64(),
-                _ => Some((rng.next() % 3000) as i64 - 50),
-            };
-            let limit = match rng.next() % 4 {
-                0 => u32::MAX,
-                1 => 0,
-                _ => (rng.next() % 2000) as u32,
-            };
-            let bar = (rng.next() % 5000) as usize;
-            let mask = (1usize << (rng.next() % 12)) - 1;
-            let got = vm_offset::dynamic_read(raw, limit, bar, mask);
-            let expected = dynamic_read_reference(raw, limit, bar, mask);
-            match (got, expected) {
-                (vm_offset::DynamicRead::Na, Ok(None)) => na += 1,
-                (vm_offset::DynamicRead::TooDeep(a), Err(b)) => {
-                    assert_eq!(a, b);
-                    deep += 1;
-                }
-                (vm_offset::DynamicRead::Cell(a), Ok(Some(b))) => {
-                    assert_eq!(a, b);
-                    cells += 1;
-                }
-                (got, expected) => panic!("{raw:?} {limit} {bar} {mask}: {got:?} vs {expected:?}"),
-            }
-            let decoded = match raw {
-                Some(v) if v >= 0 => u64::try_from(v).ok(),
-                _ => None,
-            };
-            assert_eq!(vm_offset::decode_offset(raw), decoded);
-        }
-        assert!(
-            cells > 10_000 && deep > 10_000 && na > 10_000,
-            "{cells} {deep} {na}"
-        );
-    }
-
-    /// Direct model of the driver bookkeeping of `Vm::run_realtime` (open,
-    /// validate, record the snapshot, ordinal, commit), with the snapshot
-    /// reduced to the bar it was taken at and `self.bars` grown on append.
-    #[derive(Default, Debug, PartialEq, Eq, Clone)]
-    struct ReferenceDriver {
-        open_bar: Option<usize>,
-        open_bar_appended: bool,
-        bar_snapshot: Option<usize>,
-        next_tick_ordinal: u32,
-    }
-
-    /// One tick on the model driver; `Err(())` is the `InvalidProgram`
-    /// error. Returns whether it rolled back.
-    fn reference_tick(
-        driver: &mut ReferenceDriver,
-        bars: &mut usize,
-        bar: usize,
-        close: bool,
-        bars_executed: &mut u32,
-    ) -> Result<bool, ()> {
-        if driver.open_bar.is_some_and(|open| open != bar) {
-            return Err(());
-        }
-        let first_tick_on_bar = driver.open_bar != Some(bar);
-        let mut rolled_back = false;
-        if first_tick_on_bar {
-            let last_committed = bars.saturating_sub(1);
-            let opening_new_bar = bar == *bars;
-            let rerunning_last = bar == last_committed && *bars > 0;
-            if !opening_new_bar && !rerunning_last {
-                return Err(());
-            }
-            driver.open_bar_appended = opening_new_bar;
-            if opening_new_bar {
-                *bars += 1;
-            }
-            driver.bar_snapshot = Some(bar);
-            driver.open_bar = Some(bar);
-        } else if driver.bar_snapshot.is_some() {
-            rolled_back = true;
-        }
-        driver.next_tick_ordinal = driver.next_tick_ordinal.saturating_add(1);
-        if close {
-            if driver.open_bar_appended {
-                *bars_executed += 1;
-            }
-            driver.open_bar = None;
-            driver.open_bar_appended = false;
-            driver.bar_snapshot = None;
-        }
-        Ok(rolled_back)
-    }
-
-    /// The same tick through the kernels, in `run_realtime`'s order.
-    fn kernel_tick(
-        driver: &mut vm_tick::TickDriver<usize>,
-        bars: &mut usize,
-        bar: usize,
-        close: bool,
-        bars_executed: &mut u32,
-    ) -> Result<bool, ()> {
-        let Some(start) = vm_tick::begin_tick(driver, *bars, bar) else {
-            return Err(());
-        };
-        let mut rolled_back = false;
-        if start != vm_tick::TickStart::Rollback {
-            if start == vm_tick::TickStart::Append {
-                *bars += 1;
-            }
-            vm_tick::open_bar(driver, bar, bar);
-        } else if driver.bar_snapshot.is_some() {
-            rolled_back = true;
-        }
-        vm_tick::finish_tick(driver, close, bars_executed);
-        Ok(rolled_back)
-    }
-
-    #[test]
-    fn tick_driver_matches_reference() {
-        let mut rng = Rng(0x7157_0000_0000_0001);
-        let (mut rejected, mut rollbacks, mut commits) = (0usize, 0usize, 0u32);
-        for _ in 0..20_000 {
-            let mut reference = ReferenceDriver::default();
-            let mut kernel = vm_tick::TickDriver::<usize>::default();
-            let start_bars = (rng.next() % 4) as usize;
-            let (mut rb, mut kb) = (start_bars, start_bars);
-            let (mut re, mut ke) = (0u32, 0u32);
-            for _ in 0..40 {
-                let bar = match rng.next() % 6 {
-                    0 => (rng.next() % 8) as usize,
-                    1 | 2 => rb,
-                    _ => rb.saturating_sub(1),
-                };
-                let close = rng.next() % 3 == 0;
-                let r = reference_tick(&mut reference, &mut rb, bar, close, &mut re);
-                let k = kernel_tick(&mut kernel, &mut kb, bar, close, &mut ke);
-                assert_eq!(r, k);
-                rejected += usize::from(r.is_err());
-                rollbacks += usize::from(r == Ok(true));
-                assert_eq!((rb, re), (kb, ke));
-                let kernel_view = ReferenceDriver {
-                    open_bar: kernel.open_bar,
-                    open_bar_appended: kernel.open_bar_appended,
-                    bar_snapshot: kernel.bar_snapshot,
-                    next_tick_ordinal: kernel.next_tick_ordinal,
-                };
-                assert_eq!(reference, kernel_view);
-            }
-            commits += re;
-        }
-        assert!(
-            rejected > 10_000 && rollbacks > 10_000 && commits > 10_000,
-            "{rejected} {rollbacks} {commits}"
-        );
-    }
-
-    /// Direct model of `splitmix64_at`.
-    fn splitmix64_reference(key: u64, index: u64) -> u64 {
-        let mut z = key.wrapping_add(index.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[test]
-    fn random_draw_matches_reference() {
-        let mut rng = Rng(0x5EED_0000_0000_0001);
-        for _ in 0..400_000 {
-            let key = rng.next();
-            let draws = match rng.next() % 4 {
-                0 => rng.next() % 64,
-                1 => u64::MAX - 1 - rng.next() % 64,
-                _ => rng.next() >> 1,
-            };
-            let (draw, next) = vm_tick::random_draw(key, draws);
-            assert_eq!(draw, splitmix64_reference(key, draws));
-            assert_eq!(next, draws + 1);
-        }
-        // Known answer: the first output of the default-seed stream.
-        assert_eq!(
-            vm_tick::splitmix64_at(super::DEFAULT_RANDOM_SEED, 0),
-            splitmix64_reference(super::DEFAULT_RANDOM_SEED, 0)
-        );
-    }
-}
-
-/// Differential tests of the heap kernels (`vm_heap_ops`,
-/// `vm_gc_roots`) against direct models of the handler logic,
-/// on random heaps, receivers, indices, values and budgets.
-#[cfg(test)]
-mod fin_vmheap_differential {
-    use super::vm_heap_ops::{self, HeapOpError, Place};
-    use super::{vm_gc_roots, TableCell};
-    use pinewasm_mir::{ElemType, HandleId, Heap, HeapObj, Value};
-
-    /// A small deterministic xorshift64* stream (no `rand` dependency).
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        }
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
-        }
-        fn elem_ty(&mut self) -> ElemType {
-            match self.below(7) {
-                0 => ElemType::Float,
-                1 => ElemType::Int,
-                2 => ElemType::Bool,
-                3 => ElemType::String,
-                4 => ElemType::Color,
-                5 => ElemType::Object(self.below(3) as u32),
-                _ => ElemType::Object(u32::MAX),
-            }
-        }
-        fn value(&mut self, handles: u32) -> Value {
-            match self.below(9) {
-                0 => Value::Na,
-                1 => Value::Bool(self.below(2) == 0),
-                2 => Value::Int(match self.below(4) {
-                    0 => i64::MIN,
-                    1 => i64::MAX,
-                    _ => self.below(9) as i64 - 3,
-                }),
-                3 => Value::Float(match self.below(4) {
-                    0 => -2.5,
-                    1 => 1.0e30,
-                    2 => 3.75,
-                    _ => -0.0,
-                }),
-                4 => Value::String("x".repeat(self.below(40) as usize)),
-                5 => Value::Color {
-                    r: 1,
-                    g: 2,
-                    b: 3,
-                    t: 4.0,
-                    input_origin: None,
-                },
-                _ => Value::Ref(HandleId(self.below(u64::from(handles) + 2) as u32)),
-            }
-        }
-        /// A value that conforms to `elem_ty` (or is `na`).
-        fn conforming(&mut self, elem_ty: ElemType) -> Value {
-            match (elem_ty, self.below(8)) {
-                (_, 0) => Value::Na,
-                (ElemType::Float, 1) => Value::Int(self.below(9) as i64 - 3),
-                (ElemType::Float, _) => Value::Float(0.5),
-                (ElemType::Int, _) => Value::Int(self.below(9) as i64 - 3),
-                (ElemType::Bool, _) => Value::Bool(true),
-                (ElemType::String, _) => Value::String("y".repeat(self.below(6) as usize)),
-                (ElemType::Color, _) => Value::Color {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    t: 0.0,
-                    input_origin: None,
-                },
-                (ElemType::Object(_), _) => Value::Ref(HandleId(self.below(4) as u32)),
-            }
-        }
-        /// A heap with a few arrays, a matrix and a map, small budgets.
-        fn heap(&mut self) -> Heap {
-            let max_elements = self.below(24) as usize;
-            let max_objects = 1 + self.below(8) as usize;
-            let mut heap = Heap::with_limits(usize::MAX / 2, max_objects);
-            let n = self.below(max_objects as u64 + 1);
-            for _ in 0..n {
-                let obj = match self.below(4) {
-                    0 | 1 => {
-                        let elem_ty = self.elem_ty();
-                        let len = self.below(4);
-                        let items = (0..len).map(|_| self.value(4)).collect();
-                        HeapObj::Array { elem_ty, items }
-                    }
-                    2 => HeapObj::Matrix {
-                        elem_ty: ElemType::Float,
-                        rows: 1,
-                        cols: 1,
-                        items: vec![Value::Float(1.0)],
-                    },
-                    _ => HeapObj::Map {
-                        key_ty: ElemType::Int,
-                        val_ty: ElemType::Int,
-                        entries: vec![(Value::Int(1), Value::Int(2))],
-                    },
-                };
-                let _ = heap.alloc(obj);
-            }
-            // Re-cap the element budget below the current live count sometimes.
-            let live = heap.live_elements();
-            let cap = live + max_elements.min(3);
-            let mut capped = Heap::with_limits(cap, max_objects);
-            for i in 0..heap.arena_len() {
-                if let Some(obj) = heap.get(HandleId(i as u32)) {
-                    let _ = capped.alloc(obj.clone());
-                }
-            }
-            capped
-        }
-    }
-
-    /// Model of `coerce_element` (error = mismatch).
-    fn coerce_reference(elem_ty: ElemType, value: Value) -> Result<Value, HeapOpError> {
-        if matches!(value, Value::Na) {
-            return Ok(Value::Na);
-        }
-        let ok = match (elem_ty, &value) {
-            (ElemType::Float, Value::Float(_)) => true,
-            (ElemType::Float, Value::Int(i)) => return Ok(Value::from_f64(*i as f64)),
-            (ElemType::Int, Value::Int(_)) => true,
-            (ElemType::Bool, Value::Bool(_)) => true,
-            (ElemType::String, Value::String(_)) => true,
-            (ElemType::Color, Value::Color { .. }) => true,
-            (ElemType::Object(_), Value::Ref(_)) => true,
-            _ => false,
-        };
-        if ok {
-            Ok(value)
-        } else {
-            Err(HeapOpError::ElemMismatch(elem_ty))
-        }
-    }
-
-    fn reserve_str_reference(
-        allocated: &mut usize,
-        max: usize,
-        bytes: usize,
-    ) -> Result<(), HeapOpError> {
-        let attempted = allocated.saturating_add(bytes);
-        if attempted > max {
-            return Err(HeapOpError::StringLimit { attempted });
-        }
-        *allocated = attempted;
-        Ok(())
-    }
-
-    fn string_len(value: &Value) -> usize {
-        match value {
-            Value::String(s) => s.len(),
-            _ => 0,
-        }
-    }
-
-    /// Model of the prologue of `call_array_op` (`receiver_handle`, `array_meta`).
-    fn prologue_reference(
-        heap: &Heap,
-        recv: &Value,
-    ) -> Result<(HandleId, ElemType, usize), HeapOpError> {
-        let h = match recv {
-            Value::Ref(h) => *h,
-            Value::Na => return Err(HeapOpError::NaReceiver),
-            _ => return Err(HeapOpError::NotCollection),
-        };
-        match heap.get(h) {
-            Some(HeapObj::Array { elem_ty, items }) => Ok((h, *elem_ty, items.len())),
-            _ => Err(HeapOpError::NotArray),
-        }
-    }
-
-    fn index_reference(value: &Value) -> Result<i64, HeapOpError> {
-        match value {
-            Value::Int(i) => Ok(*i),
-            Value::Float(f) => Ok(*f as i64),
-            _ => Err(HeapOpError::IndexNa),
-        }
-    }
-
-    /// Model of the `ArrayPush`/`ArrayUnshift`/`ArrayInsert` growth sequence
-    /// (charge cell, charge string, coerce, write).
-    fn grow_reference(
-        heap: &mut Heap,
-        allocated: &mut usize,
-        max: usize,
-        h: HandleId,
-        elem_ty: ElemType,
-        value: &Value,
-        place: Place,
-    ) -> Result<(), HeapOpError> {
-        let clone_bytes = string_len(value);
-        heap.reserve(1).map_err(HeapOpError::Heap)?;
-        if let Err(error) = reserve_str_reference(allocated, max, clone_bytes) {
-            heap.release(1);
-            return Err(error);
-        }
-        let v = match coerce_reference(elem_ty, value.clone()) {
-            Ok(value) => value,
-            Err(error) => {
-                heap.release(1);
-                return Err(error);
-            }
-        };
-        if let Some(HeapObj::Array { items, .. }) = heap.get_mut(h) {
-            match place {
-                Place::Back => items.push(v),
-                Place::Front => items.insert(0, v),
-                Place::At(i) => items.insert(i, v),
-            }
-        }
-        Ok(())
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum Op {
-        Push,
-        Unshift,
-        Insert,
-        Set,
-    }
-
-    fn reference(
-        op: Op,
-        heap: &mut Heap,
-        allocated: &mut usize,
-        max: usize,
-        recv: &Value,
-        index: &Value,
-        value: &Value,
-    ) -> Result<(), HeapOpError> {
-        let (h, elem_ty, len) = prologue_reference(heap, recv)?;
-        match op {
-            Op::Push => grow_reference(heap, allocated, max, h, elem_ty, value, Place::Back),
-            Op::Unshift => grow_reference(heap, allocated, max, h, elem_ty, value, Place::Front),
-            Op::Insert => {
-                let idx = index_reference(index)?;
-                if idx < 0 || idx as usize > len {
-                    return Err(HeapOpError::OutOfBounds { index: idx, len });
-                }
-                grow_reference(
-                    heap,
-                    allocated,
-                    max,
-                    h,
-                    elem_ty,
-                    value,
-                    Place::At(idx as usize),
-                )
-            }
-            Op::Set => {
-                let idx = index_reference(index)?;
-                let at = if idx < 0 {
-                    // A negative index counts from the end.
-                    usize::try_from(idx.unsigned_abs())
-                        .ok()
-                        .filter(|from_end| *from_end <= len)
-                        .map(|from_end| len - from_end)
-                } else {
-                    usize::try_from(idx).ok().filter(|at| *at < len)
-                };
-                let Some(at) = at else {
-                    return Err(HeapOpError::OutOfBounds { index: idx, len });
-                };
-                reserve_str_reference(allocated, max, string_len(value))?;
-                let v = coerce_reference(elem_ty, value.clone())?;
-                if let Some(HeapObj::Array { items, .. }) = heap.get_mut(h) {
-                    items[at] = v;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn kernel(
-        op: Op,
-        heap: &mut Heap,
-        allocated: &mut usize,
-        max: usize,
-        recv: &Value,
-        index: &Value,
-        value: &Value,
-    ) -> Result<(), HeapOpError> {
-        match op {
-            Op::Push => vm_heap_ops::array_push(heap, allocated, max, recv, value),
-            Op::Unshift => vm_heap_ops::array_unshift(heap, allocated, max, recv, value),
-            Op::Insert => vm_heap_ops::array_insert(heap, allocated, max, recv, index, value),
-            Op::Set => vm_heap_ops::array_set(heap, allocated, max, recv, index, value),
-        }
-    }
-
-    /// The kernels agree with the model arms on every success and on
-    /// every failure's error, except that an element mismatch now wins over a
-    /// budget failure; and every kernel failure leaves the heap and the
-    /// string counter unchanged (the model could leave the counter
-    /// charged).
-    #[test]
-    fn array_kernels_match_reference() {
-        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let (mut ok, mut atomic_fix, mut precedence) = (0u32, 0u32, 0u32);
-        for _ in 0..150_000 {
-            let heap0 = rng.heap();
-            let op = match rng.below(4) {
-                0 => Op::Push,
-                1 => Op::Unshift,
-                2 => Op::Insert,
-                _ => Op::Set,
-            };
-            let recv = match rng.below(6) {
-                0 => rng.value(8),
-                _ => Value::Ref(HandleId(rng.below(heap0.arena_len() as u64 + 1) as u32)),
-            };
-            let index = match rng.below(5) {
-                0 => rng.value(4),
-                _ => Value::Int(rng.below(7) as i64 - 1),
-            };
-            let value = match (rng.below(3), &recv) {
-                (0, _) => rng.value(8),
-                (_, Value::Ref(h)) => match heap0.get(*h) {
-                    Some(HeapObj::Array { elem_ty, .. }) => rng.conforming(*elem_ty),
-                    _ => rng.value(8),
-                },
-                _ => rng.value(8),
-            };
-            let max = rng.below(60) as usize;
-            let allocated0 = rng.below(50) as usize;
-
-            let (mut ha, mut aa) = (heap0.clone(), allocated0);
-            let (mut hb, mut ab) = (heap0.clone(), allocated0);
-            let ra = reference(op, &mut ha, &mut aa, max, &recv, &index, &value);
-            let rb = kernel(op, &mut hb, &mut ab, max, &recv, &index, &value);
-            match (&ra, &rb) {
-                (Ok(()), Ok(())) => {
-                    ok += 1;
-                    assert_eq!(ha, hb, "{op:?}");
-                    assert_eq!(aa, ab, "{op:?}");
-                }
-                (Err(ea), Err(eb)) => {
-                    assert_eq!(hb, heap0, "{op:?}: kernel failure changed the heap");
-                    assert_eq!(
-                        ab, allocated0,
-                        "{op:?}: kernel failure charged the string budget"
-                    );
-                    assert_eq!(ha, heap0, "{op:?}: model failure changed the heap");
-                    if aa != allocated0 {
-                        atomic_fix += 1;
-                    }
-                    if ea != eb {
-                        precedence += 1;
-                        assert!(
-                            matches!(eb, HeapOpError::ElemMismatch(_))
-                                && matches!(
-                                    ea,
-                                    HeapOpError::Heap(_) | HeapOpError::StringLimit { .. }
-                                ),
-                            "{op:?}: {ea:?} vs {eb:?}"
-                        );
-                    }
-                }
-                _ => panic!("{op:?}: model {ra:?}, kernel {rb:?}"),
-            }
-        }
-        assert!(ok > 5_000, "too few successes: {ok}");
-        assert!(
-            atomic_fix > 50,
-            "too few fixed partial effects: {atomic_fix}"
-        );
-        assert!(precedence > 50, "too few precedence changes: {precedence}");
-    }
-
-    /// Model of `F::MatrixNew`.
-    fn matrix_new_reference(
-        heap: &mut Heap,
-        allocated: &mut usize,
-        max: usize,
-        args: &[Value; 4],
-    ) -> Result<HandleId, HeapOpError> {
-        let dim = |v: &Value| match v {
-            Value::Int(i) if *i >= 0 => usize::try_from(*i).map_err(|_| HeapOpError::DimTooLarge),
-            Value::Int(_) => Err(HeapOpError::DimNegative),
-            _ => Err(HeapOpError::DimNa),
-        };
-        let rows = dim(&args[0])?;
-        let cols = dim(&args[1])?;
-        let elem_ty = ElemType::from_tag(match &args[3] {
-            Value::Int(t) => *t,
-            _ => 0,
-        })
-        .unwrap_or(ElemType::Float);
-        let count = rows.checked_mul(cols).ok_or(HeapOpError::CountOverflow)?;
-        heap.reserve(count).map_err(HeapOpError::Heap)?;
-        heap.release(count);
-        let string_bytes = match &args[2] {
-            Value::String(s) => s
-                .len()
-                .checked_mul(count)
-                .ok_or(HeapOpError::StringCloneOverflow)?,
-            _ => 0,
-        };
-        reserve_str_reference(allocated, max, string_bytes)?;
-        let initial = coerce_reference(elem_ty, args[2].clone())?;
-        let items = vec![initial; count];
-        heap.alloc(HeapObj::Matrix {
-            elem_ty,
-            rows,
-            cols,
-            items,
-        })
-        .map_err(HeapOpError::Heap)
-    }
-
-    #[test]
-    fn matrix_new_matches_reference() {
-        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
-        let (mut ok, mut atomic_fix) = (0u32, 0u32);
-        for _ in 0..40_000 {
-            let heap0 = rng.heap();
-            let dim = |rng: &mut Rng| match rng.below(8) {
-                0 => rng.value(2),
-                1 => Value::Int(-1 - rng.below(3) as i64),
-                2 => Value::Int(1 << 32),
-                3 => Value::Int(i64::MAX),
-                _ => Value::Int(rng.below(4) as i64),
-            };
-            let tag = match rng.below(4) {
-                0 => rng.value(2),
-                1 => Value::Int(rng.below(6) as i64),
-                2 => Value::Int(1000 + rng.below(3) as i64),
-                _ => Value::Int(1000 + (1i64 << 32)),
-            };
-            let initial = match rng.below(3) {
-                0 => rng.value(4),
-                _ => {
-                    let t = match &tag {
-                        Value::Int(t) => *t,
-                        _ => 0,
-                    };
-                    rng.conforming(ElemType::from_tag(t).unwrap_or(ElemType::Float))
-                }
-            };
-            let args = [dim(&mut rng), dim(&mut rng), initial, tag];
-            let max = rng.below(200) as usize;
-            let allocated0 = rng.below(100) as usize;
-            let (mut ha, mut aa) = (heap0.clone(), allocated0);
-            let (mut hb, mut ab) = (heap0.clone(), allocated0);
-            let ra = matrix_new_reference(&mut ha, &mut aa, max, &args);
-            let rb = vm_heap_ops::matrix_new(
-                &mut hb, &mut ab, max, &args[0], &args[1], &args[2], &args[3],
-            );
-            match (&ra, &rb) {
-                (Ok(a), Ok(b)) => {
-                    ok += 1;
-                    assert_eq!(a, b);
-                    assert_eq!(ha, hb);
-                    assert_eq!(aa, ab);
-                }
-                (Err(ea), Err(eb)) => {
-                    assert_eq!(hb, heap0);
-                    assert_eq!(ab, allocated0, "kernel failure charged the string budget");
-                    assert_eq!(ha, heap0);
-                    if aa != allocated0 {
-                        atomic_fix += 1;
-                    }
-                    if ea != eb {
-                        assert!(
-                            matches!(eb, HeapOpError::ElemMismatch(_))
-                                && matches!(
-                                    ea,
-                                    HeapOpError::Heap(_)
-                                        | HeapOpError::StringLimit { .. }
-                                        | HeapOpError::StringCloneOverflow
-                                ),
-                            "{ea:?} vs {eb:?}"
-                        );
-                    }
-                }
-                _ => panic!("model {ra:?}, kernel {rb:?}"),
-            }
-        }
-        assert!(ok > 2_000, "too few successes: {ok}");
-        assert!(
-            atomic_fix > 20,
-            "too few fixed partial effects: {atomic_fix}"
-        );
-    }
-
-    /// Model of the `TableCell::visit_values` order.
-    fn cell_values_reference(cell: &TableCell) -> Vec<&Value> {
-        [
-            &cell.text,
-            &cell.width,
-            &cell.height,
-            &cell.text_color,
-            &cell.text_halign,
-            &cell.text_valign,
-            &cell.text_size,
-            &cell.bgcolor,
-            &cell.tooltip,
-            &cell.text_font_family,
-            &cell.text_formatting,
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
-
-    #[test]
-    fn gc_roots_kernel_matches_reference() {
-        let mut rng = Rng(0x94D0_49BB_1331_11EB);
-        let mut seen = 0usize;
-        for _ in 0..5_000 {
-            let slots: Vec<Vec<Value>> = (0..rng.below(4))
-                .map(|_| (0..rng.below(5)).map(|_| rng.value(50)).collect())
-                .collect();
-            let stack: Vec<Value> = (0..rng.below(6)).map(|_| rng.value(50)).collect();
-            let call_args: Vec<Value> = (0..rng.below(4)).map(|_| rng.value(50)).collect();
-            let live: Vec<Vec<HandleId>> = (0..rng.below(4))
-                .map(|_| {
-                    (0..rng.below(4))
-                        .map(|_| HandleId(rng.below(50) as u32))
-                        .collect()
-                })
-                .collect();
-            let opt = |rng: &mut Rng| {
-                if rng.below(3) == 0 {
-                    Some(rng.value(50))
-                } else {
-                    None
-                }
-            };
-            let cells: Vec<TableCell> = (0..rng.below(4))
-                .map(|_| TableCell {
-                    text: opt(&mut rng),
-                    width: opt(&mut rng),
-                    height: opt(&mut rng),
-                    text_color: opt(&mut rng),
-                    text_halign: opt(&mut rng),
-                    text_valign: opt(&mut rng),
-                    text_size: opt(&mut rng),
-                    bgcolor: opt(&mut rng),
-                    tooltip: opt(&mut rng),
-                    text_font_family: opt(&mut rng),
-                    text_formatting: opt(&mut rng),
-                    merged: rng.below(2) == 0,
-                    merge: None,
-                })
-                .collect();
-
-            // Model of the `gc_roots` body (with one table holding `cells`).
-            let mut expected = Vec::new();
-            let push = |roots: &mut Vec<HandleId>, v: &Value| {
-                if let Value::Ref(h) = v {
-                    roots.push(*h);
-                }
-            };
-            for slot in &slots {
-                for cell in slot {
-                    push(&mut expected, cell);
-                }
-            }
-            for v in &stack {
-                push(&mut expected, v);
-            }
-            for v in &call_args {
-                push(&mut expected, v);
-            }
-            for kind in &live {
-                expected.extend(kind.iter().copied());
-            }
-            expected.push(HandleId(7));
-            for cell in &cells {
-                for v in cell_values_reference(cell) {
-                    push(&mut expected, v);
-                }
-            }
-
-            let mut got = vm_gc_roots::gc_roots_core(&slots, &stack, &call_args, &live);
-            got.push(HandleId(7));
-            for cell in &cells {
-                vm_gc_roots::push_cell_roots(&mut got, cell);
-            }
-            seen += got.len();
-            assert_eq!(got, expected);
-        }
-        assert!(seen > 10_000, "too few roots: {seen}");
-    }
-}
-
-/// Differential tests for the `WINDOW_MEAN` kernel against a direct
-/// loop model.
-#[cfg(test)]
-mod fin_vmkernc_differential {
-    use super::vm_window::{self, MeanOut};
-    use pinewasm_mir::Value;
-
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        }
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
-        }
-        fn cell(&mut self, na_rate: u64) -> Value {
-            match self.below(na_rate + 12) {
-                0 => Value::Bool(true),
-                1 => Value::String("s".into()),
-                2..=4 => Value::Int(self.below(19) as i64 - 9),
-                n if n < 12 => Value::Float(match self.below(5) {
-                    0 => 1.0e308,
-                    1 => -0.0,
-                    2 => 0.1,
-                    3 => -3.25,
-                    _ => 7.5,
-                }),
-                _ => Value::Na,
-            }
-        }
-    }
-
-    /// Model of the `exec_window_mean` computation (without metering,
-    /// slot lookup and the length-0 guard); `Err(index)` is a type mismatch
-    /// at that ring index.
-    fn reference(history: &[Value], bar: usize, len: usize, mask: usize) -> Result<Value, usize> {
-        if bar + 1 < len {
-            return Ok(Value::Na);
-        }
-        let start = (bar + 1 - len) & mask;
-        let mut sum = 0.0f64;
-        let mut all_present = true;
-        let first_len = len.min(history.len() - start);
-        'window: for (base, cells) in [
-            (start, &history[start..start + first_len]),
-            (0, &history[..len - first_len]),
-        ] {
-            for (i, cell) in cells.iter().enumerate() {
-                match cell {
-                    Value::Float(v) => sum += v,
-                    Value::Int(v) => sum += *v as f64,
-                    Value::Na => {
-                        all_present = false;
-                        break 'window;
-                    }
-                    _ => return Err(base + i),
-                }
-            }
-        }
-        Ok(if all_present {
-            Value::from_f64(sum / len as f64)
-        } else {
-            Value::Na
-        })
-    }
-
-    fn kernel(history: &[Value], bar: usize, len: u32, mask: usize) -> Result<Value, usize> {
-        match vm_window::window_mean::<f64, Value>(history, bar, len, mask) {
-            MeanOut::Na => Ok(Value::Na),
-            MeanOut::Mean(mean) => Ok(Value::from_f64(mean)),
-            MeanOut::Mismatch(index) => Err(index),
-        }
-    }
-
-    fn same(a: &Result<Value, usize>, b: &Result<Value, usize>) -> bool {
-        match (a, b) {
-            (Ok(Value::Float(x)), Ok(Value::Float(y))) => x.to_bits() == y.to_bits(),
-            _ => a == b,
-        }
-    }
-
-    #[test]
-    fn window_mean_kernel_matches_reference() {
-        let mut rng = Rng(0x5EED_CAFE);
-        let (mut means, mut nas, mut mismatches) = (0u32, 0u32, 0u32);
-        for round in 0..20_000 {
-            let ring = 1usize << rng.below(6);
-            let mask = ring - 1;
-            let na_rate = if round % 2 == 0 { 0 } else { 3 };
-            let history: Vec<Value> = (0..ring).map(|_| rng.cell(na_rate)).collect();
-            let len = 1 + rng.below(ring as u64) as u32;
-            let bar = match rng.below(4) {
-                0 => rng.below(ring as u64) as usize,
-                _ => rng.below(1000) as usize,
-            };
-            let expected = reference(&history, bar, len as usize, mask);
-            let got = kernel(&history, bar, len, mask);
-            assert!(
-                same(&got, &expected),
-                "ring {history:?} bar {bar} len {len}: {got:?} vs {expected:?}"
-            );
-            match expected {
-                Ok(Value::Na) => nas += 1,
-                Ok(_) => means += 1,
-                Err(_) => mismatches += 1,
-            }
-        }
-        assert!(means > 1_000 && nas > 1_000 && mismatches > 1_000);
-    }
-
-    #[test]
-    fn window_mean_kernel_panics_where_the_reference_panics() {
-        // A window longer than the ring (never built by the VM: the ring is
-        // sized from the history depth) panics in both versions.
-        let history = vec![Value::Float(1.0); 2];
-        let r = std::panic::catch_unwind(|| reference(&history, 9, 7, 1));
-        let k = std::panic::catch_unwind(|| kernel(&history, 9, 7, 1));
-        assert!(r.is_err() && k.is_err());
-    }
-}
-
 /// The charge-then-allocate collection arms refund
 /// their string charge when the object cap rejects the allocation.
 #[cfg(test)]
@@ -18586,16 +17447,12 @@ mod fin_vmkernc_f3 {
     }
 }
 
-/// Differential checks for the `ArrayNew` kernel against a direct model of the
-/// operation. The model below deliberately spells out each operation
-/// rather than calling the extracted helpers, so the comparison can catch an
-/// ordering or accounting regression in the kernel itself.
 #[cfg(test)]
-mod fin_vmkernc_array_new_differential {
+mod array_new_tests {
     use super::vm_heap_ops::{self, HeapOpError};
     use super::{MarketData, RunOptions, RuntimeErrorKind, Vm};
     use pinewasm_hir::CollectionFunc;
-    use pinewasm_mir::{ElemType, HandleId, Heap, HeapLimitKind, HeapObj, Value};
+    use pinewasm_mir::{ElemType, Heap, HeapLimitKind, HeapObj, Value};
 
     fn vm_with_options(options: RunOptions) -> Vm {
         let parsed = pinewasm_parse::parse("indicator(\"C\")\nplot(close)\n");
@@ -18613,116 +17470,19 @@ mod fin_vmkernc_array_new_differential {
         Vm::new(&program, &data, &options).expect("small VM state")
     }
 
-    fn array_new_reference(
-        heap: &mut Heap,
-        allocated: &mut usize,
-        max_string: usize,
-        size: usize,
-        elem_ty: ElemType,
-        initial_arg: &Value,
-    ) -> Result<HandleId, HeapOpError> {
-        // Inline order: reserve/release preflight, checked
-        // repeated-string projection, coercion, string charge, then alloc.
-        if let Err(error) = heap.reserve(size) {
-            return Err(HeapOpError::Heap(error));
-        }
-        heap.release(size);
-
-        let bytes = match initial_arg {
-            Value::String(value) => match value.len().checked_mul(size) {
-                Some(bytes) => bytes,
-                None => return Err(HeapOpError::StringCloneOverflow),
-            },
-            _ => 0,
-        };
-        let initial = match (elem_ty, initial_arg) {
-            (_, Value::Na) => Value::Na,
-            (ElemType::Float, Value::Float(_)) => initial_arg.clone(),
-            (ElemType::Float, Value::Int(value)) => Value::from_f64(*value as f64),
-            (ElemType::Int, Value::Int(_)) => initial_arg.clone(),
-            (ElemType::Bool, Value::Bool(_)) => initial_arg.clone(),
-            (ElemType::String, Value::String(_)) => initial_arg.clone(),
-            (ElemType::Color, Value::Color { .. }) => initial_arg.clone(),
-            (ElemType::Object(_), Value::Ref(_)) => initial_arg.clone(),
-            _ => return Err(HeapOpError::ElemMismatch(elem_ty)),
-        };
-
-        let charged_before = *allocated;
-        let attempted = allocated.saturating_add(bytes);
-        if attempted > max_string {
-            return Err(HeapOpError::StringLimit { attempted });
-        }
-        *allocated = attempted;
-        let items = vec![initial; size];
-        match heap.alloc(HeapObj::Array { elem_ty, items }) {
-            Ok(handle) => Ok(handle),
-            Err(error) => {
-                *allocated = charged_before;
-                Err(HeapOpError::Heap(error))
-            }
-        }
-    }
-
-    fn assert_matches_reference(
-        heap: Heap,
-        allocated: usize,
-        max_string: usize,
-        size: usize,
-        elem_ty: ElemType,
-        initial: &Value,
-    ) -> (Result<HandleId, HeapOpError>, Heap, usize) {
-        let before_heap = heap.clone();
-        let before_allocated = allocated;
-
-        let mut reference_heap = heap.clone();
-        let mut reference_allocated = allocated;
-        let expected = array_new_reference(
-            &mut reference_heap,
-            &mut reference_allocated,
-            max_string,
-            size,
-            elem_ty,
-            initial,
-        );
-
-        let mut actual_heap = heap;
-        let mut actual_allocated = allocated;
-        let actual = vm_heap_ops::array_new(
-            &mut actual_heap,
-            &mut actual_allocated,
-            max_string,
-            size,
-            elem_ty,
-            initial,
-        );
-
-        assert_eq!(actual, expected);
-        assert_eq!(actual_heap, reference_heap);
-        assert_eq!(actual_allocated, reference_allocated);
-        if actual.is_err() {
-            assert_eq!(
-                actual_heap, before_heap,
-                "failed construction changed heap state"
-            );
-            assert_eq!(
-                actual_allocated, before_allocated,
-                "failed construction changed string accounting"
-            );
-        }
-        (actual, actual_heap, actual_allocated)
-    }
-
     #[test]
-    fn success_zero_size_and_repeated_string_bytes_match_the_reference() {
-        let (created, heap, allocated) = assert_matches_reference(
-            Heap::with_limits(8, 8),
-            0,
+    fn success_zero_size_and_repeated_string_bytes() {
+        let mut heap = Heap::with_limits(8, 8);
+        let mut allocated = 0;
+        let handle = vm_heap_ops::array_new(
+            &mut heap,
+            &mut allocated,
             6,
             3,
             ElemType::String,
             &Value::String("xy".to_string()),
-        );
-        let handle = created.expect("three string elements fit both budgets");
+        )
+        .expect("three string elements fit both budgets");
         assert_eq!(allocated, 6);
         assert_eq!(heap.live_elements(), 3);
         assert_eq!(
@@ -18733,15 +17493,17 @@ mod fin_vmkernc_array_new_differential {
             })
         );
 
-        let (created, heap, allocated) = assert_matches_reference(
-            Heap::with_limits(0, 1),
-            4,
+        let mut heap = Heap::with_limits(0, 1);
+        let mut allocated = 4;
+        let handle = vm_heap_ops::array_new(
+            &mut heap,
+            &mut allocated,
             4,
             0,
             ElemType::String,
             &Value::String("unused".to_string()),
-        );
-        let handle = created.expect("zero-size arrays need no element or string budget");
+        )
+        .expect("zero-size arrays need no element or string budget");
         assert_eq!(allocated, 4);
         assert_eq!(heap.live_elements(), 0);
         assert_eq!(heap.len(), 1);
@@ -18756,9 +17518,12 @@ mod fin_vmkernc_array_new_differential {
 
     #[test]
     fn capacity_and_coercion_errors_keep_their_source_precedence() {
-        let (result, _, _) = assert_matches_reference(
-            Heap::with_limits(0, 4),
-            0,
+        let mut heap = Heap::with_limits(0, 4);
+        let before = heap.clone();
+        let mut allocated = 0;
+        let result = vm_heap_ops::array_new(
+            &mut heap,
+            &mut allocated,
             0,
             1,
             ElemType::Float,
@@ -18768,23 +17533,32 @@ mod fin_vmkernc_array_new_differential {
             result,
             Err(HeapOpError::Heap(error)) if error.kind == HeapLimitKind::Elements
         ));
+        assert_eq!(heap, before);
+        assert_eq!(allocated, 0);
 
-        let (result, _, _) = assert_matches_reference(
-            Heap::with_limits(4, 4),
-            2,
+        let mut heap = Heap::with_limits(4, 4);
+        let before = heap.clone();
+        let mut allocated = 2;
+        let result = vm_heap_ops::array_new(
+            &mut heap,
+            &mut allocated,
             2,
             1,
             ElemType::Float,
             &Value::String("x".to_string()),
         );
         assert_eq!(result, Err(HeapOpError::ElemMismatch(ElemType::Float)));
+        assert_eq!(heap, before);
+        assert_eq!(allocated, 2);
     }
 
     #[test]
     fn cumulative_string_limit_failure_is_atomic_and_reports_the_attempted_total() {
-        let (result, heap, allocated) = assert_matches_reference(
-            Heap::with_limits(8, 8),
-            5,
+        let mut heap = Heap::with_limits(8, 8);
+        let mut allocated = 5;
+        let result = vm_heap_ops::array_new(
+            &mut heap,
+            &mut allocated,
             10,
             3,
             ElemType::String,
@@ -18806,9 +17580,10 @@ mod fin_vmkernc_array_new_differential {
         })
         .expect("occupy the only object slot");
         let before_heap = heap.clone();
-        let (result, after_heap, allocated) = assert_matches_reference(
-            heap,
-            1,
+        let mut allocated = 1;
+        let result = vm_heap_ops::array_new(
+            &mut heap,
+            &mut allocated,
             3,
             2,
             ElemType::String,
@@ -18818,7 +17593,7 @@ mod fin_vmkernc_array_new_differential {
             result,
             Err(HeapOpError::Heap(error)) if error.kind == HeapLimitKind::Objects
         ));
-        assert_eq!(after_heap, before_heap);
+        assert_eq!(heap, before_heap);
         assert_eq!(allocated, 1);
     }
 

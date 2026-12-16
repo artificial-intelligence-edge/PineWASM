@@ -26,6 +26,13 @@ of repository visibility. Forks and copies cannot report their validation as
 PineWASM's own. See [platform support](platform-support.md) for the host,
 target, and feature matrix.
 
+Tests behind a crate feature, such as the `aeneas` extraction roots and the
+tests that compare them with the shipped code, run only in the `all-features`
+stage. Only the linux-x64 leg of the `rust` job runs that stage; the
+macos-arm64 leg runs the default-feature tests, and the `msrv` job only
+compiles the all-feature targets. When `ci-reuse` accepts an earlier result
+for the same inputs, the job skips this stage with its other steps.
+
 The final `CI result` check rejects failed, cancelled, missing, or unexpectedly
 skipped selected jobs. Rust tests and package builds wait for the required
 policy checks; the secret and policy checks also cover commits added since the base.

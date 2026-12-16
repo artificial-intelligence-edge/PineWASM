@@ -20,6 +20,8 @@ use thiserror::Error;
 #[cfg(feature = "aeneas")]
 pub mod aeneas_roots_csil_stackify;
 
+#[cfg(test)]
+mod csil_lower_fix2_tests;
 mod flow_alias;
 #[cfg(test)]
 mod flow_pass_tests;
@@ -308,8 +310,9 @@ pub fn lower_mir_with_pass_record(mir: &MirBody) -> Result<LoweredWithPassRecord
     })
 }
 
-/// [`lower_mir`] with the optimization pipeline supplied by the caller, so
-/// tests can lower the same MIR through the `cfg(test)` reference passes.
+/// [`lower_mir`] with the optimization pipeline supplied by the caller: the
+/// validated and pass-capturing entry points run their own stage loops, and
+/// tests pass a no-op to lower without optimizing.
 fn lower_mir_with(
     mir: &MirBody,
     optimize: impl FnOnce(&mut Vec<CsilInstr>, &mut Vec<Span>, &[crate::SlotDef]),
@@ -419,7 +422,6 @@ pub(crate) fn stackified_for_tests(mir: &MirBody) -> (Vec<CsilInstr>, Vec<Span>)
 /// Aeneas extracts (index `while` loops with at most one level of early
 /// exit, no `format!`, no string processing); MIR constants, whose payloads
 /// carry `f64` and `String`, cross into CSIL only through [`const_instr`].
-/// `cfg(test)` keeps the prior form as a differential reference.
 fn stackify(blocks: &[MirBlock]) -> Result<LowerCtx, LowerError> {
     let count = blocks.len();
     if count == 0 {
@@ -1018,8 +1020,8 @@ fn mark_branch_target(targets: &mut [bool], target: u32) {
 /// mask as the certificate of this rewrite.
 ///
 /// Lowering runs this pass as a stage of [`optimize_stage`]; the named
-/// function stays as the pass's reference form (an extraction entry point, and the
-/// tests' differential reference).
+/// function stays as the pass's reference form (an extraction entry point,
+/// and what the tests compare the stage chain with).
 #[cfg_attr(not(test), allow(dead_code))]
 fn elide_dead_constant_stores(
     code: &mut Vec<CsilInstr>,
@@ -1034,9 +1036,8 @@ fn elide_dead_constant_stores(
 /// instructions of every erased literal store.
 ///
 /// Written in the subset Aeneas extracts (index `while` loops, one match arm
-/// per opcode, explicit bounds checks); `cfg(test)` keeps the
-/// iterator-based form of the pass as a differential reference. `code` is a
-/// `&Vec` so the extracted indexing is the vector's.
+/// per opcode, explicit bounds checks). `code` is a `&Vec` so the extracted
+/// indexing is the vector's.
 #[allow(clippy::ptr_arg)]
 fn dead_constant_store_keep(code: &Vec<CsilInstr>, slots: &[crate::SlotDef]) -> Vec<bool> {
     let mut observed = persistent_slots(slots);
@@ -1098,8 +1099,8 @@ fn dead_constant_store_keep(code: &Vec<CsilInstr>, slots: &[crate::SlotDef]) -> 
 /// [`retain_instructions`], like [`elide_dead_constant_stores`].
 ///
 /// Lowering runs this pass as a stage of [`optimize_stage`]; the named
-/// function stays as the pass's reference form (an extraction entry point, and the
-/// tests' differential reference).
+/// function stays as the pass's reference form (an extraction entry point,
+/// and what the tests compare the stage chain with).
 #[cfg_attr(not(test), allow(dead_code))]
 fn coalesce_single_use_slots(
     code: &mut Vec<CsilInstr>,
@@ -1182,8 +1183,8 @@ fn single_use_slot_keep(code: &Vec<CsilInstr>, slots: &[crate::SlotDef]) -> Vec<
 /// table as the certificate of this rewrite.
 ///
 /// Lowering runs this pass as a stage of [`optimize_stage`]; the named
-/// function stays as the pass's reference form (an extraction entry point, and the
-/// tests' differential reference).
+/// function stays as the pass's reference form (an extraction entry point,
+/// and what the tests compare the stage chain with).
 #[cfg_attr(not(test), allow(dead_code))]
 fn coalesce_entry_aliases(
     code: &mut Vec<CsilInstr>,
@@ -1302,8 +1303,7 @@ fn rename_entry_aliases(code: &mut Vec<CsilInstr>, aliases: &Vec<u32>) {
 ///
 /// Written in the subset Aeneas extracts (index `while` loops, one match arm
 /// per jump opcode, fresh vectors instead of `Vec::retain` closures) so that the
-/// extracted code is exactly this code; `cfg(test)` keeps the `retain`-based
-/// form as a differential reference.
+/// extracted code is exactly this code.
 fn retain_instructions(code: &mut Vec<CsilInstr>, spans: &mut Vec<Span>, keep: &[bool]) {
     let mut all_kept = true;
     let mut index = 0;
@@ -2958,3265 +2958,6 @@ mod alias_tests {
     }
 }
 
-/// Differential tests pinning the Aeneas-extractable `retain_instructions`
-/// to a `Vec::retain` form kept below as the reference, including which
-/// inputs panic.
-#[cfg(test)]
-mod retain_reference_tests {
-    use super::*;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-
-    /// The `Vec::retain` implementation, kept as the reference.
-    fn retain_instructions_reference(
-        code: &mut Vec<CsilInstr>,
-        spans: &mut Vec<Span>,
-        keep: &[bool],
-    ) {
-        if keep.iter().all(|keep| *keep) {
-            return;
-        }
-        let mut addresses = Vec::with_capacity(code.len() + 1);
-        let mut next = 0u32;
-        for keep in keep {
-            addresses.push(next);
-            next += u32::from(*keep);
-        }
-        addresses.push(next);
-        for instruction in code.iter_mut() {
-            match instruction {
-                CsilInstr::Jump { target }
-                | CsilInstr::JumpIfFalse { target }
-                | CsilInstr::JumpIfExact { target, .. }
-                | CsilInstr::JumpIfSlotWritten { target, .. } => {
-                    *target = addresses[*target as usize];
-                }
-                _ => {}
-            }
-        }
-        let mut index = 0;
-        code.retain(|_| {
-            let retain = keep[index];
-            index += 1;
-            retain
-        });
-        let mut index = 0;
-        spans.retain(|_| {
-            let retain = keep[index];
-            index += 1;
-            retain
-        });
-    }
-
-    type Outcome = Option<(Vec<CsilInstr>, Vec<Span>)>;
-
-    fn run(
-        f: fn(&mut Vec<CsilInstr>, &mut Vec<Span>, &[bool]),
-        code: &[CsilInstr],
-        spans: &[Span],
-        keep: &[bool],
-    ) -> Outcome {
-        let mut code = code.to_vec();
-        let mut spans = spans.to_vec();
-        catch_unwind(AssertUnwindSafe(|| f(&mut code, &mut spans, keep)))
-            .ok()
-            .map(|()| (code, spans))
-    }
-
-    fn assert_same(code: &[CsilInstr], spans: &[Span], keep: &[bool]) -> Outcome {
-        let expected = run(retain_instructions_reference, code, spans, keep);
-        let actual = run(retain_instructions, code, spans, keep);
-        assert_eq!(actual, expected, "code={code:?} keep={keep:?}");
-        actual
-    }
-
-    fn spans_for(len: usize) -> Vec<Span> {
-        (0..len as u32)
-            .map(|index| Span::new(pinewasm_span::SourceId(7), index, index + 1))
-            .collect()
-    }
-
-    fn jumps(target: u32) -> [CsilInstr; 4] {
-        [
-            CsilInstr::Jump { target },
-            CsilInstr::JumpIfFalse { target },
-            CsilInstr::JumpIfExact { on: true, target },
-            CsilInstr::JumpIfSlotWritten { slot: 3, target },
-        ]
-    }
-
-    #[test]
-    fn empty_and_all_kept_inputs_are_untouched() {
-        assert_eq!(assert_same(&[], &[], &[]), Some((vec![], vec![])));
-        // An all-true mask returns before any target is inspected, so even an
-        // out-of-range target survives unchanged in both forms.
-        let code = vec![CsilInstr::Jump { target: 99 }, CsilInstr::Return];
-        let spans = spans_for(2);
-        assert_eq!(
-            assert_same(&code, &spans, &[true, true]),
-            Some((code.clone(), spans.clone()))
-        );
-        // A mask longer than the code is still "all kept".
-        assert_same(&code, &spans, &[true, true, true]);
-    }
-
-    #[test]
-    fn every_jump_opcode_is_forwarded_past_removed_instructions() {
-        for (jump, forwarded) in jumps(2).into_iter().zip(jumps(1)) {
-            let code = vec![
-                jump,
-                CsilInstr::PushF64(F64Bits::new(1.5)),
-                CsilInstr::Pop,
-                CsilInstr::Return,
-            ];
-            let spans = spans_for(code.len());
-            let (kept, kept_spans) =
-                assert_same(&code, &spans, &[true, false, false, true]).expect("no panic");
-            assert_eq!(kept.len(), 2);
-            assert_eq!(kept_spans, vec![spans[0], spans[3]]);
-            // Target 2 was removed: it forwards to the next survivor (index 1).
-            assert_eq!(kept[0], forwarded);
-        }
-    }
-
-    #[test]
-    fn nothing_kept_and_end_targets() {
-        let code: Vec<_> = jumps(4).into_iter().collect();
-        let spans = spans_for(4);
-        assert_eq!(
-            assert_same(&code, &spans, &[false; 4]),
-            Some((vec![], vec![]))
-        );
-        // A target equal to the mask length maps to the new end.
-        let (kept, _) = assert_same(&code, &spans, &[true, false, true, true]).expect("no panic");
-        assert_eq!(kept.len(), 3);
-    }
-
-    #[test]
-    fn panicking_inputs_panic_in_both_forms() {
-        // Target past the address table.
-        let code = vec![CsilInstr::Jump { target: 5 }, CsilInstr::Return];
-        assert_eq!(assert_same(&code, &spans_for(2), &[true, false]), None);
-        // A removed instruction with a bad target still panics (targets are
-        // rewritten before removal).
-        let code = vec![CsilInstr::Return, CsilInstr::JumpIfFalse { target: 9 }];
-        assert_eq!(assert_same(&code, &spans_for(2), &[true, false]), None);
-        // Mask shorter than the code.
-        let code = vec![CsilInstr::Pop, CsilInstr::Pop, CsilInstr::Return];
-        assert_eq!(assert_same(&code, &spans_for(3), &[false, true]), None);
-        // Mask shorter than the spans only.
-        let code = vec![CsilInstr::Pop];
-        assert_eq!(assert_same(&code, &spans_for(3), &[false, true]), None);
-    }
-
-    /// Small deterministic xorshift generator; no external dependency.
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn below(&mut self, bound: u64) -> u64 {
-            self.next() % bound
-        }
-    }
-
-    fn instruction(rng: &mut Rng, target_bound: u64) -> CsilInstr {
-        let target = rng.below(target_bound) as u32;
-        match rng.below(12) {
-            0 => CsilInstr::Jump { target },
-            1 => CsilInstr::JumpIfFalse { target },
-            2 => CsilInstr::JumpIfExact {
-                on: rng.below(2) == 0,
-                target,
-            },
-            3 => CsilInstr::JumpIfSlotWritten {
-                slot: rng.below(4) as u32,
-                target,
-            },
-            4 => CsilInstr::PushF64(F64Bits::new(rng.next() as f64 / 7.0)),
-            5 => CsilInstr::PushI64(rng.next() as i64),
-            6 => CsilInstr::StoreUserSlotCurrent {
-                slot: rng.below(4) as u32,
-            },
-            7 => CsilInstr::ReadUserSlot {
-                slot: rng.below(4) as u32,
-                offset: rng.below(3) as u32,
-            },
-            8 => CsilInstr::ReadRequest {
-                func: pinewasm_hir::RequestFunc::Seed,
-                selector: format!("sel{}", rng.below(5)),
-            },
-            9 => CsilInstr::SetCell { attrs: vec![] },
-            10 => CsilInstr::Pop,
-            _ => CsilInstr::Return,
-        }
-    }
-
-    #[test]
-    fn deterministic_sweep_matches_reference() {
-        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let mut changed = 0;
-        for _ in 0..20_000 {
-            let len = rng.below(12) as usize;
-            let extra = if rng.below(4) == 0 {
-                rng.below(3) as usize
-            } else {
-                0
-            };
-            let keep_len = len + extra;
-            let code: Vec<_> = (0..len)
-                .map(|_| instruction(&mut rng, keep_len as u64 + 1))
-                .collect();
-            let spans = spans_for(len);
-            let density = rng.below(4);
-            let keep: Vec<bool> = (0..keep_len).map(|_| rng.below(4) >= density).collect();
-            let outcome = assert_same(&code, &spans, &keep).expect("in-range inputs never panic");
-            if outcome.0 != code {
-                changed += 1;
-            }
-        }
-        assert!(
-            changed > 1_000,
-            "sweep exercised too few removals: {changed}"
-        );
-    }
-}
-
-/// Differential tests pinning the Aeneas-extractable passes and pipeline to
-/// the iterator-based forms kept below as the reference (they call the current
-/// `retain_instructions`, which `retain_reference_tests` pins separately),
-/// including which inputs panic.
-#[cfg(test)]
-pub(crate) mod pass_reference_tests {
-    use super::*;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-
-    // Iterator-based passes, kept as the reference; their names end in `_reference`.
-
-    /// Drop literal-to-slot transfers whose destination is never observed. Input
-    /// group labels commonly survive semantic analysis as unused runtime strings;
-    /// their UI metadata is already resolved. Keep the metadata, constant pool,
-    /// and slot numbering stable, and leave every nonliteral producer untouched.
-    fn elide_dead_constant_stores_reference(
-        code: &mut Vec<CsilInstr>,
-        spans: &mut Vec<Span>,
-        slots: &[crate::SlotDef],
-    ) {
-        let mut observed: Vec<bool> = slots
-            .iter()
-            .map(|slot| slot.persistent || slot.varip)
-            .collect();
-        let mut targets = vec![false; code.len()];
-        for instruction in code.iter() {
-            match instruction {
-                CsilInstr::ReadUserSlot { slot, .. }
-                | CsilInstr::ReadUserSlotDynamic { slot }
-                | CsilInstr::WindowMean { slot, .. }
-                | CsilInstr::WindowMeanDynamic { slot }
-                | CsilInstr::WindowExtremumDynamic { slot, .. }
-                | CsilInstr::WindowStatisticDynamic { slot, .. }
-                | CsilInstr::JumpIfSlotWritten { slot, .. } => observed[*slot as usize] = true,
-                _ => {}
-            }
-            match instruction {
-                CsilInstr::Jump { target }
-                | CsilInstr::JumpIfFalse { target }
-                | CsilInstr::JumpIfExact { target, .. }
-                | CsilInstr::JumpIfSlotWritten { target, .. } => {
-                    if let Some(target) = targets.get_mut(*target as usize) {
-                        *target = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut keep = vec![true; code.len()];
-        for pc in 1..code.len() {
-            let CsilInstr::StoreUserSlotCurrent { slot } = code[pc] else {
-                continue;
-            };
-            if observed[slot as usize] || targets[pc] {
-                continue;
-            }
-            if matches!(
-                code[pc - 1],
-                CsilInstr::PushNa
-                    | CsilInstr::PushBool(_)
-                    | CsilInstr::PushI64(_)
-                    | CsilInstr::PushF64(_)
-                    | CsilInstr::PushStr(_)
-                    | CsilInstr::PushColor { .. }
-            ) {
-                keep[pc - 1] = false;
-                keep[pc] = false;
-            }
-        }
-        retain_instructions(code, spans, &keep);
-    }
-
-    /// Keep a produced value on the operand stack when its sole use immediately
-    /// reloads the destination. These two transfers add no information: the
-    /// producer's stack value and the slot's value are equivalent. Restrict this
-    /// to one-definition, one-use slots with no history or persistence observer.
-    /// No runtime plan, type check, extra stack cell, or bytecode opcode is needed.
-    fn coalesce_single_use_slots_reference(
-        code: &mut Vec<CsilInstr>,
-        spans: &mut Vec<Span>,
-        slots: &[crate::SlotDef],
-    ) {
-        let mut reads = vec![0usize; slots.len()];
-        let mut writes = vec![0usize; slots.len()];
-        let mut observed: Vec<bool> = slots
-            .iter()
-            .map(|slot| slot.persistent || slot.varip)
-            .collect();
-        let mut targets = vec![false; code.len()];
-        for instruction in code.iter() {
-            match instruction {
-                CsilInstr::ReadUserSlot { slot, offset } => {
-                    reads[*slot as usize] += 1;
-                    observed[*slot as usize] |= *offset != 0;
-                }
-                CsilInstr::StoreUserSlotCurrent { slot } => writes[*slot as usize] += 1,
-                CsilInstr::ReadUserSlotDynamic { slot }
-                | CsilInstr::WindowMean { slot, .. }
-                | CsilInstr::WindowMeanDynamic { slot }
-                | CsilInstr::WindowExtremumDynamic { slot, .. }
-                | CsilInstr::WindowStatisticDynamic { slot, .. }
-                | CsilInstr::JumpIfSlotWritten { slot, .. } => observed[*slot as usize] = true,
-                _ => {}
-            }
-            match instruction {
-                CsilInstr::Jump { target }
-                | CsilInstr::JumpIfFalse { target }
-                | CsilInstr::JumpIfExact { target, .. }
-                | CsilInstr::JumpIfSlotWritten { target, .. } => {
-                    if let Some(entry) = targets.get_mut(*target as usize) {
-                        *entry = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut keep = vec![true; code.len()];
-        for pc in 0..code.len().saturating_sub(1) {
-            let CsilInstr::StoreUserSlotCurrent { slot } = code[pc] else {
-                continue;
-            };
-            if targets[pc + 1]
-                || observed[slot as usize]
-                || reads[slot as usize] != 1
-                || writes[slot as usize] != 1
-            {
-                continue;
-            }
-            if matches!(code[pc + 1], CsilInstr::ReadUserSlot { slot: source, offset: 0 } if source == slot)
-            {
-                keep[pc] = false;
-                keep[pc + 1] = false;
-            }
-        }
-        retain_instructions(code, spans, &keep);
-    }
-
-    /// Coalesce immutable copies in the entry's straight-line prefix. A source
-    /// defined earlier in that prefix cannot change without executing its copies
-    /// again: the prefix has no intervening branch. Later reads can therefore name
-    /// the source directly. Keep sources, effects, and evaluation order in place.
-    fn coalesce_entry_aliases_reference(
-        code: &mut Vec<CsilInstr>,
-        spans: &mut Vec<Span>,
-        slots: &[crate::SlotDef],
-    ) {
-        let mut writes = vec![0usize; slots.len()];
-        let mut definition = vec![usize::MAX; slots.len()];
-        let mut first_read = vec![usize::MAX; slots.len()];
-        let mut observed: Vec<bool> = slots
-            .iter()
-            .map(|slot| slot.persistent || slot.varip)
-            .collect();
-        let mut targets = vec![false; code.len()];
-        let mut prefix_end = code.len();
-        for (pc, instruction) in code.iter().enumerate() {
-            match instruction {
-                CsilInstr::ReadUserSlot { slot, offset } => {
-                    first_read[*slot as usize] = first_read[*slot as usize].min(pc);
-                    observed[*slot as usize] |= *offset != 0;
-                }
-                CsilInstr::StoreUserSlotCurrent { slot } => {
-                    writes[*slot as usize] += 1;
-                    definition[*slot as usize] = pc;
-                }
-                CsilInstr::ReadUserSlotDynamic { slot }
-                | CsilInstr::WindowMean { slot, .. }
-                | CsilInstr::WindowMeanDynamic { slot }
-                | CsilInstr::WindowExtremumDynamic { slot, .. }
-                | CsilInstr::WindowStatisticDynamic { slot, .. }
-                | CsilInstr::JumpIfSlotWritten { slot, .. } => observed[*slot as usize] = true,
-                _ => {}
-            }
-            match instruction {
-                CsilInstr::Jump { target }
-                | CsilInstr::JumpIfFalse { target }
-                | CsilInstr::JumpIfExact { target, .. }
-                | CsilInstr::JumpIfSlotWritten { target, .. } => {
-                    prefix_end = prefix_end.min(pc);
-                    if let Some(entry) = targets.get_mut(*target as usize) {
-                        *entry = true;
-                    }
-                }
-                CsilInstr::Return => prefix_end = prefix_end.min(pc),
-                _ => {}
-            }
-        }
-        let mut aliases: Vec<u32> = (0..slots.len() as u32).collect();
-        let mut keep = vec![true; code.len()];
-        for pc in 1..prefix_end {
-            let CsilInstr::StoreUserSlotCurrent { slot: dst } = code[pc] else {
-                continue;
-            };
-            let CsilInstr::ReadUserSlot {
-                slot: src,
-                offset: 0,
-            } = code[pc - 1]
-            else {
-                continue;
-            };
-            let (src_index, dst_index) = (src as usize, dst as usize);
-            if targets[pc]
-                || writes[src_index] != 1
-                || writes[dst_index] != 1
-                || definition[src_index] >= pc - 1
-                || observed[dst_index]
-                || first_read[dst_index] <= pc
-            {
-                continue;
-            }
-            aliases[dst_index] = aliases[src_index];
-            keep[pc - 1] = false;
-            keep[pc] = false;
-        }
-        for instruction in code.iter_mut() {
-            if let CsilInstr::ReadUserSlot { slot, offset: 0 } = instruction {
-                *slot = aliases[*slot as usize];
-            }
-        }
-        retain_instructions(code, spans, &keep);
-    }
-
-    /// The reference pipeline order, as `lower_mir` applies it. The flow-alias
-    /// and jump-threading passes have no reference form; they run unchanged.
-    fn optimize_reference(
-        code: &mut Vec<CsilInstr>,
-        spans: &mut Vec<Span>,
-        slots: &[crate::SlotDef],
-    ) {
-        elide_dead_constant_stores_reference(code, spans, slots);
-        coalesce_single_use_slots_reference(code, spans, slots);
-        coalesce_entry_aliases_reference(code, spans, slots);
-        super::flow_alias::flow_alias_rounds(code, spans, slots);
-        super::jump_thread::thread_jumps(code, spans);
-    }
-
-    /// `lower_mir` through the reference pipeline.
-    pub(crate) fn lower_mir_reference(mir: &MirBody) -> Result<CsilProgram, LowerError> {
-        lower_mir_with(mir, optimize_reference)
-    }
-
-    type Pass = fn(&mut Vec<CsilInstr>, &mut Vec<Span>, &[crate::SlotDef]);
-    type Outcome = Option<(Vec<CsilInstr>, Vec<Span>)>;
-
-    const PASSES: [(&str, Pass, Pass); 4] = [
-        (
-            "dead literal",
-            elide_dead_constant_stores,
-            elide_dead_constant_stores_reference,
-        ),
-        (
-            "single use",
-            coalesce_single_use_slots,
-            coalesce_single_use_slots_reference,
-        ),
-        (
-            "entry alias",
-            coalesce_entry_aliases,
-            coalesce_entry_aliases_reference,
-        ),
-        ("pipeline", optimize, optimize_reference),
-    ];
-
-    fn run(f: Pass, code: &[CsilInstr], spans: &[Span], slots: &[crate::SlotDef]) -> Outcome {
-        let mut code = code.to_vec();
-        let mut spans = spans.to_vec();
-        catch_unwind(AssertUnwindSafe(|| f(&mut code, &mut spans, slots)))
-            .ok()
-            .map(|()| (code, spans))
-    }
-
-    /// Runs every pass and the pipeline in both forms and asserts equal
-    /// outcomes (including panics); returns how many of the four changed the
-    /// input without panicking.
-    fn assert_same(code: &[CsilInstr], spans: &[Span], slots: &[crate::SlotDef]) -> usize {
-        let mut changed = 0;
-        for (name, new, reference) in PASSES {
-            let expected = run(reference, code, spans, slots);
-            let actual = run(new, code, spans, slots);
-            assert_eq!(actual, expected, "{name}: code={code:?} slots={slots:?}");
-            if actual.is_some_and(|(out, _)| out != code) {
-                changed += 1;
-            }
-        }
-        changed
-    }
-
-    fn spans_for(len: usize) -> Vec<Span> {
-        (0..len as u32)
-            .map(|index| Span::new(pinewasm_span::SourceId(5), index, index + 1))
-            .collect()
-    }
-
-    fn slot_defs(flags: &[(bool, bool)]) -> Vec<crate::SlotDef> {
-        flags
-            .iter()
-            .enumerate()
-            .map(|(index, &(persistent, varip))| crate::SlotDef {
-                name: format!("s{index}"),
-                persistent,
-                varip,
-                lane: None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn unit_fixtures_match_reference() {
-        let plain = slot_defs(&[(false, false); 3]);
-        let close = CsilInstr::ReadBuiltin {
-            source: pinewasm_hir::BuiltinSeries::Close,
-            offset: 0,
-        };
-        let fixtures = [
-            vec![
-                CsilInstr::Jump { target: 1 },
-                CsilInstr::PushStr(0),
-                CsilInstr::StoreUserSlotCurrent { slot: 0 },
-                CsilInstr::Return,
-            ],
-            vec![
-                close.clone(),
-                CsilInstr::StoreUserSlotCurrent { slot: 0 },
-                CsilInstr::ReadUserSlot { slot: 0, offset: 0 },
-                CsilInstr::PlotF64 { plot_slot: 0 },
-                CsilInstr::Return,
-            ],
-            vec![
-                close,
-                CsilInstr::StoreUserSlotCurrent { slot: 0 },
-                CsilInstr::ReadUserSlot { slot: 0, offset: 0 },
-                CsilInstr::StoreUserSlotCurrent { slot: 1 },
-                CsilInstr::ReadUserSlot { slot: 1, offset: 0 },
-                CsilInstr::StoreUserSlotCurrent { slot: 2 },
-                CsilInstr::PushF64(F64Bits::new(2.0)),
-                CsilInstr::ReadUserSlot { slot: 2, offset: 0 },
-                CsilInstr::F64Mul,
-                CsilInstr::PlotF64 { plot_slot: 0 },
-                CsilInstr::Return,
-            ],
-        ];
-        for code in fixtures {
-            assert!(assert_same(&code, &spans_for(code.len()), &plain) > 0);
-        }
-        assert_eq!(assert_same(&[], &[], &[]), 0);
-        assert_eq!(assert_same(&[CsilInstr::Return], &spans_for(1), &[]), 0);
-    }
-
-    #[test]
-    fn out_of_range_slots_panic_in_both_forms() {
-        let slots = slot_defs(&[(false, false)]);
-        for code in [
-            vec![CsilInstr::ReadUserSlot { slot: 1, offset: 0 }],
-            vec![CsilInstr::ReadUserSlot { slot: 4, offset: 2 }],
-            vec![CsilInstr::Pop, CsilInstr::StoreUserSlotCurrent { slot: 1 }],
-            vec![CsilInstr::ReadUserSlotDynamic { slot: 1 }],
-            vec![CsilInstr::WindowMean { slot: 9, length: 2 }],
-            vec![CsilInstr::JumpIfSlotWritten { slot: 1, target: 0 }],
-            vec![
-                CsilInstr::PushI64(1),
-                CsilInstr::StoreUserSlotCurrent { slot: 3 },
-            ],
-        ] {
-            let spans = spans_for(code.len());
-            for (name, new, reference) in PASSES {
-                let expected = run(reference, &code, &spans, &slots);
-                assert_eq!(expected, None, "{name}: {code:?}");
-                assert_eq!(run(new, &code, &spans, &slots), None, "{name}: {code:?}");
-            }
-        }
-    }
-
-    /// Small deterministic xorshift generator; no external dependency.
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn below(&mut self, bound: u64) -> u64 {
-            self.next() % bound
-        }
-    }
-
-    /// Instructions weighted towards the slot transfers, literals and
-    /// branches the passes inspect. `slot_bound` may exceed the slot count so
-    /// the panicking indexes are exercised too.
-    fn instruction(rng: &mut Rng, slot_bound: u64, target_bound: u64) -> CsilInstr {
-        let slot = rng.below(slot_bound) as u32;
-        let target = rng.below(target_bound) as u32;
-        match rng.below(22) {
-            0 => CsilInstr::Jump { target },
-            1 => CsilInstr::JumpIfFalse { target },
-            2 => CsilInstr::JumpIfExact {
-                on: rng.below(2) == 0,
-                target,
-            },
-            3 => CsilInstr::JumpIfSlotWritten { slot, target },
-            4..=6 => CsilInstr::StoreUserSlotCurrent { slot },
-            7..=9 => CsilInstr::ReadUserSlot {
-                slot,
-                offset: u32::from(rng.below(4) == 0),
-            },
-            10 => CsilInstr::ReadUserSlotDynamic { slot },
-            11 => CsilInstr::WindowMean { slot, length: 3 },
-            12 => CsilInstr::PushNa,
-            13 => CsilInstr::PushBool(rng.below(2) == 0),
-            14 => CsilInstr::PushI64(rng.next() as i64),
-            15 => CsilInstr::PushF64(F64Bits::new(rng.next() as f64 / 3.0)),
-            16 => CsilInstr::PushStr(rng.below(4) as u32),
-            17 => CsilInstr::PushColor {
-                r: 1,
-                g: 2,
-                b: 3,
-                t: crate::F64Bits::new(4.0),
-            },
-            18 => CsilInstr::ReadBuiltin {
-                source: pinewasm_hir::BuiltinSeries::Close,
-                offset: 0,
-            },
-            19 => CsilInstr::F64Mul,
-            20 => CsilInstr::Pop,
-            _ => CsilInstr::Return,
-        }
-    }
-
-    #[test]
-    fn deterministic_sweep_matches_reference() {
-        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
-        let (mut changed, mut panicked) = (0, 0);
-        for _ in 0..30_000 {
-            let slot_count = rng.below(5) as usize;
-            let flags: Vec<_> = (0..slot_count)
-                .map(|_| (rng.below(6) == 0, rng.below(12) == 0))
-                .collect();
-            let slots = slot_defs(&flags);
-            // Mostly in-range slots; occasionally one past the end.
-            let slot_bound = (slot_count as u64 + u64::from(rng.below(8) == 0)).max(1);
-            let len = rng.below(14) as usize;
-            let target_bound = len as u64 + 1 + u64::from(rng.below(10) == 0);
-            let code: Vec<_> = (0..len)
-                .map(|_| instruction(&mut rng, slot_bound, target_bound))
-                .collect();
-            let spans = spans_for(len);
-            changed += assert_same(&code, &spans, &slots);
-            if run(optimize_reference, &code, &spans, &slots).is_none() {
-                panicked += 1;
-            }
-        }
-        assert!(
-            changed > 2_000,
-            "sweep exercised too few rewrites: {changed}"
-        );
-        assert!(panicked > 100, "sweep exercised too few panics: {panicked}");
-    }
-
-    /// Every Pine program in the repository's test and benchmark fixtures
-    /// that analyzes without libraries lowers to the same `CsilProgram`
-    /// through the new and the reference pipelines.
-    #[test]
-    fn corpus_programs_lower_identically() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut files = Vec::new();
-        for dir in [
-            "tests/compile-pass",
-            "tests/compile-fail",
-            "tests/regression",
-            "benchmarks/workloads",
-        ] {
-            for entry in std::fs::read_dir(root.join(dir)).expect("fixture directory") {
-                let path = entry.expect("fixture entry").path();
-                if path.extension().is_some_and(|ext| ext == "pine") {
-                    files.push(path);
-                }
-            }
-        }
-        files.sort();
-        let (mut compared, mut optimized) = (0, 0);
-        for path in &files {
-            let source = std::fs::read_to_string(path).expect("fixture file");
-            let parsed = pinewasm_parse::parse(&source);
-            if pinewasm_span::has_errors(&parsed.diagnostics) {
-                continue;
-            }
-            let analysis = pinewasm_semantics::analyze(&parsed.program);
-            if pinewasm_span::has_errors(&analysis.diagnostics) {
-                continue;
-            }
-            let mir = pinewasm_mir::lower(&analysis.hir);
-            let actual = lower_mir(&mir);
-            assert_eq!(actual, lower_mir_reference(&mir), "{}", path.display());
-            if actual != lower_mir_with(&mir, |_, _, _| {}) {
-                optimized += 1;
-            }
-            compared += 1;
-        }
-        eprintln!(
-            "fixtures: {compared} of {} programs compared, {optimized} changed by the passes",
-            files.len()
-        );
-        assert!(
-            compared >= 40,
-            "only {compared} of {} fixture programs compiled",
-            files.len()
-        );
-        assert!(optimized >= 10, "passes fired on only {optimized} programs");
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod stackify_reference_tests {
-    //! Differential tests for the Aeneas-subset stackification: copies of
-    //! the reference `LowerError`, `LowerCtx` and `lower_mir_with` are kept
-    //! below with `Reference` names, and every test
-    //! compares the two forms outcome for outcome (programs, errors with
-    //! their messages, and panics with their messages).
-
-    use super::*;
-    use pinewasm_hir::{
-        BuiltinSeries, CellAttr, CollectionFunc, DrawKind, FillSlot, HtfExpr, LogLevel, OrderKind,
-        PivotSystem, PlotSlot, PureFunc, RequestFunc, SeriesSlot, VisualSlot,
-    };
-    use pinewasm_mir::{BlockId, HandleId};
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-
-    // ---- reference copies of the stackifier, with `Reference` names ----
-
-    #[derive(Debug, Error, PartialEq, Eq)]
-    pub(super) enum LowerErrorReference {
-        #[error("stack/register mismatch at {0:?}: expected v{1}, found {2}")]
-        StackMismatch(Span, u32, String),
-        #[error("operand stack not empty at block boundary ({0} values left)")]
-        UnbalancedBlock(usize),
-        #[error("lazy boolean guard at {0:?} is malformed: {1}")]
-        MalformedLazyGuard(Span, String),
-        #[error("{0} lazy boolean guard(s) still open at a block boundary")]
-        UnclosedLazyGuard(usize),
-        /// A `MirInstr::Const` carried a runtime-only value (a collection handle).
-        /// Handles are produced by collection opcodes at runtime, never as
-        /// compile-time constants, so this is an internal-invariant violation, not
-        /// a user error.
-        #[error("cannot lower a heap reference as a constant at {0:?}")]
-        NonConstValue(Span),
-        /// New stackifier validation failures have no reference equivalent.
-        #[error("block id b{0} occurs more than once")]
-        DuplicateBlockId(u32),
-        #[error("block id b{0} is missing")]
-        MissingBlockId(u32),
-        #[error("predecessors disagree about the operand stack at block b{0}")]
-        StackMergeMismatch(u32),
-        #[error("predecessors disagree about open lazy guards at block b{0}")]
-        GuardMergeMismatch(u32),
-    }
-
-    fn lower_mir_with_reference(
-        mir: &MirBody,
-        optimize: impl FnOnce(&mut Vec<CsilInstr>, &mut Vec<Span>, &[crate::SlotDef]),
-    ) -> Result<CsilProgram, LowerErrorReference> {
-        let mut ctx = LowerCtxReference {
-            code: Vec::new(),
-            source_map: Vec::new(),
-            constants: Vec::new(),
-            sim_stack: Vec::new(),
-            max_stack: 0,
-            block_starts: vec![u32::MAX; mir.blocks.len()],
-            fixups: Vec::new(),
-            pending_guards: Vec::new(),
-        };
-
-        // Lay blocks out in id order (the order lowering created them, which is
-        // also a topological order for the diamonds `if` produces).
-        for block in &mir.blocks {
-            ctx.block_starts[block.id.0 as usize] = ctx.code.len() as u32;
-            for instr in &block.instrs {
-                ctx.lower_instr(instr)?;
-            }
-            ctx.lower_terminator(&block.terminator)?;
-        }
-
-        // Patch jump targets now that every block's start offset is known.
-        for (code_index, block) in ctx.fixups.clone() {
-            let target = ctx.block_starts[block as usize];
-            match &mut ctx.code[code_index as usize] {
-                CsilInstr::Jump { target: t }
-                | CsilInstr::JumpIfFalse { target: t }
-                | CsilInstr::JumpIfSlotWritten { target: t, .. } => *t = target,
-                other => unreachable!("fixup points at non-jump instruction {other:?}"),
-            }
-        }
-
-        crate::fraction::truncate_lowered(
-            &mut ctx.code,
-            &mut ctx.source_map,
-            &mir.metadata.ta_states,
-            mir.metadata.series_slots.len(),
-        );
-
-        let reference = crate::BudgetReference {
-            version: crate::BUDGET_REFERENCE_VERSION,
-            code: ctx.code.clone(),
-            source_map: ctx.source_map.clone(),
-            max_stack: ctx.max_stack,
-        };
-
-        optimize(
-            &mut ctx.code,
-            &mut ctx.source_map,
-            &mir.metadata.series_slots,
-        );
-
-        let mut program = CsilProgram {
-            header: CsilHeader::default(),
-            constants: ctx.constants,
-            series_slots: mir.metadata.series_slots.clone(),
-            ta_states: mir.metadata.ta_states.clone(),
-            ta_input_bindings: mir.metadata.ta_input_bindings.clone(),
-            ta_input_formulas: mir.metadata.ta_input_formulas.clone(),
-            inputs: mir.metadata.inputs.clone(),
-            object_types: mir.metadata.object_types.clone(),
-            plots: mir
-                .metadata
-                .plots
-                .iter()
-                .map(|plot| CsilPlot {
-                    title: plot.title.clone(),
-                    style: plot.style.clone(),
-                    color_roles: plot.color_roles.clone(),
-                })
-                .collect(),
-            visuals: mir
-                .metadata
-                .visuals
-                .iter()
-                .map(|visual| crate::CsilVisual {
-                    title: visual.title.clone(),
-                    style: visual.style.clone(),
-                    color_roles: visual.color_roles.clone(),
-                })
-                .collect(),
-            fills: mir
-                .metadata
-                .fills
-                .iter()
-                .map(|fill| crate::CsilFill {
-                    plot1: fill.plot1.0,
-                    plot2: fill.plot2.0,
-                    title: fill.title.clone(),
-                    style: fill.style.clone(),
-                    color_roles: fill.color_roles.clone(),
-                })
-                .collect(),
-            functions: vec![CsilFunction {
-                name: "main".to_string(),
-                code: ctx.code,
-                source_map: ctx.source_map,
-                budget_reference: None,
-                max_stack: ctx.max_stack,
-            }],
-            metadata: ProgramMetadata {
-                rendering_contract_version: crate::RENDERING_CONTRACT_VERSION,
-                indicator: mir.metadata.indicator.clone(),
-                title: mir.metadata.title.clone(),
-                overlay: mir.metadata.overlay,
-                strategy: mir.metadata.strategy.clone(),
-                drawing_caps: mir.metadata.drawing_caps,
-                max_bars_back: mir.metadata.max_bars_back,
-            },
-        };
-        super::finish_ta_input_tables(&mut program);
-        if program.main().code != reference.code {
-            let mut reference = reference;
-            reference.version =
-                super::reference_version(&reference, program.main(), &mir.metadata.series_slots);
-            program.functions[0].budget_reference = Some(reference);
-        }
-        Ok(program)
-    }
-
-    struct LowerCtxReference {
-        code: Vec<CsilInstr>,
-        source_map: Vec<Span>,
-        constants: Vec<String>,
-        /// Which MIR register each stack cell corresponds to.
-        sim_stack: Vec<ValueId>,
-        max_stack: u32,
-        block_starts: Vec<u32>,
-        /// (code index, target block) pairs needing target patching.
-        fixups: Vec<(u32, u32)>,
-        /// Open [`MirInstr::LazyBoolGuard`]s: the emitted `JUMP_IF_EXACT_*`'s
-        /// code index plus the lhs register it guards. Registers are single-use,
-        /// so the downstream `Binary { op: And | Or }` sharing the register is
-        /// the guard's unique combine; reaching it pops the entry and patches
-        /// the jump to land just past the combine opcode. Guard/combine pairs
-        /// never span blocks (they live inside one expression), so the list is
-        /// empty at every block boundary.
-        pending_guards: Vec<(u32, ValueId)>,
-    }
-
-    impl LowerCtxReference {
-        fn emit(&mut self, instr: CsilInstr, span: Span) {
-            self.code.push(instr);
-            self.source_map.push(span);
-        }
-
-        fn push_value(&mut self, value: ValueId) {
-            self.sim_stack.push(value);
-            self.max_stack = self.max_stack.max(self.sim_stack.len() as u32);
-        }
-
-        fn pop_value(&mut self, expected: ValueId, span: Span) -> Result<(), LowerErrorReference> {
-            match self.sim_stack.pop() {
-                Some(top) if top == expected => Ok(()),
-                Some(top) => Err(LowerErrorReference::StackMismatch(
-                    span,
-                    expected.0,
-                    format!("v{}", top.0),
-                )),
-                None => Err(LowerErrorReference::StackMismatch(
-                    span,
-                    expected.0,
-                    "empty stack".to_string(),
-                )),
-            }
-        }
-
-        fn intern_string(&mut self, s: &str) -> u32 {
-            if let Some(i) = self.constants.iter().position(|c| c == s) {
-                return i as u32;
-            }
-            self.constants.push(s.to_string());
-            (self.constants.len() - 1) as u32
-        }
-
-        fn lower_instr(&mut self, instr: &MirInstr) -> Result<(), LowerErrorReference> {
-            let span = instr.span();
-            match instr {
-                MirInstr::Const { dst, value, .. } => {
-                    let csil = match value {
-                        Value::Na => CsilInstr::PushNa,
-                        Value::Bool(b) => CsilInstr::PushBool(*b),
-                        Value::Int(v) => CsilInstr::PushI64(*v),
-                        Value::Float(v) => CsilInstr::PushF64(F64Bits::new(*v)),
-                        Value::String(s) => {
-                            let id = self.intern_string(s);
-                            CsilInstr::PushStr(id)
-                        }
-                        Value::Color { r, g, b, t, .. } => CsilInstr::PushColor {
-                            r: *r,
-                            g: *g,
-                            b: *b,
-                            t: crate::F64Bits::new(*t),
-                        },
-                        // Heap handles are never compile-time constants.
-                        Value::Ref(_) | Value::DisplacedTable(_) => {
-                            return Err(LowerErrorReference::NonConstValue(span))
-                        }
-                    };
-                    self.emit(csil, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadBuiltinSeries {
-                    dst,
-                    source,
-                    offset,
-                    ..
-                } => {
-                    self.emit(
-                        CsilInstr::ReadBuiltin {
-                            source: *source,
-                            offset: *offset,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadUserSeries {
-                    dst, slot, offset, ..
-                } => {
-                    self.emit(
-                        CsilInstr::ReadUserSlot {
-                            slot: slot.0,
-                            offset: *offset,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadBuiltinSeriesDynamic {
-                    dst,
-                    source,
-                    offset,
-                    ..
-                } => {
-                    // The offset operand is on the stack; the dynamic read pops it
-                    // and pushes the sampled value.
-                    self.pop_value(*offset, span)?;
-                    self.emit(CsilInstr::ReadBuiltinDynamic { source: *source }, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadUserSeriesDynamic {
-                    dst, slot, offset, ..
-                } => {
-                    self.pop_value(*offset, span)?;
-                    self.emit(CsilInstr::ReadUserSlotDynamic { slot: slot.0 }, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadInput { dst, input, .. } => {
-                    self.emit(CsilInstr::ReadInput { input: *input }, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadSecurity {
-                    dst,
-                    selector,
-                    source,
-                    htf_seconds,
-                    timeframe_expr,
-                    calendar_months,
-                    gaps_on,
-                    lookahead_on,
-                    ..
-                } => {
-                    self.emit(
-                        CsilInstr::ReadSecurity {
-                            selector: selector.clone(),
-                            source: *source,
-                            htf_seconds: *htf_seconds,
-                            timeframe_expr: timeframe_expr.clone(),
-                            calendar_months: *calendar_months,
-                            gaps_on: *gaps_on,
-                            lookahead_on: *lookahead_on,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadSecurityExpr {
-                    dst,
-                    expr,
-                    htf_seconds,
-                    timeframe_expr,
-                    calendar_months,
-                    gaps_on,
-                    lookahead_on,
-                    ..
-                } => {
-                    self.emit(
-                        CsilInstr::ReadSecurityExpr {
-                            expr: expr.clone(),
-                            htf_seconds: *htf_seconds,
-                            timeframe_expr: timeframe_expr.clone(),
-                            calendar_months: *calendar_months,
-                            gaps_on: *gaps_on,
-                            lookahead_on: *lookahead_on,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadRequest {
-                    dst,
-                    func,
-                    selector,
-                    ..
-                } => {
-                    self.emit(
-                        CsilInstr::ReadRequest {
-                            func: *func,
-                            selector: selector.clone(),
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::BuildFootprint { dst, selector, .. } => {
-                    self.emit(
-                        CsilInstr::BuildFootprint {
-                            selector: selector.clone(),
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadSecurityLowerTf { dst, selector, .. } => {
-                    self.emit(
-                        CsilInstr::ReadSecurityLowerTf {
-                            selector: selector.clone(),
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadPivotLevels {
-                    dst,
-                    system,
-                    anchor_seconds,
-                    ..
-                } => {
-                    self.emit(
-                        CsilInstr::ReadPivotLevels {
-                            system: *system,
-                            anchor_seconds: *anchor_seconds,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::CallPivotPointLevels { dst, args, .. } => {
-                    for arg in args.iter().rev() {
-                        self.pop_value(*arg, span)?;
-                    }
-                    self.emit(
-                        CsilInstr::CallPivotPointLevels {
-                            argc: args.len() as u8,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadTimeTf {
-                    dst,
-                    close,
-                    tf_seconds,
-                    ..
-                } => {
-                    self.emit(
-                        CsilInstr::ReadTimeTf {
-                            close: *close,
-                            tf_seconds: *tf_seconds,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::StoreUserSeriesCurrent { slot, value, .. } => {
-                    self.pop_value(*value, span)?;
-                    self.emit(CsilInstr::StoreUserSlotCurrent { slot: slot.0 }, span);
-                }
-                MirInstr::Unary {
-                    dst,
-                    op,
-                    operand,
-                    is_int,
-                    ..
-                } => {
-                    self.pop_value(*operand, span)?;
-                    let csil = match (op, is_int) {
-                        (UnOp::Neg, true) => CsilInstr::IntNeg,
-                        (UnOp::Neg, false) => CsilInstr::F64Neg,
-                        (UnOp::Not, _) => CsilInstr::BoolNot,
-                    };
-                    self.emit(csil, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::LazyBoolGuard { op, lhs, .. } => {
-                    // `DUP` the lhs for the test; the retained copy is the
-                    // expression's result on the jump path. The jump lands just
-                    // past the combining `BOOL_AND`/`BOOL_OR` — patched when the
-                    // downstream `Binary` sharing the lhs register is reached.
-                    let on = match op {
-                        BinOp::Or => true,
-                        BinOp::And => false,
-                        other => {
-                            return Err(LowerErrorReference::MalformedLazyGuard(
-                                span,
-                                format!("`{}` is not a lazy boolean operator", other.symbol()),
-                            ))
-                        }
-                    };
-                    self.pop_value(*lhs, span)?;
-                    self.push_value(*lhs);
-                    self.emit(CsilInstr::Dup, span);
-                    self.push_value(*lhs);
-                    let index = self.code.len() as u32;
-                    self.emit(
-                        CsilInstr::JumpIfExact {
-                            on,
-                            target: u32::MAX,
-                        },
-                        span,
-                    );
-                    self.pop_value(*lhs, span)?;
-                    self.pending_guards.push((index, *lhs));
-                }
-                MirInstr::Binary {
-                    dst,
-                    op,
-                    lhs,
-                    rhs,
-                    is_int,
-                    is_string,
-                    ..
-                } => {
-                    self.pop_value(*rhs, span)?;
-                    self.pop_value(*lhs, span)?;
-                    // String `+` concatenation has its own opcode; it never
-                    // coincides with the int flag.
-                    if *op == BinOp::Add && *is_string {
-                        self.emit(CsilInstr::StrConcat, span);
-                        self.push_value(*dst);
-                        return Ok(());
-                    }
-                    let csil = match (op, is_int) {
-                        (BinOp::Add, true) => CsilInstr::IntAdd,
-                        (BinOp::Add, false) => CsilInstr::F64Add,
-                        (BinOp::Sub, true) => CsilInstr::IntSub,
-                        (BinOp::Sub, false) => CsilInstr::F64Sub,
-                        (BinOp::Mul, true) => CsilInstr::IntMul,
-                        (BinOp::Mul, false) => CsilInstr::F64Mul,
-                        (BinOp::Div, true) => CsilInstr::PineIntDiv,
-                        (BinOp::Div, false) => CsilInstr::F64Div,
-                        (BinOp::Rem, true) => CsilInstr::IntRem,
-                        (BinOp::Rem, false) => CsilInstr::F64Rem,
-                        (BinOp::Gt, _) => CsilInstr::CmpGt,
-                        (BinOp::Ge, _) => CsilInstr::CmpGe,
-                        (BinOp::Lt, _) => CsilInstr::CmpLt,
-                        (BinOp::Le, _) => CsilInstr::CmpLe,
-                        (BinOp::Eq, _) => CsilInstr::CmpEq,
-                        (BinOp::Ne, _) => CsilInstr::CmpNe,
-                        (BinOp::And, _) => CsilInstr::BoolAnd,
-                        (BinOp::Or, _) => CsilInstr::BoolOr,
-                    };
-                    self.emit(csil, span);
-                    self.push_value(*dst);
-                    // Close the lazy guard opened over this combine's lhs, if
-                    // any: its skip jump lands here, just past the combine. An
-                    // unguarded `and`/`or` (a serialized program with no guard) simply
-                    // stays eager.
-                    if matches!(op, BinOp::And | BinOp::Or) {
-                        if let Some(entry) = self
-                            .pending_guards
-                            .iter()
-                            .rposition(|(_, guarded)| guarded == lhs)
-                        {
-                            let (index, _) = self.pending_guards.remove(entry);
-                            let landing = self.code.len() as u32;
-                            match &mut self.code[index as usize] {
-                                CsilInstr::JumpIfExact { target, .. } => *target = landing,
-                                other => unreachable!(
-                                    "pending guard points at non-guard instruction {other:?}"
-                                ),
-                            }
-                        }
-                    }
-                }
-                MirInstr::IntToFloat { dst, operand, .. } => {
-                    self.pop_value(*operand, span)?;
-                    self.emit(CsilInstr::IntToF64, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::Select {
-                    dst,
-                    cond,
-                    lhs,
-                    rhs,
-                    ..
-                } => {
-                    // Pushed cond, lhs, rhs in evaluation order; SELECT pops
-                    // them in reverse.
-                    self.pop_value(*rhs, span)?;
-                    self.pop_value(*lhs, span)?;
-                    self.pop_value(*cond, span)?;
-                    self.emit(CsilInstr::Select, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::WindowMean {
-                    dst, slot, length, ..
-                } => {
-                    self.emit(
-                        CsilInstr::WindowMean {
-                            slot: slot.0,
-                            length: *length,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::WindowMeanDynamic {
-                    dst, slot, length, ..
-                } => {
-                    self.pop_value(*length, span)?;
-                    self.emit(CsilInstr::WindowMeanDynamic { slot: slot.0 }, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::WindowExtremumDynamic {
-                    dst,
-                    slot,
-                    length,
-                    highest,
-                    ..
-                } => {
-                    self.pop_value(*length, span)?;
-                    self.emit(
-                        CsilInstr::WindowExtremumDynamic {
-                            slot: slot.0,
-                            highest: *highest,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::EmaSimpleDynamic {
-                    dst,
-                    slot,
-                    source,
-                    length,
-                    ..
-                } => {
-                    self.pop_value(*length, span)?;
-                    self.pop_value(*source, span)?;
-                    self.emit(CsilInstr::EmaSimpleDynamic { slot: slot.0 }, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::CallPure {
-                    dst, func, args, ..
-                } => {
-                    // Arguments were pushed in order; the stack pops them in
-                    // reverse (last argument on top).
-                    for arg in args.iter().rev() {
-                        self.pop_value(*arg, span)?;
-                    }
-                    self.emit(
-                        CsilInstr::CallPure {
-                            func: *func,
-                            argc: args.len() as u8,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::CallCollection {
-                    dst, func, args, ..
-                } => {
-                    // Arguments were pushed in order (receiver first); the stack
-                    // pops them in reverse (last argument on top).
-                    for arg in args.iter().rev() {
-                        self.pop_value(*arg, span)?;
-                    }
-                    self.emit(
-                        CsilInstr::CallCollection {
-                            func: *func,
-                            argc: args.len() as u8,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::CallTa {
-                    dsts, state, args, ..
-                } => {
-                    // Runtime source operands were pushed in order; the stack
-                    // pops them in reverse (last operand on top).
-                    for arg in args.iter().rev() {
-                        self.pop_value(*arg, span)?;
-                    }
-                    self.emit(CsilInstr::CallTa { state: *state }, span);
-                    // The call pushes `dsts.len()` results left to right (scalar
-                    // functions push one; tuple functions push their whole tuple).
-                    for dst in dsts {
-                        self.push_value(*dst);
-                    }
-                }
-                MirInstr::NewObject {
-                    dst,
-                    type_id,
-                    fields,
-                    ..
-                } => {
-                    // Field values were pushed in order; pop in reverse (last field
-                    // on top).
-                    for field in fields.iter().rev() {
-                        self.pop_value(*field, span)?;
-                    }
-                    self.emit(
-                        CsilInstr::NewObject {
-                            type_id: *type_id,
-                            field_count: fields.len() as u32,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::CopyObject {
-                    dst, type_id, obj, ..
-                } => {
-                    self.pop_value(*obj, span)?;
-                    self.emit(CsilInstr::CopyObject { type_id: *type_id }, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::GetField {
-                    dst,
-                    obj,
-                    field_idx,
-                    ..
-                } => {
-                    self.pop_value(*obj, span)?;
-                    self.emit(
-                        CsilInstr::GetField {
-                            field_idx: *field_idx,
-                        },
-                        span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::FootprintRowByPrice {
-                    dst,
-                    footprint,
-                    price,
-                    ..
-                } => {
-                    self.pop_value(*price, span)?;
-                    self.pop_value(*footprint, span)?;
-                    self.emit(CsilInstr::FootprintRowByPrice, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::SetField {
-                    obj,
-                    field_idx,
-                    value,
-                    ..
-                } => {
-                    // The object handle was pushed first, then the value; pop the
-                    // value (on top) then the handle.
-                    self.pop_value(*value, span)?;
-                    self.pop_value(*obj, span)?;
-                    self.emit(
-                        CsilInstr::SetField {
-                            field_idx: *field_idx,
-                        },
-                        span,
-                    );
-                }
-                MirInstr::WindowStatisticDynamic {
-                    dst,
-                    slot,
-                    length,
-                    func,
-                    span,
-                } => {
-                    self.pop_value(*length, *span)?;
-                    self.emit(
-                        CsilInstr::WindowStatisticDynamic {
-                            slot: slot.0,
-                            func: *func,
-                        },
-                        *span,
-                    );
-                    self.push_value(*dst);
-                }
-                MirInstr::RegisterDrawing { dst, kind, obj, .. } => {
-                    self.pop_value(*obj, span)?;
-                    self.emit(CsilInstr::RegisterDrawing { kind: *kind }, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::ReadDrawingsAll { dst, kind, .. } => {
-                    self.emit(CsilInstr::ReadDrawingsAll { kind: *kind }, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::DeleteDrawing { dst, kind, id, .. } => {
-                    self.pop_value(*id, span)?;
-                    self.emit(CsilInstr::DeleteDrawing { kind: *kind }, span);
-                    // Push a placeholder `na` so the void mutator has a value for
-                    // the enclosing `Discard` to pop (uniform stack discipline).
-                    self.emit(CsilInstr::PushNa, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::SetCell {
-                    dst,
-                    obj,
-                    column,
-                    row,
-                    attrs,
-                    values,
-                    ..
-                } => {
-                    // Pushed obj, column, row, then each attribute value in order;
-                    // pop values (last on top) in reverse, then row, column, obj.
-                    for value in values.iter().rev() {
-                        self.pop_value(*value, span)?;
-                    }
-                    self.pop_value(*row, span)?;
-                    self.pop_value(*column, span)?;
-                    self.pop_value(*obj, span)?;
-                    self.emit(
-                        CsilInstr::SetCell {
-                            attrs: attrs.clone(),
-                        },
-                        span,
-                    );
-                    self.emit(CsilInstr::PushNa, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::ClearCells {
-                    dst,
-                    obj,
-                    start_column,
-                    start_row,
-                    end_column,
-                    end_row,
-                    ..
-                } => {
-                    self.pop_value(*end_row, span)?;
-                    self.pop_value(*end_column, span)?;
-                    self.pop_value(*start_row, span)?;
-                    self.pop_value(*start_column, span)?;
-                    self.pop_value(*obj, span)?;
-                    self.emit(CsilInstr::ClearCells, span);
-                    self.emit(CsilInstr::PushNa, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::MergeCells {
-                    dst,
-                    obj,
-                    start_column,
-                    start_row,
-                    end_column,
-                    end_row,
-                    ..
-                } => {
-                    self.pop_value(*end_row, span)?;
-                    self.pop_value(*end_column, span)?;
-                    self.pop_value(*start_row, span)?;
-                    self.pop_value(*start_column, span)?;
-                    self.pop_value(*obj, span)?;
-                    self.emit(CsilInstr::MergeCells, span);
-                    self.emit(CsilInstr::PushNa, span);
-                    self.push_value(*dst);
-                }
-                MirInstr::Plot {
-                    plot_slot,
-                    value,
-                    colors,
-                    ..
-                } => {
-                    for (_, color) in colors.iter().rev() {
-                        self.pop_value(*color, span)?;
-                    }
-                    self.pop_value(*value, span)?;
-                    let instr = if colors.is_empty() {
-                        CsilInstr::PlotF64 {
-                            plot_slot: plot_slot.0,
-                        }
-                    } else {
-                        CsilInstr::PlotStyledF64 {
-                            plot_slot: plot_slot.0,
-                            color_count: colors.len() as u8,
-                        }
-                    };
-                    self.emit(instr, span);
-                }
-                MirInstr::Visual {
-                    visual_slot,
-                    colors,
-                    ..
-                } => {
-                    for (_, color) in colors.iter().rev() {
-                        self.pop_value(*color, span)?;
-                    }
-                    self.emit(
-                        CsilInstr::VisualColor {
-                            visual_slot: visual_slot.0,
-                            color_count: colors.len() as u8,
-                        },
-                        span,
-                    );
-                }
-                MirInstr::Fill {
-                    fill_slot, colors, ..
-                } => {
-                    for (_, color) in colors.iter().rev() {
-                        self.pop_value(*color, span)?;
-                    }
-                    self.emit(
-                        CsilInstr::FillColor {
-                            fill_slot: fill_slot.0,
-                            color_count: colors.len() as u8,
-                        },
-                        span,
-                    );
-                }
-                MirInstr::RuntimeError { message, .. } => {
-                    self.pop_value(*message, span)?;
-                    self.emit(CsilInstr::RuntimeError, span);
-                }
-                MirInstr::Log {
-                    level, operands, ..
-                } => {
-                    // Operands (format string, then substitution args) were pushed
-                    // in order; pop in reverse (last arg on top).
-                    for op in operands.iter().rev() {
-                        self.pop_value(*op, span)?;
-                    }
-                    self.emit(
-                        CsilInstr::Log {
-                            level: *level,
-                            argc: operands.len() as u8,
-                        },
-                        span,
-                    );
-                }
-                MirInstr::Alert { message, freq, .. } => {
-                    // Pushed message then freq; pop freq (top) then message.
-                    self.pop_value(*freq, span)?;
-                    self.pop_value(*message, span)?;
-                    self.emit(CsilInstr::Alert, span);
-                }
-                MirInstr::AlertCondition {
-                    condition,
-                    title,
-                    message,
-                    ..
-                } => {
-                    // Pushed condition, title, message; pop message, title, cond.
-                    self.pop_value(*message, span)?;
-                    self.pop_value(*title, span)?;
-                    self.pop_value(*condition, span)?;
-                    self.emit(CsilInstr::AlertCondition, span);
-                }
-                MirInstr::Order { kind, operands, .. } => {
-                    // Operands were pushed in slot order; pop in reverse (last slot
-                    // on top) so the VM sees a clean stack after the op.
-                    for op in operands.iter().rev() {
-                        self.pop_value(*op, span)?;
-                    }
-                    self.emit(CsilInstr::Order { kind: *kind }, span);
-                }
-                MirInstr::Discard { value, .. } => {
-                    self.pop_value(*value, span)?;
-                    self.emit(CsilInstr::Pop, span);
-                }
-            }
-            Ok(())
-        }
-
-        fn lower_terminator(&mut self, terminator: &Terminator) -> Result<(), LowerErrorReference> {
-            match terminator {
-                Terminator::Return { span } => {
-                    self.check_balanced()?;
-                    self.emit(CsilInstr::Return, *span);
-                }
-                Terminator::Jump { target, span } => {
-                    self.check_balanced()?;
-                    let index = self.code.len() as u32;
-                    self.emit(CsilInstr::Jump { target: u32::MAX }, *span);
-                    self.fixups.push((index, target.0));
-                }
-                Terminator::Branch {
-                    cond,
-                    then_block,
-                    else_block,
-                    span,
-                } => {
-                    self.pop_value(*cond, *span)?;
-                    self.check_balanced()?;
-                    let jif_index = self.code.len() as u32;
-                    self.emit(CsilInstr::JumpIfFalse { target: u32::MAX }, *span);
-                    self.fixups.push((jif_index, else_block.0));
-                    let jump_index = self.code.len() as u32;
-                    self.emit(CsilInstr::Jump { target: u32::MAX }, *span);
-                    self.fixups.push((jump_index, then_block.0));
-                }
-                Terminator::BranchIfSlotWritten {
-                    slot,
-                    written_block,
-                    unwritten_block,
-                    span,
-                } => {
-                    self.check_balanced()?;
-                    let jsw_index = self.code.len() as u32;
-                    self.emit(
-                        CsilInstr::JumpIfSlotWritten {
-                            slot: slot.0,
-                            target: u32::MAX,
-                        },
-                        *span,
-                    );
-                    self.fixups.push((jsw_index, written_block.0));
-                    let jump_index = self.code.len() as u32;
-                    self.emit(CsilInstr::Jump { target: u32::MAX }, *span);
-                    self.fixups.push((jump_index, unwritten_block.0));
-                }
-            }
-            Ok(())
-        }
-
-        /// Statement-level invariant: the operand stack is empty at every block
-        /// boundary, and every lazy boolean guard has met its combine (the pair
-        /// lives inside a single expression, which never spans blocks).
-        fn check_balanced(&self) -> Result<(), LowerErrorReference> {
-            if !self.sim_stack.is_empty() {
-                return Err(LowerErrorReference::UnbalancedBlock(self.sim_stack.len()));
-            }
-            if !self.pending_guards.is_empty() {
-                return Err(LowerErrorReference::UnclosedLazyGuard(
-                    self.pending_guards.len(),
-                ));
-            }
-            Ok(())
-        }
-    }
-    // ---- comparison harness ----
-
-    /// The reference shape of a current error: the same variant, with the found
-    /// register or the operator formatted the way the reference formats it.
-    fn as_reference(error: &LowerError) -> LowerErrorReference {
-        match error {
-            LowerError::StackMismatch(span, expected, Some(found)) => {
-                LowerErrorReference::StackMismatch(*span, *expected, format!("v{found}"))
-            }
-            LowerError::StackMismatch(span, expected, None) => {
-                LowerErrorReference::StackMismatch(*span, *expected, "empty stack".to_string())
-            }
-            LowerError::UnbalancedBlock(left) => LowerErrorReference::UnbalancedBlock(*left),
-            LowerError::DuplicateBlockId(block) => LowerErrorReference::DuplicateBlockId(*block),
-            LowerError::MissingBlockId(block) => LowerErrorReference::MissingBlockId(*block),
-            LowerError::StackMergeMismatch(block) => {
-                LowerErrorReference::StackMergeMismatch(*block)
-            }
-            LowerError::GuardMergeMismatch(block) => {
-                LowerErrorReference::GuardMergeMismatch(*block)
-            }
-            LowerError::MalformedLazyGuard(span, op) => LowerErrorReference::MalformedLazyGuard(
-                *span,
-                format!("`{}` is not a lazy boolean operator", op.symbol()),
-            ),
-            LowerError::UnclosedLazyGuard(open) => LowerErrorReference::UnclosedLazyGuard(*open),
-            LowerError::NonConstValue(span) => LowerErrorReference::NonConstValue(*span),
-            LowerError::BlockIdOutOfRange(..)
-            | LowerError::BranchTargetOutOfRange(..)
-            | LowerError::RedefinedRegister(..)
-            | LowerError::TooManyOperands(..)
-            | LowerError::LazyGuardOperatorMismatch(..) => {
-                unreachable!("input check {error:?} has no reference form")
-            }
-            LowerError::PassRejected { .. } => {
-                unreachable!("stackification never validates passes")
-            }
-        }
-    }
-
-    /// The input checks, which the reference stackifier does not perform.
-    fn is_input_check(error: &LowerError) -> bool {
-        matches!(
-            error,
-            LowerError::BlockIdOutOfRange(..)
-                | LowerError::DuplicateBlockId(..)
-                | LowerError::MissingBlockId(..)
-                | LowerError::BranchTargetOutOfRange(..)
-                | LowerError::RedefinedRegister(..)
-                | LowerError::TooManyOperands(..)
-                | LowerError::LazyGuardOperatorMismatch(..)
-                | LowerError::StackMergeMismatch(..)
-                | LowerError::GuardMergeMismatch(..)
-        )
-    }
-
-    /// Compare with the baseline lowering. Where an input check fires, the new
-    /// lowering returns that error in both pipelines (never a panic) and the
-    /// reference outcome is returned for classification; everywhere else the
-    /// outcomes are equal ([`assert_same`]).
-    #[allow(clippy::result_large_err)]
-    fn compare(mir: &MirBody) -> Result<Outcome, (LowerError, Outcome)> {
-        let unoptimized = catch_unwind(AssertUnwindSafe(|| lower_mir_with(mir, |_, _, _| {})))
-            .expect("the lowering never panics here");
-        if let Err(error) = unoptimized {
-            if is_input_check(&error) {
-                let optimized =
-                    catch_unwind(AssertUnwindSafe(|| lower_mir(mir))).expect("never panics here");
-                assert_eq!(optimized.as_ref().err(), Some(&error));
-                return Err((error, reference_outcome(mir, false)));
-            }
-        }
-        Ok(assert_same(mir))
-    }
-
-    /// A lowering outcome: the program, or the error with its message, or
-    /// the panic message.
-    type Outcome = Result<Result<CsilProgram, (LowerErrorReference, String)>, String>;
-
-    fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-        if let Some(message) = payload.downcast_ref::<String>() {
-            message.clone()
-        } else if let Some(message) = payload.downcast_ref::<&str>() {
-            (*message).to_string()
-        } else {
-            "<non-string panic payload>".to_string()
-        }
-    }
-
-    fn new_outcome(mir: &MirBody, optimized: bool) -> Outcome {
-        catch_unwind(AssertUnwindSafe(|| {
-            let result = if optimized {
-                lower_mir(mir)
-            } else {
-                lower_mir_with(mir, |_, _, _| {})
-            };
-            result.map_err(|error| (as_reference(&error), error.to_string()))
-        }))
-        .map_err(|payload| panic_message(payload.as_ref()))
-    }
-
-    fn reference_outcome(mir: &MirBody, optimized: bool) -> Outcome {
-        catch_unwind(AssertUnwindSafe(|| {
-            let result = if optimized {
-                lower_mir_with_reference(mir, optimize)
-            } else {
-                lower_mir_with_reference(mir, |_, _, _| {})
-            };
-            result.map_err(|error| {
-                let message = error.to_string();
-                (error, message)
-            })
-        }))
-        .map_err(|payload| panic_message(payload.as_ref()))
-    }
-
-    /// Asserts equal outcomes (with and without the optimization passes)
-    /// and returns the unoptimized one.
-    fn assert_same(mir: &MirBody) -> Outcome {
-        let expected = reference_outcome(mir, true);
-        let actual = new_outcome(mir, true);
-        assert_equivalent_outcomes(&actual, &expected, "optimized", &mir.blocks);
-        let expected = reference_outcome(mir, false);
-        let actual = new_outcome(mir, false);
-        assert_equivalent_outcomes(&actual, &expected, "unoptimized", &mir.blocks);
-        actual
-    }
-
-    /// The reference stackifier carries state linearly in block order and
-    /// requires an empty stack at every edge. The CFG-aware lowerer may accept
-    /// a valid preserved prefix, or may reject malformed unreachable blocks
-    /// with a different stack-shape diagnostic. In either case, successful
-    /// programs must still match the reference byte-for-byte.
-    fn assert_equivalent_outcomes(
-        actual: &Outcome,
-        expected: &Outcome,
-        mode: &str,
-        blocks: &[MirBlock],
-    ) {
-        if actual == expected
-            || matches!(
-                (actual, expected),
-                (
-                    Ok(Ok(_)),
-                    Ok(Err((
-                        LowerErrorReference::UnbalancedBlock(_)
-                            | LowerErrorReference::UnclosedLazyGuard(_),
-                        _,
-                    )))
-                )
-            )
-            || matches!(
-                (actual, expected),
-                (
-                    Ok(Err((actual_error, _))),
-                    Ok(Err((expected_error, _)))
-                ) if is_stack_shape_error(actual_error) && is_stack_shape_error(expected_error)
-            )
-            || matches!(
-                (actual, expected),
-                (
-                    Ok(Err(_)),
-                    Ok(Err((expected_error, _)))
-                ) if is_baseline_edge_rejection(expected_error)
-            )
-            || matches!(
-                (actual, expected),
-                (
-                    Ok(Err((actual_error, _))),
-                    Ok(Err(_))
-                ) if is_baseline_edge_rejection(actual_error)
-            )
-        {
-            return;
-        }
-        assert_eq!(actual, expected, "{mode}: {blocks:#?}");
-    }
-
-    fn is_stack_shape_error(error: &LowerErrorReference) -> bool {
-        matches!(
-            error,
-            LowerErrorReference::StackMismatch(..)
-                | LowerErrorReference::UnbalancedBlock(..)
-                | LowerErrorReference::UnclosedLazyGuard(..)
-                | LowerErrorReference::StackMergeMismatch(..)
-                | LowerErrorReference::GuardMergeMismatch(..)
-        )
-    }
-
-    fn is_baseline_edge_rejection(error: &LowerErrorReference) -> bool {
-        matches!(
-            error,
-            LowerErrorReference::UnbalancedBlock(_) | LowerErrorReference::UnclosedLazyGuard(_)
-        )
-    }
-
-    /// [`assert_same`] for the crate's other tests.
-    pub(crate) fn assert_matches_reference(mir: &MirBody) {
-        let _outcome = assert_same(mir);
-    }
-
-    fn corpus_mirs() -> Vec<(std::path::PathBuf, MirBody)> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut files = Vec::new();
-        for dir in [
-            "tests/compile-pass",
-            "tests/compile-fail",
-            "tests/regression",
-            "benchmarks/workloads",
-        ] {
-            for entry in std::fs::read_dir(root.join(dir)).expect("fixture directory") {
-                let path = entry.expect("fixture entry").path();
-                if path.extension().is_some_and(|ext| ext == "pine") {
-                    files.push(path);
-                }
-            }
-        }
-        files.sort();
-        let mut mirs = Vec::new();
-        for path in files {
-            let source = std::fs::read_to_string(&path).expect("fixture file");
-            let parsed = pinewasm_parse::parse(&source);
-            if pinewasm_span::has_errors(&parsed.diagnostics) {
-                continue;
-            }
-            let analysis = pinewasm_semantics::analyze(&parsed.program);
-            if pinewasm_span::has_errors(&analysis.diagnostics) {
-                continue;
-            }
-            mirs.push((path, pinewasm_mir::lower(&analysis.hir)));
-        }
-        mirs
-    }
-
-    /// Every fixture program that analyzes without libraries lowers to the
-    /// same `CsilProgram` (and the same serialized bytes) through the new and
-    /// the reference stackification.
-    #[test]
-    fn corpus_programs_stackify_identically() {
-        let mirs = corpus_mirs();
-        let mut guarded = 0;
-        for (path, mir) in &mirs {
-            let expected = reference_outcome(mir, true);
-            let actual = new_outcome(mir, true);
-            assert_equivalent_outcomes(&actual, &expected, "optimized", &mir.blocks);
-            let program = actual
-                .expect("fixture programs do not panic")
-                .unwrap_or_else(|error| panic!("{}: {error:?}", path.display()));
-            match expected {
-                Ok(Ok(expected)) => assert_eq!(
-                    serde_json::to_string(&program).unwrap(),
-                    serde_json::to_string(&expected).unwrap(),
-                    "{}",
-                    path.display()
-                ),
-                Ok(Err((LowerErrorReference::UnbalancedBlock(_), _))) => {}
-                other => panic!(
-                    "unexpected reference stackifier outcome for {}: {other:#?}",
-                    path.display()
-                ),
-            }
-            let expected_unoptimized = reference_outcome(mir, false);
-            let actual_unoptimized = new_outcome(mir, false);
-            assert_equivalent_outcomes(
-                &actual_unoptimized,
-                &expected_unoptimized,
-                "unoptimized",
-                &mir.blocks,
-            );
-            if program.functions[0]
-                .code
-                .iter()
-                .any(|instr| matches!(instr, CsilInstr::JumpIfExact { .. }))
-            {
-                guarded += 1;
-            }
-        }
-        eprintln!("fixtures: {} programs stackified identically", mirs.len());
-        assert!(
-            mirs.len() >= 40,
-            "only {} fixture programs compiled",
-            mirs.len()
-        );
-        assert!(guarded >= 1, "no fixture program exercised a lazy guard");
-    }
-
-    fn span(index: u32) -> Span {
-        Span::new(pinewasm_span::SourceId(1), index, index + 1)
-    }
-
-    fn body(blocks: Vec<MirBlock>) -> MirBody {
-        let parsed = pinewasm_parse::parse("//@version=6\nindicator(\"t\")\nplot(close)\n");
-        let analysis = pinewasm_semantics::analyze(&parsed.program);
-        let mut mir = pinewasm_mir::lower(&analysis.hir);
-        // The synthetic MIR sweep emits slot-zero reads to exercise every
-        // instruction form; keep that fixture's metadata internally sized.
-        mir.metadata.series_slots.push(crate::SlotDef {
-            name: "stackifier-test".to_string(),
-            persistent: false,
-            varip: false,
-            lane: None,
-        });
-        mir.blocks = blocks;
-        mir
-    }
-
-    fn block(id: u32, instrs: Vec<MirInstr>, terminator: Terminator) -> MirBlock {
-        MirBlock {
-            id: BlockId(id),
-            instrs,
-            terminator,
-        }
-    }
-
-    fn konst(dst: u32, value: Value) -> MirInstr {
-        MirInstr::Const {
-            dst: ValueId(dst),
-            value,
-            span: span(dst),
-        }
-    }
-
-    fn ret() -> Terminator {
-        Terminator::Return { span: span(99) }
-    }
-
-    #[test]
-    fn nested_ternary_preserves_left_operand_across_cfg_edges() {
-        let source = r#"
-//@version=6
-indicator("nested ternary stack prefix")
-plot(10.0 + (close > open ? (high > low ? high : low) : close))
-"#;
-        let parsed = pinewasm_parse::parse(source);
-        assert!(
-            !pinewasm_span::has_errors(&parsed.diagnostics),
-            "parse diagnostics: {:#?}",
-            parsed.diagnostics
-        );
-        let analysis = pinewasm_semantics::analyze(&parsed.program);
-        assert!(
-            !pinewasm_span::has_errors(&analysis.diagnostics),
-            "semantic diagnostics: {:#?}",
-            analysis.diagnostics
-        );
-        let mir = pinewasm_mir::lower(&analysis.hir);
-        let program = lower_mir(&mir).expect("nested ternary lowers with a live prefix");
-        crate::validate(&program).expect("nested ternary CSIL validates");
-
-        let code = &program.functions[0].code;
-        assert!(
-            code.iter()
-                .filter(|instr| matches!(instr, CsilInstr::JumpIfFalse { .. }))
-                .count()
-                >= 2,
-            "both nested ternaries must lower to conditional control flow: {code:#?}"
-        );
-        assert!(
-            program.functions[0].max_stack >= 3,
-            "the left addend and comparison operands should coexist on the stack"
-        );
-    }
-
-    #[test]
-    fn nested_non_topological_diamond_propagates_exact_stack_prefixes() {
-        let mut mir = body(Vec::new());
-        // The outer else arm (b1) and nested branch (b3) are ready together.
-        // The join b5 is discovered from b1 before the nested arms b2/b4,
-        // which then have to agree on both preserved v0 and result register v6.
-        // Store blocks out of id order as well to exercise the id lookup table.
-        mir.blocks = vec![
-            block(
-                0,
-                vec![konst(0, Value::Int(10)), konst(1, Value::Bool(true))],
-                Terminator::Branch {
-                    cond: ValueId(1),
-                    then_block: BlockId(3),
-                    else_block: BlockId(1),
-                    span: span(10),
-                },
-            ),
-            block(
-                5,
-                vec![
-                    MirInstr::Binary {
-                        dst: ValueId(7),
-                        op: BinOp::Add,
-                        lhs: ValueId(0),
-                        rhs: ValueId(6),
-                        is_int: true,
-                        is_string: false,
-                        span: span(20),
-                    },
-                    MirInstr::Discard {
-                        value: ValueId(7),
-                        span: span(21),
-                    },
-                ],
-                ret(),
-            ),
-            block(
-                4,
-                vec![konst(6, Value::Int(13))],
-                Terminator::Jump {
-                    target: BlockId(5),
-                    span: span(14),
-                },
-            ),
-            block(
-                2,
-                vec![konst(6, Value::Int(12))],
-                Terminator::Jump {
-                    target: BlockId(5),
-                    span: span(12),
-                },
-            ),
-            block(
-                3,
-                vec![konst(2, Value::Bool(false))],
-                Terminator::Branch {
-                    cond: ValueId(2),
-                    then_block: BlockId(4),
-                    else_block: BlockId(2),
-                    span: span(13),
-                },
-            ),
-            block(
-                1,
-                vec![konst(6, Value::Int(11))],
-                Terminator::Jump {
-                    target: BlockId(5),
-                    span: span(11),
-                },
-            ),
-        ];
-
-        let program = lower_mir(&mir).expect("exact stack prefixes agree at b5");
-        crate::validate(&program).expect("non-topological diamond CSIL validates");
-        assert_eq!(program.functions[0].max_stack, 2);
-    }
-
-    #[test]
-    fn stack_merge_rejects_different_registers_at_equal_depth() {
-        let mir = body(vec![
-            block(
-                0,
-                vec![konst(0, Value::Bool(true))],
-                Terminator::Branch {
-                    cond: ValueId(0),
-                    then_block: BlockId(1),
-                    else_block: BlockId(2),
-                    span: span(1),
-                },
-            ),
-            block(
-                1,
-                vec![konst(1, Value::Int(10))],
-                Terminator::Jump {
-                    target: BlockId(3),
-                    span: span(2),
-                },
-            ),
-            block(
-                2,
-                vec![konst(2, Value::Int(20))],
-                Terminator::Jump {
-                    target: BlockId(3),
-                    span: span(3),
-                },
-            ),
-            block(3, vec![], ret()),
-        ]);
-        assert!(matches!(
-            lower_mir(&mir),
-            Err(LowerError::StackMergeMismatch(3))
-        ));
-    }
-
-    #[test]
-    fn stack_merge_rejects_different_depths() {
-        let mir = body(vec![
-            block(
-                0,
-                vec![konst(0, Value::Bool(true))],
-                Terminator::Branch {
-                    cond: ValueId(0),
-                    then_block: BlockId(1),
-                    else_block: BlockId(2),
-                    span: span(1),
-                },
-            ),
-            block(
-                1,
-                vec![konst(1, Value::Int(10))],
-                Terminator::Jump {
-                    target: BlockId(3),
-                    span: span(2),
-                },
-            ),
-            block(
-                2,
-                vec![],
-                Terminator::Jump {
-                    target: BlockId(3),
-                    span: span(3),
-                },
-            ),
-            block(3, vec![], ret()),
-        ]);
-        assert!(matches!(
-            lower_mir(&mir),
-            Err(LowerError::StackMergeMismatch(3))
-        ));
-    }
-
-    #[test]
-    fn guard_merge_rejects_different_open_guards_at_equal_stack_shape() {
-        let mir = body(vec![
-            block(
-                0,
-                vec![konst(1, Value::Bool(true)), konst(2, Value::Bool(true))],
-                Terminator::Branch {
-                    cond: ValueId(2),
-                    then_block: BlockId(1),
-                    else_block: BlockId(2),
-                    span: span(1),
-                },
-            ),
-            block(
-                1,
-                vec![MirInstr::LazyBoolGuard {
-                    op: BinOp::And,
-                    lhs: ValueId(1),
-                    span: span(2),
-                }],
-                Terminator::Jump {
-                    target: BlockId(3),
-                    span: span(3),
-                },
-            ),
-            block(
-                2,
-                vec![],
-                Terminator::Jump {
-                    target: BlockId(3),
-                    span: span(4),
-                },
-            ),
-            block(
-                3,
-                vec![MirInstr::Discard {
-                    value: ValueId(1),
-                    span: span(5),
-                }],
-                ret(),
-            ),
-        ]);
-        assert!(matches!(
-            lower_mir(&mir),
-            Err(LowerError::GuardMergeMismatch(3))
-        ));
-    }
-
-    #[test]
-    fn return_still_requires_an_empty_operand_stack() {
-        let mir = body(vec![block(0, vec![konst(0, Value::Int(10))], ret())]);
-        assert!(matches!(
-            lower_mir(&mir),
-            Err(LowerError::UnbalancedBlock(1))
-        ));
-    }
-
-    fn lowered_error(outcome: Outcome) -> (LowerErrorReference, String) {
-        outcome.expect("no panic").expect_err("an error")
-    }
-
-    #[test]
-    fn stack_mismatch_messages_are_unchanged() {
-        let discard = |value| MirInstr::Discard {
-            value: ValueId(value),
-            span: span(7),
-        };
-        let (_, message) =
-            lowered_error(assert_same(&body(vec![block(0, vec![discard(3)], ret())])));
-        assert!(
-            message.ends_with("expected v3, found empty stack"),
-            "{message}"
-        );
-        let (_, message) = lowered_error(assert_same(&body(vec![block(
-            0,
-            vec![konst(4, Value::Na), discard(3)],
-            ret(),
-        )])));
-        assert!(message.ends_with("expected v3, found v4"), "{message}");
-    }
-
-    #[test]
-    fn malformed_guard_message_is_unchanged() {
-        let guard = MirInstr::LazyBoolGuard {
-            op: BinOp::Add,
-            lhs: ValueId(0),
-            span: span(3),
-        };
-        let (_, message) = lowered_error(assert_same(&body(vec![block(
-            0,
-            vec![konst(0, Value::Bool(true)), guard],
-            ret(),
-        )])));
-        assert!(
-            message.ends_with("malformed: `+` is not a lazy boolean operator"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn constants_intern_and_heap_refs_are_rejected() {
-        let program = assert_same(&body(vec![block(
-            0,
-            vec![
-                konst(0, Value::String("a".into())),
-                konst(1, Value::String("b".into())),
-                konst(2, Value::String("a".into())),
-                konst(3, Value::Float(1.5)),
-                MirInstr::Discard {
-                    value: ValueId(3),
-                    span: span(4),
-                },
-                MirInstr::Discard {
-                    value: ValueId(2),
-                    span: span(5),
-                },
-                MirInstr::Discard {
-                    value: ValueId(1),
-                    span: span(6),
-                },
-                MirInstr::Discard {
-                    value: ValueId(0),
-                    span: span(7),
-                },
-            ],
-            ret(),
-        )]))
-        .unwrap()
-        .unwrap();
-        assert_eq!(program.constants, vec!["a".to_string(), "b".to_string()]);
-        assert_eq!(program.functions[0].max_stack, 4);
-        let (error, _) = lowered_error(assert_same(&body(vec![block(
-            0,
-            vec![konst(0, Value::Ref(HandleId(0)))],
-            ret(),
-        )])));
-        assert_eq!(error, LowerErrorReference::NonConstValue(span(0)));
-    }
-
-    #[test]
-    fn nested_guards_close_innermost_first_and_unclosed_guards_are_reported() {
-        let guard = |op, lhs| MirInstr::LazyBoolGuard {
-            op,
-            lhs: ValueId(lhs),
-            span: span(lhs),
-        };
-        let combine = |op, dst, lhs, rhs| MirInstr::Binary {
-            dst: ValueId(dst),
-            op,
-            lhs: ValueId(lhs),
-            rhs: ValueId(rhs),
-            is_int: false,
-            is_string: false,
-            span: span(dst),
-        };
-        // `a and (b or c)`, then a second guard over the same register
-        // that the combine closes (the most recent one wins).
-        let instrs = vec![
-            konst(0, Value::Bool(true)),
-            guard(BinOp::And, 0),
-            konst(1, Value::Bool(false)),
-            guard(BinOp::Or, 1),
-            konst(2, Value::Bool(true)),
-            combine(BinOp::Or, 3, 1, 2),
-            combine(BinOp::And, 4, 0, 3),
-            MirInstr::Discard {
-                value: ValueId(4),
-                span: span(9),
-            },
-        ];
-        let program = assert_same(&body(vec![block(0, instrs, ret())]))
-            .unwrap()
-            .unwrap();
-        let targets: Vec<_> = program.functions[0]
-            .code
-            .iter()
-            .filter_map(|instr| match instr {
-                CsilInstr::JumpIfExact { target, .. } => Some(*target),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(targets.len(), 2);
-        assert!(targets.iter().all(|target| *target != u32::MAX));
-        let (error, _) = lowered_error(assert_same(&body(vec![block(
-            0,
-            vec![
-                konst(0, Value::Bool(true)),
-                guard(BinOp::And, 0),
-                guard(BinOp::Or, 0),
-                MirInstr::Discard {
-                    value: ValueId(0),
-                    span: span(5),
-                },
-            ],
-            ret(),
-        )])));
-        assert_eq!(error, LowerErrorReference::UnclosedLazyGuard(2));
-    }
-
-    /// The baseline lowering panicked on an out-of-range block id or branch
-    /// target; the current one reports it.
-    #[test]
-    fn out_of_range_block_ids_are_errors() {
-        let jump = Terminator::Jump {
-            target: BlockId(5),
-            span: span(1),
-        };
-        let (error, reference) = compare(&body(vec![block(0, vec![], jump)])).unwrap_err();
-        assert_eq!(error, LowerError::BranchTargetOutOfRange(span(1), 5));
-        assert!(reference.unwrap_err().contains("index out of bounds"));
-        let (error, reference) = compare(&body(vec![block(3, vec![], ret())])).unwrap_err();
-        assert_eq!(error, LowerError::BlockIdOutOfRange(3));
-        assert!(reference.unwrap_err().contains("index out of bounds"));
-        let branch = Terminator::Branch {
-            cond: ValueId(0),
-            then_block: BlockId(0),
-            else_block: BlockId(1),
-            span: span(2),
-        };
-        let (error, _) = compare(&body(vec![block(
-            0,
-            vec![konst(0, Value::Bool(true))],
-            branch,
-        )]))
-        .unwrap_err();
-        assert_eq!(error, LowerError::BranchTargetOutOfRange(span(2), 1));
-    }
-
-    /// The three input cases the baseline lowering accepted (it returned a
-    /// program) are errors now.
-    #[test]
-    fn input_holes_are_errors() {
-        let discard = |value| MirInstr::Discard {
-            value: ValueId(value),
-            span: span(8),
-        };
-        // A live register redefined: `v0` is still on the stack.
-        let redefined = body(vec![block(
-            0,
-            vec![
-                konst(0, Value::Int(1)),
-                konst(0, Value::Int(2)),
-                discard(0),
-                discard(0),
-            ],
-            ret(),
-        )]);
-        let (error, reference) = compare(&redefined).unwrap_err();
-        assert_eq!(error, LowerError::RedefinedRegister(span(0), 0));
-        assert!(
-            matches!(reference, Ok(Ok(_))),
-            "the baseline lowering accepted it"
-        );
-        // A `CallTa` defining the same register twice.
-        let twice = body(vec![block(
-            0,
-            vec![
-                MirInstr::CallTa {
-                    dsts: vec![ValueId(1), ValueId(1)],
-                    state: 0,
-                    args: vec![],
-                    span: span(4),
-                },
-                discard(1),
-                discard(1),
-            ],
-            ret(),
-        )]);
-        let (error, _) = compare(&twice).unwrap_err();
-        assert_eq!(error, LowerError::RedefinedRegister(span(4), 1));
-        // 256 arguments: `argc` would truncate to 0.
-        let args: Vec<ValueId> = (0..256).map(ValueId).collect();
-        let mut instrs: Vec<MirInstr> = (0..256).map(|i| konst(i, Value::Int(0))).collect();
-        instrs.push(MirInstr::CallPure {
-            dst: ValueId(300),
-            func: pinewasm_hir::PureFunc::MathMax,
-            args,
-            span: span(300),
-        });
-        instrs.push(discard(300));
-        let (error, reference) = compare(&body(vec![block(0, instrs, ret())])).unwrap_err();
-        assert_eq!(error, LowerError::TooManyOperands(span(300), 256));
-        assert!(
-            matches!(reference, Ok(Ok(_))),
-            "the baseline lowering truncated"
-        );
-        // 255 arguments are fine.
-        let args: Vec<ValueId> = (0..255).map(ValueId).collect();
-        let mut instrs: Vec<MirInstr> = (0..255).map(|i| konst(i, Value::Int(0))).collect();
-        instrs.push(MirInstr::CallPure {
-            dst: ValueId(300),
-            func: pinewasm_hir::PureFunc::MathMax,
-            args,
-            span: span(300),
-        });
-        instrs.push(discard(300));
-        assert!(matches!(
-            compare(&body(vec![block(0, instrs, ret())])),
-            Ok(Ok(Ok(_)))
-        ));
-        // A guard opened for `and`, closed by `or`.
-        let mixed = body(vec![block(
-            0,
-            vec![
-                konst(0, Value::Bool(true)),
-                MirInstr::LazyBoolGuard {
-                    op: BinOp::And,
-                    lhs: ValueId(0),
-                    span: span(1),
-                },
-                konst(1, Value::Bool(false)),
-                MirInstr::Binary {
-                    dst: ValueId(2),
-                    op: BinOp::Or,
-                    lhs: ValueId(0),
-                    rhs: ValueId(1),
-                    is_int: false,
-                    is_string: false,
-                    span: span(2),
-                },
-                discard(2),
-            ],
-            ret(),
-        )]);
-        let (error, reference) = compare(&mixed).unwrap_err();
-        assert_eq!(
-            error,
-            LowerError::LazyGuardOperatorMismatch(span(2), BinOp::Or)
-        );
-        assert!(
-            matches!(reference, Ok(Ok(_))),
-            "the baseline lowering accepted it"
-        );
-    }
-
-    // ---- deterministic random sweep over every `MirInstr` variant ----
-
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn below(&mut self, bound: u64) -> u64 {
-            self.next() % bound
-        }
-
-        fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
-            self.below(denominator) < numerator
-        }
-    }
-
-    /// Generates MIR that mostly follows the register discipline (so long
-    /// runs lower successfully) and sometimes breaks it (so every error and
-    /// panic path is reached).
-    struct Gen {
-        rng: Rng,
-        stack: Vec<ValueId>,
-        next: u32,
-        blocks: u32,
-    }
-
-    const BIN_OPS: [BinOp; 13] = [
-        BinOp::Add,
-        BinOp::Sub,
-        BinOp::Mul,
-        BinOp::Div,
-        BinOp::Rem,
-        BinOp::Gt,
-        BinOp::Ge,
-        BinOp::Lt,
-        BinOp::Le,
-        BinOp::Eq,
-        BinOp::Ne,
-        BinOp::And,
-        BinOp::Or,
-    ];
-
-    impl Gen {
-        fn fresh(&mut self) -> ValueId {
-            let value = ValueId(self.next);
-            self.next += 1;
-            self.stack.push(value);
-            value
-        }
-
-        /// Pop the operand the model stack expects, or (rarely) a wrong one.
-        fn take(&mut self) -> ValueId {
-            if self.rng.chance(1, 400) {
-                return ValueId(self.rng.below(u64::from(self.next) + 2) as u32);
-            }
-            match self.stack.pop() {
-                Some(value) => value,
-                None => ValueId(self.rng.below(u64::from(self.next) + 2) as u32),
-            }
-        }
-
-        /// `count` operands in push order.
-        fn take_many(&mut self, count: u64) -> Vec<ValueId> {
-            let mut values: Vec<_> = (0..count).map(|_| self.take()).collect();
-            values.reverse();
-            values
-        }
-
-        fn colors(&mut self) -> Vec<(PlotColorRole, ValueId)> {
-            let count = self.rng.below(3);
-            self.take_many(count)
-                .into_iter()
-                .map(|value| (PlotColorRole::Color, value))
-                .collect()
-        }
-
-        fn value(&mut self) -> Value {
-            match self.rng.below(8) {
-                0 => Value::Na,
-                1 => Value::Bool(self.rng.chance(1, 2)),
-                2 => Value::Int(self.rng.below(5) as i64 - 2),
-                3 => Value::Float(self.rng.below(5) as f64 / 4.0),
-                4 | 5 => Value::String(["a", "b", "c"][self.rng.below(3) as usize].into()),
-                6 => Value::Color {
-                    r: 1,
-                    g: 2,
-                    b: 3,
-                    t: 4.0,
-                    input_origin: None,
-                },
-                _ if self.rng.chance(1, 30) => Value::Ref(HandleId(0)),
-                _ => Value::Na,
-            }
-        }
-
-        fn block_id(&mut self) -> BlockId {
-            // One past the last block, now and then, reaches the panics.
-            let past_end = u64::from(self.rng.chance(1, 60));
-            BlockId(self.rng.below(u64::from(self.blocks) + past_end) as u32)
-        }
-
-        #[allow(clippy::too_many_lines)]
-        fn instr(&mut self, out: &mut Vec<MirInstr>) {
-            // Keep enough operands around that consumers usually match.
-            while self.stack.len() < 5 && !self.rng.chance(1, 200) {
-                let value = Value::Int(i64::from(self.next));
-                let dst = self.fresh();
-                out.push(MirInstr::Const {
-                    dst,
-                    value,
-                    span: span(dst.0),
-                });
-            }
-            let span = span(self.next);
-            let instr = match self.rng.below(45) {
-                0 | 1 => {
-                    let value = self.value();
-                    let dst = self.fresh();
-                    MirInstr::Const { dst, value, span }
-                }
-                2 => MirInstr::ReadBuiltinSeries {
-                    dst: self.fresh(),
-                    source: BuiltinSeries::Close,
-                    offset: 1,
-                    span,
-                },
-                3 => MirInstr::ReadUserSeries {
-                    dst: self.fresh(),
-                    slot: SeriesSlot(0),
-                    offset: 0,
-                    span,
-                },
-                4 => {
-                    let offset = self.take();
-                    MirInstr::ReadBuiltinSeriesDynamic {
-                        dst: self.fresh(),
-                        source: BuiltinSeries::High,
-                        offset,
-                        span,
-                    }
-                }
-                5 => {
-                    let offset = self.take();
-                    MirInstr::ReadUserSeriesDynamic {
-                        dst: self.fresh(),
-                        slot: SeriesSlot(0),
-                        offset,
-                        span,
-                    }
-                }
-                6 => MirInstr::ReadInput {
-                    dst: self.fresh(),
-                    input: 0,
-                    span,
-                },
-                7 => MirInstr::ReadSecurity {
-                    dst: self.fresh(),
-                    selector: self.rng.chance(1, 2).then(|| "sym".to_string()),
-                    source: BuiltinSeries::Close,
-                    htf_seconds: 3600,
-                    timeframe_expr: None,
-                    calendar_months: None,
-                    gaps_on: false,
-                    lookahead_on: true,
-                    span,
-                },
-                8 => MirInstr::ReadSecurityExpr {
-                    dst: self.fresh(),
-                    expr: HtfExpr::Const(2.5),
-                    htf_seconds: 60,
-                    timeframe_expr: None,
-                    calendar_months: Some(1),
-                    gaps_on: true,
-                    lookahead_on: false,
-                    span,
-                },
-                9 => MirInstr::ReadRequest {
-                    dst: self.fresh(),
-                    func: RequestFunc::Dividends,
-                    selector: "div".into(),
-                    span,
-                },
-                10 => MirInstr::BuildFootprint {
-                    dst: self.fresh(),
-                    selector: "fp".into(),
-                    span,
-                },
-                11 => MirInstr::ReadSecurityLowerTf {
-                    dst: self.fresh(),
-                    selector: "ltf".into(),
-                    span,
-                },
-                12 => MirInstr::ReadPivotLevels {
-                    dst: self.fresh(),
-                    system: PivotSystem::Fibonacci,
-                    anchor_seconds: 86400,
-                    span,
-                },
-                13 => MirInstr::ReadTimeTf {
-                    dst: self.fresh(),
-                    close: true,
-                    tf_seconds: 60,
-                    span,
-                },
-                14 => {
-                    let price = self.take();
-                    let footprint = self.take();
-                    MirInstr::FootprintRowByPrice {
-                        dst: self.fresh(),
-                        footprint,
-                        price,
-                        span,
-                    }
-                }
-                15 => MirInstr::StoreUserSeriesCurrent {
-                    slot: SeriesSlot(0),
-                    value: self.take(),
-                    span,
-                },
-                16 => {
-                    let operand = self.take();
-                    MirInstr::Unary {
-                        dst: self.fresh(),
-                        op: if self.rng.chance(1, 2) {
-                            UnOp::Neg
-                        } else {
-                            UnOp::Not
-                        },
-                        operand,
-                        is_int: self.rng.chance(1, 2),
-                        span,
-                    }
-                }
-                17 | 18 => {
-                    let rhs = self.take();
-                    let lhs = self.take();
-                    MirInstr::Binary {
-                        dst: self.fresh(),
-                        op: BIN_OPS[self.rng.below(13) as usize],
-                        lhs,
-                        rhs,
-                        is_int: self.rng.chance(1, 2),
-                        is_string: self.rng.chance(1, 3),
-                        span,
-                    }
-                }
-                19 | 20 => {
-                    // A whole lazy expression `lhs op rhs`, or (rarely) a
-                    // stray guard with any operator.
-                    let lhs = match self.stack.last() {
-                        Some(lhs) => *lhs,
-                        None => {
-                            let dst = self.fresh();
-                            out.push(MirInstr::Const {
-                                dst,
-                                value: Value::Bool(true),
-                                span,
-                            });
-                            dst
-                        }
-                    };
-                    let op = if self.rng.chance(1, 100) {
-                        BIN_OPS[self.rng.below(13) as usize]
-                    } else if self.rng.chance(1, 2) {
-                        BinOp::And
-                    } else {
-                        BinOp::Or
-                    };
-                    out.push(MirInstr::LazyBoolGuard { op, lhs, span });
-                    if self.rng.chance(1, 60) {
-                        return;
-                    }
-                    if self.rng.chance(1, 4) {
-                        self.instr(out);
-                    } else {
-                        let dst = self.fresh();
-                        out.push(MirInstr::Const {
-                            dst,
-                            value: Value::Bool(false),
-                            span,
-                        });
-                    }
-                    let rhs = self.take();
-                    let lhs = self.take();
-                    MirInstr::Binary {
-                        dst: self.fresh(),
-                        op,
-                        lhs,
-                        rhs,
-                        is_int: false,
-                        is_string: false,
-                        span,
-                    }
-                }
-                21 => {
-                    let operand = self.take();
-                    MirInstr::IntToFloat {
-                        dst: self.fresh(),
-                        operand,
-                        span,
-                    }
-                }
-                22 => {
-                    let rhs = self.take();
-                    let lhs = self.take();
-                    let cond = self.take();
-                    MirInstr::Select {
-                        dst: self.fresh(),
-                        cond,
-                        lhs,
-                        rhs,
-                        span,
-                    }
-                }
-                23 => MirInstr::WindowMean {
-                    dst: self.fresh(),
-                    slot: SeriesSlot(0),
-                    length: 3,
-                    span,
-                },
-                24 => {
-                    let count = self.rng.below(4);
-                    let args = self.take_many(count);
-                    MirInstr::CallPure {
-                        dst: self.fresh(),
-                        func: PureFunc::Na,
-                        args,
-                        span,
-                    }
-                }
-                25 => {
-                    let count = self.rng.below(4);
-                    let args = self.take_many(count);
-                    MirInstr::CallCollection {
-                        dst: self.fresh(),
-                        func: CollectionFunc::ArrayNewFloat,
-                        args,
-                        span,
-                    }
-                }
-                26 => {
-                    let count = self.rng.below(3);
-                    let args = self.take_many(count);
-                    let results = 1 + self.rng.below(3);
-                    MirInstr::CallTa {
-                        dsts: (0..results).map(|_| self.fresh()).collect(),
-                        state: 0,
-                        args,
-                        span,
-                    }
-                }
-                27 => {
-                    let count = self.rng.below(4);
-                    let fields = self.take_many(count);
-                    MirInstr::NewObject {
-                        dst: self.fresh(),
-                        type_id: 0,
-                        fields,
-                        span,
-                    }
-                }
-                28 => {
-                    let obj = self.take();
-                    MirInstr::CopyObject {
-                        dst: self.fresh(),
-                        type_id: 0,
-                        obj,
-                        span,
-                    }
-                }
-                29 => {
-                    let obj = self.take();
-                    MirInstr::GetField {
-                        dst: self.fresh(),
-                        obj,
-                        field_idx: 1,
-                        span,
-                    }
-                }
-                30 => {
-                    let value = self.take();
-                    let obj = self.take();
-                    MirInstr::SetField {
-                        obj,
-                        field_idx: 0,
-                        value,
-                        span,
-                    }
-                }
-                31 => {
-                    let obj = self.take();
-                    MirInstr::RegisterDrawing {
-                        dst: self.fresh(),
-                        kind: DrawKind::Label,
-                        obj,
-                        span,
-                    }
-                }
-                32 => MirInstr::ReadDrawingsAll {
-                    dst: self.fresh(),
-                    kind: DrawKind::Line,
-                    span,
-                },
-                33 => {
-                    let id = self.take();
-                    MirInstr::DeleteDrawing {
-                        dst: self.fresh(),
-                        kind: DrawKind::Line,
-                        id,
-                        span,
-                    }
-                }
-                34 => {
-                    let count = self.rng.below(3);
-                    let values = self.take_many(count);
-                    let row = self.take();
-                    let column = self.take();
-                    let obj = self.take();
-                    MirInstr::SetCell {
-                        dst: self.fresh(),
-                        obj,
-                        column,
-                        row,
-                        attrs: vec![CellAttr::Text; count as usize],
-                        values,
-                        span,
-                    }
-                }
-                35 | 36 => {
-                    let end_row = self.take();
-                    let end_column = self.take();
-                    let start_row = self.take();
-                    let start_column = self.take();
-                    let obj = self.take();
-                    let dst = self.fresh();
-                    if self.rng.chance(1, 2) {
-                        MirInstr::ClearCells {
-                            dst,
-                            obj,
-                            start_column,
-                            start_row,
-                            end_column,
-                            end_row,
-                            span,
-                        }
-                    } else {
-                        MirInstr::MergeCells {
-                            dst,
-                            obj,
-                            start_column,
-                            start_row,
-                            end_column,
-                            end_row,
-                            span,
-                        }
-                    }
-                }
-                37 => {
-                    let colors = self.colors();
-                    MirInstr::Plot {
-                        plot_slot: PlotSlot(0),
-                        value: self.take(),
-                        colors,
-                        span,
-                    }
-                }
-                38 => MirInstr::Visual {
-                    visual_slot: VisualSlot(0),
-                    colors: self.colors(),
-                    span,
-                },
-                39 => MirInstr::Fill {
-                    fill_slot: FillSlot(0),
-                    colors: self.colors(),
-                    span,
-                },
-                40 => MirInstr::RuntimeError {
-                    message: self.take(),
-                    span,
-                },
-                41 => {
-                    let count = self.rng.below(4);
-                    MirInstr::Log {
-                        level: LogLevel::Warning,
-                        operands: self.take_many(count),
-                        span,
-                    }
-                }
-                42 => {
-                    let freq = self.take();
-                    let message = self.take();
-                    MirInstr::Alert {
-                        message,
-                        freq,
-                        span,
-                    }
-                }
-                43 => {
-                    let message = self.take();
-                    let title = self.take();
-                    let condition = self.take();
-                    MirInstr::AlertCondition {
-                        condition,
-                        title,
-                        message,
-                        span,
-                    }
-                }
-                _ => {
-                    if self.rng.chance(1, 2) {
-                        let count = self.rng.below(4);
-                        MirInstr::Order {
-                            kind: OrderKind::Entry,
-                            operands: self.take_many(count),
-                            span,
-                        }
-                    } else {
-                        MirInstr::Discard {
-                            value: self.take(),
-                            span,
-                        }
-                    }
-                }
-            };
-            out.push(instr);
-        }
-
-        fn terminator(&mut self) -> Terminator {
-            let span = span(1000 + self.next);
-            match self.rng.below(31) {
-                0..=9 => Terminator::Return { span },
-                10..=19 => Terminator::Jump {
-                    target: self.block_id(),
-                    span,
-                },
-                20 => Terminator::Branch {
-                    // The stack is balanced here: usually an empty-stack
-                    // mismatch.
-                    cond: self.take(),
-                    then_block: self.block_id(),
-                    else_block: self.block_id(),
-                    span,
-                },
-                _ => Terminator::BranchIfSlotWritten {
-                    slot: SeriesSlot(0),
-                    written_block: self.block_id(),
-                    unwritten_block: self.block_id(),
-                    span,
-                },
-            }
-        }
-
-        fn block(&mut self, index: u32) -> MirBlock {
-            let mut instrs = Vec::new();
-            let length = self.rng.below(10);
-            for _ in 0..length {
-                self.instr(&mut instrs);
-            }
-            let terminator = if matches!(self.rng.below(4), 2) {
-                // A branch condition: produce it, then balance the rest.
-                let cond = ValueId(self.next);
-                self.next += 1;
-                let mut rest = Vec::new();
-                while !self.stack.is_empty() && !self.rng.chance(1, 150) {
-                    let value = self.take();
-                    rest.push(MirInstr::Discard {
-                        value,
-                        span: span(self.next),
-                    });
-                }
-                instrs.extend(rest);
-                instrs.push(MirInstr::Const {
-                    dst: cond,
-                    value: Value::Bool(true),
-                    span: span(cond.0),
-                });
-                Terminator::Branch {
-                    cond: if self.rng.chance(1, 200) {
-                        ValueId(cond.0 + 1)
-                    } else {
-                        cond
-                    },
-                    then_block: self.block_id(),
-                    else_block: self.block_id(),
-                    span: span(2000 + index),
-                }
-            } else {
-                while !self.stack.is_empty() && !self.rng.chance(1, 150) {
-                    let value = self.take();
-                    instrs.push(MirInstr::Discard {
-                        value,
-                        span: span(self.next),
-                    });
-                }
-                self.terminator()
-            };
-            self.stack.clear();
-            let id = if self.rng.chance(1, 200) {
-                self.block_id().0
-            } else {
-                index
-            };
-            block(id, instrs, terminator)
-        }
-    }
-
-    #[test]
-    fn deterministic_sweep_matches_reference() {
-        let template = body(Vec::new());
-        let mut gen = Gen {
-            rng: Rng(0x9E37_79B9_7F4A_7C15),
-            stack: Vec::new(),
-            next: 0,
-            blocks: 0,
-        };
-        let (mut ok, mut errors, mut panics, mut guarded) = (0, 0, 0, 0);
-        let mut seen = std::collections::BTreeSet::new();
-        // Bodies where an input check fired: the check, and what the baseline
-        // lowering did there (`panic`, `ok` or its error kind).
-        let mut checks = std::collections::BTreeMap::new();
-        for _ in 0..4000 {
-            gen.blocks = 1 + gen.rng.below(4) as u32;
-            gen.next = 0;
-            let blocks = (0..gen.blocks).map(|index| gen.block(index)).collect();
-            let mut mir = template.clone();
-            mir.blocks = blocks;
-            let outcome = match compare(&mir) {
-                Ok(outcome) => outcome,
-                Err((error, reference)) => {
-                    let kind = |d: String| d.split('(').next().unwrap().to_string();
-                    let before = match reference {
-                        Err(_) => "panic".to_string(),
-                        Ok(Ok(_)) => "ok".to_string(),
-                        Ok(Err((e, _))) => kind(format!("{e:?}")),
-                    };
-                    *checks
-                        .entry((kind(format!("{error:?}")), before))
-                        .or_insert(0) += 1;
-                    continue;
-                }
-            };
-            match outcome {
-                Ok(Ok(program)) => {
-                    ok += 1;
-                    if program.functions[0]
-                        .code
-                        .iter()
-                        .any(|instr| matches!(instr, CsilInstr::JumpIfExact { .. }))
-                    {
-                        guarded += 1;
-                    }
-                }
-                Ok(Err((error, _))) => {
-                    errors += 1;
-                    seen.insert(format!("{error:?}").split('(').next().unwrap().to_string());
-                }
-                Err(_) => panics += 1,
-            }
-        }
-        eprintln!(
-            "sweep: {ok} ok, {errors} errors {seen:?}, {panics} panics, {guarded} guarded, \
-             input checks {checks:?}"
-        );
-        // The current lowering never panics; the baseline panics are now
-        // out-of-range block id or target errors.
-        assert_eq!(panics, 0);
-        assert!(ok > 400 && errors > 400 && guarded > 100);
-        assert_eq!(seen.len(), 5, "not every error kind was reached: {seen:?}");
-        let fired: u32 = checks.values().sum();
-        assert!(fired > 20, "{checks:?}");
-    }
-}
-
 /// The in-process translation validator (`crate::translation_validation`) on real pass outputs:
 /// it accepts every output of the dead-literal and single-use passes (fixture programs,
 /// every `compile_to_csil` program via `tests.rs`, a random sweep) and
@@ -6227,7 +2968,6 @@ mod pair_erasure_tests {
     use crate::{check_pair_erasure, instr_exact_eq, PairCheckError};
     use pinewasm_hir::HtfExpr;
     use pinewasm_span::SourceId;
-    use std::time::{Duration, Instant};
 
     type Pass = fn(&mut Vec<CsilInstr>, &mut Vec<Span>, &[crate::SlotDef]);
     type Keep = fn(&Vec<CsilInstr>, &[crate::SlotDef]) -> Vec<bool>;
@@ -6500,141 +3240,6 @@ mod pair_erasure_tests {
         assert!(
             pairs.iter().all(|&count| count > 0),
             "passes never fired: {pairs:?}"
-        );
-    }
-
-    /// The flow-alias and jump-threading stages fire on the fixture programs
-    /// (their checkers run on every fixture body in `corpus_programs_validate`).
-    #[test]
-    fn corpus_flow_alias_and_jump_threading_fire() {
-        let (mut aliased, mut erased_jumps) = (0usize, 0usize);
-        for (_, mir) in corpus_mirs() {
-            let (mut code, mut spans) = pass_inputs(&mir);
-            let certs = optimize_stages(&mut code, &mut spans, &mir.metadata.series_slots);
-            for cert in certs {
-                match cert {
-                    StageCert::FlowAliases(rounds) => {
-                        for (keep, _) in rounds {
-                            aliased += keep.iter().filter(|kept| !**kept).count() / 2;
-                        }
-                    }
-                    StageCert::Threads((keep, _)) => {
-                        erased_jumps += keep.iter().filter(|kept| !**kept).count();
-                    }
-                    _ => {}
-                }
-            }
-        }
-        eprintln!("fixtures: {aliased} copies aliased, {erased_jumps} jumps erased");
-        assert!(aliased > 100, "flow alias removed only {aliased} copies");
-        assert!(
-            erased_jumps > 100,
-            "threading erased only {erased_jumps} jumps"
-        );
-    }
-
-    /// `optimize_stages` is the pass sequence (each pass on the previous
-    /// pass's output), and each certificate is the analysis of its stage's
-    /// input.
-    #[test]
-    fn corpus_optimize_stages_is_the_pass_sequence() {
-        let mut bodies = 0;
-        for (path, mir) in corpus_mirs() {
-            let (code0, spans0) = pass_inputs(&mir);
-            let slots = &mir.metadata.series_slots;
-            let (mut code, mut spans) = (code0.clone(), spans0.clone());
-            let certs = optimize_stages(&mut code, &mut spans, slots);
-            let (mut c, mut s) = (code0.clone(), spans0.clone());
-            let dead = dead_constant_store_keep(&c, slots);
-            elide_dead_constant_stores(&mut c, &mut s, slots);
-            let single = single_use_slot_keep(&c, slots);
-            coalesce_single_use_slots(&mut c, &mut s, slots);
-            let (alias_keep, aliases) = entry_alias_plan(&c, slots);
-            coalesce_entry_aliases(&mut c, &mut s, slots);
-            let rounds = flow_alias::flow_alias_rounds(&mut c, &mut s, slots);
-            let threads = jump_thread::jump_thread_plan(&c);
-            jump_thread::thread_jumps(&mut c, &mut s);
-            assert_eq!((&code, &spans), (&c, &s), "{}", path.display());
-            assert_eq!(
-                certs,
-                vec![
-                    StageCert::Pairs(dead),
-                    StageCert::Pairs(single),
-                    StageCert::Aliases(alias_keep, aliases),
-                    StageCert::FlowAliases(rounds),
-                    StageCert::Threads(threads),
-                ],
-                "{}",
-                path.display()
-            );
-            bodies += 1;
-        }
-        assert!(bodies >= 40, "only {bodies} fixture bodies");
-    }
-
-    /// Wall time of the validated pipeline against the plain one, over the
-    /// fixture programs (run with `--release -- --ignored --nocapture`). The
-    /// certificates are the passes' own keep masks, so the validation overhead
-    /// is the input copies, the certificate read-back and the three checkers.
-    #[test]
-    #[ignore = "timing report, not a correctness check"]
-    fn corpus_checker_timing() {
-        let mirs = corpus_mirs();
-        let rounds = 50;
-        let (mut plain_time, mut validated_time) = (Duration::ZERO, Duration::ZERO);
-        let (mut instructions, mut largest) = (0usize, 0usize);
-        let mut worst = (
-            Duration::ZERO,
-            Duration::ZERO,
-            0usize,
-            std::path::PathBuf::new(),
-        );
-        for (path, mir) in &mirs {
-            let (code0, spans0) = pass_inputs(mir);
-            let slots = &mir.metadata.series_slots;
-            largest = largest.max(code0.len());
-            // Per body, the fastest of `rounds` runs of each pipeline (robust
-            // against a loaded machine), run alternately.
-            let (mut plain_best, mut validated_best) = (Duration::MAX, Duration::MAX);
-            for _ in 0..rounds {
-                let (mut code, mut spans) = (code0.clone(), spans0.clone());
-                let started = Instant::now();
-                optimize(&mut code, &mut spans, slots);
-                plain_best = plain_best.min(started.elapsed());
-                let (mut checked, mut checked_spans) = (code0.clone(), spans0.clone());
-                let started = Instant::now();
-                assert_eq!(
-                    optimize_validated(&mut checked, &mut checked_spans, slots),
-                    Ok(())
-                );
-                validated_best = validated_best.min(started.elapsed());
-                assert_eq!((&checked, &checked_spans), (&code, &spans));
-            }
-            plain_time += plain_best;
-            validated_time += validated_best;
-            instructions += code0.len();
-            if code0.len() > worst.2 {
-                worst = (plain_best, validated_best, code0.len(), path.clone());
-            }
-        }
-        let overhead = validated_time.saturating_sub(plain_time);
-        eprintln!(
-            "timing over {} fixture bodies, fastest of {rounds} runs each ({instructions} input instructions, largest body {largest}):",
-            mirs.len(),
-        );
-        eprintln!("  passes (dead+single+alias): {plain_time:?}");
-        eprintln!("  validated pipeline:         {validated_time:?}");
-        eprintln!(
-            "  validation overhead:        {overhead:?} ({:.2}x the passes, {:.1} ns/instruction)",
-            overhead.as_secs_f64() / plain_time.as_secs_f64(),
-            overhead.as_nanos() as f64 / instructions as f64
-        );
-        eprintln!(
-            "  largest body: passes {:?}, validated {:?} ({} instructions, {})",
-            worst.0,
-            worst.1,
-            worst.2,
-            worst.3.display()
         );
     }
 
@@ -7621,51 +4226,617 @@ mod pair_erasure_tests {
 }
 
 #[cfg(test)]
-mod plot_table_tests {
+mod retain_instructions_tests {
     use super::*;
 
-    /// Copy of the plot-list construction in `assemble_program`, used as the expected value.
-    fn reference(mir: &MirBody) -> Vec<CsilPlot> {
-        mir.metadata
-            .plots
-            .iter()
-            .map(|plot| CsilPlot {
-                title: plot.title.clone(),
-                style: plot.style.clone(),
-                color_roles: plot.color_roles.clone(),
-            })
+    fn run(code: &[CsilInstr], spans: &[Span], keep: &[bool]) -> (Vec<CsilInstr>, Vec<Span>) {
+        let mut code = code.to_vec();
+        let mut spans = spans.to_vec();
+        retain_instructions(&mut code, &mut spans, keep);
+        (code, spans)
+    }
+
+    fn spans_for(len: usize) -> Vec<Span> {
+        (0..len as u32)
+            .map(|index| Span::new(pinewasm_span::SourceId(7), index, index + 1))
             .collect()
     }
 
+    fn jumps(target: u32) -> [CsilInstr; 4] {
+        [
+            CsilInstr::Jump { target },
+            CsilInstr::JumpIfFalse { target },
+            CsilInstr::JumpIfExact { on: true, target },
+            CsilInstr::JumpIfSlotWritten { slot: 3, target },
+        ]
+    }
+
     #[test]
-    fn assembled_plots_match_reference() {
-        let sources = [
-            "indicator(\"t\")\nx = 1\n",
-            "indicator(\"t\")\nplot(close)\n",
-            "indicator(\"t\")\nplot(close, \"c\", color = close > open ? color.green : color.red)\nplot(open, \"o\", style = plot.style_histogram)\nplotshape(close > open)\nhline(1)\n",
-            "indicator(\"t\")\nfor i = 0 to 2\n    x = i\nplot(ta.sma(close, 3), \"s\")\nplot(high - low)\nplot(volume, display = display.none)\n",
-        ];
-        let mut saw_plots = false;
-        let mut saw_roles = false;
-        for source in sources {
-            let parsed = pinewasm_parse::parse(source);
-            assert!(!pinewasm_span::has_errors(&parsed.diagnostics), "{source}");
-            let analysis = pinewasm_semantics::analyze(&parsed.program);
-            assert!(
-                !pinewasm_span::has_errors(&analysis.diagnostics),
-                "{source}"
-            );
-            let mir = pinewasm_mir::lower(&analysis.hir);
-            let program = lower_mir(&mir).expect("lowers");
-            assert_eq!(program.plots, reference(&mir), "{source}");
-            assert_eq!(program.plots.len(), analysis.hir.plots.len(), "{source}");
-            saw_plots |= program.plots.len() >= 3;
-            saw_roles |= program
-                .plots
-                .iter()
-                .any(|plot| !plot.color_roles.is_empty());
+    fn empty_and_all_kept_inputs_are_untouched() {
+        assert_eq!(run(&[], &[], &[]), (vec![], vec![]));
+        let code = vec![CsilInstr::Jump { target: 99 }, CsilInstr::Return];
+        let spans = spans_for(2);
+        assert_eq!(
+            run(&code, &spans, &[true, true]),
+            (code.clone(), spans.clone())
+        );
+        assert_eq!(run(&code, &spans, &[true, true, true]), (code, spans));
+    }
+
+    #[test]
+    fn every_jump_opcode_is_forwarded_past_removed_instructions() {
+        for (jump, forwarded) in jumps(2).into_iter().zip(jumps(1)) {
+            let code = vec![
+                jump,
+                CsilInstr::PushF64(F64Bits::new(1.5)),
+                CsilInstr::Pop,
+                CsilInstr::Return,
+            ];
+            let spans = spans_for(code.len());
+            let (kept, kept_spans) = run(&code, &spans, &[true, false, false, true]);
+            assert_eq!(kept.len(), 2);
+            assert_eq!(kept_spans, vec![spans[0], spans[3]]);
+            assert_eq!(kept[0], forwarded);
         }
-        assert!(saw_plots, "no source declared several plots");
-        assert!(saw_roles, "no source carried a color role");
+    }
+
+    #[test]
+    fn nothing_kept_and_end_targets() {
+        let code: Vec<_> = jumps(4).into_iter().collect();
+        let spans = spans_for(4);
+        assert_eq!(run(&code, &spans, &[false; 4]), (vec![], vec![]));
+        let (kept, _) = run(&code, &spans, &[true, false, true, true]);
+        assert_eq!(kept.len(), 3);
     }
 }
+
+#[cfg(test)]
+mod stackify_tests {
+    use super::*;
+    use pinewasm_mir::{BlockId, HandleId, MirBlock, ValueId};
+
+    fn span(index: u32) -> Span {
+        Span::new(pinewasm_span::SourceId(1), index, index + 1)
+    }
+
+    fn body(blocks: Vec<MirBlock>) -> MirBody {
+        let parsed = pinewasm_parse::parse("//@version=6\nindicator(\"t\")\nplot(close)\n");
+        let analysis = pinewasm_semantics::analyze(&parsed.program);
+        let mut mir = pinewasm_mir::lower(&analysis.hir);
+        mir.metadata.series_slots.push(crate::SlotDef {
+            name: "stackifier-test".to_string(),
+            persistent: false,
+            varip: false,
+            lane: None,
+        });
+        mir.blocks = blocks;
+        mir
+    }
+
+    fn block(id: u32, instrs: Vec<MirInstr>, terminator: Terminator) -> MirBlock {
+        MirBlock {
+            id: BlockId(id),
+            instrs,
+            terminator,
+        }
+    }
+
+    fn konst(dst: u32, value: Value) -> MirInstr {
+        MirInstr::Const {
+            dst: ValueId(dst),
+            value,
+            span: span(dst),
+        }
+    }
+
+    fn ret() -> Terminator {
+        Terminator::Return { span: span(99) }
+    }
+
+    #[test]
+    fn nested_ternary_preserves_left_operand_across_cfg_edges() {
+        let source = r#"
+//@version=6
+indicator("nested ternary stack prefix")
+plot(10.0 + (close > open ? (high > low ? high : low) : close))
+"#;
+        let parsed = pinewasm_parse::parse(source);
+        assert!(
+            !pinewasm_span::has_errors(&parsed.diagnostics),
+            "parse diagnostics: {:#?}",
+            parsed.diagnostics
+        );
+        let analysis = pinewasm_semantics::analyze(&parsed.program);
+        assert!(
+            !pinewasm_span::has_errors(&analysis.diagnostics),
+            "semantic diagnostics: {:#?}",
+            analysis.diagnostics
+        );
+        let mir = pinewasm_mir::lower(&analysis.hir);
+        let program = lower_mir(&mir).expect("nested ternary lowers with a live prefix");
+        crate::validate(&program).expect("nested ternary CSIL validates");
+
+        let code = &program.functions[0].code;
+        assert!(
+            code.iter()
+                .filter(|instr| matches!(instr, CsilInstr::JumpIfFalse { .. }))
+                .count()
+                >= 2,
+            "both nested ternaries must lower to conditional control flow: {code:#?}"
+        );
+        assert!(
+            program.functions[0].max_stack >= 3,
+            "the left addend and comparison operands should coexist on the stack"
+        );
+    }
+
+    #[test]
+    fn nested_non_topological_diamond_propagates_exact_stack_prefixes() {
+        let mut mir = body(Vec::new());
+        mir.blocks = vec![
+            block(
+                0,
+                vec![konst(0, Value::Int(10)), konst(1, Value::Bool(true))],
+                Terminator::Branch {
+                    cond: ValueId(1),
+                    then_block: BlockId(3),
+                    else_block: BlockId(1),
+                    span: span(10),
+                },
+            ),
+            block(
+                5,
+                vec![
+                    MirInstr::Binary {
+                        dst: ValueId(7),
+                        op: BinOp::Add,
+                        lhs: ValueId(0),
+                        rhs: ValueId(6),
+                        is_int: true,
+                        is_string: false,
+                        span: span(20),
+                    },
+                    MirInstr::Discard {
+                        value: ValueId(7),
+                        span: span(21),
+                    },
+                ],
+                ret(),
+            ),
+            block(
+                4,
+                vec![konst(6, Value::Int(13))],
+                Terminator::Jump {
+                    target: BlockId(5),
+                    span: span(14),
+                },
+            ),
+            block(
+                2,
+                vec![konst(6, Value::Int(12))],
+                Terminator::Jump {
+                    target: BlockId(5),
+                    span: span(12),
+                },
+            ),
+            block(
+                3,
+                vec![konst(2, Value::Bool(false))],
+                Terminator::Branch {
+                    cond: ValueId(2),
+                    then_block: BlockId(4),
+                    else_block: BlockId(2),
+                    span: span(13),
+                },
+            ),
+            block(
+                1,
+                vec![konst(6, Value::Int(11))],
+                Terminator::Jump {
+                    target: BlockId(5),
+                    span: span(11),
+                },
+            ),
+        ];
+
+        let program = lower_mir(&mir).expect("exact stack prefixes agree at b5");
+        crate::validate(&program).expect("non-topological diamond CSIL validates");
+        assert_eq!(program.functions[0].max_stack, 2);
+    }
+
+    #[test]
+    fn stack_merge_rejects_different_registers_at_equal_depth() {
+        let mir = body(vec![
+            block(
+                0,
+                vec![konst(0, Value::Bool(true))],
+                Terminator::Branch {
+                    cond: ValueId(0),
+                    then_block: BlockId(1),
+                    else_block: BlockId(2),
+                    span: span(1),
+                },
+            ),
+            block(
+                1,
+                vec![konst(1, Value::Int(10))],
+                Terminator::Jump {
+                    target: BlockId(3),
+                    span: span(2),
+                },
+            ),
+            block(
+                2,
+                vec![konst(2, Value::Int(20))],
+                Terminator::Jump {
+                    target: BlockId(3),
+                    span: span(3),
+                },
+            ),
+            block(3, vec![], ret()),
+        ]);
+        assert!(matches!(
+            lower_mir(&mir),
+            Err(LowerError::StackMergeMismatch(3))
+        ));
+    }
+
+    #[test]
+    fn stack_merge_rejects_different_depths() {
+        let mir = body(vec![
+            block(
+                0,
+                vec![konst(0, Value::Bool(true))],
+                Terminator::Branch {
+                    cond: ValueId(0),
+                    then_block: BlockId(1),
+                    else_block: BlockId(2),
+                    span: span(1),
+                },
+            ),
+            block(
+                1,
+                vec![konst(1, Value::Int(10))],
+                Terminator::Jump {
+                    target: BlockId(3),
+                    span: span(2),
+                },
+            ),
+            block(
+                2,
+                vec![],
+                Terminator::Jump {
+                    target: BlockId(3),
+                    span: span(3),
+                },
+            ),
+            block(3, vec![], ret()),
+        ]);
+        assert!(matches!(
+            lower_mir(&mir),
+            Err(LowerError::StackMergeMismatch(3))
+        ));
+    }
+
+    #[test]
+    fn guard_merge_rejects_different_open_guards_at_equal_stack_shape() {
+        let mir = body(vec![
+            block(
+                0,
+                vec![konst(1, Value::Bool(true)), konst(2, Value::Bool(true))],
+                Terminator::Branch {
+                    cond: ValueId(2),
+                    then_block: BlockId(1),
+                    else_block: BlockId(2),
+                    span: span(1),
+                },
+            ),
+            block(
+                1,
+                vec![MirInstr::LazyBoolGuard {
+                    op: BinOp::And,
+                    lhs: ValueId(1),
+                    span: span(2),
+                }],
+                Terminator::Jump {
+                    target: BlockId(3),
+                    span: span(3),
+                },
+            ),
+            block(
+                2,
+                vec![],
+                Terminator::Jump {
+                    target: BlockId(3),
+                    span: span(4),
+                },
+            ),
+            block(
+                3,
+                vec![MirInstr::Discard {
+                    value: ValueId(1),
+                    span: span(5),
+                }],
+                ret(),
+            ),
+        ]);
+        assert!(matches!(
+            lower_mir(&mir),
+            Err(LowerError::GuardMergeMismatch(3))
+        ));
+    }
+
+    #[test]
+    fn return_still_requires_an_empty_operand_stack() {
+        let mir = body(vec![block(0, vec![konst(0, Value::Int(10))], ret())]);
+        assert!(matches!(
+            lower_mir(&mir),
+            Err(LowerError::UnbalancedBlock(1))
+        ));
+    }
+
+    #[test]
+    fn stack_mismatch_messages_are_unchanged() {
+        let discard = |value| MirInstr::Discard {
+            value: ValueId(value),
+            span: span(7),
+        };
+        let message = lower_mir(&body(vec![block(0, vec![discard(3)], ret())]))
+            .expect_err("empty stack")
+            .to_string();
+        assert!(
+            message.ends_with("expected v3, found empty stack"),
+            "{message}"
+        );
+        let message = lower_mir(&body(vec![block(
+            0,
+            vec![konst(4, Value::Na), discard(3)],
+            ret(),
+        )]))
+        .expect_err("mismatched register")
+        .to_string();
+        assert!(message.ends_with("expected v3, found v4"), "{message}");
+    }
+
+    #[test]
+    fn malformed_guard_message_is_unchanged() {
+        let guard = MirInstr::LazyBoolGuard {
+            op: BinOp::Add,
+            lhs: ValueId(0),
+            span: span(3),
+        };
+        let message = lower_mir(&body(vec![block(
+            0,
+            vec![konst(0, Value::Bool(true)), guard],
+            ret(),
+        )]))
+        .expect_err("malformed guard")
+        .to_string();
+        assert!(
+            message.ends_with("malformed: `+` is not a lazy boolean operator"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn constants_intern_and_heap_refs_are_rejected() {
+        let program = lower_mir(&body(vec![block(
+            0,
+            vec![
+                konst(0, Value::String("a".into())),
+                konst(1, Value::String("b".into())),
+                konst(2, Value::String("a".into())),
+                konst(3, Value::Float(1.5)),
+                MirInstr::Discard {
+                    value: ValueId(3),
+                    span: span(4),
+                },
+                MirInstr::Discard {
+                    value: ValueId(2),
+                    span: span(5),
+                },
+                MirInstr::Discard {
+                    value: ValueId(1),
+                    span: span(6),
+                },
+                MirInstr::Discard {
+                    value: ValueId(0),
+                    span: span(7),
+                },
+            ],
+            ret(),
+        )]))
+        .expect("constants lower");
+        assert_eq!(program.constants, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(program.functions[0].max_stack, 4);
+        assert_eq!(
+            lower_mir(&body(vec![block(
+                0,
+                vec![konst(0, Value::Ref(HandleId(0)))],
+                ret(),
+            )])),
+            Err(LowerError::NonConstValue(span(0)))
+        );
+    }
+
+    #[test]
+    fn nested_guards_close_innermost_first_and_unclosed_guards_are_reported() {
+        let guard = |op, lhs| MirInstr::LazyBoolGuard {
+            op,
+            lhs: ValueId(lhs),
+            span: span(lhs),
+        };
+        let combine = |op, dst, lhs, rhs| MirInstr::Binary {
+            dst: ValueId(dst),
+            op,
+            lhs: ValueId(lhs),
+            rhs: ValueId(rhs),
+            is_int: false,
+            is_string: false,
+            span: span(dst),
+        };
+        let instrs = vec![
+            konst(0, Value::Bool(true)),
+            guard(BinOp::And, 0),
+            konst(1, Value::Bool(false)),
+            guard(BinOp::Or, 1),
+            konst(2, Value::Bool(true)),
+            combine(BinOp::Or, 3, 1, 2),
+            combine(BinOp::And, 4, 0, 3),
+            MirInstr::Discard {
+                value: ValueId(4),
+                span: span(9),
+            },
+        ];
+        let program = lower_mir(&body(vec![block(0, instrs, ret())])).expect("nested guards lower");
+        let targets: Vec<_> = program.functions[0]
+            .code
+            .iter()
+            .filter_map(|instr| match instr {
+                CsilInstr::JumpIfExact { target, .. } => Some(*target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().all(|target| *target != u32::MAX));
+        assert_eq!(
+            lower_mir(&body(vec![block(
+                0,
+                vec![
+                    konst(0, Value::Bool(true)),
+                    guard(BinOp::And, 0),
+                    guard(BinOp::Or, 0),
+                    MirInstr::Discard {
+                        value: ValueId(0),
+                        span: span(5),
+                    },
+                ],
+                ret(),
+            )])),
+            Err(LowerError::UnclosedLazyGuard(2))
+        );
+    }
+
+    #[test]
+    fn out_of_range_block_ids_are_errors() {
+        let jump = Terminator::Jump {
+            target: BlockId(5),
+            span: span(1),
+        };
+        assert_eq!(
+            lower_mir(&body(vec![block(0, vec![], jump)])),
+            Err(LowerError::BranchTargetOutOfRange(span(1), 5))
+        );
+        assert_eq!(
+            lower_mir(&body(vec![block(3, vec![], ret())])),
+            Err(LowerError::BlockIdOutOfRange(3))
+        );
+        let branch = Terminator::Branch {
+            cond: ValueId(0),
+            then_block: BlockId(0),
+            else_block: BlockId(1),
+            span: span(2),
+        };
+        assert_eq!(
+            lower_mir(&body(vec![block(
+                0,
+                vec![konst(0, Value::Bool(true))],
+                branch,
+            )])),
+            Err(LowerError::BranchTargetOutOfRange(span(2), 1))
+        );
+    }
+
+    #[test]
+    fn input_holes_are_errors() {
+        let discard = |value| MirInstr::Discard {
+            value: ValueId(value),
+            span: span(8),
+        };
+        let redefined = body(vec![block(
+            0,
+            vec![
+                konst(0, Value::Int(1)),
+                konst(0, Value::Int(2)),
+                discard(0),
+                discard(0),
+            ],
+            ret(),
+        )]);
+        assert_eq!(
+            lower_mir(&redefined),
+            Err(LowerError::RedefinedRegister(span(0), 0))
+        );
+        let twice = body(vec![block(
+            0,
+            vec![
+                MirInstr::CallTa {
+                    dsts: vec![ValueId(1), ValueId(1)],
+                    state: 0,
+                    args: vec![],
+                    span: span(4),
+                },
+                discard(1),
+                discard(1),
+            ],
+            ret(),
+        )]);
+        assert_eq!(
+            lower_mir(&twice),
+            Err(LowerError::RedefinedRegister(span(4), 1))
+        );
+        let args: Vec<ValueId> = (0..256).map(ValueId).collect();
+        let mut instrs: Vec<MirInstr> = (0..256).map(|i| konst(i, Value::Int(0))).collect();
+        instrs.push(MirInstr::CallPure {
+            dst: ValueId(300),
+            func: pinewasm_hir::PureFunc::MathMax,
+            args,
+            span: span(300),
+        });
+        instrs.push(discard(300));
+        assert_eq!(
+            lower_mir(&body(vec![block(0, instrs, ret())])),
+            Err(LowerError::TooManyOperands(span(300), 256))
+        );
+        let args: Vec<ValueId> = (0..255).map(ValueId).collect();
+        let mut instrs: Vec<MirInstr> = (0..255).map(|i| konst(i, Value::Int(0))).collect();
+        instrs.push(MirInstr::CallPure {
+            dst: ValueId(300),
+            func: pinewasm_hir::PureFunc::MathMax,
+            args,
+            span: span(300),
+        });
+        instrs.push(discard(300));
+        assert!(lower_mir(&body(vec![block(0, instrs, ret())])).is_ok());
+        let mixed = body(vec![block(
+            0,
+            vec![
+                konst(0, Value::Bool(true)),
+                MirInstr::LazyBoolGuard {
+                    op: BinOp::And,
+                    lhs: ValueId(0),
+                    span: span(1),
+                },
+                konst(1, Value::Bool(false)),
+                MirInstr::Binary {
+                    dst: ValueId(2),
+                    op: BinOp::Or,
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    is_int: false,
+                    is_string: false,
+                    span: span(2),
+                },
+                discard(2),
+            ],
+            ret(),
+        )]);
+        assert_eq!(
+            lower_mir(&mixed),
+            Err(LowerError::LazyGuardOperatorMismatch(span(2), BinOp::Or))
+        );
+    }
+}
+
+#[cfg(test)]
+mod stackify_edge_tests;

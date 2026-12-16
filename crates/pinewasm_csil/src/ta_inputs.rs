@@ -1161,3 +1161,6 @@ pub(crate) fn extended_ta_abi(
     (!program.ta_input_formulas.is_empty() || !inline.is_empty())
         .then_some(crate::TA_INPUT_FORMULA_ABI_VERSION)
 }
+
+#[cfg(test)]
+mod target_bounds_tests;

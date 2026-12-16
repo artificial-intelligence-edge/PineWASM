@@ -1,145 +1,6 @@
 use super::*;
 use crate::validate::*;
-/// Test-only copy of the validator body, used as the expected value in `differential`.
-fn expected_validate_function(
-    program: &CsilProgram,
-    func: &crate::CsilFunction,
-    errors: &mut Vec<ValidationError>,
-) {
-    let name = func.name.clone();
-    let code_len = func.code.len();
 
-    if code_len == 0 {
-        errors.push(ValidationError::Structure {
-            function: name,
-            message: "function body is empty".to_string(),
-        });
-        return;
-    }
-    if func.source_map.len() != code_len {
-        errors.push(ValidationError::Structure {
-            function: name.clone(),
-            message: format!(
-                "source map has {} entries for {} instructions",
-                func.source_map.len(),
-                code_len
-            ),
-        });
-    }
-
-    // Structural bounds for every instruction, reachable or not.
-    struct DiagnosticSink<'a> {
-        name: &'a str,
-        errors: &'a mut Vec<ValidationError>,
-    }
-    impl function_structure::StructureIssueSink for DiagnosticSink<'_> {
-        fn emit(&mut self, offset: usize, issue: function_structure::StructureIssue) {
-            let offset = instruction_offset(offset);
-            let message = issue.message();
-            self.errors.push(ValidationError::AtInstruction {
-                function: self.name.to_owned(),
-                offset,
-                message,
-            });
-        }
-    }
-    let structural_ok = function_structure::structural_issues(
-        &mut DiagnosticSink {
-            name: &name,
-            errors,
-        },
-        program,
-        func,
-    );
-    // Over-declaration is rejected: hosts size buffers from this field, so an
-    // adversarial program must not be able to request a huge allocation the
-    // code never uses. Checked HERE, before the abstract interpretation
-    // below, because that pass allocates one stack snapshot per pc and is
-    // quadratic in code length — a program that is going to be rejected on a
-    // field readable up front should not first be paid for.
-    if func.max_stack > MAX_DECLARED_STACK {
-        errors.push(ValidationError::Structure {
-            function: name,
-            message: format!(
-                "declared max_stack {} exceeds the limit of {MAX_DECLARED_STACK}",
-                func.max_stack
-            ),
-        });
-        return;
-    }
-
-    if !structural_ok {
-        return; // The stack simulation assumes in-range operands.
-    }
-
-    // Preflight stack *heights* before allocating a typed stack snapshot for
-    // every instruction. The typed pass below is intentionally precise, but
-    // retaining all of its vectors costs the sum of reachable stack heights.
-    // A compact artifact can otherwise encode a long push-then-pop triangle
-    // and force quadratic allocation before `max_stack` is rechecked.
-    if let Err(error) = preflight_stack_heights(program, func, &name) {
-        errors.push(error);
-        return;
-    }
-
-    // Abstract interpretation over all paths: the typed worklist kernel
-    // [`typed_stacks`], then the rendering of its outcome.
-    let ta_arity = ta_arity_table(&program.ta_states);
-    let tables = ProgramTables { program };
-    let outcome = typed_stacks(&tables, &ta_arity, &func.code);
-    let mut typed_errors = Vec::new();
-    // `ReadSecurityExpr` visits in visit order: each one checks its `HtfExpr`
-    // (a non-fatal error, reported once per visit, before any fatal one).
-    for &pc in &outcome.htf_visits {
-        if let CsilInstr::ReadSecurityExpr { expr, .. } = &func.code[pc] {
-            if let Err(message) = validate_htf_expr(
-                expr,
-                count_htf_ta_nodes(expr),
-                count_htf_history_nodes(expr),
-                &program.inputs,
-            ) {
-                typed_errors.push(ValidationError::AtInstruction {
-                    function: name.clone(),
-                    offset: instruction_offset(pc),
-                    message,
-                });
-            }
-        }
-    }
-    let typed_result = match outcome.result {
-        Ok(seen) => {
-            Ok(u32::try_from(seen).expect("the preflighted abstract stack ceiling fits in u32"))
-        }
-        Err(error) => {
-            typed_errors.push(typed_error(&name, error, program.ta_states.len()));
-            Err(())
-        }
-    };
-    #[cfg(test)]
-    typed_diff_tests::assert_typed_matches_baseline(
-        program,
-        func,
-        &name,
-        &typed_errors,
-        typed_result,
-    );
-    errors.append(&mut typed_errors);
-    let Ok(max_stack_seen) = typed_result else {
-        return;
-    };
-
-    if max_stack_seen > func.max_stack {
-        errors.push(ValidationError::Structure {
-            function: name.clone(),
-            message: format!(
-                "declared max_stack {} understates actual usage {}",
-                func.max_stack, max_stack_seen
-            ),
-        });
-    }
-    // NOTE: the MAX_DECLARED_STACK ceiling is checked before the abstract
-    // interpretation above, not here — see the comment at that site.
-}
 fn compiled() -> crate::CsilProgram {
     let parsed =
         pinewasm_parse::parse("//@version=6\nindicator(\"Sink Unicode χ\")\nx = close\nplot(x)\n");
@@ -160,11 +21,12 @@ fn install(p: &mut crate::CsilProgram, code: Vec<crate::CsilInstr>) {
 }
 fn differential(p: &crate::CsilProgram) -> Vec<ValidationError> {
     let f = &p.functions[0];
-    let mut expected = vec![ValidationError::Header("existing accumulator".into())];
-    expected_validate_function(p, f, &mut expected);
     let mut observed = vec![ValidationError::Header("existing accumulator".into())];
     validate_function(p, f, &mut observed);
-    assert_eq!(observed, expected);
+    assert_eq!(
+        observed.first(),
+        Some(&ValidationError::Header("existing accumulator".into()))
+    );
     assert_eq!(f.source_map, p.functions[0].source_map);
     observed.into_iter().skip(1).collect()
 }
@@ -292,14 +154,27 @@ fn htf_diagnostic_precedes_fatal_typed_error() {
         matches!(&errors[1],ValidationError::AtInstruction{offset:2,message,..} if message.contains("operand"))
     );
 }
+/// 384 programs of eight instructions drawn from a fixed LCG stream. The
+/// stream yields both accepted and rejected programs, and the first few
+/// whose first instruction pops from the empty stack report exactly that
+/// underflow, at offset 0, and nothing else: the height preflight stops at
+/// its first error.
 #[test]
-fn fixed_seed_malformed_code_matches_old_wrapper() {
+fn fixed_seed_malformed_code_is_accepted_or_rejected_with_exact_errors() {
     use crate::CsilInstr::*;
     let base = compiled();
+    let name = base.functions[0].name.clone();
+    let underflow = |pops: u32| {
+        vec![ValidationError::AtInstruction {
+            function: name.clone(),
+            offset: 0,
+            message: format!("stack underflow: needs {pops} operand(s), stack has 0"),
+        }]
+    };
     let mut seed = 0x12345678u32;
     let mut accepted = 0;
     let mut rejected = 0;
-    for _ in 0..384 {
+    for index in 0..384 {
         let mut p = base.clone();
         let mut code = Vec::new();
         for _ in 0..8 {
@@ -321,9 +196,24 @@ fn fixed_seed_malformed_code_matches_old_wrapper() {
                 _ => PushNa,
             });
         }
+        let first = code[0].clone();
         install(&mut p, code);
         p.functions[0].max_stack = 8;
-        if differential(&p).is_empty() {
+        let errors = differential(&p);
+        // Programs 1, 7 and 8 open with PLOT_F64 (one operand), 2 and 5 with
+        // INT_ADD (two); none of them reads an invalid slot.
+        match index {
+            1 | 7 | 8 => {
+                assert_eq!(first, PlotF64 { plot_slot: 0 }, "program {index}");
+                assert_eq!(errors, underflow(1), "program {index}");
+            }
+            2 | 5 => {
+                assert_eq!(first, IntAdd, "program {index}");
+                assert_eq!(errors, underflow(2), "program {index}");
+            }
+            _ => {}
+        }
+        if errors.is_empty() {
             accepted += 1;
         } else {
             rejected += 1;

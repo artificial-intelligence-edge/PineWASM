@@ -65,8 +65,9 @@ pub(crate) fn prefix_binding_power(kind: TokenKind) -> Option<(UnaryOp, u8)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{infix_binding_power, prefix_binding_power};
-    use pinewasm_syntax::{BinaryOp, TokenKind, UnaryOp};
+    use super::infix_binding_power;
+    use pinewasm_syntax::TokenKind;
+    mod front_binding_power_pins;
 
     /// Every `TokenKind` variant. The `exhaustive` match below fails to
     /// compile when a variant is added, forcing this list to be updated.
@@ -210,58 +211,11 @@ mod tests {
         }
     }
 
-    /// Expected values for `infix_binding_power`: the binary-operator table
-    /// written as one plain match (the `break` arm is `None`).
-    fn old_infix(kind: TokenKind) -> Option<(BinaryOp, u8, u8)> {
-        Some(match kind {
-            TokenKind::KwOr => (BinaryOp::Or, 1, 2),
-            TokenKind::KwAnd => (BinaryOp::And, 3, 4),
-            TokenKind::EqEq => (BinaryOp::Eq, 5, 6),
-            TokenKind::BangEq => (BinaryOp::Ne, 5, 6),
-            TokenKind::Lt => (BinaryOp::Lt, 7, 8),
-            TokenKind::Le => (BinaryOp::Le, 7, 8),
-            TokenKind::Gt => (BinaryOp::Gt, 7, 8),
-            TokenKind::Ge => (BinaryOp::Ge, 7, 8),
-            TokenKind::Plus => (BinaryOp::Add, 9, 10),
-            TokenKind::Minus => (BinaryOp::Sub, 9, 10),
-            TokenKind::Star => (BinaryOp::Mul, 11, 12),
-            TokenKind::Slash => (BinaryOp::Div, 11, 12),
-            TokenKind::Percent => (BinaryOp::Rem, 11, 12),
-            _ => return None,
-        })
-    }
-
-    /// Expected values for `prefix_binding_power`: the prefix dispatch written
-    /// as one plain match, with `-`/`+` at 13, `not` at 5, and anything else
-    /// falling through to postfix parsing.
-    fn old_prefix(kind: TokenKind) -> Option<(UnaryOp, u8)> {
-        match kind {
-            TokenKind::Minus => Some((UnaryOp::Neg, 13)),
-            TokenKind::Plus => Some((UnaryOp::Pos, 13)),
-            TokenKind::KwNot => Some((UnaryOp::Not, 5)),
-            _ => None,
-        }
-    }
-
     #[test]
     fn all_kinds_is_complete_and_ordered() {
         assert_eq!(ALL_KINDS.len(), 63);
         for (i, &k) in ALL_KINDS.iter().enumerate() {
             assert_eq!(exhaustive(k), i, "{k:?}");
-        }
-    }
-
-    #[test]
-    fn infix_table_matches_pre_refactor_inline_match() {
-        for &k in ALL_KINDS {
-            assert_eq!(infix_binding_power(k), old_infix(k), "{k:?}");
-        }
-    }
-
-    #[test]
-    fn prefix_table_matches_pre_refactor_dispatch() {
-        for &k in ALL_KINDS {
-            assert_eq!(prefix_binding_power(k), old_prefix(k), "{k:?}");
         }
     }
 

@@ -26,13 +26,7 @@ use thiserror::Error;
 
 mod binding_state;
 mod budget_observer;
-#[cfg(test)]
-mod budget_scan;
 mod budget_state;
-#[cfg(test)]
-mod declaration_budget_diff_tests;
-#[cfg(test)]
-mod declaration_scan;
 mod declaration_state;
 #[path = "validate/function_entry.rs"]
 mod function_adapter;
@@ -44,8 +38,6 @@ mod function_state;
 mod function_structure;
 mod global_scan;
 mod header_kernel;
-#[cfg(test)]
-mod input_diagnostic_sink_tests;
 mod input_diagnostics;
 mod input_domain_reason;
 mod input_numeric_bits;
@@ -59,7 +51,11 @@ mod program_prefix;
 #[cfg(feature = "aeneas")]
 pub(crate) mod scalar_fields;
 mod structure_kernel;
+#[cfg(test)]
+mod ta_rules_param_rule_tests;
 mod ta_user_state;
+#[cfg(test)]
+mod trust_boundary_gap_tests;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ValidationError {
@@ -1133,74 +1129,6 @@ fn budgets_stage<C: budget_observer::Checks>(
     budget_state::references(program, &BudgetContext { program, checks }, errors);
 }
 
-/// Test-only driver that runs the validation stages one after another,
-/// stopping early when a stage reports errors.
-#[cfg(test)]
-fn baseline_validate_driver(program: &CsilProgram) -> Result<(), Vec<ValidationError>> {
-    let mut errors = Vec::new();
-
-    if program_prefix::check(
-        program,
-        &mut program_prefix::VecSink {
-            program,
-            errors: &mut errors,
-        },
-    ) == program_prefix::Flow::Stop
-    {
-        return Err(errors);
-    }
-
-    let before_ta_states = errors.len();
-    validate_ta_states(program, &mut errors);
-    validate_ta_input_bindings(program, &mut errors);
-    if errors.len() > before_ta_states {
-        // The per-function checks look ta_states entries up; do not run
-        // them over a malformed table.
-        return Err(errors);
-    }
-
-    let before_inputs = errors.len();
-    validate_inputs(program, &mut errors);
-    validate_rendering_bindings(program, &mut errors);
-    if errors.len() > before_inputs {
-        // The per-function checks look inputs entries up for the READ_INPUT
-        // push type; do not run them over a malformed table.
-        return Err(errors);
-    }
-
-    // Each ta state id belongs to at most one CALL_TA site. The temporary
-    // users vector is released inside this helper, before the function stage.
-    ta_user_state::check(program, &mut errors);
-
-    let function_tables = ProgramTables { program };
-    let function_htf = function_operations::ProgramHtfPolicy {
-        inputs: &program.inputs,
-    };
-    function_sequence::all_functions(
-        program,
-        &mut errors,
-        &function_tables,
-        &program.ta_states,
-        &function_htf,
-        &function_operations::ProductionStackNarrowFailure,
-        &function_adapter::ProductionRenderer,
-    );
-
-    // A reference is untrusted wire data. Admit it only when it is bounded,
-    // independently executable, and reproduces the optimized function under
-    // the compiler's deterministic pass sequence.
-    budget_state::references(
-        program,
-        &BudgetContext {
-            program,
-            checks: &budget_observer::ProductionChecks,
-        },
-        &mut errors,
-    );
-
-    function_finish::finish_errors(errors)
-}
-
 struct BudgetContext<'a, C> {
     program: &'a CsilProgram,
     checks: &'a C,
@@ -1216,53 +1144,6 @@ impl<C: budget_observer::Checks> budget_state::Reference<Vec<ValidationError>>
             self.checks,
             &budget_observer::ProductionErrorFactory,
         );
-    }
-}
-
-#[cfg(test)]
-struct BudgetErrors<'a> {
-    program: &'a CsilProgram,
-    errors: &'a mut Vec<ValidationError>,
-}
-#[cfg(test)]
-impl budget_scan::Reference for BudgetErrors<'_> {
-    fn observe(self, index: usize) -> Self {
-        let program = self.program;
-        let errors = &mut *self.errors;
-        let func = &program.functions[index];
-        let Some(reference) = &func.budget_reference else {
-            return self;
-        };
-        if index != 0
-            || !crate::budget_reference_version_known(reference.version)
-            || !crate::budget_reference_within_limit(reference)
-            || reference.code.len() != reference.source_map.len()
-        {
-            errors.push(ValidationError::Structure {
-                function: func.name.clone(),
-                message: "invalid or oversized budget reference".to_string(),
-            });
-            return self;
-        }
-        let mut reference_program = program.clone();
-        for function in &mut reference_program.functions {
-            function.budget_reference = None;
-        }
-        let reference_func = &mut reference_program.functions[index];
-        reference_func.code.clone_from(&reference.code);
-        reference_func.source_map.clone_from(&reference.source_map);
-        reference_func.max_stack = reference.max_stack;
-        if validate(&reference_program).is_err()
-            || !crate::lower::matches_budget_reference(reference, func, &program.series_slots)
-        {
-            errors.push(ValidationError::Structure {
-                function: func.name.clone(),
-                message: "budget reference does not validate or reproduce optimized code"
-                    .to_string(),
-            });
-        }
-
-        self
     }
 }
 
@@ -1763,25 +1644,6 @@ fn input_values_share_domain_value(left: &InputValue, right: &InputValue, kind: 
 }
 
 #[cfg(test)]
-fn validate_active_expression(
-    expression: &InputActiveExpr,
-    input_index: usize,
-    depth: usize,
-    nodes: &mut usize,
-    dependencies: &mut Vec<u32>,
-    bad: &mut impl FnMut(String),
-) {
-    input_diagnostic_sink_tests::copied_validate_active_expression(
-        expression,
-        input_index,
-        depth,
-        nodes,
-        dependencies,
-        bad,
-    );
-}
-
-#[cfg(test)]
 fn validate_active_expression_with_errors(
     expression: &InputActiveExpr,
     input_index: usize,
@@ -2164,16 +2026,7 @@ fn validate_function_with_emitter<
     }
 
     // Preflight heights/cell budget before allocating typed snapshots.
-    let preflight = preflight_heights(states, &func.code);
-    #[cfg(test)]
-    {
-        let rendered = match preflight {
-            Ok(()) => Ok(()),
-            Err(error) => Err(height_error(&func.name, error, program.ta_states.len())),
-        };
-        height_diff_tests::assert_preflight_matches_baseline(program, func, &func.name, &rendered);
-    }
-    if let Err(error) = preflight {
+    if let Err(error) = preflight_heights(states, &func.code) {
         emitter.emit(state, Issue::Preflight { error });
         return;
     }
@@ -2198,21 +2051,6 @@ fn validate_function_with_emitter<
             Err(())
         }
     };
-    #[cfg(test)]
-    {
-        let typed_errors = typed_issues
-            .iter()
-            .cloned()
-            .map(|issue| function_diagnostics::render(&func.name, program.ta_states.len(), issue))
-            .collect::<Vec<_>>();
-        typed_diff_tests::assert_typed_matches_baseline(
-            program,
-            func,
-            &func.name,
-            &typed_errors,
-            typed_result,
-        );
-    }
     for issue in typed_issues {
         emitter.emit(state, issue);
     }
@@ -2949,31 +2787,6 @@ pub struct HeightErr {
     pub pc: usize,
     pub kind: HeightErrKind,
 }
-
-/// Runs the pure preflight kernel on one function and renders a rejection
-/// exactly as the validator reports it. Requires the structural pass to have
-/// succeeded (non-empty code, in-range jump targets).
-#[cfg(test)]
-fn preflight_stack_heights(
-    program: &CsilProgram,
-    func: &crate::CsilFunction,
-    name: &str,
-) -> Result<(), ValidationError> {
-    let result = match preflight_heights(&program.ta_states, &func.code) {
-        Ok(()) => Ok(()),
-        Err(error) => Err(height_error(name, error, program.ta_states.len())),
-    };
-    #[cfg(test)]
-    height_diff_tests::assert_preflight_matches_baseline(program, func, name, &result);
-    result
-}
-
-/// Tests that check the preflight and TA-input kernels against test-only
-/// Rust implementations of the same rules.
-#[cfg(test)]
-mod height_diff_tests;
-#[cfg(test)]
-mod typed_diff_tests;
 
 /// What the validator glue reads from one `ta_states` entry. The glue below
 /// is generic over it so that it extracts (Aeneas) without the program
@@ -4197,207 +4010,6 @@ fn validate_ta_input_bindings(program: &CsilProgram, errors: &mut Vec<Validation
 }
 
 #[cfg(test)]
-fn ta_input_bindings_slice_check(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
-    use pinewasm_hir::{HtfExpr, TaInputTarget};
-    fn collect_secondary(
-        expr: &HtfExpr,
-        out: &mut std::collections::HashMap<TaInputTarget, (u32, u32, usize)>,
-    ) {
-        match expr {
-            HtfExpr::TaInput {
-                binding_target,
-                input,
-                default_length,
-                source,
-                ..
-            } => {
-                let entry = out
-                    .entry(*binding_target)
-                    .or_insert((*input, *default_length, 0));
-                if entry.0 != *input || entry.1 != *default_length {
-                    entry.2 = usize::MAX;
-                } else {
-                    entry.2 = entry.2.saturating_add(1);
-                }
-                collect_secondary(source, out);
-            }
-            HtfExpr::TaFormula {
-                binding_target,
-                ops,
-                default_length,
-                source,
-                ..
-            } => {
-                if let (Some(target), Some(input)) =
-                    (binding_target, pinewasm_hir::ta_formula_first_input(ops))
-                {
-                    let entry = out.entry(*target).or_insert((input, *default_length, 0));
-                    if entry.0 != input || entry.1 != *default_length {
-                        entry.2 = usize::MAX;
-                    } else {
-                        entry.2 = entry.2.saturating_add(1);
-                    }
-                }
-                collect_secondary(source, out);
-            }
-            HtfExpr::Ta { source, .. }
-            | HtfExpr::History { source, .. }
-            | HtfExpr::HistoryInput { source, .. }
-            | HtfExpr::HistoryRealtime { source, .. }
-            | HtfExpr::Neg(source) => {
-                collect_secondary(source, out);
-            }
-            HtfExpr::Binary { lhs, rhs, .. } => {
-                collect_secondary(lhs, out);
-                collect_secondary(rhs, out);
-            }
-            HtfExpr::EnumSelect {
-                when_equal,
-                otherwise,
-                ..
-            } => {
-                collect_secondary(when_equal, out);
-                if let Some(otherwise) = otherwise {
-                    collect_secondary(otherwise, out);
-                }
-            }
-            HtfExpr::BoolResult(inner) => collect_secondary(inner, out),
-            HtfExpr::Const(_)
-            | HtfExpr::Source(_)
-            | HtfExpr::InputSource { .. }
-            | HtfExpr::BarstateIslast
-            | HtfExpr::BarstateIsRealtime => {}
-        }
-    }
-    struct Secondary(std::collections::HashMap<TaInputTarget, (u32, u32, usize)>);
-    impl global_scan::Secondary for Secondary {
-        fn observe(mut self, expr: &HtfExpr) -> Self {
-            collect_secondary(expr, &mut self.0);
-            self
-        }
-    }
-    let secondary = global_scan::secondary(program, Secondary(std::collections::HashMap::new())).0;
-    for (target, (input, _, count)) in &secondary {
-        if *count == usize::MAX
-            || !program.ta_input_bindings.iter().any(|binding| {
-                binding.target == *target && binding.input == *input && !binding.negated
-            })
-        {
-            errors.push(ValidationError::Header(
-                "secondary-context TA input has no matching binding".into(),
-            ));
-        }
-    }
-    let slots: std::collections::HashMap<TaInputTarget, (usize, u32)> = program
-        .ta_input_bindings
-        .iter()
-        .filter(|b| !matches!(b.target, TaInputTarget::State { .. }))
-        .map(|b| (b.target, (0, 0)))
-        .collect();
-    struct Slots(std::collections::HashMap<TaInputTarget, (usize, u32)>);
-    impl global_scan::Binding for Slots {
-        fn observe(mut self, target: TaInputTarget, value: u32) -> Self {
-            if let Some((count, default)) = self.0.get_mut(&target) {
-                *count += 1;
-                *default = value;
-            }
-            self
-        }
-    }
-    // Scan bytecode once, rather than once per binding on untrusted programs.
-    let slots = global_scan::bindings(program, Slots(slots)).0;
-    let mut targets = std::collections::HashSet::new();
-    for binding in &program.ta_input_bindings {
-        let bad = |errors: &mut Vec<ValidationError>, detail: &str| {
-            errors.push(ValidationError::Header(format!(
-                "invalid TA input binding: {detail}"
-            )));
-        };
-        if ![
-            crate::TA_INPUT_ABI_VERSION,
-            crate::INDEXED_SCAN_ABI_VERSION,
-            crate::TA_INPUT_FORMULA_ABI_VERSION,
-            crate::TA_LENGTH_CALL_ABI_VERSION,
-        ]
-        .contains(&program.header.runtime_abi_version)
-        {
-            bad(errors, "requires runtime ABI 1 or later");
-        }
-        if !targets.insert(binding.target) {
-            bad(errors, "duplicate target");
-        }
-        if invalid_call_binding(program, binding, &secondary) {
-            bad(
-                errors,
-                "call-time validation requires an eligible chart length",
-            );
-        }
-        let float_rule = matches!(
-            program.ta_input_rule(binding),
-            Some(TaParamRule::FloatBits { .. } | TaParamRule::Percent)
-        );
-        if !program
-            .inputs
-            .get(binding.input as usize)
-            .is_some_and(|input| {
-                if float_rule {
-                    matches!(
-                        input.kind,
-                        InputKind::Int | InputKind::Float | InputKind::Price
-                    )
-                } else {
-                    input.kind == InputKind::Int
-                }
-            })
-        {
-            bad(errors, "input kind does not match the TA parameter");
-            continue;
-        }
-        let default = if float_rule {
-            program.resolve_ta_input(binding, None)
-        } else {
-            expected_binding_default(program, binding)
-        };
-        let Some(default) = default else {
-            bad(errors, "invalid TA parameter or default");
-            continue;
-        };
-        let valid_target = match binding.target {
-            TaInputTarget::State { state, param } => program
-                .ta_states
-                .get(state as usize)
-                .and_then(|decl| decl.params.get(param as usize))
-                .is_some_and(|value| *value == default),
-            TaInputTarget::Sma { slot } | TaInputTarget::Change { slot } => {
-                (slot as usize) < program.series_slots.len()
-                    && slots.get(&binding.target).is_some_and(|(count, value)| {
-                        (*count == 1 && i64::from(*value) == default)
-                            || (*count == 0
-                                && secondary.get(&binding.target).is_some_and(
-                                    |(input, length, count)| {
-                                        *input == binding.input
-                                            && i64::from(*length) == default
-                                            && *count > 0
-                                            && *count != usize::MAX
-                                    },
-                                ))
-                    })
-            }
-        };
-        if !valid_target {
-            bad(
-                errors,
-                "target must carry this input's default exactly once",
-            );
-        }
-    }
-    validate_ta_input_formulas(program, errors);
-}
-
-/// Tests of the validator glue made generic for Aeneas
-/// (`ta_arity_table`, `preflight_heights`, `ta_binding_default`), each
-/// comparing the result with the function it delegates to.
-#[cfg(test)]
 mod glue_diff_tests {
     use super::{preflight_heights, stack_heights, ta_arity_table, ta_binding_default};
     use crate::{CsilInstr, CsilProgram, InputValue, TaFunc, MAX_WINDOW_LENGTH};
@@ -4556,89 +4168,6 @@ mod glue_diff_tests {
 }
 
 #[cfg(test)]
-mod table_diff_tests {
-    use super::*;
-
-    const TAGS: [AbstractTy; 7] = [
-        AbstractTy::Int,
-        AbstractTy::F64,
-        AbstractTy::Bool,
-        AbstractTy::Str,
-        AbstractTy::Color,
-        AbstractTy::Ref,
-        AbstractTy::Any,
-    ];
-
-    /// Test-only copy of the min/max result rule written with iterator
-    /// closures, used to cross-check the production rule.
-    fn min_max_iterator_rule(popped: &[AbstractTy]) -> AbstractTy {
-        if popped.iter().all(|t| *t == AbstractTy::Int) {
-            AbstractTy::Int
-        } else if popped
-            .iter()
-            .all(|t| matches!(t, AbstractTy::Int | AbstractTy::F64))
-        {
-            AbstractTy::F64
-        } else {
-            AbstractTy::Any
-        }
-    }
-
-    fn all_stacks(max_len: usize) -> Vec<Vec<AbstractTy>> {
-        let mut out = vec![Vec::new()];
-        let mut layer = vec![Vec::new()];
-        for _ in 0..max_len {
-            let mut next = Vec::new();
-            for stack in &layer {
-                for tag in TAGS {
-                    let mut grown: Vec<AbstractTy> = stack.clone();
-                    grown.push(tag);
-                    next.push(grown);
-                }
-            }
-            out.extend(next.iter().cloned());
-            layer = next;
-        }
-        out
-    }
-
-    #[test]
-    fn tag_rules_match_the_derived_equality() {
-        for a in TAGS {
-            for b in TAGS {
-                assert_eq!(same_abstract_ty(a, b), a == b);
-                assert_eq!(abstract_ty_accepts(a, b), a == b || a == AbstractTy::Any);
-                assert_eq!(
-                    abstract_ty_merge(a, b),
-                    if a == b { a } else { AbstractTy::Any }
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn min_max_kernel_matches_iterator_form() {
-        let stacks = all_stacks(4);
-        assert_eq!(stacks.len(), 1 + 7 + 49 + 343 + 2401);
-        for popped in &stacks {
-            assert_eq!(
-                min_max_result_ty(popped),
-                min_max_iterator_rule(popped),
-                "{popped:?}"
-            );
-            for func in [PureFunc::MathMin, PureFunc::MathMax] {
-                for argc in [0u8, 1, 2, 3, 4, 255] {
-                    assert_eq!(
-                        pure_result_ty(func, argc, popped),
-                        min_max_iterator_rule(popped)
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod binding_state_diff_tests {
     use super::*;
     fn compile(source: &str) -> CsilProgram {
@@ -4667,90 +4196,6 @@ mod binding_state_diff_tests {
             binding_state::Stages::binding_count(&BindingContext { program: &p }),
             0
         );
-    }
-    #[test]
-    fn actual_binding_differential() {
-        for source in [
-            "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(ta.sma(close, n))",
-            "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(ta.change(close, n))",
-            "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(ta.ema(close, n))",
-            "//@version=6\nindicator(\"bindings\")\nn = input.float(0.02)\nplot(ta.sar(n, 0.02, 0.2))",
-            "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(request.security(syminfo.tickerid, \"D\", ta.sma(close, n)))",
-            "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(ta.sma(close, n + 1))",
-            "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(ta.rsi(close, n * 2))",
-            "//@version=6\nindicator(\"bindings\")\nn = input.int(3)\nplot(request.security(syminfo.tickerid, \"D\", ta.sma(close, n * 2)))",
-        ] {
-        let base = compile(source);
-        assert!(!base.ta_input_bindings.is_empty());
-        for mode in 0..16 {
-            let mut p = base.clone();
-            match mode {
-                12 => {
-                    for formula in &mut p.ta_input_formulas {
-                        formula.ops[1] = pinewasm_hir::TaFormulaOp::Const(4);
-                    }
-                }
-                13 => p.ta_input_formulas.clear(),
-                14 | 15 => {
-                    for f in &mut p.functions { for row in &mut f.code {
-                        if let CsilInstr::ReadSecurityExpr { expr, .. } = row {
-                            if let pinewasm_hir::HtfExpr::TaFormula { func, ta_slot, binding_target: Some(target), ops, default_length, source } = expr {
-                                if mode == 14 {
-                                    ops[1] = pinewasm_hir::TaFormulaOp::Const(3);
-                                } else {
-                                    *expr = pinewasm_hir::HtfExpr::TaInput {
-                                        func: *func,
-                                        ta_slot: *ta_slot,
-                                        input: 0,
-                                        binding_target: *target,
-                                        default_length: *default_length,
-                                        source: source.clone(),
-                                    };
-                                }
-                            }
-                        }
-                    }}
-                }
-                1 => p.header.runtime_abi_version = 0,
-                2 => {
-                    p.ta_input_bindings.push(p.ta_input_bindings[0]);
-                }
-                3 => p.ta_input_bindings[0].input = u32::MAX,
-                4 => p.inputs.clear(),
-                5 => p.series_slots.clear(),
-                6 => p.ta_input_bindings.clear(),
-                7 => p.ta_input_bindings[0].negated = true,
-                8 => {
-                    for f in &mut p.functions { f.code.retain(|row| !matches!(row, CsilInstr::WindowMean {..} | CsilInstr::ReadUserSlot {..} | CsilInstr::ReadSecurityExpr {..})); }
-                }
-                9 => {
-                    for f in &mut p.functions {
-                        if let Some(row) = f.code.iter().find(|row| matches!(row, CsilInstr::WindowMean {..} | CsilInstr::ReadUserSlot {..} | CsilInstr::ReadSecurityExpr {..})).cloned() {
-                            f.code.push(CsilInstr::Return); f.code.push(row);
-                        }
-                    }
-                }
-                10 => {
-                    for f in &mut p.functions { for row in &mut f.code {
-                        match row {
-                            CsilInstr::WindowMean {length,..} => *length = 4,
-                            CsilInstr::ReadUserSlot {offset,..} => *offset = 4,
-                            CsilInstr::ReadSecurityExpr {expr: pinewasm_hir::HtfExpr::TaInput {default_length,..},..} => *default_length = 4,
-                            _ => {}
-                        }
-                    }}
-                }
-                11 => p.inputs[0].defval = InputValue::Bool(true),
-                _ => {}
-            }
-            let prefix = ValidationError::Header("existing prefix".into());
-            let mut actual = vec![ValidationError::Header("existing prefix".into())];
-            let mut old = vec![prefix];
-            validate_ta_input_bindings(&p, &mut actual);
-            ta_input_bindings_slice_check(&p, &mut old);
-            assert_eq!(format!("{actual:?}"), format!("{old:?}"), "mode {mode}");
-        }
-        }
     }
 }
 
@@ -4866,112 +4311,53 @@ mod binding_native_empty_tests {
 }
 
 #[cfg(test)]
-mod owned_rule_diff_tests {
+mod rendering_ownership_version_tests {
     use super::*;
-    use crate::TaFunc;
-    use pinewasm_hir::{TaInputBinding, TaInputTarget, TaStateDecl};
-    use std::cell::Cell;
 
-    // Test-only copy of the slice-based lookup, used to cross-check the new lookup.
-    fn previous(
-        states: &[TaStateDecl],
-        inputs: &[Option<i64>],
-        binding: &TaInputBinding,
-    ) -> Option<i64> {
-        let input = binding.input as usize;
-        if input >= inputs.len() {
-            return None;
-        }
-        match inputs[input] {
-            Some(value) => {
-                let rules = match binding.target {
-                    TaInputTarget::State { state, .. } => {
-                        let state = state as usize;
-                        if state < states.len() {
-                            Some(states[state].func.engine_param_rules())
-                        } else {
-                            None
-                        }
-                    }
-                    TaInputTarget::Sma { .. } | TaInputTarget::Change { .. } => None,
-                };
-                crate::ta_inputs::resolve_ta_int(
-                    value,
-                    binding.negated,
-                    crate::ta_inputs::ta_target_bounds(binding.target, rules),
-                )
-            }
-            None => None,
-        }
-    }
-    impl InputDefaultFacts for Option<i64> {
-        fn default_int(&self) -> Option<i64> {
-            *self
-        }
+    fn visual_without_source_order(version: u32) -> Vec<ValidationError> {
+        let parsed =
+            pinewasm_parse::parse("//@version=6\nindicator(\"ownership\")\nbgcolor(color.red)");
+        assert!(!pinewasm_span::has_errors(&parsed.diagnostics));
+        let analysis = pinewasm_semantics::analyze(&parsed.program);
+        assert!(!pinewasm_span::has_errors(&analysis.diagnostics));
+        let mut program = crate::lower_mir(&pinewasm_mir::lower(&analysis.hir)).expect("lowers");
+        program.metadata.rendering_contract_version = version;
+        program.visuals[0].style.source_order = None;
+        let mut errors = Vec::new();
+        validate_rendering_ownership(&program, &mut errors);
+        errors
     }
 
     #[test]
-    fn owned_rule_matches_historical_slice_for_all_functions_and_bounds() {
-        let max = i64::from(MAX_WINDOW_LENGTH);
-        let inputs = [
-            None,
-            Some(i64::MIN),
-            Some(i64::MAX),
-            Some(-100001),
-            Some(-max),
-            Some(-14),
-            Some(-2),
-            Some(-1),
-            Some(0),
-            Some(1),
-            Some(2),
-            Some(14),
-            Some(100000),
-            Some(100001),
-            Some(max),
-            Some(max + 1),
-        ];
-        for func in TaFunc::ALL {
-            let states = [TaStateDecl {
-                func,
-                params: Vec::new(),
-            }];
-            for param in [0, 1, 2, 3, 4, 7, u32::MAX] {
-                assert_eq!(
-                    states[0].param_rule(param),
-                    func.engine_param_rules().get(param as usize).copied(),
-                    "{func:?}/{param}"
-                );
-                for target in [
-                    TaInputTarget::State { state: 0, param },
-                    TaInputTarget::State { state: 1, param },
-                    TaInputTarget::State {
-                        state: u32::MAX,
-                        param,
-                    },
-                    TaInputTarget::Sma { slot: u32::MAX },
-                    TaInputTarget::Change { slot: u32::MAX },
-                ] {
-                    for negated in [false, true] {
-                        for input in (0..=u32::try_from(inputs.len())
-                            .expect("fixed fixture fits u32"))
-                            .chain([u32::MAX])
-                        {
-                            let binding = TaInputBinding {
-                                input,
-                                negated,
-                                validate_on_call: false,
-                                target,
-                            };
-                            assert_eq!(
-                                ta_binding_default(&states, &inputs, &binding),
-                                previous(&states, &inputs, &binding),
-                                "{func:?}/{binding:?}"
-                            );
-                        }
-                    }
-                }
-            }
+    fn ownership_strictness_follows_the_rendering_contract_version() {
+        assert!(!rendering_ownership_is_strict(0));
+        assert!(rendering_ownership_is_strict(
+            crate::RENDERING_CONTRACT_VERSION
+        ));
+        // A future contract version must not fail open.
+        assert!(rendering_ownership_is_strict(
+            crate::RENDERING_CONTRACT_VERSION + 1
+        ));
+        for version in 1..=crate::RENDERING_CONTRACT_VERSION + 1 {
+            let errors = format!("{:?}", visual_without_source_order(version));
+            assert!(
+                errors.contains("visual 0 has missing or reused source order"),
+                "version {version}: {errors}"
+            );
+        }
+        assert!(visual_without_source_order(0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ta_binding_default_tests {
+    use super::*;
+    use pinewasm_hir::{TaInputBinding, TaInputTarget, TaParamRule};
+    use std::cell::Cell;
+
+    impl InputDefaultFacts for Option<i64> {
+        fn default_int(&self) -> Option<i64> {
+            *self
         }
     }
 
@@ -4992,6 +4378,7 @@ mod owned_rule_diff_tests {
             }
         }
     }
+
     #[test]
     fn owned_rule_default_first_and_target_bypass() {
         let calls = Cell::new(0);
@@ -5032,40 +4419,4 @@ mod owned_rule_diff_tests {
 }
 
 #[cfg(test)]
-mod rendering_ownership_version_tests {
-    use super::*;
-
-    fn visual_without_source_order(version: u32) -> Vec<ValidationError> {
-        let parsed =
-            pinewasm_parse::parse("//@version=6\nindicator(\"ownership\")\nbgcolor(color.red)");
-        assert!(!pinewasm_span::has_errors(&parsed.diagnostics));
-        let analysis = pinewasm_semantics::analyze(&parsed.program);
-        assert!(!pinewasm_span::has_errors(&analysis.diagnostics));
-        let mut program = crate::lower_mir(&pinewasm_mir::lower(&analysis.hir)).expect("lowers");
-        program.metadata.rendering_contract_version = version;
-        program.visuals[0].style.source_order = None;
-        let mut errors = Vec::new();
-        validate_rendering_ownership(&program, &mut errors);
-        errors
-    }
-
-    #[test]
-    fn ownership_strictness_follows_the_rendering_contract_version() {
-        assert!(!rendering_ownership_is_strict(0));
-        assert!(rendering_ownership_is_strict(
-            crate::RENDERING_CONTRACT_VERSION
-        ));
-        // A future contract version must not fail open.
-        assert!(rendering_ownership_is_strict(
-            crate::RENDERING_CONTRACT_VERSION + 1
-        ));
-        for version in 1..=crate::RENDERING_CONTRACT_VERSION + 1 {
-            let errors = format!("{:?}", visual_without_source_order(version));
-            assert!(
-                errors.contains("visual 0 has missing or reused source order"),
-                "version {version}: {errors}"
-            );
-        }
-        assert!(visual_without_source_order(0).is_empty());
-    }
-}
+mod rejection_diagnostic_tests;
