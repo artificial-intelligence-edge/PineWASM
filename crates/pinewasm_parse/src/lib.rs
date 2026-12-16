@@ -45,3 +45,5 @@ mod diagnostic_limit_tests;
 mod tests;
 #[cfg(test)]
 mod type_depth_tests;
+#[cfg(test)]
+mod wrapped_string_and_suffix_tests;

@@ -332,3 +332,40 @@ fn the_renamed_matrix_parameter_note_reaches_an_error_that_was_kept() {
     let (_, diagnostics) = check_with(&source, (1, 0)).expect("parses");
     assert_eq!(diagnostics, [alone[0].clone(), too_many_errors(1)]);
 }
+
+#[test]
+fn only_the_list_depends_on_its_limits_for_every_fixture() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if path.is_dir() {
+                if !name.starts_with('.') && !name.starts_with("target") {
+                    walk(&path, out);
+                }
+            } else if name.ends_with(".pine") {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    assert!(files.len() > 50, "{} fixtures", files.len());
+    let (mut analyzed, mut reporting) = (0, 0);
+    for file in files {
+        let Ok(source) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        if let Some(reported) = assert_only_the_list_depends_on_its_limits(&source) {
+            analyzed += 1;
+            reporting += usize::from(reported > 0);
+        }
+    }
+    assert!(analyzed > 50, "{analyzed} fixtures analyzed");
+    assert!(reporting > 10, "{reporting} fixtures report diagnostics");
+}

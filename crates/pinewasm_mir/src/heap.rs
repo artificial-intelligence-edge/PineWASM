@@ -1934,3 +1934,6 @@ mod tests {
         assert_eq!(back, heap);
     }
 }
+
+#[cfg(test)]
+mod traversal_tests;

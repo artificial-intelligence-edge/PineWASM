@@ -2007,4 +2007,6 @@ mod risk_symbol_tests {
         let deep = must_analyze(&chain(MAX_RISK_OPERAND_DEPTH));
         assert_eq!(codes_of(&lower_with_diagnostics(&deep).1), [codes::E0251]);
     }
+
+    mod generated;
 }
