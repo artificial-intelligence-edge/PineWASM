@@ -712,10 +712,26 @@ request as in binary input, must be a safe integer, at most 2^53 − 1
 milliseconds from the epoch: the time lane holds a double, and a served read
 never sees a rounded time.
 
-`timeframe.period` itself is a string the module does not have. Its only
-standalone use is as the argument of the `timeframe.in_seconds` call right
-after it. Any other use that reaches the module's output, such as comparing
-it or choosing between it and another string, keeps `host.vm`.
+`timeframe.period` and `timeframe.main_period` are answered too when every
+use of the read is a `==` or `!=` with a string known when the module is
+built: a literal, an option of a text input with an `options=` list, a held
+text input (below), `na`, another period read, or a choice between them, as
+in `timeframe.period == "1D"` or `tf != timeframe.period`. The value may pass
+through a variable and its history first. The interpreter's period is the
+request's `timeframe` text, trimmed and otherwise unchanged, and its `==`
+compares bytes. The module carries the texts each such comparison can meet
+and the runtime's `standalone_wasm_fill_period` matches the trimmed
+timeframe against them byte for byte, so the result is the interpreter's:
+`timeframe.period == "D"` is false on a `1D` feed, and a comparison with `na`
+is false for both operators. The read costs the interpreter only its
+dispatch unit, and the module charges the same.
+
+Every other use of the period keeps `host.vm`, and the refusal names the same
+features as before. That includes passing it to `timeframe.in_seconds` other
+than right after the read (as in `timeframe.in_seconds(c ? timeframe.period :
+"60")`), a history read of the builtin itself (`timeframe.period[1]`), a
+comparison with a string the build cannot know, such as `syminfo.ticker`,
+concatenation, and any `str.*` call.
 
 `timeframe.in_seconds(tf)` of a string known when the module is built is
 answered too, and needs no request timeframe. That holds when every value
@@ -909,7 +925,8 @@ configuration carries it), so do not treat it as secret. A held value that
 matches no string constant in the program is emitted only as a constant-pool
 handle, so the module digest does not tell such values apart, unless the
 value reaches a `timeframe.in_seconds` call, whose length in seconds and byte
-count the module then carries (above). The build
+count the module then carries, or is compared with `timeframe.period`, whose
+match table then carries its text (above). The build
 refuses, as `StandaloneWasmInvalidOptions` with an `Input` site, more than 500
 held entries, an id the program does not declare, an input that is not a text
 input, a text input with an `options=` list, a value over the 64 KiB

@@ -5,7 +5,9 @@
 //! before the run (`standalone_wasm_fill_timeframe`): the nominal length in
 //! seconds, the multiplier, one bit per `timeframe.is*` predicate, and the
 //! budget the interpreter charges for passing `timeframe.period` to a call.
-//! A read of the chart timeframe loads one of them. A calendar part is a
+//! A read of the chart timeframe loads one of them. A `timeframe.period`
+//! compared with known strings loads a fifth, the handle the runtime matched
+//! the timeframe to (`standalone_wasm_fill_period`). A calendar part is a
 //! call into the runtime (`runtime/src/calendar.rs`), which computes it as
 //! the interpreter does.
 //!
@@ -30,6 +32,8 @@ const SECONDS: u32 = 0;
 const MULTIPLIER: u32 = 1;
 const FLAGS: u32 = 2;
 const PERIOD_EXTRA: u32 = 3;
+/// Written only in a module with a [`ChartSite::PeriodHandle`].
+const PERIOD_HANDLE: u32 = 4;
 
 /// The bit of a `timeframe.is*` predicate in the flags cell
 /// (`runtime/src/calendar.rs`, `flag`).
@@ -59,7 +63,9 @@ impl BodyEmitter<'_, '_> {
     /// type the interpreter's host (`pinewasm_vm`) would have answered in.
     pub(super) fn chart_builtin_vty(&self, pc: usize, source: BuiltinSeries) -> Option<VTy> {
         match self.chart_site(pc)? {
-            ChartSite::Builtin(_) | ChartSite::PeriodArgument => host_builtin_vty(source),
+            ChartSite::Builtin(_) | ChartSite::PeriodArgument | ChartSite::PeriodHandle => {
+                host_builtin_vty(source)
+            }
             ChartSite::PeriodSeconds
             | ChartSite::StringSeconds
             | ChartSite::Calendar { .. }
@@ -100,6 +106,11 @@ impl BodyEmitter<'_, '_> {
             // Only the call after it reads it, and that call drops it.
             ChartSite::PeriodArgument => {
                 self.f.instruction(&I::I32Const(NA_STR));
+            }
+            // A canonical handle, or a value no other string has; never `na`.
+            ChartSite::PeriodHandle => {
+                self.timeframe_cell(PERIOD_HANDLE);
+                self.f.instruction(&I::I32WrapI64);
             }
             ChartSite::Builtin(B::TimeframeMultiplier) => self.timeframe_cell(MULTIPLIER),
             // There are no tick timeframes in the interpreter either.
@@ -317,7 +328,7 @@ impl BodyEmitter<'_, '_> {
                 }
                 self.pushed(VTy::I64);
             }
-            ChartSite::Builtin(_) | ChartSite::PeriodArgument => {
+            ChartSite::Builtin(_) | ChartSite::PeriodArgument | ChartSite::PeriodHandle => {
                 return Err(AotError::InvalidProgram(format!(
                     "served builtin read at pc {pc} lowered as a call"
                 )));

@@ -46,7 +46,7 @@ pub(crate) const OFF_BUILTIN_BASE: u32 = 0x10;
 pub(crate) const OFF_PLOTS_BASE: u32 = 0x18;
 /// Base of the scratch region; a `request.security` lane's status cell and
 /// the chart timeframe cells are among its 8-byte cells.
-const OFF_SCRATCH_BASE: u32 = 0x40;
+pub(crate) const OFF_SCRATCH_BASE: u32 = 0x40;
 /// `header::SIZE`: the input table starts here, 8 bytes per input.
 const INPUT_TABLE_BASE: u32 = 0x60;
 
@@ -393,7 +393,7 @@ fn store_u32(addr: u32, v: u32) {
     unsafe { write_unaligned(addr as *mut u8, v) }
 }
 
-fn store_i64(addr: u32, v: i64) {
+pub(crate) fn store_i64(addr: u32, v: i64) {
     // SAFETY: callers pass a scratch cell address inside the region
     // `prepare` reserved; the helper imposes no alignment precondition.
     unsafe { write_unaligned(addr as *mut u8, v) }
@@ -1108,21 +1108,21 @@ const BINARY_MAGIC: &[u8; 8] = b"PWSWBIN1";
 const RESIDENT_UPLOAD_MAGIC: &[u8; 8] = b"PWSWBIN2";
 const RESIDENT_REFERENCE_MAGIC: &[u8; 8] = b"PWSWREF1";
 
-fn is_binary_input(bytes: &[u8]) -> bool {
+pub(crate) fn is_binary_input(bytes: &[u8]) -> bool {
     bytes.starts_with(BINARY_MAGIC)
         || bytes.starts_with(RESIDENT_UPLOAD_MAGIC)
         || bytes.starts_with(RESIDENT_REFERENCE_MAGIC)
 }
 
-struct BinaryInput<'a> {
+pub(crate) struct BinaryInput<'a> {
     bars: u32,
-    metadata: &'a [u8],
+    pub(crate) metadata: &'a [u8],
     lanes: &'a [u8],
     dataset_id: Option<u64>,
     reference: bool,
 }
 
-fn binary_input(bytes: &[u8]) -> Result<BinaryInput<'_>, ()> {
+pub(crate) fn binary_input(bytes: &[u8]) -> Result<BinaryInput<'_>, ()> {
     let invalid = || set_err(&[b"invalid binary input layout"]);
     let read = |at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(
@@ -1920,7 +1920,7 @@ fn utf8_field<'a>(bytes: &'a [u8], what: &[u8]) -> Result<&'a str, ()> {
 /// The bytes of the top-level string field `key`, or `None` when the request
 /// has none. Structure was validated by [`scan_pass`]; a duplicate key, a
 /// value that is not a string, or a string with an escape is refused.
-fn request_string_field<'a>(text: &'a [u8], key: &[u8]) -> Result<Option<&'a [u8]>, ()> {
+pub(crate) fn request_string_field<'a>(text: &'a [u8], key: &[u8]) -> Result<Option<&'a [u8]>, ()> {
     let s = &mut Scan { b: text, pos: 0 };
     let mut found = None;
     s.skip_ws();

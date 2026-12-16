@@ -137,10 +137,13 @@ pub(crate) mod standalone_wasm {
     /// The time of a `timestamp` call's fields, in UTC or a fixed timezone
     /// (`runtime/src/calendar.rs`).
     pub const TIMESTAMP: u32 = 12;
-    pub const COUNT: u32 = 13;
+    /// The handle a `timeframe.period` compared with known strings loads
+    /// (`runtime/src/period.rs`).
+    pub const FILL_PERIOD: u32 = 13;
+    pub const COUNT: u32 = 14;
     /// Members a module keeps only when it calls them; the rest of the
     /// family is kept in every standalone WebAssembly module.
-    pub const OPTIONAL: [u32; 3] = [FILL_TIMEFRAME, CALENDAR, TIMESTAMP];
+    pub const OPTIONAL: [u32; 4] = [FILL_TIMEFRAME, CALENDAR, TIMESTAMP, FILL_PERIOD];
 }
 
 /// Ids of the blob's `ta` export family: the stateful engine that replaced
@@ -269,6 +272,7 @@ const STANDALONE_WASM_EXPORT_NAMES: [&str; standalone_wasm::COUNT as usize] = [
     "standalone_wasm_fill_timeframe",
     "standalone_wasm_calendar",
     "standalone_wasm_timestamp",
+    "standalone_wasm_fill_period",
 ];
 
 /// Which build of the runtime crate a blob is, and so which export

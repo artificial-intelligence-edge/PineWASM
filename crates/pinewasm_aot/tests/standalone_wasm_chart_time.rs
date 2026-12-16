@@ -1164,17 +1164,29 @@ fn a_module_that_does_not_read_the_timeframe_ignores_the_field() {
 
 #[test]
 fn timeframe_period_as_a_string_still_needs_a_host() {
-    // The module has the timeframe's numbers, not the string the
-    // interpreter compares or chooses between, so those uses stay refused,
-    // by name.
+    // A comparison with a known string is answered
+    // (`standalone_wasm_timeframe_period.rs`), as the interpreter answers it.
+    let compared = "strategy(\"Period\")\nplot(timeframe.period == \"D\" ? 1 : 0)\nif timeframe.period == \"D\"\n    strategy.entry(\"L\", strategy.long)\n";
+    let wasm = build(compared).expect("a comparison with a known string is served");
+    let bars = walk(30, JAN_2024, HOUR);
+    for timeframe in ["D", "1D", "60"] {
+        assert_matches_interpreter(compared, &wasm, &bars, timeframe);
+    }
+    // The module has the period only as a match against known strings, not
+    // as the text the interpreter chooses between, searches or reads back,
+    // so those uses stay refused, by name.
     for (condition, features) in [
-        (
-            "timeframe.period == \"D\"",
-            "string comparison (== / !=), timeframe.period",
-        ),
         (
             "timeframe.in_seconds(close > open ? timeframe.period : \"60\") > 60",
             "timeframe.in_seconds, timeframe.period",
+        ),
+        (
+            "str.contains(timeframe.period, \"D\")",
+            "str.contains, timeframe.period",
+        ),
+        (
+            "timeframe.period[1] == \"D\"",
+            "string comparison (== / !=), timeframe.period",
         ),
     ] {
         let source = format!(

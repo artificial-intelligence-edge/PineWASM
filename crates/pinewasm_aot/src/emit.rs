@@ -1073,6 +1073,10 @@ fn emit_module(
         ),
         (calls_calendar, runtime::standalone_wasm::CALENDAR),
         (calls_timestamp, runtime::standalone_wasm::TIMESTAMP),
+        (
+            standalone_wasm.is_some_and(|spec| spec.projection.reads_period()),
+            runtime::standalone_wasm::FILL_PERIOD,
+        ),
     ]
     .into_iter()
     .filter_map(|(used, id)| used.then_some(id))
@@ -1702,8 +1706,15 @@ fn emit_module(
     let broker_cfg_addr = checked_add_u32(ta_decl_addr, ta_decl_aligned, "broker configuration")?;
     let broker_cfg_len = checked_len_u32(broker_cfg.len(), "broker configuration")?;
     let broker_cfg_aligned = checked_align8(broker_cfg_len, "broker configuration")?;
+    // A served `timeframe.period` comparison's match table; empty, and so
+    // absent, in every other module.
+    let period_table =
+        standalone_wasm.map_or_else(Vec::new, |spec| spec.projection.period_table_bytes());
+    let period_addr = checked_add_u32(broker_cfg_addr, broker_cfg_aligned, "period match table")?;
+    let period_len = checked_len_u32(period_table.len(), "period match table")?;
+    let period_aligned = checked_align8(period_len, "period match table")?;
     // A linked chart module's host plan follows, read once by `chartInit`.
-    let host_plan_addr = checked_add_u32(broker_cfg_addr, broker_cfg_aligned, "chart host plan")?;
+    let host_plan_addr = checked_add_u32(period_addr, period_aligned, "chart host plan")?;
     let host_plan_len = chart
         .map(|plan| checked_len_u32(plan.len(), "chart host plan"))
         .transpose()?
@@ -1884,6 +1895,10 @@ fn emit_module(
             tables.resize((broker_cfg_addr - tables_base) as usize, 0);
             tables.extend_from_slice(&broker_cfg);
         }
+        if !period_table.is_empty() {
+            tables.resize((period_addr - tables_base) as usize, 0);
+            tables.extend_from_slice(&period_table);
+        }
         let tables_len = checked_len_u32(tables.len(), "standalone static tables")?;
         data.passive(tables);
         code.function(&emit_standalone_wasm_evaluate(
@@ -1895,6 +1910,7 @@ fn emit_module(
             run_idx,
             tables_segment,
             tables_len,
+            (period_addr, period_len),
             max_bars,
             relocation_bound.expect("standalone mode has a relocation bound"),
         ));
@@ -3717,6 +3733,7 @@ fn emit_standalone_wasm_evaluate(
     run_idx: u32,
     tables_segment: u32,
     tables_len: u32,
+    period_table: (u32, u32),
     max_bars: u32,
     relocation_bound: StandaloneRelocationBound,
 ) -> Function {
@@ -3839,6 +3856,19 @@ fn emit_standalone_wasm_evaluate(
             .instruction(&I::LocalGet(slice_end))
             .instruction(&I::I32Const(spec.projection.timeframe_cells as i32))
             .instruction(&blob(standalone_wasm::FILL_TIMEFRAME))
+            .instruction(&I::If(BlockType::Empty));
+        fail(&mut f);
+        f.instruction(&I::End);
+    }
+    // standalone_wasm_fill_period(json', len, cell, table, table_len): the
+    // handle a served period read loads, in the cell after the timeframe's.
+    if spec.projection.reads_period() {
+        f.instruction(&I::LocalGet(jsonp))
+            .instruction(&I::LocalGet(1))
+            .instruction(&I::I32Const(spec.projection.timeframe_cells as i32 + 4))
+            .instruction(&I::I32Const(period_table.0 as i32))
+            .instruction(&I::I32Const(period_table.1 as i32))
+            .instruction(&blob(standalone_wasm::FILL_PERIOD))
             .instruction(&I::If(BlockType::Empty));
         fail(&mut f);
         f.instruction(&I::End);
