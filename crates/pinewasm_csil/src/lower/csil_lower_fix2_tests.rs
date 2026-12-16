@@ -1468,3 +1468,36 @@ fn every_two_way_edge_propagates_its_merge_mismatch() {
         }
     }
 }
+
+/// A return reached with a lazy guard still open fails at that return and
+/// counts only the guards open there, before later blocks are lowered: b0
+/// returns with one guard open, and the dead block b1 would leave two more
+/// unpatched jumps (three in the whole body).
+#[test]
+fn return_with_open_guard_reports_the_guards_open_there() {
+    let open_and_drop = |register: u32, op| {
+        vec![
+            konst(register, Value::Bool(true)),
+            MirInstr::LazyBoolGuard {
+                op,
+                lhs: v(register),
+                span: span(register),
+            },
+            MirInstr::Discard {
+                value: v(register),
+                span: span(register),
+            },
+        ]
+    };
+    let mut b1 = open_and_drop(1, BinOp::And);
+    b1.extend(open_and_drop(2, BinOp::Or));
+    let mir = body(vec![
+        block(
+            0,
+            open_and_drop(0, BinOp::Or),
+            Terminator::Return { span: span(98) },
+        ),
+        block(1, b1, Terminator::Return { span: span(99) }),
+    ]);
+    assert_eq!(lower_error(&mir), LowerError::UnclosedLazyGuard(1));
+}
