@@ -106,7 +106,7 @@ Run `cargo xtask policy-check` to verify the generated notices and public policy
 wording. See [release validation](releasing.md#verify-the-release-policy) for
 the maintainer release checks.
 The current contribution restrictions are defined in
-[CONTRIBUTING.md](../CONTRIBUTING.md#before-the-first-outside-contribution).
+[CONTRIBUTING.md](../CONTRIBUTING.md#outside-contributions).
 
 Each artifact's notice must identify the actual source used to build it, and
 recipients must be able to obtain that source.
