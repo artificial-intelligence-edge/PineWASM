@@ -79,3 +79,55 @@ fn epoch_ms_from_civil_is_none_on_each_overflowing_step() {
         Some(ms_hours * 3_600_000)
     );
 }
+
+/// The era whose day count is the smallest one past `i64::MAX`, and the day
+/// of month that makes a wrapped day count land on 1970-01-01: wrapping
+/// `era * 146_097` gives `33_185`, and `33_185 + (day - 1) - 719_468` is 0.
+const WRAPPED_ERA: i64 = 126_263_674_638_833;
+const EPOCH_AFTER_WRAP: i64 = 686_284;
+
+/// `days_from_civil` is `None` at each overflowing step that the
+/// `days_from_civil_is_none_on_each_overflowing_step` cases do not reach.
+/// Each case overflows at its named step only, so a wrapping step there
+/// would return a day instead of `None`.
+#[test]
+fn days_from_civil_is_none_where_a_wrap_would_still_give_a_day() {
+    assert_eq!(
+        WRAPPED_ERA.checked_mul(146_097),
+        None,
+        "the era's day count leaves i64"
+    );
+    assert_eq!(WRAPPED_ERA.wrapping_mul(146_097), 33_185);
+    let cases = [
+        // `mp * 153`, with a month past the documented `1..=12`.
+        (1970, i64::MAX / 153 + 4, 1),
+        // The day of year, in March of a year-of-era 0.
+        (4000, 4, i64::MAX - 29),
+        // `doy - 1`: the day of year is exactly `i64::MIN`.
+        (-400, 3, i64::MIN),
+        // `era * 146_097`.
+        (WRAPPED_ERA * 400, 3, EPOCH_AFTER_WRAP),
+        // The final `days - 719_468`.
+        (-1, 4, i64::MIN + 1000),
+    ];
+    for (y, m, d) in cases {
+        assert_eq!(days_from_civil(y, m, d), None, "({y}, {m}, {d})");
+    }
+}
+
+/// `epoch_ms_from_civil` is `None` when `month - 1` or the era's day count
+/// overflows, even where a wrapping step would give an epoch in range.
+#[test]
+fn epoch_ms_from_civil_is_none_where_a_wrap_would_still_give_an_epoch() {
+    // `month - 1` overflows; a wrapped month would carry
+    // `i64::MAX / 12` years back into 1970.
+    assert_eq!(
+        epoch_ms_from_civil(1970 - i64::MAX / 12, i64::MIN, 1, 0, 0, 0, 0),
+        None
+    );
+    // `era * 146_097` overflows; a wrapped day count would be 1970-01-01.
+    assert_eq!(
+        epoch_ms_from_civil(WRAPPED_ERA * 400, 3, EPOCH_AFTER_WRAP, 0, 0, 0, 0),
+        None
+    );
+}
