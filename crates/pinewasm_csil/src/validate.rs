@@ -54,6 +54,8 @@ mod structure_kernel;
 #[cfg(test)]
 mod ta_rules_param_rule_tests;
 mod ta_user_state;
+#[cfg(test)]
+mod trust_boundary_gap_tests;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ValidationError {
