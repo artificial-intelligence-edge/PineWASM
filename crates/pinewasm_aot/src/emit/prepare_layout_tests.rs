@@ -250,7 +250,9 @@ fn lane_offsets(count: u64, width: i32) -> Vec<i32> {
 /// What `emit_prepare` should splice for `program`'s native chart module,
 /// recomputed from its plan through the footprint and [`prepare_consts`],
 /// and the module the production path emits for it. `None` when native
-/// lowering refuses the program.
+/// planning refuses the program; a planned program that then fails to emit
+/// panics, so a splice that breaks emission cannot drop a program from the
+/// check unnoticed.
 fn expected_and_emitted(program: &CsilProgram) -> Option<(Decoded, Vec<u8>, Layout)> {
     let plan = crate::plan_native(program).ok()?;
     let compiled = plan
@@ -263,7 +265,7 @@ fn expected_and_emitted(program: &CsilProgram) -> Option<(Decoded, Vec<u8>, Layo
         &plan.analysis,
         plan.carried.as_ref(),
     )
-    .ok()?;
+    .unwrap_or_else(|error| panic!("a native plan emits: {error}"));
     let layout = &plan.layout;
     let slots = SlotLayout::plan(compiled, layout, SlotLanes::All).expect("slot plan");
     let decoded = decode(&wasm);
@@ -294,26 +296,17 @@ fn expected_and_emitted(program: &CsilProgram) -> Option<(Decoded, Vec<u8>, Layo
         .expect("an emitted layout admits bars");
 
     // Builtin lanes: one per builtin series the program reads, in lane
-    // order, then the `input.source` and `request.security` lanes.
+    // order, then the `input.source` and `request.security` lanes. Which
+    // lanes and slots get an address global is the emitter's own plan.
+    let globals = Globals::plan(compiled, layout, 0, false, None);
     let tail = layout.source_inputs.len() as u64 + u64::from(layout.security_lanes);
-    let used_builtin = decoded.builtin_lanes.len() as u64 - tail;
-    assert!(used_builtin <= u64::from(BUILTIN_LANE_COUNT));
-    let mut builtin_lanes = decoded.builtin_lanes[..used_builtin as usize].to_vec();
-    assert!(
-        builtin_lanes
-            .windows(2)
-            .all(|pair| pair[0] < pair[1] && pair[1] % 8 == 0)
-            && builtin_lanes
-                .iter()
-                .all(|&offset| offset % 8 == 0 && offset < 8 * BUILTIN_LANE_COUNT as i32),
-        "builtin lanes {builtin_lanes:?}"
-    );
-    builtin_lanes.extend(
-        (0..tail).map(|j| i32::try_from((u64::from(BUILTIN_LANE_COUNT) + j) * 8).expect("lane")),
-    );
-    let slot_offsets = slots.offsets[..decoded.slot_offsets.len()]
-        .iter()
-        .map(|&offset| offset as i32)
+    let builtin_lanes = (0..u64::from(BUILTIN_LANE_COUNT))
+        .filter(|&lane| globals.builtin[lane as usize].is_some())
+        .chain((0..tail).map(|j| u64::from(BUILTIN_LANE_COUNT) + j))
+        .map(|lane| i32::try_from(lane * 8).expect("small lane"))
+        .collect();
+    let slot_offsets = (0..globals.slot.len())
+        .map(|slot| i32::try_from(slots.offsets[slot]).expect("small offset"))
         .collect();
     let expected = Decoded {
         consts,
@@ -337,11 +330,13 @@ fn collect_pine_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Programs that natively compile with a dynamic plot color, so every run
-/// has color lanes to check. The corpus alone does not guarantee one: its
-/// programs with dynamic colors can fall back to the VM tier.
+/// Programs that natively compile with a dynamic plot color and with every
+/// builtin series lane, so every run has color lanes and each builtin lane
+/// to check. The corpus alone does not guarantee them: its programs with
+/// dynamic colors can fall back to the VM tier, and none reads `time`.
 const LANE_SOURCES: &[&str] = &[
     "//@version=6\nindicator(\"lanes\")\nplot(close, color = close > open ? color.green : color.red)\n",
+    "//@version=6\nindicator(\"series\")\nplot(open + high + low + close + volume + time % 1000)\n",
 ];
 
 /// Every repository program, then [`LANE_SOURCES`], compiled.
@@ -386,8 +381,14 @@ fn decoded_prepare_immediates_are_the_prepare_consts() {
     let mut native = 0usize;
     let mut lanes_seen = [0usize; 3];
     let mut standalone = 0usize;
+    let mut builtin_seen = std::collections::BTreeSet::new();
     for (name, program) in corpus_programs() {
-        if let Some((expected, wasm, layout)) = expected_and_emitted(&program) {
+        let emitted = expected_and_emitted(&program);
+        assert!(
+            emitted.is_some() || name != "lanes",
+            "a lane source emits natively"
+        );
+        if let Some((expected, wasm, layout)) = emitted {
             let public = compile_program_to_wasm(&program).expect("native lowering succeeded");
             assert_eq!(
                 public.layout.execution_mode,
@@ -402,6 +403,7 @@ fn decoded_prepare_immediates_are_the_prepare_consts() {
             let decoded = decode(&wasm);
             assert_eq!(decoded, expected, "{name}");
             native += 1;
+            builtin_seen.extend(decoded.builtin_lanes.iter().copied());
             for (seen, lanes) in lanes_seen.iter_mut().zip([
                 &decoded.builtin_lanes,
                 &decoded.plot_lanes,
@@ -441,8 +443,12 @@ fn decoded_prepare_immediates_are_the_prepare_consts() {
             assert!(
                 decoded
                     .builtin_lanes
-                    .iter()
-                    .all(|&offset| offset % 8 == 0 && offset < c.builtin_stride),
+                    .windows(2)
+                    .all(|pair| pair[0] < pair[1])
+                    && decoded
+                        .builtin_lanes
+                        .iter()
+                        .all(|&offset| offset % 8 == 0 && offset < c.builtin_stride),
                 "{name}: builtin lanes {:?} outside stride {}",
                 decoded.builtin_lanes,
                 c.builtin_stride
@@ -457,6 +463,10 @@ fn decoded_prepare_immediates_are_the_prepare_consts() {
     assert!(
         standalone >= 40,
         "only {standalone} standalone prepare functions checked"
+    );
+    assert!(
+        (0..BUILTIN_LANE_COUNT as i32).all(|lane| builtin_seen.contains(&(lane * 8))),
+        "native modules read builtin lanes {builtin_seen:?}"
     );
     assert!(
         lanes_seen.iter().all(|&n| n > 0),
@@ -662,4 +672,30 @@ fn standalone_relocation_needs_u32_sums() {
         ..footprint
     };
     assert!(fixed_too_large.standalone_relocation().is_none());
+}
+
+/// A standalone WebAssembly module of a program with an `input.source`
+/// input and a `request.security` call gives each its own builtin lane after
+/// the six builtin series lanes: the source lane first, then the request
+/// lane, filling the builtin stride. Of the six, only `high` (lane 1) is read.
+#[test]
+fn source_and_security_lanes_follow_the_builtin_lanes() {
+    let source = "//@version=6\nindicator(\"TAIL\")\n\
+        src = input.source(close, \"Source\")\n\
+        hourly = request.security(syminfo.tickerid, \"60\", close)\n\
+        plot(src + hourly - high)\n";
+    let program = compile(source, CompileOptions::default())
+        .program
+        .expect("fixture compiles");
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            signal_plot: None,
+            module_type: StandaloneWasmModuleType::Indicator,
+        },
+    )
+    .expect("fixture emits as a standalone WebAssembly module");
+    let decoded = decode(&wasm);
+    assert_eq!(decoded.builtin_lanes, [8, 48, 56]);
+    assert_eq!(decoded.consts.builtin_stride, 64);
 }
