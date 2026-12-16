@@ -1061,12 +1061,21 @@ fn emit_module(
     let mut code = CodeSection::new();
     let mut data = DataSection::new();
     // The members of the standalone family only some modules call: the
-    // chart timeframe's fill, the calendar function a standalone
-    // projection lowers fixed-timezone calendar calls to, and the
-    // `timestamp` function.
+    // `request.security` lanes' fill and their calendar buckets' fill, the
+    // chart timeframe's fill, the calendar function a standalone projection
+    // lowers fixed-timezone calendar calls to, the `timestamp` function and
+    // the period handle's fill.
     let calls_calendar = standalone_wasm.is_some_and(|spec| spec.projection.calls_calendar());
     let calls_timestamp = standalone_wasm.is_some_and(|spec| spec.projection.calls_timestamp());
     let optional: Vec<u32> = [
+        (
+            standalone_wasm.is_some_and(|spec| !spec.projection.security_specs.is_empty()),
+            runtime::standalone_wasm::FILL_SECURITY_LANES,
+        ),
+        (
+            standalone_wasm.is_some_and(|spec| spec.projection.has_calendar_lane()),
+            runtime::standalone_wasm::FILL_CALENDAR_BUCKETS,
+        ),
         (
             standalone_wasm.is_some_and(|spec| spec.projection.reads_timeframe()),
             runtime::standalone_wasm::FILL_TIMEFRAME,
@@ -3712,7 +3721,11 @@ fn emit_piece_fn(
 /// 5. `prepare(slice_end)`; non-OK statuses map through
 ///    `standalone_wasm_set_status_error` to the documented error classes and a 0 return.
 /// 6. `standalone_wasm_fill_lanes` writes the input table (defaults, then wire
-///    `params`) and the builtin/source lanes from the JSON.
+///    `params`) and the builtin/source lanes from the JSON;
+///    in a module with a calendar `request.security` lane,
+///    `standalone_wasm_fill_calendar_buckets` then dates its bars, and in a
+///    module with any lane `standalone_wasm_fill_security_lanes` resamples
+///    them.
 /// 7. The consumed input is dropped (LIFO dealloc), then `run()`.
 /// 8. Native-heap modules relocate the (now empty) band once more, above
 ///    the post-run heap pointer, so the output cannot land under heap
@@ -3836,16 +3849,28 @@ fn emit_standalone_wasm_evaluate(
         .instruction(&I::Call(prepare_idx));
     status_gate(&mut f, tmp);
 
-    // standalone_wasm_fill_lanes(json', len, slice_end, keytab, keytab_len).
-    f.instruction(&I::LocalGet(jsonp))
-        .instruction(&I::LocalGet(1))
-        .instruction(&I::LocalGet(slice_end))
-        .instruction(&I::I32Const(rt.reserved_hi() as i32))
-        .instruction(&I::I32Const(spec.keytab.len() as i32))
-        .instruction(&blob(standalone_wasm::FILL_LANES))
-        .instruction(&I::If(BlockType::Empty));
-    fail(&mut f);
-    f.instruction(&I::End);
+    // standalone_wasm_fill_lanes(json', len, slice_end, keytab, keytab_len),
+    // then the same call to standalone_wasm_fill_calendar_buckets in a
+    // module with a calendar request lane, and to
+    // standalone_wasm_fill_security_lanes in a module with any lane.
+    let mut fills = vec![standalone_wasm::FILL_LANES];
+    if spec.projection.has_calendar_lane() {
+        fills.push(standalone_wasm::FILL_CALENDAR_BUCKETS);
+    }
+    if !spec.projection.security_specs.is_empty() {
+        fills.push(standalone_wasm::FILL_SECURITY_LANES);
+    }
+    for fill in fills {
+        f.instruction(&I::LocalGet(jsonp))
+            .instruction(&I::LocalGet(1))
+            .instruction(&I::LocalGet(slice_end))
+            .instruction(&I::I32Const(rt.reserved_hi() as i32))
+            .instruction(&I::I32Const(spec.keytab.len() as i32))
+            .instruction(&blob(fill))
+            .instruction(&I::If(BlockType::Empty));
+        fail(&mut f);
+        f.instruction(&I::End);
+    }
 
     // standalone_wasm_fill_timeframe(json', len, slice_end, first_cell), in a
     // module whose program reads the chart timeframe: the request must name

@@ -1731,7 +1731,94 @@ fn fill_pass(
         }
     }
 
-    // Same-symbol `request.security` lanes, resampled from the bars above.
+    Ok(())
+}
+
+/// The request bytes a lane fill reads its fields from: a binary packet's
+/// JSON metadata, or the JSON request itself. Returns `None` with the error
+/// slot set.
+///
+/// # Safety
+///
+/// As for [`standalone_wasm_fill_lanes`]'s `json_ptr` and `json_len`.
+unsafe fn request_text<'a>(json_ptr: *const u8, json_len: usize) -> Option<&'a [u8]> {
+    if linear_memory_range(json_ptr, json_len).is_none() {
+        set_err(&[b"lane input range is outside linear memory"]);
+        return None;
+    }
+    // SAFETY: `linear_memory_range` checked the slice invariants; the caller
+    // keeps the relocated input live for the call.
+    let text = unsafe { core::slice::from_raw_parts(json_ptr, json_len) };
+    if is_binary_input(text) {
+        binary_input(text).ok().map(|input| input.metadata)
+    } else {
+        Some(text)
+    }
+}
+
+/// The key table a lane fill walks. Returns `None` with the error slot set.
+///
+/// # Safety
+///
+/// As for [`standalone_wasm_fill_lanes`]'s `keytab_ptr` and `keytab_len`.
+unsafe fn key_table<'a>(keytab_ptr: *const u8, keytab_len: usize) -> Option<&'a [u8]> {
+    if linear_memory_range(keytab_ptr, keytab_len).is_none() {
+        set_err(&[b"lane input range is outside linear memory"]);
+        return None;
+    }
+    // SAFETY: `linear_memory_range` checked the table slice invariants; the
+    // compiler-emitted table remains initialized and immutable during the call.
+    Some(unsafe { core::slice::from_raw_parts(keytab_ptr, keytab_len) })
+}
+
+/// Fill every same-symbol `request.security` lane from the bars
+/// [`standalone_wasm_fill_lanes`] wrote, over the same request and key
+/// table. Returns 0, or −1 with the error slot set.
+///
+/// The emitted entry point calls it after [`standalone_wasm_fill_lanes`]
+/// (and, in a module with a calendar lane,
+/// [`standalone_wasm_fill_calendar_buckets`]), and only in a module with a
+/// lane, so that a module without one links no resampler.
+///
+/// # Safety
+///
+/// As for [`standalone_wasm_fill_lanes`], whose call over the same request
+/// and key table must have returned 0.
+#[no_mangle]
+pub unsafe extern "C" fn standalone_wasm_fill_security_lanes(
+    json_ptr: *const u8,
+    json_len: usize,
+    slice_end: u32,
+    keytab_ptr: *const u8,
+    keytab_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds this function's contract.
+    let tables = unsafe {
+        (
+            request_text(json_ptr, json_len),
+            key_table(keytab_ptr, keytab_len),
+        )
+    };
+    let (Some(text), Some(tab)) = tables else {
+        return -1;
+    };
+    match fill_security_pass(text, slice_end, tab) {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+/// What a calendar lane's status cell holds once
+/// [`standalone_wasm_fill_calendar_buckets`] has written its buckets: never
+/// a charge, which is not negative, nor a negated status code.
+const CALENDAR_BUCKETS_WRITTEN: i64 = i64::MIN;
+
+fn fill_security_pass(text: &[u8], slice_end: u32, tab: &[u8]) -> Result<(), ()> {
+    let bars = load_u32(OFF_BARS);
+    let builtin_base = load_u32(OFF_BUILTIN_BASE);
+    let lane_addr = |lane: u32, bar: u32| builtin_base + lane * 8 * bars + bar * 8;
+    let fill = slice_end.min(bars);
+    // Same-symbol `request.security` lanes, resampled from the bars.
     // The interpreter resolves a request when its instruction first runs:
     // an unservable timeframe or length is an error only if the request
     // executes, and the resample is charged to the budget at that point.
@@ -1750,16 +1837,127 @@ fn fill_pass(
             None => *exchange.insert(request_exchange(text)?),
         };
         let cell = u32::from(u16::from_le_bytes([entry.cell[6], entry.cell[7]]));
-        let outcome = match fill_security_lane(&entry, fill, &lane_addr, exchange) {
+        // A calendar lane's cell: its written buckets' marker, or the status
+        // the calendar fill refused it with.
+        let prior = load_i64(scratch_base + cell * 8);
+        let written = prior == CALENDAR_BUCKETS_WRITTEN;
+        let outcome = match fill_security_lane(&entry, fill, &lane_addr, exchange, written) {
             Ok(charge) => charge,
             Err(SecurityError::Status(code)) => -i64::from(code),
-            Err(SecurityError::Malformed) => {
+            Err(SecurityError::Calendar) if prior < 0 && !written => prior,
+            Err(SecurityError::Malformed | SecurityError::Calendar) => {
                 set_err(&[b"malformed key table"]);
                 return Err(());
             }
             Err(SecurityError::Request) => return Err(()),
         };
         store_i64(scratch_base + cell * 8, outcome);
+    }
+    Ok(())
+}
+
+/// Write the bucket of every bar of each calendar week and month
+/// `request.security` lane into the lane's output, for
+/// [`standalone_wasm_fill_security_lanes`] to resample by, or the status a
+/// site reading it stops with. Returns 0, or −1 with the error slot set.
+///
+/// The emitted entry point calls it between [`standalone_wasm_fill_lanes`]
+/// and [`standalone_wasm_fill_security_lanes`], and only in a module with a
+/// calendar lane, so that a module without one links none of the calendar
+/// bucketing.
+///
+/// # Safety
+///
+/// As for [`standalone_wasm_fill_security_lanes`].
+#[no_mangle]
+pub unsafe extern "C" fn standalone_wasm_fill_calendar_buckets(
+    json_ptr: *const u8,
+    json_len: usize,
+    slice_end: u32,
+    keytab_ptr: *const u8,
+    keytab_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds this function's contract.
+    let tables = unsafe {
+        (
+            request_text(json_ptr, json_len),
+            key_table(keytab_ptr, keytab_len),
+        )
+    };
+    let (Some(text), Some(tab)) = tables else {
+        return -1;
+    };
+    match fill_calendar_pass(text, slice_end, tab) {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+fn fill_calendar_pass(text: &[u8], slice_end: u32, tab: &[u8]) -> Result<(), ()> {
+    let bars = load_u32(OFF_BARS);
+    let builtin_base = load_u32(OFF_BUILTIN_BASE);
+    let lane_addr = |lane: u32, bar: u32| builtin_base + lane * 8 * bars + bar * 8;
+    let fill = slice_end.min(bars);
+    let scratch_base = load_u32(OFF_SCRATCH_BASE);
+    let malformed = || set_err(&[b"malformed key table"]);
+    let mut exchange = None;
+    let mut pos = 0usize;
+    while let Some(entry) = key_entry(tab, &mut pos)? {
+        if entry.kind != kind::SEC {
+            continue;
+        }
+        let header = security_header(entry.key).map_err(|_| malformed())?;
+        let calendar = match security_period(&entry, header.options) {
+            Ok(Period::Calendar(calendar)) => calendar,
+            // `standalone_wasm_fill_security_lanes` fills or refuses it.
+            Ok(_) | Err(SecurityError::Status(_)) => continue,
+            Err(_) => {
+                malformed();
+                return Err(());
+            }
+        };
+        let exchange = match exchange {
+            Some(exchange) => exchange,
+            None => *exchange.insert(request_exchange(text)?),
+        };
+        let cell = u32::from(u16::from_le_bytes([entry.cell[6], entry.cell[7]]));
+        let out = BUILTIN_LANE_COUNT
+            .checked_add(entry.index)
+            .ok_or_else(malformed)?;
+        let outcome = match calendar_buckets(calendar, exchange, fill, &lane_addr, out) {
+            Ok(()) => CALENDAR_BUCKETS_WRITTEN,
+            Err(SecurityError::Status(code)) => -i64::from(code),
+            Err(SecurityError::Request) => return Err(()),
+            Err(SecurityError::Malformed | SecurityError::Calendar) => {
+                malformed();
+                return Err(());
+            }
+        };
+        store_i64(scratch_base + cell * 8, outcome);
+    }
+    Ok(())
+}
+
+/// Write the calendar bucket of each of the first `bars` bars into lane
+/// `out`, or stop as the interpreter does.
+fn calendar_buckets(
+    calendar: Calendar,
+    exchange: Exchange,
+    bars: u32,
+    lane_addr: &impl Fn(u32, u32) -> u32,
+    out: u32,
+) -> Result<(), SecurityError> {
+    // The interpreter refuses such market data whatever runs, so this comes
+    // before any refusal a site would only report if it ran.
+    check_nominal_closes(exchange.chart.seconds, bars, lane_addr)?;
+    let offset = exchange.calendar_grouping(calendar)?;
+    let chart_seconds = exchange.chart.seconds;
+    for bar in 0..bars {
+        let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
+        store_i64(
+            lane_addr(out, bar),
+            calendar_bucket_id(open, chart_seconds, offset, calendar),
+        );
     }
     Ok(())
 }
@@ -2056,6 +2254,8 @@ enum SecurityError {
     /// The interpreter refuses the request itself, whatever runs; the error
     /// is set.
     Request,
+    /// A calendar lane whose buckets were not written.
+    Calendar,
 }
 
 /// `request.security` source codes (key-table kind 4, cell byte 0). Mirrors
@@ -2761,11 +2961,16 @@ fn expr_window(
 /// bar with lookahead off, its first with lookahead on.
 ///
 /// Returns the budget units the lane's first read charges.
+///
+/// A calendar lane is resampled by the buckets
+/// [`standalone_wasm_fill_calendar_buckets`] wrote into its output lane,
+/// when `written`; otherwise it is [`SecurityError::Calendar`].
 fn fill_security_lane(
     entry: &KeyEntry<'_>,
     bars: u32,
     lane_addr: &impl Fn(u32, u32) -> u32,
     exchange: Exchange,
+    written: bool,
 ) -> Result<i64, SecurityError> {
     let source = entry.cell[0];
     let flags = entry.cell[1];
@@ -2806,18 +3011,16 @@ fn fill_security_lane(
     //
     // Fixed buckets follow the exchange's clock: bar opens shifted by its
     // fixed offset, for a session whose bucket starts are settled. Calendar
-    // buckets date each bar on that clock by its nominal close.
+    // buckets date each bar on that clock by its nominal close
+    // (`calendar_buckets`).
     let rule = match period {
         Period::Own => Rule::Own,
         Period::Fixed(seconds) => Rule::Clock {
             shift_ms: exchange.grouping(seconds)?.saturating_mul(1000),
             step_ms: seconds.saturating_mul(1000),
         },
-        Period::Calendar(calendar) => {
-            let offset = exchange.calendar_grouping(calendar)?;
-            check_nominal_closes(exchange.chart.seconds, bars, lane_addr)?;
-            Rule::Calendar { offset, calendar }
-        }
+        Period::Calendar(_) if written => Rule::Written,
+        Period::Calendar(_) => return Err(SecurityError::Calendar),
     };
     let out = BUILTIN_LANE_COUNT
         .checked_add(entry.index)
@@ -2834,7 +3037,6 @@ fn fill_security_lane(
     let gaps_on = flags & SECURITY_GAPS_ON != 0;
     let lookahead_on = flags & SECURITY_LOOKAHEAD_ON != 0;
     let first = if bars > 0 { time_at(0) } else { 0 };
-    let chart_seconds = exchange.chart.seconds;
     let bucket_of = |bar: u32| match rule {
         Rule::Own => i64::from(bar),
         Rule::Clock { shift_ms, step_ms } => clock_bucket_id(
@@ -2842,9 +3044,9 @@ fn fill_security_lane(
             first.saturating_add(shift_ms),
             step_ms,
         ),
-        Rule::Calendar { offset, calendar } => {
-            calendar_bucket_id(time_at(bar), chart_seconds, offset, calendar)
-        }
+        // Every read of a bar's bucket precedes the store of its value
+        // below, which overwrites it.
+        Rule::Written => load_i64(lane_addr(lanes.out, bar)),
     };
 
     // The TA engine of a compound expression: its declarations, its states
@@ -2960,8 +3162,8 @@ enum Rule {
     Own,
     /// Fixed-width buckets on the exchange's clock.
     Clock { shift_ms: i64, step_ms: i64 },
-    /// Calendar buckets on a clock `offset` seconds east of UTC.
-    Calendar { offset: i64, calendar: Calendar },
+    /// The buckets [`calendar_buckets`] wrote into the output lane.
+    Written,
 }
 
 /// Refuse the request, as the interpreter refuses its market data before

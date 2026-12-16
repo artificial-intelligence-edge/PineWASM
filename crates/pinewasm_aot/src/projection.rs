@@ -1455,6 +1455,26 @@ impl StandaloneWasmProjection {
         }
     }
 
+    /// Whether a `request.security` lane can group by calendar weeks or
+    /// months, a fixed one or an option of its input: the module's entry
+    /// point then calls the runtime's `standalone_wasm_fill_calendar_buckets`
+    /// before `standalone_wasm_fill_security_lanes`, which resamples such a
+    /// lane only by the buckets it wrote.
+    pub fn has_calendar_lane(&self) -> bool {
+        self.security_specs
+            .iter()
+            .any(|spec| match &spec.timeframe {
+                SecurityTimeframe::Fixed(_) => false,
+                SecurityTimeframe::Calendar(_) => true,
+                SecurityTimeframe::Input { options, .. } => options.iter().any(|&word| {
+                    matches!(
+                        ServableTimeframe::from_option_word(word),
+                        ServableTimeframe::Calendar(_)
+                    )
+                }),
+            })
+    }
+
     /// Whether a served site is a [`ChartSite::PeriodHandle`]: the module's
     /// entry point then calls the runtime's `standalone_wasm_fill_period`.
     pub fn reads_period(&self) -> bool {

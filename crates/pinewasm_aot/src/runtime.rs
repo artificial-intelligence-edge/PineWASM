@@ -140,10 +140,23 @@ pub(crate) mod standalone_wasm {
     /// The handle a `timeframe.period` compared with known strings loads
     /// (`runtime/src/period.rs`).
     pub const FILL_PERIOD: u32 = 13;
-    pub const COUNT: u32 = 14;
+    /// The same-symbol `request.security` lanes, resampled from the bars
+    /// [`FILL_LANES`] wrote (`runtime/src/standalone_wasm.rs`).
+    pub const FILL_SECURITY_LANES: u32 = 14;
+    /// The bucket of every bar of each calendar week and month lane, which
+    /// [`FILL_SECURITY_LANES`] resamples by.
+    pub const FILL_CALENDAR_BUCKETS: u32 = 15;
+    pub const COUNT: u32 = 16;
     /// Members a module keeps only when it calls them; the rest of the
     /// family is kept in every standalone WebAssembly module.
-    pub const OPTIONAL: [u32; 4] = [FILL_TIMEFRAME, CALENDAR, TIMESTAMP, FILL_PERIOD];
+    pub const OPTIONAL: [u32; 6] = [
+        FILL_TIMEFRAME,
+        CALENDAR,
+        TIMESTAMP,
+        FILL_PERIOD,
+        FILL_SECURITY_LANES,
+        FILL_CALENDAR_BUCKETS,
+    ];
 }
 
 /// Ids of the blob's `ta` export family: the stateful engine that replaced
@@ -273,6 +286,8 @@ const STANDALONE_WASM_EXPORT_NAMES: [&str; standalone_wasm::COUNT as usize] = [
     "standalone_wasm_calendar",
     "standalone_wasm_timestamp",
     "standalone_wasm_fill_period",
+    "standalone_wasm_fill_security_lanes",
+    "standalone_wasm_fill_calendar_buckets",
 ];
 
 /// Which build of the runtime crate a blob is, and so which export
@@ -1302,6 +1317,50 @@ mod tests {
         ));
         assert!(!reserved_block_fits(&[(u32::MAX, 2)], u32::MAX));
         assert!(!reserved_block_fits(&[], u32::MAX - 3));
+    }
+
+    #[test]
+    fn a_module_links_the_resampler_and_calendar_bucketing_only_when_it_uses_them() {
+        use standalone_wasm::{FILL_CALENDAR_BUCKETS, FILL_SECURITY_LANES};
+        let none = [false; pinewasm_num::id::COUNT as usize];
+        for (rt, broker) in [(runtime_standalone_wasm(), false), (runtime_broker(), true)] {
+            let entry = rt.standalone_wasm_entry.unwrap();
+            let kept = |optional: &[u32]| rt.reachable(&none, true, optional, false, broker);
+            let size = |kept: &[bool]| -> usize {
+                kept.iter()
+                    .zip(&rt.bodies)
+                    .filter(|(kept, _)| **kept)
+                    .map(|(_, body)| body.as_bytes().len())
+                    .sum()
+            };
+            let plain = kept(&[]);
+            let fixed = kept(&[FILL_SECURITY_LANES]);
+            let calendar = kept(&[FILL_SECURITY_LANES, FILL_CALENDAR_BUCKETS]);
+            let (lanes, buckets) = (
+                entry[FILL_SECURITY_LANES as usize] as usize,
+                entry[FILL_CALENDAR_BUCKETS as usize] as usize,
+            );
+            assert!(!plain[lanes] && !plain[buckets]);
+            assert!(fixed[lanes] && !fixed[buckets]);
+            assert!(calendar[lanes] && calendar[buckets]);
+            // Each only adds to what the module links without it.
+            let within = |small: &[bool], large: &[bool]| {
+                small
+                    .iter()
+                    .zip(large)
+                    .all(|(small, large)| !small || *large)
+            };
+            assert!(within(&plain, &fixed) && within(&fixed, &calendar));
+            // The resampler and the calendar bucketing are real code a
+            // module without the feature leaves out.
+            assert!(
+                size(&plain) + 4096 < size(&fixed) && size(&fixed) + 1024 < size(&calendar),
+                "no request {} bytes, fixed requests {} bytes, calendar requests {} bytes",
+                size(&plain),
+                size(&fixed),
+                size(&calendar),
+            );
+        }
     }
 
     #[test]

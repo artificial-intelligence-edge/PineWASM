@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `88a687a3e9dba911c38435dfb4def8c7dcc49e58fa15fb2131ee382ba08c3fb9` |
-| `pinewasm_aot_runtime_broker.wasm` | `7a3f176249e9fee69dd372ea57db1e4ebc7d5e2d78f26afca996076985d02f87` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `371e7133fd79b958f96816f16616859603bee7449fd7e0219b19562896caa523` |
+| `pinewasm_aot_runtime_broker.wasm` | `c025c795ec756491a4a53afa6dc82cfdfa70854475624d446e52692503ffc0b5` |
 | `pinewasm_aot_runtime_ta.wasm` | `42ae1d03f24a4396657ad820c14b6ca50739d4fc92dd352f212abfe78ee74ad9` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -828,13 +828,26 @@ both routes.
 The literal or option must be an optional count without a sign or a leading
 zero, then `W` or `M` in either case, with surrounding spaces allowed: at most
 5228 weeks or 1220 months, the counts whose nominal length stays within the
-interpreter's hundred-year ceiling. The interpreter also reads `"+2W"`,
-`"02W"` and `"0W"` (as one week); the module refuses those rather than read
-them differently: a literal at build, an option with status 13 when it is
-selected. A month literal is read from the count the front end passes, so any
+interpreter's hundred-year ceiling. The interpreter also reads `"+2W"` and
+`"02W"` as two weeks and `"0W"` as one week; the module refuses those rather
+than risk reading them differently: a literal at build, an option with status
+13 when it is selected. A month literal is read from the count the front end passes, so any
 spelling of it is served when its nominal length is that many 30-day months.
 
-Each calendar lane decides, in this order, mirroring the interpreter's
+A module links the resampler only when it has a `request.security` lane,
+and this calendar bucketing only when a lane has a calendar literal or
+option: its entry point then calls `standalone_wasm_fill_calendar_buckets`,
+which writes each bar's bucket, before `standalone_wasm_fill_security_lanes`
+resamples by it.
+
+Before any refusal below, a calendar lane checks the bars as the
+interpreter's market-data validation does: when the chart timeframe has no
+millisecond length, or a bar's open plus that length leaves the `i64` range,
+the evaluation fails with the interpreter's `timeframe close time exceeds the
+i64 timestamp range` error, whether or not a site reading the lane runs. The
+interpreter refuses such a request before any script runs.
+
+Each calendar lane then decides, in this order, mirroring the interpreter's
 `bucket_refusal_with`:
 
 - on a monthly chart (`1M`, `3M`, ...): status 18, `Indicator failure:

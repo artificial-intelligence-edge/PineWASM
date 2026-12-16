@@ -1186,3 +1186,29 @@ fn a_period_comparison_guards_a_calendar_request_chosen_from_options() {
         );
     }
 }
+
+#[test]
+fn a_chart_with_no_millisecond_length_fails_a_calendar_module_as_the_interpreter_does() {
+    // The interpreter refuses market data whose nominal bar closes leave
+    // `i64` before any script runs. A calendar lane reads those closes, so
+    // the module refuses too, whether or not a site reading the lane runs,
+    // and before a refusal such a site would only report if it ran (here a
+    // calendar shorter than the chart, or a monthly chart).
+    const OUT_OF_RANGE: &str = "timeframe close time exceeds the i64 timestamp range";
+    let bars = walk(40, JAN_2024, DAY);
+    for tf in ["W", "M", "3M"] {
+        for guard in ["bar_index < 0", "bar_index >= 0"] {
+            let source = format!(
+                "strategy(\"p\")\nplot({guard} ? request.security(syminfo.tickerid, \"{tf}\", close) : 1)\n"
+            );
+            let wasm = build(&source).expect("standalone");
+            for chart in ["100000000000000W", "100000000000000M"] {
+                let what = format!("{tf} {guard} on {chart}");
+                let expected = interpreter_error(&source, &bars, chart, UTC, &[]);
+                assert!(expected.contains(OUT_OF_RANGE), "{what}: {expected}");
+                let actual = module_error(&wasm, &bars, chart, UTC, "");
+                assert!(actual.starts_with(OUT_OF_RANGE), "{what}: {actual}");
+            }
+        }
+    }
+}
