@@ -6708,8 +6708,7 @@ impl Vm {
         }
         // OHLCV, the derived averages, `bar_index`, `time`, `last_bar_*`,
         // `barstate.isfirst` and `bid`/`ask`: the pure feed kernel, called
-        // with a constant series per arm so that its own dispatch folds away
-        // (this table is `vm_ops::feed_series_of`; the tests check both).
+        // with a constant series per arm so that its own dispatch folds away.
         match source {
             BuiltinSeries::Open => return self.read_feed(vm_ops::FeedSeries::Open, offset),
             BuiltinSeries::High => return self.read_feed(vm_ops::FeedSeries::High, offset),

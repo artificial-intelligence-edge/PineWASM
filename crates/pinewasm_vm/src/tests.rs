@@ -1594,8 +1594,10 @@ fn non_finite_market_data_reads_as_na() {
 
 #[test]
 fn logic_follows_kleene_semantics() {
-    // On bar 0, `close > close[1]` is na; `na or true` = true,
-    // `na and true` = na (treated as false by the condition).
+    // On bar 0 `close[1]` is na, and a comparison with na is false (not
+    // na), so `up` is false: `false or true` = true and `false and true` =
+    // false. The na-operand rows of the Kleene tables are checked on the
+    // kernels in `kernel_edges::vm_ops_contracts`.
     let source = "indicator(\"K\")\nup = close > close[1]\nplot(up or true ? 1 : na)\nplot(up and true ? 2 : na)\n";
     let program = compile(source);
     let outcome = run(
@@ -3296,8 +3298,9 @@ fn ternary_selects_by_condition() {
 
 #[test]
 fn ternary_na_condition_selects_the_else_branch() {
-    // On bar 0 `close > close[1]` is na: an na condition is false, so the
-    // else value is selected (assumed rule, consistent with `if`).
+    // On bar 0 `close[1]` is na, and a comparison with na is false, so the
+    // else value is selected. The kernel's na-condition case is checked in
+    // `kernel_edges::vm_ops_contracts`.
     let program = compile("indicator(\"T\")\nup = close > close[1]\nplot(up ? 1.0 : 2.0)\n");
     let outcome = run(
         &program,
@@ -25992,7 +25995,7 @@ fn order_operand_underflow_consumes_the_same_partial_stack() {
 }
 
 // ===========================================================================
-// Snapshot/restore rollback: differential checks against the alternate snapshot kernels.
+// Snapshot/restore rollback: realtime ticks restore the bar-open state.
 // ===========================================================================
 
 #[test]

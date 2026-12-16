@@ -1239,10 +1239,8 @@ pub(crate) fn external_sample_value(values: &[Option<f64>], bar: usize) -> Value
     }
 }
 
-/// Differential tests: every kernel against a verbatim copy of the
-/// `exec_instr`/`host_exec` arm body it was extracted from, over special and
-/// random operands (`na`, NaN, ±inf, ±0, subnormals, `i64::MIN`/`MAX`, mixed
-/// int/float, and every other variant).
+/// Absolute checks of the comparison tolerance and of per-slot dynamic
+/// reads; the other kernels' edge cases are in `tests::kernel_edges`.
 #[cfg(test)]
 mod tests {
     use super::{cmp_eq, cmp_values, user_slot_dynamic, CmpOp};

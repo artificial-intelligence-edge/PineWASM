@@ -8,3 +8,4 @@ mod heap_ops;
 mod resample;
 mod runs;
 mod scalar_ops;
+mod vm_ops_contracts;
