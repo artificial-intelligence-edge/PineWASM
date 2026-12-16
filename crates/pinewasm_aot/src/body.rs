@@ -15,6 +15,8 @@ mod chart_time;
 mod ema;
 mod extremum;
 mod plan;
+#[cfg(test)]
+mod plan_nesting_tests;
 mod pure;
 mod sma;
 pub(crate) mod split;

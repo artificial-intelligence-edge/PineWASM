@@ -247,8 +247,110 @@ fn lane_offsets(count: u64, width: i32) -> Vec<i32> {
         .collect()
 }
 
+/// The lane floor `emit_module` lays out: zero without a linked runtime;
+/// with one, the runtime's reserved block and then, each aligned to eight
+/// bytes, the standalone key table (`keytab_len`, for a standalone
+/// WebAssembly module), the ta declaration table and the broker
+/// configuration. It is computed from the layout, never read back from the
+/// decoded module.
+fn expected_lane_floor(program: &CsilProgram, layout: &Layout, keytab_len: Option<usize>) -> u32 {
+    let Some(rt) = linked_runtime(layout, keytab_len.is_some()) else {
+        return 0;
+    };
+    let align8 = |n: usize| u32::try_from((n + 7) & !7).expect("small table");
+    let ta_decls: usize = layout
+        .ta_decls
+        .iter()
+        .map(|decl| decl.to_le_bytes().len())
+        .sum();
+    let broker = if layout.links_broker {
+        broker_config_bytes(program).len()
+    } else {
+        0
+    };
+    rt.reserved_hi() + align8(keytab_len.unwrap_or(0)) + align8(ta_decls) + align8(broker)
+}
+
+/// Whether `bars` bars fit the declared memory: the exact layout's heap end
+/// and, for a standalone module, the relocation target
+/// `fixed + per_bar * bars`.
+fn admits(
+    footprint: LayoutFootprint,
+    relocation: Option<StandaloneRelocationBound>,
+    bars: u64,
+) -> bool {
+    let limit = (MEMORY_MAX_PAGES * 65_536).min((1u64 << 32) - 65_536);
+    footprint.heap_end(bars).is_some_and(|end| end <= limit)
+        && relocation
+            .is_none_or(|bound| u64::from(bound.fixed) + u64::from(bound.per_bar) * bars <= limit)
+}
+
+/// What `emit_prepare` should splice for a module of `program` with
+/// `layout`, recomputed from the plan through the footprint and
+/// [`prepare_consts`]. `projection` is the standalone projection of a
+/// standalone WebAssembly module, whose bar cap also bounds the relocation
+/// target. Returns the footprint and the relocation bound with it, and
+/// checks that the bar cap is the largest count [`admits`] accepts.
+fn expected_decoded(
+    program: &CsilProgram,
+    layout: &Layout,
+    slots: &SlotLayout,
+    lane_floor: u32,
+    projection: Option<&crate::projection::StandaloneWasmProjection>,
+) -> (Decoded, LayoutFootprint, Option<StandaloneRelocationBound>) {
+    let counts = FootprintCounts {
+        inputs: program.inputs.len() as u64,
+        lane_floor,
+        source_inputs: layout.source_inputs.len() as u64 + u64::from(layout.security_lanes),
+        color_lanes: total_color_lanes(layout),
+        plot_count: layout.plot_count,
+        alert_sites: layout.alert_sites,
+        slot_bytes: slots.bytes,
+        slot_count: layout.slot_count,
+        scratch_cells: layout.scratch_cells,
+        ta_bytes: ta_region_bytes(layout),
+    };
+    let footprint = footprint_of_counts(counts).expect("an emitted layout has a footprint");
+    let consts = prepare_consts(footprint).expect("an emitted layout has immediates");
+    let relocation = projection.map(|_| {
+        footprint
+            .standalone_relocation()
+            .expect("an emitted standalone layout has a relocation bound")
+    });
+    let max_bars = footprint
+        .max_bars(relocation)
+        .expect("an emitted layout admits bars");
+    assert!(
+        admits(footprint, relocation, u64::from(max_bars))
+            && (max_bars == u32::MAX || !admits(footprint, relocation, u64::from(max_bars) + 1)),
+        "{max_bars} is not the largest admitted bar count"
+    );
+
+    // Builtin lanes: one per builtin series the program reads, in lane
+    // order, then the `input.source` and `request.security` lanes. Which
+    // lanes and slots get an address global is the emitter's own plan.
+    let globals = Globals::plan(program, layout, 0, false, projection);
+    let tail = layout.source_inputs.len() as u64 + u64::from(layout.security_lanes);
+    let builtin_lanes = (0..u64::from(BUILTIN_LANE_COUNT))
+        .filter(|&lane| globals.builtin[lane as usize].is_some())
+        .chain((0..tail).map(|j| u64::from(BUILTIN_LANE_COUNT) + j))
+        .map(|lane| i32::try_from(lane * 8).expect("small lane"))
+        .collect();
+    let slot_offsets = (0..globals.slot.len())
+        .map(|slot| i32::try_from(slots.offsets[slot]).expect("small offset"))
+        .collect();
+    let expected = Decoded {
+        consts,
+        max_bars,
+        builtin_lanes,
+        slot_offsets,
+        plot_lanes: lane_offsets(u64::from(layout.plot_count), 8),
+        color_lanes: lane_offsets(total_color_lanes(layout).expect("color lanes"), 4),
+    };
+    (expected, footprint, relocation)
+}
+
 /// What `emit_prepare` should splice for `program`'s native chart module,
-/// recomputed from its plan through the footprint and [`prepare_consts`],
 /// and the module the production path emits for it. `None` when native
 /// planning refuses the program; a planned program that then fails to emit
 /// panics, so a splice that breaks emission cannot drop a program from the
@@ -268,55 +370,48 @@ fn expected_and_emitted(program: &CsilProgram) -> Option<(Decoded, Vec<u8>, Layo
     .unwrap_or_else(|error| panic!("a native plan emits: {error}"));
     let layout = &plan.layout;
     let slots = SlotLayout::plan(compiled, layout, SlotLanes::All).expect("slot plan");
-    let decoded = decode(&wasm);
-    // The lane floor is zero without a linked runtime; above one it is the
-    // runtime's reserved block plus the static tables, which only the
-    // emitter lays out, so it is read back as the decoded base.
-    let lane_floor = if linked_runtime(layout, false).is_some() {
-        u32::try_from(decoded.consts.builtin_base).expect("nonnegative base")
-    } else {
-        0
-    };
-    let counts = FootprintCounts {
-        inputs: compiled.inputs.len() as u64,
-        lane_floor,
-        source_inputs: layout.source_inputs.len() as u64 + u64::from(layout.security_lanes),
-        color_lanes: total_color_lanes(layout),
-        plot_count: layout.plot_count,
-        alert_sites: layout.alert_sites,
-        slot_bytes: slots.bytes,
-        slot_count: layout.slot_count,
-        scratch_cells: layout.scratch_cells,
-        ta_bytes: ta_region_bytes(layout),
-    };
-    let footprint = footprint_of_counts(counts).expect("an emitted layout has a footprint");
-    let consts = prepare_consts(footprint).expect("an emitted layout has immediates");
-    let max_bars = footprint
-        .max_bars(None)
-        .expect("an emitted layout admits bars");
-
-    // Builtin lanes: one per builtin series the program reads, in lane
-    // order, then the `input.source` and `request.security` lanes. Which
-    // lanes and slots get an address global is the emitter's own plan.
-    let globals = Globals::plan(compiled, layout, 0, false, None);
-    let tail = layout.source_inputs.len() as u64 + u64::from(layout.security_lanes);
-    let builtin_lanes = (0..u64::from(BUILTIN_LANE_COUNT))
-        .filter(|&lane| globals.builtin[lane as usize].is_some())
-        .chain((0..tail).map(|j| u64::from(BUILTIN_LANE_COUNT) + j))
-        .map(|lane| i32::try_from(lane * 8).expect("small lane"))
-        .collect();
-    let slot_offsets = (0..globals.slot.len())
-        .map(|slot| i32::try_from(slots.offsets[slot]).expect("small offset"))
-        .collect();
-    let expected = Decoded {
-        consts,
-        max_bars,
-        builtin_lanes,
-        slot_offsets,
-        plot_lanes: lane_offsets(u64::from(layout.plot_count), 8),
-        color_lanes: lane_offsets(total_color_lanes(layout).expect("color lanes"), 4),
-    };
+    let lane_floor = expected_lane_floor(compiled, layout, None);
+    let (expected, _, _) = expected_decoded(compiled, layout, &slots, lane_floor, None);
     Some((expected, wasm, plan.layout))
+}
+
+/// What `emit_prepare` should splice for `program`'s standalone WebAssembly
+/// module, the module emitted from the same preflight, and whether the
+/// relocation target lowers the bar cap below the exact layout's. The
+/// attempts and the preflight are the production ones, so the program
+/// (sliced, carried or whole) and its layout are the ones the compile
+/// emits. `None` when every attempt is refused.
+fn standalone_expected_and_emitted(
+    program: &CsilProgram,
+    opts: &StandaloneWasmOptions,
+) -> Option<(Decoded, Vec<u8>, bool)> {
+    let config = crate::StandaloneWasmBuildConfig::default();
+    crate::standalone_wasm_attempts(program, opts, &config, |candidate| {
+        let mut preflight = crate::standalone_wasm_preflight(&candidate, opts, &config)?;
+        // As the emission does: a standalone module always links the
+        // runtime.
+        preflight.layout.links_runtime = true;
+        let compiled = &preflight.program;
+        let layout = &preflight.layout;
+        let keytab = crate::schema::standalone_wasm_key_table(compiled, &preflight.projection)?;
+        let slots = SlotLayout::plan(compiled, layout, SlotLanes::Standalone)?;
+        let lane_floor = expected_lane_floor(compiled, layout, Some(keytab.len()));
+        let (expected, footprint, relocation) = expected_decoded(
+            compiled,
+            layout,
+            &slots,
+            lane_floor,
+            Some(&preflight.projection),
+        );
+        let exact_cap = footprint
+            .max_bars(None)
+            .expect("the exact layout admits bars");
+        let relocation_binds = expected.max_bars < exact_cap;
+        assert!(relocation.is_some() && expected.max_bars <= exact_cap);
+        let (wasm, _) = crate::emit_standalone_wasm_preflighted(preflight, &config)?;
+        Ok((expected, wasm, relocation_binds))
+    })
+    .ok()
 }
 
 fn collect_pine_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -371,16 +466,19 @@ fn corpus_programs() -> Vec<(String, CsilProgram)> {
         .collect()
 }
 
-/// Every natively emitted chart `prepare` carries exactly its
-/// `PrepareConsts`, bar cap, slot offsets and lane offsets, decoded from the
-/// module `compile_program_to_wasm` returns; and every standalone
-/// WebAssembly `prepare` splices one immediate per template site and
-/// contiguous plot and color lanes that fill their strides.
+/// Every natively emitted chart `prepare` and every standalone WebAssembly
+/// `prepare` carries exactly its `PrepareConsts`, bar cap, slot offsets and
+/// lane offsets, decoded from the module the public entry
+/// (`compile_program_to_wasm`, `compile_standalone_wasm_program`) returns.
+/// The standalone bar cap also bounds the relocation target, and above a
+/// linked runtime the lane floor is the one the layout gives.
 #[test]
 fn decoded_prepare_immediates_are_the_prepare_consts() {
     let mut native = 0usize;
     let mut lanes_seen = [0usize; 3];
     let mut standalone = 0usize;
+    let mut relocation_bound = 0usize;
+    let mut linked_native = 0usize;
     let mut builtin_seen = std::collections::BTreeSet::new();
     for (name, program) in corpus_programs() {
         let emitted = expected_and_emitted(&program);
@@ -403,6 +501,7 @@ fn decoded_prepare_immediates_are_the_prepare_consts() {
             let decoded = decode(&wasm);
             assert_eq!(decoded, expected, "{name}");
             native += 1;
+            linked_native += usize::from(linked_runtime(&layout, false).is_some());
             builtin_seen.extend(decoded.builtin_lanes.iter().copied());
             for (seen, lanes) in lanes_seen.iter_mut().zip([
                 &decoded.builtin_lanes,
@@ -416,44 +515,26 @@ fn decoded_prepare_immediates_are_the_prepare_consts() {
             StandaloneWasmModuleType::Strategy,
             StandaloneWasmModuleType::Indicator,
         ] {
-            let Ok(wasm) = compile_standalone_wasm_program(
-                &program,
-                &StandaloneWasmOptions {
-                    signal_plot: None,
-                    module_type,
-                },
-            ) else {
+            let opts = StandaloneWasmOptions {
+                signal_plot: None,
+                module_type,
+            };
+            let Ok(wasm) = compile_standalone_wasm_program(&program, &opts) else {
                 continue;
             };
+            let (expected, emitted, relocation_binds) =
+                standalone_expected_and_emitted(&program, &opts)
+                    .unwrap_or_else(|| panic!("{name}: a compiled module has a preflight"));
+            assert_eq!(
+                emitted, wasm,
+                "{name}: the public entry emits the same module"
+            );
             let decoded = decode(&wasm);
+            assert_eq!(decoded, expected, "{name}");
             let c = decoded.consts;
             assert_eq!(c.written_align_addend, c.written_len + 7, "{name}");
-            assert_eq!(
-                decoded.plot_lanes,
-                lane_offsets(c.plot_stride as u64 / 8, 8),
-                "{name}"
-            );
-            assert_eq!(c.plot_stride % 8, 0, "{name}");
-            assert_eq!(
-                decoded.color_lanes,
-                lane_offsets(c.color_stride as u64 / 4, 4),
-                "{name}"
-            );
-            assert_eq!(c.color_stride % 4, 0, "{name}");
-            assert!(
-                decoded
-                    .builtin_lanes
-                    .windows(2)
-                    .all(|pair| pair[0] < pair[1])
-                    && decoded
-                        .builtin_lanes
-                        .iter()
-                        .all(|&offset| offset % 8 == 0 && offset < c.builtin_stride),
-                "{name}: builtin lanes {:?} outside stride {}",
-                decoded.builtin_lanes,
-                c.builtin_stride
-            );
             standalone += 1;
+            relocation_bound += usize::from(relocation_binds);
         }
     }
     assert!(
@@ -464,6 +545,13 @@ fn decoded_prepare_immediates_are_the_prepare_consts() {
         standalone >= 40,
         "only {standalone} standalone prepare functions checked"
     );
+    // The lane floor above a linked runtime, and the relocation-aware bar
+    // cap, must each be checked on some module.
+    assert!(
+        linked_native > 0 && relocation_bound > 0,
+        "native modules with a linked runtime {linked_native}, \
+         standalone caps set by the relocation {relocation_bound}"
+    );
     assert!(
         (0..BUILTIN_LANE_COUNT as i32).all(|lane| builtin_seen.contains(&(lane * 8))),
         "native modules read builtin lanes {builtin_seen:?}"
@@ -473,7 +561,8 @@ fn decoded_prepare_immediates_are_the_prepare_consts() {
         "corpus lacks builtin, plot or color lanes: {lanes_seen:?}"
     );
     eprintln!(
-        "[prepare-splice] native={native} standalone={standalone} \
+        "[prepare-splice] native={native} (linked runtime {linked_native}) \
+         standalone={standalone} (relocation-capped {relocation_bound}) \
          with builtin/plot/color lanes={lanes_seen:?}"
     );
 }

@@ -1,8 +1,10 @@
 //! Bounds on how much of a program one inference restart simulates again.
 //!
 //! [`super::TypeInference::run_resumed`] returns to the first block step that
-//! looked at a newly pinned variable; equivalence against from-scratch replay
-//! is checked by `table_reuse_tests`.
+//! looked at a newly pinned variable. Its agreement with the from-scratch
+//! replay is checked by `replay_agreement_tests`, over the corpus, generated
+//! programs and every phase and derived program the compilers analyze, and
+//! on targeted programs by `table_reuse_tests` and `resume_state_tests`.
 
 use super::{analyze, SIMULATIONS, STEPS};
 use pinewasm_compiler::{compile, CompileOptions, Program};

@@ -3,18 +3,29 @@
 //!
 //! [`TypeInference::run_resumed`] returns to the first block step that looked
 //! at a newly pinned variable; [`TypeInference::run_from_scratch`] replays the
-//! whole program on fresh state. Each inference the analysis runs (the
-//! host-site typing, its rerun with the stored field lanes, and the native
-//! heap typing when a heap plans), in every mode the compilers use, must give
-//! the same types, host sites and stack depths, or the same error, either
-//! way. The programs are the fixture corpus, programs built to pin late,
-//! through loop-carried state and the native heap, and a seeded sweep of
-//! generated programs.
+//! whole program on fresh state. Each inference the analysis runs, in every
+//! mode the compilers use, must give the same types, host sites and stack
+//! depths, or the same error, either way: the host-site typing, its rerun
+//! with the stored field lanes, the native heap typing when a heap plans,
+//! the `array.from` lane rounds of `refine_from_lanes` when the first heap
+//! gate fails, and the set-aside heap typing of `heap_held_by_shapes`. The
+//! analysis runs on more than the program as written: the chart tier
+//! analyzes its kept quotients carried, and the standalone tier the program
+//! with its scan guards made literal, its signal slices, and each of those
+//! after the standalone projection's `prepare`. Every one of those programs
+//! is checked here. The programs are the fixture corpus, programs built to
+//! pin late, through loop-carried state and the native heap, and a seeded
+//! sweep of generated programs.
 
 use super::{
-    constants_are_distinct, infer_collection_elems, plan_native_heap, recover_cfg,
-    stored_field_lanes, Cell, InferenceMode, JoinResult, StrategyBroker, TypeInference, TypedOut,
+    analyze, analyze_chart, analyze_with, color_precision, constants_are_distinct, from_site_lanes,
+    infer_collection_elems, native_coll_op, plan_native_heap, pushes_literal_int, recover_cfg,
+    stored_field_lanes, Cell, CfgParts, ElemFacts, HeapPlan, InferenceMode, IntInputBoundary,
+    JoinResult, SetAside, StrategyBroker, TypeInference, TypedOut, VTy,
 };
+use crate::projection::StandaloneWasmProjection;
+use crate::slice::{project_to_signal, Anchor};
+use crate::AotError;
 use pinewasm_compiler::{compile, CompileOptions, Program};
 use pinewasm_csil::CsilInstr as I;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,62 +61,282 @@ fn agreed(infer: TypeInference<'_>, label: &str) -> Result<TypedOut, String> {
     resumed
 }
 
-/// Both inferences of `program` agree in every mode and phase; returns
-/// whether its first host-site typing succeeded in the imported mode.
-fn agree(program: &Program, label: &str) -> bool {
+/// How often each phase of the analysis was checked.
+#[derive(Default, Debug)]
+struct Reached {
+    /// Successful host-site typings.
+    typed: usize,
+    /// Native heap typings of a plan the first gate accepted.
+    native: usize,
+    /// `array.from` lane rounds.
+    from_lane_rounds: usize,
+    /// Native heap typings of a plan the lane rounds made.
+    refined_native: usize,
+    /// Native heap typings with the unnative collection calls set aside.
+    set_aside: usize,
+    /// Programs other than the one as written.
+    derived_programs: usize,
+}
+
+/// The type inference of `program` over `facts`, as the analysis builds it.
+fn inference<'a>(
+    program: &'a Program,
+    cfg: &'a CfgParts,
+    facts: &'a ElemFacts,
+    heap: Option<&'a HeapPlan>,
+    mode: InferenceMode,
+) -> Option<TypeInference<'a>> {
+    TypeInference::new(
+        program,
+        &cfg.blocks,
+        &cfg.term,
+        &cfg.rpo_order,
+        facts,
+        heap,
+        mode,
+    )
+    .ok()
+}
+
+/// The element facts of `program` with the given `array.from` lanes.
+fn elems(program: &Program, cfg: &CfgParts, from_lanes: &BTreeMap<usize, VTy>) -> ElemFacts {
+    infer_collection_elems(program, &cfg.blocks, &cfg.term, &cfg.rpo_order, from_lanes)
+}
+
+/// The rounds of `refine_from_lanes`, from the host-site typing `typed`:
+/// each round's typing must agree, and so must the native typing of the plan
+/// the converged lanes give. Returns the converged facts and typing.
+fn from_lane_rounds(
+    program: &Program,
+    cfg: &CfgParts,
+    typed: &TypedOut,
+    mode: InferenceMode,
+    label: &str,
+    reached: &mut Reached,
+) -> Option<(ElemFacts, TypedOut)> {
+    let mut from_lanes = from_site_lanes(program, typed);
+    let mut previous: Option<TypedOut> = None;
+    for round in 0..8 {
+        if from_lanes.is_empty() {
+            return None;
+        }
+        let mut facts = elems(program, cfg, &from_lanes);
+        facts.field_vty = stored_field_lanes(program, &facts, previous.as_ref().unwrap_or(typed));
+        let infer = inference(program, cfg, &facts, None, mode)?;
+        reached.from_lane_rounds += 1;
+        let typed = agreed(infer, &format!("from-lane round {round}, {label}")).ok()?;
+        let lanes = from_site_lanes(program, &typed);
+        let fields = stored_field_lanes(program, &facts, &typed);
+        if lanes == from_lanes && fields == facts.field_vty {
+            if let Some(plan) = plan_native_heap(program, &facts, &typed, None) {
+                if let Some(infer) = inference(program, cfg, &facts, Some(&plan), mode) {
+                    reached.refined_native += 1;
+                    let _ = agreed(infer, &format!("refined native heap, {label}"));
+                }
+            }
+            return Some((facts, typed));
+        }
+        from_lanes = lanes;
+        previous = Some(typed);
+    }
+    None
+}
+
+/// The native typing `heap_held_by_shapes` runs: the collection calls with
+/// no native form set aside, with the values that come only from them.
+fn set_aside_typing(
+    program: &Program,
+    cfg: &CfgParts,
+    facts: &ElemFacts,
+    typed: &TypedOut,
+    mode: InferenceMode,
+    label: &str,
+    reached: &mut Reached,
+) {
+    let code = &program.main().code;
+    let seeds: BTreeSet<usize> = code
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, instr)| match instr {
+            I::CallCollection { func, argc }
+                if native_coll_op(*func, *argc, pushes_literal_int(code, pc, 0)).is_none() =>
+            {
+                Some(pc)
+            }
+            _ => None,
+        })
+        .collect();
+    if seeds.is_empty() {
+        return;
+    }
+    let Some(set_aside) = SetAside::new(program, seeds) else {
+        return;
+    };
+    let Some(plan) = plan_native_heap(program, facts, typed, Some(&set_aside)) else {
+        return;
+    };
+    if let Some(infer) = inference(program, cfg, facts, Some(&plan), mode) {
+        reached.set_aside += 1;
+        let _ = agreed(infer, &format!("set-aside heap, {label}"));
+    }
+}
+
+/// Both inferences of `program` agree in each of `modes` and every phase;
+/// returns whether its first host-site typing succeeded in the first mode.
+fn agree_phases(
+    program: &Program,
+    modes: &[InferenceMode],
+    label: &str,
+    reached: &mut Reached,
+) -> bool {
     let Ok(cfg) = recover_cfg(&program.main().code) else {
         return false;
     };
     let mut typed_any = false;
-    for (index, mode) in modes(program).into_iter().enumerate() {
+    for (index, &mode) in modes.iter().enumerate() {
         let label = format!("mode {index}: {label}");
-        let facts = infer_collection_elems(
-            program,
-            &cfg.blocks,
-            &cfg.term,
-            &cfg.rpo_order,
-            &BTreeMap::new(),
-        );
-        let new = |facts, heap| {
-            TypeInference::new(
-                program,
-                &cfg.blocks,
-                &cfg.term,
-                &cfg.rpo_order,
-                facts,
-                heap,
-                mode,
-            )
-        };
-        let Ok(infer) = new(&facts, None) else {
+        let facts = elems(program, &cfg, &BTreeMap::new());
+        let Some(infer) = inference(program, &cfg, &facts, None, mode) else {
             continue;
         };
         let Ok(typed) = agreed(infer, &label) else {
             continue;
         };
+        reached.typed += 1;
         typed_any |= index == 0;
         // A second element pass: the facts carry no `Clone`.
-        let mut laned = infer_collection_elems(
-            program,
-            &cfg.blocks,
-            &cfg.term,
-            &cfg.rpo_order,
-            &BTreeMap::new(),
-        );
+        let mut laned = elems(program, &cfg, &BTreeMap::new());
         laned.field_vty = stored_field_lanes(program, &facts, &typed);
-        let Ok(infer) = new(&laned, None) else {
+        let Some(infer) = inference(program, &cfg, &laned, None, mode) else {
             continue;
         };
         let Ok(typed) = agreed(infer, &format!("stored lanes, {label}")) else {
             continue;
         };
-        if let Some(plan) = plan_native_heap(program, &laned, &typed, None) {
-            if let Ok(infer) = new(&laned, Some(&plan)) {
+        let plan = plan_native_heap(program, &laned, &typed, None);
+        if let Some(plan) = &plan {
+            if let Some(infer) = inference(program, &cfg, &laned, Some(plan), mode) {
+                reached.native += 1;
                 let _ = agreed(infer, &format!("native heap, {label}"));
             }
+            continue;
         }
+        if !laned.gate.any_heap {
+            continue;
+        }
+        let refined = from_lane_rounds(program, &cfg, &typed, mode, &label, reached);
+        let (facts, typed) = refined
+            .as_ref()
+            .map_or((&laned, &typed), |(facts, typed)| (facts, typed));
+        set_aside_typing(program, &cfg, facts, typed, mode, &label, reached);
     }
     typed_any
+}
+
+/// The mode `analyze_chart` infers `program` in: a linked host that keeps
+/// the colors a packed cell cannot hold.
+fn linked_chart_mode(program: &Program) -> InferenceMode {
+    let packed = color_precision::require_representable_transparency(program)
+        .and_then(|()| color_precision::require_representable_identity(program));
+    InferenceMode {
+        broker: StrategyBroker::Host,
+        linked_host: true,
+        canonical_strings: constants_are_distinct(program),
+        host_colors: packed.is_err(),
+    }
+}
+
+/// Whether an analysis refused a kept Pine int quotient: the refusal after
+/// which the compilers carry the program's quotients as float code.
+fn kept_quotient(analyzed: Result<super::Analysis, AotError>) -> bool {
+    matches!(analyzed, Err(AotError::UnsupportedOpcode(opcode)) if opcode == "PineIntDiv")
+}
+
+/// The programs the compilers analyze besides `program` as written, each
+/// with the modes it is analyzed in. When the chart analysis refuses a kept
+/// quotient, the chart tiers analyze the program with its quotients carried.
+/// The standalone tier analyzes, with an imported host and a linked broker,
+/// the projection's `prepare` of the program with its scan guards made
+/// literal and of each of its signal slices, and of the carried form of each
+/// whose analysis refuses a kept quotient.
+fn derived_programs(program: &Program) -> Vec<(String, Program, Vec<InferenceMode>)> {
+    let mut out = Vec::new();
+    let imported = kept_quotient(analyze(program));
+    let linked = kept_quotient(analyze_chart(program));
+    if imported || linked {
+        if let Some(carried) = crate::fraction::carry(program, &BTreeSet::new()) {
+            let mut carried_modes = Vec::new();
+            if imported {
+                carried_modes.push(InferenceMode::imported_host(StrategyBroker::Host));
+            }
+            if linked {
+                carried_modes.push(linked_chart_mode(&carried.program));
+            }
+            out.push(("carried".to_string(), carried.program, carried_modes));
+        }
+    }
+    let literal = crate::standalone_scan::literal_program(program).map(|l| l.program);
+    let base = literal.unwrap_or_else(|| program.clone());
+    let anchors: Vec<Anchor> = if program.metadata.strategy.is_some() {
+        vec![Anchor::Strategy]
+    } else {
+        (0..program.plots.len().min(4) as u32)
+            .map(Anchor::Plot)
+            .collect()
+    };
+    let mut candidates = vec![("standalone".to_string(), base.clone(), BTreeSet::new())];
+    for anchor in anchors {
+        let name = match anchor {
+            Anchor::Plot(plot) => format!("slice to plot {plot}"),
+            Anchor::Strategy => "slice to orders".to_string(),
+        };
+        if let Some(sliced) = project_to_signal(&base, anchor) {
+            candidates.push((name, sliced.program, sliced.budget_free));
+        }
+    }
+    let linked_broker = InferenceMode::imported_host(StrategyBroker::Linked);
+    let standalone_analysis = |p: &Program| {
+        analyze_with(
+            p,
+            IntInputBoundary::RejectsSentinel,
+            true,
+            StrategyBroker::Linked,
+        )
+    };
+    for (name, candidate, budget_free) in candidates {
+        let Ok((prepared, _)) = StandaloneWasmProjection::prepare(&candidate) else {
+            continue;
+        };
+        if kept_quotient(standalone_analysis(&prepared)) {
+            if let Some(carried) = crate::fraction::carry(&candidate, &budget_free) {
+                if let Ok((carried, _)) = StandaloneWasmProjection::prepare(&carried.program) {
+                    out.push((
+                        format!("{name}, carried, prepared"),
+                        carried,
+                        vec![linked_broker],
+                    ));
+                }
+            }
+        }
+        out.push((format!("{name}, prepared"), prepared, vec![linked_broker]));
+    }
+    out
+}
+
+/// [`agree_phases`] on `program` in every mode, and on every program
+/// derived from it in its modes; returns whether the program as written
+/// typed in the imported mode.
+fn agree_counting(program: &Program, label: &str, reached: &mut Reached) -> bool {
+    let typed = agree_phases(program, &modes(program), label, reached);
+    for (name, derived, modes) in derived_programs(program) {
+        reached.derived_programs += 1;
+        agree_phases(&derived, &modes, &format!("{name}: {label}"), reached);
+    }
+    typed
+}
+
+fn agree(program: &Program, label: &str) -> bool {
+    agree_counting(program, label, &mut Reached::default())
 }
 
 fn compiled(source: &str) -> Option<Program> {
@@ -150,9 +381,21 @@ fn corpus() -> Vec<(std::path::PathBuf, Program)> {
 fn corpus_programs_resume_as_they_replay() {
     let programs = corpus();
     assert!(programs.len() >= 40, "{} corpus programs", programs.len());
+    let mut reached = Reached::default();
     for (path, program) in &programs {
-        agree(program, &path.display().to_string());
+        agree_counting(program, &path.display().to_string(), &mut reached);
     }
+    // Every phase must have been checked, so a pipeline change cannot
+    // hollow the comparison out.
+    assert!(
+        reached.typed >= 300
+            && reached.native >= 10
+            && reached.from_lane_rounds >= 10
+            && reached.refined_native >= 2
+            && reached.set_aside >= 10
+            && reached.derived_programs >= 150,
+        "{reached:?}"
+    );
 }
 
 /// `count` variables declared `na` at the top and given their type only by a
@@ -448,16 +691,23 @@ fn generated(seed: u64) -> String {
 #[test]
 fn generated_programs_resume_as_they_replay() {
     let mut compiled_count = 0;
+    let mut reached = Reached::default();
     for seed in 0..600 {
         let source = generated(seed);
         if let Some(program) = compiled(&source) {
             compiled_count += 1;
-            agree(&program, &source);
+            // Every fourth program also in the forms the other tiers
+            // analyze, which keeps the sweep's run time down.
+            if seed % 4 == 0 {
+                agree_counting(&program, &source, &mut reached);
+            } else {
+                agree_phases(&program, &modes(&program), &source, &mut reached);
+            }
         }
     }
     // The sweep is only evidence while the front end accepts what it writes.
     assert!(
-        compiled_count >= 300,
-        "{compiled_count} generated programs compiled"
+        compiled_count >= 300 && reached.derived_programs >= 300,
+        "{compiled_count} generated programs compiled, {reached:?}"
     );
 }
