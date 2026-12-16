@@ -3805,16 +3805,12 @@ fn requests_the_module_cannot_resample_still_refuse() {
             "indicator(\"SEC\")\nh = request.security(\"NASDAQ:AAPL\", \"D\", close)\nplot(close > h ? 1 : -1)\n",
         ),
         (
-            "a calendar week",
-            "indicator(\"SEC\")\nh = request.security(syminfo.tickerid, \"W\", close)\nplot(close > h ? 1 : -1)\n",
+            "a calendar week with a signed count",
+            "indicator(\"SEC\")\nh = request.security(syminfo.tickerid, \"+2W\", close)\nplot(close > h ? 1 : -1)\n",
         ),
         (
-            "a calendar month",
-            "indicator(\"SEC\")\nh = request.security(syminfo.tickerid, \"1M\", close)\nplot(close > h ? 1 : -1)\n",
-        ),
-        (
-            "an expression over a calendar week",
-            "indicator(\"SEC\")\nh = request.security(syminfo.tickerid, \"W\", ta.ema(close, 5))\nplot(close > h ? 1 : -1)\n",
+            "an expression over a calendar week with a leading zero",
+            "indicator(\"SEC\")\nh = request.security(syminfo.tickerid, \"02W\", ta.ema(close, 5))\nplot(close > h ? 1 : -1)\n",
         ),
     ] {
         let error = compile_standalone_wasm_sliced(source, 0, true).expect_err(what);
@@ -3822,6 +3818,18 @@ fn requests_the_module_cannot_resample_still_refuse() {
             matches!(error, AotError::StandaloneWasmNotStandalone(_)),
             "{what}: got {error:?}"
         );
+    }
+    // Calendar weeks and months in their plain spelling are served
+    // (`standalone_wasm_calendar_security.rs` compares them with the
+    // interpreter).
+    for timeframe in ["W", "1M"] {
+        for expression in ["close", "ta.ema(close, 5)"] {
+            let source = format!(
+                "indicator(\"SEC\")\nh = request.security(syminfo.tickerid, \"{timeframe}\", {expression})\nplot(close > h ? 1 : -1)\n"
+            );
+            compile_standalone_wasm_sliced(&source, 0, true)
+                .unwrap_or_else(|e| panic!("{timeframe} {expression}: {e}"));
+        }
     }
 }
 
@@ -3859,9 +3867,19 @@ fn a_request_security_timeframe_chosen_by_an_input_follows_the_selected_option()
         &default,
         "an out-of-range index falls back to the default option",
     );
-    assert_eq!(
-        evaluate("\"trend_timeframe\":4").expect_err("a calendar week"),
-        "Indicator failure: this request.security timeframe is not available in standalone WebAssembly"
+    // A calendar week dates each bar by its nominal close, the open plus
+    // the chart timeframe, so the request names the chart's `60` as the
+    // interpreter's market data does.
+    let week = module
+        .evaluate(&wire(
+            "\"params\":{\"trend_timeframe\":4},\"timeframe\":\"60\",",
+            &bars,
+        ))
+        .expect("a calendar week");
+    assert_same_signals(
+        &posture_signals(&week),
+        &vm_posture_with(source, 0, &bars, "60", &[(0, "W")]),
+        "option \"W\"",
     );
 }
 
@@ -3907,12 +3925,12 @@ fn a_request_for_the_charts_own_period_reads_each_bar() {
 fn a_timeframe_input_with_no_servable_option_still_refuses() {
     let source = concat!(
         "indicator(\"SEC-CALENDAR\")\n",
-        "tf = input.string(\"W\", \"Trend Timeframe\", options=[\"W\", \"M\"])\n",
+        "tf = input.string(\"+2W\", \"Trend Timeframe\", options=[\"+2W\", \"0M\", \"40000D\"])\n",
         "h = request.security(syminfo.tickerid, tf, close)\n",
         "plot(close > h ? 1 : -1, \"Signal\")\n",
     );
     let error =
-        compile_standalone_wasm_sliced(source, 0, true).expect_err("only calendar timeframes");
+        compile_standalone_wasm_sliced(source, 0, true).expect_err("no option the module reads");
     assert!(
         matches!(error, AotError::StandaloneWasmNotStandalone(_)),
         "got {error:?}"
@@ -3920,11 +3938,18 @@ fn a_timeframe_input_with_no_servable_option_still_refuses() {
     assert!(
         error.to_string().ends_with(
             "program would import host.vm; request.security: the module cannot serve its \
-             timeframe; it serves fixed lengths up to 100 years, not calendar weeks or months"
+             timeframe; it serves fixed lengths up to 100 years, and calendar weeks and months \
+             written as a count and a unit, such as \"2W\" or \"3M\""
         ),
         "{error}"
     );
 }
+
+/// Why the module refuses a calendar week or month written in a spelling it
+/// does not read.
+const CALENDAR_SPELLING: &str = "the module cannot serve its timeframe; it serves fixed lengths \
+    up to 100 years, and calendar weeks and months written as a count and a unit, such as \
+    \"2W\" or \"3M\"";
 
 /// A same-symbol request the module cannot serve keeps its refusal: the
 /// same code, kind, class and host feature as before. The message now ends
@@ -3971,14 +3996,14 @@ fn a_request_the_module_cannot_serve_names_the_failed_condition() {
             "the expression uses a history offset taken from an input",
         ),
         (
-            "\"1W\"".into(),
+            "\"+2W\"".into(),
             "close".into(),
-            "its timeframe is calendar weeks, which need the exchange time zone",
+            CALENDAR_SPELLING,
         ),
         (
-            "\"3M\"".into(),
-            "close".into(),
-            "its timeframe is calendar months, which need the exchange time zone",
+            "\"02W\"".into(),
+            "ta.ema(close, 3)".into(),
+            CALENDAR_SPELLING,
         ),
     ];
     for (timeframe, expression, reason) in &cases {
@@ -4035,16 +4060,15 @@ fn a_request_the_module_cannot_serve_names_the_failed_condition() {
 
     // Two requests that fail differently are both named, in site order.
     let source = format!(
-        "indicator(\"TWO\")\nx = request.security(syminfo.tickerid, \"1W\", close)\ny = request.security(syminfo.tickerid, \"240\", {})\nplot(close > x + y ? 1 : -1, \"Signal\")\n",
+        "indicator(\"TWO\")\nx = request.security(syminfo.tickerid, \"+2W\", close)\ny = request.security(syminfo.tickerid, \"240\", {})\nplot(close > x + y ? 1 : -1, \"Signal\")\n",
         smas(17)
     );
     let error = compile_standalone_wasm_sliced(&source, 0, true).expect_err("two requests");
     assert!(
-        error.to_string().ends_with(
-            "host.vm; request.security: its timeframe is calendar weeks, which need the exchange \
-             time zone; request.security: the expression has 17 ta.* calls; the module carries \
-             at most 16"
-        ),
+        error.to_string().ends_with(&format!(
+            "host.vm; request.security: {CALENDAR_SPELLING}; request.security: the expression \
+             has 17 ta.* calls; the module carries at most 16"
+        )),
         "{error}"
     );
 
@@ -4091,11 +4115,18 @@ fn a_request_payload_at_the_edge_builds_and_serves_every_selection() {
             &format!("option {option:?}"),
         );
     }
-    assert_eq!(
-        module
-            .evaluate(&wire("\"params\":{\"trend_timeframe\":3},", &bars))
-            .expect_err("a calendar week"),
-        "Indicator failure: this request.security timeframe is not available in standalone WebAssembly"
+    // The calendar week, on the request's own chart timeframe (its bars are
+    // dated by their nominal close).
+    let week = module
+        .evaluate(&wire(
+            "\"params\":{\"trend_timeframe\":3},\"timeframe\":\"60\",",
+            &bars,
+        ))
+        .expect("a calendar week");
+    assert_same_signals(
+        &posture_signals(&week),
+        &vm_posture_with(&edge, 0, &bars, "60", &[(0, "W")]),
+        "option \"W\"",
     );
 
     let over = source("\"60\", \"240\", \"D\", \"W\", \"120\"");
@@ -4169,12 +4200,20 @@ fn request_timeframes_publish_the_smallest_request_timeframes() {
             Value::Null,
         ),
         (
-            "a chart-relative option and a calendar option only",
+            "a chart-relative option and an option the module cannot serve only",
+            concat!(
+                "tf = input.string(\"\", \"Trend Timeframe\", options=[\"\", \"+2W\"])\n",
+                "h = request.security(syminfo.tickerid, tf, close)\n",
+            ),
+            Value::Null,
+        ),
+        (
+            "a chart-relative option and a calendar option, by its nominal length",
             concat!(
                 "tf = input.string(\"\", \"Trend Timeframe\", options=[\"\", \"W\"])\n",
                 "h = request.security(syminfo.tickerid, tf, close)\n",
             ),
-            Value::Null,
+            json!({"smallest_overall": 604_800}),
         ),
         (
             "a time(timeframe) lane is not a request",
@@ -4432,7 +4471,7 @@ fn a_request_that_never_executes_cannot_fail_the_evaluation() {
     let source = concat!(
         "indicator(\"SEC-LAZY\")\n",
         "useTrend = input.bool(false, \"Use Trend\")\n",
-        "tf = input.string(\"240\", \"Trend Timeframe\", options=[\"240\", \"W\"])\n",
+        "tf = input.string(\"240\", \"Trend Timeframe\", options=[\"240\", \"+2W\"])\n",
         "length = input.int(4, \"Trend Length\")\n",
         "float trend = na\n",
         "if useTrend\n",
@@ -4455,7 +4494,7 @@ fn a_request_that_never_executes_cannot_fail_the_evaluation() {
         );
     }
     assert_eq!(
-        evaluate("\"use_trend\":true,\"trend_timeframe\":1").expect_err("a calendar week runs"),
+        evaluate("\"use_trend\":true,\"trend_timeframe\":1").expect_err("an unservable week runs"),
         "Indicator failure: this request.security timeframe is not available in standalone WebAssembly"
     );
     // An input-bound length is validated before the first bar, executed or
@@ -5016,7 +5055,14 @@ fn held_unservable_timeframe_refuses_only_the_request() {
         "plot(na(h) ? 0 : close > h ? 1 : -1, \"Signal\")\n",
     );
     let program = compile_csil(source);
+    // A calendar week or month the module reads is served
+    // (`standalone_wasm_calendar_security.rs` compares it with the
+    // interpreter); one in another spelling is not.
     for value in ["1W", "1M"] {
+        compile_held(source, 0, &[(0, value)], true)
+            .unwrap_or_else(|e| panic!("held {value}: {e:?}"));
+    }
+    for value in ["+2W", "0M", "40000D"] {
         let refusal = held_refusal(source, &[(0, value)]);
         assert_eq!(refusal.kind(), "StandaloneWasmNotStandalone", "{value}");
         let Some(pinewasm_aot::StandaloneRefusalSite::HostSite { pc }) = refusal.site() else {
@@ -5644,8 +5690,8 @@ fn requests_with_engine_functions_the_module_cannot_resample_still_refuse() {
     for expression in REQUEST_ENGINE_EXPRESSIONS {
         for (what, symbol, timeframe) in [
             ("another symbol", "\"NASDAQ:AAPL\"", "\"240\""),
-            ("a calendar week", "syminfo.tickerid", "\"W\""),
-            ("a calendar month", "syminfo.tickerid", "\"M\""),
+            ("a signed week count", "syminfo.tickerid", "\"+2W\""),
+            ("a zero week count", "syminfo.tickerid", "\"0W\""),
         ] {
             let source = format!(
                 "indicator(\"S\")\nh = request.security({symbol}, {timeframe}, {expression})\nplot(na(h) ? 0 : 1)\n"

@@ -47,7 +47,7 @@ const EMISSION_REFUSALS: &[(&str, &str, &str, &str)] = &[];
 /// accepted, and is reviewed in the typed matrix grid and the census first.
 ///
 /// The matrix has 8,227 cells, of which the front end rejects 46. The
-/// indicator count over the fixtures is three above the census's 31 because
+/// indicator count over the fixtures is three above the census's 32 because
 /// the census leaves `strategy()` sources out of its indicator column, and
 /// here every program is built both ways.
 const PINNED_COUNTS: &[(&str, &str, usize, usize)] = &[
@@ -55,9 +55,9 @@ const PINNED_COUNTS: &[(&str, &str, usize, usize)] = &[
     ("matrix", "strategy", 8181, 7839),
     ("matrix", "indicator", 8181, 7839),
     ("fixtures", "strategy", 51, 12),
-    ("fixtures", "indicator", 51, 34),
+    ("fixtures", "indicator", 51, 35),
     ("fixtures", "strategy+slice", 51, 12),
-    ("fixtures", "indicator+slice", 51, 34),
+    ("fixtures", "indicator+slice", 51, 35),
 ];
 
 struct Build {

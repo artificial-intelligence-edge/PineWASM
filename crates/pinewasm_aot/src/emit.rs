@@ -1061,18 +1061,31 @@ fn emit_module(
     let mut code = CodeSection::new();
     let mut data = DataSection::new();
     // The members of the standalone family only some modules call: the
-    // chart timeframe's fill, the calendar function a standalone
-    // projection lowers fixed-timezone calendar calls to, and the
-    // `timestamp` function.
+    // `request.security` lanes' fill and their calendar buckets' fill, the
+    // chart timeframe's fill, the calendar function a standalone projection
+    // lowers fixed-timezone calendar calls to, the `timestamp` function and
+    // the period handle's fill.
     let calls_calendar = standalone_wasm.is_some_and(|spec| spec.projection.calls_calendar());
     let calls_timestamp = standalone_wasm.is_some_and(|spec| spec.projection.calls_timestamp());
     let optional: Vec<u32> = [
+        (
+            standalone_wasm.is_some_and(|spec| !spec.projection.security_specs.is_empty()),
+            runtime::standalone_wasm::FILL_SECURITY_LANES,
+        ),
+        (
+            standalone_wasm.is_some_and(|spec| spec.projection.has_calendar_lane()),
+            runtime::standalone_wasm::FILL_CALENDAR_BUCKETS,
+        ),
         (
             standalone_wasm.is_some_and(|spec| spec.projection.reads_timeframe()),
             runtime::standalone_wasm::FILL_TIMEFRAME,
         ),
         (calls_calendar, runtime::standalone_wasm::CALENDAR),
         (calls_timestamp, runtime::standalone_wasm::TIMESTAMP),
+        (
+            standalone_wasm.is_some_and(|spec| spec.projection.reads_period()),
+            runtime::standalone_wasm::FILL_PERIOD,
+        ),
     ]
     .into_iter()
     .filter_map(|(used, id)| used.then_some(id))
@@ -1702,8 +1715,15 @@ fn emit_module(
     let broker_cfg_addr = checked_add_u32(ta_decl_addr, ta_decl_aligned, "broker configuration")?;
     let broker_cfg_len = checked_len_u32(broker_cfg.len(), "broker configuration")?;
     let broker_cfg_aligned = checked_align8(broker_cfg_len, "broker configuration")?;
+    // A served `timeframe.period` comparison's match table; empty, and so
+    // absent, in every other module.
+    let period_table =
+        standalone_wasm.map_or_else(Vec::new, |spec| spec.projection.period_table_bytes());
+    let period_addr = checked_add_u32(broker_cfg_addr, broker_cfg_aligned, "period match table")?;
+    let period_len = checked_len_u32(period_table.len(), "period match table")?;
+    let period_aligned = checked_align8(period_len, "period match table")?;
     // A linked chart module's host plan follows, read once by `chartInit`.
-    let host_plan_addr = checked_add_u32(broker_cfg_addr, broker_cfg_aligned, "chart host plan")?;
+    let host_plan_addr = checked_add_u32(period_addr, period_aligned, "chart host plan")?;
     let host_plan_len = chart
         .map(|plan| checked_len_u32(plan.len(), "chart host plan"))
         .transpose()?
@@ -1884,6 +1904,10 @@ fn emit_module(
             tables.resize((broker_cfg_addr - tables_base) as usize, 0);
             tables.extend_from_slice(&broker_cfg);
         }
+        if !period_table.is_empty() {
+            tables.resize((period_addr - tables_base) as usize, 0);
+            tables.extend_from_slice(&period_table);
+        }
         let tables_len = checked_len_u32(tables.len(), "standalone static tables")?;
         data.passive(tables);
         code.function(&emit_standalone_wasm_evaluate(
@@ -1895,6 +1919,7 @@ fn emit_module(
             run_idx,
             tables_segment,
             tables_len,
+            (period_addr, period_len),
             max_bars,
             relocation_bound.expect("standalone mode has a relocation bound"),
         ));
@@ -3696,7 +3721,11 @@ fn emit_piece_fn(
 /// 5. `prepare(slice_end)`; non-OK statuses map through
 ///    `standalone_wasm_set_status_error` to the documented error classes and a 0 return.
 /// 6. `standalone_wasm_fill_lanes` writes the input table (defaults, then wire
-///    `params`) and the builtin/source lanes from the JSON.
+///    `params`) and the builtin/source lanes from the JSON;
+///    in a module with a calendar `request.security` lane,
+///    `standalone_wasm_fill_calendar_buckets` then dates its bars, and in a
+///    module with any lane `standalone_wasm_fill_security_lanes` resamples
+///    them.
 /// 7. The consumed input is dropped (LIFO dealloc), then `run()`.
 /// 8. Native-heap modules relocate the (now empty) band once more, above
 ///    the post-run heap pointer, so the output cannot land under heap
@@ -3717,6 +3746,7 @@ fn emit_standalone_wasm_evaluate(
     run_idx: u32,
     tables_segment: u32,
     tables_len: u32,
+    period_table: (u32, u32),
     max_bars: u32,
     relocation_bound: StandaloneRelocationBound,
 ) -> Function {
@@ -3819,16 +3849,28 @@ fn emit_standalone_wasm_evaluate(
         .instruction(&I::Call(prepare_idx));
     status_gate(&mut f, tmp);
 
-    // standalone_wasm_fill_lanes(json', len, slice_end, keytab, keytab_len).
-    f.instruction(&I::LocalGet(jsonp))
-        .instruction(&I::LocalGet(1))
-        .instruction(&I::LocalGet(slice_end))
-        .instruction(&I::I32Const(rt.reserved_hi() as i32))
-        .instruction(&I::I32Const(spec.keytab.len() as i32))
-        .instruction(&blob(standalone_wasm::FILL_LANES))
-        .instruction(&I::If(BlockType::Empty));
-    fail(&mut f);
-    f.instruction(&I::End);
+    // standalone_wasm_fill_lanes(json', len, slice_end, keytab, keytab_len),
+    // then the same call to standalone_wasm_fill_calendar_buckets in a
+    // module with a calendar request lane, and to
+    // standalone_wasm_fill_security_lanes in a module with any lane.
+    let mut fills = vec![standalone_wasm::FILL_LANES];
+    if spec.projection.has_calendar_lane() {
+        fills.push(standalone_wasm::FILL_CALENDAR_BUCKETS);
+    }
+    if !spec.projection.security_specs.is_empty() {
+        fills.push(standalone_wasm::FILL_SECURITY_LANES);
+    }
+    for fill in fills {
+        f.instruction(&I::LocalGet(jsonp))
+            .instruction(&I::LocalGet(1))
+            .instruction(&I::LocalGet(slice_end))
+            .instruction(&I::I32Const(rt.reserved_hi() as i32))
+            .instruction(&I::I32Const(spec.keytab.len() as i32))
+            .instruction(&blob(fill))
+            .instruction(&I::If(BlockType::Empty));
+        fail(&mut f);
+        f.instruction(&I::End);
+    }
 
     // standalone_wasm_fill_timeframe(json', len, slice_end, first_cell), in a
     // module whose program reads the chart timeframe: the request must name
@@ -3839,6 +3881,19 @@ fn emit_standalone_wasm_evaluate(
             .instruction(&I::LocalGet(slice_end))
             .instruction(&I::I32Const(spec.projection.timeframe_cells as i32))
             .instruction(&blob(standalone_wasm::FILL_TIMEFRAME))
+            .instruction(&I::If(BlockType::Empty));
+        fail(&mut f);
+        f.instruction(&I::End);
+    }
+    // standalone_wasm_fill_period(json', len, cell, table, table_len): the
+    // handle a served period read loads, in the cell after the timeframe's.
+    if spec.projection.reads_period() {
+        f.instruction(&I::LocalGet(jsonp))
+            .instruction(&I::LocalGet(1))
+            .instruction(&I::I32Const(spec.projection.timeframe_cells as i32 + 4))
+            .instruction(&I::I32Const(period_table.0 as i32))
+            .instruction(&I::I32Const(period_table.1 as i32))
+            .instruction(&blob(standalone_wasm::FILL_PERIOD))
             .instruction(&I::If(BlockType::Empty));
         fail(&mut f);
         f.instruction(&I::End);

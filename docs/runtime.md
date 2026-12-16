@@ -501,7 +501,8 @@ only where the session leaves no doubt:
 | Buckets | Grouped when | Otherwise |
 | --- | --- | --- |
 | A chart-relative `request.security` (`""`, `timeframe.period`, or a timeframe input that selects `""`) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
-| Any other timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket, and a `W` or `M` literal groups each bar by its nominal close date, so bars that open in different weeks or months can merge | — |
+| Any other fixed timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket | — |
+| The chart's own calendar (`W` on a `1W` chart, `3M` on a `3M` chart) | always: each bar is grouped by its nominal close date, so bars that open in different weeks or months can merge. A calendar request on any other chart, a `7D` or `30D` one included, follows the rows below | — |
 | Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused |
 | One day | as above, or the session opens and closes within one local day, or the host supplies a `tradingDay` lane (which then groups the days) | refused |
 | Several days (`2D`) | the session is `24x7`, or none is declared and the exchange keeps UTC | refused |

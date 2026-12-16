@@ -2365,6 +2365,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 status::SECURITY_LENGTH_OUT_OF_RANGE,
                 status::SECURITY_SESSION_UNSETTLED,
                 status::SECURITY_TIMEZONE_UNSUPPORTED,
+                status::SECURITY_CALENDAR_CHART,
             ] {
                 self.f
                     .instruction(&I::LocalGet(l.ti3))
@@ -2374,6 +2375,16 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 self.err_exit(code, pc as u32);
                 self.f.instruction(&I::End);
             }
+            // Fail closed: any other negative outcome is a refusal this
+            // list does not name yet, never a charge, so the site still
+            // stops rather than read a lane the runtime did not fill.
+            self.f
+                .instruction(&I::LocalGet(l.ti3))
+                .instruction(&I::I64Const(0))
+                .instruction(&I::I64LtS)
+                .instruction(&I::If(BlockType::Empty));
+            self.err_exit(status::SECURITY_TIMEFRAME_UNAVAILABLE, pc as u32);
+            self.f.instruction(&I::End);
             self.emit_budget_charge_local(pc as u32);
             self.f
                 .instruction(&I::GlobalGet(scratch_base))

@@ -234,6 +234,11 @@ pub mod status {
     /// `time(timeframe)` groups bars on an exchange clock that is not a
     /// fixed offset; the module carries no time zone rules.
     pub const SECURITY_TIMEZONE_UNSUPPORTED: i32 = 17;
+    /// Standalone WebAssembly: an executed `request.security` groups a
+    /// monthly chart's bars into calendar weeks or months. The interpreter
+    /// dates a monthly bar by its open plus a nominal 30 days, which joins
+    /// February and March; the module refuses rather than copy that.
+    pub const SECURITY_CALENDAR_CHART: i32 = 18;
 }
 
 /// Reserved `host.vm` site ids of a module's collection (docs/aot.md §13).
@@ -2508,10 +2513,11 @@ fn standalone_wasm_preflight_as_written(
     // uses: the runtime leaves the lane's first-read charge or status there.
     projection.security_status_base = layout.scratch_cells;
     layout.scratch_cells += projection.security_specs.len() as u32;
-    // Then the request's chart timeframe, when a served site reads it.
+    // Then the request's chart timeframe, when a served site reads it, and
+    // the handle a served period read loads, when there is one.
     if projection.reads_timeframe() {
         projection.timeframe_cells = layout.scratch_cells;
-        layout.scratch_cells += 4;
+        layout.scratch_cells += 4 + u32::from(projection.reads_period());
     }
 
     let strategy_source = program.metadata.strategy.is_some();

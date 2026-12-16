@@ -86,7 +86,8 @@ type FinishOutcome = (
     Result<(), String>,
     BTreeSet<usize>,
     BTreeSet<usize>,
-    Vec<bool>,
+    // The host sites, and the period reads the flow kept known.
+    (Vec<bool>, BTreeSet<usize>),
 );
 
 /// `Analysis` is not `Clone`; callers pass a fresh, identical copy. The new
@@ -114,7 +115,7 @@ fn run_finish(
             result.map_err(|error| error.to_string()),
             projection.chart_only.clone(),
             projection.canonical_string_cmp.clone(),
-            analysis.host_site.clone(),
+            (analysis.host_site.clone(), projection.period_reads.clone()),
         )
     }))
     .map_err(|_| ())
@@ -209,7 +210,7 @@ impl Rng {
 
 fn random_instr(rng: &mut Rng, slots: usize) -> CsilInstr {
     let slot = rng.below(slots) as u32;
-    match rng.below(18) {
+    match rng.below(19) {
         0 => CsilInstr::Dup,
         1 => CsilInstr::Pop,
         2 => CsilInstr::ReadUserSlot { slot, offset: 0 },
@@ -243,6 +244,10 @@ fn random_instr(rng: &mut Rng, slots: usize) -> CsilInstr {
         16 => CsilInstr::ReadInput {
             input: rng.below(3) as u32,
         },
+        17 => CsilInstr::ReadBuiltin {
+            source: pinewasm_hir::BuiltinSeries::TimeframePeriod,
+            offset: 0,
+        },
         _ => CsilInstr::CmpGt,
     }
 }
@@ -261,9 +266,10 @@ fn natural_shape(rng: &mut Rng, instr: &CsilInstr) -> (Vec<VTy>, Vec<VTy>) {
     use VTy::{Str, F64};
     match instr {
         CsilInstr::Pop => (vec![random_ty(rng)], vec![]),
-        CsilInstr::PushStr(_) | CsilInstr::PushNa | CsilInstr::ReadInput { .. } => {
-            (vec![], vec![Str])
-        }
+        CsilInstr::PushStr(_)
+        | CsilInstr::PushNa
+        | CsilInstr::ReadInput { .. }
+        | CsilInstr::ReadBuiltin { .. } => (vec![], vec![Str]),
         CsilInstr::CmpEq | CsilInstr::CmpNe => (vec![Str, Str], vec![F64]),
         CsilInstr::Select => {
             let extra = if rng.flip() {
@@ -785,7 +791,7 @@ mod old {
     use crate::projection::StandaloneWasmProjection;
     use crate::AotError;
     use pinewasm_csil::{CsilInstr, CsilProgram};
-    use pinewasm_hir::PureFunc;
+    use pinewasm_hir::{BuiltinSeries, PureFunc};
     use std::collections::BTreeSet;
 
     pub(super) fn finish(
@@ -793,7 +799,43 @@ mod old {
         program: &CsilProgram,
         analysis: &mut Analysis,
     ) -> Result<(), AotError> {
-        let flow = FlowFacts::build(program, analysis, this)?;
+        // Every current-bar period read starts known; a read used other
+        // than by a proven comparison or a `Pop` drops out, and the flow
+        // runs again, until none drops out.
+        this.period_reads = program
+            .main()
+            .code
+            .iter()
+            .enumerate()
+            .filter(|(pc, instr)| {
+                matches!(
+                    instr,
+                    CsilInstr::ReadBuiltin {
+                        source: BuiltinSeries::TimeframePeriod | BuiltinSeries::TimeframeMainPeriod,
+                        offset: 0,
+                    }
+                ) && analysis.result_tys[*pc] == [VTy::Str]
+            })
+            .map(|(pc, _)| pc)
+            .collect();
+        let flow = loop {
+            let flow = FlowFacts::build(program, analysis, this)?;
+            let kept: BTreeSet<usize> = this
+                .period_reads
+                .iter()
+                .copied()
+                .filter(|&read| {
+                    flow.uses[read].iter().all(|&pc| {
+                        matches!(program.main().code[pc], CsilInstr::Pop)
+                            || flow.canonical_string_cmp.contains(&pc)
+                    })
+                })
+                .collect();
+            if kept == this.period_reads {
+                break flow;
+            }
+            this.period_reads = kept;
+        };
         this.canonical_string_cmp = flow.canonical_string_cmp;
 
         for pc in 0..program.main().code.len() {
@@ -967,6 +1009,9 @@ mod old {
                                 match instr {
                                     CsilInstr::PushStr(_) => true,
                                     CsilInstr::PushNa => true,
+                                    CsilInstr::ReadBuiltin { .. } => {
+                                        projection.period_reads.contains(&pc)
+                                    }
                                     CsilInstr::ReadInput { input } => {
                                         projection.string_inputs.contains_key(input)
                                             || projection.held_strings.contains_key(input)
