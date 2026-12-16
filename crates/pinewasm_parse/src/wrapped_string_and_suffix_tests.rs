@@ -3,7 +3,7 @@
 //! and the statements the parser recovers.
 
 use crate::{lex, parse};
-use pinewasm_span::Diagnostic;
+use pinewasm_span::{codes, Diagnostic};
 use pinewasm_syntax::{Expr, Item, Stmt};
 use pretty_assertions::assert_eq;
 
@@ -53,7 +53,7 @@ fn a_tab_indents_a_wrapped_string_line_by_one_block_width() {
     let result = lex("s = 'oops\n\tx = 1\n");
     assert_eq!(
         reported(&result.diagnostics),
-        [(Some("E0102"), "unterminated string literal", (4, 9))]
+        [(Some(codes::E0102), "unterminated string literal", (4, 9))]
     );
 
     // Inside parentheses any indentation continues the string, a tab too.
@@ -76,7 +76,7 @@ fn an_unclosed_destructuring_pattern_is_reported_at_the_missing_bracket() {
     let result = parse("[a b] = f()\nx = 1\n");
     assert_eq!(
         reported(&result.diagnostics),
-        [(Some("E0110"), "expected `]`, found identifier", (3, 4))]
+        [(Some(codes::E0110), "expected `]`, found identifier", (3, 4))]
     );
     let [Item::Stmt(Stmt::Assign { name, .. })] = result.program.items.as_slice() else {
         panic!("only the next statement: {:?}", result.program.items);
@@ -90,7 +90,7 @@ fn an_unclosed_destructuring_pattern_is_reported_at_the_missing_bracket() {
         let result = parse(source);
         assert_eq!(
             reported(&result.diagnostics),
-            [(Some("E0110"), message, span)],
+            [(Some(codes::E0110), message, span)],
             "{source:?}"
         );
         assert!(result.program.items.is_empty(), "{source:?}");
@@ -100,7 +100,7 @@ fn an_unclosed_destructuring_pattern_is_reported_at_the_missing_bracket() {
     let result = parse("[a, b = f()\nx = 1\n");
     assert_eq!(
         reported(&result.diagnostics),
-        [(Some("E0110"), "expected `]`, found `=`", (6, 7))]
+        [(Some(codes::E0110), "expected `]`, found `=`", (6, 7))]
     );
 }
 
@@ -128,7 +128,7 @@ fn a_suffix_dot_without_a_member_name_is_reported_at_what_follows_it() {
         let result = parse(source);
         assert_eq!(
             reported(&result.diagnostics),
-            [(Some("E0110"), message, span)],
+            [(Some(codes::E0110), message, span)],
             "{source:?}"
         );
     }
