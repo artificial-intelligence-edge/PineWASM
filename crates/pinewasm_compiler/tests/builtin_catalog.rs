@@ -180,3 +180,191 @@ fn series_and_constants_carry_their_types_and_qualifiers() {
     assert_eq!(sunday["qualifier"], "const");
     assert_eq!(sunday["value"], 1);
 }
+
+/// The qualifier levels a probe argument can have, weakest first, with a
+/// script binding of that qualifier for each baked parameter type. The
+/// `simple` bindings read the chart timeframe, so they have no value before
+/// the first bar.
+const QUALIFIER_LEVELS: [&str; 4] = ["const", "input", "simple", "series"];
+
+const PROBE_BINDINGS: &str = "\
+int_input = input.int(5)
+int_simple = timeframe.multiplier + 4
+int_series = bar_index % 5 + 1
+float_input = input.float(1.5)
+float_simple = timeframe.multiplier * 1.5
+float_series = close * 0 + 1.5
+percent_input = input.float(50)
+percent_simple = timeframe.multiplier * 0 + 50
+percent_series = close * 0 + 50
+bool_input = input.bool(true)
+bool_simple = timeframe.isdaily
+bool_series = close > open
+string_input = input.timeframe(\"D\")
+string_simple = timeframe.period
+string_series = close > open ? \"D\" : \"W\"
+";
+
+/// The probe argument of `kind` at `level`, or `None` for a runtime operand.
+fn probe_argument(kind: &str, level: usize) -> Option<String> {
+    let (binding, literal) = match kind {
+        "int" | "const int" => ("int", "5"),
+        "const float" => ("float", "1.5"),
+        "const percent" => ("percent", "50"),
+        "const bool" => ("bool", "true"),
+        "const timeframe" => ("string", "\"D\""),
+        _ => return None,
+    };
+    Some(if level == 0 {
+        literal.to_string()
+    } else {
+        format!("{binding}_{}", QUALIFIER_LEVELS[level])
+    })
+}
+
+/// A valid argument for a parameter that is not being probed.
+fn filler_argument(kind: &str) -> String {
+    match kind {
+        "source" | "float" => "close".to_string(),
+        "condition" => "close > open".to_string(),
+        other => probe_argument(other, 0).unwrap_or_else(|| panic!("no filler for `{other}`")),
+    }
+}
+
+/// Whether some use of `call` (plotted, plotted as a condition, or
+/// destructured) compiles.
+fn call_compiles(call: &str) -> bool {
+    [
+        format!("plot({call})"),
+        format!("plot({call} ? 1 : 0)"),
+        format!("[a, b] = {call}\nplot(a)"),
+        format!("[a, b, c] = {call}\nplot(a)"),
+    ]
+    .iter()
+    .any(|statement| {
+        let source = format!("//@version=6\nindicator(\"t\")\n{PROBE_BINDINGS}{statement}\n");
+        pinewasm_compiler::compile(&source, pinewasm_compiler::CompileOptions::default()).success
+    })
+}
+
+#[test]
+fn ta_parameter_qualifiers_are_the_ones_the_checker_accepts() {
+    // Regression for issue #48: `ta.sma` listed its length as `const` while
+    // the checker took a series length. Every baked parameter of every
+    // stateful `ta.*` table must accept exactly the qualifiers up to its
+    // declared `maxQualifier`.
+    let catalog = builtin_catalog();
+    let mut checked = 0;
+    let mut mismatches = Vec::new();
+    for function in catalog["functions"].as_array().unwrap() {
+        let name = function["name"].as_str().unwrap();
+        let tables = &function["tables"];
+        // (parameter name, probe kind, declared qualifier) in position order.
+        let params: Vec<(String, String, String)> =
+            if let Some(engine) = tables["taEngine"].as_array() {
+                engine
+                    .iter()
+                    .map(|param| {
+                        (
+                            param["name"].as_str().unwrap().to_string(),
+                            param["rule"]["kind"].as_str().unwrap().to_string(),
+                            param["maxQualifier"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect()
+            } else if function["kind"] == "ta" {
+                tables["registry"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|param| {
+                        (
+                            param["name"].as_str().unwrap().to_string(),
+                            param["type"].as_str().unwrap().to_string(),
+                            param["maxQualifier"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect()
+            } else {
+                continue;
+            };
+        let required = |index: usize| {
+            tables["taEngine"]
+                .as_array()
+                .or_else(|| tables["registry"].as_array())
+                .unwrap()[index]["required"]
+                == true
+        };
+        let last_required = (0..params.len()).rev().find(|&index| required(index));
+        for (index, (param, kind, declared)) in params.iter().enumerate() {
+            if probe_argument(kind, 0).is_none() {
+                continue;
+            }
+            let declared_level = QUALIFIER_LEVELS
+                .iter()
+                .position(|level| level == declared)
+                .unwrap_or_else(|| panic!("`{name}` `{param}` declares `{declared}`"));
+            let arity = last_required.map_or(index, |last| last.max(index)) + 1;
+            for (level, level_name) in QUALIFIER_LEVELS.iter().enumerate() {
+                let args: Vec<String> = params[..arity]
+                    .iter()
+                    .enumerate()
+                    .map(|(position, (_, kind, _))| {
+                        if position == index {
+                            probe_argument(kind, level).unwrap()
+                        } else {
+                            filler_argument(kind)
+                        }
+                    })
+                    .collect();
+                let call = format!("{name}({})", args.join(", "));
+                let accepted = call_compiles(&call);
+                if accepted != (level <= declared_level) {
+                    mismatches.push(format!(
+                        "`{name}` `{param}` declares {declared}; {} argument {}: {call}",
+                        level_name,
+                        if accepted { "accepted" } else { "rejected" },
+                    ));
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 60, "only {checked} parameters were probed");
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn ta_length_rows_report_the_run_time_routes() {
+    let catalog = builtin_catalog();
+    let registry_length = |name: &str| {
+        entry(&catalog, "functions", name)["tables"]["registry"][1]["maxQualifier"].clone()
+    };
+    let engine_length = |name: &str| {
+        entry(&catalog, "functions", name)["tables"]["taEngine"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|param| param["name"] == "length")
+            .unwrap()["maxQualifier"]
+            .clone()
+    };
+    assert_eq!(registry_length("ta.sma"), "series");
+    assert_eq!(registry_length("ta.change"), "input");
+    assert_eq!(engine_length("ta.ema"), "simple");
+    for name in [
+        "ta.wma",
+        "ta.vwma",
+        "ta.highest",
+        "ta.lowest",
+        "ta.median",
+        "ta.mode",
+        "ta.range",
+    ] {
+        assert_eq!(engine_length(name), "series", "{name}");
+    }
+    assert_eq!(engine_length("ta.rma"), "input");
+    let stdev = &entry(&catalog, "functions", "ta.stdev")["tables"]["taEngine"];
+    assert_eq!(stdev[2]["name"], "biased");
+    assert_eq!(stdev[2]["maxQualifier"], "const");
+}

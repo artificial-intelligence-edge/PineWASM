@@ -832,6 +832,9 @@ fn function_item(function: &BuiltinFunction) -> LanguageItem {
 }
 
 fn ta_parameter(parameter: &TaParam) -> ParameterInfo {
+    // The declared ceiling, not the kind's name: a baked length still takes an
+    // input, and some lengths also take a `simple` or `series` int.
+    let qualifier = parameter.max_qualifier.describe();
     let (detail, required) = match parameter.kind {
         TaParamKind::Source => ("series float".to_string(), true),
         TaParamKind::SourceDefaulted(series) => {
@@ -840,7 +843,7 @@ fn ta_parameter(parameter: &TaParam) -> ParameterInfo {
         TaParamKind::Condition => ("series bool".to_string(), true),
         TaParamKind::ConstInt { min, max, default } => (
             format!(
-                "const int ({min}..={max}){}",
+                "{qualifier} int ({min}..={max}){}",
                 default
                     .map(|value| format!(" = {value}"))
                     .unwrap_or_default()
@@ -849,16 +852,16 @@ fn ta_parameter(parameter: &TaParam) -> ParameterInfo {
         ),
         TaParamKind::ConstFloat { positive, optional } => (
             if positive {
-                "const float (> 0)".to_string()
+                format!("{qualifier} float (> 0)")
             } else {
-                "const float".to_string()
+                format!("{qualifier} float")
             },
             !optional,
         ),
-        TaParamKind::ConstPercent => ("const float (0..=100)".to_string(), true),
+        TaParamKind::ConstPercent => (format!("{qualifier} float (0..=100)"), true),
         TaParamKind::ConstBool { default } => (
             format!(
-                "const bool{}",
+                "{qualifier} bool{}",
                 default
                     .map(|value| format!(" = {value}"))
                     .unwrap_or_default()
@@ -867,7 +870,7 @@ fn ta_parameter(parameter: &TaParam) -> ParameterInfo {
         ),
         TaParamKind::ConstTimeframe { default } => (
             format!(
-                "const timeframe{}",
+                "{qualifier} string{}",
                 default
                     .map(|value| format!(" = {value}s"))
                     .unwrap_or_default()
@@ -1492,6 +1495,22 @@ mod tests {
         let sma = language_item("ta.sma").expect("ta.sma registered");
         assert_eq!(sma.kind, LanguageItemKind::Function);
         assert!(sma.signature.as_deref().unwrap().contains("length"));
+        // Each length shows the qualifier the checker accepts (issue #48).
+        let length = |name: &str| {
+            language_function(name)
+                .unwrap()
+                .parameters
+                .iter()
+                .find(|parameter| parameter.label == "length")
+                .unwrap()
+                .detail
+                .clone()
+        };
+        assert_eq!(length("ta.sma"), "series int");
+        assert_eq!(length("ta.change"), "input int = 1");
+        assert_eq!(length("ta.ema"), "simple int (1..=100000)");
+        assert_eq!(length("ta.wma"), "series int (1..=100000)");
+        assert_eq!(length("ta.rsi"), "input int (1..=100000)");
         assert_eq!(language_item("close").unwrap().detail, "series float");
         assert_eq!(
             language_item("time").unwrap().kind,

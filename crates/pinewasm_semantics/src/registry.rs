@@ -15,8 +15,10 @@ use std::sync::OnceLock;
 
 /// Parameter kind of an **engine-backed** stateful builtin (`ta.ema`,
 /// `fixnan`, `math.sum`, ...). Runtime operands (`Source`, `Condition`)
-/// become `CALL_TA` stack operands; the const kinds are literals baked into
-/// the call site's `TaStateDecl::params` (in signature order).
+/// become `CALL_TA` stack operands; the const kinds are values baked into
+/// the call site's `TaStateDecl::params` (in signature order). A baked value
+/// is fixed before the first bar, but it need not be a `const`: which
+/// qualifiers a parameter accepts is its [`TaParam::max_qualifier`].
 ///
 /// This is the *front-end* taxonomy: it drives argument checking and
 /// diagnostics in the analyzer only. It deliberately does **not** share a
@@ -35,28 +37,48 @@ pub enum TaParamKind {
     SourceDefaulted(BuiltinSeries),
     /// `series bool` condition (`ta.barssince`, `ta.valuewhen`).
     Condition,
-    /// A const int literal within `min..=max`, baked as-is; optional when
-    /// `default` is set.
+    /// An int within `min..=max`, baked as-is; optional when `default` is
+    /// set. A literal, an input, or a calculation of them is baked; a
+    /// parameter whose [`TaParam::max_qualifier`] is weaker than `input` is
+    /// lowered onto a run-time window instead (`ta.ema`, `ta.wma`, ...).
     ConstInt {
         min: i64,
         max: i64,
         default: Option<i64>,
     },
-    /// A const numeric literal (int- or float-form), baked as `f64::to_bits`;
+    /// A numeric literal or input (int- or float-form), baked as `f64::to_bits`;
     /// must be finite, and strictly positive when `positive`. Optional (trailing)
     /// when `optional` — an omitted argument bakes no param (`ta.vwap`'s
     /// `stdev_mult`, whose presence selects the banded tuple overload).
     ConstFloat { positive: bool, optional: bool },
-    /// A const numeric literal within `0 ..= 100` inclusive, baked as
+    /// A numeric literal or input within `0 ..= 100` inclusive, baked as
     /// `f64::to_bits` (the `ta.percentile_*` percentage).
     ConstPercent,
     /// A const `true`/`false` literal, baked as 1/0; optional when `default`
     /// is set.
     ConstBool { default: Option<bool> },
-    /// A const `timeframe` string literal (`timeframe.change`). The compiler
-    /// bakes the timeframe's length in seconds (a positive `i64`) as the const
-    /// param. Optional when `default` is set.
+    /// A `timeframe` string (`timeframe.change`). Its only user is lowered
+    /// onto `time(timeframe)` before any param is baked, so it accepts a
+    /// `series string`; see its declared [`TaParam::max_qualifier`].
+    /// Optional when `default` is set.
     ConstTimeframe { default: Option<i64> },
+}
+
+impl TaParamKind {
+    /// The strongest qualifier the analyzer bakes for this kind: runtime
+    /// operands take `series`, numeric values fixed before the first bar take
+    /// `input`, and a bool must be a `true`/`false` literal.
+    pub const fn baked_max_qualifier(self) -> Qualifier {
+        match self {
+            TaParamKind::Source | TaParamKind::SourceDefaulted(_) | TaParamKind::Condition => {
+                Qualifier::Series
+            }
+            TaParamKind::ConstInt { .. }
+            | TaParamKind::ConstFloat { .. }
+            | TaParamKind::ConstPercent => Qualifier::Input,
+            TaParamKind::ConstBool { .. } | TaParamKind::ConstTimeframe { .. } => Qualifier::Const,
+        }
+    }
 }
 
 /// One parameter of an engine-backed stateful builtin.
@@ -64,9 +86,32 @@ pub enum TaParamKind {
 pub struct TaParam {
     pub name: &'static str,
     pub kind: TaParamKind,
+    /// The strongest qualifier an argument may have. The analyzer reads it to
+    /// choose a run-time route for a length (`simple` or `series`), and the
+    /// builtin catalog and language server publish it, so the published
+    /// signature is the one the checker enforces.
+    pub max_qualifier: Qualifier,
 }
 
 impl TaParam {
+    /// A parameter that accepts what its kind bakes
+    /// ([`TaParamKind::baked_max_qualifier`]).
+    pub const fn new(name: &'static str, kind: TaParamKind) -> Self {
+        TaParam {
+            name,
+            kind,
+            max_qualifier: kind.baked_max_qualifier(),
+        }
+    }
+
+    /// The same parameter with a different qualifier ceiling: a length that
+    /// also has a run-time route.
+    #[must_use]
+    pub const fn accepting(mut self, max_qualifier: Qualifier) -> Self {
+        self.max_qualifier = max_qualifier;
+        self
+    }
+
     pub fn required(&self) -> bool {
         match self.kind {
             TaParamKind::ConstInt { default, .. } => default.is_none(),
@@ -673,6 +718,25 @@ pub struct BuiltinFunction {
     pub ta_engine: Option<Vec<TaParam>>,
 }
 
+impl BuiltinFunction {
+    /// The strongest qualifier the `length` parameter of a stateful `ta.*`
+    /// function accepts, from whichever table declares it. `simple` and
+    /// `series` select the analyzer's run-time routes.
+    pub fn ta_length_qualifier(&self) -> Option<Qualifier> {
+        match &self.ta_engine {
+            Some(engine) => engine
+                .iter()
+                .find(|param| param.name == "length")
+                .map(|param| param.max_qualifier),
+            None => self
+                .params
+                .iter()
+                .find(|param| param.name == "length")
+                .map(|param| param.max_qualifier),
+        }
+    }
+}
+
 // Chart-type context variables are stored as literals by the headless host,
 // but this catalog classifies them as Simple and permits their direct history. Keep
 // registration, qualification and history capability on this exact catalog;
@@ -1134,11 +1198,16 @@ impl BuiltinRegistry {
 
         // Stateful ta.* functions. Adding one is a table entry: name, the
         // TaFunc tag, and whether the length is optional.
+        // The length qualifier is the analyzer's route: `ta.sma` also has a
+        // run-time window (`WINDOW_MEAN_DYNAMIC`), `ta.change` does not.
         functions.insert(
             "ta.change",
-            ta_function("ta.change", TaFunc::Change, Some(1)),
+            ta_function("ta.change", TaFunc::Change, Some(1), Qualifier::Input),
         );
-        functions.insert("ta.sma", ta_function("ta.sma", TaFunc::Sma, None));
+        functions.insert(
+            "ta.sma",
+            ta_function("ta.sma", TaFunc::Sma, None, Qualifier::Series),
+        );
 
         // Engine-backed stateful builtins (`CALL_TA`). Adding one is a
         // table entry here plus a `TaFunc` data-table row and a VM state
@@ -2147,7 +2216,15 @@ fn calendar_function(name: &'static str, field: CalendarField) -> BuiltinFunctio
 /// `default_length` is `Some(n)`, the length argument is optional and
 /// defaults to `n`; otherwise it is required. Either way it must be an int
 /// literal within [`TA_LENGTH_RANGE`] (`E0219`).
-fn ta_function(name: &'static str, func: TaFunc, default_length: Option<i64>) -> BuiltinFunction {
+/// A slot-based stateful `ta.*` function. `length_qualifier` is the
+/// strongest length the analyzer accepts: `input` when the window is fixed
+/// before the first bar, `series` when a run-time window also exists.
+fn ta_function(
+    name: &'static str,
+    func: TaFunc,
+    default_length: Option<i64>,
+    length_qualifier: Qualifier,
+) -> BuiltinFunction {
     BuiltinFunction {
         name,
         params: vec![
@@ -2158,7 +2235,7 @@ fn ta_function(name: &'static str, func: TaFunc, default_length: Option<i64>) ->
                 name: "length",
                 ty: Type::Int,
                 type_rule: ParamTypeRule::Declared,
-                max_qualifier: Qualifier::Const,
+                max_qualifier: length_qualifier,
                 required: default_length.is_none(),
                 int_literal_range: Some(TA_LENGTH_RANGE),
                 default_int: default_length,
@@ -2201,99 +2278,108 @@ fn ta_engine_function(name: &'static str, func: TaFunc, params: Vec<TaParam>) ->
 /// `ta.*` batch). One entry per function. Open assumptions are listed in
 /// `docs/language-support.md`.
 fn ta_engine_functions() -> Vec<BuiltinFunction> {
-    let src = |name: &'static str| TaParam {
-        name,
-        kind: TaParamKind::Source,
+    let src = |name: &'static str| TaParam::new(name, TaParamKind::Source);
+    let cond = |name: &'static str| TaParam::new(name, TaParamKind::Condition);
+    let length = || {
+        TaParam::new(
+            "length",
+            TaParamKind::ConstInt {
+                min: TA_LENGTH_RANGE.0,
+                max: TA_LENGTH_RANGE.1,
+                default: None,
+            },
+        )
     };
-    let cond = |name: &'static str| TaParam {
-        name,
-        kind: TaParamKind::Condition,
-    };
-    let length = || TaParam {
-        name: "length",
-        kind: TaParamKind::ConstInt {
-            min: TA_LENGTH_RANGE.0,
-            max: TA_LENGTH_RANGE.1,
-            default: None,
-        },
-    };
-    let biased = TaParam {
-        name: "biased",
-        kind: TaParamKind::ConstBool {
+    let biased = TaParam::new(
+        "biased",
+        TaParamKind::ConstBool {
             default: Some(true),
         },
+    );
+    let percentage = TaParam::new("percentage", TaParamKind::ConstPercent);
+    let pos_float = |name: &'static str| {
+        TaParam::new(
+            name,
+            TaParamKind::ConstFloat {
+                positive: true,
+                optional: false,
+            },
+        )
     };
-    let percentage = TaParam {
-        name: "percentage",
-        kind: TaParamKind::ConstPercent,
+    let any_float = |name: &'static str| {
+        TaParam::new(
+            name,
+            TaParamKind::ConstFloat {
+                positive: false,
+                optional: false,
+            },
+        )
     };
-    let pos_float = |name: &'static str| TaParam {
-        name,
-        kind: TaParamKind::ConstFloat {
-            positive: true,
-            optional: false,
-        },
+    let bars = |name: &'static str| {
+        TaParam::new(
+            name,
+            TaParamKind::ConstInt {
+                min: 1,
+                max: TA_LENGTH_RANGE.1,
+                default: None,
+            },
+        )
     };
-    let any_float = |name: &'static str| TaParam {
-        name,
-        kind: TaParamKind::ConstFloat {
-            positive: false,
-            optional: false,
-        },
-    };
-    let bars = |name: &'static str| TaParam {
-        name,
-        kind: TaParamKind::ConstInt {
-            min: 1,
-            max: TA_LENGTH_RANGE.1,
-            default: None,
-        },
-    };
-    let pivot_bars = |name: &'static str| TaParam {
-        name,
-        kind: TaParamKind::ConstInt {
-            min: 0,
-            max: TA_LENGTH_RANGE.1,
-            default: None,
-        },
+    let pivot_bars = |name: &'static str| {
+        TaParam::new(
+            name,
+            TaParamKind::ConstInt {
+                min: 0,
+                max: TA_LENGTH_RANGE.1,
+                default: None,
+            },
+        )
     };
     let src_len = |name: &'static str, func: TaFunc| {
         ta_engine_function(name, func, vec![src("source"), length()])
     };
-    let src_len_defaulted = |name: &'static str, func: TaFunc, series: BuiltinSeries| {
+    // A length that the analyzer also accepts at run time (`ta.rs`,
+    // `analyze_ta_engine_call`): `simple` for `ta.ema`, `series` for the
+    // run-time windows.
+    let src_runtime_len = |name: &'static str, func: TaFunc, qualifier: Qualifier| {
         ta_engine_function(
             name,
             func,
-            vec![
-                TaParam {
-                    name: "source",
-                    kind: TaParamKind::SourceDefaulted(series),
-                },
-                length(),
-            ],
+            vec![src("source"), length().accepting(qualifier)],
         )
     };
+    let src_len_defaulted =
+        |name: &'static str, func: TaFunc, series: BuiltinSeries, qualifier: Qualifier| {
+            ta_engine_function(
+                name,
+                func,
+                vec![
+                    TaParam::new("source", TaParamKind::SourceDefaulted(series)),
+                    length().accepting(qualifier),
+                ],
+            )
+        };
     vec![
         ta_engine_function("fixnan", TaFunc::Fixnan, vec![src("source")]),
         src_len("math.sum", TaFunc::MathSum),
-        src_len("ta.ema", TaFunc::Ema),
+        src_runtime_len("ta.ema", TaFunc::Ema, Qualifier::Simple),
         src_len("ta.rma", TaFunc::Rma),
-        src_len("ta.wma", TaFunc::Wma),
-        src_len("ta.vwma", TaFunc::Vwma),
+        src_runtime_len("ta.wma", TaFunc::Wma, Qualifier::Series),
+        src_runtime_len("ta.vwma", TaFunc::Vwma, Qualifier::Series),
         // hma's inner wma over length/2 needs length >= 2.
         ta_engine_function(
             "ta.hma",
             TaFunc::Hma,
             vec![
                 src("source"),
-                TaParam {
-                    name: "length",
-                    kind: TaParamKind::ConstInt {
+                TaParam::new(
+                    "length",
+                    TaParamKind::ConstInt {
                         min: 2,
                         max: TA_LENGTH_RANGE.1,
                         default: None,
                     },
-                },
+                ),
             ],
         ),
         ta_engine_function("ta.swma", TaFunc::Swma, vec![src("source")]),
@@ -2303,28 +2389,28 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             vec![
                 src("series"),
                 length(),
-                TaParam {
-                    name: "offset",
-                    kind: TaParamKind::ConstFloat {
+                TaParam::new(
+                    "offset",
+                    TaParamKind::ConstFloat {
                         positive: false,
                         optional: false,
                     },
-                },
-                TaParam {
-                    name: "sigma",
-                    kind: TaParamKind::ConstFloat {
+                ),
+                TaParam::new(
+                    "sigma",
+                    TaParamKind::ConstFloat {
                         positive: true,
                         optional: false,
                     },
-                },
+                ),
                 // `floor = true` truncates the offset calculation to a whole
                 // bar before weighting.
-                TaParam {
-                    name: "floor",
-                    kind: TaParamKind::ConstBool {
+                TaParam::new(
+                    "floor",
+                    TaParamKind::ConstBool {
                         default: Some(false),
                     },
-                },
+                ),
             ],
         ),
         src_len("ta.rsi", TaFunc::Rsi),
@@ -2332,10 +2418,10 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         ta_engine_function(
             "ta.tr",
             TaFunc::Tr,
-            vec![TaParam {
-                name: "handle_na",
-                kind: TaParamKind::ConstBool { default: None },
-            }],
+            vec![TaParam::new(
+                "handle_na",
+                TaParamKind::ConstBool { default: None },
+            )],
         ),
         ta_engine_function(
             "ta.stdev",
@@ -2348,10 +2434,30 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             TaFunc::Variance,
             vec![src("source"), length(), biased],
         ),
-        src_len_defaulted("ta.highest", TaFunc::Highest, BuiltinSeries::High),
-        src_len_defaulted("ta.lowest", TaFunc::Lowest, BuiltinSeries::Low),
-        src_len_defaulted("ta.highestbars", TaFunc::HighestBars, BuiltinSeries::High),
-        src_len_defaulted("ta.lowestbars", TaFunc::LowestBars, BuiltinSeries::Low),
+        src_len_defaulted(
+            "ta.highest",
+            TaFunc::Highest,
+            BuiltinSeries::High,
+            Qualifier::Series,
+        ),
+        src_len_defaulted(
+            "ta.lowest",
+            TaFunc::Lowest,
+            BuiltinSeries::Low,
+            Qualifier::Series,
+        ),
+        src_len_defaulted(
+            "ta.highestbars",
+            TaFunc::HighestBars,
+            BuiltinSeries::High,
+            Qualifier::Input,
+        ),
+        src_len_defaulted(
+            "ta.lowestbars",
+            TaFunc::LowestBars,
+            BuiltinSeries::Low,
+            Qualifier::Input,
+        ),
         src_len("ta.mom", TaFunc::Mom),
         src_len("ta.roc", TaFunc::Roc),
         ta_engine_function("ta.cum", TaFunc::Cum, vec![src("source")]),
@@ -2379,14 +2485,14 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             vec![
                 cond("condition"),
                 src("source"),
-                TaParam {
-                    name: "occurrence",
-                    kind: TaParamKind::ConstInt {
+                TaParam::new(
+                    "occurrence",
+                    TaParamKind::ConstInt {
                         min: 0,
                         max: 100_000,
                         default: None,
                     },
-                },
+                ),
             ],
         ),
         ta_engine_function(
@@ -2395,14 +2501,14 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             vec![
                 src("source"),
                 length(),
-                TaParam {
-                    name: "offset",
-                    kind: TaParamKind::ConstInt {
+                TaParam::new(
+                    "offset",
+                    TaParamKind::ConstInt {
                         min: 0,
                         max: 100_000,
                         default: None,
                     },
-                },
+                ),
             ],
         ),
         src_len("ta.rising", TaFunc::Rising),
@@ -2416,8 +2522,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             TaFunc::Correlation,
             vec![src("source1"), src("source2"), length()],
         ),
-        src_len("ta.median", TaFunc::Median),
-        src_len("ta.mode", TaFunc::Mode),
+        src_runtime_len("ta.median", TaFunc::Median, Qualifier::Series),
+        src_runtime_len("ta.mode", TaFunc::Mode, Qualifier::Series),
         ta_engine_function(
             "ta.percentile_linear_interpolation",
             TaFunc::PercentileLinearInterpolation,
@@ -2429,7 +2535,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             vec![src("source"), length(), percentage],
         ),
         src_len("ta.percentrank", TaFunc::PercentRank),
-        src_len("ta.range", TaFunc::Range),
+        src_runtime_len("ta.range", TaFunc::Range, Qualifier::Series),
         ta_engine_function("ta.mfi", TaFunc::Mfi, vec![src("series"), length()]),
         ta_engine_function("ta.wpr", TaFunc::Wpr, vec![length()]),
         // Variable-style builtins: empty signatures. They read market data
@@ -2463,14 +2569,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             TaFunc::Tsi,
             vec![
                 src("source"),
-                TaParam {
-                    name: "short_length",
-                    kind: length().kind,
-                },
-                TaParam {
-                    name: "long_length",
-                    kind: length().kind,
-                },
+                TaParam::new("short_length", length().kind),
+                TaParam::new("long_length", length().kind),
             ],
         ),
         src_len("ta.rci", TaFunc::Rci),
@@ -2486,22 +2586,19 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
                 src("series"),
                 length(),
                 any_float("mult"),
-                TaParam {
-                    name: "useTrueRange",
-                    kind: TaParamKind::ConstBool {
+                TaParam::new(
+                    "useTrueRange",
+                    TaParamKind::ConstBool {
                         default: Some(true),
                     },
-                },
+                ),
             ],
         ),
         ta_engine_function(
             "ta.pivothigh",
             TaFunc::PivotHigh,
             vec![
-                TaParam {
-                    name: "source",
-                    kind: TaParamKind::SourceDefaulted(BuiltinSeries::High),
-                },
+                TaParam::new("source", TaParamKind::SourceDefaulted(BuiltinSeries::High)),
                 pivot_bars("leftbars"),
                 pivot_bars("rightbars"),
             ],
@@ -2510,10 +2607,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             "ta.pivotlow",
             TaFunc::PivotLow,
             vec![
-                TaParam {
-                    name: "source",
-                    kind: TaParamKind::SourceDefaulted(BuiltinSeries::Low),
-                },
+                TaParam::new("source", TaParamKind::SourceDefaulted(BuiltinSeries::Low)),
                 pivot_bars("leftbars"),
                 pivot_bars("rightbars"),
             ],
@@ -2526,10 +2620,10 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         ta_engine_function(
             "timeframe.change",
             TaFunc::TimeframeChange,
-            vec![TaParam {
-                name: "timeframe",
-                kind: TaParamKind::ConstTimeframe { default: None },
-            }],
+            vec![
+                TaParam::new("timeframe", TaParamKind::ConstTimeframe { default: None })
+                    .accepting(Qualifier::Series),
+            ],
         ),
         // Tuple-returning engine functions (`[a, b, c] = f(...)`). Each pushes
         // three values; only a destructuring declaration may consume them.
@@ -2538,18 +2632,9 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             TaFunc::Macd,
             vec![
                 src("source"),
-                TaParam {
-                    name: "fastlen",
-                    kind: length().kind,
-                },
-                TaParam {
-                    name: "slowlen",
-                    kind: length().kind,
-                },
-                TaParam {
-                    name: "siglen",
-                    kind: length().kind,
-                },
+                TaParam::new("fastlen", length().kind),
+                TaParam::new("slowlen", length().kind),
+                TaParam::new("siglen", length().kind),
             ],
         ),
         ta_engine_function(
@@ -2564,12 +2649,12 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
                 src("series"),
                 length(),
                 any_float("mult"),
-                TaParam {
-                    name: "useTrueRange",
-                    kind: TaParamKind::ConstBool {
+                TaParam::new(
+                    "useTrueRange",
+                    TaParamKind::ConstBool {
                         default: Some(true),
                     },
-                },
+                ),
             ],
         ),
         ta_engine_function(
@@ -2584,10 +2669,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             TaFunc::Supertrend,
             vec![
                 any_float("factor"),
-                TaParam {
-                    name: "atrPeriod",
-                    kind: length().kind,
-                },
+                TaParam::new("atrPeriod", length().kind),
             ],
         ),
     ]

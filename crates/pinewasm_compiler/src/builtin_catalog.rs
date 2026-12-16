@@ -10,6 +10,11 @@
 //! table's own key, so a disagreement between two tables stays visible rather
 //! than being reconciled here. It does not describe how an analyzer treats any
 //! particular call; that is determined by the analyzer code.
+//!
+//! Registry and TA engine parameter rows carry `maxQualifier`, the strongest
+//! qualifier the checker accepts for that parameter. For a TA engine row it is the one the analyzer
+//! reads to choose a run-time length route; the `const` in a rule `kind`
+//! names how a value is baked, not the qualifier it must have.
 
 use pinewasm_hir::drawing::{
     drawing_function_surface, drawing_series_surface, DrawingParameterSpec, DrawingReturnQualifier,
@@ -303,6 +308,7 @@ fn ta_param_entry((position, param): (usize, &TaParam)) -> Value {
         ("name", json(param.name)),
         ("position", json(position)),
         ("required", json(param.required())),
+        ("maxQualifier", json(param.max_qualifier.describe())),
         ("rule", rule),
     ])
 }
