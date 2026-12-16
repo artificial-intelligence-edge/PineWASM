@@ -1927,3 +1927,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod ring_last_tests;

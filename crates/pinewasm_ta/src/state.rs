@@ -204,12 +204,27 @@ pub(crate) mod tie_policy {
 
     std::thread_local! {
         static PLATFORM: Cell<Policy> = const { Cell::new(Policy::HostF64) };
+        static IEEE: Cell<bool> = const { Cell::new(false) };
+        static MIXED: Cell<u64> = const { Cell::new(0) };
         static COIN: Cell<u64> = const { Cell::new(0x9e37_79b9_7f4a_7c15) };
     }
 
     /// Select the modelled target for this thread; returns the previous one.
     pub(crate) fn set_platform(policy: Policy) -> Policy {
         PLATFORM.with(|p| p.replace(policy))
+    }
+
+    /// Make every `max`/`min`, the raw ones included, the deterministic
+    /// definition: the engine with IEEE `maximum`/`minimum` at every site.
+    /// Returns the previous setting.
+    pub(crate) fn set_ieee(on: bool) -> bool {
+        IEEE.with(|l| l.replace(on))
+    }
+
+    /// How many `max`/`min` calls on this thread had one operand `+0.0` and
+    /// the other `-0.0`.
+    pub(crate) fn mixed_ties() -> u64 {
+        MIXED.with(Cell::get)
     }
 
     /// The next pseudo-random bit (xorshift64).
@@ -240,8 +255,19 @@ pub(crate) mod tie_policy {
         }
     }
 
+    fn note(a: f64, b: f64) -> Policy {
+        if a == b && a.is_sign_negative() != b.is_sign_negative() {
+            MIXED.with(|m| m.set(m.get() + 1));
+        }
+        PLATFORM.with(Cell::get)
+    }
+
     pub(super) fn platform_max(a: f64, b: f64) -> f64 {
-        match PLATFORM.with(Cell::get) {
+        let policy = note(a, b);
+        if IEEE.with(Cell::get) {
+            return super::fmax_full(a, b);
+        }
+        match policy {
             Policy::HostF64 => a.max(b),
             Policy::LeftWins => left_max(a, b),
             Policy::RightWins => left_max(b, a),
@@ -251,7 +277,11 @@ pub(crate) mod tie_policy {
     }
 
     pub(super) fn platform_min(a: f64, b: f64) -> f64 {
-        match PLATFORM.with(Cell::get) {
+        let policy = note(a, b);
+        if IEEE.with(Cell::get) {
+            return super::fmin_full(a, b);
+        }
+        match policy {
             Policy::HostF64 => a.min(b),
             Policy::LeftWins => left_min(a, b),
             Policy::RightWins => left_min(b, a),
@@ -2612,3 +2642,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod malformed_decl_tests;

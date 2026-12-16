@@ -4530,3 +4530,12 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod signed_zero_tie_tests;
+
+#[cfg(test)]
+mod kc_bar_span_tests;
+
+#[cfg(all(test, feature = "aeneas"))]
+mod generic_twin_tests;
