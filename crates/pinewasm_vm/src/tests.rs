@@ -17,6 +17,7 @@ mod kernel_edges;
 mod loop_bound;
 mod math_chain;
 mod numeric_stack;
+mod read_builtin_residual;
 mod slot_branch;
 mod slot_pairs;
 mod store_read;

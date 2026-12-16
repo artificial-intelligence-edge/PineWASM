@@ -2639,3 +2639,5 @@ mod tests {
 
 #[cfg(test)]
 mod malformed_decl_tests;
+#[cfg(test)]
+mod shape_sink_tests;
