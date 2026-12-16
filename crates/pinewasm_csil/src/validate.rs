@@ -4413,3 +4413,6 @@ mod ta_binding_default_tests {
         assert_eq!(calls.get(), 3);
     }
 }
+
+#[cfg(test)]
+mod rejection_diagnostic_tests;
