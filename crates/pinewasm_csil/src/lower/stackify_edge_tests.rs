@@ -424,3 +424,95 @@ fn flow_alias_plan_declines_code_with_an_out_of_range_jump() {
         assert_eq!(aliases, vec![0, 1], "exit {exit}");
     }
 }
+
+/// The unreachable region after a returning entry block in which `b2`
+/// reaches `b1` over the `to_b1` edge of its terminator (and `b3` over the
+/// other edge, if any). `b2` leaves `v0` on the stack and each successor
+/// discards it.
+fn dead_source_above_its_successor(to_b1: &str) -> MirBody {
+    let cond = ValueId(1);
+    let (terminator, branches) = match to_b1 {
+        "jump" => (jump(1), false),
+        "then" | "else" => {
+            let (then_block, else_block) = if to_b1 == "then" { (1, 3) } else { (3, 1) };
+            let branch = Terminator::Branch {
+                cond,
+                then_block: BlockId(then_block),
+                else_block: BlockId(else_block),
+                span: span(22),
+            };
+            (branch, true)
+        }
+        "written" | "unwritten" => {
+            let (written, unwritten) = if to_b1 == "written" { (1, 3) } else { (3, 1) };
+            let branch = Terminator::BranchIfSlotWritten {
+                slot: SeriesSlot(0),
+                written_block: BlockId(written),
+                unwritten_block: BlockId(unwritten),
+                span: span(22),
+            };
+            (branch, true)
+        }
+        other => panic!("unknown edge {other}"),
+    };
+    let mut head = vec![konst(0, Value::Int(7))];
+    if matches!(terminator, Terminator::Branch { .. }) {
+        head.push(konst(1, Value::Bool(true)));
+    }
+    let mut blocks = vec![
+        block(0, vec![], ret()),
+        block(1, vec![discard(0)], ret()),
+        block(2, head, terminator),
+    ];
+    if branches {
+        blocks.push(block(3, vec![discard(0)], ret()));
+    }
+    body(blocks)
+}
+
+/// A dead block whose only predecessor is a later dead block is not a
+/// root, whichever terminator edge reaches it: the source `b2` is rooted
+/// first, so `b1` is entered with the `v0` that `b2` left and pops it.
+/// Rooting `b1` with an empty stack would underflow at its discard.
+#[test]
+fn dead_region_is_rooted_at_its_source_over_every_edge_kind() {
+    use CsilInstr::{Jump, JumpIfFalse, JumpIfSlotWritten, Pop, PushBool, PushI64, Return};
+    let prefix = [Return, Pop, Return, PushI64(7)];
+    let cases = [
+        ("jump", vec![Jump { target: 1 }]),
+        (
+            "then",
+            vec![
+                PushBool(true),
+                JumpIfFalse { target: 7 },
+                Jump { target: 1 },
+                Pop,
+                Return,
+            ],
+        ),
+        (
+            "else",
+            vec![PushBool(true), JumpIfFalse { target: 1 }, Pop, Return],
+        ),
+        (
+            "written",
+            vec![JumpIfSlotWritten { slot: 0, target: 1 }, Pop, Return],
+        ),
+        (
+            "unwritten",
+            vec![
+                JumpIfSlotWritten { slot: 0, target: 6 },
+                Jump { target: 1 },
+                Pop,
+                Return,
+            ],
+        ),
+    ];
+    for (edge, tail) in cases {
+        let program = lower_mir(&dead_source_above_its_successor(edge))
+            .unwrap_or_else(|error| panic!("{edge}: {error}"));
+        let mut expected = prefix.to_vec();
+        expected.extend(tail);
+        assert_eq!(program.main().code, expected, "{edge}");
+    }
+}
