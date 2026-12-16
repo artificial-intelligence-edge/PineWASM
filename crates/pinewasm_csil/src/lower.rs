@@ -4836,3 +4836,6 @@ plot(10.0 + (close > open ? (high > low ? high : low) : close))
         );
     }
 }
+
+#[cfg(test)]
+mod stackify_edge_tests;
