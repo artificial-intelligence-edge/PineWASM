@@ -220,8 +220,10 @@ fn direct_active_dependency_on_a_non_bool_input_is_rejected() {
 
 #[test]
 fn active_expression_node_limit_is_reported_once() {
-    // A full binary tree of depth 9 has 511 nodes, well past the 256-node
-    // limit, and stays inside the nesting limit.
+    // `tree(9)` is a full binary tree of 1023 nodes, well past the 256-node
+    // limit, and stays inside the nesting limit. The walk passes the limit
+    // inside the left subtree, so several more nodes are still visited after
+    // the 257th; only the first of them reports.
     fn tree(depth: usize) -> InputActiveExpr {
         if depth == 0 {
             InputActiveExpr::Input { input: 0 }
@@ -234,12 +236,21 @@ fn active_expression_node_limit_is_reported_once() {
         }
     }
     let mut p = program();
-    p.inputs[1].active.expression = Some(tree(8));
+    p.inputs[1].active.expression = Some(tree(9));
     p.inputs[1].active.dependencies = vec![0];
     assert_eq!(
         rejections(&p),
         input_errors(1, &["active expression exceeds the 256-node limit"])
     );
+
+    // Exactly 256 nodes (255 in the tree plus one unary node) is accepted.
+    let mut p = program();
+    p.inputs[1].active.expression = Some(InputActiveExpr::Unary {
+        op: pinewasm_hir::InputActiveUnaryOp::Not,
+        operand: Box::new(tree(7)),
+    });
+    p.inputs[1].active.dependencies = vec![0];
+    validate_program(&p).expect("256 nodes is inside the limit");
 }
 
 #[test]
@@ -333,6 +344,14 @@ fn active_expression_calls_check_name_arity_and_argument_count() {
                 "active expression call `math.min` has too many arguments".to_string(),
             ],
         ),
+        // At the argument limit only the arity is wrong.
+        (
+            call("math.min", MAX_INPUT_ACTIVE_CALL_ARGUMENTS),
+            vec![format!(
+                "active expression call `math.min` expects 2..=10 arguments, got \
+                 {MAX_INPUT_ACTIVE_CALL_ARGUMENTS}"
+            )],
+        ),
         (
             call("", too_many),
             vec![
@@ -346,6 +365,12 @@ fn active_expression_calls_check_name_arity_and_argument_count() {
         p.inputs[1].active.expression = Some(expression);
         let messages: Vec<&str> = messages.iter().map(String::as_str).collect();
         assert_eq!(rejections(&p), input_errors(1, &messages));
+    }
+    // Both ends of each arity range are accepted.
+    for (function, argc) in [("math.max", 2), ("math.max", 10), ("nz", 1), ("nz", 2)] {
+        let mut p = program();
+        p.inputs[1].active.expression = Some(call(function, argc));
+        validate_program(&p).expect("arity in range");
     }
     // A 64-byte name is still a name; it is reported as unsupported.
     let mut p = program();
