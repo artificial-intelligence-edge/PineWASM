@@ -1,0 +1,9 @@
+//! Rollback, calendar, resampling and snapshot properties whose earlier
+//! tests compared against removed reference copies. Every expected value
+//! here comes from a batch run, a stated contract or arithmetic in the test.
+
+mod calendar_sweeps;
+mod fill_recalculation;
+mod random_rollback;
+mod resample_extremes;
+mod snapshot_round_trip;

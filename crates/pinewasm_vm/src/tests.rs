@@ -8840,6 +8840,7 @@ mod chart_relative_requests;
 mod exchange_timezones;
 #[path = "tests/time_htf_realtime.rs"]
 mod time_htf_realtime;
+mod vm_session_group;
 
 #[path = "tests/drawing_na_getters.rs"]
 mod drawing_na_getters;
@@ -17534,10 +17535,13 @@ fn calc_on_order_fills_recalculates_once_for_a_multi_fill_tick() {
         "strategy(\"S\", initial_capital=10000, calc_on_order_fills=true)\n",
         "varip int executions = 0\n",
         "executions += 1\n",
+        "var int bars = 0\n",
+        "bars += 1\n",
         "if bar_index == 0\n",
         "    strategy.order(\"A\", strategy.long, qty=1)\n",
         "    strategy.order(\"B\", strategy.long, qty=1)\n",
         "plot(executions)\n",
+        "plot(bars)\n",
     );
     let outcome = run_strategy_full(
         source,
@@ -17551,6 +17555,11 @@ fn calc_on_order_fills_recalculates_once_for_a_multi_fill_tick() {
         floats(&outcome.plots[0].values),
         vec![Some(1.0), Some(3.0), Some(4.0)],
         "two fills on one available tick schedule one fill recalculation"
+    );
+    assert_eq!(
+        floats(&outcome.plots[1].values),
+        vec![Some(1.0), Some(2.0), Some(3.0)],
+        "every run of a bar after its fill recalculation starts from the bar-open `var` state"
     );
 }
 
