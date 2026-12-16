@@ -1099,3 +1099,90 @@ fn engine_functions_inside_a_calendar_request_match_the_interpreter() {
         }
     }
 }
+
+#[test]
+fn a_period_comparison_guards_a_calendar_request_chosen_from_options() {
+    // `timeframe.period` compared with known strings decides whether a
+    // weekly or monthly request chosen from an options list runs. The
+    // comparison is byte for byte, as in the interpreter: on a `1W` chart
+    // the `W` option differs from the period, so the request runs and is
+    // grouped; on a `1M` chart the guard skips the request, so the monthly
+    // chart status never fires.
+    let source = concat!(
+        "strategy(\"Guarded\", initial_capital = 100000)\n",
+        "tf = input.timeframe(\"W\", \"Trend Timeframe\", options = [\"W\", \"2W\", \"M\", \"3M\"])\n",
+        "skip = timeframe.period == \"1M\" or timeframe.period == tf\n",
+        "c = skip ? close : request.security(syminfo.tickerid, tf, close)\n",
+        "plot(c, \"close\")\n",
+        "plot(skip ? 1 : 0, \"skipped\")\n",
+        "if close > c\n    strategy.entry(\"L\", strategy.long)\n",
+        "if close < c\n    strategy.close(\"L\")\n",
+    );
+    let wasm = build(source).expect("the comparison and every option are servable");
+    let options = ["W", "2W", "M", "3M"];
+    let choice = |index: usize| Choice {
+        param: "trend_timeframe",
+        index,
+        input: 0,
+        text: options[index],
+    };
+    let feeds = [
+        ("60", walk(3_000, NOV_2023, HOUR)),
+        (
+            "1D",
+            walk_missing(1_500, NOV_2023 - 900 * DAY, DAY, |i| i % 7 == 5),
+        ),
+        ("1W", walk(300, JAN_2024 - 200 * 7 * DAY, 7 * DAY)),
+        // The period is the chart text: `W` equals the `W` option, so that
+        // option skips the request while `2W` and `M` still run it.
+        ("W", walk(300, JAN_2024 - 200 * 7 * DAY, 7 * DAY)),
+        ("1M", monthly_bars()),
+    ];
+    let mut traded = 0;
+    for (chart, bars) in &feeds {
+        for exchange in [UTC, SETTLED[2]] {
+            for index in 0..options.len() {
+                traded += assert_matches(source, &wasm, bars, chart, exchange, &[choice(index)]);
+            }
+        }
+    }
+    assert!(traded > 50, "the fixture must trade: {traded}");
+    // `M` is not `1M` byte for byte, so on a chart spelled `M` the guard
+    // lets the request run for every option but `M` itself. The interpreter
+    // groups `3M` and stops on `W` and `2W`, which are below the chart; the
+    // module refuses all three with the monthly chart status, so it never
+    // returns a value where the interpreter refuses, and never copies the
+    // February and March merge.
+    let bars = monthly_bars();
+    assert_matches(source, &wasm, &bars, "M", UTC, &[choice(2)]);
+    for index in [0, 1, 3] {
+        let data = market_data(&bars, "M", UTC.timezone, UTC.session);
+        let mut run_options = RunOptions::default();
+        run_options.inputs.insert(
+            0,
+            pinewasm_hir::InputValue::String(options[index].to_string()),
+        );
+        let outcome = run(&compile_csil(source), &data, &run_options);
+        if index == 3 {
+            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        } else {
+            assert!(
+                outcome.errors[0].message.contains("lower than the chart"),
+                "{:?}",
+                outcome.errors
+            );
+        }
+        assert_eq!(
+            module_error(
+                &wasm,
+                &bars,
+                "M",
+                UTC,
+                &format!("\"trend_timeframe\":{index}")
+            ),
+            MONTHLY_CHART,
+            "{} on M",
+            options[index]
+        );
+    }
+}
