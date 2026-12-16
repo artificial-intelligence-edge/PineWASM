@@ -6661,3 +6661,8 @@ fn polyline_snapshot_allocation_is_not_a_fixed_field_charge() {
     }).expect("polyline constructor");
     assert_eq!(hosted_alloc(&program, instruction), HostedAlloc::Unbounded);
 }
+
+#[cfg(test)]
+mod gate_rejection_tests;
+#[cfg(test)]
+mod replay_agreement_tests;
