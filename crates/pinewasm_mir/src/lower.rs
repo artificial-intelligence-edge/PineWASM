@@ -2009,4 +2009,5 @@ mod risk_symbol_tests {
     }
 
     mod generated;
+    mod widened_and_merged;
 }
