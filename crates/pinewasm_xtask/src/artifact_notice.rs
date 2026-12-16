@@ -74,9 +74,9 @@ const NOTICE_INFORMATIONAL_SHA256: &str =
     "fef4ff46c2e6e8d113cde6fc6e0d39f43ffa0c16d155e1128ab2f316c3d3d748";
 const LICENSE_SHA256: &str = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0";
 const AOT_INFORMATIONAL_SHA256: &str =
-    "02d3111ec3d7b50d86ead6ca5c42957678de1022d4025daed60a68d7c1d3ac6c";
+    "d53203344b28c8d2a2fe563246a494b2cd788fd42f0217e5feac672301014d13";
 const DISTRIBUTION_INFORMATIONAL_SHA256: &str =
-    "612224c641613c20ad125a719d4631f378dd0ac0199390a0eeef116332a886f2";
+    "0cdd204a479eeed4f7a211a7e50c2b6601a645e2e9a613720926eda872fc0795";
 
 /// Documents that must contain the generated authoritative block byte-for-byte.
 pub(crate) const NOTICE_MODEL_DOCUMENTS: [&str; 3] =
