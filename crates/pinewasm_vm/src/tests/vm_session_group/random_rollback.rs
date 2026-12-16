@@ -134,3 +134,54 @@ fn incremental_batched_ticks_commit_the_batch_draws() {
     let outcome = session.advance(&ticks);
     assert_eq!(plots_of(&outcome), batch_plots(TOTAL));
 }
+
+/// Realtime ticks that re-run the last history bar, bar `HISTORY - 1`: three
+/// forming ticks, then a closing tick at the bar's own close.
+fn rerun_ticks() -> Vec<Tick> {
+    let last = HISTORY - 1;
+    FORMING
+        .iter()
+        .map(|&price| tick(last, price, false))
+        .chain([tick(last, close_of(last), true)])
+        .collect()
+}
+
+/// A re-run starts from the bar's start state (docs/runtime.md, "Realtime
+/// tick execution": the first tick "takes a `StateSnapshot` of the bar's
+/// start", and the snapshot holds the `math.random` draw counter). A re-run
+/// closing at the bar's own close therefore commits the batch draw.
+///
+/// Today the snapshot is taken after the history pass has spent bar 11's
+/// draw, so the re-run reads the next draw. With this exact feed the batch
+/// gives 95.98740765730915 at bar 11, and the one-shot and incremental
+/// re-runs give 91.80195851461323, the batch draw of bar 12. Every later
+/// draw moves by one too. The re-run branch carries ring cells forward
+/// (lib.rs, "Re-running the last committed bar") but not the draw counter.
+#[test]
+#[ignore = "known bug: a realtime re-run of the last history bar reads the next math.random draw"]
+fn a_rerun_of_the_last_history_bar_commits_its_batch_draw() {
+    let expected = batch_plots(HISTORY);
+    let one_shot = run(&compile(SOURCE), &hourly(HISTORY), &realtime(rerun_ticks()));
+    assert_eq!(plots_of(&one_shot), expected, "one-shot");
+    let program = compile(SOURCE);
+    let mut session = IncrementalSession::new(&program, &hourly(HISTORY), &RunOptions::default())
+        .expect("session");
+    assert_eq!(
+        plots_of(&session.advance(&rerun_ticks())),
+        expected,
+        "incremental"
+    );
+}
+
+/// The same root cause in a TA accumulator: `ta.cum(close)` on the re-run
+/// adds bar 11's close a second time. The closes are 100..=111, so the sum
+/// over the 12 bars is 1266; today the re-run commits 1377 (1266 + 111).
+#[test]
+#[ignore = "known bug: a realtime re-run of the last history bar adds its sample to ta.cum twice"]
+fn a_rerun_of_the_last_history_bar_does_not_add_to_ta_cum_twice() {
+    let source = "//@version=6\nindicator(\"C\")\nplot(ta.cum(close))\n";
+    let outcome = run(&compile(source), &hourly(HISTORY), &realtime(rerun_ticks()));
+    let sum: f64 = (0..HISTORY).map(close_of).sum();
+    assert_eq!(sum, 1266.0);
+    assert_eq!(plots_of(&outcome)[0][HISTORY - 1], Some(sum));
+}

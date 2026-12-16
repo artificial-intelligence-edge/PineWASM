@@ -162,3 +162,29 @@ fn an_unsorted_daily_feed_counts_days_from_the_first_bar() {
     assert_eq!(fixed_bucket_ids(&data, 86_400, 0), [0, 0, -1, -1, 1, -3]);
     assert_groups(&data, 86_400, &[0, 0, 1, 1, 2, 3], &[1, 3, 4, 5]);
 }
+
+/// A daily or weekly width on the chart clock moves the first bar to local
+/// time before taking its midnight. With the first bar at `i64::MAX` and an
+/// exchange five hours east, that sum saturates at `i64::MAX`, so the anchor
+/// is `i64::MAX`'s own midnight, `106_751_991_167` days. `i64::MAX` and
+/// `i64::MAX - 1` (also saturated) sit `25_975_807` ms past it, bucket 0.
+/// `i64::MIN + 5h` minus the anchor saturates to `i64::MIN`, which is day
+/// `-106_751_991_168` and week `floor(i64::MIN / 7 days) = -15_250_284_453`.
+#[test]
+fn a_first_bar_at_the_top_of_the_epoch_anchors_at_its_own_midnight() {
+    let data = feed(&[MAX, MAX - 1, MIN], "1W", "UTC+5");
+    assert_eq!(crate::session::timeframe_in_seconds("1W"), 7 * 86_400);
+    assert_eq!(MIN.div_euclid(DAY), -106_751_991_168);
+    assert_eq!(MIN.div_euclid(7 * DAY), -15_250_284_453);
+    assert_eq!(
+        fixed_bucket_ids(&data, 86_400, 5 * HOUR),
+        [0, 0, -106_751_991_168]
+    );
+    assert_eq!(
+        fixed_bucket_ids(&data, 7 * 86_400, 5 * HOUR),
+        [0, 0, -15_250_284_453]
+    );
+    for htf in [86_400, 7 * 86_400] {
+        assert_groups(&data, htf, &[0, 0, 1], &[1, 2]);
+    }
+}
