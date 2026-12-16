@@ -2933,6 +2933,8 @@ impl binder::ArgName<&str> for ast::CallArg {
 }
 
 #[cfg(test)]
+mod def_arity_sweep;
+#[cfg(test)]
 mod diagnostic_limit_tests;
 #[cfg(test)]
 mod inner_warning_tests;

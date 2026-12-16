@@ -4016,6 +4016,7 @@ mod registry_cache_tests {
 #[cfg(test)]
 mod suggestion_tests {
     use super::{closest, edit_distance, Leading};
+    mod front_builtin_suggestions;
 
     /// The distance the suggestions are defined by: plain Levenshtein over
     /// the first 32 characters of each name, with the whole table kept.

@@ -141,7 +141,8 @@ fn collect_from_a_collected_root_frees_only_the_unreachable() {
     assert!(heap.get(other).is_none());
     assert_eq!(heap.live_elements(), 2);
     assert_eq!(heap.len(), 1);
-    // Only the spent root remains as a root: nothing is left to free.
+    // Only the spent root is left, and it keeps nothing alive: `keep` is
+    // freed too.
     assert_eq!(heap.collect(&[spent]), 1);
     assert!(heap.is_empty());
 

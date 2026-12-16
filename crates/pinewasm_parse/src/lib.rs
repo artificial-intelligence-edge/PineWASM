@@ -42,6 +42,8 @@ mod chain_depth_tests;
 #[cfg(test)]
 mod diagnostic_limit_tests;
 #[cfg(test)]
+mod front_parse_edge_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod type_depth_tests;

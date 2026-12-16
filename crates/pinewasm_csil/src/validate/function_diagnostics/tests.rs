@@ -154,14 +154,27 @@ fn htf_diagnostic_precedes_fatal_typed_error() {
         matches!(&errors[1],ValidationError::AtInstruction{offset:2,message,..} if message.contains("operand"))
     );
 }
+/// 384 programs of eight instructions drawn from a fixed LCG stream. The
+/// stream yields both accepted and rejected programs, and the first few
+/// whose first instruction pops from the empty stack report exactly that
+/// underflow, at offset 0, and nothing else: the height preflight stops at
+/// its first error.
 #[test]
-fn fixed_seed_malformed_code_matches_old_wrapper() {
+fn fixed_seed_malformed_code_is_accepted_or_rejected_with_exact_errors() {
     use crate::CsilInstr::*;
     let base = compiled();
+    let name = base.functions[0].name.clone();
+    let underflow = |pops: u32| {
+        vec![ValidationError::AtInstruction {
+            function: name.clone(),
+            offset: 0,
+            message: format!("stack underflow: needs {pops} operand(s), stack has 0"),
+        }]
+    };
     let mut seed = 0x12345678u32;
     let mut accepted = 0;
     let mut rejected = 0;
-    for _ in 0..384 {
+    for index in 0..384 {
         let mut p = base.clone();
         let mut code = Vec::new();
         for _ in 0..8 {
@@ -183,9 +196,24 @@ fn fixed_seed_malformed_code_matches_old_wrapper() {
                 _ => PushNa,
             });
         }
+        let first = code[0].clone();
         install(&mut p, code);
         p.functions[0].max_stack = 8;
-        if differential(&p).is_empty() {
+        let errors = differential(&p);
+        // Programs 1, 7 and 8 open with PLOT_F64 (one operand), 2 and 5 with
+        // INT_ADD (two); none of them reads an invalid slot.
+        match index {
+            1 | 7 | 8 => {
+                assert_eq!(first, PlotF64 { plot_slot: 0 }, "program {index}");
+                assert_eq!(errors, underflow(1), "program {index}");
+            }
+            2 | 5 => {
+                assert_eq!(first, IntAdd, "program {index}");
+                assert_eq!(errors, underflow(2), "program {index}");
+            }
+            _ => {}
+        }
+        if errors.is_empty() {
             accepted += 1;
         } else {
             rejected += 1;

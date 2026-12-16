@@ -67,6 +67,7 @@ pub(crate) fn prefix_binding_power(kind: TokenKind) -> Option<(UnaryOp, u8)> {
 mod tests {
     use super::infix_binding_power;
     use pinewasm_syntax::TokenKind;
+    mod front_binding_power_pins;
 
     /// Every `TokenKind` variant. The `exhaustive` match below fails to
     /// compile when a variant is added, forcing this list to be updated.

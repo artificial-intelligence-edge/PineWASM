@@ -4,6 +4,8 @@
 
 use super::*;
 
+mod front_single_assignment;
+
 /// A definition built by a pure call is substituted through its arguments:
 /// the operand reads `cap`, `cap` reads `base`, and `base` reads the input.
 #[test]
@@ -141,6 +143,9 @@ struct Generator {
     vars: Vec<(String, usize)>,
     /// The expanded size of the expression being written.
     size: usize,
+    /// Whether to write reassignments. Without them every value is
+    /// assigned once.
+    reassign: bool,
     next: usize,
 }
 
@@ -255,7 +260,7 @@ impl Generator {
                     let size = self.written();
                     self.vars.push((name, size));
                 }
-                3 if !looped && !self.vars.is_empty() => {
+                3 if self.reassign && !looped && !self.vars.is_empty() => {
                     let pick = self.rng.below(self.vars.len());
                     let (name, before) = self.vars[pick].clone();
                     let value = self.value(2);
@@ -299,7 +304,7 @@ impl Generator {
     }
 }
 
-fn generated(seed: u64) -> String {
+fn generated(seed: u64, reassign: bool) -> String {
     let mut generator = Generator {
         rng: Rng(seed),
         source: String::from(
@@ -307,6 +312,7 @@ fn generated(seed: u64) -> String {
         ),
         vars: Vec::new(),
         size: 0,
+        reassign,
         next: 0,
     };
     let statements = 4 + generator.rng.below(20);
@@ -339,10 +345,10 @@ struct Sweep {
     oversized: usize,
 }
 
-fn sweep(seeds: std::ops::Range<u64>) -> Sweep {
+fn sweep(seeds: std::ops::Range<u64>, reassign: bool) -> Sweep {
     let mut sweep = Sweep::default();
     for seed in seeds {
-        let source = generated(seed);
+        let source = generated(seed, reassign);
         let Some(hir) = hir_of(&source) else {
             continue;
         };
@@ -370,7 +376,7 @@ fn sweep(seeds: std::ops::Range<u64>) -> Sweep {
 
 #[test]
 fn generated_strategies_collect_identically() {
-    let swept = sweep(0..1500);
+    let swept = sweep(0..1500, true);
     // The sweep is only evidence while the front end accepts what it
     // writes, the directives read variables, and the variables are
     // reassigned.
