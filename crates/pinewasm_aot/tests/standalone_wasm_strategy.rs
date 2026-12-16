@@ -589,17 +589,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "f9db5b558bd80919e7e9f848c0421c849f258c1b428cfd9964c06cff1130ee8b",
+        "b20bfa604361ca176662d1d4fb8cab3de70c8b52f8e7f5ac6a04a6f4f1ace0ff",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "caf5040805147ab05ab88cb32d8bc289198ba78517c8d302fc76961536e30b07",
+        "506bf82c505c1aad4e5c39de796a4487112cbfbff91b449f0110ea6b10b47501",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "38067e246dca3b8a70e9c1b8fd682c5e2eb834095b166a59d4f29f94782c8e5d",
+        "6078a5a8150ca23d31407de7c6821d34144d66921dabedfdd6a2898313732bf7",
     ),
 ];
 
