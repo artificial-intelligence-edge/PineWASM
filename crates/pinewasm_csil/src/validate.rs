@@ -51,6 +51,8 @@ mod program_prefix;
 #[cfg(feature = "aeneas")]
 pub(crate) mod scalar_fields;
 mod structure_kernel;
+#[cfg(test)]
+mod ta_rules_param_rule_tests;
 mod ta_user_state;
 
 #[derive(Debug, Error, PartialEq, Eq)]
