@@ -20,6 +20,8 @@ use thiserror::Error;
 #[cfg(feature = "aeneas")]
 pub mod aeneas_roots_csil_stackify;
 
+#[cfg(test)]
+mod csil_lower_fix2_tests;
 mod flow_alias;
 #[cfg(test)]
 mod flow_pass_tests;
@@ -308,8 +310,9 @@ pub fn lower_mir_with_pass_record(mir: &MirBody) -> Result<LoweredWithPassRecord
     })
 }
 
-/// [`lower_mir`] with the optimization pipeline supplied by the caller, so
-/// tests can lower the same MIR through the `cfg(test)` reference passes.
+/// [`lower_mir`] with the optimization pipeline supplied by the caller: the
+/// validated and pass-capturing entry points run their own stage loops, and
+/// tests pass a no-op to lower without optimizing.
 fn lower_mir_with(
     mir: &MirBody,
     optimize: impl FnOnce(&mut Vec<CsilInstr>, &mut Vec<Span>, &[crate::SlotDef]),
@@ -419,7 +422,6 @@ pub(crate) fn stackified_for_tests(mir: &MirBody) -> (Vec<CsilInstr>, Vec<Span>)
 /// Aeneas extracts (index `while` loops with at most one level of early
 /// exit, no `format!`, no string processing); MIR constants, whose payloads
 /// carry `f64` and `String`, cross into CSIL only through [`const_instr`].
-/// `cfg(test)` keeps the prior form as a differential reference.
 fn stackify(blocks: &[MirBlock]) -> Result<LowerCtx, LowerError> {
     let count = blocks.len();
     if count == 0 {
@@ -1018,8 +1020,8 @@ fn mark_branch_target(targets: &mut [bool], target: u32) {
 /// mask as the certificate of this rewrite.
 ///
 /// Lowering runs this pass as a stage of [`optimize_stage`]; the named
-/// function stays as the pass's reference form (an extraction entry point, and the
-/// tests' differential reference).
+/// function stays as the pass's reference form (an extraction entry point,
+/// and what the tests compare the stage chain with).
 #[cfg_attr(not(test), allow(dead_code))]
 fn elide_dead_constant_stores(
     code: &mut Vec<CsilInstr>,
@@ -1034,9 +1036,8 @@ fn elide_dead_constant_stores(
 /// instructions of every erased literal store.
 ///
 /// Written in the subset Aeneas extracts (index `while` loops, one match arm
-/// per opcode, explicit bounds checks); `cfg(test)` keeps the
-/// iterator-based form of the pass as a differential reference. `code` is a
-/// `&Vec` so the extracted indexing is the vector's.
+/// per opcode, explicit bounds checks). `code` is a `&Vec` so the extracted
+/// indexing is the vector's.
 #[allow(clippy::ptr_arg)]
 fn dead_constant_store_keep(code: &Vec<CsilInstr>, slots: &[crate::SlotDef]) -> Vec<bool> {
     let mut observed = persistent_slots(slots);
@@ -1098,8 +1099,8 @@ fn dead_constant_store_keep(code: &Vec<CsilInstr>, slots: &[crate::SlotDef]) -> 
 /// [`retain_instructions`], like [`elide_dead_constant_stores`].
 ///
 /// Lowering runs this pass as a stage of [`optimize_stage`]; the named
-/// function stays as the pass's reference form (an extraction entry point, and the
-/// tests' differential reference).
+/// function stays as the pass's reference form (an extraction entry point,
+/// and what the tests compare the stage chain with).
 #[cfg_attr(not(test), allow(dead_code))]
 fn coalesce_single_use_slots(
     code: &mut Vec<CsilInstr>,
@@ -1182,8 +1183,8 @@ fn single_use_slot_keep(code: &Vec<CsilInstr>, slots: &[crate::SlotDef]) -> Vec<
 /// table as the certificate of this rewrite.
 ///
 /// Lowering runs this pass as a stage of [`optimize_stage`]; the named
-/// function stays as the pass's reference form (an extraction entry point, and the
-/// tests' differential reference).
+/// function stays as the pass's reference form (an extraction entry point,
+/// and what the tests compare the stage chain with).
 #[cfg_attr(not(test), allow(dead_code))]
 fn coalesce_entry_aliases(
     code: &mut Vec<CsilInstr>,
@@ -1302,8 +1303,7 @@ fn rename_entry_aliases(code: &mut Vec<CsilInstr>, aliases: &Vec<u32>) {
 ///
 /// Written in the subset Aeneas extracts (index `while` loops, one match arm
 /// per jump opcode, fresh vectors instead of `Vec::retain` closures) so that the
-/// extracted code is exactly this code; `cfg(test)` keeps the `retain`-based
-/// form as a differential reference.
+/// extracted code is exactly this code.
 fn retain_instructions(code: &mut Vec<CsilInstr>, spans: &mut Vec<Span>, keep: &[bool]) {
     let mut all_kept = true;
     let mut index = 0;
@@ -2958,9 +2958,10 @@ mod alias_tests {
     }
 }
 
-/// Differential tests pinning the Aeneas-extractable `retain_instructions`
-/// to a `Vec::retain` form kept below as the reference, including which
-/// inputs panic.
+/// The in-process translation validator (`crate::translation_validation`) on real pass outputs:
+/// it accepts every output of the dead-literal and single-use passes (fixture programs,
+/// every `compile_to_csil` program via `tests.rs`, a random sweep) and
+/// rejects mutated outputs and certificates.
 #[cfg(test)]
 mod pair_erasure_tests {
     use super::*;
