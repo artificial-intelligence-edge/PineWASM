@@ -144,6 +144,18 @@ fn collect_from_a_collected_root_frees_only_the_unreachable() {
     // Only the spent root remains as a root: nothing is left to free.
     assert_eq!(heap.collect(&[spent]), 1);
     assert!(heap.is_empty());
+
+    // A spent root reaches nothing, not even an object that holds references.
+    let holder = heap.alloc(ref_matrix(1, 1, vec![Value::Na])).unwrap();
+    let held = heap.alloc(float_array(vec![Value::Float(4.0)])).unwrap();
+    if let Some(HeapObj::Matrix { items, .. }) = heap.get_mut(holder) {
+        items[0] = Value::Ref(held);
+    }
+    assert_eq!(heap.children(holder.index()), Some(vec![held.index()]));
+    assert_eq!(heap.collect(&[spent]), 2);
+    assert!(heap.get(holder).is_none());
+    assert!(heap.get(held).is_none());
+    assert!(heap.is_empty());
 }
 
 /// The rollback kernels see a collected slot as having no children, the

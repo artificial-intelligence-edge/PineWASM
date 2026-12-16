@@ -1,6 +1,6 @@
 //! Risk-directive collection on pure calls, `and` conditions and loops, and
-//! on generated strategies, against the unnarrowed collection and a run of
-//! the program on concrete inputs.
+//! on the test programs and generated strategies, against the unnarrowed
+//! collection and a run of the program on concrete inputs.
 
 use super::*;
 
@@ -69,6 +69,47 @@ fn a_directive_in_a_loop_body_is_hoisted_once() {
         "{HEADER}cap = seed + 1.0\nwhile flag\n    strategy.risk.max_position_size(cap)\n    break\n"
     );
     assert_eq!(hoisted_value(&source, &SEED_ON), Scalar::Float(2.5));
+}
+
+/// The Pine programs under tests/compile-pass, tests/regression and
+/// benchmarks/workloads that analyze without errors.
+fn corpus() -> Vec<HirProgram> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for dir in [
+        "tests/compile-pass",
+        "tests/regression",
+        "benchmarks/workloads",
+    ] {
+        for entry in std::fs::read_dir(root.join(dir)).expect("test program directory") {
+            let path = entry.expect("test program entry").path();
+            if path.extension().is_some_and(|ext| ext == "pine") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(|path| hir_of(&std::fs::read_to_string(path).expect("test program file")))
+        .collect()
+}
+
+#[test]
+fn corpus_programs_collect_identically() {
+    let programs = corpus();
+    assert!(programs.len() >= 40, "{} test programs", programs.len());
+    let mut with_directives = 0;
+    for hir in &programs {
+        let hoisted = collect_hoisted_risk_directives(hir);
+        assert!(hoisted.oversized.is_empty());
+        assert_eq!(hoisted.directives, unnarrowed(hir));
+        with_directives += usize::from(!hoisted.directives.is_empty());
+    }
+    assert!(
+        with_directives >= 1,
+        "the test programs include a risk directive"
+    );
 }
 
 /// SplitMix64: a fixed stream per seed, with no dependency.
