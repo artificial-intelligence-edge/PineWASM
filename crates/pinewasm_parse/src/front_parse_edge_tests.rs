@@ -1,8 +1,8 @@
-//! Operator precedence through the real parser, and four recovery and
+//! Operator precedence through the real parser, and five recovery and
 //! line-ending paths: a top-level line end left over after a broken
 //! `switch`, a `map<K, V` field type without its `>`, a qualified `var`
-//! declaration that reassigns with `:=`, and a wrapped string continued
-//! after a bare carriage return.
+//! declaration and a type-name declaration that reassign with `:=`, and a
+//! wrapped string continued after a bare carriage return.
 
 use crate::parse;
 use pinewasm_span::{codes, Diagnostic};
@@ -190,5 +190,34 @@ fn a_wrapped_string_continues_after_a_bare_carriage_return() {
             panic!("one string assignment: {:?}", result.program.items);
         };
         assert_eq!(value, "first continued", "{source:?}");
+    }
+}
+
+/// A declaration annotated with a type name rather than a type keyword
+/// (`color`, a drawing type, `array<T>`), with or without `var`, that
+/// reassigns with `:=` is reported at the `:=` and dropped, and parsing
+/// resumes at the next line like the qualified form above.
+#[test]
+fn a_type_name_declaration_with_colon_eq_resumes_at_the_next_line() {
+    for (source, colon_eq) in [
+        ("color c := na\nx = 1\n", (8, 10)),
+        ("line l := na\nx = 1\n", (7, 9)),
+        ("var line l := na\nx = 1\n", (11, 13)),
+        ("array<int> a := na\nx = 1\n", (13, 15)),
+    ] {
+        let result = parse(source);
+        assert_eq!(
+            reported(&result.diagnostics),
+            [(
+                Some(codes::E0110),
+                "a type-annotated declaration uses `=`, not `:=`",
+                colon_eq
+            )],
+            "{source:?}"
+        );
+        let [Item::Stmt(Stmt::Assign { name, .. })] = result.program.items.as_slice() else {
+            panic!("only `x = 1`: {:?}", result.program.items);
+        };
+        assert_eq!(name.name, "x", "{source:?}");
     }
 }
