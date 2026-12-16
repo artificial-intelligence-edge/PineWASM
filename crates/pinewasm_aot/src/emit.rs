@@ -4694,3 +4694,6 @@ mod slot_write_tests {
         assert_eq!(linked.bytes, universal.bytes);
     }
 }
+
+#[cfg(test)]
+mod prepare_layout_tests;

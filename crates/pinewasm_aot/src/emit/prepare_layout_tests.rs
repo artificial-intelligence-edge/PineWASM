@@ -1,0 +1,665 @@
+//! Decoder checks of the emitted `prepare` function, and the diagnostics of
+//! the layout-footprint errors.
+//!
+//! The one step of the `emit_prepare` chain not extracted to Lean is the
+//! splice of [`PrepareConsts`] and [`lane_offset`] results into
+//! `emit_prepare`'s instruction template. These tests emit real modules
+//! through the production entry points, decode the exported `prepare` body
+//! with `wasmparser` (not with the encoder that wrote it), locate every
+//! template site by its surrounding instruction pattern, and require each
+//! `i32.const` operand to equal the value the layout gives it: the
+//! [`prepare_consts`] field of the program's footprint, its bar cap, its slot
+//! offsets, or the lane offset `lane * width`. No hook in `emit.rs` records
+//! anything; the expected values are recomputed from the program's plan.
+
+use super::*;
+use crate::layout_footprint::{footprint_of_counts, FootprintCounts};
+use crate::{
+    compile_program_to_wasm, compile_standalone_wasm_program, ExecutionMode,
+    StandaloneWasmModuleType, StandaloneWasmOptions,
+};
+use pinewasm_compiler::{compile, CompileOptions};
+use std::path::{Path, PathBuf};
+use wasmparser::{Operator, Parser, Payload};
+
+/// Operator patterns, with `K` standing for the `i32.const` under test.
+#[derive(Clone, Copy)]
+enum P {
+    K,
+    Const(i32),
+    Get(u32),
+    Set(u32),
+    GlobalSet,
+    Mul,
+    Add,
+    And,
+    GtU,
+    Fill,
+}
+
+/// How one decoded operator relates to one pattern element.
+enum Hit {
+    Miss,
+    Match,
+    /// The `K` operand, with its value.
+    Operand(i32),
+}
+
+fn matches(op: &Operator<'_>, p: P) -> Hit {
+    let hit = match (op, p) {
+        (Operator::I32Const { value }, P::K) => return Hit::Operand(*value),
+        (Operator::I32Const { value }, P::Const(c)) => *value == c,
+        (Operator::LocalGet { local_index }, P::Get(i)) => *local_index == i,
+        (Operator::LocalSet { local_index }, P::Set(i)) => *local_index == i,
+        (Operator::GlobalSet { .. }, P::GlobalSet) => true,
+        (Operator::I32Mul, P::Mul) => true,
+        (Operator::I32Add, P::Add) => true,
+        (Operator::I32And, P::And) => true,
+        (Operator::I32GtU, P::GtU) => true,
+        (Operator::MemoryFill { mem: 0 }, P::Fill) => true,
+        _ => false,
+    };
+    if hit {
+        Hit::Match
+    } else {
+        Hit::Miss
+    }
+}
+
+/// The `K` operand of every occurrence of `pattern`, in order.
+fn find(ops: &[Operator<'_>], pattern: &[P]) -> Vec<i32> {
+    let mut found = Vec::new();
+    for window in ops.windows(pattern.len()) {
+        let mut k = None;
+        let mut ok = true;
+        for (op, p) in window.iter().zip(pattern) {
+            match matches(op, *p) {
+                Hit::Operand(value) => k = Some(value),
+                Hit::Match => {}
+                Hit::Miss => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            found.push(k.expect("every pattern has one K"));
+        }
+    }
+    found
+}
+
+/// The single `K` operand of `pattern`; panics unless it occurs exactly once.
+fn once(ops: &[Operator<'_>], name: &str, pattern: &[P]) -> i32 {
+    let found = find(ops, pattern);
+    assert_eq!(found.len(), 1, "{name}: decoded {found:?}");
+    found[0]
+}
+
+/// The immediates decoded from one emitted `prepare`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Decoded {
+    consts: PrepareConsts,
+    max_bars: u32,
+    builtin_lanes: Vec<i32>,
+    slot_offsets: Vec<i32>,
+    plot_lanes: Vec<i32>,
+    color_lanes: Vec<i32>,
+}
+
+/// The operators of one function body.
+fn operators<'a>(body: &wasmparser::FunctionBody<'a>) -> Vec<Operator<'a>> {
+    let mut reader = body.get_operators_reader().expect("operators");
+    let mut ops = Vec::new();
+    while !reader.eof() {
+        ops.push(reader.read().expect("operator"));
+    }
+    ops
+}
+
+/// Whether `ops` opens with `prepare`'s bar guard and bar-count store:
+/// `if bars >u K { return TOO_MANY_BARS }; global.set bars`.
+fn opens_with_the_bar_guard(ops: &[Operator<'_>]) -> bool {
+    matches!(
+        ops,
+        [
+            Operator::LocalGet { local_index: 0 },
+            Operator::I32Const { .. },
+            Operator::I32GtU,
+            Operator::If { .. },
+            Operator::I32Const { value },
+            Operator::Return,
+            Operator::End,
+            Operator::LocalGet { local_index: 0 },
+            Operator::GlobalSet { .. },
+            ..
+        ] if *value == status::TOO_MANY_BARS
+    )
+}
+
+/// The operators of `wasm`'s `prepare`. A chart module exports it; a
+/// standalone WebAssembly module keeps it internal, so there it is the one
+/// function body that opens with the bar guard. In a chart module the
+/// exported function must be that same body.
+fn prepare_operators(wasm: &[u8]) -> Vec<Operator<'_>> {
+    let mut imported_functions = 0u32;
+    let mut exported = None;
+    let mut bodies = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload.expect("an emitted module parses") {
+            Payload::ImportSection(imports) => {
+                for import in imports.into_imports() {
+                    if matches!(
+                        import.expect("import").ty,
+                        wasmparser::TypeRef::Func(_) | wasmparser::TypeRef::FuncExact(_)
+                    ) {
+                        imported_functions += 1;
+                    }
+                }
+            }
+            Payload::ExportSection(exports) => {
+                for export in exports {
+                    let export = export.expect("export");
+                    if export.name == "prepare" {
+                        assert_eq!(export.kind, wasmparser::ExternalKind::Func);
+                        exported = Some(export.index - imported_functions);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => bodies.push(body),
+            _ => {}
+        }
+    }
+    let guarded: Vec<usize> = bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| opens_with_the_bar_guard(&operators(body)))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        guarded.len(),
+        1,
+        "bodies opening with the bar guard: {guarded:?}"
+    );
+    if let Some(index) = exported {
+        assert_eq!(index as usize, guarded[0], "the exported `prepare`");
+    }
+    operators(&bodies[guarded[0]])
+}
+
+/// Decode every template immediate of `wasm`'s `prepare`.
+fn decode(wasm: &[u8]) -> Decoded {
+    use P::*;
+    let ops = prepare_operators(wasm);
+    // Locals: 0 = bars, 1 builtin, 2 slots, 3 written, 4 plots, 5 colors,
+    // 6 scratch, 7 alerts, 8 ta, 9 heap_end (see `emit_prepare`).
+    let consts = PrepareConsts {
+        builtin_base: once(&ops, "builtin_base", &[K, Set(1)]),
+        builtin_stride: once(
+            &ops,
+            "builtin_stride",
+            &[Get(1), Get(0), K, Mul, Add, Set(2)],
+        ),
+        slot_bytes: once(&ops, "slot_bytes", &[Get(2), K, Add, Set(3)]),
+        written_align_addend: once(
+            &ops,
+            "written_align_addend",
+            &[Get(3), K, Add, Const(!7), And, Set(4)],
+        ),
+        plot_stride: once(&ops, "plot_stride", &[Get(4), Get(0), K, Mul, Add, Set(5)]),
+        color_stride: once(
+            &ops,
+            "color_stride",
+            &[
+                Get(5),
+                Get(0),
+                K,
+                Mul,
+                Add,
+                Const(7),
+                Add,
+                Const(!7),
+                And,
+                Set(6),
+            ],
+        ),
+        scratch_bytes: once(&ops, "scratch_bytes", &[Get(6), K, Add, Set(7)]),
+        alert_stride: once(&ops, "alert_stride", &[Get(7), Get(0), K, Mul, Add, Set(8)]),
+        ta_bytes: once(&ops, "ta_bytes", &[Get(8), K, Add, Set(9)]),
+        written_len: once(&ops, "written_len", &[Get(3), Const(0), K, Fill]),
+    };
+    let max_bars = once(&ops, "max_bars guard", &[Get(0), K, GtU]) as u32;
+    let lanes = |base| find(&ops, &[Get(base), Get(0), K, Mul, Add, GlobalSet]);
+    Decoded {
+        consts,
+        max_bars,
+        builtin_lanes: lanes(1),
+        slot_offsets: find(&ops, &[Get(2), K, Add, GlobalSet]),
+        plot_lanes: lanes(4),
+        color_lanes: lanes(5),
+    }
+}
+
+/// `0, width, 2 * width, ...`: `count` lane offsets.
+fn lane_offsets(count: u64, width: i32) -> Vec<i32> {
+    (0..count)
+        .map(|lane| i32::try_from(lane).expect("small lane") * width)
+        .collect()
+}
+
+/// What `emit_prepare` should splice for `program`'s native chart module,
+/// recomputed from its plan through the footprint and [`prepare_consts`],
+/// and the module the production path emits for it. `None` when native
+/// lowering refuses the program.
+fn expected_and_emitted(program: &CsilProgram) -> Option<(Decoded, Vec<u8>, Layout)> {
+    let plan = crate::plan_native(program).ok()?;
+    let compiled = plan
+        .carried
+        .as_ref()
+        .map_or(program, |carried| &carried.program);
+    let wasm = emit(
+        compiled,
+        &plan.layout,
+        &plan.analysis,
+        plan.carried.as_ref(),
+    )
+    .ok()?;
+    let layout = &plan.layout;
+    let slots = SlotLayout::plan(compiled, layout, SlotLanes::All).expect("slot plan");
+    let decoded = decode(&wasm);
+    // The lane floor is zero without a linked runtime; above one it is the
+    // runtime's reserved block plus the static tables, which only the
+    // emitter lays out, so it is read back as the decoded base.
+    let lane_floor = if linked_runtime(layout, false).is_some() {
+        u32::try_from(decoded.consts.builtin_base).expect("nonnegative base")
+    } else {
+        0
+    };
+    let counts = FootprintCounts {
+        inputs: compiled.inputs.len() as u64,
+        lane_floor,
+        source_inputs: layout.source_inputs.len() as u64 + u64::from(layout.security_lanes),
+        color_lanes: total_color_lanes(layout),
+        plot_count: layout.plot_count,
+        alert_sites: layout.alert_sites,
+        slot_bytes: slots.bytes,
+        slot_count: layout.slot_count,
+        scratch_cells: layout.scratch_cells,
+        ta_bytes: ta_region_bytes(layout),
+    };
+    let footprint = footprint_of_counts(counts).expect("an emitted layout has a footprint");
+    let consts = prepare_consts(footprint).expect("an emitted layout has immediates");
+    let max_bars = footprint
+        .max_bars(None)
+        .expect("an emitted layout admits bars");
+
+    // Builtin lanes: one per builtin series the program reads, in lane
+    // order, then the `input.source` and `request.security` lanes.
+    let tail = layout.source_inputs.len() as u64 + u64::from(layout.security_lanes);
+    let used_builtin = decoded.builtin_lanes.len() as u64 - tail;
+    assert!(used_builtin <= u64::from(BUILTIN_LANE_COUNT));
+    let mut builtin_lanes = decoded.builtin_lanes[..used_builtin as usize].to_vec();
+    assert!(
+        builtin_lanes
+            .windows(2)
+            .all(|pair| pair[0] < pair[1] && pair[1] % 8 == 0)
+            && builtin_lanes
+                .iter()
+                .all(|&offset| offset % 8 == 0 && offset < 8 * BUILTIN_LANE_COUNT as i32),
+        "builtin lanes {builtin_lanes:?}"
+    );
+    builtin_lanes.extend(
+        (0..tail).map(|j| i32::try_from((u64::from(BUILTIN_LANE_COUNT) + j) * 8).expect("lane")),
+    );
+    let slot_offsets = slots.offsets[..decoded.slot_offsets.len()]
+        .iter()
+        .map(|&offset| offset as i32)
+        .collect();
+    let expected = Decoded {
+        consts,
+        max_bars,
+        builtin_lanes,
+        slot_offsets,
+        plot_lanes: lane_offsets(u64::from(layout.plot_count), 8),
+        color_lanes: lane_offsets(total_color_lanes(layout).expect("color lanes"), 4),
+    };
+    Some((expected, wasm, plan.layout))
+}
+
+fn collect_pine_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("readable fixture directory") {
+        let path = entry.expect("directory entry").path();
+        if path.is_dir() {
+            collect_pine_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "pine") {
+            out.push(path);
+        }
+    }
+}
+
+/// Programs that natively compile with a dynamic plot color, so every run
+/// has color lanes to check. The corpus alone does not guarantee one: its
+/// programs with dynamic colors can fall back to the VM tier.
+const LANE_SOURCES: &[&str] = &[
+    "//@version=6\nindicator(\"lanes\")\nplot(close, color = close > open ? color.green : color.red)\n",
+];
+
+/// Every repository program, then [`LANE_SOURCES`], compiled.
+fn corpus_programs() -> Vec<(String, CsilProgram)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for dir in [
+        "tests/compile-pass",
+        "tests/regression",
+        "benchmarks/workloads",
+    ] {
+        collect_pine_files(&root.join(dir), &mut files);
+    }
+    files.sort();
+    files
+        .iter()
+        .map(|path| {
+            let source = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            (path.display().to_string(), source)
+        })
+        .chain(
+            LANE_SOURCES
+                .iter()
+                .map(|source| ("lanes".to_string(), (*source).to_string())),
+        )
+        .filter_map(|(name, source)| {
+            compile(&source, CompileOptions::default())
+                .program
+                .map(|program| (name, program))
+        })
+        .collect()
+}
+
+/// Every natively emitted chart `prepare` carries exactly its
+/// `PrepareConsts`, bar cap, slot offsets and lane offsets, decoded from the
+/// module `compile_program_to_wasm` returns; and every standalone
+/// WebAssembly `prepare` splices one immediate per template site and
+/// contiguous plot and color lanes that fill their strides.
+#[test]
+fn decoded_prepare_immediates_are_the_prepare_consts() {
+    let mut native = 0usize;
+    let mut lanes_seen = [0usize; 3];
+    let mut standalone = 0usize;
+    for (name, program) in corpus_programs() {
+        if let Some((expected, wasm, layout)) = expected_and_emitted(&program) {
+            let public = compile_program_to_wasm(&program).expect("native lowering succeeded");
+            assert_eq!(
+                public.layout.execution_mode,
+                ExecutionMode::Native,
+                "{name}"
+            );
+            assert_eq!(
+                public.wasm, wasm,
+                "{name}: the public entry emits the same module"
+            );
+            assert_eq!(public.layout.plot_count, layout.plot_count, "{name}");
+            let decoded = decode(&wasm);
+            assert_eq!(decoded, expected, "{name}");
+            native += 1;
+            for (seen, lanes) in lanes_seen.iter_mut().zip([
+                &decoded.builtin_lanes,
+                &decoded.plot_lanes,
+                &decoded.color_lanes,
+            ]) {
+                *seen += usize::from(!lanes.is_empty());
+            }
+        }
+        for module_type in [
+            StandaloneWasmModuleType::Strategy,
+            StandaloneWasmModuleType::Indicator,
+        ] {
+            let Ok(wasm) = compile_standalone_wasm_program(
+                &program,
+                &StandaloneWasmOptions {
+                    signal_plot: None,
+                    module_type,
+                },
+            ) else {
+                continue;
+            };
+            let decoded = decode(&wasm);
+            let c = decoded.consts;
+            assert_eq!(c.written_align_addend, c.written_len + 7, "{name}");
+            assert_eq!(
+                decoded.plot_lanes,
+                lane_offsets(c.plot_stride as u64 / 8, 8),
+                "{name}"
+            );
+            assert_eq!(c.plot_stride % 8, 0, "{name}");
+            assert_eq!(
+                decoded.color_lanes,
+                lane_offsets(c.color_stride as u64 / 4, 4),
+                "{name}"
+            );
+            assert_eq!(c.color_stride % 4, 0, "{name}");
+            assert!(
+                decoded
+                    .builtin_lanes
+                    .iter()
+                    .all(|&offset| offset % 8 == 0 && offset < c.builtin_stride),
+                "{name}: builtin lanes {:?} outside stride {}",
+                decoded.builtin_lanes,
+                c.builtin_stride
+            );
+            standalone += 1;
+        }
+    }
+    assert!(
+        native >= 40,
+        "only {native} native prepare functions checked"
+    );
+    assert!(
+        standalone >= 40,
+        "only {standalone} standalone prepare functions checked"
+    );
+    assert!(
+        lanes_seen.iter().all(|&n| n > 0),
+        "corpus lacks builtin, plot or color lanes: {lanes_seen:?}"
+    );
+    eprintln!(
+        "[prepare-splice] native={native} standalone={standalone} \
+         with builtin/plot/color lanes={lanes_seen:?}"
+    );
+}
+
+/// The corpus has few color lanes; a program with styled plots and a styled
+/// fill (three color families) splices several color-lane offsets, each
+/// `lane * 4`, under a color stride of four bytes per lane.
+#[test]
+fn color_lane_offsets_are_spliced() {
+    let source = "//@version=6\nindicator(\"COLORS\")\n\
+        top = plot(high, \"Top\", color = close > open ? color.green : color.red)\n\
+        bot = plot(low, \"Bot\", color = close > open ? color.blue : color.orange)\n\
+        fill(top, bot, color = close > open ? color.new(color.green, 60) : color.new(color.red, 60))\n";
+    let program = compile(source, CompileOptions::default())
+        .program
+        .expect("fixture compiles");
+    let (expected, wasm, _) = expected_and_emitted(&program).expect("fixture emits natively");
+    let decoded = decode(&wasm);
+    assert_eq!(decoded, expected);
+    assert_eq!(decoded.color_lanes, [0, 4, 8]);
+    assert_eq!(decoded.consts.color_stride, 12);
+    assert_eq!(decoded.plot_lanes, [0, 8]);
+    assert_eq!(decoded.consts.plot_stride, 16);
+    assert_eq!(compile_program_to_wasm(&program).expect("emits").wasm, wasm);
+}
+
+/// The diagnostic of every [`FootprintError`] `footprint_of_counts` reports
+/// for a layout too large for wasm32, through the compiler's mapping.
+#[test]
+fn footprint_errors_map_to_their_diagnostics() {
+    let fits = FootprintCounts {
+        inputs: 0,
+        lane_floor: 0,
+        source_inputs: 0,
+        color_lanes: Some(0),
+        plot_count: 0,
+        alert_sites: 0,
+        slot_bytes: 0,
+        slot_count: 0,
+        scratch_cells: 0,
+        ta_bytes: 0,
+    };
+    assert!(footprint_of_counts(fits).is_ok());
+    let cases: [(FootprintCounts, &str); 9] = [
+        (
+            FootprintCounts {
+                inputs: u64::MAX,
+                ..fits
+            },
+            "input-table layout overflows",
+        ),
+        (
+            FootprintCounts {
+                inputs: u64::MAX / 8,
+                ..fits
+            },
+            "input-table layout overflows",
+        ),
+        (
+            FootprintCounts {
+                source_inputs: u64::MAX,
+                ..fits
+            },
+            "builtin-lane count overflows",
+        ),
+        (
+            FootprintCounts {
+                color_lanes: None,
+                ..fits
+            },
+            "color-lane count overflows",
+        ),
+        (
+            FootprintCounts {
+                source_inputs: u64::MAX / 8,
+                ..fits
+            },
+            "builtin-lane stride overflows",
+        ),
+        (
+            FootprintCounts {
+                color_lanes: Some(u64::MAX),
+                ..fits
+            },
+            "color-lane stride overflows",
+        ),
+        (
+            FootprintCounts {
+                source_inputs: 1 << 28,
+                ..fits
+            },
+            "the builtin-lane per-bar layout coefficient exceeds wasm32 signed immediate range",
+        ),
+        (
+            FootprintCounts {
+                plot_count: 1 << 28,
+                ..fits
+            },
+            "the plot-lane per-bar layout coefficient exceeds wasm32 signed immediate range",
+        ),
+        (
+            FootprintCounts {
+                color_lanes: Some(1 << 29),
+                ..fits
+            },
+            "the color-lane per-bar layout coefficient exceeds wasm32 signed immediate range",
+        ),
+    ];
+    for (counts, message) in cases {
+        let error = footprint_of_counts(counts).expect_err(message);
+        assert_eq!(
+            footprint_error(error),
+            AotError::UnsupportedOpcode(message.to_string())
+        );
+    }
+    let alert = footprint_of_counts(FootprintCounts {
+        alert_sites: 1 << 28,
+        ..fits
+    })
+    .expect_err("alert stride");
+    assert_eq!(
+        footprint_error(alert),
+        AotError::UnsupportedOpcode(
+            "the alert-lane per-bar layout coefficient exceeds wasm32 signed immediate range"
+                .to_string()
+        )
+    );
+    // The overflow variants `u32` counts cannot reach keep their messages.
+    for (error, message) in [
+        (
+            FootprintError::PlotStrideOverflow,
+            "plot-lane stride overflows",
+        ),
+        (
+            FootprintError::AlertStrideOverflow,
+            "alert-lane stride overflows",
+        ),
+        (
+            FootprintError::ScratchSizeOverflow,
+            "scratch-region size overflows",
+        ),
+    ] {
+        assert_eq!(
+            footprint_error(error),
+            AotError::UnsupportedOpcode(message.to_string())
+        );
+    }
+}
+
+/// A standalone relocation bound exists only while its per-bar and fixed
+/// sums fit `u32`: four strides that each fit an `i32` immediate can still
+/// sum past `u32::MAX`, and then `emit_module` refuses the standalone layout.
+#[test]
+fn standalone_relocation_needs_u32_sums() {
+    let stride = 0x7FFF_FFF8;
+    let footprint = LayoutFootprint {
+        base: 0x60,
+        builtin_bytes_per_bar: 48,
+        plot_bytes_per_bar: 16,
+        color_bytes_per_bar: 8,
+        alert_bytes_per_bar: 8,
+        slot_bytes: 32,
+        slot_count: 2,
+        scratch_bytes: 32,
+        ta_bytes: 0,
+    };
+    let bound = footprint.standalone_relocation().expect("small layout");
+    assert_eq!(bound.per_bar, 48 + 16 + 8 + 8);
+    assert_eq!(
+        bound.fixed,
+        0x60 + 32 + 2 + 32 + 16 + STANDALONE_WASM_ARENA_PAD
+    );
+    let wide = LayoutFootprint {
+        builtin_bytes_per_bar: stride,
+        plot_bytes_per_bar: stride,
+        color_bytes_per_bar: stride,
+        alert_bytes_per_bar: stride,
+        ..footprint
+    };
+    assert!(footprint_of_counts(FootprintCounts {
+        inputs: 0,
+        lane_floor: 0,
+        source_inputs: stride / 8 - u64::from(BUILTIN_LANE_COUNT),
+        color_lanes: Some(stride / 4),
+        plot_count: (stride / 8) as u32,
+        alert_sites: (stride / 8) as u32,
+        slot_bytes: 0,
+        slot_count: 0,
+        scratch_cells: 0,
+        ta_bytes: 0,
+    })
+    .is_ok_and(|fp| fp.builtin_bytes_per_bar == stride && fp.alert_bytes_per_bar == stride));
+    assert!(wide.standalone_relocation().is_none());
+    let fixed_too_large = LayoutFootprint {
+        base: u64::from(u32::MAX),
+        ..footprint
+    };
+    assert!(fixed_too_large.standalone_relocation().is_none());
+}
