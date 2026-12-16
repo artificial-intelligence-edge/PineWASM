@@ -555,6 +555,79 @@ fn binary_and_resident_requests_carry_the_period() {
     );
 }
 
+/// The calendar buckets are written into a lane before the resampler reads
+/// them back, so an instance must not carry either pass's state over.
+#[test]
+fn one_instance_switches_between_calendar_and_fixed_requests() {
+    let source = concat!(
+        "strategy(\"S\", initial_capital = 100000)\n",
+        "tf = input.string(\"D\", \"Timeframe\", options = [\"D\", \"W\", \"240\", \"M\", \"\", \"2W\", \"+2W\"])\n",
+        "c = request.security(syminfo.tickerid, tf, close)\n",
+        "plot(c, \"close\")\n",
+        "plot(request.security(syminfo.tickerid, tf, ta.sma(close, 3), lookahead = barmerge.lookahead_on), \"sma\")\n",
+        "plot(request.security(syminfo.tickerid, tf, high - low, gaps = barmerge.gaps_on), \"range\")\n",
+        "plot(request.security(syminfo.tickerid, \"W\", open), \"week\")\n",
+        "plot(request.security(syminfo.tickerid, \"D\", low), \"day\")\n",
+        "plot(timeframe.period == \"60\" ? 1 : 0, \"period\")\n",
+        "if close > c\n    strategy.entry(\"L\", strategy.long)\n",
+        "if close < c\n    strategy.close(\"L\")\n",
+    );
+    let options = ["D", "W", "240", "M", "", "2W", "+2W"];
+    let unread = options.len() - 1;
+    let bars = walk(1_000);
+    let program = compile_csil(source);
+    for module_type in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let wasm = build_with(source, module_type, &[]).expect("served");
+        let fields = |index| metadata(Some("60"), &[("timeframe", index)]);
+        let expected: Vec<_> = options[..unread]
+            .iter()
+            .map(|text| interpreter(&program, &bars, "60", &[(0, text)]))
+            .collect();
+        let mut kept = Instance::new(&wasm);
+        // `None` is JSON or a lone packet, `Some(false)` a resident upload
+        // and `Some(true)` a reference to it. The unread option fails, and
+        // the next request must not see what it left behind.
+        let steps = [
+            (1, Some(false)),
+            (0, Some(true)),
+            (3, Some(true)),
+            (3, Some(true)),
+            (4, Some(true)),
+            (5, Some(true)),
+            (2, Some(true)),
+            (1, Some(true)),
+            (unread, Some(true)),
+            (2, Some(false)),
+            (3, Some(true)),
+            (unread, None),
+            (0, None),
+            (1, None),
+            (4, None),
+            (3, None),
+        ];
+        for (step, (index, resident)) in steps.into_iter().enumerate() {
+            let what = format!("{module_type:?} step {step}: {:?}", options[index]);
+            let request = binary_request(&bars, &fields(index), resident);
+            let fresh = evaluate(&wasm, &binary_request(&bars, &fields(index), None));
+            let out = kept.evaluate(&request);
+            assert_eq!(out, fresh, "{what}: a kept instance");
+            if index == unread {
+                assert!(out.is_err(), "{what}");
+                continue;
+            }
+            let out = out.unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_same(&expected[index], &out, &what);
+            if resident.is_none() {
+                let json = kept.evaluate(&json_request(&bars, &fields(index)));
+                assert_eq!(json.as_ref(), Ok(&out), "{what}: JSON");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_request_must_carry_a_valid_timeframe() {
     let wasm = build(OPTIONS).expect("served");
