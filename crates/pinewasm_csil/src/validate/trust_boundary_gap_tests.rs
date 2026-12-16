@@ -204,6 +204,24 @@ fn preflight_reports_exact_payloads_and_visit_order() {
     for (code, arity, expected) in cases {
         assert_eq!(stack_heights(&code, &arity).err(), expected, "{code:?}");
     }
+    // Both arms of the branch underflow. A conditional jump queues its
+    // target, then its fall-through, and the worklist is LIFO, so the
+    // fall-through's error at pc 2 is the one reported, not the target's.
+    let both_arms_underflow = [
+        CsilInstr::PushBool(true),
+        CsilInstr::JumpIfFalse { target: 4 },
+        CsilInstr::Pop,
+        CsilInstr::Return,
+        CsilInstr::Pop,
+        CsilInstr::Return,
+    ];
+    assert_eq!(
+        stack_heights(&both_arms_underflow, &[]).err(),
+        Some(HeightErr {
+            pc: 2,
+            kind: HeightErrKind::Underflow { pops: 1, height: 0 },
+        })
+    );
     // The cell budget is inclusive: 125 first visits at height 64000 sum to
     // exactly the limit and pass; one more visit rejects.
     let arity = [(0, 64_000), (64_000, 64_000), (64_000, 0)];
@@ -503,6 +521,26 @@ fn enum_options_with_a_non_enum_entry_report_only_the_kind_mismatch() {
             "an options entry does not match declared kind"
         )])
     );
+    // The skip moves on to the next entry: a default listed after the
+    // non-enum entry is still found, and a repeat after it is still caught.
+    p.inputs[1].defval = enum_value("Mode", 1, "slow");
+    assert_eq!(
+        validate_program(&p),
+        Err(vec![input_error(
+            1,
+            "an options entry does not match declared kind"
+        )])
+    );
+    p.inputs[1].defval = enum_value("Mode", 0, "fast");
+    p.inputs[1].constraints.options[2] = enum_value("Mode", 0, "fast");
+    assert_eq!(
+        validate_program(&p),
+        Err(vec![
+            input_error(1, "an options entry does not match declared kind"),
+            input_error(1, "duplicate enum option index 0"),
+            input_error(1, "duplicate enum option member `fast`"),
+        ])
+    );
 }
 
 /// One declaration with every fault at once keeps the ordered list across
@@ -764,4 +802,52 @@ fn exact_depth_node_and_string_byte_thresholds() {
             (1, vec![77], after_prefix(messages))
         );
     }
+}
+
+/// An input read twice in an expression is pushed twice while walking, and
+/// the declared dependencies are compared with the sorted, deduplicated
+/// list, so `[0]` matches and `[0, 0]` does not.
+#[test]
+fn repeated_expression_input_matches_one_declared_dependency() {
+    let twice = InputActiveExpr::Binary {
+        op: InputActiveBinaryOp::Add,
+        lhs: Box::new(InputActiveExpr::Input { input: 0 }),
+        rhs: Box::new(InputActiveExpr::Input { input: 0 }),
+    };
+    assert_eq!(
+        check_expression(&twice, 1, 0),
+        (3, vec![77, 0, 0], sink_prefix())
+    );
+    let mut p = sink_program();
+    p.inputs[1].active.expression = Some(twice);
+    p.inputs[1].active.dependencies = vec![0];
+    assert_eq!(input_diagnostics_after_prefix(&p), sink_prefix());
+    p.inputs[1].active.dependencies = vec![0, 0];
+    assert_eq!(
+        input_diagnostics_after_prefix(&p),
+        after_prefix(&[
+            "active dependencies must be sorted and unique",
+            "active expression dependencies [0] do not match declared dependencies [0, 0]",
+        ])
+    );
+}
+
+/// A declaration may not depend on itself: index 1 reading input 1 is
+/// rejected both as a declared dependency and as an expression input,
+/// while input 0 is accepted.
+#[test]
+fn self_reference_is_not_a_prior_input() {
+    let mut p = sink_program();
+    p.inputs[1].active.expression = Some(InputActiveExpr::Input { input: 1 });
+    p.inputs[1].active.dependencies = vec![1];
+    assert_eq!(
+        input_diagnostics_after_prefix(&p),
+        after_prefix(&[
+            "active dependency 1 must reference a prior input",
+            "active expression input 1 must reference a prior input",
+        ])
+    );
+    p.inputs[1].active.expression = Some(InputActiveExpr::Input { input: 0 });
+    p.inputs[1].active.dependencies = vec![0];
+    assert_eq!(input_diagnostics_after_prefix(&p), sink_prefix());
 }
