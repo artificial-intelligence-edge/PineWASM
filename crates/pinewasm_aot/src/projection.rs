@@ -30,6 +30,7 @@ use pinewasm_hir::{BuiltinSeries, InputKind, InputValue, PureFunc};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod kernel;
+mod period_handle;
 mod wf;
 
 #[cfg(test)]
@@ -123,6 +124,12 @@ pub(crate) struct StandaloneWasmProjection {
     /// Each served [`ChartSite::StringSeconds`] call, with one entry per
     /// string its operand can hold besides `na`.
     pub timeframe_seconds: BTreeMap<usize, Vec<TimeframeSeconds>>,
+    /// Current-bar period reads the flow treats as known strings, each
+    /// served as a [`ChartSite::PeriodHandle`] ([`period_handle`]).
+    pub period_reads: BTreeSet<usize>,
+    /// The texts a served period read is matched against, by canonical
+    /// handle; empty unless a [`ChartSite::PeriodHandle`] is served.
+    pub period_table: BTreeMap<u32, String>,
     /// Scratch cell index of the first of the four cells the runtime writes
     /// the request's chart timeframe to: its length in seconds, its
     /// multiplier, its `timeframe.is*` bits, and what passing
@@ -254,6 +261,11 @@ pub(crate) enum ChartSite {
     PeriodArgument,
     /// `timeframe.in_seconds` of the chart's own period.
     PeriodSeconds,
+    /// A `timeframe.period` read whose every use is a `==` / `!=` with a
+    /// string the module knows when it is built, or a `Pop`: the module
+    /// pushes the handle the runtime matched the request's timeframe to
+    /// ([`period_handle`]).
+    PeriodHandle,
     /// `timeframe.in_seconds` of a string the module knows when it is built:
     /// a literal, an option of a finite string input or held text, or a
     /// choice between them. Its results are in
@@ -1245,7 +1257,9 @@ impl StandaloneWasmProjection {
         self.time_open_site.values().any(|seconds| *seconds > 0)
             || self.chart_site.values().any(|site| match site {
                 ChartSite::Builtin(source) => *source != BuiltinSeries::TimeframeIsticks,
-                ChartSite::PeriodArgument | ChartSite::PeriodSeconds => true,
+                ChartSite::PeriodArgument | ChartSite::PeriodSeconds | ChartSite::PeriodHandle => {
+                    true
+                }
                 ChartSite::StringSeconds
                 | ChartSite::Calendar { .. }
                 | ChartSite::Timestamp { .. } => false,
@@ -1307,6 +1321,9 @@ impl StandaloneWasmProjection {
                     if chart_timeframe_builtin(*source) =>
                 {
                     served.push((pc, ChartSite::Builtin(*source)));
+                }
+                CsilInstr::ReadBuiltin { .. } if self.period_reads.contains(&pc) => {
+                    served.push((pc, ChartSite::PeriodHandle));
                 }
                 CsilInstr::ReadBuiltin {
                     source: BuiltinSeries::TimeframePeriod | BuiltinSeries::TimeframeMainPeriod,
@@ -1433,6 +1450,17 @@ impl StandaloneWasmProjection {
         let chart_site = &self.chart_site;
         self.timeframe_seconds
             .retain(|pc, _| chart_site.get(pc) == Some(&ChartSite::StringSeconds));
+        if !self.reads_period() {
+            self.period_table.clear();
+        }
+    }
+
+    /// Whether a served site is a [`ChartSite::PeriodHandle`]: the module's
+    /// entry point then calls the runtime's `standalone_wasm_fill_period`.
+    pub fn reads_period(&self) -> bool {
+        self.chart_site
+            .values()
+            .any(|site| *site == ChartSite::PeriodHandle)
     }
 
     /// Same-symbol requests read a lane the runtime fills, so they stop being
@@ -1528,8 +1556,18 @@ impl StandaloneWasmProjection {
     ) -> Result<(), AotError> {
         let code = &program.main().code;
         // One class table feeds both the precondition check in `build` and
-        // the chart-only proof below.
-        let flow = FlowFacts::build(program, analysis, self, &classes)?;
+        // the chart-only proof below. Period reads start known and drop out
+        // until every one left is servable ([`period_handle`]); each round
+        // leaves out at least one, so this ends.
+        self.period_reads = period_handle::candidates(program, analysis);
+        let flow = loop {
+            let flow = FlowFacts::build(program, analysis, self, &classes)?;
+            if flow.period.served == self.period_reads {
+                break flow;
+            }
+            self.period_reads = flow.period.served;
+        };
+        self.period_table = flow.period.table;
         self.canonical_string_cmp = flow.canonical_string_cmp;
         // What each such call returns and costs, per string. A handle past
         // the constant pool leaves the call a host site.
@@ -1893,6 +1931,8 @@ struct FlowFacts {
     /// knows when it is built, with the handles that operand can hold
     /// besides `na` ([`known_string_handles`]).
     timeframe_handles: BTreeMap<usize, BTreeSet<u32>>,
+    /// Which period reads can be served, and their match table.
+    period: period_handle::PeriodFacts,
 }
 
 impl FlowFacts {
@@ -1951,8 +1991,10 @@ impl FlowFacts {
                 timeframe_handles.insert(pc, handles);
             }
         }
+        let period = period_handle::PeriodFacts::build(program, &input, &state, projection)?;
         Ok(Self {
             timeframe_handles,
+            period,
             uses: state.uses,
             canonical_string_cmp: state
                 .cmp_ok
@@ -2069,11 +2111,12 @@ fn flow_tables(
     let code = &program.main().code;
     let ops: Vec<FlowOp> = code.iter().map(flow_op).collect();
     let pops: Vec<usize> = analysis.operand_tys.iter().map(Vec::len).collect();
-    let results: Vec<Vec<ResultCanon>> = code
+    let mut results: Vec<Vec<ResultCanon>> = code
         .iter()
         .zip(&analysis.result_tys)
         .map(|(instr, tys)| result_canons(instr, tys, projection))
         .collect();
+    period_handle::mark_known(&mut results, projection);
     // Every series slot begins as na.  It stays canonical exactly while
     // every value ever stored into a string slot is too.
     let slot_canonical: Vec<bool> = analysis.slot_ty.iter().map(|ty| *ty == VTy::Str).collect();

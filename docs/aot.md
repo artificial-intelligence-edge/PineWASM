@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `9c83669fea10b5a92477430a182c16dd67b140ee3a860edd836d3b3b243df50b` |
-| `pinewasm_aot_runtime_broker.wasm` | `dc63f0460d8b741681fd16ad230c632606e6fbe54b61164c47235a886cda9b89` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `88a687a3e9dba911c38435dfb4def8c7dcc49e58fa15fb2131ee382ba08c3fb9` |
+| `pinewasm_aot_runtime_broker.wasm` | `7a3f176249e9fee69dd372ea57db1e4ebc7d5e2d78f26afca996076985d02f87` |
 | `pinewasm_aot_runtime_ta.wasm` | `42ae1d03f24a4396657ad820c14b6ca50739d4fc92dd352f212abfe78ee74ad9` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -712,10 +712,26 @@ request as in binary input, must be a safe integer, at most 2^53 − 1
 milliseconds from the epoch: the time lane holds a double, and a served read
 never sees a rounded time.
 
-`timeframe.period` itself is a string the module does not have. Its only
-standalone use is as the argument of the `timeframe.in_seconds` call right
-after it. Any other use that reaches the module's output, such as comparing
-it or choosing between it and another string, keeps `host.vm`.
+`timeframe.period` and `timeframe.main_period` are answered too when every
+use of the read is a `==` or `!=` with a string known when the module is
+built: a literal, an option of a text input with an `options=` list, a held
+text input (below), `na`, another period read, or a choice between them, as
+in `timeframe.period == "1D"` or `tf != timeframe.period`. The value may pass
+through a variable and its history first. The interpreter's period is the
+request's `timeframe` text, trimmed and otherwise unchanged, and its `==`
+compares bytes. The module carries the texts each such comparison can meet
+and the runtime's `standalone_wasm_fill_period` matches the trimmed
+timeframe against them byte for byte, so the result is the interpreter's:
+`timeframe.period == "D"` is false on a `1D` feed, and a comparison with `na`
+is false for both operators. The read costs the interpreter only its
+dispatch unit, and the module charges the same.
+
+Every other use of the period keeps `host.vm`, and the refusal names the same
+features as before. That includes passing it to `timeframe.in_seconds` other
+than right after the read (as in `timeframe.in_seconds(c ? timeframe.period :
+"60")`), a history read of the builtin itself (`timeframe.period[1]`), a
+comparison with a string the build cannot know, such as `syminfo.ticker`,
+concatenation, and any `str.*` call.
 
 `timeframe.in_seconds(tf)` of a string known when the module is built is
 answered too, and needs no request timeframe. That holds when every value
@@ -960,7 +976,8 @@ configuration carries it), so do not treat it as secret. A held value that
 matches no string constant in the program is emitted only as a constant-pool
 handle, so the module digest does not tell such values apart, unless the
 value reaches a `timeframe.in_seconds` call, whose length in seconds and byte
-count the module then carries (above). The build
+count the module then carries, or is compared with `timeframe.period`, whose
+match table then carries its text (above). The build
 refuses, as `StandaloneWasmInvalidOptions` with an `Input` site, more than 500
 held entries, an id the program does not declare, an input that is not a text
 input, a text input with an `options=` list, a value over the 64 KiB

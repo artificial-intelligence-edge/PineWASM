@@ -2513,10 +2513,11 @@ fn standalone_wasm_preflight_as_written(
     // uses: the runtime leaves the lane's first-read charge or status there.
     projection.security_status_base = layout.scratch_cells;
     layout.scratch_cells += projection.security_specs.len() as u32;
-    // Then the request's chart timeframe, when a served site reads it.
+    // Then the request's chart timeframe, when a served site reads it, and
+    // the handle a served period read loads, when there is one.
     if projection.reads_timeframe() {
         projection.timeframe_cells = layout.scratch_cells;
-        layout.scratch_cells += 4;
+        layout.scratch_cells += 4 + u32::from(projection.reads_period());
     }
 
     let strategy_source = program.metadata.strategy.is_some();

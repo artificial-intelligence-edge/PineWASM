@@ -50,6 +50,8 @@ pub mod calendar;
 #[cfg(feature = "chart")]
 pub mod chart;
 #[cfg(feature = "standalone_wasm")]
+mod period;
+#[cfg(feature = "standalone_wasm")]
 mod security_clock;
 #[cfg(any(feature = "standalone_wasm", feature = "aeneas"))]
 mod security_lanes;
