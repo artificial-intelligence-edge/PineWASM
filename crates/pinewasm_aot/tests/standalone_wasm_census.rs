@@ -187,7 +187,7 @@ fn standalone_wasm_eligibility_census() {
     );
     assert_eq!(
         (supported, strategy_ok, indicator_ok),
-        (51, 12, 31),
+        (51, 12, 32),
         "public standalone WebAssembly census changed; review the boundary, update this assertion, \
          and reassess the public AOT description"
     );
@@ -196,9 +196,9 @@ fn standalone_wasm_eligibility_census() {
 /// Refusals per build mode and kind over the public fixtures. Every entry is a
 /// capability refusal; the census fails before this comparison if any is not.
 const PINNED_REFUSALS: &[(&str, &str, usize)] = &[
-    ("indicator", "StandaloneWasmNotStandalone", 15),
+    ("indicator", "StandaloneWasmNotStandalone", 14),
     ("indicator", "UnsupportedOpcode", 2),
-    ("strategy", "StandaloneWasmNoDesignatedPlot", 22),
-    ("strategy", "StandaloneWasmNotStandalone", 15),
+    ("strategy", "StandaloneWasmNoDesignatedPlot", 23),
+    ("strategy", "StandaloneWasmNotStandalone", 14),
     ("strategy", "UnsupportedOpcode", 2),
 ];

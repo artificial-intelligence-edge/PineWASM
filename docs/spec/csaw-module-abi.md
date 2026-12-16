@@ -722,6 +722,9 @@ The complete v6 status namespace is:
 |   13 | `SECURITY_TIMEFRAME_UNAVAILABLE` | native standalone WebAssembly `run` | an executed `request.security` selected a timeframe the module cannot resample |
 |   14 | `SECURITY_LENGTH_OUT_OF_RANGE`   | native standalone WebAssembly `run` | an executed compound `request.security` has a `ta.*` length outside 1..=100000 |
 |   15 | `INT_FRACTION_RANGE`  | native standalone WebAssembly `run`  | a whole number `f64` cannot hold exactly met a kept `int / int` quotient   |
+|   16 | `SECURITY_SESSION_UNSETTLED` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars into buckets whose start the request's session leaves unsettled |
+|   17 | `SECURITY_TIMEZONE_UNSUPPORTED` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars on an exchange clock that is not a fixed offset |
+|   18 | `SECURITY_CALENDAR_CHART` | native standalone WebAssembly `run` | an executed `request.security` groups a monthly chart's bars into calendar weeks or months |
 
 For statuses 1, 4, 5, 6, 7, 9, and 10, `run` writes the returned status to
 `err_code`, the failing bar to `err_bar`, and the failing program instruction

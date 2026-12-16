@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `0fb9f1d3a5e9c17decc3dc620f342fe52faa3996b979b10a9c7328b5c23b5cf6` |
-| `pinewasm_aot_runtime_broker.wasm` | `902974ac7188557bf301c82e62c0ce9352f58140c61c275fba6fe37fd141cf75` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `9c83669fea10b5a92477430a182c16dd67b140ee3a860edd836d3b3b243df50b` |
+| `pinewasm_aot_runtime_broker.wasm` | `dc63f0460d8b741681fd16ad230c632606e6fbe54b61164c47235a886cda9b89` |
 | `pinewasm_aot_runtime_ta.wasm` | `42ae1d03f24a4396657ad820c14b6ca50739d4fc92dd352f212abfe78ee74ad9` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -784,6 +784,8 @@ the interpreter:
   status 16, `Indicator failure: where this market's session starts each
   requested bucket is not settled in PineWASM yet` (the interpreter refuses
   the same grouping);
+- calendar weeks or months, which never take the exemption for a literal no
+  longer than the chart (see "Calendar weeks and months");
 - any other timezone, an IANA name included: status 17, `Indicator failure:
   standalone WebAssembly groups bars only on a fixed-offset exchange clock,
   and this request's timezone is not one`. The interpreter follows such a
@@ -791,6 +793,55 @@ the interpreter:
   The module cannot tell an IANA name from an unknown one; a host sends a
   timezone the interpreter accepts (its market-data validation refuses any
   other).
+
+#### Calendar weeks and months
+
+A same-symbol request for `W`, `nW`, `M` or `nM` groups bars by calendar
+date, as the interpreter does without a `timeClose` or `tradingDay` lane,
+which a request does not carry: each bar is dated by its nominal close (its
+open plus the chart timeframe's nominal length) minus one millisecond, read on
+the exchange's fixed-offset clock. A week starts on Monday; `n` weeks are
+blocks counted from the first Monday of the year that holds the week's
+Monday, so they restart each year; `n` months divide the absolute month index
+(`year * 12 + month - 1`) by `n`, so `3M` is calendar quarters and `12M`
+calendar years, while `5M` does not restart each year. Gaps and lookahead work
+as for a fixed width. A daily bar stamped at 14:30 UTC therefore closes on the
+next date, and a month-end bar that does so belongs to the next month, on
+both routes.
+
+The literal or option must be an optional count without a sign or a leading
+zero, then `W` or `M` in either case, with surrounding spaces allowed: at most
+5228 weeks or 1220 months, the counts whose nominal length stays within the
+interpreter's hundred-year ceiling. The interpreter also reads `"+2W"`,
+`"02W"` and `"0W"` (as one week); the module refuses those rather than read
+them differently: a literal at build, an option with status 13 when it is
+selected. A month literal is read from the count the front end passes, so any
+spelling of it is served when its nominal length is that many 30-day months.
+
+Each calendar lane decides, in this order, mirroring the interpreter's
+`bucket_refusal_with`:
+
+- on a monthly chart (`1M`, `3M`, ...): status 18, `Indicator failure:
+  standalone WebAssembly does not regroup a monthly chart into calendar weeks
+  or months yet`. The interpreter dates a monthly chart's bar by its open
+  plus a nominal 30 days, which puts the 1 February bar in March with the
+  1 March bar, in leap and other years alike; the module refuses rather than
+  copy that;
+- a nominal length below the chart's (`W` on a `2W` or `8D` chart): status
+  13, as the interpreter stops such a request. A fixed width below the chart
+  is left to the host (`request_timeframes`), but a calendar lane refuses it;
+- a timezone that is not a fixed offset: status 17, even for the chart's own
+  calendar, because every calendar bucket follows the exchange's date;
+- the chart's own calendar (`W` on a `1W` chart, `2W` on a `2W` chart): never
+  refused, whatever the session;
+- otherwise grouped when the session is `24x7` (or `0000-0000`), absent on a
+  UTC exchange, or within one local day, and status 16 for anything else.
+  This holds whatever the chart's length: unlike a fixed width, a calendar
+  request no longer than a `7D` or `30D` chart is not exempt, because the
+  interpreter exempts only the chart's own calendar.
+
+`time(timeframe)` and `timeframe.change(timeframe)` over a calendar week or
+month still keep `host.vm`.
 
 The calendar functions `year`, `month`, `dayofmonth`, `dayofweek`, `hour`,
 `minute`, `second` and `weekofyear`, applied to a time in a timezone written
@@ -1070,7 +1121,8 @@ the call, here and in a strategy's `StrategyFeatureUnsupported` alike.
 
 **Same-symbol `request.security`.** Standalone WebAssembly serves a
 `request.security` read itself when the request is for the chart's own symbol
-over a fixed-width timeframe: a plain price series (`open`, `high`, `low`,
+over a fixed-width timeframe or calendar weeks or months (`W`, `2W`, `M`,
+`3M`; see "Calendar weeks and months" below): a plain price series (`open`, `high`, `low`,
 `close`, `volume`, `hl2`, `hlc3`, `ohlc4`, `hlcc4`) or a compound expression.
 Each request is a key-table entry of kind 4; after the bars are loaded the
 runtime resamples them into one extra lane per request with the interpreter's
@@ -1094,17 +1146,19 @@ fail the run.
 The timeframe may be a literal, the chart's own period (`timeframe.period` or
 `""`), or a string input. A string input with declared options resolves on
 every evaluation from the option index in the input table, through a
-per-option seconds table in the entry's payload; an out-of-range index falls
-back to the declared default, and executing a request whose selected option
-the module cannot serve (a calendar week or month, or a timeframe beyond the
-interpreter's hundred-year ceiling) stops the run as `Indicator failure: this
+per-option table in the entry's payload (seconds, or a tagged count of
+calendar weeks or months); an out-of-range index falls back to the declared
+default, and executing a request whose selected option the module cannot
+serve (a calendar week or month in a spelling the module does not read, or a
+timeframe beyond the interpreter's hundred-year ceiling) stops the run as `Indicator failure: this
 request.security timeframe is not available in standalone WebAssembly`. A
 free-text timeframe input has no wire lane, so the module runs its declared
 default, or the value the build holds it at (`held_text_inputs`). A held empty
 string is the chart's own period, as the interpreter substitutes the chart
 timeframe for an empty input value; a held blank value such as `" "` is one
 day on both sides. A held timeframe the module cannot serve (a calendar week
-or month, or beyond the hundred-year ceiling) leaves the `request.security`
+or month in a spelling it does not read, or beyond the hundred-year ceiling)
+leaves the `request.security`
 that reads it on `host.vm`, so the build is refused there, as it is for an
 unservable default; the same value used only in a comparison compiles.
 
@@ -1161,8 +1215,9 @@ of a strategy's `StrategyFeatureUnsupported` gains one
 `; request.security: <reason>` clause per distinct reason, in site order, for
 example `; request.security: the expression has 17 ta.* calls; the module
 carries at most 16`. The reasons also cover a plain series read from another
-symbol, a calendar week or month, a timeframe chosen by an expression, and a
-timeframe no option of which the module can serve. The error's kind, class, site and feature are unchanged.
+symbol, a calendar week or month literal in a spelling the module does not
+read, a timeframe chosen by an expression, and a timeframe no option of which
+the module can serve. The error's kind, class, site and feature are unchanged.
 A true/false request result is still refused earlier, as a type conflict.
 
 A request carries the chart's own bars and none of the other feeds or clocks
@@ -1222,13 +1277,15 @@ plots is sliced away and not counted; with it off, and for a strategy, which
 is always compiled whole first, every request counts. `smallest_always_executed_literal` is
 absent when no request qualifies for it, and the whole entry is absent when no
 request qualifies for `smallest_overall`; the first is never smaller than the
-second. Calendar weeks and months are never among them, because the module
-refuses them. `request.security_lower_tf` reads a host table and keeps
+second. A calendar week or month counts its nominal length, as the
+interpreter's lower-than-chart check does: seven days a week, thirty days a
+month. `request.security_lower_tf` reads a host table and keeps
 `host.vm`, so a module never serves it. The entry is metadata only: the module
 behaves as before, and nothing is refused because of it.
 
-These keep `host.vm` and fail closed: another symbol's feed; a calendar month
-(it needs the exchange timezone); a timeframe computed by an input expression;
+These keep `host.vm` and fail closed: another symbol's feed; a calendar week
+or month literal in a spelling the module does not read; a timeframe computed
+by an input expression;
 a boolean-valued expression, `barstate.*` in the secondary context, a history
 offset computed from inputs, and `ta.atr`, `ta.hma` or `ta.vwma` there;
 expressions needing more than 16 ta slots, 16 history slots or 32 stack cells;

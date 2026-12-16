@@ -30,6 +30,8 @@
 //! `"Invalid JSON: "` as required by the host contract.
 
 use crate::arena_bounds::{allocation_bounds, relocation_delta};
+use crate::calendar::{flag as timeframe_flag, ChartTimeframe};
+use crate::security_clock::{calendar_bucket_id, clock_bucket_id, Calendar};
 use crate::security_lanes::{engine_cells, lane_in, security_lane_plan, SecurityLanes};
 use core::ptr;
 use pinewasm_ta::{Decl, Engine, Lanes, Layout, State as TaState, TaFunc};
@@ -77,6 +79,7 @@ mod status {
     pub const INT_FRACTION_RANGE: i32 = 15;
     pub const SECURITY_SESSION_UNSETTLED: i32 = 16;
     pub const SECURITY_TIMEZONE_UNSUPPORTED: i32 = 17;
+    pub const SECURITY_CALENDAR_CHART: i32 = 18;
 }
 
 // ---------------------------------------------------------------------------
@@ -744,6 +747,9 @@ pub extern "C" fn standalone_wasm_set_status_error(code: i32) {
         ]),
         status::SECURITY_TIMEZONE_UNSUPPORTED => set_err(&[
             b"Indicator failure: standalone WebAssembly groups bars only on a fixed-offset exchange clock, and this request's timezone is not one",
+        ]),
+        status::SECURITY_CALENDAR_CHART => set_err(&[
+            b"Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks or months yet",
         ]),
         status::HEAP_REROUTE => set_err(&[b"Indicator failure: native heap error"]),
         status::ALLOC_FAILED => set_alloc_err(),
@@ -1751,6 +1757,7 @@ fn fill_pass(
                 set_err(&[b"malformed key table"]);
                 return Err(());
             }
+            Err(SecurityError::Request) => return Err(()),
         };
         store_i64(scratch_base + cell * 8, outcome);
     }
@@ -1858,8 +1865,9 @@ struct Exchange {
     /// that is not a fixed offset (an IANA zone, whose clocks may change).
     offset: Option<i32>,
     session: pinewasm_tz::SessionShape,
-    /// The chart timeframe's nominal length, `timeframe.in_seconds()`.
-    chart_seconds: i64,
+    /// The chart timeframe: its nominal length (`timeframe.in_seconds()`),
+    /// multiplier and unit class.
+    chart: ChartTimeframe,
 }
 
 impl Exchange {
@@ -1870,8 +1878,8 @@ impl Exchange {
     fn grouping(self, seconds: i64) -> Result<i64, SecurityError> {
         use pinewasm_tz::SessionShape as S;
         // No longer than the chart's: never refused. A literal still groups on
-        // its grid; the chart's own period (`own_period`) never reaches here.
-        if seconds <= self.chart_seconds {
+        // its grid; the chart's own period (`Period::Own`) never reaches here.
+        if seconds <= self.chart.seconds {
             return Ok(self.offset.map_or(0, i64::from));
         }
         let offset = self
@@ -1885,6 +1893,47 @@ impl Exchange {
         }
         Ok(i64::from(offset))
     }
+
+    /// Whether bars can be grouped into `calendar` weeks or months: `Ok`
+    /// with the offset to date bars on, or the status a reading site stops
+    /// with. This mirrors `bucket_refusal_with` for a calendar request and
+    /// never consults the chart's length: the interpreter exempts a
+    /// calendar request only when its calendar is the chart's own (`W` on a
+    /// `1W` chart), not when the chart is merely as long (`W` on `7D`).
+    fn calendar_grouping(self, calendar: Calendar) -> Result<i64, SecurityError> {
+        use pinewasm_tz::SessionShape as S;
+        // The interpreter dates a monthly chart's bar by its open plus a
+        // nominal 30 days, which puts the February and March bars of every
+        // year in one month. It serves that; the module refuses rather than
+        // copy it.
+        if self.chart.flags & timeframe_flag::MONTHLY != 0 {
+            return Err(SecurityError::Status(status::SECURITY_CALENDAR_CHART));
+        }
+        // The interpreter stops a request whose nominal length is below the
+        // chart's (`check_security_timeframe`). For a fixed width the module
+        // leaves that to the host (`request_timeframes`); a calendar lane
+        // refuses it here, rather than group weeks on a two-week chart.
+        if calendar.nominal_seconds() < self.chart.seconds {
+            return Err(SecurityError::Status(
+                status::SECURITY_TIMEFRAME_UNAVAILABLE,
+            ));
+        }
+        // Every calendar bucket follows the exchange's date, so even the
+        // chart's own calendar needs its offset: no UTC fallback here.
+        let offset = self
+            .offset
+            .ok_or(SecurityError::Status(status::SECURITY_TIMEZONE_UNSUPPORTED))?;
+        let own = matches!(calendar, Calendar::Weeks(weeks)
+            if self.chart.flags & timeframe_flag::WEEKLY != 0
+                && self.chart.multiplier == i64::from(weeks));
+        let continuous =
+            self.session == S::Continuous || (self.session == S::Absent && offset == 0);
+        if own || continuous || self.session == S::WithinDay {
+            Ok(i64::from(offset))
+        } else {
+            Err(SecurityError::Status(status::SECURITY_SESSION_UNSETTLED))
+        }
+    }
 }
 
 /// The request's `timezone`, `session_hours` and `timeframe`, all required,
@@ -1893,7 +1942,7 @@ impl Exchange {
 /// the sites that group on it to refuse), a session specification, and the
 /// chart timeframe.
 fn request_exchange(text: &[u8]) -> Result<Exchange, ()> {
-    let chart_seconds = request_timeframe(text)?.seconds;
+    let chart = request_timeframe(text)?;
     let timezone = request_string_field(text, b"timezone")?
         .ok_or_else(|| set_err(&[b"missing required field: ", b"timezone"]))?;
     let session = request_string_field(text, b"session_hours")?
@@ -1908,7 +1957,7 @@ fn request_exchange(text: &[u8]) -> Result<Exchange, ()> {
     Ok(Exchange {
         offset,
         session,
-        chart_seconds,
+        chart,
     })
 }
 
@@ -2004,6 +2053,9 @@ enum SecurityError {
     Malformed,
     /// The run status a site reading this lane must stop with.
     Status(i32),
+    /// The interpreter refuses the request itself, whatever runs; the error
+    /// is set.
+    Request,
 }
 
 /// `request.security` source codes (key-table kind 4, cell byte 0). Mirrors
@@ -2048,20 +2100,53 @@ fn security_header(key: &[u8]) -> Result<SecurityHeader, SecurityError> {
     })
 }
 
-/// The timeframe of one `request.security` lane for this evaluation, in
-/// seconds: positive for fixed-width buckets, 0 for the chart's own period.
+/// The grouping of one `request.security` lane for this evaluation.
+#[derive(Clone, Copy)]
+enum Period {
+    /// The chart's own period: every bar is its own bucket.
+    Own,
+    /// Fixed-width buckets of this many seconds, at least 1.
+    Fixed(i64),
+    /// Calendar weeks or months.
+    Calendar(Calendar),
+}
+
+/// Calendar weeks: cell byte 1 flag, with the count in bytes 2–5.
+const SECURITY_CALENDAR_WEEKS: u8 = 8;
+/// Calendar months: cell byte 1 flag, with the count in bytes 2–5.
+const SECURITY_CALENDAR_MONTHS: u8 = 16;
+/// Tag bits of a calendar option word, above the count's 32 bits (a fixed
+/// width is below `2^32`). Mirrors the emitter's `OPTION_WEEKS_TAG` and
+/// `OPTION_MONTHS_TAG`.
+const OPTION_WEEKS_TAG: i64 = 1 << 40;
+const OPTION_MONTHS_TAG: i64 = 1 << 41;
+const OPTION_COUNT_MASK: i64 = (1 << 32) - 1;
+
+/// Decode the [`Period`] of one `request.security` lane for this evaluation.
 ///
-/// With a fixed timeframe, cell bytes 2–5 are its seconds (LE u32). With
-/// `SECURITY_FROM_INPUT`, bytes 2–3 are the input index and bytes 4–5 the
-/// default option (both LE u16), and the payload carries one LE i64 of
-/// seconds per option after its header word (0 = the chart's own period,
-/// negative = not servable).
-fn security_seconds(entry: &KeyEntry<'_>, options: usize) -> Result<i64, SecurityError> {
+/// With a fixed timeframe, cell bytes 2–5 are its seconds (LE u32; 0 is the
+/// chart's own period), or, under a calendar flag, its count of weeks or
+/// months. With `SECURITY_FROM_INPUT`, bytes 2–3 are the input index and
+/// bytes 4–5 the default option (both LE u16), and the payload carries one
+/// LE i64 word per option after its header word: seconds (0 = the chart's
+/// own period), a calendar tag and count, or negative = not servable.
+fn security_period(entry: &KeyEntry<'_>, options: usize) -> Result<Period, SecurityError> {
     let cell = &entry.cell;
-    if cell[1] & SECURITY_FROM_INPUT == 0 {
-        return Ok(i64::from(u32::from_le_bytes([
-            cell[2], cell[3], cell[4], cell[5],
-        ])));
+    let flags = cell[1];
+    let calendar = flags & (SECURITY_CALENDAR_WEEKS | SECURITY_CALENDAR_MONTHS);
+    if flags & SECURITY_FROM_INPUT == 0 {
+        let value = u32::from_le_bytes([cell[2], cell[3], cell[4], cell[5]]);
+        return match calendar {
+            0 if value == 0 => Ok(Period::Own),
+            0 => Ok(Period::Fixed(i64::from(value))),
+            _ if value == 0 => Err(SecurityError::Malformed),
+            SECURITY_CALENDAR_WEEKS => Ok(Period::Calendar(Calendar::Weeks(value))),
+            SECURITY_CALENDAR_MONTHS => Ok(Period::Calendar(Calendar::Months(value))),
+            _ => Err(SecurityError::Malformed),
+        };
+    }
+    if calendar != 0 {
+        return Err(SecurityError::Malformed);
     }
     let input = u32::from(u16::from_le_bytes([cell[2], cell[3]]));
     let default = usize::from(u16::from_le_bytes([cell[4], cell[5]]));
@@ -2077,15 +2162,23 @@ fn security_seconds(entry: &KeyEntry<'_>, options: usize) -> Result<i64, Securit
         .key
         .get(8 + index * 8..16 + index * 8)
         .ok_or(SecurityError::Malformed)?;
-    let mut seconds = [0u8; 8];
-    seconds.copy_from_slice(bytes);
-    let seconds = i64::from_le_bytes(seconds);
-    if seconds < 0 {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(bytes);
+    let word = i64::from_le_bytes(word);
+    if word < 0 {
         return Err(SecurityError::Status(
             status::SECURITY_TIMEFRAME_UNAVAILABLE,
         ));
     }
-    Ok(seconds)
+    let count = (word & OPTION_COUNT_MASK) as u32;
+    match word & !OPTION_COUNT_MASK {
+        0 if word == 0 => Ok(Period::Own),
+        0 => Ok(Period::Fixed(word)),
+        _ if count == 0 => Err(SecurityError::Malformed),
+        OPTION_WEEKS_TAG => Ok(Period::Calendar(Calendar::Weeks(count))),
+        OPTION_MONTHS_TAG => Ok(Period::Calendar(Calendar::Months(count))),
+        _ => Err(SecurityError::Malformed),
+    }
 }
 
 /// One aggregated higher-timeframe bar.
@@ -2684,7 +2777,12 @@ fn fill_security_lane(
     if flags & SECURITY_FROM_INPUT == 0 && options != 0 {
         return Err(SecurityError::Malformed);
     }
-    let htf_seconds = security_seconds(entry, options)?;
+    let period = security_period(entry, options)?;
+    // A `time(timeframe)` lane is a fixed width; the emitter never gives one
+    // a calendar.
+    if source == security_source::TIME_OPEN && matches!(period, Period::Calendar(_)) {
+        return Err(SecurityError::Malformed);
+    }
     // A compound expression's program follows the option table; its scratch
     // lanes follow the output lane.
     let code = entry.key.get(8 + options * 8..).unwrap_or(&[]);
@@ -2705,14 +2803,21 @@ fn fill_security_lane(
     // not told the period, so it cannot walk period-wide buckets from the
     // first bar. It also has no lower-than-chart check: such a request
     // resamples into its own, narrower buckets.
-    let own_period = htf_seconds == 0;
-    let step_ms = htf_seconds.saturating_mul(1000);
-    // Buckets follow the exchange's clock: bar opens shifted by its fixed
-    // offset, for a session whose bucket starts are settled.
-    let shift_ms = if own_period {
-        0
-    } else {
-        exchange.grouping(htf_seconds)?.saturating_mul(1000)
+    //
+    // Fixed buckets follow the exchange's clock: bar opens shifted by its
+    // fixed offset, for a session whose bucket starts are settled. Calendar
+    // buckets date each bar on that clock by its nominal close.
+    let rule = match period {
+        Period::Own => Rule::Own,
+        Period::Fixed(seconds) => Rule::Clock {
+            shift_ms: exchange.grouping(seconds)?.saturating_mul(1000),
+            step_ms: seconds.saturating_mul(1000),
+        },
+        Period::Calendar(calendar) => {
+            let offset = exchange.calendar_grouping(calendar)?;
+            check_nominal_closes(exchange.chart.seconds, bars, lane_addr)?;
+            Rule::Calendar { offset, calendar }
+        }
     };
     let out = BUILTIN_LANE_COUNT
         .checked_add(entry.index)
@@ -2729,15 +2834,16 @@ fn fill_security_lane(
     let gaps_on = flags & SECURITY_GAPS_ON != 0;
     let lookahead_on = flags & SECURITY_LOOKAHEAD_ON != 0;
     let first = if bars > 0 { time_at(0) } else { 0 };
-    let bucket_of = |bar: u32| {
-        if own_period {
-            i64::from(bar)
-        } else {
-            clock_bucket_id(
-                time_at(bar).saturating_add(shift_ms),
-                first.saturating_add(shift_ms),
-                step_ms,
-            )
+    let chart_seconds = exchange.chart.seconds;
+    let bucket_of = |bar: u32| match rule {
+        Rule::Own => i64::from(bar),
+        Rule::Clock { shift_ms, step_ms } => clock_bucket_id(
+            time_at(bar).saturating_add(shift_ms),
+            first.saturating_add(shift_ms),
+            step_ms,
+        ),
+        Rule::Calendar { offset, calendar } => {
+            calendar_bucket_id(time_at(bar), chart_seconds, offset, calendar)
         }
     };
 
@@ -2847,25 +2953,44 @@ fn fill_security_lane(
     Ok(charge)
 }
 
-/// One day in milliseconds.
-const DAY_MS: i64 = 86_400_000;
+/// How [`fill_security_lane`] assigns bars to buckets.
+#[derive(Clone, Copy)]
+enum Rule {
+    /// Each bar is its own bucket.
+    Own,
+    /// Fixed-width buckets on the exchange's clock.
+    Clock { shift_ms: i64, step_ms: i64 },
+    /// Calendar buckets on a clock `offset` seconds east of UTC.
+    Calendar { offset: i64, calendar: Calendar },
+}
 
-/// The bucket of a bar opening at `time` (`clock_bucket_id`), with times
-/// already on the exchange's clock. A width
-/// under one day walks from local midnight and restarts every day, so a
-/// 60-minute bucket opens on the hour whatever bar the feed starts on. A
-/// width of a day or more walks from local midnight of `first`, the feed's
-/// first open time.
-fn clock_bucket_id(time: i64, first: i64, step_ms: i64) -> i64 {
-    if step_ms < DAY_MS {
-        let day = time.div_euclid(DAY_MS);
-        let per_day = DAY_MS.div_euclid(step_ms) + i64::from(DAY_MS.rem_euclid(step_ms) != 0);
-        day.saturating_mul(per_day)
-            .saturating_add(time.rem_euclid(DAY_MS).div_euclid(step_ms))
-    } else {
-        let anchor = first.div_euclid(DAY_MS).saturating_mul(DAY_MS);
-        time.saturating_sub(anchor).div_euclid(step_ms)
+/// Refuse the request, as the interpreter refuses its market data before
+/// any script runs, when the chart timeframe has no millisecond length or
+/// some bar's nominal close (its open plus that length) leaves `i64`. A
+/// calendar lane dates bars by that close, so it must never read one the
+/// interpreter would not have.
+fn check_nominal_closes(
+    chart_seconds: i64,
+    bars: u32,
+    lane_addr: &impl Fn(u32, u32) -> u32,
+) -> Result<(), SecurityError> {
+    const OUT_OF_RANGE: &[u8] = b"timeframe close time exceeds the i64 timestamp range";
+    let Some(millis) = chart_seconds.checked_mul(1000) else {
+        set_err(&[
+            OUT_OF_RANGE,
+            b": the timeframe has no representable millisecond duration",
+        ]);
+        return Err(SecurityError::Request);
+    };
+    for bar in 0..bars {
+        let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
+        if open.checked_add(millis).is_none() {
+            let mut buf = itoa::Buffer::new();
+            set_err(&[OUT_OF_RANGE, b" at bar ", buf.format(bar).as_bytes()]);
+            return Err(SecurityError::Request);
+        }
     }
+    Ok(())
 }
 
 /// A number token in `params` value position, with a param-shaped

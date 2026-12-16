@@ -167,23 +167,36 @@ impl RequestTimeframes {
         let smallest = |current: Option<i64>, seconds: i64| {
             Some(current.map_or(seconds, |current| current.min(seconds)))
         };
-        match timeframe {
-            SecurityTimeframe::Fixed(seconds) if *seconds > 0 => {
-                self.smallest_overall = smallest(self.smallest_overall, *seconds);
+        // A calendar week or month counts its nominal length, the seconds
+        // the interpreter compares with the chart's before it groups.
+        let known = match timeframe {
+            SecurityTimeframe::Fixed(seconds) => Some(*seconds),
+            SecurityTimeframe::Calendar(calendar) => Some(calendar.nominal_seconds()),
+            SecurityTimeframe::Input { .. } => None,
+        };
+        match (known, timeframe) {
+            (Some(seconds), _) if seconds > 0 => {
+                self.smallest_overall = smallest(self.smallest_overall, seconds);
                 if always {
                     self.smallest_always_executed_literal =
-                        smallest(self.smallest_always_executed_literal, *seconds);
+                        smallest(self.smallest_always_executed_literal, seconds);
                 }
             }
-            SecurityTimeframe::Fixed(_) => {}
             // 0 is the chart's own period and a negative entry an option
             // the module refuses when selected; neither can run below the
-            // chart.
-            SecurityTimeframe::Input { seconds, .. } => {
-                if let Some(least) = seconds.iter().copied().filter(|value| *value > 0).min() {
+            // chart. A calendar option's word is decoded to its nominal
+            // length first: its tag bits alone would read as a huge width.
+            (None, SecurityTimeframe::Input { options, .. }) => {
+                if let Some(least) = options
+                    .iter()
+                    .filter_map(|word| ServableTimeframe::from_option_word(*word).nominal_seconds())
+                    .filter(|value| *value > 0)
+                    .min()
+                {
                     self.smallest_overall = smallest(self.smallest_overall, least);
                 }
             }
+            _ => {}
         }
     }
 }
@@ -335,28 +348,189 @@ const SECURITY_SOURCE_TIME_OPEN: u8 = 10;
 pub(crate) enum SecurityTimeframe {
     /// Known at compile time, in seconds; 0 is the chart's own period.
     Fixed(i64),
+    /// Known at compile time: calendar weeks or months.
+    Calendar(CalendarTimeframe),
     /// The selected option of a finite string input, resolved by the
-    /// runtime from the input table on every evaluation. `seconds` has one
-    /// entry per option: 0 for the chart's own period, negative for an
-    /// option the module cannot serve (selecting it fails the evaluation).
+    /// runtime from the input table on every evaluation. `options` has one
+    /// word per option ([`ServableTimeframe::option_word`]): seconds, 0 for
+    /// the chart's own period, a tagged count for calendar weeks or months,
+    /// or negative for an option the module cannot serve (selecting it fails
+    /// the evaluation).
     Input {
         input: u32,
         default_index: u32,
-        seconds: Vec<i64>,
+        options: Vec<i64>,
     },
+}
+
+/// The calendar unit of a [`CalendarTimeframe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalendarUnit {
+    /// Monday-based weeks, as the interpreter's `CalendarAlignment::Weeks`.
+    Weeks,
+    /// Calendar months, as the interpreter's `CalendarAlignment::Months`.
+    Months,
+}
+
+/// A request for `count` calendar weeks or months (`"2W"`, `"3M"`). The
+/// interpreter groups such a request by the date of each bar's close on the
+/// exchange clock, not by a fixed width, so the module carries the unit and
+/// the count rather than seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CalendarTimeframe {
+    pub unit: CalendarUnit,
+    /// At least 1, and at most [`MAX_CALENDAR_WEEKS`] or
+    /// [`MAX_CALENDAR_MONTHS`].
+    pub count: u32,
+}
+
+/// The most weeks the module serves: the largest count whose nominal length
+/// stays within [`MAX_SECURITY_SECONDS`], past which the interpreter stops.
+const MAX_CALENDAR_WEEKS: u32 = (MAX_SECURITY_SECONDS / 604_800) as u32;
+/// The most months the module serves, by the same rule at 30 days a month.
+const MAX_CALENDAR_MONTHS: u32 = (MAX_SECURITY_SECONDS / 2_592_000) as u32;
+/// Tag bits of a calendar option word ([`ServableTimeframe::option_word`]).
+/// A fixed width is below [`MAX_SECURITY_SECONDS`], under `2^32`, so a tagged
+/// word can never be read as one. The runtime decodes the same bits
+/// (`runtime/src/standalone_wasm.rs`, `security_period`).
+const OPTION_WEEKS_TAG: i64 = 1 << 40;
+const OPTION_MONTHS_TAG: i64 = 1 << 41;
+/// Bits of a calendar option word that hold the count.
+const OPTION_COUNT_MASK: i64 = (1 << 32) - 1;
+// Every fixed width fits under the tag bits, so no width reads as a tag.
+const _: () = assert!(MAX_SECURITY_SECONDS <= OPTION_COUNT_MASK);
+/// Key-table cell flags of a calendar timeframe (`SecuritySpec::cell`,
+/// byte 1). The count is then bytes 2–5.
+const CELL_CALENDAR_WEEKS: u8 = 8;
+const CELL_CALENDAR_MONTHS: u8 = 16;
+
+impl CalendarTimeframe {
+    /// The nominal length the interpreter's `timeframe_in_seconds` gives this
+    /// timeframe: seven days a week, thirty days a month.
+    pub(crate) fn nominal_seconds(self) -> i64 {
+        let per = match self.unit {
+            CalendarUnit::Weeks => 604_800,
+            CalendarUnit::Months => 2_592_000,
+        };
+        i64::from(self.count) * per
+    }
+
+    /// The calendar timeframe of trimmed `text` when it is written as an
+    /// optional count without a leading zero or a sign followed by `W` or
+    /// `M` in either case, within the module's caps. On exactly these the
+    /// interpreter's `timeframe_parts` and `timeframe_in_seconds` read the
+    /// same count; every other spelling with a `W` or `M` unit is left to
+    /// the caller to refuse, which is conservative but never wrong.
+    fn parse(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        let (digits, unit) = match trimmed.as_bytes().split_last()? {
+            (b'W' | b'w', digits) => (digits, CalendarUnit::Weeks),
+            (b'M' | b'm', digits) => (digits, CalendarUnit::Months),
+            _ => return None,
+        };
+        let count = match digits {
+            [] => 1,
+            [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) && rest.len() < 9 => {
+                std::str::from_utf8(digits).ok()?.parse::<u32>().ok()?
+            }
+            _ => return None,
+        };
+        let max = match unit {
+            CalendarUnit::Weeks => MAX_CALENDAR_WEEKS,
+            CalendarUnit::Months => MAX_CALENDAR_MONTHS,
+        };
+        (count <= max).then_some(Self { unit, count })
+    }
+}
+
+/// How the module serves one timeframe string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServableTimeframe {
+    /// A fixed width in seconds; 0 is the chart's own period.
+    Fixed(i64),
+    /// Calendar weeks or months.
+    Calendar(CalendarTimeframe),
+    /// Neither: the module cannot serve it.
+    Unservable,
+}
+
+impl ServableTimeframe {
+    /// The word an input's option table carries for this timeframe: its
+    /// seconds, a tagged count for a calendar one, or
+    /// [`UNSERVABLE_TIMEFRAME`].
+    fn option_word(self) -> i64 {
+        match self {
+            Self::Fixed(seconds) => seconds,
+            Self::Calendar(CalendarTimeframe {
+                unit: CalendarUnit::Weeks,
+                count,
+            }) => OPTION_WEEKS_TAG | i64::from(count),
+            Self::Calendar(CalendarTimeframe {
+                unit: CalendarUnit::Months,
+                count,
+            }) => OPTION_MONTHS_TAG | i64::from(count),
+            Self::Unservable => UNSERVABLE_TIMEFRAME,
+        }
+    }
+
+    /// The inverse of [`Self::option_word`].
+    fn from_option_word(word: i64) -> Self {
+        let count = u32::try_from(word & OPTION_COUNT_MASK).unwrap_or(0);
+        let calendar = |unit| Self::Calendar(CalendarTimeframe { unit, count });
+        match word & !OPTION_COUNT_MASK {
+            _ if word < 0 => Self::Unservable,
+            0 => Self::Fixed(word),
+            OPTION_WEEKS_TAG => calendar(CalendarUnit::Weeks),
+            OPTION_MONTHS_TAG => calendar(CalendarUnit::Months),
+            _ => Self::Unservable,
+        }
+    }
+
+    /// The length the interpreter compares with the chart's, or `None` for
+    /// a timeframe the module cannot serve.
+    fn nominal_seconds(self) -> Option<i64> {
+        match self {
+            Self::Fixed(seconds) => Some(seconds),
+            Self::Calendar(calendar) => Some(calendar.nominal_seconds()),
+            Self::Unservable => None,
+        }
+    }
+
+    /// The timeframe a value known at build serves as, or `None`.
+    fn security_timeframe(self) -> Option<SecurityTimeframe> {
+        match self {
+            Self::Fixed(seconds) => Some(SecurityTimeframe::Fixed(seconds)),
+            Self::Calendar(calendar) => Some(SecurityTimeframe::Calendar(calendar)),
+            Self::Unservable => None,
+        }
+    }
+}
+
+/// How the module serves timeframe string `timeframe`: a calendar week or
+/// month in the spelling [`CalendarTimeframe::parse`] accepts, otherwise
+/// the fixed width [`servable_timeframe_seconds`] reads, or neither.
+pub(crate) fn servable_timeframe(timeframe: &str) -> ServableTimeframe {
+    if let Some(calendar) = CalendarTimeframe::parse(timeframe) {
+        return ServableTimeframe::Calendar(calendar);
+    }
+    match servable_timeframe_seconds(timeframe) {
+        seconds if seconds >= 0 => ServableTimeframe::Fixed(seconds),
+        _ => ServableTimeframe::Unservable,
+    }
 }
 
 /// The module's ceiling on a request timeframe (a hundred
 /// leap years), which also fits the cell's four bytes of seconds.
 const MAX_SECURITY_SECONDS: i64 = 100 * 366 * 86_400;
-/// Marks an option the module cannot resample (a calendar week or month).
+/// Marks an option the module cannot resample.
 const UNSERVABLE_TIMEFRAME: i64 = -1;
 
-/// Seconds of a timeframe string as the module can serve it: 0 for the empty
+/// Seconds of a timeframe string as a fixed width: 0 for the empty
 /// string (the chart's own period), [`UNSERVABLE_TIMEFRAME`] for calendar
-/// weeks and months (they need the exchange timezone) and out-of-range
-/// values. Otherwise the same reading as `pinewasm_vm::timeframe_in_seconds`:
-/// a bare number is minutes, `S` seconds, `D` days, and any other unit letter one day.
+/// weeks and months (no fixed width; [`servable_timeframe`] reads them) and
+/// out-of-range values. Otherwise the same reading as
+/// `pinewasm_vm::timeframe_in_seconds`: a bare number is minutes, `S`
+/// seconds, `D` days, and any other unit letter one day.
 pub fn servable_timeframe_seconds(timeframe: &str) -> i64 {
     // Only the empty string is the chart's own period; a timeframe that
     // trims to empty is read as one day.
@@ -478,10 +652,14 @@ fn time_open_spec(
     if timeframe.trim().is_empty() {
         return Some(TimeOpen::ChartPeriod);
     }
-    let seconds = servable_timeframe_seconds(timeframe);
-    if seconds <= 0 {
-        return None;
-    }
+    let seconds = match servable_timeframe(timeframe) {
+        ServableTimeframe::Fixed(seconds) if seconds > 0 => seconds,
+        // The interpreter's `time` groups a calendar week or month by its
+        // own calendar rules, which this fixed-width lane does not model:
+        // never fold one into its nominal seconds here.
+        ServableTimeframe::Calendar(_) => return None,
+        ServableTimeframe::Fixed(_) | ServableTimeframe::Unservable => return None,
+    };
     Some(TimeOpen::Lane(SecuritySpec {
         source: SECURITY_SOURCE_TIME_OPEN,
         timeframe: SecurityTimeframe::Fixed(seconds),
@@ -581,38 +759,75 @@ pub(crate) enum SecurityRefusal {
     NotARequest,
     /// It reads another symbol's feed.
     OtherSymbol,
-    /// Its timeframe is calendar weeks. The front end carries a `W`
-    /// literal in `timeframe_expr`, with its nominal seconds.
-    CalendarWeeks,
     /// Its timeframe is an expression over inputs (`timeframe_expr` with no
     /// nominal seconds).
     TimeframeExpr,
-    /// Its timeframe is a number of calendar months.
-    CalendarMonths,
-    /// [`SecurityTimeframe::of`] refused its timeframe.
+    /// [`SecurityTimeframe::of`] refused its timeframe, or a calendar week
+    /// or month literal is spelled in a way the module does not read
+    /// ([`CalendarTimeframe::parse`]).
     Timeframe,
     /// The shared shape check refused it.
     Shape(HtfShapeError),
 }
 
 impl SecurityRefusal {
+    /// Check a read's feed and its literal calendar timeframe, if it has
+    /// one: `Ok(Some(..))` for a calendar week or month literal the module
+    /// serves, `Ok(None)` for a timeframe [`SecurityTimeframe::of`] reads.
+    ///
+    /// The front end carries a `W` literal as a `timeframe_expr` holding the
+    /// literal text, with its nominal seconds, and an `M` literal as
+    /// `calendar_months` (`pinewasm_semantics::requests`). The interpreter
+    /// groups the first by the text's own reading, and the second by
+    /// `calendar_months`, whatever the spelling; the module serves the
+    /// first only in the canonical spelling and the second only when its
+    /// nominal seconds are exactly `calendar_months` thirty-day months.
     fn of_feed(
         other_symbol: bool,
         htf_seconds: i64,
-        timeframe_expr: bool,
-        calendar_months: bool,
-    ) -> Result<(), Self> {
+        timeframe_expr: Option<&str>,
+        calendar_months: Option<u32>,
+    ) -> Result<Option<CalendarTimeframe>, Self> {
         if other_symbol {
-            Err(Self::OtherSymbol)
-        } else if timeframe_expr && htf_seconds > 0 {
-            Err(Self::CalendarWeeks)
-        } else if timeframe_expr {
-            Err(Self::TimeframeExpr)
-        } else if calendar_months {
-            Err(Self::CalendarMonths)
-        } else {
-            Ok(())
+            return Err(Self::OtherSymbol);
         }
+        let literal = match (timeframe_expr, calendar_months) {
+            (Some(encoded), _) if htf_seconds > 0 => {
+                literal_timeframe_text(encoded).and_then(|text| CalendarTimeframe::parse(&text))
+            }
+            (Some(_), _) => return Err(Self::TimeframeExpr),
+            (None, Some(count)) => Some(CalendarTimeframe {
+                unit: CalendarUnit::Months,
+                count,
+            })
+            .filter(|calendar| calendar.count >= 1 && calendar.count <= MAX_CALENDAR_MONTHS),
+            (None, None) => return Ok(None),
+        };
+        match literal {
+            Some(calendar) if calendar.nominal_seconds() == htf_seconds => Ok(Some(calendar)),
+            _ => Err(Self::Timeframe),
+        }
+    }
+}
+
+/// The text of a request timeframe literal the front end carried as an
+/// encoded `timeframe_expr`: `@input_expr+`, then the hex of an
+/// `InputActiveExpr::Value` holding a string. `None` for anything else.
+fn literal_timeframe_text(encoded: &str) -> Option<String> {
+    let hex = encoded.strip_prefix("@input_expr+")?;
+    if hex.len() % 2 != 0 || hex.len() > 128 * 1024 {
+        return None;
+    }
+    let bytes = hex
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    match serde_json::from_slice::<pinewasm_hir::InputActiveExpr>(&bytes).ok()? {
+        pinewasm_hir::InputActiveExpr::Value {
+            value: InputValue::String(text),
+        } => Some(text),
+        _ => None,
     }
 }
 
@@ -621,18 +836,13 @@ impl std::fmt::Display for SecurityRefusal {
         match self {
             Self::NotARequest => f.write_str("not a request.security read"),
             Self::OtherSymbol => f.write_str("it reads another symbol"),
-            Self::CalendarWeeks => {
-                f.write_str("its timeframe is calendar weeks, which need the exchange time zone")
-            }
             Self::TimeframeExpr => {
                 f.write_str("its timeframe is chosen by an expression rather than one input")
             }
-            Self::CalendarMonths => {
-                f.write_str("its timeframe is calendar months, which need the exchange time zone")
-            }
             Self::Timeframe => f.write_str(
                 "the module cannot serve its timeframe; it serves fixed lengths up to 100 years, \
-                 not calendar weeks or months",
+                 and calendar weeks and months written as a count and a unit, such as \"2W\" or \
+                 \"3M\"",
             ),
             Self::Shape(error) => write!(f, "{error}"),
         }
@@ -657,9 +867,10 @@ impl SecuritySpec {
         string_inputs: &BTreeMap<u32, StringOptions>,
         held_values: &BTreeMap<u32, String>,
     ) -> Result<Self, SecurityRefusal> {
-        let timeframe = |htf_seconds: i64| {
-            SecurityTimeframe::of(htf_seconds, program, string_inputs, held_values)
-                .ok_or(SecurityRefusal::Timeframe)
+        let timeframe = |htf_seconds: i64, calendar: Option<CalendarTimeframe>| match calendar {
+            Some(calendar) => Ok(SecurityTimeframe::Calendar(calendar)),
+            None => SecurityTimeframe::of(htf_seconds, program, string_inputs, held_values)
+                .ok_or(SecurityRefusal::Timeframe),
         };
         let spec = match instr {
             CsilInstr::ReadSecurity {
@@ -671,17 +882,17 @@ impl SecuritySpec {
                 gaps_on,
                 lookahead_on,
             } => {
-                SecurityRefusal::of_feed(
+                let calendar = SecurityRefusal::of_feed(
                     selector.is_some(),
                     *htf_seconds,
-                    timeframe_expr.is_some(),
-                    calendar_months.is_some(),
+                    timeframe_expr.as_deref(),
+                    *calendar_months,
                 )?;
                 let source = htf_source_code(*source)
                     .ok_or(SecurityRefusal::Shape(HtfShapeError::Series(*source)))?;
                 Self {
                     source,
-                    timeframe: timeframe(*htf_seconds)?,
+                    timeframe: timeframe(*htf_seconds, calendar)?,
                     gaps_on: *gaps_on,
                     lookahead_on: *lookahead_on,
                     program: Vec::new(),
@@ -699,13 +910,13 @@ impl SecuritySpec {
                 gaps_on,
                 lookahead_on,
             } => {
-                SecurityRefusal::of_feed(
+                let calendar = SecurityRefusal::of_feed(
                     false,
                     *htf_seconds,
-                    timeframe_expr.is_some(),
-                    calendar_months.is_some(),
+                    timeframe_expr.as_deref(),
+                    *calendar_months,
                 )?;
-                let timeframe = timeframe(*htf_seconds)?;
+                let timeframe = timeframe(*htf_seconds, calendar)?;
                 let shape = htf_expr_shape(expr, &program.inputs, timeframe.option_count())
                     .map_err(SecurityRefusal::Shape)?;
                 Self {
@@ -731,6 +942,12 @@ impl SecuritySpec {
 
     /// The eight key-table cell bytes the runtime decodes. `status_cell` is
     /// the scratch cell the runtime reports this lane's outcome in.
+    ///
+    /// Byte 0 is the source; byte 1 the flags (gaps on 1, lookahead on 2,
+    /// timeframe from an input 4, calendar weeks 8, calendar months 16);
+    /// bytes 2–5 the fixed seconds or the calendar count (LE u32), or the
+    /// input index and default option (two LE u16); bytes 6–7 the status
+    /// cell.
     pub fn cell(&self, status_cell: u16) -> [u8; 8] {
         let mut cell = [0u8; 8];
         cell[0] = self.source;
@@ -738,6 +955,13 @@ impl SecuritySpec {
         match &self.timeframe {
             SecurityTimeframe::Fixed(seconds) => {
                 cell[2..6].copy_from_slice(&(*seconds as u32).to_le_bytes());
+            }
+            SecurityTimeframe::Calendar(calendar) => {
+                cell[1] |= match calendar.unit {
+                    CalendarUnit::Weeks => CELL_CALENDAR_WEEKS,
+                    CalendarUnit::Months => CELL_CALENDAR_MONTHS,
+                };
+                cell[2..6].copy_from_slice(&calendar.count.to_le_bytes());
             }
             SecurityTimeframe::Input {
                 input,
@@ -755,12 +979,13 @@ impl SecuritySpec {
 
     /// The entry's payload, a whole number of 8-byte words: a header word
     /// (option count, ta slot count, engine lane count and history slot
-    /// count, each LE u16), one LE i64 of seconds per option of an
-    /// input-selected timeframe, then the expression program.
+    /// count, each LE u16), one LE i64 word per option of an
+    /// input-selected timeframe ([`ServableTimeframe::option_word`]), then
+    /// the expression program.
     pub fn payload(&self) -> Vec<u8> {
         let options: &[i64] = match &self.timeframe {
-            SecurityTimeframe::Fixed(_) => &[],
-            SecurityTimeframe::Input { seconds, .. } => seconds,
+            SecurityTimeframe::Fixed(_) | SecurityTimeframe::Calendar(_) => &[],
+            SecurityTimeframe::Input { options, .. } => options,
         };
         let mut payload = Vec::with_capacity(8 + options.len() * 8 + self.program.len());
         payload.extend_from_slice(&(options.len() as u16).to_le_bytes());
@@ -780,8 +1005,8 @@ impl SecurityTimeframe {
     /// payload; 0 for a fixed timeframe.
     fn option_count(&self) -> usize {
         match self {
-            Self::Fixed(_) => 0,
-            Self::Input { seconds, .. } => seconds.len(),
+            Self::Fixed(_) | Self::Calendar(_) => 0,
+            Self::Input { options, .. } => options.len(),
         }
     }
 
@@ -805,26 +1030,25 @@ impl SecurityTimeframe {
         // A held input runs the caller's value, as an interpreter override
         // would. An empty value is the chart's own period on both sides.
         if let Some(held) = held_values.get(&input) {
-            let seconds = servable_timeframe_seconds(held);
-            return (seconds >= 0).then_some(Self::Fixed(seconds));
+            return servable_timeframe(held).security_timeframe();
         }
         if let Some(options) = string_inputs.get(&input) {
-            let seconds: Vec<i64> = decl
+            let words: Vec<i64> = decl
                 .constraints
                 .options
                 .iter()
                 .map(|option| match option {
-                    InputValue::String(value) => servable_timeframe_seconds(value),
+                    InputValue::String(value) => servable_timeframe(value).option_word(),
                     _ => UNSERVABLE_TIMEFRAME,
                 })
                 .collect();
-            if seconds.len() != options.handles.len() || seconds.iter().all(|value| *value < 0) {
+            if words.len() != options.handles.len() || words.iter().all(|value| *value < 0) {
                 return None;
             }
             Some(Self::Input {
                 input,
                 default_index: options.default_index,
-                seconds,
+                options: words,
             })
         } else {
             // An unbounded string input has no wire lane, so the module
@@ -832,8 +1056,7 @@ impl SecurityTimeframe {
             let InputValue::String(default) = &decl.defval else {
                 return None;
             };
-            let seconds = servable_timeframe_seconds(default);
-            (seconds >= 0).then_some(Self::Fixed(seconds))
+            servable_timeframe(default).security_timeframe()
         }
     }
 }
@@ -2206,6 +2429,152 @@ mod security_spec_tests {
             })
         );
         assert_eq!(encode(&hma(2)), Ok(2));
+    }
+}
+
+#[cfg(test)]
+mod calendar_timeframe_tests {
+    use super::{
+        servable_timeframe, CalendarTimeframe, CalendarUnit, SecuritySpec, SecurityTimeframe,
+        ServableTimeframe, MAX_CALENDAR_MONTHS, MAX_CALENDAR_WEEKS, MAX_SECURITY_SECONDS,
+        UNSERVABLE_TIMEFRAME,
+    };
+
+    fn calendar(unit: CalendarUnit, count: u32) -> ServableTimeframe {
+        ServableTimeframe::Calendar(CalendarTimeframe { unit, count })
+    }
+
+    /// Every count the module serves reads, in the interpreter, as the same
+    /// count of the same unit, with the nominal length the module reports;
+    /// one past the cap is past the interpreter's ceiling.
+    #[test]
+    fn every_served_count_agrees_with_the_interpreter() {
+        for (unit, letter, max, per) in [
+            (CalendarUnit::Weeks, 'W', MAX_CALENDAR_WEEKS, 604_800),
+            (CalendarUnit::Months, 'M', MAX_CALENDAR_MONTHS, 2_592_000),
+        ] {
+            for count in 1..=max {
+                let text = format!("{count}{letter}");
+                let served = servable_timeframe(&text);
+                assert_eq!(served, calendar(unit, count), "{text}");
+                let seconds = pinewasm_vm::timeframe_in_seconds(&text);
+                assert_eq!(seconds, i64::from(count) * per, "{text}");
+                assert_eq!(served.nominal_seconds(), Some(seconds), "{text}");
+                assert!(seconds <= MAX_SECURITY_SECONDS, "{text}");
+            }
+            let past = format!("{}{letter}", max + 1);
+            assert_eq!(servable_timeframe(&past), ServableTimeframe::Unservable);
+            assert!(pinewasm_vm::timeframe_in_seconds(&past) > MAX_SECURITY_SECONDS);
+        }
+    }
+
+    #[test]
+    fn only_the_plain_spelling_of_a_calendar_count_is_served() {
+        for (text, expected) in [
+            ("W", calendar(CalendarUnit::Weeks, 1)),
+            ("w", calendar(CalendarUnit::Weeks, 1)),
+            (" 2W ", calendar(CalendarUnit::Weeks, 2)),
+            ("\t3w\n", calendar(CalendarUnit::Weeks, 3)),
+            ("M", calendar(CalendarUnit::Months, 1)),
+            ("12m", calendar(CalendarUnit::Months, 12)),
+            ("+2W", ServableTimeframe::Unservable),
+            ("-2W", ServableTimeframe::Unservable),
+            ("02W", ServableTimeframe::Unservable),
+            ("0W", ServableTimeframe::Unservable),
+            ("0M", ServableTimeframe::Unservable),
+            ("1.5M", ServableTimeframe::Unservable),
+            ("9999999999W", ServableTimeframe::Unservable),
+            ("2 W", ServableTimeframe::Unservable),
+            // Not calendar units at all: the fixed reading is unchanged.
+            ("", ServableTimeframe::Fixed(0)),
+            (" ", ServableTimeframe::Fixed(86_400)),
+            ("240", ServableTimeframe::Fixed(14_400)),
+            ("1D", ServableTimeframe::Fixed(86_400)),
+            ("40000D", ServableTimeframe::Unservable),
+        ] {
+            assert_eq!(servable_timeframe(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn option_words_round_trip_and_never_collide_with_a_width() {
+        let samples = [
+            ServableTimeframe::Fixed(0),
+            ServableTimeframe::Fixed(60),
+            ServableTimeframe::Fixed(MAX_SECURITY_SECONDS),
+            calendar(CalendarUnit::Weeks, 1),
+            calendar(CalendarUnit::Weeks, MAX_CALENDAR_WEEKS),
+            calendar(CalendarUnit::Months, 1),
+            calendar(CalendarUnit::Months, MAX_CALENDAR_MONTHS),
+            ServableTimeframe::Unservable,
+        ];
+        for sample in samples {
+            assert_eq!(
+                ServableTimeframe::from_option_word(sample.option_word()),
+                sample,
+                "{sample:?}"
+            );
+        }
+        assert_eq!(
+            ServableTimeframe::Unservable.option_word(),
+            UNSERVABLE_TIMEFRAME
+        );
+        assert_eq!(
+            calendar(CalendarUnit::Weeks, 2).option_word(),
+            (1 << 40) | 2
+        );
+        assert_eq!(
+            calendar(CalendarUnit::Months, 3).option_word(),
+            (1 << 41) | 3
+        );
+    }
+
+    fn spec(timeframe: SecurityTimeframe) -> SecuritySpec {
+        SecuritySpec {
+            source: 3,
+            timeframe,
+            gaps_on: true,
+            lookahead_on: false,
+            program: Vec::new(),
+            ta_slots: 0,
+            history_slots: 0,
+            engine_lanes: 0,
+            time_open: None,
+        }
+    }
+
+    #[test]
+    fn a_calendar_cell_carries_its_unit_flag_and_count() {
+        let weeks = spec(SecurityTimeframe::Calendar(CalendarTimeframe {
+            unit: CalendarUnit::Weeks,
+            count: 3,
+        }));
+        assert_eq!(weeks.cell(7), [3, 1 | 8, 3, 0, 0, 0, 7, 0]);
+        assert_eq!(weeks.payload(), [0; 8]);
+        let months = spec(SecurityTimeframe::Calendar(CalendarTimeframe {
+            unit: CalendarUnit::Months,
+            count: 1220,
+        }));
+        assert_eq!(months.cell(7), [3, 1 | 16, 0xC4, 0x04, 0, 0, 7, 0]);
+        // A fixed width keeps the encoding it had: no calendar flag.
+        let fixed = spec(SecurityTimeframe::Fixed(14_400));
+        assert_eq!(fixed.cell(7), [3, 1, 0x40, 0x38, 0, 0, 7, 0]);
+        // An input's option table carries one word per option.
+        let input = spec(SecurityTimeframe::Input {
+            input: 2,
+            default_index: 1,
+            options: vec![
+                14_400,
+                calendar(CalendarUnit::Weeks, 1).option_word(),
+                UNSERVABLE_TIMEFRAME,
+            ],
+        });
+        assert_eq!(input.cell(7), [3, 1 | 4, 2, 0, 1, 0, 7, 0]);
+        let payload = input.payload();
+        assert_eq!(&payload[..8], &[3, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&payload[8..16], &14_400_i64.to_le_bytes());
+        assert_eq!(&payload[16..24], &((1_i64 << 40) | 1).to_le_bytes());
+        assert_eq!(&payload[24..32], &(-1_i64).to_le_bytes());
     }
 }
 

@@ -234,6 +234,11 @@ pub mod status {
     /// `time(timeframe)` groups bars on an exchange clock that is not a
     /// fixed offset; the module carries no time zone rules.
     pub const SECURITY_TIMEZONE_UNSUPPORTED: i32 = 17;
+    /// Standalone WebAssembly: an executed `request.security` groups a
+    /// monthly chart's bars into calendar weeks or months. The interpreter
+    /// dates a monthly bar by its open plus a nominal 30 days, which joins
+    /// February and March; the module refuses rather than copy that.
+    pub const SECURITY_CALENDAR_CHART: i32 = 18;
 }
 
 /// Reserved `host.vm` site ids of a module's collection (docs/aot.md §13).
