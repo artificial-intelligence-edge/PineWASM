@@ -36,7 +36,13 @@ fn main() {
                         TaParamKind::ConstBool { .. } => "const_bool",
                         TaParamKind::ConstTimeframe { .. } => "const_timeframe",
                     };
-                    format!("{}:{}:engine:{}", p.name, ty, p.required())
+                    format!(
+                        "{}:{}:engine:{:?}:{}",
+                        p.name,
+                        ty,
+                        p.max_qualifier,
+                        p.required()
+                    )
                 })
                 .collect(),
             None => f

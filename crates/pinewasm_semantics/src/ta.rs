@@ -328,6 +328,10 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         }
 
+        // A `series` length declaration is the run-time window route
+        // (`ta.sma`'s `WINDOW_MEAN_DYNAMIC`).
+        let runtime_length = func.params[1].max_qualifier == Qualifier::Series;
+
         // Source: series numeric; ints are coerced to float so the hidden
         // slot always stores floats (an `na` source adopts float).
         let source_param = &func.params[0];
@@ -335,7 +339,7 @@ impl<'r> Analyzer<'r> {
         if source.ty.is_error() {
             // Still validate a present length so both problems surface.
             if let Some(arg) = args.get(1) {
-                let _ = self.ta_length_argument(func, &func.params[1], arg, ta == TaFunc::Sma);
+                let _ = self.ta_length_argument(func, &func.params[1], arg, runtime_length);
             }
             return self.error_expr(span);
         }
@@ -381,12 +385,10 @@ impl<'r> Analyzer<'r> {
                     .expect("optional ta length declares a default") as u32,
                 None,
             ),
-            Some(arg) => {
-                match self.ta_length_argument(func, length_param, arg, ta == TaFunc::Sma) {
-                    Some(v) => v,
-                    None => return self.error_expr(span),
-                }
-            }
+            Some(arg) => match self.ta_length_argument(func, length_param, arg, runtime_length) {
+                Some(v) => v,
+                None => return self.error_expr(span),
+            },
         };
 
         self.warn_if_not_executed_every_bar(
@@ -654,13 +656,21 @@ impl<'r> Analyzer<'r> {
         if ta == TaFunc::TimeframeChange && args.len() == 1 {
             return self.analyze_timeframe_change(func, &args[0], span);
         }
-        if matches!(ta, TaFunc::Highest | TaFunc::Lowest) && matches!(args.len(), 1 | 2) {
+        // The length's declared qualifier decides whether a length that has no
+        // value before the first bar takes a run-time route, so the published
+        // signature (`TaParam::max_qualifier`) is the one checked here.
+        let length_qualifier = func.ta_length_qualifier();
+        let series_length = length_qualifier == Some(Qualifier::Series);
+        if series_length
+            && matches!(ta, TaFunc::Highest | TaFunc::Lowest)
+            && matches!(args.len(), 1 | 2)
+        {
             let length = args.last().expect("checked arity");
             if self.ast_const_int(length).is_none() && self.ast_ta_input(length).is_none() {
                 return self.analyze_dynamic_extremum(func, ta, args, span);
             }
         }
-        if ta == TaFunc::Ema && args.len() == 2 {
+        if length_qualifier == Some(Qualifier::Simple) && ta == TaFunc::Ema && args.len() == 2 {
             let length = &args[1];
             // Direct inputs bind to the engine. Calculated lengths depending
             // on input defaults use the simple-int EMA path when eligible.
@@ -678,13 +688,14 @@ impl<'r> Analyzer<'r> {
                 return self.analyze_simple_length_ema(func, args, span);
             }
         }
-        if ta == TaFunc::Vwma && args.len() == 2 {
+        if series_length && ta == TaFunc::Vwma && args.len() == 2 {
             let length = &args[1];
             if self.ast_const_int(length).is_none() && self.ast_ta_input(length).is_none() {
                 return self.analyze_dynamic_vwma(func, args, span);
             }
         }
-        if matches!(ta, TaFunc::Median | TaFunc::Mode | TaFunc::Range)
+        if series_length
+            && matches!(ta, TaFunc::Median | TaFunc::Mode | TaFunc::Range)
             && args.len() == 2
             && self.ast_const_int(&args[1]).is_none()
             && self.ast_ta_input(&args[1]).is_none()
@@ -715,7 +726,9 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        let runtime_length = ta == TaFunc::Wma && args.len() == 2;
+        // Any other `series` length (`ta.wma`) uses the generic run-time
+        // window; the routes above already took theirs.
+        let runtime_length = series_length && args.len() == 2;
         match self.build_ta_engine_call(func, ta, args, span, runtime_length) {
             Some(EngineCall::RuntimeLength { source, length }) => {
                 self.finish_dynamic_statistic(func, ta, *source, *length, span)
@@ -1326,24 +1339,15 @@ impl<'r> Analyzer<'r> {
     }
 
     pub(crate) fn ta_vwap_source_param() -> TaParam {
-        TaParam {
-            name: VWAP_PARAM_NAMES[0],
-            kind: TaParamKind::Source,
-        }
+        TaParam::new(VWAP_PARAM_NAMES[0], TaParamKind::Source)
     }
 
     pub(crate) fn ta_vwap_anchor_param() -> TaParam {
-        TaParam {
-            name: VWAP_PARAM_NAMES[1],
-            kind: TaParamKind::Condition,
-        }
+        TaParam::new(VWAP_PARAM_NAMES[1], TaParamKind::Condition)
     }
 
     pub(crate) fn ta_vwap_stdev_mult_param() -> TaParam {
-        TaParam {
-            name: VWAP_PARAM_NAMES[2],
-            kind: TaParamKind::Source,
-        }
+        TaParam::new(VWAP_PARAM_NAMES[2], TaParamKind::Source)
     }
 
     /// `ta.vwap(source)` and `ta.vwap(source, anchor)` scalar overloads. The
