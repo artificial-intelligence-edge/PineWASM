@@ -3024,7 +3024,8 @@ struct Vm {
     /// Table objects carry the assigned identity through heap cloning/remapping.
     last_table_identity: u64,
     /// The recorded `log.*` event stream, in creation order. Appended by
-    /// the `Log` op; snapshotted/restored for realtime rollback.
+    /// the `Log` op. Not snapshotted: realtime rollback keeps every recorded
+    /// event, including those from rolled-back ticks.
     logs: Vec<LogEntry>,
     /// The recorded alert event stream, in creation order. Appended by
     /// the `Alert`/`AlertCondition` ops; snapshotted/restored for realtime
@@ -3430,7 +3431,6 @@ pub(crate) mod vm_rollback {
         H: Clone,
         D: Clone,
         S: Clone,
-        L,
         A,
     >(
         defs: &[K],
@@ -3447,13 +3447,10 @@ pub(crate) mod vm_rollback {
         random_draws: u64,
         heap: &H,
         drawings: &D,
-        reference_logs: &[L],
         alerts: &[A],
         alert_fired_sites: &S,
     ) -> Snapshot<T, Ta, H, D, S> {
-        // Keep the helper's argument shape;
-        // snapshots do not retain a log checkpoint.
-        let _ = reference_logs;
+        // Logs are not captured: recorded log events survive rollback.
         let varip = varip_mask(defs);
         let cells = vm_snapshot::snapshot_cells(
             user_slots,
@@ -15697,7 +15694,6 @@ impl Vm {
             self.random_draws,
             &self.heap,
             &self.drawings,
-            &self.logs,
             &self.alerts,
             &self.alert_fired_sites,
         );
