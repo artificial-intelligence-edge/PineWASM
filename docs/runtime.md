@@ -1533,8 +1533,18 @@ driver:
    `StateSnapshot` of the bar's start. An append records the tick's `time`; if
    history used the synthetic axis, the VM first materializes those historical
    opens so the host timestamp remains observable. A realtime run must use the
-   complete supplied history (`max_bars` may not truncate it). Every later tick
-   on the same bar first **rolls back** to that snapshot.
+   complete supplied history (`max_bars` may not truncate it). A first tick
+   that re-runs the last committed bar instead restores that bar's start: the
+   VM keeps the snapshot taken before history ran its last bar (only when a
+   realtime segment follows), or the open-bar snapshot of a realtime bar that
+   committed, and rolls back to it with the same rule as a later tick. The
+   committed run of the bar has already spent its `math.random` draws, fed TA
+   engines, created drawings and fired alerts, so a re-run from the committed
+   state would apply the bar twice. `varip` cells keep their committed values,
+   so they count the history execution and every re-run tick. Every later tick
+   on the same bar first **rolls back** to that snapshot. **Verified** by the
+   re-run tests in
+   `crates/pinewasm_vm/src/tests/vm_session_group/random_rollback.rs`.
 2. **Overwrites OHLCV** for the bar with the tick's snapshot.
 3. **Executes `main` once** with the barstate flags set for this tick.
 4. **Commits on `is_bar_close`.** The current cells become permanent history;

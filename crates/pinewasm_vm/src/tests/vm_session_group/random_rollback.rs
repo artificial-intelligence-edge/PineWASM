@@ -4,6 +4,10 @@
 //! reads on that bar, and a streamed bar commits what a run over the same
 //! bars as history commits. A counter left advanced by the forming ticks
 //! would move every later draw.
+//!
+//! A tick that re-runs the last committed bar starts from that bar's start
+//! too, so the same holds for the draw counter, TA engines, drawings and
+//! alerts the committed run of the bar already changed.
 use super::super::{compile, data_from_close, floats};
 use crate::{run, IncrementalSession, MarketData, RealtimeSim, RunOptions, Tick};
 
@@ -158,7 +162,6 @@ fn rerun_ticks() -> Vec<Tick> {
 /// draw moves by one too. The re-run branch carries ring cells forward
 /// (lib.rs, "Re-running the last committed bar") but not the draw counter.
 #[test]
-#[ignore = "known bug: a realtime re-run of the last history bar reads the next math.random draw"]
 fn a_rerun_of_the_last_history_bar_commits_its_batch_draw() {
     let expected = batch_plots(HISTORY);
     let one_shot = run(&compile(SOURCE), &hourly(HISTORY), &realtime(rerun_ticks()));
@@ -177,11 +180,111 @@ fn a_rerun_of_the_last_history_bar_commits_its_batch_draw() {
 /// adds bar 11's close a second time. The closes are 100..=111, so the sum
 /// over the 12 bars is 1266; today the re-run commits 1377 (1266 + 111).
 #[test]
-#[ignore = "known bug: a realtime re-run of the last history bar adds its sample to ta.cum twice"]
 fn a_rerun_of_the_last_history_bar_does_not_add_to_ta_cum_twice() {
     let source = "//@version=6\nindicator(\"C\")\nplot(ta.cum(close))\n";
     let outcome = run(&compile(source), &hourly(HISTORY), &realtime(rerun_ticks()));
     let sum: f64 = (0..HISTORY).map(close_of).sum();
     assert_eq!(sum, 1266.0);
     assert_eq!(plots_of(&outcome)[0][HISTORY - 1], Some(sum));
+}
+
+/// Every bar-start state the committed run of the last history bar changes:
+/// the draw counter, TA engines, a `var` counter, drawings and the alert
+/// stream. A re-run closing at the bar's own close commits the batch outcome.
+const STATEFUL_SOURCE: &str = "//@version=6\n\
+    indicator(\"S\", max_labels_count = 100)\n\
+    var int bars = 0\n\
+    bars += 1\n\
+    plot(bars)\n\
+    plot(math.random(0, 100, 7))\n\
+    plot(ta.cum(close))\n\
+    plot(ta.ema(close, 3))\n\
+    plot(ta.sma(close, 3))\n\
+    label.new(bar_index, close, str.tostring(bars))\n\
+    alert(\"a\")\n";
+
+fn assert_same_outcome(actual: &crate::RunOutcome, expected: &crate::RunOutcome, what: &str) {
+    assert_eq!(plots_of(actual), plots_of(expected), "{what}: plots");
+    assert_eq!(actual.drawings, expected.drawings, "{what}: drawings");
+    assert_eq!(actual.alerts, expected.alerts, "{what}: alerts");
+}
+
+#[test]
+fn a_rerun_of_the_last_history_bar_commits_the_batch_outcome() {
+    let program = compile(STATEFUL_SOURCE);
+    let expected = run(&program, &hourly(HISTORY), &RunOptions::default());
+    assert_eq!(expected.alerts.len(), HISTORY);
+    let one_shot = run(&program, &hourly(HISTORY), &realtime(rerun_ticks()));
+    assert_same_outcome(&one_shot, &expected, "one-shot");
+    let mut session = IncrementalSession::new(&program, &hourly(HISTORY), &RunOptions::default())
+        .expect("session");
+    // One request per tick, so every tick crosses the request boundary.
+    let mut outcome = session.result();
+    for tick in rerun_ticks() {
+        outcome = session.advance(std::slice::from_ref(&tick));
+    }
+    assert_same_outcome(&outcome, &expected, "incremental");
+}
+
+/// A re-run of the last history bar, then appended bars: every later bar
+/// commits its batch values, so the re-run left no state advanced.
+#[test]
+fn bars_appended_after_a_rerun_commit_the_batch_outcome() {
+    let program = compile(STATEFUL_SOURCE);
+    let expected = run(&program, &hourly(TOTAL), &RunOptions::default());
+    let ticks: Vec<Tick> = rerun_ticks()
+        .into_iter()
+        .chain((HISTORY..TOTAL).flat_map(ticks_of))
+        .collect();
+    let one_shot = run(&program, &hourly(HISTORY), &realtime(ticks.clone()));
+    assert_same_outcome(&one_shot, &expected, "one-shot");
+    let mut session = IncrementalSession::new(&program, &hourly(HISTORY), &RunOptions::default())
+        .expect("session");
+    assert_same_outcome(&session.advance(&ticks), &expected, "incremental");
+}
+
+/// A committed realtime bar is the last committed bar too: a later tick that
+/// re-runs it starts from its start, not from its committed state. This
+/// holds within one request and across requests of a session.
+#[test]
+fn a_rerun_of_a_committed_realtime_bar_commits_the_batch_outcome() {
+    let program = compile(STATEFUL_SOURCE);
+    let expected = run(&program, &hourly(HISTORY + 1), &RunOptions::default());
+    let appended = ticks_of(HISTORY);
+    let ticks: Vec<Tick> = appended.iter().cloned().chain(ticks_of(HISTORY)).collect();
+    let one_shot = run(&program, &hourly(HISTORY), &realtime(ticks));
+    assert_same_outcome(&one_shot, &expected, "one-shot");
+    let mut session = IncrementalSession::new(&program, &hourly(HISTORY), &RunOptions::default())
+        .expect("session");
+    assert_same_outcome(&session.advance(&appended), &expected, "append");
+    assert_same_outcome(&session.advance(&ticks_of(HISTORY)), &expected, "re-run");
+}
+
+/// `varip` keeps its realtime meaning on a re-run: the restore of the bar
+/// start leaves `varip` cells alone, so a `varip` counter counts the history
+/// executions and then every re-run tick, while a `var` counter counts bars.
+#[test]
+fn a_rerun_of_the_last_history_bar_keeps_varip_counting_executions() {
+    let source = "//@version=6\n\
+        indicator(\"V\")\n\
+        varip int runs = 0\n\
+        runs += 1\n\
+        var int bars = 0\n\
+        bars += 1\n\
+        plot(runs)\n\
+        plot(bars)\n";
+    let program = compile(source);
+    let ticks = rerun_ticks();
+    let one_shot = plots_of(&run(&program, &hourly(HISTORY), &realtime(ticks.clone())));
+    let last = HISTORY - 1;
+    let executions = (HISTORY + ticks.len()) as f64;
+    assert_eq!(one_shot[0][last], Some(executions));
+    assert_eq!(one_shot[1][last], Some(HISTORY as f64));
+    let mut session = IncrementalSession::new(&program, &hourly(HISTORY), &RunOptions::default())
+        .expect("session");
+    for tick in &ticks {
+        session.advance(std::slice::from_ref(tick));
+    }
+    let incremental = plots_of(&session.result());
+    assert_eq!(incremental, one_shot);
 }

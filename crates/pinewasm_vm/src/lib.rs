@@ -2971,6 +2971,14 @@ struct Vm {
     /// Cross-request realtime rollback and commit state. A one-shot run uses
     /// this exactly once; an incremental session keeps it between calls.
     realtime_driver: RealtimeDriverState,
+    /// The bar-start snapshot of the last committed bar, kept so a realtime
+    /// tick that re-runs that bar starts from its start rather than from its
+    /// committed state. The committed state has already spent the bar's
+    /// `math.random` draws and fed its sample to every TA engine, so a re-run
+    /// from it would apply the bar twice. Taken before the history pass runs
+    /// its last bar (only when a realtime segment follows) and kept from the
+    /// open-bar snapshot when a realtime bar commits; an append drops it.
+    committed_bar_start: Option<(usize, StateSnapshot)>,
     /// Original values of historical user-slot cells that an unconfirmed
     /// `table.delete` invalidated. The tick driver's snapshot is temporarily
     /// moved out of `Vm` while a tick runs, so this per-open-bar journal
@@ -5744,6 +5752,7 @@ impl Vm {
             bar_is_confirmed: true,
             realtime_bar: None,
             realtime_driver: RealtimeDriverState::default(),
+            committed_bar_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: 0,
             heap: Heap::with_limit(options.max_collection_elements),
@@ -5862,6 +5871,12 @@ impl Vm {
             // built, and the operand stack is empty between bars, so this is
             // the point of minimum live set.
             self.maybe_collect_heap();
+            // The start of the last history bar, for a realtime tick that
+            // re-runs it. Taken here, after the preamble and collection, the
+            // same point a realtime bar takes its open-bar snapshot.
+            if self.has_realtime && bar + 1 == self.bars {
+                self.committed_bar_start = Some((bar, self.snapshot(bar)));
+            }
             if let Some(broker) = self.broker.as_mut() {
                 let key = strategy_risk_session_key(&self.data, bar);
                 broker.begin_session(key, bar, self.data.open[bar]);
@@ -16039,6 +16054,13 @@ impl Vm {
 
                 if first_tick_on_bar {
                     let opening_new_bar = start == vm_tick::TickStart::Append;
+                    // The bar-start snapshot of the last committed bar, if this
+                    // tick re-runs it. An append makes it stale.
+                    let committed_start = self
+                        .committed_bar_start
+                        .take()
+                        .filter(|(start_bar, _)| !opening_new_bar && *start_bar == bar)
+                        .map(|(_, snapshot)| snapshot);
                     if opening_new_bar {
                         self.append_bar(tick.time, tick.trading_day)?;
                     }
@@ -16075,10 +16097,21 @@ impl Vm {
                         // owned by the per-tick snapshot, whose heap clone must
                         // not be collected out from under it.
                         self.maybe_collect_heap();
+                    } else if let Some(snapshot) = committed_start.as_ref() {
+                        // Re-running the last committed bar from its start.
+                        // Its committed state already holds the bar's effects
+                        // (spent `math.random` draws, TA samples, drawings,
+                        // alerts), so restore the start exactly as a later
+                        // tick rolls back. `varip` cells and the heap graph
+                        // they name stay as committed and keep counting every
+                        // execution.
+                        self.restore(bar, snapshot)?;
                     } else if bar > 0 {
-                        // Re-running the last committed bar: the cell holds
-                        // that bar's own committed state, which the per-tick
-                        // snapshot/restore owns. Carry forward, clear nothing.
+                        // Re-running the last committed bar with no recorded
+                        // start (its history ran without a realtime segment):
+                        // the cell holds that bar's own committed state, which
+                        // the per-tick snapshot/restore owns. Carry forward,
+                        // clear nothing.
                         for (slot, def) in self.program.series_slots.iter().enumerate() {
                             if def.persistent && !def.varip {
                                 let row = &mut self.user_slots[slot];
@@ -16093,7 +16126,11 @@ impl Vm {
                     // it consistently.
                     self.alert_fired_sites.clear();
                     self.realtime_alias_undo.clear();
-                    vm_tick::open_bar(&mut driver, bar, self.snapshot(bar));
+                    let snapshot = match committed_start {
+                        Some(snapshot) => snapshot,
+                        None => self.snapshot(bar),
+                    };
+                    vm_tick::open_bar(&mut driver, bar, snapshot);
                 } else if let Some(snap) = &driver.bar_snapshot {
                     self.restore(bar, snap)?;
                 }
@@ -16237,7 +16274,15 @@ impl Vm {
                 // On bar-close: commit. The current cells become permanent; a new
                 // bar (if this one was appended) is now part of committed history,
                 // and the next tick opens a fresh bar.
+                // A closing tick commits the bar; keep its start for a tick
+                // that re-runs it.
+                let closing_start = if tick.is_bar_close {
+                    driver.bar_snapshot.take().map(|snapshot| (bar, snapshot))
+                } else {
+                    None
+                };
                 if vm_tick::finish_tick(&mut driver, tick.is_bar_close, bars_executed) {
+                    self.committed_bar_start = closing_start;
                     // The bar is now history; clear the realtime frame so a
                     // subsequent tick opens the next bar cleanly.
                     self.realtime_bar = None;
@@ -16996,6 +17041,7 @@ impl AotVmState {
                 vm.bar_is_confirmed = true;
                 vm.realtime_bar = None;
                 vm.realtime_driver = RealtimeDriverState::default();
+                vm.committed_bar_start = None;
                 vm.transient_vm_bytes = 0;
                 vm.preallocated_realtime_appends = 0;
                 vm.profile = None;
@@ -17075,6 +17121,7 @@ impl Vm {
             bar_is_confirmed: true,
             realtime_bar: None,
             realtime_driver: RealtimeDriverState::default(),
+            committed_bar_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: st.last_table_identity,
             heap: std::mem::take(&mut st.heap),
