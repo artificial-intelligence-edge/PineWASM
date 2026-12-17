@@ -7,6 +7,8 @@
 
 use pinewasm_ta::{Decl, Engine, Lanes, Layout, State, TaFunc, MAX_PARAMS, STATE_BYTES};
 
+mod ta_rules_contract;
+
 /// Expected operand table for each `TaFunc`, pinned by this test.
 fn expected_engine_operands(func: TaFunc) -> &'static [pinewasm_ta::TaOperand] {
     use pinewasm_ta::TaOperand::{Bool, Color, Cond, Num};

@@ -4084,9 +4084,6 @@ thread_local! {
     /// Instructions [`TypeInference::simulate`] stepped on this thread, for
     /// the tests that bound how much of the program a restart simulates again.
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Whether [`TypeInference::run`] also runs
-    /// [`TypeInference::run_from_scratch`] and requires the same answer.
-    static SHADOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 enum Flow {
@@ -4148,13 +4145,6 @@ impl<'p> TypeInference<'p> {
     }
 
     fn run(self) -> Result<TypedOut, AotError> {
-        #[cfg(test)]
-        if SHADOW.with(std::cell::Cell::get) {
-            let replayed = self.clone().run_from_scratch();
-            let resumed = self.run_resumed();
-            assert_eq!(resumed, replayed, "resuming differs from replaying");
-            return resumed;
-        }
         self.run_resumed()
     }
 
@@ -6671,3 +6661,14 @@ fn polyline_snapshot_allocation_is_not_a_fixed_field_charge() {
     }).expect("polyline constructor");
     assert_eq!(hosted_alloc(&program, instruction), HostedAlloc::Unbounded);
 }
+
+#[cfg(test)]
+mod cfg_dominance_tests;
+#[cfg(test)]
+mod gate_rejection_tests;
+#[cfg(test)]
+mod native_coll_shape_tests;
+#[cfg(test)]
+mod replay_agreement_tests;
+#[cfg(test)]
+mod resume_state_tests;

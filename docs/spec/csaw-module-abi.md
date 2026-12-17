@@ -722,6 +722,9 @@ The complete v6 status namespace is:
 |   13 | `SECURITY_TIMEFRAME_UNAVAILABLE` | native standalone WebAssembly `run` | an executed `request.security` selected a timeframe the module cannot resample |
 |   14 | `SECURITY_LENGTH_OUT_OF_RANGE`   | native standalone WebAssembly `run` | an executed compound `request.security` has a `ta.*` length outside 1..=100000 |
 |   15 | `INT_FRACTION_RANGE`  | native standalone WebAssembly `run`  | a whole number `f64` cannot hold exactly met a kept `int / int` quotient   |
+|   16 | `SECURITY_SESSION_UNSETTLED` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars into buckets whose start the request's session leaves unsettled |
+|   17 | `SECURITY_TIMEZONE_UNSUPPORTED` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars on an exchange clock that is not a fixed offset |
+|   18 | `SECURITY_CALENDAR_CHART` | native standalone WebAssembly `run` | an executed `request.security` groups a monthly chart's bars into calendar weeks or months |
 
 For statuses 1, 4, 5, 6, 7, 9, and 10, `run` writes the returned status to
 `err_code`, the failing bar to `err_bar`, and the failing program instruction
@@ -757,16 +760,18 @@ whose length is invalid or changes during the run. In either phase,
 standalone WebAssembly reports "Indicator failure: TA input length out of
 range", corresponding to the interpreter's `RuntimeErrorKind::InvalidTaLength`.
 
-Statuses 13, 14, and 15 are used only inside a standalone WebAssembly
+Statuses 13 to 18 are used only inside a standalone WebAssembly
 artifact; generic CSAW chart-tier consumers do not receive them. Each writes
 the status, bar, and instruction offset like status 1, and the standalone
 WebAssembly glue reports a fixed message.
 
 - 13: the artifact serves a same-symbol `request.security` from its own bars.
-  A request whose selected timeframe it cannot resample (a calendar week or
-  month chosen through an input, or one beyond the interpreter's ceiling)
-  stops the run when it first executes: "Indicator failure: this
-  request.security timeframe is not available in standalone WebAssembly".
+  A request whose selected timeframe it cannot resample (an option spelling
+  of a calendar week or month it does not read, such as `"+2W"`, a calendar
+  week or month shorter than the chart, or a timeframe beyond the
+  interpreter's ceiling) stops the run when it first executes: "Indicator
+  failure: this request.security timeframe is not available in standalone
+  WebAssembly".
 - 14: a compound request's input-bound `ta.*` length is out of range when the
   request first executes: "Indicator failure: request.security length is out
   of range".
@@ -775,6 +780,16 @@ WebAssembly glue reports a fixed message.
   only from 2^53 up) stops the run rather than return a number the
   interpreter would not: "Indicator failure: a whole number too large to hold
   exactly met the result of dividing two whole numbers".
+- 16: an executed request groups bars into buckets whose start the
+  request's session leaves unsettled, where the interpreter refuses the same
+  grouping: "Indicator failure: where this market's session starts each
+  requested bucket is not settled in PineWASM yet".
+- 17: an executed request groups bars on an exchange clock that is not a
+  fixed offset: "Indicator failure: standalone WebAssembly groups bars only
+  on a fixed-offset exchange clock, and this request's timezone is not one".
+- 18: an executed request groups a monthly chart's bars into calendar weeks
+  or months: "Indicator failure: standalone WebAssembly does not regroup a
+  monthly chart into calendar weeks or months yet".
 
 Statuses 6, 7, and 10 are request reroute signals, not final user errors. The
 embedding consumer MUST discard the native result and rerun the original

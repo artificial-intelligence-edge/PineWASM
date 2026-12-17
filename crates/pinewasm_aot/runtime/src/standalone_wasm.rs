@@ -30,6 +30,8 @@
 //! `"Invalid JSON: "` as required by the host contract.
 
 use crate::arena_bounds::{allocation_bounds, relocation_delta};
+use crate::calendar::{flag as timeframe_flag, ChartTimeframe};
+use crate::security_clock::{calendar_bucket_id, clock_bucket_id, Calendar};
 use crate::security_lanes::{engine_cells, lane_in, security_lane_plan, SecurityLanes};
 use core::ptr;
 use pinewasm_ta::{Decl, Engine, Lanes, Layout, State as TaState, TaFunc};
@@ -46,7 +48,7 @@ pub(crate) const OFF_BUILTIN_BASE: u32 = 0x10;
 pub(crate) const OFF_PLOTS_BASE: u32 = 0x18;
 /// Base of the scratch region; a `request.security` lane's status cell and
 /// the chart timeframe cells are among its 8-byte cells.
-const OFF_SCRATCH_BASE: u32 = 0x40;
+pub(crate) const OFF_SCRATCH_BASE: u32 = 0x40;
 /// `header::SIZE`: the input table starts here, 8 bytes per input.
 const INPUT_TABLE_BASE: u32 = 0x60;
 
@@ -77,6 +79,7 @@ mod status {
     pub const INT_FRACTION_RANGE: i32 = 15;
     pub const SECURITY_SESSION_UNSETTLED: i32 = 16;
     pub const SECURITY_TIMEZONE_UNSUPPORTED: i32 = 17;
+    pub const SECURITY_CALENDAR_CHART: i32 = 18;
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +396,7 @@ fn store_u32(addr: u32, v: u32) {
     unsafe { write_unaligned(addr as *mut u8, v) }
 }
 
-fn store_i64(addr: u32, v: i64) {
+pub(crate) fn store_i64(addr: u32, v: i64) {
     // SAFETY: callers pass a scratch cell address inside the region
     // `prepare` reserved; the helper imposes no alignment precondition.
     unsafe { write_unaligned(addr as *mut u8, v) }
@@ -744,6 +747,9 @@ pub extern "C" fn standalone_wasm_set_status_error(code: i32) {
         ]),
         status::SECURITY_TIMEZONE_UNSUPPORTED => set_err(&[
             b"Indicator failure: standalone WebAssembly groups bars only on a fixed-offset exchange clock, and this request's timezone is not one",
+        ]),
+        status::SECURITY_CALENDAR_CHART => set_err(&[
+            b"Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks or months yet",
         ]),
         status::HEAP_REROUTE => set_err(&[b"Indicator failure: native heap error"]),
         status::ALLOC_FAILED => set_alloc_err(),
@@ -1108,21 +1114,21 @@ const BINARY_MAGIC: &[u8; 8] = b"PWSWBIN1";
 const RESIDENT_UPLOAD_MAGIC: &[u8; 8] = b"PWSWBIN2";
 const RESIDENT_REFERENCE_MAGIC: &[u8; 8] = b"PWSWREF1";
 
-fn is_binary_input(bytes: &[u8]) -> bool {
+pub(crate) fn is_binary_input(bytes: &[u8]) -> bool {
     bytes.starts_with(BINARY_MAGIC)
         || bytes.starts_with(RESIDENT_UPLOAD_MAGIC)
         || bytes.starts_with(RESIDENT_REFERENCE_MAGIC)
 }
 
-struct BinaryInput<'a> {
+pub(crate) struct BinaryInput<'a> {
     bars: u32,
-    metadata: &'a [u8],
+    pub(crate) metadata: &'a [u8],
     lanes: &'a [u8],
     dataset_id: Option<u64>,
     reference: bool,
 }
 
-fn binary_input(bytes: &[u8]) -> Result<BinaryInput<'_>, ()> {
+pub(crate) fn binary_input(bytes: &[u8]) -> Result<BinaryInput<'_>, ()> {
     let invalid = || set_err(&[b"invalid binary input layout"]);
     let read = |at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(
@@ -1725,7 +1731,94 @@ fn fill_pass(
         }
     }
 
-    // Same-symbol `request.security` lanes, resampled from the bars above.
+    Ok(())
+}
+
+/// The request bytes a lane fill reads its fields from: a binary packet's
+/// JSON metadata, or the JSON request itself. Returns `None` with the error
+/// slot set.
+///
+/// # Safety
+///
+/// As for [`standalone_wasm_fill_lanes`]'s `json_ptr` and `json_len`.
+unsafe fn request_text<'a>(json_ptr: *const u8, json_len: usize) -> Option<&'a [u8]> {
+    if linear_memory_range(json_ptr, json_len).is_none() {
+        set_err(&[b"lane input range is outside linear memory"]);
+        return None;
+    }
+    // SAFETY: `linear_memory_range` checked the slice invariants; the caller
+    // keeps the relocated input live for the call.
+    let text = unsafe { core::slice::from_raw_parts(json_ptr, json_len) };
+    if is_binary_input(text) {
+        binary_input(text).ok().map(|input| input.metadata)
+    } else {
+        Some(text)
+    }
+}
+
+/// The key table a lane fill walks. Returns `None` with the error slot set.
+///
+/// # Safety
+///
+/// As for [`standalone_wasm_fill_lanes`]'s `keytab_ptr` and `keytab_len`.
+unsafe fn key_table<'a>(keytab_ptr: *const u8, keytab_len: usize) -> Option<&'a [u8]> {
+    if linear_memory_range(keytab_ptr, keytab_len).is_none() {
+        set_err(&[b"lane input range is outside linear memory"]);
+        return None;
+    }
+    // SAFETY: `linear_memory_range` checked the table slice invariants; the
+    // compiler-emitted table remains initialized and immutable during the call.
+    Some(unsafe { core::slice::from_raw_parts(keytab_ptr, keytab_len) })
+}
+
+/// Fill every same-symbol `request.security` lane from the bars
+/// [`standalone_wasm_fill_lanes`] wrote, over the same request and key
+/// table. Returns 0, or −1 with the error slot set.
+///
+/// The emitted entry point calls it after [`standalone_wasm_fill_lanes`]
+/// (and, in a module with a calendar lane,
+/// [`standalone_wasm_fill_calendar_buckets`]), and only in a module with a
+/// lane, so that a module without one links no resampler.
+///
+/// # Safety
+///
+/// As for [`standalone_wasm_fill_lanes`], whose call over the same request
+/// and key table must have returned 0.
+#[no_mangle]
+pub unsafe extern "C" fn standalone_wasm_fill_security_lanes(
+    json_ptr: *const u8,
+    json_len: usize,
+    slice_end: u32,
+    keytab_ptr: *const u8,
+    keytab_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds this function's contract.
+    let tables = unsafe {
+        (
+            request_text(json_ptr, json_len),
+            key_table(keytab_ptr, keytab_len),
+        )
+    };
+    let (Some(text), Some(tab)) = tables else {
+        return -1;
+    };
+    match fill_security_pass(text, slice_end, tab) {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+/// What a calendar lane's status cell holds once
+/// [`standalone_wasm_fill_calendar_buckets`] has written its buckets: never
+/// a charge, which is not negative, nor a negated status code.
+const CALENDAR_BUCKETS_WRITTEN: i64 = i64::MIN;
+
+fn fill_security_pass(text: &[u8], slice_end: u32, tab: &[u8]) -> Result<(), ()> {
+    let bars = load_u32(OFF_BARS);
+    let builtin_base = load_u32(OFF_BUILTIN_BASE);
+    let lane_addr = |lane: u32, bar: u32| builtin_base + lane * 8 * bars + bar * 8;
+    let fill = slice_end.min(bars);
+    // Same-symbol `request.security` lanes, resampled from the bars.
     // The interpreter resolves a request when its instruction first runs:
     // an unservable timeframe or length is an error only if the request
     // executes, and the resample is charged to the budget at that point.
@@ -1744,15 +1837,127 @@ fn fill_pass(
             None => *exchange.insert(request_exchange(text)?),
         };
         let cell = u32::from(u16::from_le_bytes([entry.cell[6], entry.cell[7]]));
-        let outcome = match fill_security_lane(&entry, fill, &lane_addr, exchange) {
+        // A calendar lane's cell: its written buckets' marker, or the status
+        // the calendar fill refused it with.
+        let prior = load_i64(scratch_base + cell * 8);
+        let written = prior == CALENDAR_BUCKETS_WRITTEN;
+        let outcome = match fill_security_lane(&entry, fill, &lane_addr, exchange, written) {
             Ok(charge) => charge,
             Err(SecurityError::Status(code)) => -i64::from(code),
-            Err(SecurityError::Malformed) => {
+            Err(SecurityError::Calendar) if prior < 0 && !written => prior,
+            Err(SecurityError::Malformed | SecurityError::Calendar) => {
                 set_err(&[b"malformed key table"]);
+                return Err(());
+            }
+            Err(SecurityError::Request) => return Err(()),
+        };
+        store_i64(scratch_base + cell * 8, outcome);
+    }
+    Ok(())
+}
+
+/// Write the bucket of every bar of each calendar week and month
+/// `request.security` lane into the lane's output, for
+/// [`standalone_wasm_fill_security_lanes`] to resample by, or the status a
+/// site reading it stops with. Returns 0, or −1 with the error slot set.
+///
+/// The emitted entry point calls it between [`standalone_wasm_fill_lanes`]
+/// and [`standalone_wasm_fill_security_lanes`], and only in a module with a
+/// calendar lane, so that a module without one links none of the calendar
+/// bucketing.
+///
+/// # Safety
+///
+/// As for [`standalone_wasm_fill_security_lanes`].
+#[no_mangle]
+pub unsafe extern "C" fn standalone_wasm_fill_calendar_buckets(
+    json_ptr: *const u8,
+    json_len: usize,
+    slice_end: u32,
+    keytab_ptr: *const u8,
+    keytab_len: usize,
+) -> i32 {
+    // SAFETY: the caller upholds this function's contract.
+    let tables = unsafe {
+        (
+            request_text(json_ptr, json_len),
+            key_table(keytab_ptr, keytab_len),
+        )
+    };
+    let (Some(text), Some(tab)) = tables else {
+        return -1;
+    };
+    match fill_calendar_pass(text, slice_end, tab) {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
+fn fill_calendar_pass(text: &[u8], slice_end: u32, tab: &[u8]) -> Result<(), ()> {
+    let bars = load_u32(OFF_BARS);
+    let builtin_base = load_u32(OFF_BUILTIN_BASE);
+    let lane_addr = |lane: u32, bar: u32| builtin_base + lane * 8 * bars + bar * 8;
+    let fill = slice_end.min(bars);
+    let scratch_base = load_u32(OFF_SCRATCH_BASE);
+    let malformed = || set_err(&[b"malformed key table"]);
+    let mut exchange = None;
+    let mut pos = 0usize;
+    while let Some(entry) = key_entry(tab, &mut pos)? {
+        if entry.kind != kind::SEC {
+            continue;
+        }
+        let header = security_header(entry.key).map_err(|_| malformed())?;
+        let calendar = match security_period(&entry, header.options) {
+            Ok(Period::Calendar(calendar)) => calendar,
+            // `standalone_wasm_fill_security_lanes` fills or refuses it.
+            Ok(_) | Err(SecurityError::Status(_)) => continue,
+            Err(_) => {
+                malformed();
+                return Err(());
+            }
+        };
+        let exchange = match exchange {
+            Some(exchange) => exchange,
+            None => *exchange.insert(request_exchange(text)?),
+        };
+        let cell = u32::from(u16::from_le_bytes([entry.cell[6], entry.cell[7]]));
+        let out = BUILTIN_LANE_COUNT
+            .checked_add(entry.index)
+            .ok_or_else(malformed)?;
+        let outcome = match calendar_buckets(calendar, exchange, fill, &lane_addr, out) {
+            Ok(()) => CALENDAR_BUCKETS_WRITTEN,
+            Err(SecurityError::Status(code)) => -i64::from(code),
+            Err(SecurityError::Request) => return Err(()),
+            Err(SecurityError::Malformed | SecurityError::Calendar) => {
+                malformed();
                 return Err(());
             }
         };
         store_i64(scratch_base + cell * 8, outcome);
+    }
+    Ok(())
+}
+
+/// Write the calendar bucket of each of the first `bars` bars into lane
+/// `out`, or stop as the interpreter does.
+fn calendar_buckets(
+    calendar: Calendar,
+    exchange: Exchange,
+    bars: u32,
+    lane_addr: &impl Fn(u32, u32) -> u32,
+    out: u32,
+) -> Result<(), SecurityError> {
+    // The interpreter refuses such market data whatever runs, so this comes
+    // before any refusal a site would only report if it ran.
+    check_nominal_closes(exchange.chart.seconds, bars, lane_addr)?;
+    let offset = exchange.calendar_grouping(calendar)?;
+    let chart_seconds = exchange.chart.seconds;
+    for bar in 0..bars {
+        let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
+        store_i64(
+            lane_addr(out, bar),
+            calendar_bucket_id(open, chart_seconds, offset, calendar),
+        );
     }
     Ok(())
 }
@@ -1858,8 +2063,9 @@ struct Exchange {
     /// that is not a fixed offset (an IANA zone, whose clocks may change).
     offset: Option<i32>,
     session: pinewasm_tz::SessionShape,
-    /// The chart timeframe's nominal length, `timeframe.in_seconds()`.
-    chart_seconds: i64,
+    /// The chart timeframe: its nominal length (`timeframe.in_seconds()`),
+    /// multiplier and unit class.
+    chart: ChartTimeframe,
 }
 
 impl Exchange {
@@ -1870,8 +2076,8 @@ impl Exchange {
     fn grouping(self, seconds: i64) -> Result<i64, SecurityError> {
         use pinewasm_tz::SessionShape as S;
         // No longer than the chart's: never refused. A literal still groups on
-        // its grid; the chart's own period (`own_period`) never reaches here.
-        if seconds <= self.chart_seconds {
+        // its grid; the chart's own period (`Period::Own`) never reaches here.
+        if seconds <= self.chart.seconds {
             return Ok(self.offset.map_or(0, i64::from));
         }
         let offset = self
@@ -1885,6 +2091,47 @@ impl Exchange {
         }
         Ok(i64::from(offset))
     }
+
+    /// Whether bars can be grouped into `calendar` weeks or months: `Ok`
+    /// with the offset to date bars on, or the status a reading site stops
+    /// with. This mirrors `bucket_refusal_with` for a calendar request and
+    /// never consults the chart's length: the interpreter exempts a
+    /// calendar request only when its calendar is the chart's own (`W` on a
+    /// `1W` chart), not when the chart is merely as long (`W` on `7D`).
+    fn calendar_grouping(self, calendar: Calendar) -> Result<i64, SecurityError> {
+        use pinewasm_tz::SessionShape as S;
+        // The interpreter dates a monthly chart's bar by its open plus a
+        // nominal 30 days, which puts the February and March bars of every
+        // year in one month. It serves that; the module refuses rather than
+        // copy it.
+        if self.chart.flags & timeframe_flag::MONTHLY != 0 {
+            return Err(SecurityError::Status(status::SECURITY_CALENDAR_CHART));
+        }
+        // The interpreter stops a request whose nominal length is below the
+        // chart's (`check_security_timeframe`). For a fixed width the module
+        // leaves that to the host (`request_timeframes`); a calendar lane
+        // refuses it here, rather than group weeks on a two-week chart.
+        if calendar.nominal_seconds() < self.chart.seconds {
+            return Err(SecurityError::Status(
+                status::SECURITY_TIMEFRAME_UNAVAILABLE,
+            ));
+        }
+        // Every calendar bucket follows the exchange's date, so even the
+        // chart's own calendar needs its offset: no UTC fallback here.
+        let offset = self
+            .offset
+            .ok_or(SecurityError::Status(status::SECURITY_TIMEZONE_UNSUPPORTED))?;
+        let own = matches!(calendar, Calendar::Weeks(weeks)
+            if self.chart.flags & timeframe_flag::WEEKLY != 0
+                && self.chart.multiplier == i64::from(weeks));
+        let continuous =
+            self.session == S::Continuous || (self.session == S::Absent && offset == 0);
+        if own || continuous || self.session == S::WithinDay {
+            Ok(i64::from(offset))
+        } else {
+            Err(SecurityError::Status(status::SECURITY_SESSION_UNSETTLED))
+        }
+    }
 }
 
 /// The request's `timezone`, `session_hours` and `timeframe`, all required,
@@ -1893,7 +2140,7 @@ impl Exchange {
 /// the sites that group on it to refuse), a session specification, and the
 /// chart timeframe.
 fn request_exchange(text: &[u8]) -> Result<Exchange, ()> {
-    let chart_seconds = request_timeframe(text)?.seconds;
+    let chart = request_timeframe(text)?;
     let timezone = request_string_field(text, b"timezone")?
         .ok_or_else(|| set_err(&[b"missing required field: ", b"timezone"]))?;
     let session = request_string_field(text, b"session_hours")?
@@ -1908,7 +2155,7 @@ fn request_exchange(text: &[u8]) -> Result<Exchange, ()> {
     Ok(Exchange {
         offset,
         session,
-        chart_seconds,
+        chart,
     })
 }
 
@@ -1920,7 +2167,7 @@ fn utf8_field<'a>(bytes: &'a [u8], what: &[u8]) -> Result<&'a str, ()> {
 /// The bytes of the top-level string field `key`, or `None` when the request
 /// has none. Structure was validated by [`scan_pass`]; a duplicate key, a
 /// value that is not a string, or a string with an escape is refused.
-fn request_string_field<'a>(text: &'a [u8], key: &[u8]) -> Result<Option<&'a [u8]>, ()> {
+pub(crate) fn request_string_field<'a>(text: &'a [u8], key: &[u8]) -> Result<Option<&'a [u8]>, ()> {
     let s = &mut Scan { b: text, pos: 0 };
     let mut found = None;
     s.skip_ws();
@@ -2004,6 +2251,11 @@ enum SecurityError {
     Malformed,
     /// The run status a site reading this lane must stop with.
     Status(i32),
+    /// The interpreter refuses the request itself, whatever runs; the error
+    /// is set.
+    Request,
+    /// A calendar lane whose buckets were not written.
+    Calendar,
 }
 
 /// `request.security` source codes (key-table kind 4, cell byte 0). Mirrors
@@ -2048,20 +2300,53 @@ fn security_header(key: &[u8]) -> Result<SecurityHeader, SecurityError> {
     })
 }
 
-/// The timeframe of one `request.security` lane for this evaluation, in
-/// seconds: positive for fixed-width buckets, 0 for the chart's own period.
+/// The grouping of one `request.security` lane for this evaluation.
+#[derive(Clone, Copy)]
+enum Period {
+    /// The chart's own period: every bar is its own bucket.
+    Own,
+    /// Fixed-width buckets of this many seconds, at least 1.
+    Fixed(i64),
+    /// Calendar weeks or months.
+    Calendar(Calendar),
+}
+
+/// Calendar weeks: cell byte 1 flag, with the count in bytes 2–5.
+const SECURITY_CALENDAR_WEEKS: u8 = 8;
+/// Calendar months: cell byte 1 flag, with the count in bytes 2–5.
+const SECURITY_CALENDAR_MONTHS: u8 = 16;
+/// Tag bits of a calendar option word, above the count's 32 bits (a fixed
+/// width is below `2^32`). Mirrors the emitter's `OPTION_WEEKS_TAG` and
+/// `OPTION_MONTHS_TAG`.
+const OPTION_WEEKS_TAG: i64 = 1 << 40;
+const OPTION_MONTHS_TAG: i64 = 1 << 41;
+const OPTION_COUNT_MASK: i64 = (1 << 32) - 1;
+
+/// Decode the [`Period`] of one `request.security` lane for this evaluation.
 ///
-/// With a fixed timeframe, cell bytes 2–5 are its seconds (LE u32). With
-/// `SECURITY_FROM_INPUT`, bytes 2–3 are the input index and bytes 4–5 the
-/// default option (both LE u16), and the payload carries one LE i64 of
-/// seconds per option after its header word (0 = the chart's own period,
-/// negative = not servable).
-fn security_seconds(entry: &KeyEntry<'_>, options: usize) -> Result<i64, SecurityError> {
+/// With a fixed timeframe, cell bytes 2–5 are its seconds (LE u32; 0 is the
+/// chart's own period), or, under a calendar flag, its count of weeks or
+/// months. With `SECURITY_FROM_INPUT`, bytes 2–3 are the input index and
+/// bytes 4–5 the default option (both LE u16), and the payload carries one
+/// LE i64 word per option after its header word: seconds (0 = the chart's
+/// own period), a calendar tag and count, or negative = not servable.
+fn security_period(entry: &KeyEntry<'_>, options: usize) -> Result<Period, SecurityError> {
     let cell = &entry.cell;
-    if cell[1] & SECURITY_FROM_INPUT == 0 {
-        return Ok(i64::from(u32::from_le_bytes([
-            cell[2], cell[3], cell[4], cell[5],
-        ])));
+    let flags = cell[1];
+    let calendar = flags & (SECURITY_CALENDAR_WEEKS | SECURITY_CALENDAR_MONTHS);
+    if flags & SECURITY_FROM_INPUT == 0 {
+        let value = u32::from_le_bytes([cell[2], cell[3], cell[4], cell[5]]);
+        return match calendar {
+            0 if value == 0 => Ok(Period::Own),
+            0 => Ok(Period::Fixed(i64::from(value))),
+            _ if value == 0 => Err(SecurityError::Malformed),
+            SECURITY_CALENDAR_WEEKS => Ok(Period::Calendar(Calendar::Weeks(value))),
+            SECURITY_CALENDAR_MONTHS => Ok(Period::Calendar(Calendar::Months(value))),
+            _ => Err(SecurityError::Malformed),
+        };
+    }
+    if calendar != 0 {
+        return Err(SecurityError::Malformed);
     }
     let input = u32::from(u16::from_le_bytes([cell[2], cell[3]]));
     let default = usize::from(u16::from_le_bytes([cell[4], cell[5]]));
@@ -2077,15 +2362,23 @@ fn security_seconds(entry: &KeyEntry<'_>, options: usize) -> Result<i64, Securit
         .key
         .get(8 + index * 8..16 + index * 8)
         .ok_or(SecurityError::Malformed)?;
-    let mut seconds = [0u8; 8];
-    seconds.copy_from_slice(bytes);
-    let seconds = i64::from_le_bytes(seconds);
-    if seconds < 0 {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(bytes);
+    let word = i64::from_le_bytes(word);
+    if word < 0 {
         return Err(SecurityError::Status(
             status::SECURITY_TIMEFRAME_UNAVAILABLE,
         ));
     }
-    Ok(seconds)
+    let count = (word & OPTION_COUNT_MASK) as u32;
+    match word & !OPTION_COUNT_MASK {
+        0 if word == 0 => Ok(Period::Own),
+        0 => Ok(Period::Fixed(word)),
+        _ if count == 0 => Err(SecurityError::Malformed),
+        OPTION_WEEKS_TAG => Ok(Period::Calendar(Calendar::Weeks(count))),
+        OPTION_MONTHS_TAG => Ok(Period::Calendar(Calendar::Months(count))),
+        _ => Err(SecurityError::Malformed),
+    }
 }
 
 /// One aggregated higher-timeframe bar.
@@ -2668,11 +2961,16 @@ fn expr_window(
 /// bar with lookahead off, its first with lookahead on.
 ///
 /// Returns the budget units the lane's first read charges.
+///
+/// A calendar lane is resampled by the buckets
+/// [`standalone_wasm_fill_calendar_buckets`] wrote into its output lane,
+/// when `written`; otherwise it is [`SecurityError::Calendar`].
 fn fill_security_lane(
     entry: &KeyEntry<'_>,
     bars: u32,
     lane_addr: &impl Fn(u32, u32) -> u32,
     exchange: Exchange,
+    written: bool,
 ) -> Result<i64, SecurityError> {
     let source = entry.cell[0];
     let flags = entry.cell[1];
@@ -2684,7 +2982,12 @@ fn fill_security_lane(
     if flags & SECURITY_FROM_INPUT == 0 && options != 0 {
         return Err(SecurityError::Malformed);
     }
-    let htf_seconds = security_seconds(entry, options)?;
+    let period = security_period(entry, options)?;
+    // A `time(timeframe)` lane is a fixed width; the emitter never gives one
+    // a calendar.
+    if source == security_source::TIME_OPEN && matches!(period, Period::Calendar(_)) {
+        return Err(SecurityError::Malformed);
+    }
     // A compound expression's program follows the option table; its scratch
     // lanes follow the output lane.
     let code = entry.key.get(8 + options * 8..).unwrap_or(&[]);
@@ -2705,14 +3008,19 @@ fn fill_security_lane(
     // not told the period, so it cannot walk period-wide buckets from the
     // first bar. It also has no lower-than-chart check: such a request
     // resamples into its own, narrower buckets.
-    let own_period = htf_seconds == 0;
-    let step_ms = htf_seconds.saturating_mul(1000);
-    // Buckets follow the exchange's clock: bar opens shifted by its fixed
-    // offset, for a session whose bucket starts are settled.
-    let shift_ms = if own_period {
-        0
-    } else {
-        exchange.grouping(htf_seconds)?.saturating_mul(1000)
+    //
+    // Fixed buckets follow the exchange's clock: bar opens shifted by its
+    // fixed offset, for a session whose bucket starts are settled. Calendar
+    // buckets date each bar on that clock by its nominal close
+    // (`calendar_buckets`).
+    let rule = match period {
+        Period::Own => Rule::Own,
+        Period::Fixed(seconds) => Rule::Clock {
+            shift_ms: exchange.grouping(seconds)?.saturating_mul(1000),
+            step_ms: seconds.saturating_mul(1000),
+        },
+        Period::Calendar(_) if written => Rule::Written,
+        Period::Calendar(_) => return Err(SecurityError::Calendar),
     };
     let out = BUILTIN_LANE_COUNT
         .checked_add(entry.index)
@@ -2729,16 +3037,16 @@ fn fill_security_lane(
     let gaps_on = flags & SECURITY_GAPS_ON != 0;
     let lookahead_on = flags & SECURITY_LOOKAHEAD_ON != 0;
     let first = if bars > 0 { time_at(0) } else { 0 };
-    let bucket_of = |bar: u32| {
-        if own_period {
-            i64::from(bar)
-        } else {
-            clock_bucket_id(
-                time_at(bar).saturating_add(shift_ms),
-                first.saturating_add(shift_ms),
-                step_ms,
-            )
-        }
+    let bucket_of = |bar: u32| match rule {
+        Rule::Own => i64::from(bar),
+        Rule::Clock { shift_ms, step_ms } => clock_bucket_id(
+            time_at(bar).saturating_add(shift_ms),
+            first.saturating_add(shift_ms),
+            step_ms,
+        ),
+        // Every read of a bar's bucket precedes the store of its value
+        // below, which overwrites it.
+        Rule::Written => load_i64(lane_addr(lanes.out, bar)),
     };
 
     // The TA engine of a compound expression: its declarations, its states
@@ -2847,25 +3155,44 @@ fn fill_security_lane(
     Ok(charge)
 }
 
-/// One day in milliseconds.
-const DAY_MS: i64 = 86_400_000;
+/// How [`fill_security_lane`] assigns bars to buckets.
+#[derive(Clone, Copy)]
+enum Rule {
+    /// Each bar is its own bucket.
+    Own,
+    /// Fixed-width buckets on the exchange's clock.
+    Clock { shift_ms: i64, step_ms: i64 },
+    /// The buckets [`calendar_buckets`] wrote into the output lane.
+    Written,
+}
 
-/// The bucket of a bar opening at `time` (`clock_bucket_id`), with times
-/// already on the exchange's clock. A width
-/// under one day walks from local midnight and restarts every day, so a
-/// 60-minute bucket opens on the hour whatever bar the feed starts on. A
-/// width of a day or more walks from local midnight of `first`, the feed's
-/// first open time.
-fn clock_bucket_id(time: i64, first: i64, step_ms: i64) -> i64 {
-    if step_ms < DAY_MS {
-        let day = time.div_euclid(DAY_MS);
-        let per_day = DAY_MS.div_euclid(step_ms) + i64::from(DAY_MS.rem_euclid(step_ms) != 0);
-        day.saturating_mul(per_day)
-            .saturating_add(time.rem_euclid(DAY_MS).div_euclid(step_ms))
-    } else {
-        let anchor = first.div_euclid(DAY_MS).saturating_mul(DAY_MS);
-        time.saturating_sub(anchor).div_euclid(step_ms)
+/// Refuse the request, as the interpreter refuses its market data before
+/// any script runs, when the chart timeframe has no millisecond length or
+/// some bar's nominal close (its open plus that length) leaves `i64`. A
+/// calendar lane dates bars by that close, so it must never read one the
+/// interpreter would not have.
+fn check_nominal_closes(
+    chart_seconds: i64,
+    bars: u32,
+    lane_addr: &impl Fn(u32, u32) -> u32,
+) -> Result<(), SecurityError> {
+    const OUT_OF_RANGE: &[u8] = b"timeframe close time exceeds the i64 timestamp range";
+    let Some(millis) = chart_seconds.checked_mul(1000) else {
+        set_err(&[
+            OUT_OF_RANGE,
+            b": the timeframe has no representable millisecond duration",
+        ]);
+        return Err(SecurityError::Request);
+    };
+    for bar in 0..bars {
+        let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
+        if open.checked_add(millis).is_none() {
+            let mut buf = itoa::Buffer::new();
+            set_err(&[OUT_OF_RANGE, b" at bar ", buf.format(bar).as_bytes()]);
+            return Err(SecurityError::Request);
+        }
     }
+    Ok(())
 }
 
 /// A number token in `params` value position, with a param-shaped

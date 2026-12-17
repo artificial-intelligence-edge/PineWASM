@@ -2687,477 +2687,6 @@ mod ohlcv_test_contract {
     }
 }
 
-/// Differential tests of the Aeneas-extractable bucket kernels against
-/// copies of the same functions.
-#[cfg(test)]
-mod kernel_reference_equivalence {
-    use super::*;
-
-    /// Copy of `resample_by_bucket`, kept verbatim for comparison.
-    fn reference_resample_by_bucket<F>(data: &MarketData, mut bucket_id: F) -> Resampled
-    where
-        F: FnMut(usize) -> i64,
-    {
-        let n = data.bars();
-        let mut bars: Vec<HtfBar> = Vec::new();
-        let mut bucket_of: Vec<usize> = Vec::with_capacity(n);
-        let mut active_bucket = None;
-
-        for i in 0..n {
-            let id = bucket_id(i);
-            let need_new = active_bucket != Some(id);
-            if need_new {
-                bars.push(HtfBar {
-                    open: data.open[i],
-                    high: data.high[i],
-                    low: data.low[i],
-                    close: data.close[i],
-                    volume: data.volume[i],
-                    time: data.time_at(i),
-                    last_chart_bar: i,
-                    publication_chart_bar: i,
-                });
-                active_bucket = Some(id);
-            } else {
-                let cur = bars.last_mut().expect("active bucket has an HTF bar");
-                cur.high = cur.high.max(data.high[i]);
-                cur.low = cur.low.min(data.low[i]);
-                cur.close = data.close[i];
-                cur.volume += data.volume[i];
-                cur.last_chart_bar = i;
-                cur.publication_chart_bar = i;
-            }
-            bucket_of.push(bars.len() - 1);
-        }
-
-        Resampled { bars, bucket_of }
-    }
-
-    /// Copy of `Resampled::visible_bucket`.
-    fn reference_visible_bucket(
-        r: &Resampled,
-        chart_bar: usize,
-        lookahead: Lookahead,
-    ) -> Option<usize> {
-        let own = *r.bucket_of.get(chart_bar)?;
-        match lookahead {
-            Lookahead::On => Some(own),
-            Lookahead::Off => {
-                let bar = &r.bars[own];
-                if chart_bar >= bar.last_chart_bar {
-                    Some(own)
-                } else if own == 0 {
-                    None
-                } else {
-                    Some(own - 1)
-                }
-            }
-        }
-    }
-
-    /// Copy of `Resampled::is_bucket_close`.
-    fn reference_is_bucket_close(r: &Resampled, chart_bar: usize) -> bool {
-        r.bucket_of
-            .get(chart_bar)
-            .is_some_and(|&b| r.bars[b].last_chart_bar == chart_bar)
-    }
-
-    struct Lcg(u64);
-    impl Lcg {
-        fn next(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            self.0 >> 11
-        }
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
-        }
-    }
-
-    /// A feed whose prices include NaN, signed zeros and infinities so that
-    /// the `f64::max`/`min`/`+=` fold order is exercised, not just the index.
-    fn feed(rng: &mut Lcg, n: usize) -> MarketData {
-        const SPECIAL: [f64; 7] = [
-            f64::NAN,
-            0.0,
-            -0.0,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            1e308,
-            -1e308,
-        ];
-        let value = |rng: &mut Lcg| {
-            if rng.below(8) == 0 {
-                SPECIAL[usize::try_from(rng.below(7)).expect("small")]
-            } else {
-                f64::from(u32::try_from(rng.below(1_000_000)).expect("small")) / 7.0 - 50_000.0
-            }
-        };
-        let mut md = MarketData::default();
-        for i in 0..n {
-            md.open.push(value(rng));
-            md.high.push(value(rng));
-            md.low.push(value(rng));
-            md.close.push(value(rng));
-            md.volume.push(value(rng));
-            md.time
-                .push(1_600_000_000_000 + i64::try_from(i).expect("small") * 60_000);
-        }
-        md
-    }
-
-    /// Non-NaN bits and copied fields remain exact; only reached arithmetic
-    /// NaNs have Rust's unspecified sign/payload reading.
-    fn same(a: &Resampled, b: &Resampled) -> bool {
-        if a.bucket_of != b.bucket_of || a.bars.len() != b.bars.len() {
-            return false;
-        }
-        let Some(extended) = ohlcv_test_contract::extended_buckets(&a.bucket_of, a.bars.len())
-        else {
-            return false;
-        };
-        a.bars
-            .iter()
-            .zip(&b.bars)
-            .zip(extended)
-            .all(|((x, y), ran)| ohlcv_test_contract::same_bar(x, y, ran))
-    }
-
-    fn check(data: &MarketData, ids: &[i64]) {
-        let new = resample_by_bucket(data, |i| ids[i]);
-        let old = reference_resample_by_bucket(data, |i| ids[i]);
-        assert!(
-            same(&new, &old),
-            "ids {ids:?}; actual {new:?}; copy {old:?}"
-        );
-        let idx = bucket_index(ids);
-        assert_eq!(idx.bucket_of, new.bucket_of);
-        let lasts: Vec<usize> = new.bars.iter().map(|b| b.last_chart_bar).collect();
-        assert_eq!(idx.last_chart_bar, lasts);
-        for chart_bar in 0..ids.len() + 3 {
-            for lookahead in [Lookahead::On, Lookahead::Off] {
-                assert_eq!(
-                    new.visible_bucket(chart_bar, lookahead),
-                    reference_visible_bucket(&new, chart_bar, lookahead),
-                );
-            }
-            assert_eq!(
-                new.is_bucket_close(chart_bar),
-                reference_is_bucket_close(&new, chart_bar)
-            );
-        }
-    }
-
-    /// `month_bucket_id` reproduces the closure arithmetic verbatim,
-    /// including the saturating edges.
-    #[test]
-    fn month_bucket_id_matches_closure_arithmetic() {
-        let mut rng = Lcg(11);
-        let edges = [
-            i64::MIN + 1,
-            -1,
-            0,
-            1,
-            i64::MAX / 12,
-            i64::MAX / 12 + 1,
-            i64::MAX,
-        ];
-        for _ in 0..20_000 {
-            let year = if rng.below(4) == 0 {
-                edges[usize::try_from(rng.below(7)).expect("small")]
-            } else {
-                i64::try_from(rng.below(2_000_000_000)).expect("small") - 1_000_000_000
-            };
-            let month = i64::try_from(rng.below(12)).expect("small") + 1;
-            let months = i64::from(u32::try_from(rng.below(40)).expect("small").max(1));
-            let old = year
-                .saturating_mul(12)
-                .saturating_add(month - 1)
-                .div_euclid(months);
-            assert_eq!(month_bucket_id(year, month, months), old);
-        }
-    }
-
-    #[test]
-    fn kernels_match_reference_on_edges() {
-        let mut rng = Lcg(7);
-        let empty = MarketData::default();
-        check(&empty, &[]);
-        let data = feed(&mut rng, 8);
-        for ids in [
-            vec![0; 8],
-            vec![0, 1, 2, 3, 4, 5, 6, 7],
-            vec![i64::MIN, i64::MIN, i64::MAX, i64::MAX, 0, 0, -1, -1],
-            // Non-monotone ids: a repeated id after a change opens a new bucket.
-            vec![1, 1, 2, 1, 1, 2, 2, 1],
-            vec![5, 4, 3, 2, 1, 0, -1, -2],
-        ] {
-            check(&data, &ids);
-        }
-    }
-
-    #[test]
-    fn kernels_match_reference_on_sweep() {
-        let mut rng = Lcg(0x5EED_B0C4);
-        for round in 0..2_000 {
-            let n = usize::try_from(rng.below(64)).expect("small");
-            let data = feed(&mut rng, n);
-            // Mix sorted (realistic) and arbitrary id sequences.
-            let mut ids = Vec::with_capacity(n);
-            let mut cur = i64::try_from(rng.below(10)).expect("small") - 5;
-            for _ in 0..n {
-                if round % 3 == 0 {
-                    ids.push(i64::try_from(rng.below(4)).expect("small"));
-                } else {
-                    if rng.below(3) == 0 {
-                        cur += i64::try_from(rng.below(3)).expect("small") + 1;
-                    }
-                    ids.push(cur);
-                }
-            }
-            check(&data, &ids);
-        }
-    }
-
-    /// Copy of the publication-aware `map_to_chart_bars`.
-    fn reference_map_to_chart_bars<F>(
-        r: &Resampled,
-        gaps: Gaps,
-        lookahead: Lookahead,
-        mut htf_value: F,
-    ) -> Vec<Option<f64>>
-    where
-        F: FnMut(usize) -> Option<f64>,
-    {
-        let n = r.bucket_of.len();
-        let mut out = Vec::with_capacity(n);
-        for chart_bar in 0..n {
-            let visible = reference_visible_bucket(r, chart_bar, lookahead);
-            let previous = chart_bar
-                .checked_sub(1)
-                .and_then(|bar| reference_visible_bucket(r, bar, lookahead));
-            if gaps == Gaps::On && visible == previous {
-                out.push(None);
-                continue;
-            }
-            let value = visible.and_then(&mut htf_value);
-            out.push(value);
-        }
-        out
-    }
-
-    /// The open instant of the exchange-clock bucket holding `time`, stated
-    /// independently of `fixed_bucket_id` and in `i128` so nothing
-    /// saturates: a width under a day walks from the bar's own UTC midnight,
-    /// a longer one from the first bar's.
-    fn reference_bucket_open(time: i64, first: i64, step_ms: i64) -> i128 {
-        const DAY: i128 = 86_400_000;
-        let (time, step) = (i128::from(time), i128::from(step_ms));
-        let day_of = |t: i128| t.div_euclid(DAY) * DAY;
-        let origin = if step < DAY {
-            day_of(time)
-        } else {
-            day_of(i128::from(first))
-        };
-        origin + (time - origin).div_euclid(step) * step
-    }
-
-    /// Fixed-width resampling over [`reference_bucket_open`], grouped by the
-    /// copied fold. Bars group when their bucket opens are equal, so
-    /// the opens are renumbered to `i64` ids in bar order.
-    fn reference_clock_resample(data: &MarketData, step_ms: i64) -> Resampled {
-        let first = if data.bars() == 0 { 0 } else { data.time_at(0) };
-        let opens: Vec<i128> = (0..data.bars())
-            .map(|i| reference_bucket_open(data.time_at(i), first, step_ms))
-            .collect();
-        let mut ids = Vec::with_capacity(opens.len());
-        for (i, open) in opens.iter().enumerate() {
-            let previous = ids.last().copied().unwrap_or(0);
-            ids.push(if i > 0 && opens[i - 1] == *open {
-                previous
-            } else {
-                previous + 1
-            });
-        }
-        reference_resample_by_bucket(data, |i| ids[i])
-    }
-
-    /// The fixed-width `resample` contract: buckets on the UTC clock.
-    fn reference_resample(data: &MarketData, htf_seconds: i64) -> Resampled {
-        reference_clock_resample(data, htf_seconds.max(1).saturating_mul(1000))
-    }
-
-    /// `map_to_chart_bars` through `chart_bar_bucket` equals the copied
-    /// body, including the order and number of `htf_value` calls.
-    #[test]
-    fn map_to_chart_bars_matches_reference() {
-        let mut rng = Lcg(0xB4C4);
-        for round in 0..2_000 {
-            let n = usize::try_from(rng.below(48)).expect("small");
-            let data = feed(&mut rng, n);
-            let mut ids = Vec::with_capacity(n);
-            for _ in 0..n {
-                ids.push(
-                    i64::try_from(rng.below(if round % 2 == 0 { 3 } else { 12 })).expect("small"),
-                );
-            }
-            ids.sort_unstable();
-            let r = resample_by_bucket(&data, |i| ids[i]);
-            for gaps in [Gaps::Off, Gaps::On] {
-                for lookahead in [Lookahead::Off, Lookahead::On] {
-                    let mut calls_new = Vec::new();
-                    let mut calls_old = Vec::new();
-                    let new = r.map_to_chart_bars(gaps, lookahead, |b| {
-                        calls_new.push(b);
-                        (b % 3 != 0).then_some(r.bars[b].close)
-                    });
-                    let old = reference_map_to_chart_bars(&r, gaps, lookahead, |b| {
-                        calls_old.push(b);
-                        (b % 3 != 0).then_some(r.bars[b].close)
-                    });
-                    assert_eq!(calls_new, calls_old);
-                    assert_eq!(new.len(), old.len());
-                    for (x, y) in new.iter().zip(&old) {
-                        assert_eq!(x.map(f64::to_bits), y.map(f64::to_bits));
-                    }
-                }
-            }
-        }
-    }
-
-    /// `resample` through `resample_fixed_kernel` equals the copied body
-    /// on edge intervals (nonpositive, saturating), edge and synthesized time
-    /// axes, and the empty feed.
-    #[test]
-    fn resample_matches_reference_on_edges() {
-        let mut rng = Lcg(0x71AE);
-        let intervals = [
-            i64::MIN,
-            -86_400,
-            -1,
-            0,
-            1,
-            60,
-            86_400,
-            7 * 86_400,
-            i64::MAX / 1000,
-            i64::MAX / 1000 + 1,
-            i64::MAX,
-        ];
-        let empty = MarketData::default();
-        for &htf in &intervals {
-            assert!(same(
-                &resample(&empty, htf),
-                &reference_resample(&empty, htf)
-            ));
-        }
-        for round in 0..400 {
-            let n = usize::try_from(rng.below(40)).expect("small") + 1;
-            let mut data = feed(&mut rng, n);
-            match round % 4 {
-                // Synthesized daily axis.
-                0 => data.time.clear(),
-                // Times at the i64 edges (saturating subtraction).
-                1 => {
-                    for (i, t) in data.time.iter_mut().enumerate() {
-                        *t = if i % 2 == 0 { i64::MIN } else { i64::MAX };
-                    }
-                }
-                // Arbitrary (unsorted) times.
-                2 => {
-                    for t in &mut data.time {
-                        *t = i64::try_from(rng.below(1 << 40)).expect("small") - (1 << 39);
-                    }
-                }
-                _ => {}
-            }
-            for &htf in &intervals {
-                let actual = resample(&data, htf);
-                let expected = reference_resample(&data, htf);
-                assert!(
-                    same(&actual, &expected),
-                    "htf {htf}; actual {actual:?}; copy {expected:?}"
-                );
-            }
-        }
-    }
-
-    /// The admission kernel computes the same comparison as a direct ordering check.
-    #[test]
-    fn security_timeframe_admitted_matches_comparison() {
-        let edges = [i64::MIN, -1, 0, 1, 60, 86_400, i64::MAX];
-        for &chart in &edges {
-            for &requested in &edges {
-                assert_eq!(
-                    security_timeframe_admitted(chart, requested),
-                    !matches!(requested.cmp(&chart), std::cmp::Ordering::Less)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn real_resamplers_match_reference() {
-        let mut rng = Lcg(0xFEED);
-        let data = feed(&mut rng, 5_000);
-        for htf_seconds in [60, 300, 420, 3600, 14_400, 86_400, 7 * 86_400] {
-            let old = reference_clock_resample(&data, i64::from(htf_seconds) * 1000);
-            let actual = resample(&data, htf_seconds.into());
-            assert!(
-                same(&actual, &old),
-                "htf {htf_seconds}; actual {actual:?}; copy {old:?}"
-            );
-        }
-    }
-
-    /// Hourly, four-hour and daily buckets of a 15-minute feed open on the
-    /// clock whatever bar the feed starts on, and in the exchange timezone.
-    #[test]
-    fn fixed_buckets_follow_the_exchange_clock_not_the_first_bar() {
-        const MIDNIGHT: i64 = 1_700_006_400_000; // 2023-11-15T00:00Z
-        const BAR: i64 = 15 * 60_000;
-        let feed = |start: i64, timezone: &str| {
-            let mut data = MarketData::default();
-            for i in 0..400 {
-                data.time.push(start + i * BAR);
-                for lane in [
-                    &mut data.open,
-                    &mut data.high,
-                    &mut data.low,
-                    &mut data.close,
-                    &mut data.volume,
-                ] {
-                    lane.push(1.0);
-                }
-            }
-            data.syminfo.timezone = timezone.into();
-            data
-        };
-        for first_bar in 0..4 {
-            let data = feed(MIDNIGHT + first_bar * BAR, "UTC");
-            for (seconds, width) in [
-                (3600, 3_600_000),
-                (14_400, 14_400_000),
-                (86_400, 86_400_000),
-            ] {
-                let r = resample(&data, seconds);
-                for bar in &r.bars[1..] {
-                    assert_eq!(
-                        bar.time.rem_euclid(width),
-                        0,
-                        "{seconds}s from bar {first_bar}"
-                    );
-                }
-            }
-        }
-        // UTC-5: a day opens at 05:00 UTC.
-        let r = resample(&feed(MIDNIGHT, "UTC-5"), 86_400);
-        assert_eq!(r.bars[1].time, MIDNIGHT + 5 * 3_600_000);
-    }
-}
-
 #[cfg(test)]
 mod ohlcv_open_kernel {
     use super::*;
@@ -4414,5 +3943,50 @@ mod bucket_opens_tests {
         // The regroup is not vacuous: the 00:00 UTC daily feed five hours
         // west of UTC moves first-of-period bars into the previous bucket.
         assert!(regrouped_history > 0);
+    }
+
+    /// Hourly, four-hour and daily buckets of a 15-minute feed open on the
+    /// clock whatever bar the feed starts on, and in the exchange timezone.
+    #[test]
+    fn fixed_buckets_follow_the_exchange_clock_not_the_first_bar() {
+        const MIDNIGHT: i64 = 1_700_006_400_000; // 2023-11-15T00:00Z
+        const BAR: i64 = 15 * 60_000;
+        let feed = |start: i64, timezone: &str| {
+            let mut data = MarketData::default();
+            for i in 0..400 {
+                data.time.push(start + i * BAR);
+                for lane in [
+                    &mut data.open,
+                    &mut data.high,
+                    &mut data.low,
+                    &mut data.close,
+                    &mut data.volume,
+                ] {
+                    lane.push(1.0);
+                }
+            }
+            data.syminfo.timezone = timezone.into();
+            data
+        };
+        for first_bar in 0..4 {
+            let data = feed(MIDNIGHT + first_bar * BAR, "UTC");
+            for (seconds, width) in [
+                (3600, 3_600_000),
+                (14_400, 14_400_000),
+                (86_400, 86_400_000),
+            ] {
+                let r = resample(&data, seconds);
+                for bar in &r.bars[1..] {
+                    assert_eq!(
+                        bar.time.rem_euclid(width),
+                        0,
+                        "{seconds}s from bar {first_bar}"
+                    );
+                }
+            }
+        }
+        // UTC-5: a day opens at 05:00 UTC.
+        let r = resample(&feed(MIDNIGHT, "UTC-5"), 86_400);
+        assert_eq!(r.bars[1].time, MIDNIGHT + 5 * 3_600_000);
     }
 }

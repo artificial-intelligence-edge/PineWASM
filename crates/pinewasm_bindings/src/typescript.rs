@@ -1304,9 +1304,11 @@ export interface StandaloneWasmBrokerCapabilities {
 
 /**
  * The smallest timeframes, in seconds, of a module's `request.security`
- * reads that are not for the chart's own period. A request below the chart
- * timeframe returns the chart's own bars in the module, where the
- * interpreter stops. Nothing is refused because of these values.
+ * reads that are not for the chart's own period. A calendar week or month
+ * counts its nominal length, 7 or 30 days a unit. A fixed-width request below
+ * the chart timeframe returns the chart's own bars in the module, where the
+ * interpreter stops; a calendar one below the chart stops the module too.
+ * Nothing is refused because of these values.
  */
 export interface StandaloneWasmRequestTimeframes {
   /**

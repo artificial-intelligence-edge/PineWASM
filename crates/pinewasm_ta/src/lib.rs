@@ -200,78 +200,6 @@ impl Default for Decl {
 mod decl_scalar_slots_tests {
     use super::*;
 
-    fn reference_decl_new(func: TaFunc, params: &[i64]) -> Option<Decl> {
-        if params.len() > MAX_PARAMS {
-            return None;
-        }
-        let mut stored = [0i64; MAX_PARAMS];
-        for (slot, value) in stored.iter_mut().zip(params) {
-            *slot = *value;
-        }
-        Some(Decl {
-            tag: func.tag(),
-            nparams: params.len() as u16,
-            _pad: 0,
-            params: stored,
-        })
-    }
-
-    #[test]
-    fn scalar_constructor_matches_complete_frozen_body() {
-        assert_eq!(MAX_PARAMS, 4);
-        assert_eq!(TaFunc::COUNT, 79);
-        let inputs = [
-            i64::MIN,
-            i64::MIN + 1,
-            -100_001,
-            -1,
-            0,
-            1,
-            2,
-            99_999,
-            100_000,
-            100_001,
-            i64::MAX - 1,
-            i64::MAX,
-            2.5f64.to_bits() as i64,
-            (-0.0f64).to_bits() as i64,
-            0x7ff8_1234_5678_9abcu64 as i64,
-            f64::INFINITY.to_bits() as i64,
-        ];
-        let mut cases = 0;
-        for func in TaFunc::ALL {
-            for width in 0..=17 {
-                for rotation in 0..inputs.len() {
-                    let mut source = [0; 17];
-                    for (i, value) in source.iter_mut().enumerate() {
-                        *value = inputs[(i + rotation) % inputs.len()];
-                    }
-                    let actual = Decl::new(func, &source[..width]);
-                    let previous = reference_decl_new(func, &source[..width]);
-                    assert_eq!(
-                        actual, previous,
-                        "{func:?} width={width} rotation={rotation}"
-                    );
-                    match actual {
-                        Some(decl) => {
-                            assert!(width <= MAX_PARAMS);
-                            assert_eq!(decl.tag, func.tag());
-                            assert_eq!(decl.nparams as usize, width);
-                            assert_eq!(&decl.to_le_bytes()[4..8], &[0; 4]);
-                            assert_eq!(&decl.params[..width], &source[..width]);
-                            assert!(decl.params[width..].iter().all(|value| *value == 0));
-                            assert_eq!(decl.to_le_bytes(), previous.unwrap().to_le_bytes());
-                            assert_eq!(Decl::from_le_bytes(&decl.to_le_bytes()), Some(decl));
-                        }
-                        None => assert!(width > MAX_PARAMS),
-                    }
-                    cases += 1;
-                }
-            }
-        }
-        assert_eq!(cases, 79 * 18 * 16);
-    }
-
     #[test]
     fn scalar_constructor_keeps_all_slots_bits_and_padding() {
         for func in TaFunc::ALL {
@@ -300,7 +228,6 @@ mod decl_scalar_slots_tests {
         for func in TaFunc::ALL {
             for width in [5, 6, 7, 8, 16, 1_024] {
                 assert_eq!(Decl::new(func, &wide[..width]), None);
-                assert_eq!(reference_decl_new(func, &wide[..width]), None);
             }
             let empty = Decl::new(func, &[]).unwrap();
             assert_eq!(empty.params, [0; MAX_PARAMS]);

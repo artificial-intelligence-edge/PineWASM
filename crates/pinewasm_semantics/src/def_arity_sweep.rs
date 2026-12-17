@@ -12,8 +12,7 @@
 //! unchanged byte for byte (same digest) and that every `omitted` program
 //! reports `E0224` instead of panicking.
 //! Default plot colour metadata is excluded from this arity digest; the render
-//! tests cover it. The complete HIR remains in `run()` for binder differential
-//! tests.
+//! tests cover it.
 //!
 //! Each line also carries the program's kernel class: `bind-err` when
 //! [`binder::bind`] rejects the call, otherwise the result of

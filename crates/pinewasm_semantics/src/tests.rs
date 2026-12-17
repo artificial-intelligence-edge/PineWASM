@@ -10281,6 +10281,7 @@ fn wma_with_a_stateful_length_analyzes_the_length_once() {
 /// numeric fold and the routing of calculated `ta.wma` lengths.
 mod calculated_fixed_arguments {
     use super::*;
+    mod front_literal_only;
     use crate::ta::KnownNumber;
     use crate::{Analyzer, BuiltinRegistry, ImportedLibraries};
     use pinewasm_hir::{BinOp, HirExpr, PureFunc, Qualifier, SeriesSlot, Symbol, SymbolId, UnOp};

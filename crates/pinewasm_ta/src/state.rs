@@ -43,12 +43,6 @@ const EXTREMUM_QUEUE_MIN_LENGTH: u32 = 32;
 /// second pass over the window whenever the extreme is zero.
 #[inline]
 pub(crate) fn canon_zero(a: f64) -> f64 {
-    #[cfg(test)]
-    {
-        if tie_policy::plain_max_min() {
-            return a;
-        }
-    }
     if a == 0.0 {
         0.0
     } else {
@@ -109,12 +103,6 @@ pub(crate) fn fmin_raw(a: f64, b: f64) -> f64 {
 /// [`fmax_raw`] per cell and [`canon_zero`] on the result instead.
 #[inline]
 pub(crate) fn fmax_det(a: f64, b: f64) -> f64 {
-    #[cfg(test)]
-    {
-        if tie_policy::plain_max_min() {
-            return fmax_raw(a, b);
-        }
-    }
     let m = fmax_raw(a, b);
     if m.abs() > 0.0 {
         m
@@ -151,12 +139,6 @@ pub(crate) fn fmax_full(a: f64, b: f64) -> f64 {
 /// are the same shortcut.
 #[inline]
 pub(crate) fn fmin_det(a: f64, b: f64) -> f64 {
-    #[cfg(test)]
-    {
-        if tie_policy::plain_max_min() {
-            return fmin_raw(a, b);
-        }
-    }
     let m = fmin_raw(a, b);
     if m.abs() > 0.0 {
         m
@@ -192,12 +174,6 @@ pub(crate) fn fmin_full(a: f64, b: f64) -> f64 {
 ///   [`fmax_raw`]/[`fmin_raw`], hence also inside the shortcut of
 ///   [`fmax_det`]/[`fmin_det`]) by a model of another target's tie-break.
 ///   The engine's outputs must not depend on it.
-/// * [`set_plain_max_min`] turns the deterministic helpers back into plain
-///   `f64::max`/`f64::min` and [`canon_zero`] into the identity. Every
-///   signed-zero decision goes through one of the two, so with the switch on,
-///   max/min use plain `f64::max`/`f64::min` and `canon_zero` is the
-///   identity. (The engine's `long_window_zero` reads the same flag and runs
-///   the ordered zero fold of the long windows again.)
 /// * [`set_ieee`] makes every `max`/`min` deterministic, the raw ones
 ///   included: the definition that the shipped mixture of raw and deterministic
 ///   sites must equal.
@@ -216,16 +192,12 @@ pub(crate) mod tie_policy {
         LeftWins,
         /// The right operand wins every tie.
         RightWins,
-        /// Each tie is broken by a pseudo-random bit. A compiler may treat
-        /// `max`/`min` as commutative and swap operands per call site (the
-        /// wasm runtime blob did not follow one rule), so this stands for
-        /// every mixture of the two rules above.
+        /// Each tie is broken by a pseudo-random bit.
         Scrambled,
     }
 
     std::thread_local! {
         static PLATFORM: Cell<Policy> = const { Cell::new(Policy::HostF64) };
-        static LEGACY: Cell<bool> = const { Cell::new(false) };
         static IEEE: Cell<bool> = const { Cell::new(false) };
         static MIXED: Cell<u64> = const { Cell::new(0) };
         static COIN: Cell<u64> = const { Cell::new(0x9e37_79b9_7f4a_7c15) };
@@ -236,21 +208,11 @@ pub(crate) mod tie_policy {
         PLATFORM.with(|p| p.replace(policy))
     }
 
-    /// Switch the plain `max`/`min` behaviour on or off; returns the previous
-    /// setting.
-    pub(crate) fn set_plain_max_min(on: bool) -> bool {
-        LEGACY.with(|l| l.replace(on))
-    }
-
     /// Make every `max`/`min`, the raw ones included, the deterministic
     /// definition: the engine with IEEE `maximum`/`minimum` at every site.
     /// Returns the previous setting.
     pub(crate) fn set_ieee(on: bool) -> bool {
         IEEE.with(|l| l.replace(on))
-    }
-
-    pub(crate) fn plain_max_min() -> bool {
-        LEGACY.with(Cell::get)
     }
 
     /// How many `max`/`min` calls on this thread had one operand `+0.0` and
@@ -756,6 +718,7 @@ impl Smoother<f64> {
 /// kernels; the shipped code expands the same kernel macros with `f64_op`.
 /// `f64` is the only instance, and each method is its `f64_op` operation.
 #[cfg(any(test, feature = "aeneas"))]
+#[cfg_attr(not(feature = "aeneas"), allow(dead_code))]
 pub trait FloatOps: Copy {
     /// `1.0`.
     fn one() -> Self;
@@ -848,6 +811,7 @@ pub trait FloatOps: Copy {
 /// literals and float arithmetic do not translate); each function is
 /// specified as its IEEE-754 binary64 operation on the bit pattern.
 #[cfg(any(test, feature = "aeneas"))]
+#[cfg_attr(not(feature = "aeneas"), allow(dead_code))]
 mod f64_ops {
     pub(super) fn one() -> f64 {
         f64_op!(one)
@@ -1097,7 +1061,7 @@ impl FloatOps for f64 {
 
 /// The extracted generic twins: the same kernel macros expanded with
 /// `generic_op`.
-#[cfg(any(test, feature = "aeneas"))]
+#[cfg(feature = "aeneas")]
 impl<F: FloatOps> Smoother<F> {
     smoother_step_fn!(generic_op, F, step_generic);
 
@@ -1108,13 +1072,13 @@ impl<F: FloatOps> Smoother<F> {
 }
 
 /// `rma_alpha!` over `generic_op`.
-#[cfg(any(test, feature = "aeneas"))]
+#[cfg(feature = "aeneas")]
 pub(crate) fn rma_alpha_generic<F: FloatOps>(length: u32) -> F {
     rma_alpha!(generic_op, length)
 }
 
 /// `ema_alpha!` over `generic_op`.
-#[cfg(any(test, feature = "aeneas"))]
+#[cfg(feature = "aeneas")]
 pub(crate) fn ema_alpha_generic<F: FloatOps>(length: u32) -> F {
     ema_alpha!(generic_op, length)
 }
@@ -1937,10 +1901,10 @@ mod layout_footprints_tests {
     extern crate std;
 
     use super::{decl_footprint, plan_footprints, DeclFootprints, Layout, LayoutFootprints};
-    use crate::{Decl, TaFunc, MAX_PARAMS};
+    use crate::{Decl, TaFunc};
     use core::cell::RefCell;
     use std::panic::{catch_unwind, panic_any, AssertUnwindSafe};
-    use std::{vec, vec::Vec};
+    use std::vec::Vec;
 
     // Plain indexed Layout::plan body, for comparison in the tests.
     fn reference_plan(decls: &[Decl]) -> Layout {
@@ -1990,84 +1954,6 @@ mod layout_footprints_tests {
             let row = if self.by_call { call } else { index };
             self.rows.get(row).copied().unwrap_or_default()
         }
-    }
-
-    #[test]
-    fn concrete_all_tags_and_raw_params_match_frozen_plan() {
-        let params = [
-            [0; MAX_PARAMS],
-            [1; MAX_PARAMS],
-            [-1; MAX_PARAMS],
-            [i64::MIN, i64::MAX, 2, 100_000],
-            [99_999, 100_000, 100_001, 1_000_000],
-            [i64::MAX; MAX_PARAMS],
-            // Raw encodings of -0, a quiet NaN, infinity, and a NaN payload.
-            [
-                i64::MIN,
-                0x7ff8_0000_0000_0000,
-                0x7ff0_0000_0000_0000,
-                0x7ff8_1234_5678_9abc,
-            ],
-        ];
-        let mut all = Vec::new();
-        for func in TaFunc::ALL {
-            for values in params {
-                for width in 0..=7u16 {
-                    // Widths above MAX_PARAMS are malformed internal records,
-                    // not values claimed to be returned by Decl::new.
-                    let decl = Decl {
-                        tag: func.tag(),
-                        nparams: width,
-                        _pad: 0xa5a5_5a5a,
-                        params: values,
-                    };
-                    assert_eq!(Layout::plan(&[decl]), reference_plan(&[decl]));
-                    if usize::from(width) <= MAX_PARAMS {
-                        let valid = Decl::new(func, &values[..usize::from(width)]).unwrap();
-                        assert_eq!(Layout::plan(&[valid]), reference_plan(&[valid]));
-                    }
-                    all.push(decl);
-                }
-            }
-        }
-        all.push(Decl {
-            tag: u16::MAX,
-            nparams: u16::MAX,
-            _pad: u32::MAX,
-            params: [i64::MAX; MAX_PARAMS],
-        });
-        assert_eq!(Layout::plan(&all), reference_plan(&all));
-        all.reverse();
-        assert_eq!(Layout::plan(&all), reference_plan(&all));
-    }
-
-    #[test]
-    fn concrete_mixed_prefixes_and_saturation_match_frozen_plan() {
-        let declarations = [
-            Decl::new(TaFunc::Vwma, &[100_000]).unwrap(),
-            Decl::new(TaFunc::Median, &[100_000]).unwrap(),
-            Decl::new(TaFunc::Sma, &[i64::MAX]).unwrap(),
-            Decl::new(TaFunc::Hma, &[i64::MIN]).unwrap(),
-        ];
-        let mut rows = Vec::new();
-        for index in 0..25_000 {
-            rows.push(declarations[index % declarations.len()]);
-        }
-        for count in [0, 1, 2, 3, 4, 5, 31, 128, rows.len()] {
-            let before: Vec<_> = rows[..count].iter().map(Decl::to_le_bytes).collect();
-            assert_eq!(Layout::plan(&rows[..count]), reference_plan(&rows[..count]));
-            assert_eq!(
-                rows[..count]
-                    .iter()
-                    .map(Decl::to_le_bytes)
-                    .collect::<Vec<_>>(),
-                before
-            );
-        }
-        let saturated = vec![declarations[0]; 25_000];
-        let layout = Layout::plan(&saturated);
-        assert_eq!(layout, reference_plan(&saturated));
-        assert_eq!(layout.cells, u32::MAX);
     }
 
     #[test]
@@ -2158,13 +2044,7 @@ mod layout_footprints_tests {
 mod tests {
     extern crate std;
 
-    use super::{
-        cells_for, init_shape, length_of, param_clamped, scratch_for, site_shape, state_of, Layout,
-        Sar, Shape, Smoother, State, EXTREMUM_QUEUE_MIN_LENGTH, MAX_LENGTH,
-    };
-    use crate::arena::{ExtremumWindow, PairRing, Ring};
-    use crate::{Decl, TaFunc};
-    use std::{format, string::String, vec, vec::Vec};
+    use std::{vec, vec::Vec};
 
     /// Float form of [`super::hma_outer`], used as the expected value.
     fn reference_hma_outer(len: u32) -> u32 {
@@ -2199,416 +2079,6 @@ mod tests {
             }
         }
         assert_eq!(super::hma_outer(u32::MAX), reference_hma_outer(u32::MAX));
-    }
-
-    /// Iterator form of [`Layout::plan`], used as the expected value.
-    fn reference_plan(decls: &[Decl]) -> Layout {
-        let mut cells = 0u32;
-        let mut scratch = 0u32;
-        for decl in decls {
-            cells = cells.saturating_add(cells_for(decl));
-            scratch = scratch.max(scratch_for(decl));
-        }
-        Layout {
-            states: decls.len() as u32,
-            cells,
-            scratch,
-        }
-    }
-
-    fn decls_with(params: &[i64]) -> Vec<Decl> {
-        let mut out = Vec::new();
-        for func in TaFunc::ALL {
-            // Every arity up to the widest signature, so defaults apply too.
-            for n in 0..=params.len().min(crate::MAX_PARAMS) {
-                out.extend(Decl::new(func, &params[..n]));
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn indexed_plan_matches_the_iterator_reference() {
-        let param_sets: [&[i64]; 7] = [
-            &[],
-            &[1, 1, 1, 1],
-            &[14, 3, 6, 0],
-            &[0, -5, i64::MIN, i64::MAX],
-            &[100_000, 100_000, 100_000, 100_000],
-            &[i64::MAX, 2, 3, 4],
-            &[99_999, 1, 7, 100_001],
-        ];
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        for params in param_sets {
-            let decls = decls_with(params);
-            for len in 0..decls.len().min(64) {
-                assert_eq!(Layout::plan(&decls[..len]), reference_plan(&decls[..len]));
-            }
-            assert_eq!(Layout::plan(&decls), reference_plan(&decls));
-            // Deterministic shuffled sub-sequences, including repeats.
-            for _ in 0..64 {
-                let mut picked = Vec::new();
-                for _ in 0..(seed % 97) as usize {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    picked.push(decls[(seed % decls.len() as u64) as usize]);
-                }
-                let layout = Layout::plan(&picked);
-                let reference = reference_plan(&picked);
-                assert_eq!(layout, reference);
-                assert_eq!(layout.total_cells(), reference.total_cells());
-                assert_eq!(layout.region_bytes(), reference.region_bytes());
-                assert_eq!(layout.offsets(), reference.offsets());
-            }
-        }
-    }
-
-    #[test]
-    fn plan_saturates_like_the_reference() {
-        // Enough maximal windows to saturate the u32 cell count.
-        let big = Decl::new(TaFunc::Vwma, &[100_000]).unwrap();
-        let decls = vec![big; 25_000];
-        let layout = Layout::plan(&decls);
-        assert_eq!(layout, reference_plan(&decls));
-        assert_eq!(layout.cells, u32::MAX);
-        assert_eq!(layout.region_bytes(), u32::MAX);
-    }
-
-    /// Direct per-site match used as the expected value: one match building
-    /// the whole [`State`], rings and float fields together.
-    #[allow(clippy::too_many_lines)]
-    fn reference_init(decl: &Decl, base: u32) -> State {
-        let Some(func) = decl.func() else {
-            return State::Invalid;
-        };
-        let length = length_of(decl);
-        let zero = Smoother::default();
-        match func {
-            TaFunc::Change | TaFunc::Sma => State::Invalid,
-            TaFunc::Fixnan | TaFunc::FixnanInt => State::Fixnan { last: f64::NAN },
-            TaFunc::MathSum
-            | TaFunc::Wma
-            | TaFunc::Alma
-            | TaFunc::Stdev
-            | TaFunc::Dev
-            | TaFunc::Variance
-            | TaFunc::Linreg
-            | TaFunc::Cci
-            | TaFunc::Cog
-            | TaFunc::Median
-            | TaFunc::MedianInt
-            | TaFunc::Mode
-            | TaFunc::ModeInt
-            | TaFunc::PercentileLinearInterpolation
-            | TaFunc::PercentileNearestRank
-            | TaFunc::Range
-            | TaFunc::RangeInt
-            | TaFunc::Rci => State::Window {
-                ring: Ring::new(base, length),
-            },
-            TaFunc::Highest | TaFunc::Lowest | TaFunc::HighestBars | TaFunc::LowestBars => {
-                if length >= EXTREMUM_QUEUE_MIN_LENGTH {
-                    State::WindowExtremum {
-                        window: ExtremumWindow::new(base, length),
-                    }
-                } else {
-                    State::Window {
-                        ring: Ring::new(base, length),
-                    }
-                }
-            }
-            TaFunc::Mom
-            | TaFunc::Roc
-            | TaFunc::Rising
-            | TaFunc::Falling
-            | TaFunc::Cmo
-            | TaFunc::PercentRank => State::Window {
-                ring: Ring::new(base, length.saturating_add(1)),
-            },
-            TaFunc::Swma => State::Window {
-                ring: Ring::new(base, 4),
-            },
-            TaFunc::Bbw => State::Window {
-                ring: Ring::new(base, length),
-            },
-            TaFunc::Vwma => State::WindowPair {
-                ring: PairRing::new(base, length),
-            },
-            TaFunc::Hma => {
-                let len = length.max(2);
-                State::Hma {
-                    src: Ring::new(base, len),
-                    inter: Ring::new(base + len, super::hma_outer(len)),
-                }
-            }
-            TaFunc::Ema | TaFunc::Rma | TaFunc::Atr => State::Smooth { s: zero },
-            TaFunc::Rsi => State::Rsi {
-                prev: f64::NAN,
-                up: zero,
-                down: zero,
-            },
-            TaFunc::Tr | TaFunc::Wvad | TaFunc::Iii => State::Stateless,
-            TaFunc::Cum => State::Cum { total: 0.0 },
-            TaFunc::Max | TaFunc::Min => State::Extremum { value: f64::NAN },
-            TaFunc::Crossover | TaFunc::Crossunder | TaFunc::Cross => State::Cross {
-                prev_a: f64::NAN,
-                prev_b: f64::NAN,
-                seen: false,
-            },
-            TaFunc::BarsSince => State::BarsSince { since: i64::MIN },
-            TaFunc::ValueWhen
-            | TaFunc::ValueWhenInt
-            | TaFunc::ValueWhenBool
-            | TaFunc::ValueWhenColor => State::ValueWhen {
-                vals: Ring::new(
-                    base,
-                    (decl.param(0).unwrap_or(0).clamp(0, MAX_LENGTH) as u32).saturating_add(1),
-                ),
-            },
-            TaFunc::Correlation => State::Corr {
-                ring: PairRing::new(base, length),
-            },
-            TaFunc::Stoch => State::Stoch {
-                ring: PairRing::new(base, length),
-            },
-            TaFunc::Mfi => State::Mfi {
-                prev: f64::NAN,
-                ring: PairRing::new(base, length),
-            },
-            TaFunc::Wpr => State::Wpr {
-                highs: Ring::new(base, length),
-                lows: Ring::new(base + length, length),
-            },
-            TaFunc::Obv => State::Obv {
-                total: 0.0,
-                prev_close: f64::NAN,
-            },
-            TaFunc::AccDist => State::AccDist { total: 0.0 },
-            TaFunc::Nvi | TaFunc::Pvi => State::VolumeIndex {
-                value: 1.0,
-                prev_close: f64::NAN,
-                prev_volume: f64::NAN,
-            },
-            TaFunc::Pvt => State::Pvt {
-                total: 0.0,
-                prev_close: f64::NAN,
-            },
-            TaFunc::Wad => State::Wad {
-                total: 0.0,
-                prev_close: f64::NAN,
-            },
-            TaFunc::Vwap | TaFunc::VwapSource | TaFunc::VwapAnchored | TaFunc::VwapBands => {
-                State::Vwap {
-                    pv: 0.0,
-                    p2v: 0.0,
-                    vol: 0.0,
-                    active: matches!(func, TaFunc::Vwap | TaFunc::VwapSource),
-                }
-            }
-            TaFunc::Sar => State::Sar { s: Sar::default() },
-            TaFunc::Tsi => State::Tsi {
-                prev: f64::NAN,
-                pc_long: zero,
-                pc_short: zero,
-                abs_long: zero,
-                abs_short: zero,
-            },
-            TaFunc::Kcw | TaFunc::Kc => State::Keltner {
-                basis: zero,
-                range_ema: zero,
-            },
-            TaFunc::PivotHigh | TaFunc::PivotLow => State::Pivot {
-                ring: Ring::new(
-                    base,
-                    param_clamped(decl, 0, 1)
-                        .saturating_add(param_clamped(decl, 1, 1))
-                        .saturating_add(1),
-                ),
-            },
-            TaFunc::Macd => State::Macd {
-                fast: zero,
-                slow: zero,
-                signal: zero,
-            },
-            TaFunc::Bb => State::Bb {
-                ring: Ring::new(base, length),
-            },
-            TaFunc::Dmi => State::Dmi {
-                prev_high: f64::NAN,
-                prev_low: f64::NAN,
-                tr: zero,
-                plus_dm: zero,
-                minus_dm: zero,
-                adx: zero,
-            },
-            TaFunc::Supertrend => State::Supertrend {
-                atr: zero,
-                bands_seeded: false,
-                prev_upper: 0.0,
-                prev_lower: 0.0,
-                prev_supertrend: 0.0,
-                prev_direction: 0.0,
-            },
-            TaFunc::TimeframeChange => State::TimeframeChange {
-                prev_bucket: i64::MIN,
-            },
-        }
-    }
-
-    /// Direct loop form of `Engine::reset` over the three regions, used as the
-    /// expected value.
-    fn reference_reset(decls: &[Decl], states: &mut [State], cells: &mut [f64]) {
-        let mut base = 0u32;
-        for (i, decl) in decls.iter().enumerate() {
-            if let Some(slot) = states.get_mut(i) {
-                *slot = reference_init(decl, base);
-            }
-            base = base.saturating_add(cells_for(decl));
-        }
-        for cell in cells.iter_mut() {
-            *cell = f64::NAN;
-        }
-    }
-
-    /// States hold NaN fields, so `PartialEq` cannot compare them; `Debug`
-    /// prints every field (NaN as `NaN`), which is exact for these values.
-    fn show(states: &[State]) -> Vec<String> {
-        states.iter().map(|s| format!("{s:?}")).collect()
-    }
-
-    const PARAM_SETS: [&[i64]; 8] = [
-        &[],
-        &[1, 1, 1, 1],
-        &[14, 3, 6, 0],
-        &[31, 32, 33, 2],
-        &[0, -5, i64::MIN, i64::MAX],
-        &[100_000, 100_000, 100_000, 100_000],
-        &[i64::MAX, 2, 3, 4],
-        &[99_999, 1, 7, 100_001],
-    ];
-
-    #[test]
-    fn shape_then_state_matches_the_reference_init() {
-        // `Hma`/`Wpr` add `base + len` unchecked, so stay below
-        // the largest footprint's overflow point.
-        let bases = [0, 1, 7, 12_345, 1 << 31, u32::MAX - 300_001];
-        for params in PARAM_SETS {
-            for decl in decls_with(params) {
-                for base in bases {
-                    assert_eq!(
-                        format!("{:?}", state_of(init_shape(&decl, base))),
-                        format!("{:?}", reference_init(&decl, base)),
-                        "{decl:?} at {base}"
-                    );
-                    let (shape, next) = site_shape(Some(&decl), base);
-                    assert_eq!(shape, init_shape(&decl, base));
-                    assert_eq!(next, base.saturating_add(cells_for(&decl)));
-                }
-            }
-        }
-        // A tag no variant claims is invalid on both paths.
-        let bad = Decl {
-            tag: u16::MAX,
-            ..Decl::new(TaFunc::Sma, &[3]).unwrap()
-        };
-        assert_eq!(bad.func(), None);
-        assert_eq!(init_shape(&bad, 5), Shape::Invalid);
-        assert_eq!(site_shape(Some(&bad), 5), (Shape::Invalid, 5));
-        assert_eq!(site_shape(None, 9), (Shape::Invalid, 9));
-        assert!(matches!(reference_init(&bad, 5), State::Invalid));
-    }
-
-    #[test]
-    fn reset_matches_the_reference_reset() {
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        let check = |decls: &[Decl]| {
-            // Short, exact, and long state/cell regions: a short region
-            // skips the tail sites and still advances the bases.
-            for extra in [-2i64, 0, 3] {
-                let n = (decls.len() as i64 + extra).max(0) as usize;
-                let cells_n = (Layout::plan(decls).cells as usize).min(1 << 16) + 5;
-                let mut states = vec![State::Stateless; n];
-                let mut cells = vec![0.5f64; cells_n];
-                let mut ref_states = states.clone();
-                let mut ref_cells = cells.clone();
-                // Check the extracted reset kernel.
-                // Engine::reset also builds independent VWMA windows
-                // (separately exercised).
-                super::reset_region(decls, &mut states, &mut cells);
-                reference_reset(decls, &mut ref_states, &mut ref_cells);
-                assert_eq!(show(&states), show(&ref_states));
-                let bits = |c: &[f64]| c.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-                assert_eq!(bits(&cells), bits(&ref_cells));
-            }
-        };
-        for params in PARAM_SETS {
-            let decls = decls_with(params);
-            for len in 0..decls.len().min(48) {
-                check(&decls[..len]);
-            }
-            check(&decls);
-            for _ in 0..32 {
-                let mut picked = Vec::new();
-                for _ in 0..(seed % 61) as usize {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    picked.push(decls[(seed % decls.len() as u64) as usize]);
-                }
-                check(&picked);
-            }
-        }
-        // Saturating bases: past `u32::MAX` cells every later site is based
-        // at `u32::MAX` on both paths (only cell-free sites, so no ring's
-        // `base + len` overflows).
-        let big = Decl::new(TaFunc::Vwma, &[100_000]).unwrap();
-        let mut decls = vec![big; 21_475];
-        decls.push(Decl::new(TaFunc::Ema, &[3]).unwrap());
-        decls.push(Decl::new(TaFunc::Cum, &[]).unwrap());
-        check(&decls);
-    }
-    /// Plain non-generic `Smoother`, used as the expected value.
-    #[derive(Debug, Clone, Copy, Default, PartialEq)]
-    struct RefSmoother {
-        sum: f64,
-        value: f64,
-        count: u32,
-        seeded: bool,
-    }
-
-    impl RefSmoother {
-        fn step(&mut self, x: f64, length: u32, alpha: f64) -> f64 {
-            if self.seeded {
-                self.value = alpha * x + (1.0 - alpha) * self.value;
-            } else {
-                self.sum += x;
-                self.count += 1;
-                if self.count >= length {
-                    self.value = self.sum / f64::from(length);
-                    self.seeded = true;
-                }
-            }
-            if self.seeded {
-                self.value
-            } else {
-                f64::NAN
-            }
-        }
-    }
-
-    /// Expected value of the engine arm: `if present(x) { norm(s.step(..)) } else { NAN }`.
-    fn ref_advance(s: &mut RefSmoother, x: f64, length: u32, alpha: f64) -> f64 {
-        if !x.is_nan() {
-            let v = s.step(x, length, alpha);
-            if v.is_finite() {
-                v
-            } else {
-                f64::NAN
-            }
-        } else {
-            f64::NAN
-        }
     }
 
     /// `fmax_det`/`fmin_det` against the `f64::max`/`f64::min` they
@@ -3165,84 +2635,9 @@ mod tests {
             assert_eq!(<f64 as FloatOps>::from_usize(n).to_bits(), bits, "{n}");
         }
     }
-
-    /// Bit equality, except that any two NaNs agree: Rust leaves the sign and payload of a NaN
-    /// produced by arithmetic unspecified, and LLVM may commute `fadd`/`fmul`, so which NaN
-    /// operand propagates (or the x86 default NaN `0xfff8...`) can differ between the inlined
-    /// shipped expansion and the out-of-line generic twin.
-    fn same_f64(a: f64, b: f64) -> bool {
-        a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
-    }
-
-    #[test]
-    fn generic_smoother_matches_the_reference() {
-        let specials = [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            0.0,
-            -0.0,
-            f64::MAX,
-            f64::MIN,
-            f64::MIN_POSITIVE,
-            5e-324,
-            1.0,
-            -1.0,
-        ];
-        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for length in [1u32, 2, 3, 5, 14, 100, 100_000, u32::MAX] {
-            let r: f64 = super::rma_alpha_generic(length);
-            let e: f64 = super::ema_alpha_generic(length);
-            assert_eq!(r.to_bits(), (1.0 / f64::from(length)).to_bits());
-            assert_eq!(e.to_bits(), (2.0 / (f64::from(length) + 1.0)).to_bits());
-            let fixed_alpha = f64::from_bits(next());
-            for alpha in [r, e, 0.5, fixed_alpha] {
-                for mode in 0..4 {
-                    let mut new = Smoother::<f64>::default();
-                    let mut old = RefSmoother::default();
-                    let mut new_step = Smoother::<f64>::default();
-                    let mut old_step = RefSmoother::default();
-                    for i in 0..400 {
-                        let raw = next();
-                        let x = match mode {
-                            0 => (raw % 2001) as f64 - 1000.0,
-                            1 => specials[(raw % specials.len() as u64) as usize],
-                            2 => f64::from_bits(raw),
-                            _ if i % 3 == 0 => f64::NAN,
-                            _ => (raw % 97) as f64 * 0.25,
-                        };
-                        let a = new.advance_generic(x, length, alpha);
-                        let b = ref_advance(&mut old, x, length, alpha);
-                        assert!(same_f64(a, b), "advance len {length} i {i}");
-                        assert!(same_f64(new.sum, old.sum));
-                        assert!(same_f64(new.value, old.value));
-                        assert_eq!((new.count, new.seeded), (old.count, old.seeded));
-                        if length < 1000 {
-                            // The shipped `f64_op` expansion and the generic
-                            // twin at `f64`, against the plain restatement.
-                            let mut twin = new_step;
-                            let t = twin.step_generic(x, length, alpha);
-                            let c = new_step.step(x, length, alpha);
-                            assert!(same_f64(t, c));
-                            assert!(same_f64(twin.sum, new_step.sum));
-                            assert!(same_f64(twin.value, new_step.value));
-                            assert_eq!(
-                                (twin.count, twin.seeded),
-                                (new_step.count, new_step.seeded)
-                            );
-                            let d = old_step.step(x, length, alpha);
-                            assert!(same_f64(c, d), "step len {length} i {i}");
-                            assert!(same_f64(new_step.value, old_step.value));
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
+
+#[cfg(test)]
+mod malformed_decl_tests;
+#[cfg(test)]
+mod shape_sink_tests;

@@ -224,3 +224,6 @@ pub(crate) fn plan_structure(cfg: &Cfg<'_>, blocks: usize) -> (Vec<Step>, Result
     let r = do_tree(cfg, &mut p, 0);
     (p.steps, r)
 }
+
+#[cfg(test)]
+mod plan_error_tests;

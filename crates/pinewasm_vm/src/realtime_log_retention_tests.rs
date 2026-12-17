@@ -99,36 +99,6 @@ fn append_literal_log(vm: &mut crate::Vm, message: &str) -> Result<(), crate::Ru
 }
 
 #[test]
-fn raw_legacy_restore_remains_a_counterfactual_for_the_log_policy() {
-    let program = compile("indicator('Counterfactual')\nplot(close)\n");
-    let data = data_from_close(&[1.0]);
-    let defaults = RunOptions::default();
-    let mut current = crate::Vm::new(&program, &data, &defaults).unwrap();
-    let mut legacy = crate::Vm::new(&program, &data, &defaults).unwrap();
-    let current_snapshot = current.snapshot(0);
-    let baseline_snapshot = legacy.snapshot_reference(0);
-    for vm in [&mut current, &mut legacy] {
-        append_literal_log(vm, "first").unwrap();
-        append_literal_log(vm, "second").unwrap();
-    }
-    current.restore(0, &current_snapshot).unwrap();
-    legacy.restore_reference(0, &baseline_snapshot);
-    assert_eq!(
-        current
-            .logs
-            .iter()
-            .map(|entry| entry.message.as_str())
-            .collect::<Vec<_>>(),
-        ["first", "second"]
-    );
-    assert!(
-        legacy.logs.is_empty(),
-        "the alternate restore path must clear its logs"
-    );
-    // Restore must keep log entries recorded before the rollback.
-}
-
-#[test]
 fn string_limit_still_stops_growth_without_discarding_prior_log_events() {
     let program = compile("indicator('String limit')\nplot(close)\n");
     let data = data_from_close(&[1.0]);

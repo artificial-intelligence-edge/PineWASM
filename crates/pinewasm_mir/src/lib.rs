@@ -1311,3 +1311,8 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod front_block_terminator_tests;
+#[cfg(test)]
+mod legacy_read_tests;

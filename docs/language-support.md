@@ -2959,7 +2959,11 @@ The current high-level boundaries are:
   explicit `na`/empty defaults. Time/session functions, calendar values,
   `syminfo.*`, and `timeframe.*` are substantially implemented, with exact
   resampling, calendar, metadata-default, and no-intrabar-feed boundaries
-  recorded in the matrix.
+  recorded in the matrix. Standalone WebAssembly serves same-symbol requests
+  over fixed widths and over calendar weeks and months (`W`, `2W`, `M`, `3M`)
+  on a fixed-offset exchange clock, and answers `timeframe.period ==` or `!=`
+  a string known at build; [`aot.md`](aot.md) lists the cases it still
+  refuses.
 - **Builtins and overloads.** `math.*`, `str.*`, `color.*`, `input.*`, and the
   implemented `ta.*` catalog include many overloads beyond the examples in this
   file. Treat omission here as omission from the narrative, never proof that a
