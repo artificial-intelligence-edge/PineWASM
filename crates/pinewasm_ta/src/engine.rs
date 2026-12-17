@@ -2212,6 +2212,40 @@ macro_rules! vwma_arm {
     }};
 }
 
+/// `vwma_independent`'s body over an operation dictionary: `f64_op` for
+/// the shipped `State::VwmaIndependent` arm, `generic_op` for the extracted
+/// twin. `ta.vwma` is the ratio of two independent SMAs,
+/// `sma(source·volume, length) / sma(volume, length)`, each over its own
+/// non-na inputs: a missing source suppresses its weighted product, not the
+/// volume input. `$push`/`$ready` are the ring methods and `$sum` the window
+/// sum the dictionary pairs with.
+macro_rules! vwma_independent_arm {
+    (
+        $op:ident, $push:ident, $ready:ident, $sum:ident, $weighted:expr, $volumes:expr,
+        $cells:expr, $src:expr, $volume:expr
+    ) => {{
+        let volume = $op!(finite $volume);
+        let product = $op!(norm $op!(mul $src, volume));
+        if $op!(present product) {
+            $weighted.$push($cells, product);
+        }
+        if $op!(present volume) {
+            $volumes.$push($cells, volume);
+        }
+        if $weighted.$ready($cells) && $volumes.$ready($cells) {
+            let numerator = $op!(norm $op!(div
+                $sum(*$weighted, $cells),
+                $op!(from_u32 $weighted.cap())));
+            let denominator = $op!(norm $op!(div
+                $sum(*$volumes, $cells),
+                $op!(from_u32 $volumes.cap())));
+            $op!(norm $op!(div numerator, denominator))
+        } else {
+            $op!(nan)
+        }
+    }};
+}
+
 /// `ta.vwma` is the ratio of two independent SMAs.
 /// A missing source suppresses its weighted product, not the volume input.
 fn vwma_independent(
@@ -2221,21 +2255,17 @@ fn vwma_independent(
     src: f64,
     volume: f64,
 ) -> f64 {
-    let volume = finite(volume);
-    let product = norm(src * volume);
-    if present(product) {
-        weighted.push(cells, product);
-    }
-    if present(volume) {
-        volumes.push(cells, volume);
-    }
-    if weighted.window_ready(cells) && volumes.window_ready(cells) {
-        let numerator = norm(window_sum(*weighted, cells) / f64::from(weighted.cap()));
-        let denominator = norm(window_sum(*volumes, cells) / f64::from(volumes.cap()));
-        norm(numerator / denominator)
-    } else {
-        f64::NAN
-    }
+    vwma_independent_arm!(
+        f64_op,
+        push,
+        window_ready,
+        window_sum,
+        weighted,
+        volumes,
+        cells,
+        src,
+        volume
+    )
 }
 
 /// The `State::Hma` arm (`ta.hma(source, length)`): push the source; the
@@ -3141,21 +3171,25 @@ pub(crate) fn volume_index_arm_generic<F: FloatOps>(
     )
 }
 
-/// `vwma_arm!` over `generic_op`: the extracted `ta.vwma` arm (`x` is
-/// `arg(0)`, `volume` the raw `volume(bar)` read).
+/// `vwma_independent_arm!` over `generic_op`: the extracted `ta.vwma` arm,
+/// the shipped `State::VwmaIndependent` arm (`weighted`/`volumes` the two
+/// windows `PairRing::independent_windows` makes, `x` is `arg(0)`, `volume`
+/// the raw `volume(bar)` read).
 #[cfg(feature = "aeneas")]
 pub(crate) fn vwma_arm_generic<F: FloatOps>(
-    ring: &mut PairRing,
+    weighted: &mut Ring,
+    volumes: &mut Ring,
     cells: &mut [F],
     x: F,
     volume: F,
 ) -> F {
-    vwma_arm!(
+    vwma_independent_arm!(
         generic_op,
         push_generic,
-        ready_generic,
-        get_generic,
-        ring,
+        window_ready_generic,
+        window_sum_generic,
+        weighted,
+        volumes,
         cells,
         x,
         volume

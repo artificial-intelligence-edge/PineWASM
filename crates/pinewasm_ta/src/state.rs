@@ -1112,8 +1112,9 @@ pub enum State {
     /// `ta.vwma`: (source, volume) pairs.
     WindowPair { ring: PairRing },
     /// Production `ta.vwma`: independent non-na weighted/volume windows.
-    /// The extracted model still constructs `WindowPair`;
-    /// `Engine::reset` applies the current production policy.
+    /// The extracted reset still constructs `WindowPair`;
+    /// `Engine::reset` applies the current production policy, and the
+    /// extracted `ta.vwma` arm (`vwma_arm_generic`) runs over these windows.
     VwmaIndependent { weighted: Ring, volumes: Ring },
     /// `ta.hma`: the source window plus the intermediate
     /// `2*wma(len/2) - wma(len)` series feeding the outer `wma(sqrt(len))`.

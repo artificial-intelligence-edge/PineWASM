@@ -7,21 +7,12 @@
 //! twin is what the Lean proofs are about, and the shipped engine is what
 //! runs, so these tests are the bridge between them.
 //!
-//! Two twins are known to compute a different rule from the shipped arm, and
-//! are checked against that rule instead of bit for bit:
-//!
-//! - `kcw_arm_generic` returns the Keltner width as a percent of the basis
-//!   (`2·mult·range / basis · 100`), while the shipped `ta.kcw`
-//!   (`kcw_ratio`) returns the ratio `2·mult·range / basis`. Both are
-//!   checked against those two formulas over the same smoothed basis and
-//!   range.
-//! - `vwma_arm_generic` is one pair window (`Σ src·vol / Σ vol` over the last
-//!   `length` bars, na while a bar in it misses either side), while the
-//!   shipped `ta.vwma` (`vwma_independent`) is the ratio of two independent
-//!   SMAs that skip missing inputs separately. On a hole-free history the
-//!   two windows hold the same bars: they then agree on presence, and bit
-//!   for bit when the length is a power of two (both divisions by the length
-//!   are exact there, and the sums of these half-integer inputs are exact).
+//! One twin is known to compute a different rule from the shipped arm, and
+//! is checked against that rule instead of bit for bit:
+//! `kcw_arm_generic` returns the Keltner width as a percent of the basis
+//! (`2·mult·range / basis · 100`), while the shipped `ta.kcw` (`kcw_ratio`)
+//! returns the ratio `2·mult·range / basis`. Both are checked against those
+//! two formulas over the same smoothed basis and range.
 
 extern crate std;
 
@@ -960,7 +951,8 @@ fn generic_oscillator_and_trend_twins_match_the_shipped_engine() {
     }
 }
 
-/// `ta.vwma` (the known divergence, see the module docs), `ta.hma`,
+/// `ta.vwma` (the two independent windows of `State::VwmaIndependent`),
+/// `ta.hma`,
 /// `ta.dmi` (di/adx length pairs), `ta.rising`/`ta.falling`, `ta.mode`
 /// (both source types) and `ta.percentile_nearest_rank` (percentage
 /// classes): twin and shipped engine agree on all three outputs, and every
@@ -988,7 +980,6 @@ fn generic_volume_hull_dmi_and_rank_twins_match_the_shipped_engine() {
         f64::NAN,
     ];
     let mut rng = Rng(0xd1b5_4a32_d192_ed03);
-    let mut vwma_bit_equal = 0usize;
     for param in [i64::MIN, -1, 0, 1, 2, 3, 5, 14, 100, 100_001, i64::MAX] {
         let mut decls = vec![
             Decl::new(TaFunc::Vwma, &[param]).unwrap(),
@@ -1019,7 +1010,9 @@ fn generic_volume_hull_dmi_and_rank_twins_match_the_shipped_engine() {
                 .map(|d| {
                     let func = d.func().unwrap();
                     let length = length_of(d);
-                    // The shipped ring shapes (`state::site_shape`).
+                    // The shipped ring shapes (`state::site_shape`, and
+                    // for `ta.vwma` the weighted and volume windows
+                    // `PairRing::independent_windows` makes at reset).
                     let (cap, cap2) = match func {
                         TaFunc::Vwma => (length, length),
                         TaFunc::Rising | TaFunc::Falling => (length.saturating_add(1), 1),
@@ -1054,7 +1047,8 @@ fn generic_volume_hull_dmi_and_rank_twins_match_the_shipped_engine() {
                     let (site, rec) = &mut sites[k];
                     let twin = match func {
                         TaFunc::Vwma => nan3(vwma_arm_generic(
-                            &mut site.pring,
+                            &mut site.ring,
+                            &mut site.ring2,
                             &mut site.cells,
                             args[0],
                             v,
@@ -1110,26 +1104,6 @@ fn generic_volume_hull_dmi_and_rank_twins_match_the_shipped_engine() {
                         _ => !shipped[0].is_nan(),
                     });
                     let ctx = || format!("{func:?} {:?} mode {mode} bar {bar}", params(decl));
-                    if func == TaFunc::Vwma {
-                        // Hole-free history (modes 0 and 4): the same bars in
-                        // both windows, so the same presence, and the same
-                        // bits when both divisions by the length are exact.
-                        if mode == 0 || mode == 4 {
-                            assert_eq!(twin[0].is_nan(), shipped[0].is_nan(), "{}", ctx());
-                            if length_of(decl).is_power_of_two() {
-                                assert!(
-                                    same_f64(twin[0], shipped[0]),
-                                    "{}: {} vs {}",
-                                    ctx(),
-                                    twin[0],
-                                    shipped[0]
-                                );
-                                vwma_bit_equal += usize::from(!shipped[0].is_nan());
-                            }
-                        }
-                        assert!(shipped[1].is_nan() && shipped[2].is_nan(), "{}", ctx());
-                        continue;
-                    }
                     assert_same3(twin, shipped, &ctx);
                 }
             }
@@ -1155,7 +1129,6 @@ fn generic_volume_hull_dmi_and_rank_twins_match_the_shipped_engine() {
             );
         }
     }
-    assert!(vwma_bit_equal > 500, "{vwma_bit_equal}");
 }
 
 /// `ta.mom`, `ta.roc`, `ta.wma`, `ta.cci`, `ta.cmo`,
