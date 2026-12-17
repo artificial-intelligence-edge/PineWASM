@@ -1540,9 +1540,12 @@ driver:
    committed, and rolls back to it with the same rule as a later tick. The
    committed run of the bar has already spent its `math.random` draws, fed TA
    engines, created drawings and fired alerts, so a re-run from the committed
-   state would apply the bar twice. `varip` cells keep their committed values,
-   so they count the history execution and every re-run tick. Every later tick
-   on the same bar first **rolls back** to that snapshot. **Verified** by the
+   state would apply the bar twice. Prior-bar cells that the bar's
+   `table.delete` rewrote to `na` (such as `t[1]`) are outside the snapshot,
+   so the VM journals them on that bar too and restores them with its start.
+   `varip` cells keep their committed values, so they count the history
+   execution and every re-run tick. Every later tick on the same bar first
+   **rolls back** to that snapshot. **Verified** by the
    re-run tests in
    `crates/pinewasm_vm/src/tests/vm_session_group/random_rollback.rs`.
 2. **Overwrites OHLCV** for the bar with the tick's snapshot.

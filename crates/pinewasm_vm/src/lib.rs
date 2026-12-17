@@ -2978,11 +2978,15 @@ struct Vm {
     /// from it would apply the bar twice. Taken before the history pass runs
     /// its last bar (only when a realtime segment follows) and kept from the
     /// open-bar snapshot when a realtime bar commits; an append drops it.
+    /// Its prior-bar alias rewrites stay in `realtime_alias_undo` with it.
     committed_bar_start: Option<(usize, StateSnapshot)>,
     /// Original values of historical user-slot cells that an unconfirmed
     /// `table.delete` invalidated. The tick driver's snapshot is temporarily
     /// moved out of `Vm` while a tick runs, so this per-open-bar journal
     /// restores history cells that the ordinary snapshot does not capture.
+    /// It also holds the rewrites of the bar recorded in
+    /// `committed_bar_start` until the next realtime bar opens, so a re-run of
+    /// that bar restores them with its start snapshot.
     realtime_alias_undo: BTreeMap<(usize, usize), Value>,
     /// The per-run collection heap. Reference-typed collections
     /// (`array<T>`) live here; variables hold [`HandleId`]s into it. It
@@ -15753,8 +15757,16 @@ impl Vm {
         Ok(())
     }
 
+    /// Whether a table deletion must journal the prior-bar slot cells it
+    /// rewrites: on a realtime tick, and on the bar whose start
+    /// `committed_bar_start` records, so a re-run of that bar can undo them.
+    pub(crate) fn journals_history_aliases(&self) -> bool {
+        self.realtime_active
+            || matches!(&self.committed_bar_start, Some((bar, _)) if *bar == self.bar)
+    }
+
     /// Restore prior-bar slot cells rewritten by table deletion during the
-    /// active realtime bar. Current cells follow the existing snapshot rules,
+    /// active realtime bar, or during the committed bar a tick re-runs. Current cells follow the existing snapshot rules,
     /// including `varip` persistence; this journal only holds non-current
     /// history cells changed by that side effect.
     fn restore_historical_aliases(&mut self) {
@@ -16111,7 +16123,10 @@ impl Vm {
                         // start (its history ran without a realtime segment):
                         // the cell holds that bar's own committed state, which
                         // the per-tick snapshot/restore owns. Carry forward,
-                        // clear nothing.
+                        // clear nothing. `run` and `IncrementalSession` always
+                        // record the start when ticks can follow, so only an
+                        // internal caller that builds the VM without a
+                        // realtime segment reaches this branch.
                         for (slot, def) in self.program.series_slots.iter().enumerate() {
                             if def.persistent && !def.varip {
                                 let row = &mut self.user_slots[slot];
@@ -16282,12 +16297,17 @@ impl Vm {
                     None
                 };
                 if vm_tick::finish_tick(&mut driver, tick.is_bar_close, bars_executed) {
-                    self.committed_bar_start = closing_start;
                     // The bar is now history; clear the realtime frame so a
-                    // subsequent tick opens the next bar cleanly.
+                    // subsequent tick opens the next bar cleanly. Its alias
+                    // journal stays with its start snapshot: a tick that
+                    // re-runs the bar restores both, and the next opened bar
+                    // clears the journal.
+                    if closing_start.is_none() {
+                        self.realtime_alias_undo.clear();
+                    }
+                    self.committed_bar_start = closing_start;
                     self.realtime_bar = None;
                     self.realtime_active = false;
-                    self.realtime_alias_undo.clear();
                 }
             }
             Ok(trace)
