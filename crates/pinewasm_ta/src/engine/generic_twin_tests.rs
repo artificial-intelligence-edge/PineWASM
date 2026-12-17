@@ -4,9 +4,7 @@
 //! compiled with `--features aeneas`. At `f64` every twin must return, bit
 //! for bit, what the shipped `f64_op` expansion returns through
 //! [`Engine::advance`] (any two NaNs agree: Rust leaves the NaN payload of
-//! arithmetic unspecified). One twin computes a different rule from the
-//! shipped arm, `kcw_arm_generic` (percent, not ratio); `arms` documents it
-//! and checks it against its rule.
+//! arithmetic unspecified).
 
 extern crate std;
 

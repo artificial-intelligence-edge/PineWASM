@@ -480,10 +480,9 @@ macro_rules! kc_arm {
 }
 
 /// The `State::Keltner` arm of `ta.kcw`: as `kc_arm!` (the alpha inline),
-/// then the band width as a percent of the basis. This percent-valued width
-/// helper is kept for the test suite. The production ratio policy is
-/// `kcw_ratio` below.
-#[cfg(feature = "aeneas")]
+/// then the band width as a ratio of the basis, `(upper − lower) / basis =
+/// 2·mult·range / basis` (not multiplied by 100). `kcw_ratio` expands it
+/// with `f64_op` and `kcw_arm_generic` with `generic_op`.
 macro_rules! kcw_arm {
     (
         $op:ident, $step_if:ident, $basis:expr, $range_ema:expr,
@@ -497,18 +496,17 @@ macro_rules! kcw_arm {
         let basis_out = $step_if($basis, $src, length, alpha);
         let range_out = $step_if($range_ema, span, length, alpha);
         if $op!(present basis_out) && $op!(present range_out) {
-            // ((basis + r*mult) - (basis - r*mult)) / basis * 100 — width
-            // as a percent of basis.
-            $op!(norm $op!(mul $op!(div $op!(mul $op!(mul $op!(two), mult), range_out), basis_out), $op!(hundred)))
+            // ((basis + r*mult) - (basis - r*mult)) / basis — the width as
+            // a ratio of the basis.
+            $op!(norm $op!(div $op!(mul $op!(mul $op!(two), mult), range_out), basis_out))
         } else {
             $op!(nan)
         }
     }};
 }
 
-/// Keltner channel width is a ratio, `(upper - lower) / basis`.
-/// The percent-valued helper above is kept unchanged for the tests; this
-/// function is the production rule.
+/// The shipped `ta.kcw` arm: `kcw_arm!` over `f64_op`. Keltner channel
+/// width is a ratio, `(upper - lower) / basis`.
 fn kcw_ratio(
     basis: &mut Smoother,
     range_ema: &mut Smoother,
@@ -517,14 +515,17 @@ fn kcw_ratio(
     src: f64,
     span: f64,
 ) -> f64 {
-    let alpha = ema_alpha(length);
-    let basis_out = step_if(basis, src, length, alpha);
-    let range_out = step_if(range_ema, span, length, alpha);
-    if present(basis_out) && present(range_out) {
-        norm(2.0 * mult * range_out / basis_out)
-    } else {
-        f64::NAN
-    }
+    kcw_arm!(
+        f64_op,
+        step_if,
+        basis,
+        range_ema,
+        length,
+        mult,
+        _use_tr = (),
+        span,
+        src
+    )
 }
 
 /// `tr_arm!` over `generic_op`: the extracted `ta.tr` arm.
@@ -4541,25 +4542,34 @@ mod tests {
             0.8
         );
 
+        // The extracted twin returns the same ratio (`useTrueRange =
+        // false`, so the span is `high - low`).
         #[cfg(feature = "aeneas")]
-        {
-            let mut old_basis = Smoother::default();
-            let mut old_range = Smoother::default();
-            let historical = super::kcw_arm_generic(
-                &mut old_basis,
-                &mut old_range,
+        for (src, span, mult, expected) in [
+            (10.0, 4.0, 1.0, 0.8),
+            (-10.0, 4.0, 1.0, -0.8),
+            (10.0, 0.0, 1.0, 0.0),
+            (10.0, 4.0, -1.0, -0.8),
+            (1e-308, 1.0, 0.5, 1e308),
+            (0.0, 4.0, 1.0, f64::NAN),
+        ] {
+            let mut basis = Smoother::default();
+            let mut range = Smoother::default();
+            let twin = super::kcw_arm_generic(
+                &mut basis,
+                &mut range,
                 1,
-                1.0,
+                mult,
                 false,
-                10.0,
-                12.0,
-                8.0,
+                src,
+                span,
+                0.0,
                 true,
                 f64::NAN,
             );
-            assert_eq!(
-                historical, 80.0,
-                "kcw_arm still computes the percent-valued width"
+            assert!(
+                same_f64(twin, expected),
+                "twin {src} {span} {mult}: {twin}, not the shipped ratio {expected}"
             );
         }
     }

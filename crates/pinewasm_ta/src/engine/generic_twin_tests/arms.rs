@@ -6,36 +6,28 @@
 //! bit (any two NaNs agree). There is no third, frozen implementation: the
 //! twin is what the Lean proofs are about, and the shipped engine is what
 //! runs, so these tests are the bridge between them.
-//!
-//! One twin is known to compute a different rule from the shipped arm, and
-//! is checked against that rule instead of bit for bit:
-//! `kcw_arm_generic` returns the Keltner width as a percent of the basis
-//! (`2·mult·range / basis · 100`), while the shipped `ta.kcw` (`kcw_ratio`)
-//! returns the ratio `2·mult·range / basis`. Both are checked against those
-//! two formulas over the same smoothed basis and range.
 
 extern crate std;
 
 use super::{bars, same_f64, sample, Bars, Rng, SPECIALS};
 use crate::arena::{ExtremumWindow, PairRing, Ring};
 use crate::engine::{
-    accdist_arm_generic, alma_arm_generic, bar_span_generic, barssince_arm_generic, bb_arm_generic,
-    bbw_arm_generic, cci_arm_generic, cmo_arm_generic, cog_arm_generic, correlation_arm_generic,
-    cross_arm_generic, cum_arm_generic, dmi_arm_generic, extremum_arm_generic,
-    extremum_bars_short_arm_generic, extremum_short_arm_generic, fixnan_arm_generic,
-    hma_arm_generic, iii_arm_generic, kc_arm_generic, kcw_arm_generic, linreg_arm_generic,
-    macd_arm_generic, math_sum_arm_generic, median_arm_generic, mfi_arm_generic, mode_arm_generic,
-    mom_roc_arm_generic, obv_arm_generic, percent_rank_arm_generic,
-    percentile_linear_interpolation_arm_generic, percentile_nearest_rank_arm_generic,
-    pivot_arm_generic, pvt_arm_generic, range_arm_generic, rci_arm_generic, rising_arm_generic,
-    sar_arm_generic, stdev_family_arm_generic, step_if_generic, stoch_arm_generic,
-    supertrend_arm_generic, swma_arm_generic, tie_at_generic, timeframe_change_arm_generic,
-    tr_arm_generic, true_range, true_range_generic, tsi_arm_generic, valuewhen_arm_generic,
-    volume_index_arm_generic, vwap_arm_generic, vwap_bands_arm_generic, vwma_arm_generic,
-    wad_arm_generic, window_extremum_arm_generic, wma_arm_generic, wpr_arm_generic,
-    wvad_arm_generic, Engine, Lanes,
+    accdist_arm_generic, alma_arm_generic, barssince_arm_generic, bb_arm_generic, bbw_arm_generic,
+    cci_arm_generic, cmo_arm_generic, cog_arm_generic, correlation_arm_generic, cross_arm_generic,
+    cum_arm_generic, dmi_arm_generic, extremum_arm_generic, extremum_bars_short_arm_generic,
+    extremum_short_arm_generic, fixnan_arm_generic, hma_arm_generic, iii_arm_generic,
+    kc_arm_generic, kcw_arm_generic, linreg_arm_generic, macd_arm_generic, math_sum_arm_generic,
+    median_arm_generic, mfi_arm_generic, mode_arm_generic, mom_roc_arm_generic, obv_arm_generic,
+    percent_rank_arm_generic, percentile_linear_interpolation_arm_generic,
+    percentile_nearest_rank_arm_generic, pivot_arm_generic, pvt_arm_generic, range_arm_generic,
+    rci_arm_generic, rising_arm_generic, sar_arm_generic, stdev_family_arm_generic,
+    stoch_arm_generic, supertrend_arm_generic, swma_arm_generic, tie_at_generic,
+    timeframe_change_arm_generic, tr_arm_generic, true_range, true_range_generic, tsi_arm_generic,
+    valuewhen_arm_generic, volume_index_arm_generic, vwap_arm_generic, vwap_bands_arm_generic,
+    vwma_arm_generic, wad_arm_generic, window_extremum_arm_generic, wma_arm_generic,
+    wpr_arm_generic, wvad_arm_generic, Engine, Lanes,
 };
-use crate::state::{cells_for, ema_alpha_generic, f64_op, hma_outer, length_of, FloatOps};
+use crate::state::{cells_for, f64_op, hma_outer, length_of, FloatOps};
 use crate::state::{Layout, Sar, Smoother, State};
 use crate::{Decl, TaFunc};
 use std::{format, vec, vec::Vec};
@@ -88,15 +80,6 @@ fn nan3(v: f64) -> [f64; 3] {
 /// The decl's first four const params, for messages.
 fn params(decl: &Decl) -> [Option<i64>; 4] {
     [decl.param(0), decl.param(1), decl.param(2), decl.param(3)]
-}
-
-/// A finite value, else na (`engine::norm`'s rule, restated).
-fn finite_or_na(v: f64) -> f64 {
-    if v.is_finite() {
-        v
-    } else {
-        f64::NAN
-    }
 }
 
 fn bits_param(decl: &Decl, i: usize) -> f64 {
@@ -169,9 +152,6 @@ struct ScalarSite {
     seen: bool,
     since: i64,
     s: [Smoother<f64>; 3],
-    /// `ta.kcw`: the basis and range smoothers behind the expected ratio
-    /// and percent.
-    kcw: [Smoother<f64>; 2],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,15 +249,12 @@ fn scalar_twin<L: Lanes>(
 /// `ta.kc`, `ta.kcw`, `ta.barssince`, `ta.obv`, `ta.accdist`, `ta.pvt`,
 /// `ta.wad`): twin and shipped engine agree on all three outputs, through
 /// clamped lengths, multipliers 0, ±finite, ∞ and NaN, both `useTrueRange`
-/// forms and every input mode. `ta.kcw` is the known divergence (see the
-/// module docs): the shipped ratio and the twin's percent are each checked
-/// against their formula over the same smoothed basis and range.
+/// forms and every input mode.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn generic_scalar_and_smoother_twins_match_the_shipped_engine() {
     let mults = [0.0f64, 1.5, 2.0, -3.25, f64::INFINITY, f64::NAN];
     let mut rng = Rng(0x0123_4567_89ab_cdef);
-    let mut kcw_present = [0usize; 2];
     for param in [i64::MIN, 0, 1, 2, 3, 14, 100, i64::MAX] {
         let mut decls = vec![
             Decl::new(TaFunc::Fixnan, &[]).unwrap(),
@@ -326,7 +303,6 @@ fn generic_scalar_and_smoother_twins_match_the_shipped_engine() {
                     seen: false,
                     since: i64::MIN,
                     s: [Smoother::default(); 3],
-                    kcw: [Smoother::default(); 2],
                 })
                 .collect();
             for bar in 0..n as u32 {
@@ -352,45 +328,6 @@ fn generic_scalar_and_smoother_twins_match_the_shipped_engine() {
                     };
                     for j in 0..3 {
                         present[k][j] += usize::from(!shipped[j].is_nan());
-                    }
-                    if func == TaFunc::Kcw {
-                        let length = length_of(decl);
-                        let mult = bits_param(decl, 1);
-                        let use_tr = decl.param(2).unwrap_or(1) != 0;
-                        let alpha: f64 = ema_alpha_generic(length);
-                        let span =
-                            bar_span_generic(lanes.high(bar), lanes.low(bar), bar == 0, pc, use_tr);
-                        let [b, r] = &mut sites[k].kcw;
-                        let basis = step_if_generic(b, args[0], length, alpha);
-                        let range = step_if_generic(r, span, length, alpha);
-                        let (ratio, percent) = if !basis.is_nan() && !range.is_nan() {
-                            let width = 2.0 * mult * range / basis;
-                            (finite_or_na(width), finite_or_na(width * 100.0))
-                        } else {
-                            (f64::NAN, f64::NAN)
-                        };
-                        assert!(
-                            same_f64(shipped[0], ratio),
-                            "shipped ratio {}: {} vs {ratio}",
-                            ctx(),
-                            shipped[0]
-                        );
-                        assert!(
-                            same_f64(twin[0], percent),
-                            "twin percent {}: {} vs {percent}",
-                            ctx(),
-                            twin[0]
-                        );
-                        assert!(shipped[1].is_nan() && shipped[2].is_nan(), "{}", ctx());
-                        assert!(twin[1].is_nan() && twin[2].is_nan(), "{}", ctx());
-                        kcw_present[0] += usize::from(!ratio.is_nan());
-                        kcw_present[1] += usize::from(
-                            !ratio.is_nan()
-                                && !percent.is_nan()
-                                && ratio != 0.0
-                                && percent != ratio,
-                        );
-                        continue;
                     }
                     assert_same3(twin, shipped, &ctx);
                 }
@@ -421,11 +358,6 @@ fn generic_scalar_and_smoother_twins_match_the_shipped_engine() {
             }
         }
     }
-    // The width is present, and the twin's percent is not the ratio.
-    assert!(
-        kcw_present[0] > 1000 && kcw_present[1] > 1000,
-        "{kcw_present:?}"
-    );
 }
 
 /// The running-sum state of one vwap site.
