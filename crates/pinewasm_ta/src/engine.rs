@@ -480,10 +480,9 @@ macro_rules! kc_arm {
 }
 
 /// The `State::Keltner` arm of `ta.kcw`: as `kc_arm!` (the alpha inline),
-/// then the band width as a percent of the basis. This percent-valued width
-/// helper is kept for the test suite. The production ratio policy is
-/// `kcw_ratio` below.
-#[cfg(feature = "aeneas")]
+/// then the band width as a ratio of the basis, `(upper − lower) / basis =
+/// 2·mult·range / basis` (not multiplied by 100). `kcw_ratio` expands it
+/// with `f64_op` and `kcw_arm_generic` with `generic_op`.
 macro_rules! kcw_arm {
     (
         $op:ident, $step_if:ident, $basis:expr, $range_ema:expr,
@@ -497,18 +496,17 @@ macro_rules! kcw_arm {
         let basis_out = $step_if($basis, $src, length, alpha);
         let range_out = $step_if($range_ema, span, length, alpha);
         if $op!(present basis_out) && $op!(present range_out) {
-            // ((basis + r*mult) - (basis - r*mult)) / basis * 100 — width
-            // as a percent of basis.
-            $op!(norm $op!(mul $op!(div $op!(mul $op!(mul $op!(two), mult), range_out), basis_out), $op!(hundred)))
+            // ((basis + r*mult) - (basis - r*mult)) / basis — the width as
+            // a ratio of the basis.
+            $op!(norm $op!(div $op!(mul $op!(mul $op!(two), mult), range_out), basis_out))
         } else {
             $op!(nan)
         }
     }};
 }
 
-/// Keltner channel width is a ratio, `(upper - lower) / basis`.
-/// The percent-valued helper above is kept unchanged for the tests; this
-/// function is the production rule.
+/// The shipped `ta.kcw` arm: `kcw_arm!` over `f64_op`. Keltner channel
+/// width is a ratio, `(upper - lower) / basis`.
 fn kcw_ratio(
     basis: &mut Smoother,
     range_ema: &mut Smoother,
@@ -517,14 +515,17 @@ fn kcw_ratio(
     src: f64,
     span: f64,
 ) -> f64 {
-    let alpha = ema_alpha(length);
-    let basis_out = step_if(basis, src, length, alpha);
-    let range_out = step_if(range_ema, span, length, alpha);
-    if present(basis_out) && present(range_out) {
-        norm(2.0 * mult * range_out / basis_out)
-    } else {
-        f64::NAN
-    }
+    kcw_arm!(
+        f64_op,
+        step_if,
+        basis,
+        range_ema,
+        length,
+        mult,
+        _use_tr = (),
+        span,
+        src
+    )
 }
 
 /// `tr_arm!` over `generic_op`: the extracted `ta.tr` arm.
@@ -2212,6 +2213,40 @@ macro_rules! vwma_arm {
     }};
 }
 
+/// `vwma_independent`'s body over an operation dictionary: `f64_op` for
+/// the shipped `State::VwmaIndependent` arm, `generic_op` for the extracted
+/// twin. `ta.vwma` is the ratio of two independent SMAs,
+/// `sma(source·volume, length) / sma(volume, length)`, each over its own
+/// non-na inputs: a missing source suppresses its weighted product, not the
+/// volume input. `$push`/`$ready` are the ring methods and `$sum` the window
+/// sum the dictionary pairs with.
+macro_rules! vwma_independent_arm {
+    (
+        $op:ident, $push:ident, $ready:ident, $sum:ident, $weighted:expr, $volumes:expr,
+        $cells:expr, $src:expr, $volume:expr
+    ) => {{
+        let volume = $op!(finite $volume);
+        let product = $op!(norm $op!(mul $src, volume));
+        if $op!(present product) {
+            $weighted.$push($cells, product);
+        }
+        if $op!(present volume) {
+            $volumes.$push($cells, volume);
+        }
+        if $weighted.$ready($cells) && $volumes.$ready($cells) {
+            let numerator = $op!(norm $op!(div
+                $sum(*$weighted, $cells),
+                $op!(from_u32 $weighted.cap())));
+            let denominator = $op!(norm $op!(div
+                $sum(*$volumes, $cells),
+                $op!(from_u32 $volumes.cap())));
+            $op!(norm $op!(div numerator, denominator))
+        } else {
+            $op!(nan)
+        }
+    }};
+}
+
 /// `ta.vwma` is the ratio of two independent SMAs.
 /// A missing source suppresses its weighted product, not the volume input.
 fn vwma_independent(
@@ -2221,21 +2256,17 @@ fn vwma_independent(
     src: f64,
     volume: f64,
 ) -> f64 {
-    let volume = finite(volume);
-    let product = norm(src * volume);
-    if present(product) {
-        weighted.push(cells, product);
-    }
-    if present(volume) {
-        volumes.push(cells, volume);
-    }
-    if weighted.window_ready(cells) && volumes.window_ready(cells) {
-        let numerator = norm(window_sum(*weighted, cells) / f64::from(weighted.cap()));
-        let denominator = norm(window_sum(*volumes, cells) / f64::from(volumes.cap()));
-        norm(numerator / denominator)
-    } else {
-        f64::NAN
-    }
+    vwma_independent_arm!(
+        f64_op,
+        push,
+        window_ready,
+        window_sum,
+        weighted,
+        volumes,
+        cells,
+        src,
+        volume
+    )
 }
 
 /// The `State::Hma` arm (`ta.hma(source, length)`): push the source; the
@@ -3141,21 +3172,25 @@ pub(crate) fn volume_index_arm_generic<F: FloatOps>(
     )
 }
 
-/// `vwma_arm!` over `generic_op`: the extracted `ta.vwma` arm (`x` is
-/// `arg(0)`, `volume` the raw `volume(bar)` read).
+/// `vwma_independent_arm!` over `generic_op`: the extracted `ta.vwma` arm,
+/// the shipped `State::VwmaIndependent` arm (`weighted`/`volumes` the two
+/// windows `PairRing::independent_windows` makes, `x` is `arg(0)`, `volume`
+/// the raw `volume(bar)` read).
 #[cfg(feature = "aeneas")]
 pub(crate) fn vwma_arm_generic<F: FloatOps>(
-    ring: &mut PairRing,
+    weighted: &mut Ring,
+    volumes: &mut Ring,
     cells: &mut [F],
     x: F,
     volume: F,
 ) -> F {
-    vwma_arm!(
+    vwma_independent_arm!(
         generic_op,
         push_generic,
-        ready_generic,
-        get_generic,
-        ring,
+        window_ready_generic,
+        window_sum_generic,
+        weighted,
+        volumes,
         cells,
         x,
         volume
@@ -4507,25 +4542,34 @@ mod tests {
             0.8
         );
 
+        // The extracted twin returns the same ratio (`useTrueRange =
+        // false`, so the span is `high - low`).
         #[cfg(feature = "aeneas")]
-        {
-            let mut old_basis = Smoother::default();
-            let mut old_range = Smoother::default();
-            let historical = super::kcw_arm_generic(
-                &mut old_basis,
-                &mut old_range,
+        for (src, span, mult, expected) in [
+            (10.0, 4.0, 1.0, 0.8),
+            (-10.0, 4.0, 1.0, -0.8),
+            (10.0, 0.0, 1.0, 0.0),
+            (10.0, 4.0, -1.0, -0.8),
+            (1e-308, 1.0, 0.5, 1e308),
+            (0.0, 4.0, 1.0, f64::NAN),
+        ] {
+            let mut basis = Smoother::default();
+            let mut range = Smoother::default();
+            let twin = super::kcw_arm_generic(
+                &mut basis,
+                &mut range,
                 1,
-                1.0,
+                mult,
                 false,
-                10.0,
-                12.0,
-                8.0,
+                src,
+                span,
+                0.0,
                 true,
                 f64::NAN,
             );
-            assert_eq!(
-                historical, 80.0,
-                "kcw_arm still computes the percent-valued width"
+            assert!(
+                same_f64(twin, expected),
+                "twin {src} {span} {mult}: {twin}, not the shipped ratio {expected}"
             );
         }
     }

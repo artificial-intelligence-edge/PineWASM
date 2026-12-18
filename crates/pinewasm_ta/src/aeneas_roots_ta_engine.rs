@@ -493,15 +493,16 @@ pub fn ta_rci_arm<F: crate::state::FloatOps>(
     crate::engine::rci_arm_generic(ring, cells, scratch, x)
 }
 
-/// Root for the generic `State::WindowPair` arm
-/// (`ta.vwma`).
+/// Root for the generic `State::VwmaIndependent` arm (`ta.vwma`): the two
+/// independent windows `Engine::reset` makes from the `WindowPair` shape.
 pub fn ta_vwma_arm<F: crate::state::FloatOps>(
-    ring: &mut crate::arena::PairRing,
+    weighted: &mut crate::arena::Ring,
+    volumes: &mut crate::arena::Ring,
     cells: &mut [F],
     x: F,
     volume: F,
 ) -> F {
-    crate::engine::vwma_arm_generic(ring, cells, x, volume)
+    crate::engine::vwma_arm_generic(weighted, volumes, cells, x, volume)
 }
 
 /// Root for the generic `State::Hma` arm (`ta.hma`).
