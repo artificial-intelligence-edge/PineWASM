@@ -2653,6 +2653,12 @@ impl<'s> Parser<'s> {
     /// a loop is a semantic question (`E0223`), not a parse error.
     fn parse_break_or_continue(&mut self, is_break: bool) -> Option<Stmt> {
         let token = self.bump();
+        // `break`/`continue` parse no expression, so no block of theirs can
+        // have ended the line. A set flag here was left by an earlier
+        // expression that was not a statement's tail (a `switch` arm label
+        // that is a block-form `if`); honouring it would skip this line's
+        // end check.
+        self.last_expr_block_terminated = false;
         self.expect_end_of_stmt();
         Some(if is_break {
             Stmt::Break { span: token.span }
