@@ -1,6 +1,7 @@
 //! Operator precedence through the real parser, and five recovery and
-//! line-ending paths: a top-level line end left over after a broken
-//! `switch`, a `map<K, V` field type without its `>`, a qualified `var`
+//! line-ending paths: a `break` or `continue` after a `switch` arm label
+//! that is a block-form `if`, a `map<K, V` field type without its `>`, a
+//! qualified `var`
 //! declaration and a type-name declaration that reassign with `:=`, and a
 //! wrapped string continued after a bare carriage return.
 
@@ -88,23 +89,29 @@ fn equality_binds_looser_than_comparison() {
 }
 
 /// A `switch` arm that is a block-form `if` with no `=>` ends the `switch`.
-/// The `break` on the next line is still parsed. The block-form `if` left
-/// `last_expr_block_terminated` set when the `=>` was missing, so `break`
-/// does not consume its line end, and the top level skips it. That leftover
-/// flag looks unintended; the asserts below hold with or without it, so
-/// only the coverage of the top-level line-end arm depends on it.
+/// The `break` on the next line is still parsed and checks its own line
+/// end: the trailing `x` (bytes 32..33) is reported and skipped, as it is
+/// after a well-formed `switch`. The block that ended the `if` label must
+/// not stand in for the end of the `break` line.
 #[test]
-fn a_line_end_left_after_a_broken_switch_is_skipped_at_the_top_level() {
-    let source = "switch\n    if c\n        1\nbreak\n";
+fn a_break_after_a_broken_switch_still_checks_its_line_end() {
+    let source = "switch\n    if c\n        1\nbreak x\n";
     let result = parse(source);
     // The block of the `if` ends where `break` starts, at byte 26.
     assert_eq!(
         reported(&result.diagnostics),
-        [(
-            Some(codes::E0110),
-            "expected `=>`, found end of block",
-            (26, 26)
-        )]
+        [
+            (
+                Some(codes::E0110),
+                "expected `=>`, found end of block",
+                (26, 26)
+            ),
+            (
+                Some(codes::E0110),
+                "expected end of line, found identifier",
+                (32, 33)
+            ),
+        ]
     );
     let [Item::Stmt(Stmt::Switch(switch)), Item::Stmt(Stmt::Break { span })] =
         result.program.items.as_slice()
@@ -114,6 +121,63 @@ fn a_line_end_left_after_a_broken_switch_is_skipped_at_the_top_level() {
     assert!(switch.subject.is_none());
     assert!(switch.arms.is_empty());
     assert_eq!((span.start, span.end), (26, 31));
+}
+
+/// After the same broken `switch` inside a loop, `continue, x = 1` is two
+/// statements joined by `,`, as it is after a well-formed `switch`: the
+/// assignment is kept and the `,` is not reported.
+#[test]
+fn a_continue_after_a_broken_switch_keeps_the_statement_after_its_comma() {
+    let source = "for i = 0 to 1\n    switch\n        if c\n            1\n    continue, x = 1\n";
+    let result = parse(source);
+    let [diagnostic] = result.diagnostics.as_slice() else {
+        panic!("one diagnostic: {:?}", result.diagnostics);
+    };
+    assert_eq!(diagnostic.code.as_deref(), Some(codes::E0110));
+    assert_eq!(diagnostic.message, "expected `=>`, found end of block");
+    let [Item::Stmt(Stmt::For(for_stmt))] = result.program.items.as_slice() else {
+        panic!("one for loop: {:?}", result.program.items);
+    };
+    let [Stmt::Switch(switch), Stmt::Continue { span }, Stmt::Assign { name, .. }] =
+        for_stmt.body.as_slice()
+    else {
+        panic!(
+            "a switch, a continue and an assignment: {:?}",
+            for_stmt.body
+        );
+    };
+    assert!(switch.arms.is_empty());
+    assert_eq!((span.start, span.end), (57, 65));
+    assert_eq!((name.name.as_str(), name.span.start), ("x", 67));
+}
+
+/// An arm whose label is a block-form `if` and whose `=>` follows that block
+/// parses. A `break` that opens the arm's body still checks its own line end,
+/// so the trailing `x` (bytes 47..48) is reported and the body is only the
+/// `break`.
+#[test]
+fn a_break_in_an_arm_after_a_block_form_if_label_checks_its_line_end() {
+    let source = "switch\n    if c\n        1\n    =>\n        break x\n";
+    let result = parse(source);
+    assert_eq!(
+        reported(&result.diagnostics),
+        [(
+            Some(codes::E0110),
+            "expected end of line, found identifier",
+            (47, 48)
+        )]
+    );
+    let [Item::Stmt(Stmt::Switch(switch))] = result.program.items.as_slice() else {
+        panic!("one switch: {:?}", result.program.items);
+    };
+    let [arm] = switch.arms.as_slice() else {
+        panic!("one arm: {:?}", switch.arms);
+    };
+    assert!(matches!(arm.label, Some(Expr::If(_))));
+    let [Stmt::Break { span }] = arm.body.as_slice() else {
+        panic!("a body of one break: {:?}", arm.body);
+    };
+    assert_eq!((span.start, span.end), (41, 46));
 }
 
 /// A `map<K, V` field type that is not closed reports the missing `>` at
