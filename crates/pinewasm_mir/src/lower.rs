@@ -506,6 +506,13 @@ fn collect_risk_from_stmts(
                     };
                     definitions.insert(*symbol, definition);
                 } else {
+                    // A followed symbol can be a series: the condition of an
+                    // `if` around a followed assignment is followed whatever
+                    // its qualifier. No substitution needs its value, since
+                    // semantics rejects a series operand, a simple value
+                    // cannot read a series, and a merge under a series
+                    // condition records nothing. The map holds only simple
+                    // definitions, so this removes nothing; it states that.
                     definitions.remove(symbol);
                 }
             }
@@ -1823,6 +1830,30 @@ mod risk_symbol_tests {
         let directives = format!("{:?}", collect_hoisted_risk_directives(&hir).directives);
         assert_eq!(directives, format!("{:?}", unnarrowed(&hir)));
         assert!(!directives.contains("Ternary"), "{directives}");
+    }
+
+    /// A directive in a branch under a series condition reads a simple
+    /// local of that branch. The condition's symbol is followed because the
+    /// `if` is around a followed assignment, so the collection meets the
+    /// assignment of a followed series symbol. It records no definition for
+    /// it, and the directive still expands to the local's value.
+    #[test]
+    fn a_series_condition_around_a_followed_assignment_is_followed() {
+        let source = format!(
+            "{HEADER}rising = close > open\nif rising\n    size = seed * 2.0\n    strategy.risk.max_position_size(size)\n"
+        );
+        let hir = must_analyze(&source);
+        let rising = hir
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "rising")
+            .expect("`rising` is declared");
+        assert_eq!(rising.qualifier, pinewasm_hir::Qualifier::Series);
+        match RiskSymbols::of(&hir).expect("the program has a risk directive") {
+            RiskSymbols::All => unreachable!("`of` narrows"),
+            RiskSymbols::Only(followed) => assert!(followed[rising.id.0 as usize]),
+        }
+        assert_eq!(hoisted_value(&source, &SEED_ON), Scalar::Float(3.0));
     }
 
     /// `x` holds the value `a` had when `x` was assigned. Substituting when
