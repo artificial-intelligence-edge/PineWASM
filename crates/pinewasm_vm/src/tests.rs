@@ -9174,13 +9174,16 @@ fn varip_persists_var_rolls_back_on_rerun_bar() {
     let outcome = run(&program, &data, &options);
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
     let trace = outcome.realtime_trace.expect("trace");
-    // var counter (plot 0): rolls back to bar-start each tick, so it is 2 on
-    // every tick (bar-start snapshot had vc=1, +1 each execution).
+    // var counter (plot 0): every tick starts from bar 0's start, before its
+    // initialization, so it is 1 on every tick, the batch value. The
+    // committed history run of bar 0 is not counted a second time.
     let vc: Vec<_> = trace.iter().map(|t| floats(&t.values)[0]).collect();
-    assert_eq!(vc, vec![Some(2.0), Some(2.0), Some(2.0)]);
+    assert_eq!(vc, vec![Some(1.0), Some(1.0), Some(1.0)]);
     // varip counter (plot 1): persists, so 2, 3, 4 across the three ticks.
     let vp: Vec<_> = trace.iter().map(|t| floats(&t.values)[1]).collect();
     assert_eq!(vp, vec![Some(2.0), Some(3.0), Some(4.0)]);
+    assert_eq!(floats(&outcome.plots[0].values), vec![Some(1.0)]);
+    assert_eq!(floats(&outcome.plots[1].values), vec![Some(4.0)]);
 }
 
 /// varip must keep its session value when the *last committed bar* (bar > 0)

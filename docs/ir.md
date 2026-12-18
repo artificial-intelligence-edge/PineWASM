@@ -628,9 +628,10 @@ dedups once per bar PER CALL SITE, keyed by the `ALERT` instruction's pc
 (a distinct `alert()` call is a distinct `ALERT` opcode); `freq_all` fires every call).
 `ALERT_CONDITION` pops `message` (top), `title`, then a bool `condition`, and
 appends an event only when `condition` is true (freq `once_per_bar_close`). All
-three push nothing; the `logs`/`alerts` vectors and the per-bar alert flag are
-snapshotted/restored for realtime rollback. **Metering:** `LOG` costs `argc`
-units; `ALERT`/`ALERT_CONDITION` cost 1 unit each.
+three push nothing; the `alerts` vector and the per-bar alert flag are
+snapshotted/restored for realtime rollback, while recorded `logs` survive it.
+**Metering:** `LOG` costs `argc` units; `ALERT`/`ALERT_CONDITION` cost 1 unit
+each.
 
 The **pivot-point levels** opcode (PPL, `ta.pivot_point_levels(type, anchor)`)
 is the single `READ_PIVOT_LEVELS { system, anchor_seconds }` op.

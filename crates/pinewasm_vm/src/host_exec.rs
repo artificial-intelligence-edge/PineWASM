@@ -898,7 +898,7 @@ impl Vm {
         self.charge_extra_work(budget, direct_work.saturating_add(deleted_cell_work), pc)?;
 
         let mut roots = Vec::new();
-        let realtime_active = self.realtime_active;
+        let realtime_active = self.journals_history_aliases();
         let mut journal_additions = 0usize;
         for (slot, history) in self.user_slots.iter().enumerate() {
             if history.is_empty() {
