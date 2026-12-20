@@ -64,6 +64,9 @@ type SecurityMemoKey = (
 type SecurityExprMemoKey = (usize, i64, resample::CalendarAlignment, bool, bool, bool);
 type SecurityMemo = HashMap<SecurityMemoKey, Vec<Option<f64>>>;
 type SecurityExprMemo = HashMap<SecurityExprMemoKey, Vec<Option<f64>>>;
+/// A request timeframe in seconds, its calendar alignment, and whether it is
+/// chart-relative.
+type SecurityTimeframe = (i64, resample::CalendarAlignment, bool);
 
 /// Interpreter and native snapshots share this conversion. Values are
 /// executed engine cells, never host reevaluations of Pine expressions.
@@ -1459,6 +1462,11 @@ impl ExternalSourceLane {
 /// its own file so this module holds no macro invocation.
 #[cfg(test)]
 mod external_lane_scans;
+
+/// Test-only count of request timeframes and selectors resolved on this
+/// thread, in its own file for the same reason.
+#[cfg(test)]
+mod request_resolutions;
 
 /// States of one `Vm::external_lane_verdicts` entry.
 const LANE_UNCHECKED: u8 = 0;
@@ -3072,6 +3080,13 @@ struct Vm {
     /// context over the resampled bars with its own `ta.*` state and mapping
     /// back (see [`Vm::read_security_expr`]). Feed-only and deterministic.
     security_expr_memo: SecurityExprMemo,
+    /// The timeframe each `request.security` read resolved to, keyed by
+    /// instruction offset. Inputs and the chart's timeframe are fixed for a
+    /// run, so realtime ticks keep the entries.
+    request_timeframes: HashMap<usize, SecurityTimeframe>,
+    /// The host selector each `request.*` read resolved to, kept the same way.
+    /// `None` names no host series, so the request reads `na`.
+    request_selectors: HashMap<usize, Option<Box<str>>>,
     /// Memoized prior-completed anchor-bucket HLC for `ta.pivot_point_levels`,
     /// keyed by `anchor_seconds`. Each entry is one `(high, low, close)`
     /// per chart bar — the most recently COMPLETED anchor bucket at that bar
@@ -5830,6 +5845,8 @@ impl Vm {
             }),
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
+            request_timeframes: HashMap::new(),
+            request_selectors: HashMap::new(),
             pivot_hlc_memo: HashMap::new(),
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
@@ -7282,22 +7299,28 @@ impl Vm {
         Ok(())
     }
 
-    /// Request timeframes are run-constant: positive seconds are literals,
-    /// zero means the chart period, and `-(input_id + 1)` names a string input.
-    /// Resolve the latter on each run so host overrides affect resampling.
+    /// The timeframe of the `request.security` call at `pc`.
+    ///
+    /// Request timeframes are run-constant: zero means the chart period,
+    /// `-(input_id + 1)` names a string input, and positive seconds without an
+    /// encoded expression are a literal that needs no resolution. The others
+    /// (a week literal too, whose expression keeps its calendar unit) are
+    /// resolved when the instruction first runs, so host overrides affect
+    /// resampling and a call that never runs cannot fail, and the result is
+    /// kept for the run.
     ///
     /// The returned flag is `true` for a chart-relative request: operand 0
     /// (`""` or `timeframe.period` written in the call), or an input or input
     /// expression whose selected timeframe is exactly `""`. Such a request
     /// reads the chart's own bars, one bucket per bar, instead of grouping
     /// on the chart period's grid. A blank `" "` is not chart-relative.
-    fn resolve_security_timeframe(
-        &self,
+    fn security_timeframe(
+        &mut self,
         htf_seconds: i64,
         timeframe_expr: Option<&str>,
         calendar_months: Option<u32>,
         pc: usize,
-    ) -> Result<(i64, resample::CalendarAlignment, bool), RuntimeError> {
+    ) -> Result<SecurityTimeframe, RuntimeError> {
         if timeframe_expr.is_none() && htf_seconds > 0 {
             return Ok((
                 htf_seconds,
@@ -7308,6 +7331,24 @@ impl Vm {
                 false,
             ));
         }
+        if let Some(&resolved) = self.request_timeframes.get(&pc) {
+            return Ok(resolved);
+        }
+        let resolved = self.resolve_security_timeframe(htf_seconds, timeframe_expr, pc)?;
+        self.request_timeframes.insert(pc, resolved);
+        Ok(resolved)
+    }
+
+    /// Resolve a timeframe operand that is not a literal from the run's inputs
+    /// and chart timeframe (see [`Vm::security_timeframe`]).
+    fn resolve_security_timeframe(
+        &self,
+        htf_seconds: i64,
+        timeframe_expr: Option<&str>,
+        pc: usize,
+    ) -> Result<SecurityTimeframe, RuntimeError> {
+        #[cfg(test)]
+        request_resolutions::record();
         let selected_expression = if let Some(encoded) = timeframe_expr {
             let encoded = encoded.strip_prefix("@input_expr+").ok_or_else(|| {
                 self.fail(
@@ -7464,7 +7505,7 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<Value, RuntimeError> {
         if let Some(selector) = selector {
-            return Ok(self.read_request(selector));
+            return self.read_request(selector, pc);
         }
         let key = (
             source,
@@ -8377,13 +8418,8 @@ impl Vm {
         }
     }
 
-    /// Read the current bar's value for a scalar `request.*` interface.
-    /// Looks `selector` up in the optional host table
-    /// `MarketData::request_data`: a hit yields `Value::from_f64` of the
-    /// per-bar sample (non-finite → `na`), a miss (or a sample past the end of
-    /// a short host series) yields `na`. No second data feed is involved — the
-    /// interface makes the `request.*` language surface complete and testable
-    /// while data sourcing stays a host concern.
+    /// The value an input-driven request symbol or timeframe selects this run,
+    /// or `None` when the expression has none.
     fn request_input_symbol_value(
         &self,
         expression: &InputActiveExpr,
@@ -8478,7 +8514,38 @@ impl Vm {
         }
     }
 
-    fn read_request(&self, selector: &str) -> Value {
+    /// Read the current bar's value for a scalar `request.*` interface.
+    /// Looks the selector of the call at `pc` up in the optional host table
+    /// `MarketData::request_data`: a hit yields `Value::from_f64` of the
+    /// per-bar sample (non-finite → `na`), a miss (or a sample past the end of
+    /// a short host series) yields `na`. No second data feed is involved — the
+    /// interface makes the `request.*` language surface complete and testable
+    /// while data sourcing stays a host concern.
+    ///
+    /// The selector is resolved when the call first runs and kept for the run.
+    /// Its bytes count against the VM memory limit once.
+    fn read_request(&mut self, selector: &str, pc: usize) -> Result<Value, RuntimeError> {
+        if !self.request_selectors.contains_key(&pc) {
+            let resolved = self.resolve_request_selector(selector);
+            self.reserve_vm_bytes(resolved.as_deref().map_or(0, str::len), pc)?;
+            self.request_selectors
+                .insert(pc, resolved.map(String::into_boxed_str));
+        }
+        Ok(self
+            .request_selectors
+            .get(&pc)
+            .and_then(Option::as_deref)
+            .and_then(|selector| self.data.request_data.get(selector))
+            .and_then(|series| series.get(self.bar).copied())
+            .map_or(Value::Na, Value::from_f64))
+    }
+
+    /// Fill in the parts of a host selector that are known only at run time:
+    /// the chart's symbol, timeframe and base currency, and the strings its
+    /// inputs select. `None` when an input expression selects no string.
+    fn resolve_request_selector(&self, selector: &str) -> Option<String> {
+        #[cfg(test)]
+        request_resolutions::record();
         let chart_selector = selector
             .split_once('/')
             .and_then(|(head, rest)| {
@@ -8582,27 +8649,20 @@ impl Vm {
             let Some((prefix, tail)) = resolved.split_once("/@input_expr+") else {
                 break;
             };
-            let Some((encoded, rest)) = tail.split_once('/') else {
-                return Value::Na;
-            };
+            let (encoded, rest) = tail.split_once('/')?;
             if encoded.len() > 128 * 1024 || encoded.len() % 2 != 0 {
-                return Value::Na;
+                return None;
             }
-            let Some(bytes) = encoded
+            let bytes = encoded
                 .as_bytes()
                 .chunks_exact(2)
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-                .collect::<Option<Vec<_>>>()
-            else {
-                return Value::Na;
-            };
-            let Ok(expression) = serde_json::from_slice::<InputActiveExpr>(&bytes) else {
-                return Value::Na;
-            };
+                .collect::<Option<Vec<_>>>()?;
+            let expression = serde_json::from_slice::<InputActiveExpr>(&bytes).ok()?;
             let Some(InputValue::String(selected)) =
                 self.request_input_symbol_value(&expression, 0)
             else {
-                return Value::Na;
+                return None;
             };
             let selected = if selected.is_empty()
                 && (prefix.starts_with("security/") || prefix.starts_with("security_expression/"))
@@ -8613,11 +8673,7 @@ impl Vm {
             };
             resolved = format!("{prefix}/{selected}/{rest}");
         }
-        self.data
-            .request_data
-            .get(&resolved)
-            .and_then(|series| series.get(self.bar).copied())
-            .map_or(Value::Na, Value::from_f64)
+        Some(resolved)
     }
 
     /// Build the current bar's `array<float>` of intrabar values
@@ -14800,7 +14856,7 @@ impl Vm {
                 )?;
             }
             CsilInstr::ReadRequest { func: _, selector } => {
-                let value = self.read_request(selector);
+                let value = self.read_request(selector, pc)?;
                 self.push(value, pc)?;
             }
             CsilInstr::BuildFootprint { selector } => {
@@ -16819,6 +16875,8 @@ pub(crate) struct AotVmState {
     alert_fired_sites: HashSet<usize>,
     security_memo: SecurityMemo,
     security_expr_memo: SecurityExprMemo,
+    request_timeframes: HashMap<usize, SecurityTimeframe>,
+    request_selectors: HashMap<usize, Option<Box<str>>>,
     pivot_hlc_memo: HashMap<i64, PivotHlcSeries>,
     pivot_states: HashMap<usize, PivotPointState>,
     time_func_memo: HashMap<String, resample::BucketOpens>,
@@ -17028,6 +17086,8 @@ impl AotVmState {
             alert_fired_sites: HashSet::new(),
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
+            request_timeframes: HashMap::new(),
+            request_selectors: HashMap::new(),
             pivot_hlc_memo: HashMap::new(),
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
@@ -17245,6 +17305,8 @@ impl Vm {
             fill_recalculation_price: None,
             security_memo: std::mem::take(&mut st.security_memo),
             security_expr_memo: std::mem::take(&mut st.security_expr_memo),
+            request_timeframes: std::mem::take(&mut st.request_timeframes),
+            request_selectors: std::mem::take(&mut st.request_selectors),
             pivot_hlc_memo: std::mem::take(&mut st.pivot_hlc_memo),
             pivot_states: std::mem::take(&mut st.pivot_states),
             time_func_memo: std::mem::take(&mut st.time_func_memo),
@@ -17289,6 +17351,8 @@ impl Vm {
         st.broker = self.broker.take();
         st.security_memo = std::mem::take(&mut self.security_memo);
         st.security_expr_memo = std::mem::take(&mut self.security_expr_memo);
+        st.request_timeframes = std::mem::take(&mut self.request_timeframes);
+        st.request_selectors = std::mem::take(&mut self.request_selectors);
         st.pivot_hlc_memo = std::mem::take(&mut self.pivot_hlc_memo);
         st.pivot_states = std::mem::take(&mut self.pivot_states);
         st.time_func_memo = std::mem::take(&mut self.time_func_memo);
