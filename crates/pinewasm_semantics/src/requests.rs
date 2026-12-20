@@ -2285,6 +2285,8 @@ impl<'r> Analyzer<'r> {
         if !ok {
             return self.error_expr(span);
         }
+        self.stateful_sites
+            .insert(span, Some("stateful `ta.pivot_point_levels`".to_string()));
         HirExpr {
             kind: HirExprKind::CallPivotPointLevels {
                 args: vec![type_hir, anchor_hir, developing_hir],

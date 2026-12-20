@@ -24,15 +24,16 @@
 //! desugared statements write only their own hidden slots), so static
 //! rendering metadata is unchanged.
 //!
-//! Captures run only where the enclosing statement's pending statements run
-//! once, immediately before the expression itself. They are suppressed in a
-//! `var`/`varip` initializer (first bar only), a `while` condition and `for`
-//! bounds (tested every iteration), a `switch` arm condition (tested only
-//! when the earlier arms fail), and the arguments of calls that evaluate
-//! an argument in another context or read it as metadata (`request.*`,
-//! `input.*` and similar). Statements nested in a block (a function
-//! body, a branch) drain their own pending statements just before themselves,
-//! so captures are enabled again there.
+//! Captures run only where the pending statements run exactly as often as the
+//! expression itself, immediately before it. They are suppressed in a
+//! `var`/`varip` initializer (first bar only), `for` bounds (tested every
+//! iteration), a `switch` arm condition (tested only when the earlier arms
+//! fail), and the arguments of calls that evaluate an argument in another
+//! context or read it as metadata (`request.*`, `input.*` and similar).
+//! Statements nested in a block (a function body, a branch) drain their own
+//! pending statements just before themselves, so captures are enabled again
+//! there. So are the ones of a `while` condition, which run inside the loop
+//! before every test (see `Analyzer::analyze_while`).
 use crate::*;
 
 /// The direct arguments of one call (or the operands of one eager binary
@@ -446,7 +447,7 @@ impl<'r> Analyzer<'r> {
         **slot = self.capture_order_sensitive(inner);
     }
 
-    fn capture_into_slot(&mut self, value: HirExpr) -> HirExpr {
+    pub(crate) fn capture_into_slot(&mut self, value: HirExpr) -> HirExpr {
         if value.ty.is_error()
             || matches!(value.ty, Type::Void | Type::Plot | Type::Hline)
             || matches!(value.kind, HirExprKind::Tuple { .. })
