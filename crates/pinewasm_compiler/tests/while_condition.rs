@@ -584,6 +584,38 @@ fn per_call_site_history_also_runs_once_per_bar() {
             [3.0; BARS],
         ),
         (
+            "a persistent initializer after an and",
+            "base() =>\n    var float first = ta.sma(close, 1)\n    first\n",
+            "bar_index >= 0 and base() > 0 and i < 3",
+            [3.0; BARS],
+        ),
+        (
+            "a persistent initializer that reads the argument",
+            "base(x) =>\n    var float first = ta.sma(close + x, 1)\n    first > 0 and x < 3\n",
+            "base(i)",
+            [3.0; BARS],
+        ),
+        (
+            "a persistent initializer in a branch that the argument selects",
+            "base(x) =>\n    float r = 0.0\n    if x < 3\n        var float first = ta.sma(close, 1)\n        r := first\n    r > 0\n",
+            "base(i)",
+            [3.0; BARS],
+        ),
+        (
+            // The third bar closes below its open.
+            "a persistent variable stored and then read after an and",
+            "rose() =>\n    var bool up = false\n    if close > open\n        up := true\n    if close < open\n        up := false\n    ta.barssince(up) == 0\n",
+            "bar_index >= 0 and rose() and i < 3",
+            [3.0, 3.0, 0.0, 3.0],
+        ),
+        (
+            // Only the third bar takes the `else`, with the second bar's close.
+            "a persistent variable stored in one branch and read in the other",
+            "high_mark() =>\n    var float last = 1.0\n    float mark = 5.0\n    if close > open\n        last := close\n    else\n        mark := last\n    ta.sma(mark, 1) > 6\n",
+            "high_mark() and i < 3",
+            [0.0, 0.0, 3.0, 0.0],
+        ),
+        (
             "timeframe.change in a function, with an argument that changes",
             "fresh(x) =>\n    c = timeframe.change(\"5\")\n    n = x + 1\n    c and n < 4\n",
             "fresh(i)",
@@ -717,6 +749,30 @@ fn a_stateful_call_that_would_run_for_every_check_is_e0222() {
             "below(x) =>\n    y = x + 1\n    y < 5\nint i = 0\nwhile below(i) and ta.ema(close, 3) > 0\n    i += 1\nplot(i)",
             "stateful `ta.ema`",
             "ta.ema(close, 3)",
+        ),
+        (
+            "its source is what the check before stored, through a loop",
+            "over() =>\n    var float last = 0.0\n    float before = 0.0\n    for k = 1 to 2\n        if k == 2\n            last := close\n        if k == 1\n            before := last\n    e = ta.ema(before, 3)\n    e > 0\nint i = 0\nwhile over() and i < 3\n    i += 1\nplot(i)",
+            "stateful `ta.ema`",
+            "ta.ema(before, 3)",
+        ),
+        (
+            "its source is what the check before stored, in a branch",
+            "over() =>\n    var float last = 0.0\n    float lost = 0.0\n    before = last\n    if close < 0\n        lost := 1.0\n    else\n        last := close\n    e = ta.ema(before, 3)\n    e > lost\nint i = 0\nwhile over() and i < 3\n    i += 1\nplot(i)",
+            "stateful `ta.ema`",
+            "ta.ema(before, 3)",
+        ),
+        (
+            "its source depends on what the check before stored",
+            "over() =>\n    var bool was_up = false\n    float src = open\n    if was_up\n        src := close\n    was_up := close > open\n    e = ta.ema(src, 3)\n    e > 0\nint i = 0\nwhile over() and i < 3\n    i += 1\nplot(i)",
+            "stateful `ta.ema`",
+            "ta.ema(src, 3)",
+        ),
+        (
+            "an effect beside it must run for every check",
+            "seen = array.new_float()\nover() =>\n    array.push(seen, close)\n    e = ta.sma(close, 2)\n    e > 0\nint i = 0\nwhile bar_index >= 0 and over() and i < 3\n    i += 1\nplot(i)",
+            "stateful `ta.sma`",
+            "ta.sma(close, 2)",
         ),
         (
             "only some checks reach it after an or",

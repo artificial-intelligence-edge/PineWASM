@@ -1301,8 +1301,10 @@ the loop, and every check uses that value
 ([`a_stateful_call_the_loop_cannot_change_runs_once_per_bar`](../crates/pinewasm_compiler/tests/while_condition.rs)).
 It is `E0222` when its arguments can change during the loop. After `and` or `or`,
 in an arm of `?:`, in a branch, or as the end of a `for`, it is also `E0222` when
-anything else that this expression, branch or `for` reads can change
+anything else that this expression, branch or `for` reads can change, or when it
+has an effect such as `array.push`, which every check repeats
 ([`a_stateful_call_that_would_run_for_every_check_is_e0222`](../crates/pinewasm_compiler/tests/while_condition.rs)).
+A call in the initializer of a `var` runs only once in all, so it is accepted.
 An argument read from an array, matrix, map or object, or from a trade of the
 strategy, counts as one that can change. The value that a variable had on an
 earlier bar, such as `x[1]`, cannot

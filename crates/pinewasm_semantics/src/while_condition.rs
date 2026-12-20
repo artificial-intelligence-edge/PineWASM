@@ -86,9 +86,7 @@ impl Analyzer<'_> {
     fn capture_stateful_in(&mut self, mut statement: HirStmt) {
         match &mut statement {
             // This runs only once, and so must what it evaluates.
-            HirStmt::Assign {
-                symbol, init: true, ..
-            } if self.symbols[symbol.0 as usize].persistent => {}
+            statement if self.initializes_persistent(statement) => {}
             // `[m, s, h] = ta.macd(...)` yields several values at once.
             HirStmt::Destructure {
                 targets,
@@ -188,20 +186,25 @@ impl Analyzer<'_> {
     fn settled_statements(&self, statements: &mut [HirStmt], body: &[HirStmt]) -> Vec<bool> {
         let mut changing = loop_written_symbols(body);
         let mut writes = vec![HashSet::new(); statements.len()];
-        // The variables that a statement reads before the last store to them.
+        // The variables that a statement reads and a later one stores.
         let mut early_reads = writes.clone();
-        let mut stored_from_here: HashSet<SymbolId> = HashSet::new();
+        let mut later = HashSet::new();
+        let mut read_before_stored = HashSet::new();
         for (index, statement) in statements.iter_mut().enumerate().rev() {
             writes[index] = loop_written_symbols(std::slice::from_ref(statement));
-            stored_from_here.extend(&writes[index]);
             early_reads[index] = read_symbols(statement);
-            early_reads[index].retain(|symbol| stored_from_here.contains(symbol));
-            // A persistent variable still holds what the test before this one
-            // stored, for example in `count += 1`.
-            changing.extend(early_reads[index].iter().filter(|symbol| {
-                self.symbols[symbol.0 as usize].persistent && !self.holds_last_bucket(**symbol)
-            }));
+            early_reads[index].retain(|symbol| later.contains(symbol));
+            collect_early_reads(
+                std::slice::from_mut(statement),
+                &mut later,
+                &mut read_before_stored,
+            );
         }
+        // Such a read of a persistent variable gets what the test before this
+        // one stored, for example in `count += 1`.
+        changing.extend(read_before_stored.into_iter().filter(|symbol| {
+            self.symbols[symbol.0 as usize].persistent && !self.holds_last_bucket(*symbol)
+        }));
         // A statement mostly depends on the ones before it, so few passes are
         // needed even for a long function.
         let mut settled = vec![true; statements.len()];
@@ -235,7 +238,15 @@ impl Analyzer<'_> {
         symbol.persistent && symbol.name.starts_with("%tfc")
     }
 
-    /// Where the stateful constructs in `statements`, and then in `cond`, are.
+    /// Whether `statement` initializes a persistent variable, which it does
+    /// only the first time that it runs.
+    fn initializes_persistent(&self, statement: &HirStmt) -> bool {
+        matches!(statement, HirStmt::Assign { symbol, init: true, .. }
+            if self.symbols[symbol.0 as usize].persistent)
+    }
+
+    /// Where the stateful constructs that run each time `statements`, and then
+    /// `cond`, run are.
     fn stateful_spans(&self, statements: &mut [HirStmt], cond: &mut HirExpr) -> Vec<Span> {
         let mut spans = Vec::new();
         let mut collect = |expr: &mut HirExpr| {
@@ -247,7 +258,8 @@ impl Analyzer<'_> {
                 }
             });
         };
-        nested_exprs_mut(statements, &mut collect);
+        let runs_once = |statement: &HirStmt| self.initializes_persistent(statement);
+        nested_exprs_mut(statements, &runs_once, &mut collect);
         collect(cond);
         spans
     }
@@ -282,45 +294,92 @@ fn read_symbol(kind: &HirExprKind) -> Option<SymbolId> {
 /// The variables that `statement` reads, also in the statements nested in it.
 fn read_symbols(statement: &mut HirStmt) -> HashSet<SymbolId> {
     let mut reads = HashSet::new();
-    nested_exprs_mut(std::slice::from_mut(statement), &mut |expr| {
+    nested_exprs_mut(std::slice::from_mut(statement), &|_| false, &mut |expr| {
         visit_expr(expr, &mut |expr| reads.extend(read_symbol(&expr.kind)));
     });
     reads
 }
 
-/// Call `visitor` on every expression of `statements` and of the statements
-/// nested in them.
-fn nested_exprs_mut(statements: &mut [HirStmt], visitor: &mut dyn FnMut(&mut HirExpr)) {
-    for statement in statements {
+/// Add to `early` the variables that `statements` read before a later store.
+/// `later` holds the variables stored after `statements`; the ones that
+/// `statements` store are added to it.
+fn collect_early_reads(
+    statements: &mut [HirStmt],
+    later: &mut HashSet<SymbolId>,
+    early: &mut HashSet<SymbolId>,
+) {
+    for statement in statements.iter_mut().rev() {
         match statement {
+            HirStmt::Assign { symbol, .. } => {
+                later.insert(*symbol);
+            }
             HirStmt::If {
-                cond,
                 then_branch,
                 else_branch,
                 ..
             } => {
-                visitor(cond);
-                nested_exprs_mut(then_branch, visitor);
-                nested_exprs_mut(else_branch, visitor);
+                let mut later_in_else = later.clone();
+                collect_early_reads(then_branch, later, early);
+                collect_early_reads(else_branch, &mut later_in_else, early);
+                later.extend(later_in_else);
             }
-            HirStmt::For {
-                start,
-                end,
-                step,
-                body,
+            HirStmt::For { body, .. } | HirStmt::While { body, .. } => {
+                // The next iteration comes after every statement of the body.
+                later.extend(loop_written_symbols(body));
+                collect_early_reads(body, later, early);
+            }
+            _ => {}
+        }
+        own_exprs_mut(statement, &mut |expr| {
+            visit_expr(expr, &mut |expr| {
+                early.extend(read_symbol(&expr.kind).filter(|symbol| later.contains(symbol)));
+            });
+        });
+    }
+}
+
+/// Call `visitor` on every expression of `statements` and of the statements
+/// nested in them, except the statements that `skip` selects.
+fn nested_exprs_mut(
+    statements: &mut [HirStmt],
+    skip: &dyn Fn(&HirStmt) -> bool,
+    visitor: &mut dyn FnMut(&mut HirExpr),
+) {
+    for statement in statements {
+        if skip(statement) {
+            continue;
+        }
+        own_exprs_mut(statement, visitor);
+        match statement {
+            HirStmt::If {
+                then_branch,
+                else_branch,
                 ..
             } => {
-                visitor(start);
-                visitor(end);
-                visitor(step);
-                nested_exprs_mut(body, visitor);
+                nested_exprs_mut(then_branch, skip, visitor);
+                nested_exprs_mut(else_branch, skip, visitor);
             }
-            HirStmt::While { cond, body, .. } => {
-                visitor(cond);
-                nested_exprs_mut(body, visitor);
+            HirStmt::For { body, .. } | HirStmt::While { body, .. } => {
+                nested_exprs_mut(body, skip, visitor);
             }
-            other => statement_exprs_mut(other, visitor),
+            _ => {}
         }
+    }
+}
+
+/// Call `visitor` on every expression of `statement` itself, not on the ones
+/// of the statements nested in it.
+fn own_exprs_mut(statement: &mut HirStmt, visitor: &mut dyn FnMut(&mut HirExpr)) {
+    match statement {
+        HirStmt::If { cond, .. } | HirStmt::While { cond, .. } => visitor(cond),
+        HirStmt::For {
+            start, end, step, ..
+        } => {
+            visitor(start);
+            visitor(end);
+            visitor(step);
+        }
+        other => statement_exprs_mut(other, visitor),
     }
 }
 
