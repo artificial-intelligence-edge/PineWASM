@@ -64,6 +64,34 @@ type SecurityMemoKey = (
 type SecurityExprMemoKey = (usize, i64, resample::CalendarAlignment, bool, bool, bool);
 type SecurityMemo = HashMap<SecurityMemoKey, Vec<Option<f64>>>;
 type SecurityExprMemo = HashMap<SecurityExprMemoKey, Vec<Option<f64>>>;
+
+/// Bytes of `bytes_reserved` that belong to the `request.security` memos, and
+/// how many of them the memos built since the last drop use.
+#[derive(Clone, Copy, Debug, Default)]
+struct RequestMemoReservation {
+    reserved: usize,
+    used: usize,
+}
+
+/// A history bar whose ticks are being replayed, with its supplied prices.
+#[derive(Clone, Copy, Debug)]
+struct ReplayedBar {
+    bar: usize,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+}
+
+impl ReplayedBar {
+    /// Exchange these prices with the ones `data` holds for the bar.
+    fn swap_into(&mut self, data: &mut MarketData) {
+        std::mem::swap(&mut self.high, &mut data.high[self.bar]);
+        std::mem::swap(&mut self.low, &mut data.low[self.bar]);
+        std::mem::swap(&mut self.close, &mut data.close[self.bar]);
+        std::mem::swap(&mut self.volume, &mut data.volume[self.bar]);
+    }
+}
 /// A request timeframe in seconds, its calendar alignment, and whether it is
 /// chart-relative.
 type SecurityTimeframe = (i64, resample::CalendarAlignment, bool);
@@ -3125,6 +3153,12 @@ struct Vm {
     /// context over the resampled bars with its own `ta.*` state and mapping
     /// back (see [`Vm::read_security_expr`]). Feed-only and deterministic.
     security_expr_memo: SecurityExprMemo,
+    /// Memory reserved for the two `request.security` memos above.
+    request_memo: RequestMemoReservation,
+    /// The supplied prices of the history bar whose ticks are being replayed,
+    /// while the feed holds the ones reached so far (see
+    /// [`Vm::with_complete_feed`]).
+    replayed_history_bar: Option<ReplayedBar>,
     /// The timeframe each `request.security` read resolved to, keyed by
     /// instruction offset. Inputs and the chart's timeframe are fixed for a
     /// run, so realtime ticks keep the entries.
@@ -3162,8 +3196,9 @@ struct Vm {
     string_bytes_allocated: usize,
     /// Predictable preallocation plus cumulative dynamic VM-owned table/event
     /// reservations. Like the string counter this never decreases. The
-    /// distance index reuses a peak reservation across rebuilds; its charged
-    /// work bounds allocation churn while this reservation bounds its peak.
+    /// distance index and the `request.security` memos reuse a peak
+    /// reservation across rebuilds; their charged work bounds allocation churn
+    /// while this reservation bounds their peak.
     bytes_reserved: usize,
     /// Per-call tick and trace payload admitted by an incremental advance.
     /// This participates in peak checks but is cleared after the call because
@@ -5912,6 +5947,8 @@ impl Vm {
             }),
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
+            request_memo: RequestMemoReservation::default(),
+            replayed_history_bar: None,
             request_timeframes: HashMap::new(),
             request_selectors: HashMap::new(),
             pivot_hlc_memo: HashMap::new(),
@@ -6689,6 +6726,59 @@ impl Vm {
                 )
             })?;
         self.reserve_vm_bytes(bytes, pc)
+    }
+
+    /// Reserve one `request.security` memo. A live tick drops these memos and
+    /// the next read builds them again. The new ones take over what the dropped
+    /// ones had reserved, so only growth past it is charged, as for the
+    /// distance index; the work charged for each build bounds the churn.
+    fn reserve_request_memo(
+        &mut self,
+        per_bar_bytes: usize,
+        fixed_bytes: usize,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let used = vm_resample_reservation::project(self.bars, per_bar_bytes, fixed_bytes)
+            .and_then(|bytes| self.request_memo.used.checked_add(bytes))
+            .ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::VmMemoryLimitExceeded,
+                    format!(
+                        "resample cache size overflowed; VM memory limit is {} bytes",
+                        self.options.max_vm_bytes_per_run
+                    ),
+                    pc,
+                )
+            })?;
+        if used > self.request_memo.reserved {
+            self.reserve_vm_bytes(used - self.request_memo.reserved, pc)?;
+            self.request_memo.reserved = used;
+        }
+        self.request_memo.used = used;
+        Ok(())
+    }
+
+    /// Drop every `request.security` memo, because the feed they were built
+    /// from has changed. Their memory stays reserved for the next ones.
+    fn drop_request_memos(&mut self) {
+        self.security_memo.clear();
+        self.security_expr_memo.clear();
+        self.request_memo.used = 0;
+    }
+
+    /// Run `build` on the feed as it was supplied. A strategy replays the ticks
+    /// of each history bar and writes the prices reached so far into the feed,
+    /// and a memo built at one of them is read for the rest of the run. Like a
+    /// memo that an earlier bar built, it shows the bar's final prices from the
+    /// bar's first tick.
+    fn with_complete_feed<R>(&mut self, build: impl FnOnce(&MarketData) -> R) -> R {
+        let Some(mut complete) = self.replayed_history_bar else {
+            return build(&self.data);
+        };
+        complete.swap_into(&mut self.data);
+        let built = build(&self.data);
+        complete.swap_into(&mut self.data);
+        built
     }
 
     #[inline(always)]
@@ -7633,20 +7723,22 @@ impl Vm {
                 (self.data.request_time_close.len() as u64).saturating_mul(32),
                 pc,
             )?;
-            self.reserve_resample_cache(
+            self.reserve_request_memo(
                 RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR,
                 RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
                 pc,
             )?;
-            let series = Self::compute_security_series(
-                &self.data,
-                source,
-                htf_seconds,
-                calendar,
-                chart_relative,
-                gaps_on,
-                lookahead_on,
-            );
+            let series = self.with_complete_feed(|data| {
+                Self::compute_security_series(
+                    data,
+                    source,
+                    htf_seconds,
+                    calendar,
+                    chart_relative,
+                    gaps_on,
+                    lookahead_on,
+                )
+            });
             self.security_memo.insert(key, series);
         }
         // `self.bar` always indexes a real chart bar; a shorter memo (empty
@@ -7737,17 +7829,20 @@ impl Vm {
                         pc,
                     )
                 })?;
-            self.reserve_resample_cache(per_bar_bytes, history_headers, pc)?;
-            let series = Self::compute_security_expr_series(
-                &self.data,
-                &resolved,
-                htf_seconds,
-                calendar,
-                chart_relative,
-                gaps_on,
-                lookahead_on,
-                self.realtime_active.then_some(self.bar),
-            );
+            self.reserve_request_memo(per_bar_bytes, history_headers, pc)?;
+            let realtime_bar = self.realtime_active.then_some(self.bar);
+            let series = self.with_complete_feed(|data| {
+                Self::compute_security_expr_series(
+                    data,
+                    &resolved,
+                    htf_seconds,
+                    calendar,
+                    chart_relative,
+                    gaps_on,
+                    lookahead_on,
+                    realtime_bar,
+                )
+            });
             self.security_expr_memo.insert(key, series);
         }
         Ok(self
@@ -16124,6 +16219,13 @@ impl Vm {
         let mut running_high = open;
         let mut running_low = open;
         let mut previous_price = open;
+        self.replayed_history_bar = Some(ReplayedBar {
+            bar,
+            high,
+            low,
+            close,
+            volume,
+        });
 
         for (tick_index, price) in path.into_iter().enumerate() {
             if tick_index > 0 {
@@ -16276,6 +16378,7 @@ impl Vm {
         self.data.low[bar] = low;
         self.data.close[bar] = close;
         self.data.volume[bar] = volume;
+        self.replayed_history_bar = None;
         if let Some(broker) = self.broker.as_mut() {
             broker.record_equity(bar, close);
         }
@@ -16474,8 +16577,7 @@ impl Vm {
                 // or too short. Clear them so the next read recomputes over the
                 // current data (including the appended/updated bar); otherwise an
                 // appended bar reads `na` and a re-run reads the pre-tick value.
-                self.security_memo.clear();
-                self.security_expr_memo.clear();
+                self.drop_request_memos();
 
                 // Set the driver/barstate context and execute once.
                 self.bar = bar;
@@ -17048,6 +17150,7 @@ pub(crate) struct AotVmState {
     alert_fired_sites: HashSet<usize>,
     security_memo: SecurityMemo,
     security_expr_memo: SecurityExprMemo,
+    request_memo: RequestMemoReservation,
     request_timeframes: HashMap<usize, SecurityTimeframe>,
     request_selectors: HashMap<usize, Option<Box<str>>>,
     pivot_hlc_memo: HashMap<i64, PivotHlcSeries>,
@@ -17263,6 +17366,7 @@ impl AotVmState {
             alert_fired_sites: HashSet::new(),
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
+            request_memo: RequestMemoReservation::default(),
             request_timeframes: HashMap::new(),
             request_selectors: HashMap::new(),
             pivot_hlc_memo: HashMap::new(),
@@ -17485,6 +17589,8 @@ impl Vm {
             fill_recalculation_price: None,
             security_memo: std::mem::take(&mut st.security_memo),
             security_expr_memo: std::mem::take(&mut st.security_expr_memo),
+            request_memo: st.request_memo,
+            replayed_history_bar: None,
             request_timeframes: std::mem::take(&mut st.request_timeframes),
             request_selectors: std::mem::take(&mut st.request_selectors),
             pivot_hlc_memo: std::mem::take(&mut st.pivot_hlc_memo),
@@ -17533,6 +17639,7 @@ impl Vm {
         st.broker = self.broker.take();
         st.security_memo = std::mem::take(&mut self.security_memo);
         st.security_expr_memo = std::mem::take(&mut self.security_expr_memo);
+        st.request_memo = self.request_memo;
         st.request_timeframes = std::mem::take(&mut self.request_timeframes);
         st.request_selectors = std::mem::take(&mut self.request_selectors);
         st.pivot_hlc_memo = std::mem::take(&mut self.pivot_hlc_memo);
