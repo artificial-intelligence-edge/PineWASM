@@ -1,7 +1,7 @@
 //! Operator precedence through the real parser, and five recovery and
-//! line-ending paths: a `break` or `continue` after a `switch` arm label
-//! that is a block-form `if`, a `map<K, V` field type without its `>`, a
-//! qualified `var`
+//! line-ending paths: a `break` or `continue` after or in a `switch` arm
+//! whose label is a block-form `if`, a `map<K, V` field type without its
+//! `>`, a qualified `var`
 //! declaration and a type-name declaration that reassign with `:=`, and a
 //! wrapped string continued after a bare carriage return.
 
@@ -88,23 +88,26 @@ fn equality_binds_looser_than_comparison() {
     assert_eq!(parsed("a == b == c"), "((a == b) == c)");
 }
 
-/// A `switch` arm that is a block-form `if` with no `=>` ends the `switch`.
-/// The `break` on the next line is still parsed and checks its own line
-/// end: the trailing `x` (bytes 32..33) is reported and skipped, as it is
-/// after a well-formed `switch`. The block that ended the `if` label must
-/// not stand in for the end of the `break` line.
+/// A `switch` arm label that is a block-form `if` with no `=>` after it is
+/// reported once, at the label (bytes 11..25); the arm is kept with an
+/// empty body, and its block ends the `switch`. The `break` on the next
+/// line is still parsed and checks its own line end: the trailing `x`
+/// (bytes 32..33) is reported and skipped, as it is after a well-formed
+/// `switch`. Reporting the label uses up the mark that its block ended the
+/// line, so nothing is left for the `break` to clear here; a `break` that
+/// does find that mark left, right after a label with its `=>`, is checked
+/// by `a_break_in_an_arm_after_a_block_form_if_label_checks_its_line_end`.
 #[test]
 fn a_break_after_a_broken_switch_still_checks_its_line_end() {
     let source = "switch\n    if c\n        1\nbreak x\n";
     let result = parse(source);
-    // The block of the `if` ends where `break` starts, at byte 26.
     assert_eq!(
         reported(&result.diagnostics),
         [
             (
                 Some(codes::E0110),
-                "expected `=>`, found end of block",
-                (26, 26)
+                "a `switch` arm label cannot end in a block-form `if`, `switch` or loop",
+                (11, 25)
             ),
             (
                 Some(codes::E0110),
@@ -119,36 +122,39 @@ fn a_break_after_a_broken_switch_still_checks_its_line_end() {
         panic!("a switch and a break: {:?}", result.program.items);
     };
     assert!(switch.subject.is_none());
-    assert!(switch.arms.is_empty());
+    let [arm] = switch.arms.as_slice() else {
+        panic!("one arm: {:?}", switch.arms);
+    };
+    assert!(matches!(arm.label, Some(Expr::If(_))));
+    assert!(arm.body.is_empty());
+    assert_eq!((arm.span.start, arm.span.end), (11, 25));
     assert_eq!((span.start, span.end), (26, 31));
 }
 
-/// After the same broken `switch` inside a loop, `continue, x = 1` is two
-/// statements joined by `,`, as it is after a well-formed `switch`: the
+/// Inside a loop, an arm whose label is a block-form `if` and whose `=>`
+/// follows that block opens its body with `continue, x = 1`. That is two
+/// statements joined by `,`, as it is after any other label: the
 /// assignment is kept and the `,` is not reported.
 #[test]
-fn a_continue_after_a_broken_switch_keeps_the_statement_after_its_comma() {
-    let source = "for i = 0 to 1\n    switch\n        if c\n            1\n    continue, x = 1\n";
+fn a_continue_after_a_block_form_if_label_keeps_the_statement_after_its_comma() {
+    let source = "for i = 0 to 1\n    switch\n        if c\n            1\n        =>\n            continue, x = 1\n";
     let result = parse(source);
-    let [diagnostic] = result.diagnostics.as_slice() else {
-        panic!("one diagnostic: {:?}", result.diagnostics);
-    };
-    assert_eq!(diagnostic.code.as_deref(), Some(codes::E0110));
-    assert_eq!(diagnostic.message, "expected `=>`, found end of block");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let [Item::Stmt(Stmt::For(for_stmt))] = result.program.items.as_slice() else {
         panic!("one for loop: {:?}", result.program.items);
     };
-    let [Stmt::Switch(switch), Stmt::Continue { span }, Stmt::Assign { name, .. }] =
-        for_stmt.body.as_slice()
-    else {
-        panic!(
-            "a switch, a continue and an assignment: {:?}",
-            for_stmt.body
-        );
+    let [Stmt::Switch(switch)] = for_stmt.body.as_slice() else {
+        panic!("one switch: {:?}", for_stmt.body);
     };
-    assert!(switch.arms.is_empty());
-    assert_eq!((span.start, span.end), (57, 65));
-    assert_eq!((name.name.as_str(), name.span.start), ("x", 67));
+    let [arm] = switch.arms.as_slice() else {
+        panic!("one arm: {:?}", switch.arms);
+    };
+    assert!(matches!(arm.label, Some(Expr::If(_))));
+    let [Stmt::Continue { span }, Stmt::Assign { name, .. }] = arm.body.as_slice() else {
+        panic!("a continue and an assignment: {:?}", arm.body);
+    };
+    assert_eq!((span.start, span.end), (76, 84));
+    assert_eq!((name.name.as_str(), name.span.start), ("x", 86));
 }
 
 /// An arm whose label is a block-form `if` and whose `=>` follows that block

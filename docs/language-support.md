@@ -469,15 +469,75 @@ Notes on the grammar:
   as statements and, when consumed as a value, as expressions (`x = if cond
   ... else ...`, `y = switch subject ... => ...`). The two share syntax; the
   parser decides by position (an `if`/`switch` in expression position is an
-  expression). A block-form value `if`/`switch` at the tail of a statement is
-  terminated by its closing `DEDENT`, so no trailing `NEWLINE` is required
-  after it. See [the `if`/`switch` conditional
+  expression). A block-form value `if`/`switch` (or a loop used as a value)
+  at the tail of a statement or of a type field default is terminated by
+  its closing `DEDENT`, so no trailing `NEWLINE` is required after it, and
+  the next statement or field parses normally (a block-form field default is
+  then the one `E0236`). When such a value is a history offset or the last
+  element of a tuple, the closing `]` follows the block and ends the
+  expression. The construct around it may take the token it needs next (a `:`, another `]`,
+  a `to`, an arm's `=>`), but anything else after that `]` on its line, such
+  as `+ 1` or `, y = 2`, is one parse error (`E0110`): assign the value to a
+  variable first. A block construct's header (an `if`/`while`/`once` condition, a
+  `switch` subject, a `for` bound or step, a `for ... in` collection) cannot
+  end in such a block, because no body could follow it: that is one parse
+  error (`E0110`) at the header expression. The construct is kept with an
+  empty body, also when it is the value of an assignment (`x = for i =
+  ...`), and the next statement still parses. An `else` (or `else if`)
+  line after such an `if` condition is that `if`'s else-branch, and is not
+  reported again. A `for` header goes on instead when the line after a
+  block-form bound starts with `to` or `by` (no line can start with those):
+  that is the end bound or the step, and the indented block after that line
+  is the loop's body. A cut-off header that is itself
+  a conditional's branch, a history offset, a tuple element, an arm label,
+  an enum member title or part of another header is reported once, as a
+  header. See [the `if`/`switch` conditional
   forms](#if-and-switch-as-expressions) under Semantics for value rules.
+- **What may follow such a block.** Where a token has to come after the
+  expression (the `:` of a ternary after its then-branch, the `]` of a
+  history offset or a tuple), that token may start the line after the
+  block (`x = c ? if d` ... block ... `: 3`). After the `:` the expression
+  continues as written; after the `]` it ends. When the next line starts with anything else, the block has
+  ended the statement: that is one parse error (`E0110`), "expected `:`"
+  or "expected `]`" after the block, at the block-form expression, and the
+  next line still parses as the next statement. A conditional or a history
+  offset inside another is reported once, not once per level. Any other
+  line after the block is a line of its own, even one that starts with an
+  operator: `* 2`, `? 1 : 2`, `.abs()` and `, y = 2` are each a parse error
+  on that line, and `+ 1` or `-1` there is an expression statement of its
+  own. No line starts with `else`, `to`, `by`, `:`, `,`, `)` or `]`, so a
+  line that does, directly after a broken one and its block, is skipped as
+  the rest of it, without an error of its own. Inside parentheses a line
+  break does not end the line, so a
+  block-form `if`, `switch` or loop cannot start there (`f(if c` ...); that
+  is one parse error at the first token where the header had to end the
+  line, with a note saying why, and the next statement still parses. An
+  `if` whose header is broken (trailing text after the condition, or a
+  condition that does not parse), as a statement or as a value, is skipped
+  with its blocks and its `else if` and `else` lines, so those are not
+  reported again; so is a broken `else` header with any `else` lines after
+  it.
+- **A header with no block.** When the line after a block header (an
+  `if`, `else`, `switch`, loop, function, `enum` or `type` line, or a
+  `switch` arm's `=>`) is not indented, that is one parse error (`E0110`),
+  "expected indented block", at the start of that line. The line is not part
+  of the construct, so it is parsed as the next statement, member or arm
+  instead of being skipped. A line that cannot start with its first token (an
+  `else` or a `)`, say) is skipped with its block, and that token is not
+  reported a second time. `once` is a keyword only when an indented block
+  follows its line; without one, the line is read as an ordinary statement.
 - **`switch`.** A `switch` has an optional subject on its opening line; each
   arm is `label => body` (or `=> body` for the lone `default`). The body is a
   single inline statement (`=> expr`, `=> x := 1`) or an indented block. A
   `switch` arm's `=>` is the `FatArrow` token; a missing `=>` is a parse
-  error (`E0110`), and later arms/statements still parse.
+  error (`E0110`), and later arms/statements still parse. An arm label that
+  ends in a block-form `if`, `switch` or loop has used up its line end, so
+  unless `=>` comes right after that block, it is one parse error
+  (`E0110`) at the label. The arm is kept with an empty body, and the next
+  arm still parses. A `=>` at the start of the line after such a label's
+  block opens that label's body. This is a kept ambiguity: a default arm
+  (`=> ...`) written directly after a label that lost its `=>` is read as
+  that label's body, not as the default arm, and no error is reported.
 - **`once`.** `once` followed by an optional Boolean condition and an
   indented block is an effect statement. Outside that header it remains an
   ordinary identifier (`once = 1`); it is not globally reserved. A Once block
@@ -1508,7 +1568,13 @@ enum Signal
 Each member is referenced by dot notation, `Signal.buy`, and is a value of the
 distinct type `Signal`. An optional `= "title"` string supplies the member's
 display title (for an `input.enum` dropdown); when omitted, the title
-defaults to the member name (`neutral`'s title is `"neutral"`).
+defaults to the member name (`neutral`'s title is `"neutral"`). A title
+that is not a string literal (`a = 3`, or a block-form `if`, `switch` or
+loop) is one parse error (`E0110`) at that value; the whole value is
+skipped, block lines included, the member is kept without a title, and the
+members after it still parse. A title that goes on after its string
+(`a = "x" + "y"`) is reported at what follows the string. An `=` with no title after it (`a =`) is the
+same error, at the line end, and the member is kept too.
 
 Semantics:
 
@@ -1580,7 +1646,8 @@ a `matrix<T>` field has no test, so no claim is made for it (see
   its declared default, or `na` when it has none (`false` for a `bool` field,
   which is never `na`). A declared default is a literal (a sign before a
   number included), `na`, a built-in variable or constant, or an enum member;
-  a function call or other expression is `E0236`. `Name.copy(obj)`, or `obj.copy()`, is a
+  a function call or other expression, including a block-form `if`,
+  `switch` or loop, is `E0236`. `Name.copy(obj)`, or `obj.copy()`, is a
   **shallow copy**: a NEW handle whose field values are copied from `obj`
   (independent of the original).
 - **Field access.** `obj.field` reads a field; `obj.field := value` writes one.
