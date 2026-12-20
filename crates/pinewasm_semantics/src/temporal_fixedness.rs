@@ -1016,7 +1016,7 @@ impl Facts {
     }
 }
 
-fn loop_written_symbols(body: &[HirStmt]) -> HashSet<SymbolId> {
+pub(super) fn loop_written_symbols(body: &[HirStmt]) -> HashSet<SymbolId> {
     let mut writes = HashSet::new();
     collect_loop_writes(body, &mut writes);
     writes
@@ -1280,12 +1280,12 @@ fn requalify(expr: &mut HirExpr, promoted: &Roots) -> bool {
     affected
 }
 
-fn visit_expr(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
+pub(super) fn visit_expr(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
     visitor(expr);
     expr_children(expr, &mut |child| visit_expr(child, visitor));
 }
 
-fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
+pub(super) fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
     match &expr.kind {
         HirExprKind::Unary { operand, .. }
         | HirExprKind::IntToFloat(operand)
@@ -1416,7 +1416,7 @@ fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
     }
 }
 
-fn expr_children_mut(expr: &mut HirExpr, visitor: &mut dyn FnMut(&mut HirExpr)) {
+pub(super) fn expr_children_mut(expr: &mut HirExpr, visitor: &mut dyn FnMut(&mut HirExpr)) {
     match &mut expr.kind {
         HirExprKind::Unary { operand, .. }
         | HirExprKind::IntToFloat(operand)
@@ -1547,7 +1547,7 @@ fn expr_children_mut(expr: &mut HirExpr, visitor: &mut dyn FnMut(&mut HirExpr)) 
     }
 }
 
-fn statement_exprs_mut(statement: &mut HirStmt, visitor: &mut dyn FnMut(&mut HirExpr)) {
+pub(super) fn statement_exprs_mut(statement: &mut HirStmt, visitor: &mut dyn FnMut(&mut HirExpr)) {
     match statement {
         HirStmt::Assign { value, .. }
         | HirStmt::Destructure { value, .. }
