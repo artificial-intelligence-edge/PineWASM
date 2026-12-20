@@ -7376,6 +7376,275 @@ fn input_override_changes_result() {
     );
 }
 
+/// Run-constant inputs resolve once per run into a table. Source inputs, by
+/// declaration or by a cross-script override, still resolve on each read, and
+/// an id out of range still reports the same error.
+#[test]
+fn run_constant_inputs_resolve_once_and_source_inputs_resolve_per_bar() {
+    use pinewasm_hir::{BuiltinSeries, ExternalSourceRef, InputValue};
+
+    let program = compile(
+        "indicator(\"I\")\n\
+n = input.int(2)\n\
+f = input.float(1.5)\n\
+s = input.string(\"ab\")\n\
+src = input.source(close)\n\
+lane = input.source(close)\n\
+c = input.color(color.red)\n\
+plot(close + n + f)\n\
+plot(str.length(s))\n\
+plot(src)\n\
+plot(lane)\n",
+    );
+    let mut data = data_from_close(&[10.0, 20.0, 30.0]);
+    data.high = vec![15.0, 25.0, 35.0];
+    let mut options = RunOptions::default();
+    options.inputs.insert(0, InputValue::Int(100));
+    // A wrong-kind override falls back to the declared default.
+    options.inputs.insert(1, InputValue::Bool(true));
+    options.inputs.insert(2, InputValue::String("hello".into()));
+    options
+        .inputs
+        .insert(3, InputValue::Source(BuiltinSeries::High));
+    let source = ExternalSourceRef {
+        script_id: "side".to_string(),
+        plot_slot: 0,
+        plot_label: "signal".to_string(),
+    };
+    options
+        .inputs
+        .insert(4, InputValue::ExternalSource(source.clone()));
+    options.external_sources.insert(
+        4,
+        ExternalSourceLane {
+            source,
+            values: vec![Some(7.0), None, Some(9.0)],
+        },
+    );
+
+    let mut vm = crate::Vm::new(&program, &data, &options).unwrap();
+    assert!(vm.run_inputs.get().is_none(), "built lazily");
+    let inputs = program.inputs.len() as u32;
+    assert_eq!(inputs, 6);
+    for bar in 0..3 {
+        vm.bar = bar;
+        for input in 0..=inputs {
+            let cached = vm.resolve_input(input, 7);
+            let direct = vm.resolve_input_uncached(input, 7);
+            assert_eq!(
+                format!("{cached:?}"),
+                format!("{direct:?}"),
+                "bar={bar} input={input}"
+            );
+        }
+    }
+    let table = vm.run_inputs.get().expect("built at the first read");
+    assert_eq!(table.len(), 6);
+    assert!(matches!(table[0], Some(Value::Int(100))));
+    assert!(matches!(table[1], Some(Value::Float(v)) if v == 1.5));
+    assert!(matches!(&table[2], Some(Value::String(text)) if text == "hello"));
+    assert!(
+        table[3].is_none() && table[4].is_none(),
+        "sources stay per bar"
+    );
+    assert!(matches!(
+        table[5],
+        Some(Value::Color {
+            input_origin: Some(5),
+            ..
+        })
+    ));
+    let error = vm.resolve_input(inputs, 7).unwrap_err();
+    assert_eq!(error.kind, RuntimeErrorKind::InvalidProgram);
+    assert_eq!(error.instruction_offset, Some(7));
+
+    let outcome = run(&program, &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        floats(&outcome.plots[0].values),
+        vec![Some(111.5), Some(121.5), Some(131.5)]
+    );
+    assert_eq!(
+        floats(&outcome.plots[1].values),
+        vec![Some(5.0), Some(5.0), Some(5.0)]
+    );
+    assert_eq!(
+        floats(&outcome.plots[2].values),
+        vec![Some(15.0), Some(25.0), Some(35.0)]
+    );
+    assert_eq!(
+        floats(&outcome.plots[3].values),
+        vec![Some(7.0), None, Some(9.0)]
+    );
+}
+
+/// Every input kind the run table can hold resolves exactly as a direct
+/// lookup does, and an override the table must not hold stays out of it.
+#[test]
+fn run_input_table_matches_direct_resolution_for_every_kind() {
+    use pinewasm_hir::InputValue;
+
+    let program = compile(
+        "indicator(\"K\")\n\
+enum E\n    a\n    b\n\
+flag = input.bool(true)\n\
+pick = input.enum(E.a)\n\
+when = input.time(1000)\n\
+level = input.price(10.5)\n\
+factor = input.float(1.5)\n\
+count = input.int(4)\n\
+text = input.string(\"d\")\n\
+shade = input.color(color.red)\n\
+plot(close)\n",
+    );
+    assert_eq!(program.inputs.len(), 8);
+    let mut options = RunOptions::default();
+    options.inputs.insert(0, InputValue::Bool(false));
+    let other_member = program.inputs[1].constraints.options[1].clone();
+    options.inputs.insert(1, other_member);
+    options.inputs.insert(2, InputValue::Int(2000));
+    // An int override of a float or price input widens.
+    options.inputs.insert(3, InputValue::Int(7));
+    options.inputs.insert(4, InputValue::Int(3));
+    // A source override of an input that is not a source is ignored, and a
+    // cross-script override of one reads `na`.
+    options
+        .inputs
+        .insert(5, InputValue::Source(pinewasm_hir::BuiltinSeries::High));
+    options
+        .inputs
+        .insert(6, InputValue::ExternalSource(external_lane_source(1)));
+    options.inputs.insert(
+        7,
+        InputValue::Color {
+            r: 1,
+            g: 2,
+            b: 3,
+            t: 12.5,
+        },
+    );
+    let data = data_from_close(&[10.0, 20.0]);
+    let mut vm = crate::Vm::new(&program, &data, &options).unwrap();
+    for bar in 0..2 {
+        vm.bar = bar;
+        for input in 0..8 {
+            assert_eq!(
+                format!("{:?}", vm.resolve_input(input, 3)),
+                format!("{:?}", vm.resolve_input_uncached(input, 3)),
+                "bar={bar} input={input}"
+            );
+        }
+    }
+    let table = vm.run_inputs.get().expect("built at the first read");
+    assert!(matches!(table[0], Some(Value::Bool(false))));
+    assert!(matches!(table[1], Some(Value::Int(1))));
+    assert!(matches!(table[2], Some(Value::Int(2000))));
+    assert!(matches!(table[3], Some(Value::Float(v)) if v == 7.0));
+    assert!(matches!(table[4], Some(Value::Float(v)) if v == 3.0));
+    assert!(matches!(table[5], Some(Value::Int(4))));
+    assert!(table[6].is_none());
+    assert!(matches!(vm.resolve_input(6, 3), Ok(Value::Na)));
+    assert!(matches!(
+        table[7],
+        Some(Value::Color { t, input_origin: Some(7), .. }) if t == 12.5
+    ));
+}
+
+/// A realtime session keeps one table, holds the constant input across ticks
+/// and rollbacks, and still reads the source input from each tick.
+#[test]
+fn realtime_session_keeps_constant_inputs_and_follows_the_source() {
+    use pinewasm_hir::InputValue;
+
+    let program = compile(
+        "indicator(\"R\")\n\
+n = input.int(2)\n\
+src = input.source(close)\n\
+plot(src + n)\n",
+    );
+    let data = data_from_close(&[1.0, 2.0, 3.0]);
+    let mut options = RunOptions::default();
+    options.inputs.insert(0, InputValue::Int(100));
+    let mut session = IncrementalSession::new(&program, &data, &options).expect("session");
+    let table = session.vm.run_inputs.get().expect("built").as_ptr();
+    let mut expected = vec![Some(101.0), Some(102.0), Some(103.0)];
+    assert_eq!(floats(&session.result().plots[0].values), expected);
+    for (bar, price, is_close) in [
+        (3, 50.0, false),
+        (3, 51.0, false),
+        (3, 52.0, true),
+        (4, 60.0, false),
+    ] {
+        let outcome = session.advance(&[tick(bar, price, is_close)]);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        expected.truncate(bar);
+        expected.push(Some(price + 100.0));
+        assert_eq!(floats(&outcome.plots[0].values), expected);
+    }
+    assert_eq!(session.vm.run_inputs.get().unwrap().as_ptr(), table);
+}
+
+/// The memory preflight charges the run table: one cell per declared input
+/// and a second copy of each selected string.
+#[test]
+fn vm_preallocation_budget_counts_the_run_input_table_at_exact_limit() {
+    use pinewasm_hir::InputValue;
+
+    let program = compile("indicator(\"M\")\ns = input.string(\"ab\")\nplot(str.length(s))\n");
+    let data = data_from_close(&[1.0, 2.0]);
+    let ring = program.history_ring() as usize;
+    let bytes = |program: &CsilProgram, options: &RunOptions| {
+        crate::vm_preallocation_bytes(program, &data, options, data.bars(), ring)
+            .expect("bounded state arithmetic")
+    };
+    let with = |value: InputValue| {
+        let mut options = RunOptions::default();
+        options.inputs.insert(0, value);
+        options
+    };
+    let empty = bytes(&program, &with(InputValue::String(String::new())));
+    let long = with(InputValue::String("x".repeat(100)));
+    // One copy in the options clone and one in the table.
+    assert_eq!(bytes(&program, &long) - empty, 200);
+    // A wrong-kind override has no payload; the table holds the default.
+    assert_eq!(bytes(&program, &with(InputValue::Int(1))) - empty, 2);
+
+    let exact = bytes(&program, &long);
+    let limited = |max_vm_bytes_per_run: usize| RunOptions {
+        max_vm_bytes_per_run,
+        ..long.clone()
+    };
+    let outcome = run(&program, &data, &limited(exact));
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        floats(&outcome.plots[0].values),
+        vec![Some(100.0), Some(100.0)]
+    );
+    let refused = run(&program, &data, &limited(exact - 1));
+    assert_eq!(
+        refused.errors[0].kind,
+        RuntimeErrorKind::VmMemoryLimitExceeded
+    );
+}
+
+/// The AOT host state carries the run table between hosted calls, so a module
+/// that calls its host for a string input resolves it once per run.
+#[test]
+fn run_input_table_survives_the_aot_state_round_trip() {
+    let program = std::sync::Arc::new(compile(
+        "indicator(\"M\")\ns = input.string(\"ab\")\nplot(str.length(s))\n",
+    ));
+    let options = std::sync::Arc::new(RunOptions::default());
+    let data = data_from_close(&[1.0, 2.0]);
+    let mut state = crate::AotVmState::new(&program, data, &options, 2);
+    let vm = crate::Vm::from_aot_state(&program, &options, 2, 0, &mut state);
+    vm.resolve_input(0, 0).unwrap();
+    let table = vm.run_inputs.get().unwrap().as_ptr();
+    vm.into_aot_state(&mut state);
+    let vm = crate::Vm::from_aot_state(&program, &options, 2, 1, &mut state);
+    assert_eq!(vm.run_inputs.get().unwrap().as_ptr(), table);
+}
+
 #[test]
 fn input_source_override_selects_series() {
     use pinewasm_hir::{BuiltinSeries, InputValue};
