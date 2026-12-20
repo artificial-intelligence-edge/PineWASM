@@ -4397,13 +4397,28 @@ impl<'r> Analyzer<'r> {
         local
     }
 
-    /// `while cond` — the condition must be bool (`E0208`), re-checked every
-    /// iteration. Stateful `ta.*` calls / compound history in the body are
-    /// `E0222`, exactly as in `for`.
+    /// `while cond` — the condition must be bool (`E0208`) and is re-checked
+    /// before every iteration. Statements that it hoists (the body of a user
+    /// function it calls, the guard of an `and`/`or`) are part of that check,
+    /// so they go into the loop, not ahead of it:
+    ///
+    /// ```text
+    /// while true
+    ///     <hoisted statements>
+    ///     if cond
+    ///         <body>
+    ///     else
+    ///         break
+    /// ```
+    ///
+    /// `continue` in the body then starts with the hoisted statements again.
+    /// Stateful `ta.*` calls / compound history in the body are `E0222`,
+    /// exactly as in `for`; `while_condition` places the ones in the condition.
     pub(crate) fn analyze_while(&mut self, while_stmt: &ast::WhileStmt) -> Option<HirStmt> {
-        // The condition is tested before every iteration; its pending
-        // statements run once before the loop. Keep it inline.
-        let cond = self.without_arg_order_captures(|this| this.analyze_expr(&while_stmt.cond));
+        let span = while_stmt.span;
+        let saved_pending = std::mem::take(&mut self.pending_stmts);
+        let mut cond = self.analyze_expr(&while_stmt.cond);
+        let hoisted = std::mem::replace(&mut self.pending_stmts, saved_pending);
         if !cond.ty.is_error() && cond.ty != Type::Bool {
             self.error(
                 codes::E0208,
@@ -4422,10 +4437,30 @@ impl<'r> Analyzer<'r> {
         self.branch_depth -= 1;
         self.loop_depth -= 1;
         self.scopes.pop();
-        Some(HirStmt::While {
+        if hoisted.is_empty() || cond.ty.is_error() {
+            return Some(HirStmt::While { cond, body, span });
+        }
+        let placed = self.place_condition_statements(hoisted, &mut cond, &body);
+        self.pending_stmts.extend(placed.ahead);
+        if placed.every_test.is_empty() {
+            return Some(HirStmt::While { cond, body, span });
+        }
+        let mut tested_body = placed.every_test;
+        tested_body.push(HirStmt::If {
             cond,
-            body,
-            span: while_stmt.span,
+            then_branch: body,
+            else_branch: vec![HirStmt::Break { span }],
+            span,
+        });
+        Some(HirStmt::While {
+            cond: HirExpr {
+                kind: HirExprKind::ConstBool(true),
+                ty: Type::Bool,
+                qualifier: Qualifier::Const,
+                span: while_stmt.cond.span(),
+            },
+            body: tested_body,
+            span,
         })
     }
 
