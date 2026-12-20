@@ -594,7 +594,7 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "b89166d3baa67acb48cd8d6f2cb80c8f7a7ef157ac61fd3c9a9a16233a172ede",
+        "e1095f6bb2d34b517f9e923251cb6b12e109bb17e11575c2b8ea211ed73f7499",
     ),
     (
         "standalone-wasm-indicator-type",
@@ -640,7 +640,7 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "5102bdb6a9a5675a4b9ca80100316bf2b38becc4c13ea0ee221dcd68706e94ab".to_owned(),
+        "2bd7a88cad522b8dd9faa51df9f3f5e4ebc76f47b569e17dd279e5e7e14645f1".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -710,6 +710,38 @@ fn aot_posture_matches_the_interpreter_position_sign_bar_for_bar() {
         saw_zero_event,
         "fixtures produced no close-to-flat (0) event — the flat capability is untested"
     );
+}
+
+/// A strategy's standalone artifact links the broker runtime, which carries
+/// its own copy of the pivot rule: an equal older bar is allowed, an equal
+/// newer bar is not.
+#[test]
+fn a_strategy_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
+    let bars: Vec<Bar> = [1.0, 5.0, 5.0, 2.0, 2.0, 3.0, 3.0]
+        .iter()
+        .enumerate()
+        .map(|(i, &close)| Bar {
+            time: BAR0_TIME + i as i64 * MS_PER_DAY,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1_000.0,
+        })
+        .collect();
+    let source = concat!(
+        "strategy(\"ties\")\n",
+        "if not na(ta.pivothigh(close, 1, 1))\n    strategy.entry(\"L\", strategy.long)\n",
+        "if not na(ta.pivotlow(close, 1, 1))\n    strategy.entry(\"S\", strategy.short)\n",
+    );
+    let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluate succeeds");
+    let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+    // Bar 3 confirms the pivot high of 5 and bar 5 the pivot low of 2. Each
+    // order fills on the bar after.
+    assert_eq!(lane, [0, 0, 0, 0, 1, 1, -1]);
+    assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
 }
 
 /// Both EMA lengths are computed from inputs, so each is a run-time length

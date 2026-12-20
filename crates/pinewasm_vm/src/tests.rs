@@ -5528,14 +5528,81 @@ fn ta_pivots_accept_zero_strength_on_either_side() {
 }
 
 #[test]
-fn ta_pivot_ties_are_not_pivots_and_sources_default_to_high_low() {
-    // Equal neighbors break strictness: no pivot on a double top (assumed).
+fn a_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
+    // A double top, then a double bottom: the last equal bar is the pivot.
+    let plots = run_close(
+        "indicator(\"PIV\")\nplot(ta.pivothigh(close, 1, 1))\nplot(ta.pivotlow(close, 1, 1))\n",
+        &[1.0, 5.0, 5.0, 2.0, 2.0, 3.0],
+    );
+    assert_eq!(plots[0], vec![None, None, None, Some(5.0), None, None]);
+    assert_eq!(plots[1], vec![None, None, None, None, None, Some(2.0)]);
+
+    // A flat run has no newer bar strictly inside the candidate. With no
+    // newer bar to ask for, every bar of the run is a pivot.
+    let plots = run_close(
+        "indicator(\"PIV\")\nplot(ta.pivothigh(close, 1, 1))\nplot(ta.pivothigh(close, 2, 0))\nplot(ta.pivothigh(close, 0, 1))\n",
+        &[3.0, 3.0, 3.0, 3.0, 1.0],
+    );
+    assert_eq!(plots[0], vec![None, None, None, None, Some(3.0)]);
+    assert_eq!(plots[1], vec![None, None, Some(3.0), Some(3.0), None]);
+    assert_eq!(plots[2], vec![None, None, None, None, Some(3.0)]);
+
+    // The zeros are equal whatever their sign.
     let plots = run_close(
         "indicator(\"PIV\")\nplot(ta.pivothigh(close, 1, 1))\n",
-        &[1.0, 5.0, 5.0, 2.0],
+        &[-1.0, 0.0, -0.0, -1.0],
     );
-    assert_eq!(plots[0], vec![None, None, None, None]);
+    assert_eq!(plots[0], vec![None, None, None, Some(0.0)]);
 
+    // An `na` on either side of the candidate, or as the candidate, still
+    // gives no pivot.
+    let plots = run_close(
+        "indicator(\"PIV\")\nplot(ta.pivothigh(close, 1, 1))\n",
+        &[f64::NAN, 1.0, 5.0, 2.0, f64::NAN, 5.0, 2.0, 5.0, f64::NAN],
+    );
+    let mut expected = vec![None; 9];
+    expected[3] = Some(5.0);
+    assert_eq!(plots[0], expected);
+}
+
+/// `ta.highestbars` gives the newest of several equal highs, so a pivot is
+/// the bar it points at when that bar is `rightbars` back.
+#[test]
+fn a_pivot_is_the_bar_the_extreme_offset_points_at() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let closes: Vec<f64> = (0..400)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 4) as f64
+        })
+        .collect();
+    for left in [0usize, 1, 2, 5] {
+        for right in [0usize, 1, 2, 5] {
+            let span = left + right + 1;
+            let plots = run_close(
+                &format!(
+                    "indicator(\"PIV\")\n\
+                     plot(ta.pivothigh(close, {left}, {right}))\n\
+                     plot(ta.highestbars(close, {span}) == -{right} ? close[{right}] : na)\n\
+                     plot(ta.pivotlow(close, {left}, {right}))\n\
+                     plot(ta.lowestbars(close, {span}) == -{right} ? close[{right}] : na)\n"
+                ),
+                &closes,
+            );
+            assert_eq!(plots[0], plots[1], "pivothigh {left}, {right}");
+            assert_eq!(plots[2], plots[3], "pivotlow {left}, {right}");
+            for side in [&plots[0], &plots[2]] {
+                let found = side.iter().flatten().count();
+                assert!(found >= 20, "{left}, {right}: only {found} pivots compared");
+            }
+        }
+    }
+}
+
+#[test]
+fn ta_pivot_sources_default_to_high_and_low() {
     // The two-argument forms default to the high/low series.
     let data = ohlcv(
         &[0.0; 3],
