@@ -58,6 +58,7 @@ mod automatic_colors;
 mod ohlc_body_style;
 mod rendering_inline_provenance;
 mod temporal_fixedness;
+mod while_condition;
 
 pub struct AnalysisResult {
     pub hir: HirProgram,
@@ -389,6 +390,11 @@ struct Analyzer<'r> {
     /// history materialization inside a loop body are a compile error
     /// (`E0222`): per-call-site state assumes once-per-bar execution.
     loop_depth: u32,
+    /// How `E0222` names each stateful construct accepted outside a loop body,
+    /// by its span. A `while` condition is not a loop body but is tested as
+    /// often, so `while_condition` may still reject one there; `None` marks
+    /// one that it has reported.
+    stateful_sites: HashMap<Span, Option<String>>,
     /// Symbols that name a loop counter; assigning to one with `:=` is
     /// `E0217` ("cannot reassign the loop counter"). Loop counters are not
     /// removed when their loop's scope ends — the scope removal already hides
@@ -994,6 +1000,7 @@ impl<'r> Analyzer<'r> {
             in_var_initializer: false,
             initializer_outputs: 0,
             loop_depth: 0,
+            stateful_sites: HashMap::new(),
             loop_counters: Vec::new(),
             pending_stmts: Vec::new(),
             arg_order_frames: Vec::new(),
