@@ -3142,6 +3142,14 @@ struct Vm {
     /// this `Vm`. Any future code that mutates `inputs` or
     /// `external_sources` in place must reset this table. Sorted by id.
     external_lane_verdicts: Vec<(u32, Cell<u8>)>,
+    /// The resolved value of every run-constant input, by input id, built at
+    /// the first `ReadInput` of the run ([`Vm::run_constant_inputs`]). `None`
+    /// marks an input that resolves on each read: a source input, which reads
+    /// the current bar, or an input with a cross-script override. Every value
+    /// reads only `self.program` and `self.options`, so it is fixed for the
+    /// life of the run; code that mutates `options.inputs` in place must reset
+    /// this table.
+    run_inputs: std::cell::OnceCell<Vec<Option<Value>>>,
 }
 
 /// The number of registered (live-tracked, GC'd, serialized) drawing kinds:
@@ -5471,6 +5479,20 @@ fn vm_preallocation_bytes_for_rings(
     for value in options.inputs.values() {
         bytes = bytes.checked_add(input_value_payload_bytes(value)?)?;
     }
+    // `Vm::run_inputs` holds one cell per declared input plus its own copy of
+    // each selected string. A string input with a cross-script override keeps
+    // no string there, so charging its default only overcounts.
+    add_product(&mut bytes, program.inputs.len(), size_of::<Option<Value>>())?;
+    for (index, decl) in program.inputs.iter().enumerate() {
+        let chosen = u32::try_from(index)
+            .ok()
+            .and_then(|input| options.inputs.get(&input))
+            .filter(|value| input_value_matches_decl(value, decl))
+            .unwrap_or(&decl.defval);
+        if let InputValue::String(text) = chosen {
+            bytes = bytes.checked_add(text.len())?;
+        }
+    }
     add_product(
         &mut bytes,
         options.external_sources.len(),
@@ -5867,6 +5889,7 @@ impl Vm {
                 }
             }),
             external_lane_verdicts: new_external_lane_verdicts(options),
+            run_inputs: std::cell::OnceCell::new(),
         })
     }
 
@@ -9331,12 +9354,64 @@ impl Vm {
         }
     }
 
+    /// Whether the run table holds `input`. A source input reads the current
+    /// bar, so it stays out. A cross-script override of any other input always
+    /// reads `na`; it stays out too, which leaves that rule in one place,
+    /// [`Vm::resolve_input_uncached`]. Any other override of the wrong kind is
+    /// ignored, so the table holds the declared default.
+    fn input_is_run_constant(&self, input: u32, decl: &InputDecl) -> bool {
+        if decl.kind == InputKind::Source {
+            return false;
+        }
+        let chosen = match self.options.inputs.get(&input) {
+            Some(InputValue::ExternalSource(_)) => return false,
+            Some(value) if input_value_matches_decl(value, decl) => value,
+            _ => &decl.defval,
+        };
+        !matches!(
+            chosen,
+            InputValue::Source(_) | InputValue::ExternalSource(_)
+        )
+    }
+
+    /// The per-run table of resolved run-constant inputs, built once from
+    /// [`Vm::resolve_input_uncached`], which cannot fail for an input in range
+    /// and reads no bar for a run-constant one.
+    fn run_constant_inputs(&self) -> &[Option<Value>] {
+        self.run_inputs.get_or_init(|| {
+            self.program
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(index, decl)| {
+                    let input = u32::try_from(index).ok()?;
+                    if self.input_is_run_constant(input, decl) {
+                        self.resolve_input_uncached(input, 0).ok()
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+    }
+
+    /// Resolve `inputs[input]`. A run-constant input comes from the per-run
+    /// table ([`Vm::run_constant_inputs`]); a source input and an id out of
+    /// range take [`Vm::resolve_input_uncached`], so errors are unchanged.
+    #[inline]
+    fn resolve_input(&self, input: u32, pc: usize) -> Result<Value, RuntimeError> {
+        if let Some(Some(value)) = self.run_constant_inputs().get(input as usize) {
+            return Ok(value.clone());
+        }
+        self.resolve_input_uncached(input, pc)
+    }
+
     /// Resolve `inputs[input]` to a runtime [`Value`] for the current bar: the
     /// host override (when present and type-compatible with the declared kind)
     /// or the declared default. For `input.source` the resolved value is the
     /// selected builtin series' sample or a matching host-supplied external
     /// lane sample at the current bar (offset 0).
-    fn resolve_input(&self, input: u32, pc: usize) -> Result<Value, RuntimeError> {
+    fn resolve_input_uncached(&self, input: u32, pc: usize) -> Result<Value, RuntimeError> {
         let decl = self.program.inputs.get(input as usize).ok_or_else(|| {
             self.fail(
                 RuntimeErrorKind::InvalidProgram,
@@ -16891,6 +16966,10 @@ pub(crate) struct AotVmState {
     /// instruction, which per `host.vm` call cost more than the call.
     slot_mask: usize,
     gc_history_depths: Vec<u32>,
+    /// [`Vm::run_inputs`], kept when the parked interpreter is taken apart, so
+    /// a module that calls its host for a string input resolves it once per
+    /// run. A linked module reads those inputs from its own input table.
+    run_inputs: std::cell::OnceCell<Vec<Option<Value>>>,
     written: Vec<bool>,
     plots: Vec<Vec<Value>>,
     plot_colors: Vec<Vec<Vec<Value>>>,
@@ -17100,6 +17179,7 @@ impl AotVmState {
             // The AOT host does not call `maybe_collect_heap`; use a
             // conservative bound if that ever changes.
             gc_history_depths: vec![program.history_depth(); program.series_slots.len()],
+            run_inputs: std::cell::OnceCell::new(),
             written: Vec::new(),
             plots: Vec::new(),
             plot_colors: Vec::new(),
@@ -17320,6 +17400,7 @@ impl Vm {
             // The native tier never resolves a source input through this Vm,
             // so it keeps no cache; `external_lane_is_valid` validates directly.
             external_lane_verdicts: Vec::new(),
+            run_inputs: std::mem::take(&mut st.run_inputs),
         }
     }
 
@@ -17329,6 +17410,7 @@ impl Vm {
         st.data = std::mem::take(&mut self.data);
         st.user_slots = std::mem::take(&mut self.user_slots);
         st.gc_history_depths = std::mem::take(&mut self.gc_history_depths);
+        st.run_inputs = std::mem::take(&mut self.run_inputs);
         st.written = std::mem::take(&mut self.written);
         st.plots = std::mem::take(&mut self.plots);
         st.plot_colors = std::mem::take(&mut self.plot_colors);
