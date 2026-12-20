@@ -224,12 +224,44 @@ struct Parser<'s> {
     /// already terminated the logical line. `expect_end_of_stmt` consumes it
     /// so it does not then demand a `Newline` that the block already passed.
     last_expr_block_terminated: bool,
+    /// Set when the block that set `last_expr_block_terminated` has already
+    /// been reported as cutting off what had to follow it. An enclosing
+    /// construct cut off by the same block (a conditional inside a
+    /// conditional, an offset inside an offset, a header) then ends the
+    /// same way without reporting it again.
+    block_end_reported: bool,
+    /// Where a block construct whose header was cut off by a block (see
+    /// [`Parser::header_ended_in_block`]) ended. That error already covers
+    /// the block, so when the construct is a value that ends here, an
+    /// enclosing construct cut off by the same block does not report it
+    /// again ([`Parser::block_expr_parsed`] sets `block_end_reported`). A
+    /// position, not a flag: a statement-form construct never reaches
+    /// `block_expr_parsed`, and a stale position matches nothing later.
+    header_cut_at: Option<usize>,
+    /// Set when the expression just parsed ends in the `]` that closes a
+    /// block-form `if`, `switch` or loop (a history offset or a tuple). Such
+    /// an expression ends there: an operator, a suffix or a `,` after the `]`
+    /// does not go on with it, and a statement reports it.
+    bracket_closed_block: bool,
     /// Set true when the most recent simple statement ended with a `,`
     /// separator rather than a line end: another statement follows on the
     /// same logical line (`a = 1, b = 2`). Inline bodies (`f() => a = 1, a`,
     /// a switch arm's `=> x := 1, y := 2`) read it to keep collecting
     /// statements; block and top-level loops simply parse the next one.
     stmt_continues_on_line: bool,
+    /// Where the last [`Parser::synchronize`] stopped: the start of a line,
+    /// or a `Dedent` or the end of input. The constructs around the broken
+    /// one fail with it and resynchronize too. The broken text ended here,
+    /// so `synchronize` does nothing while the parser is still at this
+    /// token, and the line that starts here is kept.
+    synced_to: Option<usize>,
+    /// A token at the start of a line that an error already covers: it stands
+    /// where a block is missing ([`Parser::expect_block_start`]), or it can
+    /// only go on with an expression or header that was just reported
+    /// ([`Parser::cover_next_line`]). Its line is parsed next, on its own.
+    /// When no line can start with that token, a second "expected ...,
+    /// found ..." about it is left out; any other error there is reported.
+    covered_token: Option<Span>,
     /// Checked against the resolved script version after all directives have
     /// been parsed; PineWASM permits the version annotation to follow code.
     once_keyword_spans: Vec<Span>,
@@ -250,7 +282,12 @@ impl<'s> Parser<'s> {
             type_depth: 0,
             type_too_deep: false,
             last_expr_block_terminated: false,
+            block_end_reported: false,
+            header_cut_at: None,
+            bracket_closed_block: false,
             stmt_continues_on_line: false,
+            synced_to: None,
+            covered_token: None,
             once_keyword_spans: Vec::new(),
         }
     }
@@ -334,8 +371,9 @@ impl<'s> Parser<'s> {
         }
         let found = self.peek();
         // Error tokens were already diagnosed by the lexer; a second
-        // "expected X, found invalid token" at the same span is noise.
-        if found.kind != TokenKind::Error {
+        // "expected X, found invalid token" at the same span is noise. So is
+        // one about a token that an error already covers.
+        if found.kind != TokenKind::Error && self.covered_token != Some(found.span) {
             self.error(
                 found.span,
                 format!(
@@ -357,32 +395,91 @@ impl<'s> Parser<'s> {
         token.text(self.source)
     }
 
+    /// Whether no line can start with a token of this kind: it only goes on
+    /// with what stands before it.
+    fn cannot_start_line(kind: TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::KwElse
+                | TokenKind::KwTo
+                | TokenKind::KwBy
+                | TokenKind::Colon
+                | TokenKind::Comma
+                | TokenKind::RParen
+                | TokenKind::RBracket
+        )
+    }
+
     /// Skip to the start of the next statement (past the next Newline, or to
-    /// a Dedent/Eof), consuming the tokens of the broken statement.
+    /// a Dedent/Eof), consuming the tokens of the broken statement: the rest
+    /// of its line, an indented block after it, and any line after those that
+    /// can only go on with it. Does nothing where the last call stopped: a
+    /// construct that fails because a part of it failed and already
+    /// resynchronized must not skip the next line as well.
     fn synchronize(&mut self) {
+        if self.synced_to == Some(self.pos) {
+            return;
+        }
         loop {
             match self.peek_kind() {
-                TokenKind::Newline => {
-                    self.bump();
+                TokenKind::Newline | TokenKind::Indent => {
+                    self.eat(TokenKind::Newline);
                     // An indented block after the broken line belongs to the
                     // broken statement; consume it too, or it would surface
                     // as a phantom "unexpected indentation" error.
                     if self.at(TokenKind::Indent) {
                         self.skip_block();
                     }
-                    return;
+                    if !Self::cannot_start_line(self.peek_kind()) {
+                        break;
+                    }
                 }
-                TokenKind::Dedent | TokenKind::Eof => return,
-                // Skip nested blocks wholesale so we do not resync into the
-                // middle of a block belonging to the broken statement.
-                TokenKind::Indent => {
-                    self.skip_block();
-                }
-                _ => {
-                    self.bump();
-                }
+                TokenKind::Dedent | TokenKind::Eof => break,
+                _ => {}
             }
+            self.bump();
         }
+        self.synced_to = Some(self.pos);
+    }
+
+    /// After an error about an expression or header that a block ended: when
+    /// the next line cannot start with its first token, that line is part of
+    /// the same mistake, so the token is not reported again. It is not
+    /// skipped here, because an enclosing construct may still take it.
+    fn cover_next_line(&mut self) {
+        if Self::cannot_start_line(self.peek_kind()) {
+            self.covered_token = Some(self.peek().span);
+        }
+    }
+
+    /// Called after each item by the loops that parse one line-level item
+    /// after another (a top-level item, a statement in a block, an enum
+    /// member, a type field or a `switch` arm), with the position where the
+    /// item started. An item that fails at its first token, right where the
+    /// last resynchronization stopped, has consumed nothing, because
+    /// `synchronize` does nothing there. Its line is skipped here, or the
+    /// loop would parse it again for ever.
+    fn ensure_progress(&mut self, start: usize) {
+        if self.pos == start {
+            self.synced_to = None;
+            self.synchronize();
+        }
+    }
+
+    /// Expect the `Indent` that opens a block after its header's line end
+    /// (a statement body, a `switch`'s arms, an enum's members, a type's
+    /// fields), or report it missing and return `false`. The line after the
+    /// header is then not indented, so it is not part of this construct:
+    /// the parser stays at its start, so that the line is parsed on its own,
+    /// and marks that position as where recovery stopped (`synced_to`), so
+    /// that the constructs that fail with this one do not skip it either.
+    fn expect_block_start(&mut self) -> bool {
+        if self.expect(TokenKind::Indent).is_some() {
+            return true;
+        }
+        self.covered_token = Some(self.peek().span);
+        self.synced_to = Some(self.pos);
+        false
     }
 
     fn skip_block(&mut self) {
@@ -468,9 +565,11 @@ impl<'s> Parser<'s> {
                     self.bump();
                 }
                 _ => {
+                    let start = self.pos;
                     if let Some(item) = self.parse_item() {
                         items.push(item);
                     }
+                    self.ensure_progress(start);
                 }
             }
         }
@@ -1000,8 +1099,7 @@ impl<'s> Parser<'s> {
             self.synchronize();
             return None;
         }
-        if self.expect(TokenKind::Indent).is_none() {
-            self.synchronize();
+        if !self.expect_block_start() {
             return None;
         }
 
@@ -1011,13 +1109,13 @@ impl<'s> Parser<'s> {
                 self.bump();
                 continue;
             }
-            match self.parse_enum_variant() {
-                Some(v) => variants.push(v),
-                None => {
-                    // The member parser already resynchronized past its line.
-                    continue;
-                }
+            let start = self.pos;
+            // On `None`, the member parser already resynchronized past its
+            // line.
+            if let Some(v) = self.parse_enum_variant() {
+                variants.push(v);
             }
+            self.ensure_progress(start);
         }
         self.eat(TokenKind::Dedent);
 
@@ -1033,7 +1131,9 @@ impl<'s> Parser<'s> {
         })
     }
 
-    /// Parse one enum member on its own line: `IDENT [= "title"]`. On error
+    /// Parse one enum member on its own line: `IDENT [= "title"]`. A title
+    /// that is not a string literal is reported and the member kept without
+    /// one ([`Self::parse_enum_title_error`]); on any other error this
     /// resynchronizes past the line and returns `None`.
     fn parse_enum_variant(&mut self) -> Option<EnumVariant> {
         let name_token = match self.expect(TokenKind::Ident) {
@@ -1049,17 +1149,10 @@ impl<'s> Parser<'s> {
         };
         let mut span = name_token.span;
         let title = if self.eat(TokenKind::Eq).is_some() {
-            let str_token = match self.expect(TokenKind::Str) {
-                Some(t) => t,
-                None => {
-                    self.error(
-                        self.peek().span,
-                        "an enum member title must be a string literal",
-                    );
-                    self.synchronize();
-                    return None;
-                }
-            };
+            if !self.at(TokenKind::Str) {
+                return Some(self.parse_enum_title_error(name));
+            }
+            let str_token = self.bump();
             let raw = self.text(str_token);
             let value = self.decode_string(raw, str_token.span)?;
             span = span.to(str_token.span);
@@ -1069,6 +1162,69 @@ impl<'s> Parser<'s> {
         };
         self.expect_end_of_line();
         Some(EnumVariant { name, title, span })
+    }
+
+    /// The rest of an enum member whose title, after `=`, is not a string
+    /// literal. The value is parsed as an expression so that all of it is
+    /// skipped, including the blocks of a block-form `if`, `switch` or loop,
+    /// whose `else` line would otherwise be read as the next member. It is
+    /// reported once, at the value, and the member is kept without a title.
+    /// A block has already ended the line; otherwise the line end is
+    /// checked as usual.
+    fn parse_enum_title_error(&mut self, name: Ident) -> EnumVariant {
+        // `a =` with nothing after it: the same error, at the line end. An
+        // indented line after it (a title moved to a line of its own) is
+        // skipped with it.
+        if self.at(TokenKind::Newline) {
+            let found = self.peek();
+            self.diagnostics.push(
+                Diagnostic::error(
+                    codes::E0110,
+                    "an enum member title must be a string literal",
+                )
+                .with_label(found.span, "the title is missing here")
+                .with_note("write the title in quotes, for example `a = \"First\"`"),
+            );
+            self.synchronize();
+            let span = name.span;
+            return EnumVariant {
+                name,
+                title: None,
+                span,
+            };
+        }
+        let mark = self.diagnostics.mark();
+        let Some(value) = self.parse_expr() else {
+            // `parse_expr` has reported what it found instead of a value.
+            self.synchronize();
+            let span = name.span;
+            return EnumVariant {
+                name,
+                title: None,
+                span,
+            };
+        };
+        // A value that was itself reported (a conditional cut off by a
+        // block, say) is not reported a second time.
+        if !self.diagnostics.errors_since(mark) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    codes::E0110,
+                    "an enum member title must be a string literal",
+                )
+                .with_label(value.span(), "not a string literal")
+                .with_note("write the title in quotes, for example `a = \"First\"`"),
+            );
+        }
+        if !std::mem::take(&mut self.last_expr_block_terminated) {
+            self.expect_end_of_line();
+        }
+        let span = name.span.to(value.span());
+        EnumVariant {
+            name,
+            title: None,
+            span,
+        }
     }
 
     /// Parse a type declaration: `type Name` NEWLINE INDENT field* DEDENT,
@@ -1093,8 +1249,7 @@ impl<'s> Parser<'s> {
             self.synchronize();
             return None;
         }
-        if self.expect(TokenKind::Indent).is_none() {
-            self.synchronize();
+        if !self.expect_block_start() {
             return None;
         }
 
@@ -1104,10 +1259,11 @@ impl<'s> Parser<'s> {
                 self.bump();
                 continue;
             }
-            match self.parse_type_field() {
-                Some(f) => fields.push(f),
-                None => continue,
+            let start = self.pos;
+            if let Some(f) = self.parse_type_field() {
+                fields.push(f);
             }
+            self.ensure_progress(start);
         }
         self.eat(TokenKind::Dedent);
 
@@ -1155,7 +1311,15 @@ impl<'s> Parser<'s> {
         } else {
             None
         };
-        self.expect_end_of_line();
+        // A default that ends in a block-form `if`, `switch` or loop has
+        // already consumed the field's line end, through the `Dedent` that
+        // closes its block; the next field starts here. Whether such a
+        // default is allowed is the checker's question (`E0236`). Only a
+        // default just parsed can have done that: with no default, a set
+        // flag was left by earlier input and the line end is still checked.
+        if !(default.is_some() && self.last_expr_block_terminated) {
+            self.expect_end_of_line();
+        }
         Some(TypeField {
             ty,
             name,
@@ -1210,10 +1374,12 @@ impl<'s> Parser<'s> {
                 FieldType { kind, span }
             }
             _ => {
-                self.error(
-                    tok.span,
-                    "expected a field type (int, float, bool, string, color, array<T>, matrix<T>, map<K, V>, or a type name)",
-                );
+                if self.covered_token != Some(tok.span) {
+                    self.error(
+                        tok.span,
+                        "expected a field type (int, float, bool, string, color, array<T>, matrix<T>, map<K, V>, or a type name)",
+                    );
+                }
                 self.synchronize();
                 return None;
             }
@@ -2173,6 +2339,10 @@ impl<'s> Parser<'s> {
         if std::mem::take(&mut self.last_expr_block_terminated) {
             return;
         }
+        if std::mem::take(&mut self.bracket_closed_block) {
+            self.expect_line_end_after_bracket();
+            return;
+        }
         // Several one-line statements may share a line, separated by a
         // comma (`a = 1, b = 2`). The parser also accepts a trailing comma
         // before the line end; it simply ends the statement (`x := 1,`).
@@ -2186,6 +2356,33 @@ impl<'s> Parser<'s> {
             return;
         }
         self.expect_end_of_line();
+    }
+
+    /// The line end after a statement whose expression ends in the `]` that
+    /// closes a block (`bracket_closed_block`). Nothing may follow the `]`:
+    /// not an operator or a suffix, and not a `,` with another statement.
+    fn expect_line_end_after_bracket(&mut self) {
+        let found = self.peek();
+        match found.kind {
+            TokenKind::Newline | TokenKind::Eof | TokenKind::Dedent | TokenKind::Error => {
+                self.expect_end_of_line();
+            }
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::E0110,
+                        format!("expected end of line, found {}", found.kind.describe()),
+                    )
+                    .with_label(found.span, "unexpected here")
+                    .with_note(
+                        "an offset or tuple that holds a block-form `if`, `switch` or loop ends \
+                         the statement at its `]`; assign the value to a variable first, then \
+                         use the variable",
+                    ),
+                );
+                self.synchronize();
+            }
+        }
     }
 
     /// Consume the Newline that ends a line-oriented construct (a statement,
@@ -2209,6 +2406,144 @@ impl<'s> Parser<'s> {
                 self.synchronize();
             }
         }
+    }
+
+    /// Whether `expr`, just parsed in the header of a block construct (an
+    /// `if`/`while`/`once` condition, a `switch` subject, a `for` bound or
+    /// step, a `for ... in` collection) or as a `switch` arm label with no
+    /// `=>` after it, ends in a block-form `if`, `switch` or loop. Such a
+    /// block consumes the header's line end through its closing `Dedent`, so
+    /// no body can follow it. Reports that once and returns `true`; the
+    /// caller then ends the construct with an empty body (an `if` still
+    /// takes an `else` on the next line) through [`Self::end_cut_header`],
+    /// instead of resynchronizing, which would drop the next line.
+    fn header_ended_in_block(&mut self, expr: &Expr, what: &str) -> bool {
+        self.label_ended_in_block(
+            expr,
+            what,
+            "assign the value to a variable first, then use the variable here",
+        )
+    }
+
+    /// End a construct whose header [`Self::header_ended_in_block`] cut off:
+    /// record where it ends, so that a construct around it, cut off by the
+    /// same block, does not report that block again.
+    fn end_cut_header(&mut self) {
+        self.header_cut_at = Some(self.pos);
+        self.cover_next_line();
+    }
+
+    /// Whether the expression just parsed ends in a block-form `if`,
+    /// `switch` or loop and the line after the block starts with `keyword`
+    /// (the `to` or `by` of a `for` header). Such a keyword cannot start a
+    /// line, so it goes on with the header, as a `:` or `]` goes on with an
+    /// expression ([`Self::missing_after_block`]).
+    fn header_goes_on_after_block(&self, keyword: TokenKind) -> bool {
+        self.last_expr_block_terminated && self.at(keyword)
+    }
+
+    /// [`Self::header_ended_in_block`] with the note to show. A `switch` arm
+    /// label gets its own: a `=>` on the line after the block still opens
+    /// the arm's body, so moving the value into a variable is not the only
+    /// way out there.
+    fn label_ended_in_block(&mut self, expr: &Expr, what: &str, note: &str) -> bool {
+        if !std::mem::take(&mut self.last_expr_block_terminated) {
+            return false;
+        }
+        if std::mem::take(&mut self.block_end_reported) {
+            return true;
+        }
+        self.diagnostics.push(
+            Diagnostic::error(
+                codes::E0110,
+                format!("{what} cannot end in a block-form `if`, `switch` or loop"),
+            )
+            .with_label(
+                expr.span(),
+                "this block ends the header line, so no body can follow",
+            )
+            .with_note(note.to_string()),
+        );
+        true
+    }
+
+    /// The one check for a token that must follow an expression inside a
+    /// larger one (the `:` of a conditional, the `]` of a history offset or
+    /// a tuple). When the expression just parsed ends in a block-form `if`,
+    /// `switch` or loop, the block's closing `Dedent` has already ended the
+    /// line, so the parser stands at the first token of the next line. If
+    /// that token is `expected`, the expression goes on as written. If not,
+    /// this reports the missing token once, at the expression, and returns
+    /// `true`. The caller then finishes its node without `expected` and
+    /// without resynchronizing, which would drop the next line. The flag
+    /// stays set, so the enclosing statement accepts the line end the block
+    /// consumed and the next line parses as the next statement.
+    fn missing_after_block(&mut self, span: Span, expected: TokenKind, note: &str) -> bool {
+        if !self.last_expr_block_terminated || self.at(expected) {
+            return false;
+        }
+        // Recovery stops here: a construct that still fails keeps the next
+        // line.
+        self.synced_to = Some(self.pos);
+        self.cover_next_line();
+        if std::mem::replace(&mut self.block_end_reported, true) {
+            return true;
+        }
+        let expected = expected.describe();
+        self.diagnostics.push(
+            Diagnostic::error(
+                codes::E0110,
+                format!("expected {expected} after this block-form `if`, `switch` or loop"),
+            )
+            .with_label(
+                span,
+                format!(
+                    "this block ends the line, and the next line does not start with {expected}"
+                ),
+            )
+            .with_note(note.to_string()),
+        );
+        true
+    }
+
+    /// Consume the line end after the header of a block construct (`if`,
+    /// `else`, `switch`, `for`, `while`, `once`), or report its absence and
+    /// return `false`. When the token found is on a later line than the
+    /// header, the line break between them did not end the line: inside
+    /// parentheses, or before a line indented by a width that is not a
+    /// multiple of four, a line goes on. A note says so, since the line end
+    /// the message asks for is there in the source.
+    fn expect_header_line_end(&mut self) -> bool {
+        if self.eat(TokenKind::Newline).is_some() {
+            return true;
+        }
+        let found = self.peek();
+        if found.kind == TokenKind::Error {
+            // Already diagnosed by the lexer.
+            return false;
+        }
+        let previous_end = self
+            .pos
+            .checked_sub(1)
+            .map_or(0, |i| self.tokens[i].span.end);
+        let between = self
+            .source
+            .get(previous_end as usize..found.span.start as usize)
+            .unwrap_or("");
+        let mut diagnostic = Diagnostic::error(
+            codes::E0110,
+            format!("expected end of line, found {}", found.kind.describe()),
+        )
+        .with_label(found.span, "unexpected here");
+        if between.contains(['\n', '\r']) {
+            diagnostic = diagnostic.with_note(
+                "the line break before this does not end the line: inside parentheses, or \
+                 before a line indented by a width that is not a multiple of 4, the line goes \
+                 on, so a block cannot start there",
+            );
+        }
+        self.diagnostics.push(diagnostic);
+        false
     }
 
     /// Recognize the logical header without consuming it. A top-level
@@ -2250,7 +2585,17 @@ impl<'s> Parser<'s> {
                 }
             }
         };
-        if self.expect(TokenKind::Newline).is_none() {
+        if let Some(c) = &cond {
+            if self.header_ended_in_block(c, "a `once` condition") {
+                let span = token.span.to(c.span());
+                return Some(Stmt::Once(OnceStmt {
+                    cond,
+                    body: Vec::new(),
+                    span,
+                }));
+            }
+        }
+        if !self.expect_header_line_end() {
             self.synchronize();
             return None;
         }
@@ -2286,11 +2631,20 @@ impl<'s> Parser<'s> {
                 return None;
             }
         };
-        if self.expect(TokenKind::Newline).is_none() {
-            self.synchronize();
-            return None;
-        }
-        let then_branch = self.parse_block()?;
+        // A condition that ends in a block has no then-branch. An `else` on
+        // the next line still belongs to this `if`, as it would after a
+        // then-branch, so it is parsed as usual; left alone, it would be
+        // reported again as a line that starts with `else`.
+        let cut = self.header_ended_in_block(&cond, "an `if` condition");
+        let then_branch = if cut {
+            Vec::new()
+        } else {
+            if !self.expect_header_line_end() {
+                self.synchronize();
+                return None;
+            }
+            self.parse_block()?
+        };
         let mut end_span = then_branch.last().map_or(cond.span(), Stmt::span);
 
         let mut else_branch = None;
@@ -2321,7 +2675,7 @@ impl<'s> Parser<'s> {
                     span: nested.span,
                 })]);
             } else {
-                if self.expect(TokenKind::Newline).is_none() {
+                if !self.expect_header_line_end() {
                     self.synchronize();
                     return None;
                 }
@@ -2331,6 +2685,9 @@ impl<'s> Parser<'s> {
                 }
                 else_branch = Some(stmts);
             }
+        }
+        if cut {
+            self.end_cut_header();
         }
 
         Some(IfExpr {
@@ -2362,13 +2719,23 @@ impl<'s> Parser<'s> {
                 }
             }
         };
+        if let Some(s) = &subject {
+            if self.header_ended_in_block(s, "a `switch` subject") {
+                self.end_cut_header();
+                let span = switch_token.span.to(s.span());
+                return Some(SwitchStmt {
+                    subject,
+                    arms: Vec::new(),
+                    span,
+                });
+            }
+        }
 
-        if self.expect(TokenKind::Newline).is_none() {
+        if !self.expect_header_line_end() {
             self.synchronize();
             return None;
         }
-        if self.expect(TokenKind::Indent).is_none() {
-            self.synchronize();
+        if !self.expect_block_start() {
             return None;
         }
 
@@ -2378,13 +2745,12 @@ impl<'s> Parser<'s> {
                 self.bump();
                 continue;
             }
-            match self.parse_switch_arm() {
-                Some(arm) => arms.push(arm),
-                None => {
-                    // The arm parser already resynchronized past its line.
-                    continue;
-                }
+            let start = self.pos;
+            // On `None`, the arm parser already resynchronized past its line.
+            if let Some(arm) = self.parse_switch_arm() {
+                arms.push(arm);
             }
+            self.ensure_progress(start);
         }
         self.eat(TokenKind::Dedent);
 
@@ -2399,10 +2765,36 @@ impl<'s> Parser<'s> {
         })
     }
 
+    /// Whether the skipped `switch` arm that started at token `start` ended
+    /// in the block of a block-form `if`, `switch` or loop inside its label,
+    /// so that a `=>` on the next line is still its own. It did not when its
+    /// `=>` was skipped with it (what follows is then its body), or when no
+    /// such construct stands in the label (the block belongs to nothing).
+    /// Only tokens outside the skipped blocks count.
+    fn label_broke_in_block(&self, start: usize) -> bool {
+        let mut depth = 0_usize;
+        let mut block_form = false;
+        for token in &self.tokens[start..self.pos] {
+            match token.kind {
+                TokenKind::Indent => depth += 1,
+                TokenKind::Dedent => depth = depth.saturating_sub(1),
+                TokenKind::FatArrow if depth == 0 => return false,
+                TokenKind::KwIf | TokenKind::KwSwitch | TokenKind::KwFor | TokenKind::KwWhile
+                    if depth == 0 =>
+                {
+                    block_form = true;
+                }
+                _ => {}
+            }
+        }
+        block_form && self.tokens[self.pos - 1].kind == TokenKind::Dedent
+    }
+
     /// Parse one `switch` arm: `label => body`, or `=> body` for the default
     /// arm. `body` is a single inline expression statement (`=> expr`) or an
     /// indented block (`=>` followed by a newline and an indented block).
     fn parse_switch_arm(&mut self) -> Option<SwitchArm> {
+        let start = self.pos;
         let start_span = self.peek().span;
         // A `default` arm has no label: the `=>` comes first.
         let label = if self.at(TokenKind::FatArrow) {
@@ -2412,10 +2804,38 @@ impl<'s> Parser<'s> {
                 Some(e) => Some(e),
                 None => {
                     self.synchronize();
+                    // After a label that ended in a block, a `=>` on the next
+                    // line is this arm's, not the start of a default arm.
+                    if self.at(TokenKind::FatArrow) && self.label_broke_in_block(start) {
+                        self.bump();
+                        self.synchronize();
+                    }
                     return None;
                 }
             }
         };
+        // A label that ends in a block-form `if`, `switch` or loop has used
+        // up its line end, so the parser is already at the next arm. Report
+        // that once at the label and keep the arm with an empty body;
+        // resynchronizing would drop the next arm. A `=>` right after the
+        // block still opens this arm's body.
+        if let Some(l) = &label {
+            if !self.at(TokenKind::FatArrow)
+                && self.label_ended_in_block(
+                    l,
+                    "a `switch` arm label",
+                    "write the arm's `=>` at the start of the line after the block, or use a \
+                     one-line label such as `c ? a : b`",
+                )
+            {
+                let span = start_span.to(l.span());
+                return Some(SwitchArm {
+                    label,
+                    body: Vec::new(),
+                    span,
+                });
+            }
+        }
         if self.expect(TokenKind::FatArrow).is_none() {
             self.synchronize();
             return None;
@@ -2504,6 +2924,30 @@ impl<'s> Parser<'s> {
                 return None;
             }
         };
+        // A `to` at the start of the line after a block-form start bound
+        // goes on with the header. Otherwise the line end is already
+        // consumed, so there is no `to` bound and no body. Still return a
+        // loop, with an empty body and a placeholder `0` end bound at the
+        // end of `start`: returning nothing would make a loop used as a
+        // value (`x = for i = ...`) resynchronize, which drops the next line.
+        if !self.header_goes_on_after_block(TokenKind::KwTo)
+            && self.header_ended_in_block(&start, "a `for` loop bound")
+        {
+            self.end_cut_header();
+            let start_span = start.span();
+            let end = Expr::Int {
+                value: 0,
+                span: Span::new(start_span.source, start_span.end, start_span.end),
+            };
+            return Some(Stmt::For(Box::new(ForStmt {
+                counter,
+                start,
+                end,
+                step: None,
+                body: Vec::new(),
+                span: for_token.span.to(start_span),
+            })));
+        }
         if self.expect(TokenKind::KwTo).is_none() {
             self.synchronize();
             return None;
@@ -2515,7 +2959,14 @@ impl<'s> Parser<'s> {
                 return None;
             }
         };
-        let step = if self.eat(TokenKind::KwBy).is_some() {
+        // Likewise a `by` at the start of the line after a block-form end
+        // bound is the loop's step.
+        let ended = !self.header_goes_on_after_block(TokenKind::KwBy)
+            && self.header_ended_in_block(&end, "a `for` loop bound");
+        if ended {
+            self.end_cut_header();
+        }
+        let step = if !ended && self.eat(TokenKind::KwBy).is_some() {
             match self.parse_expr() {
                 Some(e) => Some(e),
                 None => {
@@ -2526,11 +2977,21 @@ impl<'s> Parser<'s> {
         } else {
             None
         };
-        if self.expect(TokenKind::Newline).is_none() {
-            self.synchronize();
-            return None;
+        let step_cut = step
+            .as_ref()
+            .is_some_and(|s| self.header_ended_in_block(s, "a `for` loop step"));
+        if step_cut {
+            self.end_cut_header();
         }
-        let body = self.parse_block()?;
+        let body = if ended || step_cut {
+            Vec::new()
+        } else {
+            if !self.expect_header_line_end() {
+                self.synchronize();
+                return None;
+            }
+            self.parse_block()?
+        };
         let end_span = body.last().map_or_else(
             || step.as_ref().map_or_else(|| end.span(), Expr::span),
             Stmt::span,
@@ -2611,11 +3072,16 @@ impl<'s> Parser<'s> {
                 return None;
             }
         };
-        if self.expect(TokenKind::Newline).is_none() {
-            self.synchronize();
-            return None;
-        }
-        let body = self.parse_block()?;
+        let body = if self.header_ended_in_block(&iterable, "a `for ... in` collection") {
+            self.end_cut_header();
+            Vec::new()
+        } else {
+            if !self.expect_header_line_end() {
+                self.synchronize();
+                return None;
+            }
+            self.parse_block()?
+        };
         let end_span = body.last().map_or_else(|| iterable.span(), Stmt::span);
         Some(Stmt::ForIn(Box::new(ForInStmt {
             index,
@@ -2636,11 +3102,16 @@ impl<'s> Parser<'s> {
                 return None;
             }
         };
-        if self.expect(TokenKind::Newline).is_none() {
-            self.synchronize();
-            return None;
-        }
-        let body = self.parse_block()?;
+        let body = if self.header_ended_in_block(&cond, "a `while` condition") {
+            self.end_cut_header();
+            Vec::new()
+        } else {
+            if !self.expect_header_line_end() {
+                self.synchronize();
+                return None;
+            }
+            self.parse_block()?
+        };
         let end_span = body.last().map_or_else(|| cond.span(), Stmt::span);
         Some(Stmt::While(WhileStmt {
             cond,
@@ -2659,6 +3130,7 @@ impl<'s> Parser<'s> {
         // that is a block-form `if`); honouring it would skip this line's
         // end check.
         self.last_expr_block_terminated = false;
+        self.bracket_closed_block = false;
         self.expect_end_of_stmt();
         Some(if is_break {
             Stmt::Break { span: token.span }
@@ -2668,8 +3140,7 @@ impl<'s> Parser<'s> {
     }
 
     fn parse_block(&mut self) -> Option<Vec<Stmt>> {
-        if self.expect(TokenKind::Indent).is_none() {
-            self.synchronize();
+        if !self.expect_block_start() {
             return None;
         }
         // Refuse to descend past the block-nesting cap: a deeper tree would
@@ -2689,9 +3160,11 @@ impl<'s> Parser<'s> {
                 self.bump();
                 continue;
             }
+            let start = self.pos;
             if let Some(stmt) = self.parse_stmt() {
                 stmts.push(stmt);
             }
+            self.ensure_progress(start);
         }
         self.block_depth -= 1;
         self.eat(TokenKind::Dedent);
@@ -2702,7 +3175,8 @@ impl<'s> Parser<'s> {
     /// — including any nested `Indent`/`Dedent` pairs — up to and including its
     /// matching `Dedent`, without building any AST. Used to bail out of an
     /// over-deep block (`MAX_BLOCK_DEPTH`) while still making forward progress,
-    /// so the enclosing block's loop terminates.
+    /// so the enclosing block's loop terminates. Recovery stops here, so the
+    /// constructs that fail with the block keep the line after it.
     fn skip_to_block_end(&mut self) {
         let mut depth = 1u32;
         while depth > 0 {
@@ -2714,6 +3188,7 @@ impl<'s> Parser<'s> {
             }
             self.bump();
         }
+        self.synced_to = Some(self.pos);
     }
 
     // -- expressions (Pratt) ------------------------------------------------
@@ -2746,7 +3221,7 @@ impl<'s> Parser<'s> {
         // is bounded by `MAX_EXPR_DEPTH`.
         let mut height = self.spine_height();
         loop {
-            if self.last_expr_block_terminated {
+            if self.expression_ended() {
                 break;
             }
             if matches!(
@@ -2761,9 +3236,23 @@ impl<'s> Parser<'s> {
                 TokenKind::LBracket => {
                     self.bump();
                     let offset = self.parse_expr()?;
-                    let close = self.expect(TokenKind::RBracket)?;
+                    // An offset that ends in a block with no `]` after it is
+                    // reported at the offset, and the history ends there:
+                    // the flag stays set, so the loop stops and the next
+                    // line is the next statement.
+                    let end = if self.missing_after_block(
+                        offset.span(),
+                        TokenKind::RBracket,
+                        "write the closing `]` at the start of the line after the block",
+                    ) {
+                        offset.span()
+                    } else {
+                        let close = self.expect(TokenKind::RBracket)?;
+                        self.close_bracket();
+                        close.span
+                    };
                     height = (height + 1).max(self.spine_height());
-                    let span = expr.span().to(close.span);
+                    let span = expr.span().to(end);
                     expr = Expr::History {
                         target: Box::new(expr),
                         offset: Box::new(offset),
@@ -2862,11 +3351,47 @@ impl<'s> Parser<'s> {
                 break;
             }
         }
+        // As for a history offset: a last element that ends in a block with
+        // no `]` after it is reported there, and the tuple ends with it.
+        let last = elements.last().map_or(open.span, Expr::span);
+        if self.missing_after_block(
+            last,
+            TokenKind::RBracket,
+            "write the closing `]` at the start of the line after the block",
+        ) {
+            return Some(Expr::Tuple {
+                elements,
+                span: open.span.to(last),
+            });
+        }
         let close = self.expect(TokenKind::RBracket)?;
+        self.close_bracket();
         Some(Expr::Tuple {
             elements,
             span: open.span.to(close.span),
         })
+    }
+
+    /// After the `]` of a history offset or a tuple. When it closes a block,
+    /// it stands on the line after the block: that line still has to end, but
+    /// the expression does not go on (`bracket_closed_block`).
+    fn close_bracket(&mut self) {
+        self.bracket_closed_block |= std::mem::take(&mut self.last_expr_block_terminated);
+    }
+
+    /// Whether the expression just parsed cannot go on: a block ended its
+    /// line, or it ends in a `]` that closes a block.
+    fn expression_ended(&self) -> bool {
+        self.last_expr_block_terminated || self.bracket_closed_block
+    }
+
+    /// After a block-form `if`, `switch` or loop in value position: a parsed
+    /// one has ended the line with its block.
+    fn block_expr_parsed(&mut self, parsed: bool) {
+        self.last_expr_block_terminated = parsed;
+        // A construct whose own header was cut off by a block and that
+        // ends here has been reported already (`header_cut_at`).
+        self.block_end_reported = parsed && self.header_cut_at == Some(self.pos);
     }
 
     fn parse_primary(&mut self) -> Option<Expr> {
@@ -2874,6 +3399,7 @@ impl<'s> Parser<'s> {
         // expression (below) sets it, and it must reflect the *last* leaf
         // parsed for the enclosing statement expression.
         self.last_expr_block_terminated = false;
+        self.bracket_closed_block = false;
         let token = self.peek();
         match token.kind {
             // `if`/`switch` in expression position (an `if`/`switch` consumed
@@ -2883,12 +3409,12 @@ impl<'s> Parser<'s> {
             // closing `Dedent` terminates the logical line, so flag it.
             TokenKind::KwIf => {
                 let e = self.parse_if_expr().map(|e| Expr::If(Box::new(e)));
-                self.last_expr_block_terminated = e.is_some();
+                self.block_expr_parsed(e.is_some());
                 e
             }
             TokenKind::KwSwitch => {
                 let e = self.parse_switch().map(|s| Expr::Switch(Box::new(s)));
-                self.last_expr_block_terminated = e.is_some();
+                self.block_expr_parsed(e.is_some());
                 e
             }
             // Loops return the value of their final body expression, so
@@ -2901,7 +3427,7 @@ impl<'s> Parser<'s> {
                     self.parse_while_stmt()
                 };
                 let e = stmt.map(|stmt| Expr::Loop(Box::new(stmt)));
-                self.last_expr_block_terminated = e.is_some();
+                self.block_expr_parsed(e.is_some());
                 e
             }
             // `[e0, e1, ...]` — a tuple expression. Legal only as a
@@ -3115,21 +3641,25 @@ impl<'s> Parser<'s> {
             // expected) gets a targeted message: it is only valid between
             // the branches of a ternary.
             TokenKind::Colon => {
-                self.diagnostics.push(
-                    Diagnostic::error(codes::E0110, "expected an expression, found `:`")
-                        .with_label(
-                            token.span,
-                            "`:` is only valid between the branches of `cond ? a : b` \
-                         (or as part of `:=`)",
-                        ),
-                );
+                if self.covered_token != Some(token.span) {
+                    self.diagnostics.push(
+                        Diagnostic::error(codes::E0110, "expected an expression, found `:`")
+                            .with_label(
+                                token.span,
+                                "`:` is only valid between the branches of `cond ? a : b` \
+                                 (or as part of `:=`)",
+                            ),
+                    );
+                }
                 None
             }
             _ => {
-                self.error(
-                    token.span,
-                    format!("expected an expression, found {}", token.kind.describe()),
-                );
+                if self.covered_token != Some(token.span) {
+                    self.error(
+                        token.span,
+                        format!("expected an expression, found {}", token.kind.describe()),
+                    );
+                }
                 None
             }
         }
@@ -3407,7 +3937,7 @@ impl pratt::PrattHost<Expr, Token> for Parser<'_> {
     }
 
     fn block_ended(&self) -> bool {
-        self.last_expr_block_terminated
+        self.expression_ended()
     }
 
     fn depth(&self) -> u32 {
@@ -3456,6 +3986,24 @@ impl pratt::PrattHost<Expr, Token> for Parser<'_> {
     fn expect_colon(&mut self) -> bool {
         // `a ? b` with no `:` — expect() reports "expected `:`, found ...".
         self.expect(TokenKind::Colon).is_some()
+    }
+
+    fn colon_missing_after_block(&mut self, then_e: &Expr) -> bool {
+        self.missing_after_block(
+            then_e.span(),
+            TokenKind::Colon,
+            "write the `:` and the other branch at the start of the line after the block",
+        )
+    }
+
+    fn mk_ternary_without_else(cond: Expr, then_e: Expr) -> Expr {
+        // The missing branch is an empty `na` at the end of the first one,
+        // so it points at no source text.
+        let then_span = then_e.span();
+        let else_e = Expr::Na {
+            span: Span::new(then_span.source, then_span.end, then_span.end),
+        };
+        Self::mk_ternary(cond, then_e, else_e)
     }
 
     fn operand(&mut self) -> Option<Expr> {
@@ -3518,7 +4066,8 @@ pub(crate) mod pratt {
         /// Consume the current token and return it.
         fn advance(&mut self) -> T;
         /// The last operand ended with an indented block (`if`/`switch`
-        /// expression), so the next token starts the next statement.
+        /// expression), so the next token starts the next statement; or with
+        /// a `]` that closes one, so the expression ends there.
         fn block_ended(&self) -> bool;
         /// The expression nesting depth.
         fn depth(&self) -> u32;
@@ -3543,6 +4092,14 @@ pub(crate) mod pratt {
         fn spine_end(&mut self, outer_reach: u32, height: u32);
         /// Consume a `:`, or report its absence and return `false`.
         fn expect_colon(&mut self) -> bool;
+        /// The first branch `then_e` ended in a block-form `if`, `switch` or
+        /// loop, whose block already ended the line, and the next line does
+        /// not start with `:`. Report that once, at the branch, and return
+        /// `true`; the conditional then ends without its second branch.
+        fn colon_missing_after_block(&mut self, then_e: &N) -> bool;
+        /// `cond ? then_e` with its missing second branch, after
+        /// `colon_missing_after_block` reported it.
+        fn mk_ternary_without_else(cond: N, then_e: N) -> N;
         /// A postfix expression: a primary followed by calls, indexing and
         /// method calls.
         fn operand(&mut self) -> Option<N>;
@@ -3586,6 +4143,13 @@ pub(crate) mod pratt {
             Some(e) => e,
             None => return None,
         };
+        // A first branch that ends in a block has used up the line end. With
+        // no `:` at the start of the next line, that line is the next
+        // statement: report the missing `:` at the branch and keep the
+        // conditional, instead of failing here and dropping that line.
+        if h.colon_missing_after_block(&then_e) {
+            return Some(H::mk_ternary_without_else(cond, then_e));
+        }
         if !h.expect_colon() {
             return None;
         }
@@ -3737,6 +4301,18 @@ mod pratt_host_tests {
             } else {
                 false
             }
+        }
+        // No operand here is a block, so no branch ends the line.
+        fn colon_missing_after_block(&mut self, _then_e: &Vec<ShapeNode>) -> bool {
+            false
+        }
+        fn mk_ternary_without_else(
+            mut cond: Vec<ShapeNode>,
+            then_e: Vec<ShapeNode>,
+        ) -> Vec<ShapeNode> {
+            cond.extend(then_e);
+            cond.push(ShapeNode::Ternary);
+            cond
         }
         fn operand(&mut self) -> Option<Vec<ShapeNode>> {
             match self.kind_here() {

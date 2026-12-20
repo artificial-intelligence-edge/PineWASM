@@ -38,6 +38,8 @@ pub use lexer::{lex, lex_with_source_id, LexResult, MAX_SOURCE_LEN};
 pub use parser::{parse, parse_with_source_id, ParseResult, MAX_TOKENS};
 
 #[cfg(test)]
+mod block_tail_line_end_tests;
+#[cfg(test)]
 mod chain_depth_tests;
 #[cfg(test)]
 mod diagnostic_limit_tests;

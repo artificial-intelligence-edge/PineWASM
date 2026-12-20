@@ -1230,6 +1230,45 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   sessions execute against appended realtime bars (**verified**:
   `strategy_with_realtime_ticks_executes_against_the_appended_feed`,
   `incremental_session_preserves_strategy_orders_and_fills_across_requests`).
+  A tick that re-runs the last committed bar is the exception: it starts the
+  broker from that bar's start as well, because the committed run of the bar
+  has already filled its orders, placed new ones, counted its fills against
+  the `strategy.risk.*` rules and sampled its equity, and may have tripped a
+  risk halt or a margin call. The re-run replaces that run, so the bar is
+  applied once (a halt or margin call stays only if the re-run trips it
+  again), and a re-run commits what appending the bar with the same ticks
+  commits, with two exceptions. An order that depends on a `varip` value sees
+  the replaced run counted too. With currency conversion, the re-run uses the
+  bar's own rate, as the batch run does, where an appended bar uses the last
+  rate before it. The replaced run's order-fill alerts go with it, so an
+  alert in an earlier result of a session can be missing from, or differ in,
+  the next one. Like an appended bar, the re-run fills the
+  orders pending from the previous bar at its first tick's price, and a new
+  risk session that the bar opens starts at that tick. A batch run fills them
+  at the bar's open, so a re-run commits the batch outcome when its ticks are
+  at the bar's own prices and its first tick is at the open. A risk session
+  the re-run bar opens counts the previous day once, at the re-run's open,
+  and the replaced run's day is not counted. Later ticks on
+  the re-run bar keep the broker's state, as on any realtime bar. A re-run
+  that ends on a forming tick leaves the bar open again, as an appended bar
+  is before its closing tick: `open_profit` marks the open position at that
+  tick's close, after the fills of the re-run's ticks so far, and the equity
+  and margin lanes hold no entry for the bar until its closing tick. The
+  replaced run's entries for the bar are gone, in a one-shot run as in a
+  session
+  (**verified**: the tests in
+  `crates/pinewasm_vm/src/tests/vm_session_group/strategy_rerun.rs`, among
+  them `a_rerun_that_begins_a_new_risk_session_counts_the_previous_losing_day_once`,
+  `a_rerun_that_ends_on_a_forming_tick_marks_open_profit_at_that_tick`,
+  `a_rerun_keeps_the_varip_values_of_the_run_it_replaces`,
+  `a_rerun_replaces_the_fill_alerts_of_the_bar` and
+  `a_rerun_that_evicts_closed_trades_and_adds_fill_alerts_matches_appending`;
+  `a_bar_start_checkpoint_restores_the_whole_broker`,
+  `a_bar_start_checkpoint_undoes_a_halt_and_a_margin_call`,
+  `a_bar_start_checkpoint_restores_rows_evicted_from_the_retention_window`,
+  `a_bar_start_checkpoint_keeps_the_count_of_the_fill_alerts` and
+  `a_bar_start_checkpoint_restores_a_lane_shorter_than_its_bar`
+  in `crates/pinewasm_broker/src/broker.rs`).
 
 Indicators, including `request.security`, also run in realtime. The
 `request.security` back-mapped memo is invalidated whenever a tick appends or
@@ -1406,7 +1445,7 @@ the script through indexed accessor functions:
 | `max_instructions_per_bar` | 64,000,000            | one unit charged per executed instruction, with honest extra charges for work inside an instruction. `WINDOW_MEAN` and rescanning `CALL_TA` functions charge their window work; O(n) collection calls charge their element work; numeric `CALL_PURE` functions cost one unit, while string-bearing pure calls precharge the UTF-8 bytes inspected plus a conservative projected output size. `STR_CONCAT` likewise charges its projected result bytes. Exhaustion aborts with `InstructionLimitExceeded` before a projected string allocation — **verified**: `instruction_limit_is_enforced`, `window_mean_metering_charges_length_units`, `call_ta_metering_charges_the_window_cost`, `call_pure_costs_one_budget_unit`, `str_repeat_large_projection_exhausts_tiny_instruction_budget_before_allocating`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `max_instructions_per_run` | 4,000,000,000         | independent cumulative counter shared by all historical bars and realtime ticks. Every dispatch and honest extra charge decrements both counters before effects; exhaustion aborts with `RunInstructionLimitExceeded` — **verified**: `cumulative_instruction_budget_is_exact_across_bars` and the native and VM-backed AOT budget tests in `crates/pinewasm_aot/tests/differential.rs`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `max_string_bytes_per_run` | 268,435,456 (256 MiB) | cumulative bytes reserved for runtime-created scalar strings from constant pushes, `CALL_PURE`/`STR_CONCAT`, collection clones/splits/joins, broker-retained order metadata, and textual regex compilation/cache storage. Projectable outputs reserve before allocation; reservations are conservative and are never returned, so allocation churn is bounded as well as retained output. Exceeding the cap aborts with `StringLimitExceeded`. `str.match` additionally limits patterns to 16 KiB, its memo to 64 entries and 256 KiB of textual keys/errors, regex backtracking to 100,000 steps, and delegated NFA/DFA construction to 256 KiB each — **verified**: `string_allocation_budget_is_cumulative_across_bars`, `pushing_owned_string_constants_is_charged_before_each_clone`, `array_new_string_charges_every_clone_without_double_charging_elements`, `str_split_rejects_100001_pieces_before_collecting_or_reserving_strings`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `max_vm_bytes_per_run`     | 268,435,456 (256 MiB) | overflow-safe logical-payload preflight covers slot rings, written flags, TA state, output/result copies, stack/profile buffers, nested feed/run-option/program clones, strategy bar state, realtime traces, synthesized identity lanes, and incremental feed/output growth before large nested allocation. Script-selected security/pivot/time memo caches charge their projected storage and O(bars) construction before compute. Sparse table cells and log/alert/order growth reserve conservative cumulative bytes before effects, so clear/cancel churn cannot recycle the cap. The counter is not a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot allocations—including duplicated slot/output cells, retained TA-engine payload, the heap arena (including collected slots), drawing/table state, and alert-dedup state—are outside this byte counter. Other collection/string/object and drawing limits constrain portions of the source state, but snapshot duplication can make peak process memory exceed `max_vm_bytes_per_run`. Exhaustion aborts with `VmMemoryLimitExceeded` — **verified**: `vm_preallocation_budget_accepts_exact_limit_and_rejects_one_byte_over`, `nested_market_data_and_run_options_are_rejected_before_vm_cloning`, `realtime_trace_is_included_in_the_preallocation_budget`, `realtime_preallocation_reserves_synthesized_identity_lanes`, `incremental_advance_uses_the_one_shot_realtime_memory_budget`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`, `tampered_slot_ring_is_rejected_before_nested_allocation`, `preflight_charges_each_slot_its_own_ring`, `preflight_still_refuses_many_deep_slot_rings`, `script_selected_resample_caches_respect_the_vm_memory_budget`, `table_merge_cells_respects_cumulative_vm_memory_budget`, `event_stream_respects_cumulative_vm_memory_budget`, and the public-API every-bar order test `a_per_order_reservation_bounds_every_bar_orders` in `crates/pinewasm_aot/tests/order_reservation_bound.rs`                                                                |
+| `max_vm_bytes_per_run`     | 268,435,456 (256 MiB) | overflow-safe logical-payload preflight covers slot rings, written flags, TA state, output/result copies, stack/profile buffers, nested feed/run-option/program clones, strategy bar state, realtime traces, synthesized identity lanes, and incremental feed/output growth before large nested allocation. Script-selected security/pivot/time memo caches charge their projected storage and O(bars) construction before compute. Sparse table cells and log/alert/order growth reserve conservative cumulative bytes before effects, so clear/cancel churn cannot recycle the cap. The counter is not a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot allocations—including duplicated slot/output cells, retained TA-engine payload, the heap arena (including collected slots), drawing/table state, alert-dedup state, the bar start kept for a re-run of the last committed bar and its broker checkpoint—are outside this byte counter. Other collection/string/object and drawing limits constrain portions of the source state, but snapshot duplication can make peak process memory exceed `max_vm_bytes_per_run`. Exhaustion aborts with `VmMemoryLimitExceeded` — **verified**: `vm_preallocation_budget_accepts_exact_limit_and_rejects_one_byte_over`, `nested_market_data_and_run_options_are_rejected_before_vm_cloning`, `realtime_trace_is_included_in_the_preallocation_budget`, `realtime_preallocation_reserves_synthesized_identity_lanes`, `incremental_advance_uses_the_one_shot_realtime_memory_budget`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`, `tampered_slot_ring_is_rejected_before_nested_allocation`, `preflight_charges_each_slot_its_own_ring`, `preflight_still_refuses_many_deep_slot_rings`, `script_selected_resample_caches_respect_the_vm_memory_budget`, `table_merge_cells_respects_cumulative_vm_memory_budget`, `event_stream_respects_cumulative_vm_memory_budget`, and the public-API every-bar order test `a_per_order_reservation_bounds_every_bar_orders` in `crates/pinewasm_aot/tests/order_reservation_bound.rs`                                                                |
 | `max_stack_depth`          | 4,096                 | checked on every push; exceeding it aborts with `StackOverflow` — assumed (no dedicated test; guard is unconditional in `Vm::push`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `max_bars`                 | none                  | caps a history-only bar loop at `min(max_bars, data bars)`. A nonempty realtime segment requires the complete supplied history and rejects a truncating value before execution — **verified**: `max_bars_limits_execution`, `realtime_rejects_a_truncated_historical_feed`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `max_collection_elements` | 100,000 | A budget of live collection elements (array items, matrix cells, map entries). Constructors and growth preflight the cap; explicit shrink returns budget. The VM collects unreachable objects at bar boundaries under arena or element pressure, marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, and heap reserve/collect tests. |
@@ -1540,7 +1579,12 @@ driver:
    committed, and rolls back to it with the same rule as a later tick. The
    committed run of the bar has already spent its `math.random` draws, fed TA
    engines, created drawings and fired alerts, so a re-run from the committed
-   state would apply the bar twice. Prior-bar cells that the bar's
+   state would apply the bar twice. For a strategy the VM keeps the broker's
+   start of the bar with it, taken before the bar's risk session begins, and
+   restores it on this first tick only: the committed run has already filled
+   and placed the bar's orders and sampled its equity, while the ticks of an
+   open bar deliberately keep the broker's state (see the strategy notes
+   above). Prior-bar cells that the bar's
    `table.delete` rewrote to `na` (such as `t[1]`) are outside the snapshot,
    so the VM journals them on that bar too and restores them with its start.
    `varip` cells keep their committed values, so they count the history
@@ -1567,10 +1611,34 @@ current-bar cell of every **non-`varip`** user slot, the per-slot `written`
 flags, every plot/color current-bar cell, every TA engine state, the bar-start
 collection heap, live drawing registry, alert-dedup set, and the `math.random`
 draw counter. Rollback restores these while retaining the heap graph named by
-`varip` cells. Snapshot allocations include duplicated
+`varip` cells. The start a re-run restores is the same snapshot, kept after
+the bar commits, plus for a strategy a broker checkpoint. The checkpoint
+clones the live state of the bar's start: the pending orders, exit recipes
+and open lots, the risk rules, and the fixed-size metrics, risk counters and
+margin state. Its size grows only with that live state (the order book and
+the open position), not with the length of the run. The parts that grow
+with the run are kept as marks: each per-bar lane's length and its entries
+from that bar on (strategy snapshots, equity, margin, currency rates), the
+number of report P&L samples, the number of order-fill alerts, and the
+closed-trade count. Until the next checkpoint the broker also journals each
+of the rows closed before it that leaves the retention window, so a restore
+can put it back. Only the latest checkpoint restores, and draining the
+order-fill alerts makes it stale; the VM drains them only from a copy of the broker
+when it builds a result, and at the end of a run. A strategy takes one at
+every realtime bar open and at the last history bar of a run with a realtime
+segment. Restoring a start does not return what the replaced run reserved
+against `max_vm_bytes_per_run` or `max_string_bytes_per_run`: those
+reservations are cumulative and never returned, so a re-run charges its own
+reservations on top, as appending the bar with the same ticks would, without
+the append's feed and output growth (**verified**:
+`a_rerun_charges_the_cumulative_reservations_again`). Snapshot allocations include duplicated
 slot/output cells, retained TA-engine payload, the heap arena (including
-collected slots), drawing/table state, and alert-dedup state. They are outside
-the deterministic `max_vm_bytes_per_run` byte counter. Other
+collected slots), drawing/table state, alert-dedup state and the broker
+checkpoint. They are outside the deterministic `max_vm_bytes_per_run` byte
+counter, including the start kept for a re-run: a session reserves what the
+same history without a realtime segment reserves, a re-run reserves nothing
+for its start, and an append reserves only its feed and output growth
+(**verified**: `the_kept_rerun_start_is_outside_the_vm_byte_counter`). Other
 collection/string/object and drawing limits constrain portions of the source
 state, but snapshot duplication can make peak process memory exceed that
 setting. There is no structural sharing.
