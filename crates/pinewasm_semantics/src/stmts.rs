@@ -2035,6 +2035,9 @@ impl<'r> Analyzer<'r> {
                 _ => None,
             })
         };
+        // Read while the initializer's names still mean what they meant in it:
+        // `len = len` in a block declares a second `len` below.
+        let folds_through_call = known_int.is_some() && self.ast_folds_through_call(value);
         // The same conditions stamp a calculated number for fixed `ta.*`
         // arguments, when the initializer has a foldable shape.
         let known_number = if is_varip
@@ -2150,7 +2153,7 @@ impl<'r> Analyzer<'r> {
         if let Some((_, true)) = known_int {
             self.ints_from_input_defaults.insert(id);
         }
-        if known_int.is_some() && self.ast_folds_through_call(value) {
+        if folds_through_call {
             self.ints_folded_through_calls.insert(id);
         }
         if let Some(formula) = ta_int_formula {

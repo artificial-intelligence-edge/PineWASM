@@ -22,6 +22,7 @@ const SOURCE_SEEDS: &[&str] = &[
     "//@version=6\nindicator(\"Arithmetic seed\")\nplot((close - open) / 2.0)\n",
     "//@version=6\nindicator(\"State seed\")\nvar count = 0\ncount := count + 1\nplot(count)\n",
     "//@version=6\nindicator(\"TA seed\")\nplot(ta.sma(close, 3))\n",
+    "//@version=6\nindicator(\"Length seed\")\nn = input.int(3)\nplot(ta.sma(close, math.max(math.min(n, 9) * 2 - 1, 2)))\n",
     BUDGET_SOURCE,
 ];
 
@@ -205,7 +206,7 @@ fn arbitrary_and_seed_mutated_source_compilation_is_total() {
 #[test]
 #[ignore = "release-gated by cargo xtask fuzz-smoke"]
 fn csil_json_decode_validate_and_valid_round_trip_are_total() {
-    for seed in SOURCE_SEEDS.iter().take(3) {
+    for seed in SOURCE_SEEDS.iter().filter(|seed| **seed != BUDGET_SOURCE) {
         let result = compile(seed, CompileOptions::default());
         let program = result.program.expect("first-party CSIL seed must compile");
         assert_valid_csil_round_trip(&program);

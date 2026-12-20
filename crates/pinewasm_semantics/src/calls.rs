@@ -1507,10 +1507,8 @@ impl<'r> Analyzer<'r> {
             return None;
         }
         match callee.name.as_str() {
-            name @ ("math.max" | "math.min") => {
-                let math_is_builtin =
-                    self.lookup_variable("math").is_none() && self.resolve_alias("math").is_none();
-                (math_is_builtin && args.len() >= 2).then_some(KnownIntCall::Extreme {
+            name @ ("math.max" | "math.min") if args.len() >= 2 && self.math_is_builtin() => {
+                Some(KnownIntCall::Extreme {
                     max: name == "math.max",
                     args,
                 })
@@ -1528,6 +1526,12 @@ impl<'r> Analyzer<'r> {
             },
             _ => None,
         }
+    }
+
+    /// Whether `math.` names the built-in namespace here: no variable or
+    /// import alias takes that name.
+    fn math_is_builtin(&self) -> bool {
+        self.lookup_variable("math").is_none() && self.resolve_alias("math").is_none()
     }
 
     /// Whether the value [`Self::ast_known_int`] gives `expr` comes through a
@@ -1789,11 +1793,8 @@ impl<'r> Analyzer<'r> {
                     "math.min" | "math.max" => args.len() >= 2,
                     _ => false,
                 };
-                let math_is_builtin = !callee.name.starts_with("math.")
-                    || (self.lookup_variable("math").is_none()
-                        && self.resolve_alias("math").is_none());
                 arity_ok
-                    && math_is_builtin
+                    && (!callee.name.starts_with("math.") || self.math_is_builtin())
                     && type_args.is_empty()
                     && args
                         .iter()

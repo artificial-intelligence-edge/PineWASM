@@ -4465,8 +4465,9 @@ fn one_resident_module_follows_calculated_lengths_across_evaluations() {
 
 #[test]
 fn guarded_lengths_build_a_module_that_follows_the_input() {
-    // A length guarded with `math.max`, `math.min` or `nz` is a fixed length
-    // of each run, so no call here needs a run-time window.
+    // `ta.highest` and `ta.lowest` read these lengths when the call runs. The
+    // other calls have no run-time window in a module, so their calculation is
+    // carried and evaluated once for each run.
     let script = |call: &str| {
         format!(
             "indicator(\"Guarded length\")\nn = input.int(10, \"Length\", minval=1)\nkind = input.string(\"A\", \"Kind\", options=[\"A\", \"B\"])\nx = {call}\nplot(na(x[1]) ? 0 : x > x[1] ? 1 : -1, \"Signal\")\n"
@@ -4485,8 +4486,12 @@ fn guarded_lengths_build_a_module_that_follows_the_input() {
         ("ta.wma(close, LEN)", "nz(n)", |n| n),
         ("ta.sma(close, LEN)", "math.max(n, 2)", |n| n.max(2)),
         ("ta.vwma(close, LEN)", "math.max(n, 2)", |n| n.max(2)),
-        ("ta.median(close, LEN)", "nz(n)", |n| n),
         ("ta.rsi(close, LEN)", "math.max(n, 3)", |n| n.max(3)),
+        (
+            "ta.cum(na(ta.pivothigh(close, LEN, 2)) ? 0 : 1)",
+            "nz(math.min(n, 30))",
+            |n| n.min(30),
+        ),
         // An average picked by an input, as a moving-average menu does.
         (
             "kind == \"A\" ? ta.sma(close, LEN) : ta.wma(close, LEN)",
@@ -4511,6 +4516,38 @@ fn guarded_lengths_build_a_module_that_follows_the_input() {
             seen.push(got);
         }
         assert_ne!(seen[0], seen[2], "{call} {guarded} follows the input");
+    }
+}
+
+#[test]
+fn guarded_extrema_take_no_room_from_fixed_windows() {
+    // A fixed window over an input reserves room for the longest legal length,
+    // and a module has room for 83 of them. The run-time window of a guarded
+    // extremum needs none of that room.
+    let script = |direct: &str, guarded: &dyn Fn(i64) -> String| {
+        let direct: String = (0..83)
+            .map(|i| format!("x += ta.highest(high + {i}, {direct})\n"))
+            .collect();
+        let guarded: String = (0..8)
+            .map(|i| format!("x -= ta.lowest(low - {i}, {})\n", guarded(i)))
+            .collect();
+        format!(
+            "indicator(\"Many extrema\")\nn = input.int(10, \"Length\", minval=1)\nx = 0.0\n{direct}{guarded}plot(na(x[1]) ? 0 : x > x[1] ? 1 : -1, \"Signal\")\n"
+        )
+    };
+    let source = script("n", &|i| format!("math.max(n, {})", 2 + i));
+    let wasm = compile_standalone_wasm_sliced(&source, 0, true).expect("builds");
+    let bars = spaced_walk(120, 3_600_000, false);
+    let mut module = StandaloneWasm::new(&wasm);
+    for n in [10_i64, 1, 25] {
+        let params = format!("\"params\":{{\"length\":{n}}},");
+        let got = posture_signals(&module.evaluate(&wire(&params, &bars)).expect("evaluates"));
+        let literal = script(&n.to_string(), &|i| n.max(2 + i).to_string());
+        assert_same_signals(
+            &got,
+            &vm_posture(&literal, 0, &bars, "60"),
+            &format!("length {n}"),
+        );
     }
 }
 

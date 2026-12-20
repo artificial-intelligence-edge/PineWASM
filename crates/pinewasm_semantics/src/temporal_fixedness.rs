@@ -257,6 +257,19 @@ impl Analyzer<'_> {
             .is_empty()
     }
 
+    /// [`Self::temporal_dependencies`] for a name, before its read is lowered.
+    pub(crate) fn symbol_is_temporal(&self, symbol: SymbolId) -> bool {
+        let book = self.temporal_fixedness.borrow();
+        book.roots.contains_key(&symbol)
+            || book
+                .current_layers
+                .iter()
+                .rev()
+                .find_map(|layer| layer.get(&symbol))
+                .or_else(|| book.current.get(&symbol))
+                .is_some_and(|roots| !roots.is_empty())
+    }
+
     /// Save the original dependency before a fixed serializer, selector or
     /// run-once capture replaces it with its initializer-shaped value.
     pub(crate) fn defer_temporal_fixedness_at(

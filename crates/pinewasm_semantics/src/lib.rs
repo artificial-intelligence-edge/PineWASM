@@ -303,7 +303,8 @@ struct Analyzer<'r> {
     /// another symbol is lowered. A host series for another symbol is
     /// selected by a fixed key, so calculated TA lengths keep their defaults.
     request_external_lowering: std::cell::Cell<bool>,
-    /// TA inside a secondary expression retains the request ABI's eager bindings.
+    /// TA inside a secondary expression retains the request ABI's eager
+    /// bindings, and has no run-time window.
     in_request_expression: bool,
     /// Arguments that already carry a `W0010`. An inlined helper is analyzed
     /// once per call, and each call would repeat the same warning.

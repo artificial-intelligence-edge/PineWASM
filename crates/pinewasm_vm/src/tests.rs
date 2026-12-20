@@ -3764,7 +3764,7 @@ fn tampered_slot_ring_is_rejected_before_nested_allocation() {
 #[test]
 fn preflight_charges_each_slot_its_own_ring() {
     let mut source = String::from(
-        "indicator(\"Many slots\")\nlen = input.int(5)\nh = ta.highest(high, bar_index < 0 ? 1 : len)\nx0 = close\n",
+        "indicator(\"Many slots\")\nlen = input.int(5)\nh = ta.highest(high, math.max(nz(len, 0), 1))\nx0 = close\n",
     );
     let chain = 990u32;
     for i in 1..chain {
@@ -3860,7 +3860,7 @@ fn preflight_charges_each_slot_its_own_ring() {
 #[test]
 fn preflight_still_refuses_many_deep_slot_rings() {
     let mut source = String::from(
-        "indicator(\"Deep slots\")\nlen = input.int(5)\nn = bar_index < 0 ? 1 : len\nacc = 0.0\n",
+        "indicator(\"Deep slots\")\nlen = input.int(5)\nn = math.max(nz(len, 0), 1)\nacc = 0.0\n",
     );
     let deep = 100;
     for i in 0..deep {

@@ -361,15 +361,17 @@ zero-length selection, including when a helper forwards the input
 ([`direct_chart_ta_inputs_fail_only_when_the_call_runs`](../crates/pinewasm_vm/src/ta_input_install.rs),
 [`a_series_parameter_forwarding_a_direct_input_preserves_the_length_guard`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs)).
 
-A window length written with `math.max`, `math.min` or `nz` over int inputs is
-a fixed length that follows the selected input
+A window length written with `math.max`, `math.min` or `nz` over int inputs
+follows the selected input
 ([`calculated_lengths_follow_the_selected_input`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs),
 [`guarded_lengths_build_a_module_that_follows_the_input`](../crates/pinewasm_aot/tests/standalone_wasm.rs)).
-It stays a run-time length where a fixed one could reject a run that skips the
-call, or count another window
+It is a run-time length where a fixed one could reject a run that skips the
+call, or give other values
 ([`a_selection_that_turns_off_a_guarded_call_still_runs`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs),
 [`a_skipped_call_whose_length_can_divide_by_zero_still_runs`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs),
-[`a_guarded_window_keeps_counting_bars_off_the_plain_path`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs)).
+[`a_guarded_length_held_in_a_reassigned_var_keeps_its_route`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs),
+[`a_guarded_window_keeps_counting_bars`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs),
+[`a_guarded_statistic_keeps_its_values_over_gaps`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs)).
 
 | Feature | Status | Tests | Notes |
 |---|---|---|---|

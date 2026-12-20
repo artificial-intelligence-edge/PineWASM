@@ -164,18 +164,23 @@ impl<'r> Analyzer<'r> {
     /// length can still be known at compile time (a helper parameter bound to
     /// a constant argument), but it is not a `simple int`.
     fn ast_reads_series_name(&self, expr: &ast::Expr) -> bool {
+        self.ast_reads_name(expr, &|symbol| {
+            self.symbols[symbol.0 as usize].qualifier > Qualifier::Simple
+        })
+    }
+
+    /// Whether a length expression reads a name that `wanted` accepts.
+    fn ast_reads_name(&self, expr: &ast::Expr, wanted: &dyn Fn(SymbolId) -> bool) -> bool {
         match expr {
-            ast::Expr::Group { inner, .. } => self.ast_reads_series_name(inner),
-            ast::Expr::Unary { operand, .. } => self.ast_reads_series_name(operand),
+            ast::Expr::Group { inner, .. } => self.ast_reads_name(inner, wanted),
+            ast::Expr::Unary { operand, .. } => self.ast_reads_name(operand, wanted),
             ast::Expr::Binary { lhs, rhs, .. } => {
-                self.ast_reads_series_name(lhs) || self.ast_reads_series_name(rhs)
+                self.ast_reads_name(lhs, wanted) || self.ast_reads_name(rhs, wanted)
             }
-            ast::Expr::Ident(name) => self.lookup_variable(&name.name).is_some_and(|symbol| {
-                self.symbols[symbol.0 as usize].qualifier > Qualifier::Simple
-            }),
+            ast::Expr::Ident(name) => self.lookup_variable(&name.name).is_some_and(wanted),
             ast::Expr::Call { args, .. } => args
                 .iter()
-                .any(|arg| self.ast_reads_series_name(&arg.value)),
+                .any(|arg| self.ast_reads_name(&arg.value, wanted)),
             _ => false,
         }
     }
@@ -185,17 +190,22 @@ impl<'r> Analyzer<'r> {
     /// length when the call runs; the fixed form checks it before the first
     /// bar and counts on one execution a bar. So the fixed form takes over
     /// only where a loop does not repeat the call, the input defaults give a
-    /// length inside `min..=max`, a formula follows every other selection,
-    /// and no selection turns off a call behind a condition by a length below
-    /// `min` (`n > 0 ? ta.sma(close, nz(n)) : close`).
+    /// length inside `min..=max`, no later `:=` changes a persistent name the
+    /// length reads, a formula follows every other selection, and no selection
+    /// turns off a call behind a condition by a length below `min`
+    /// (`n > 0 ? ta.sma(close, nz(n)) : close`). A request has no run-time
+    /// window to keep.
     fn keeps_runtime_length(&self, length: &ast::Expr, (min, max): (i64, i64)) -> bool {
         let Some((value, uses_input_default)) = self.ast_known_int(length) else {
             return false;
         };
-        if !self.ast_folds_through_call(length) {
+        if self.in_request_expression || !self.ast_folds_through_call(length) {
             return false;
         }
-        if self.repeated_operand_depth > 0 || !(min..=max).contains(&value) {
+        if self.repeated_operand_depth > 0
+            || !(min..=max).contains(&value)
+            || self.ast_reads_name(length, &|symbol| self.symbol_is_temporal(symbol))
+        {
             return true;
         }
         if !uses_input_default {
@@ -222,15 +232,15 @@ impl<'r> Analyzer<'r> {
                 || self.keeps_runtime_length(length, TA_LENGTH_RANGE))
     }
 
-    /// [`Self::takes_runtime_length`] for a function whose two forms differ
-    /// when bars skip the call: the run-time window counts bars, the fixed
-    /// one executions. A length known only through a `math.max`, `math.min`
-    /// or `nz` call keeps counting bars there.
+    /// Whether a length takes the run-time window of `ta.highest`, `ta.lowest`,
+    /// `ta.median`, `ta.mode` or `ta.range`. The two windows of an extremum
+    /// differ on bars that skip the call, and those of a statistic over `na`
+    /// cells. So a length known only through a `math.max`, `math.min` or `nz`
+    /// call, which had no compile-time value before those were read, keeps the
+    /// run-time window and its values. No request evaluates these functions.
     fn takes_runtime_window(&self, length: &ast::Expr) -> bool {
-        self.takes_runtime_length(length)
-            || (self.call_may_be_skipped()
-                && self.ast_const_int(length).is_some()
-                && self.ast_folds_through_call(length))
+        self.ast_ta_input(length).is_none()
+            && (self.ast_const_int(length).is_none() || self.ast_folds_through_call(length))
     }
 
     /// Whether the call being analyzed sits in an `if` or `switch` branch, a
@@ -1239,12 +1249,7 @@ impl<'r> Analyzer<'r> {
         }
         self.warn_if_not_executed_every_bar("`ta.ema` call", "this call's series state", span);
         let slot = self.allocate_synthetic_slot(Type::Float, span);
-        // A guarded length that the defaults put out of range has no usable
-        // default for a request's secondary context.
-        let default_length = self
-            .ast_known_int(&args[1])
-            .filter(|(value, _)| (TA_LENGTH_RANGE.0..=TA_LENGTH_RANGE.1).contains(value));
-        if let Some((default_length, true)) = default_length {
+        if let Some((default_length, true)) = self.ast_known_int(&args[1]) {
             self.input_default_ema_lengths.insert(slot, default_length);
             if let Some(ops) = self.default_derived_formula(&args[1], default_length) {
                 self.input_formula_ema_lengths.insert(slot, ops);
