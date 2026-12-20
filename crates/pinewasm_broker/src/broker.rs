@@ -5627,7 +5627,15 @@ mod tests {
     fn broker_state(broker: &Broker) -> String {
         let mut broker = broker.clone();
         broker.trade_evictions = None;
-        alloc::format!("{broker:?}")
+        let state = alloc::format!("{broker:?}");
+        if !cfg!(miri) {
+            return state;
+        }
+        // `f64::max` and `f64::min` of two zeros may return either one, and
+        // Miri picks at random, so two equal runs can differ in a zero's sign.
+        [",", ")", "]", " "].iter().fold(state, |state, end| {
+            state.replace(&alloc::format!("-0.0{end}"), &alloc::format!("0.0{end}"))
+        })
     }
 
     /// Takes a bar-start checkpoint of `broker` at `bar`, runs the bar with
