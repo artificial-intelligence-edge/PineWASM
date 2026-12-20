@@ -205,6 +205,46 @@ fn a_field_default_is_a_literal_a_built_in_or_an_enum_member() {
     }
 }
 
+/// A block-form `if`, `switch` or loop as a field default is another
+/// expression, so it is the one `E0236`: the field after it parses and
+/// adds no error of its own.
+#[test]
+fn a_block_form_field_default_is_the_one_default_error() {
+    for default in [
+        "if close > open\n        1\n    else\n        2",
+        "switch\n        close > open => 1\n        => 2",
+        "for i = 0 to 1\n        i",
+        "while false\n        1",
+    ] {
+        let source = format!(
+            "indicator(\"F\")\ntype T\n    int f = {default}\n    int g = 0\nplot(T.new().g)"
+        );
+        let result = compile_src(&source);
+        let [diagnostic] = result.diagnostics.as_slice() else {
+            panic!("one diagnostic for {source:?}: {:?}", result.diagnostics);
+        };
+        assert!(!result.success);
+        assert_eq!(
+            diagnostic.code.as_deref(),
+            Some(pinewasm_span::codes::E0236),
+            "{source:?}"
+        );
+        assert_eq!(
+            diagnostic.message,
+            "a field default must be a literal, a built-in variable or constant, or an enum member"
+        );
+        // It points at the default of `f`, not at the field `g` after it.
+        // `compile_src` puts `//@version=6\n` before the source.
+        let start = "//@version=6\n".len() + source.find(default).expect("the default");
+        let span = diagnostic.primary_span().expect("a labelled span");
+        assert_eq!(
+            (span.start as usize, span.end as usize),
+            (start, start + default.len()),
+            "{source:?}"
+        );
+    }
+}
+
 #[test]
 fn a_script_uses_at_most_64_plot_counts() {
     assert_compiles(&format!("indicator(\"C\")\n{}", repeat(64, "plot(close)")));
