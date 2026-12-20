@@ -755,6 +755,31 @@ fn hosted_instructions_match_the_interpreter() {
     }
 }
 
+/// One linked module, run with two choices of its inputs: each run resolves the
+/// timeframe and the host symbol its own inputs select.
+#[test]
+fn input_driven_requests_match_the_interpreter_on_each_run() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Requests\")\nfirst = input.bool(true)\nsymbol = first ? \"NASDAQ:AAPL\" : \"NASDAQ:MSFT\"\ntf = first ? \"1W\" : \"1M\"\nplot(request.security(syminfo.tickerid, tf, close))\nplot(request.security(syminfo.tickerid, tf, close - open))\nplot(request.security(symbol, tf, close))\n",
+    );
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let mut data = synthetic_data(37);
+    let lane = |sign: f64| (0..37).map(|bar| sign * f64::from(bar)).collect::<Vec<_>>();
+    data.request_data
+        .insert("security/NASDAQ:AAPL/1W/close".into(), lane(1.0));
+    data.request_data
+        .insert("security/NASDAQ:MSFT/1M/close".into(), lane(-1.0));
+    for (first, sign) in [(true, 1.0), (false, -1.0), (true, 1.0)] {
+        let mut options = RunOptions::default();
+        options.inputs.insert(0, InputValue::Bool(first));
+        let reference = run(&program, &data, &options);
+        let host: Vec<Value> = lane(sign).into_iter().map(Value::Float).collect();
+        assert_eq!(reference.plots[2].values, host, "first = {first}");
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, data.bars(), &format!("first = {first}"));
+    }
+}
+
 #[test]
 fn table_delete_aliases_refuse_native_and_run_through_run_program() {
     let source = r#"//@version=6

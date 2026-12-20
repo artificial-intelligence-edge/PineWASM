@@ -21515,6 +21515,286 @@ fn security_input_timeframe_below_chart_reports_runtime_error() {
     );
 }
 
+/// Run `source` once and count the request timeframes and host selectors the
+/// run resolves.
+fn run_counting_request_resolutions(
+    source: &str,
+    data: &MarketData,
+    options: &RunOptions,
+) -> (crate::RunOutcome, u64) {
+    let program = compile(source);
+    crate::request_resolutions::take();
+    let outcome = crate::run(&program, data, options);
+    let resolutions = crate::request_resolutions::take();
+    (outcome, resolutions)
+}
+
+#[test]
+fn each_request_call_resolves_its_timeframe_and_selector_once_per_run() {
+    let data = nineteen_daily_closes();
+    for (body, resolutions) in [
+        // Literal seconds need no resolution. A week literal does: it keeps its
+        // calendar unit in an encoded expression.
+        ("plot(request.security(syminfo.tickerid, \"2D\", close))\n", 0),
+        ("plot(request.security(syminfo.tickerid, \"1W\", close))\n", 1),
+        ("plot(request.security(syminfo.tickerid, timeframe.period, close))\n", 1),
+        (
+            "tf = input.timeframe(\"1W\")\nplot(request.security(syminfo.tickerid, tf, close))\n",
+            1,
+        ),
+        // Two calls, one plain and one compound.
+        (
+            "week = input.bool(true)\ntf = week ? \"1W\" : \"2W\"\nplot(request.security(syminfo.tickerid, tf, close))\nplot(request.security(syminfo.tickerid, tf, close + 1.0))\n",
+            2,
+        ),
+        // A host series needs its selector, and its timeframe when that is not
+        // literal seconds.
+        ("plot(request.security(\"EXCHANGE:ACME\", \"1D\", close))\n", 1),
+        (
+            "first = input.bool(true)\nsymbol = first ? \"NASDAQ:AAPL\" : \"NASDAQ:MSFT\"\ntf = first ? \"1W\" : \"1M\"\nplot(request.security(symbol, tf, close))\n",
+            2,
+        ),
+        ("plot(request.dividends(\"NASDAQ:AAPL\"))\n", 1),
+        // A call inside a loop is one call.
+        (
+            "tf = input.timeframe(\"1W\")\ntotal = 0.0\nfor i = 1 to 3\n    total += nz(request.security(syminfo.tickerid, tf, close))\nplot(total)\n",
+            1,
+        ),
+        // A call that never runs resolves nothing.
+        (
+            "tf = input.timeframe(\"1W\")\nplot(bar_index < 0 ? request.security(syminfo.tickerid, tf, close) : 0.0)\n",
+            0,
+        ),
+    ] {
+        let source = format!("//@version=6\nindicator(\"S\")\n{body}");
+        let (outcome, counted) =
+            run_counting_request_resolutions(&source, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{body}: {:?}", outcome.errors);
+        assert_eq!(outcome.bars_executed, 19, "{body}");
+        assert_eq!(counted, resolutions, "{body}");
+    }
+}
+
+#[test]
+fn a_prepared_program_resolves_request_inputs_again_on_each_run() {
+    let prepared = crate::PreparedProgram::new(compile(
+        "//@version=6\nindicator(\"S\")\nweek = input.bool(true)\ntf = week ? \"1W\" : \"2W\"\nsymbol = week ? \"NASDAQ:AAPL\" : \"NASDAQ:MSFT\"\nplot(request.security(syminfo.tickerid, tf, close))\nplot(request.security(symbol, \"1D\", close))\n",
+    ))
+    .expect("prepared");
+    let mut data = nineteen_daily_closes();
+    data.request_data
+        .insert("security/NASDAQ:AAPL/1D/close".into(), vec![31.0; 19]);
+    data.request_data
+        .insert("security/NASDAQ:MSFT/1D/close".into(), vec![47.0; 19]);
+    for (week, timeframe, host) in [(true, "1W", 31.0), (false, "2W", 47.0), (true, "1W", 31.0)] {
+        let mut options = RunOptions::default();
+        options
+            .inputs
+            .insert(0, pinewasm_hir::InputValue::Bool(week));
+        let outcome = prepared.run(&data, &options);
+        assert!(
+            outcome.errors.is_empty(),
+            "{timeframe}: {:?}",
+            outcome.errors
+        );
+        let literal = security_expr_plot(&format!(
+            "//@version=6\nindicator(\"S\")\nplot(request.security(syminfo.tickerid, \"{timeframe}\", close))\n"
+        ));
+        assert_eq!(floats(&outcome.plots[0].values), literal, "{timeframe}");
+        assert_eq!(floats(&outcome.plots[1].values), vec![Some(host); 19]);
+    }
+}
+
+#[test]
+fn two_calls_of_one_helper_keep_their_own_request_timeframes() {
+    let outcome = run(
+        &compile(
+            "//@version=6\nindicator(\"S\")\nfetch(tf) =>\n    request.security(syminfo.tickerid, tf, close)\na = input.timeframe(\"1W\")\nb = input.timeframe(\"2W\")\nplot(fetch(a))\nplot(fetch(b))\n",
+        ),
+        &nineteen_daily_closes(),
+        &RunOptions::default(),
+    );
+    assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+    for (plot, timeframe) in ["1W", "2W"].into_iter().enumerate() {
+        let literal = security_expr_plot(&format!(
+            "//@version=6\nindicator(\"S\")\nplot(request.security(syminfo.tickerid, \"{timeframe}\", close))\n"
+        ));
+        assert_eq!(floats(&outcome.plots[plot].values), literal, "{timeframe}");
+    }
+    assert_ne!(outcome.plots[0].values, outcome.plots[1].values);
+}
+
+#[test]
+fn a_request_timeframe_error_waits_for_the_first_bar_that_runs_the_call() {
+    let program = compile(
+        "//@version=6\nindicator(\"S\")\ntf = input.timeframe(\"1W\")\nplot(bar_index >= 3 ? request.security(syminfo.tickerid, tf, close) : 0.0)\n",
+    );
+    for (timeframe, kind) in [
+        ("60", RuntimeErrorKind::SecurityTimeframeBelowChart),
+        ("999999999999999M", RuntimeErrorKind::Unsupported),
+    ] {
+        let mut options = RunOptions::default();
+        options
+            .inputs
+            .insert(0, pinewasm_hir::InputValue::String(timeframe.into()));
+        let outcome = run(&program, &nine_daily_closes(), &options);
+        assert_eq!(outcome.errors.len(), 1, "{timeframe}: {:?}", outcome.errors);
+        assert_eq!(outcome.errors[0].kind, kind, "{timeframe}");
+        assert_eq!(outcome.errors[0].bar_index, Some(3), "{timeframe}");
+        assert_eq!(outcome.bars_executed, 3, "{timeframe}");
+    }
+}
+
+#[test]
+fn a_session_resolves_request_inputs_once_across_history_and_ticks() {
+    let program = compile(
+        "//@version=6\nindicator(\"S\")\nweek = input.bool(true)\ntf = week ? \"1W\" : \"2W\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
+    );
+    // Seven daily bars: the first weekly bucket closes at bar 6, so bar 7
+    // starts a new one whose close is the latest tick.
+    let data = monday_daily_closes(&[100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0]);
+    crate::request_resolutions::take();
+    let mut session =
+        crate::IncrementalSession::new(&program, &data, &RunOptions::default()).expect("session");
+    for (price, is_bar_close) in [(200.0, false), (210.0, false), (220.0, true)] {
+        let mut next = tick(7, price, is_bar_close);
+        next.time = data.time_at(6) + crate::MS_PER_DAY;
+        let outcome = session.advance(&[next]);
+        assert!(outcome.errors.is_empty(), "{price}: {:?}", outcome.errors);
+        let values = floats(&outcome.plots[0].values);
+        assert_eq!(values[6..], [Some(106.0), Some(price)]);
+    }
+    assert_eq!(crate::request_resolutions::take(), 1);
+}
+
+/// A linked module's host moves its state in and out of the interpreter; the
+/// resolved requests move with it.
+#[test]
+fn a_host_state_round_trip_keeps_request_resolutions() {
+    let program = std::sync::Arc::new(compile(
+        "//@version=6\nindicator(\"S\")\nfirst = input.bool(true)\nsymbol = first ? \"NASDAQ:AAPL\" : \"NASDAQ:MSFT\"\ntf = first ? \"1W\" : \"1M\"\nplot(request.security(symbol, tf, close))\n",
+    ));
+    let options = std::sync::Arc::new(RunOptions::default());
+    let selector = "security/NASDAQ:AAPL/1W/close";
+    let mut data = nine_daily_closes();
+    data.request_data.insert(selector.into(), vec![31.0; 9]);
+    let pc = program
+        .main()
+        .code
+        .iter()
+        .position(|instr| matches!(instr, pinewasm_csil::CsilInstr::ReadSecurity { .. }))
+        .expect("a request instruction");
+    let mut state = crate::AotVmState::new(&program, data, &options, 9);
+    crate::request_resolutions::take();
+    for bar in 0..3 {
+        let mut vm = crate::Vm::from_aot_state(&program, &options, 9, bar, &mut state);
+        let mut budget = u64::MAX;
+        vm.exec_host_site(pc, &mut budget)
+            .expect("the hosted request");
+        assert_eq!(vm.stack.pop(), Some(Value::Float(31.0)), "bar {bar}");
+        vm.into_aot_state(&mut state);
+    }
+    // One timeframe and one selector, charged once.
+    assert_eq!(crate::request_resolutions::take(), 2);
+    assert_eq!(state.bytes_reserved, selector.len());
+}
+
+/// A selector first resolved on a live tick is kept, and charged once, while
+/// further ticks roll that bar back.
+#[test]
+fn live_ticks_keep_a_host_selector_and_its_charge() {
+    let program = compile(
+        "//@version=6\nindicator(\"S\")\nplot(barstate.isrealtime ? request.security(\"EXCHANGE:ACME\", \"1D\", close) : 0.0)\n",
+    );
+    let selector = "security/EXCHANGE:ACME/1D/close";
+    let mut data = nine_daily_closes();
+    data.request_data.insert(selector.into(), vec![7.0; 9]);
+    crate::request_resolutions::take();
+    let mut session =
+        crate::IncrementalSession::new(&program, &data, &RunOptions::default()).expect("session");
+    assert_eq!(crate::request_resolutions::take(), 0);
+    let before = session.vm.bytes_reserved;
+    for price in [200.0, 210.0, 220.0] {
+        let mut next = tick(8, price, false);
+        next.time = data.time_at(8);
+        let outcome = session.advance(&[next]);
+        assert!(outcome.errors.is_empty(), "{price}: {:?}", outcome.errors);
+        assert_eq!(floats(&outcome.plots[0].values)[8], Some(7.0), "{price}");
+        assert_eq!(
+            session.vm.bytes_reserved,
+            before + selector.len(),
+            "{price}"
+        );
+    }
+    assert_eq!(crate::request_resolutions::take(), 1);
+}
+
+/// With no room for the selector, a timeframe that cannot be used is still
+/// the error that is reported.
+#[test]
+fn a_request_timeframe_error_comes_before_the_selector_memory_limit() {
+    let program = compile(
+        "//@version=6\nindicator(\"S\")\ntf = input.timeframe(\"1W\")\nplot(request.security(\"EXCHANGE:ACME\", tf, close))\n",
+    );
+    let data = nine_daily_closes();
+    for (timeframe, kind) in [
+        ("1W", RuntimeErrorKind::VmMemoryLimitExceeded),
+        ("999999999999999M", RuntimeErrorKind::Unsupported),
+    ] {
+        let mut options = RunOptions::default();
+        options
+            .inputs
+            .insert(0, pinewasm_hir::InputValue::String(timeframe.into()));
+        options.max_vm_bytes_per_run = crate::vm_preallocation_bytes(
+            &program,
+            &data,
+            &options,
+            data.bars(),
+            program.history_ring() as usize,
+        )
+        .expect("bounded base projection");
+        let outcome = run(&program, &data, &options);
+        assert_eq!(outcome.errors.len(), 1, "{timeframe}: {:?}", outcome.errors);
+        assert_eq!(outcome.errors[0].kind, kind, "{timeframe}");
+        assert_eq!(outcome.errors[0].bar_index, Some(0), "{timeframe}");
+    }
+}
+
+#[test]
+fn a_resolved_host_selector_is_charged_to_the_vm_memory_limit_once() {
+    let program = compile(
+        "//@version=6\nindicator(\"S\")\nplot(request.security(\"EXCHANGE:ACME\", \"1D\", close))\n",
+    );
+    let selector = "security/EXCHANGE:ACME/1D/close";
+    let mut data = nine_daily_closes();
+    data.request_data.insert(selector.into(), vec![7.0; 9]);
+    let base = crate::vm_preallocation_bytes(
+        &program,
+        &data,
+        &RunOptions::default(),
+        data.bars(),
+        program.history_ring() as usize,
+    )
+    .expect("bounded base projection");
+    let run_within = |max_vm_bytes_per_run| {
+        let options = RunOptions {
+            max_vm_bytes_per_run,
+            ..RunOptions::default()
+        };
+        run(&program, &data, &options)
+    };
+    let fits = run_within(base + selector.len());
+    assert!(fits.errors.is_empty(), "errors: {:?}", fits.errors);
+    assert_eq!(floats(&fits.plots[0].values), vec![Some(7.0); 9]);
+    let refused = run_within(base + selector.len() - 1);
+    assert_eq!(refused.errors.len(), 1, "{:?}", refused.errors);
+    assert_eq!(
+        refused.errors[0].kind,
+        RuntimeErrorKind::VmMemoryLimitExceeded
+    );
+    assert_eq!(refused.bars_executed, 0);
+}
+
 #[test]
 fn security_reassignable_input_timeframe_is_not_frozen_through_function() {
     let codes = security_error_codes(
