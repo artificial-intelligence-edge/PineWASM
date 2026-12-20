@@ -5628,14 +5628,40 @@ mod tests {
         let mut broker = broker.clone();
         broker.trade_evictions = None;
         let state = alloc::format!("{broker:?}");
-        if !cfg!(miri) {
-            return state;
-        }
         // `f64::max` and `f64::min` of two zeros may return either one, and
         // Miri picks at random, so two equal runs can differ in a zero's sign.
-        [",", ")", "]", " "].iter().fold(state, |state, end| {
-            state.replace(&alloc::format!("-0.0{end}"), &alloc::format!("0.0{end}"))
-        })
+        if cfg!(miri) {
+            without_zero_signs(&state)
+        } else {
+            state
+        }
+    }
+
+    /// `text` with every `-0.0` written as `0.0`. It looks only at the minus
+    /// signs: Miri needs minutes to search a long text for a longer pattern.
+    fn without_zero_signs(text: &str) -> String {
+        let mut parts = text.split('-');
+        let mut out = String::from(parts.next().unwrap_or_default());
+        for part in parts {
+            let zero = part
+                .strip_prefix("0.0")
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
+            if !zero {
+                out.push('-');
+            }
+            out.push_str(part);
+        }
+        out
+    }
+
+    #[test]
+    fn only_a_negative_zero_loses_its_sign() {
+        assert_eq!(
+            without_zero_signs(
+                "[-0.0, -0.05, 0.0, -1.0, 1e-5, -0.001] Some(-0.0) { x: -0.0 } -0.0"
+            ),
+            "[0.0, -0.05, 0.0, -1.0, 1e-5, -0.001] Some(0.0) { x: 0.0 } 0.0"
+        );
     }
 
     /// Takes a bar-start checkpoint of `broker` at `bar`, runs the bar with
@@ -5718,6 +5744,7 @@ mod tests {
     /// The order-fill alerts grow with every fill that carries an alert
     /// message, and the VM drains them only at the end of a run, so a
     /// checkpoint keeps their count, not a copy. Here every one of 200 bars
+    /// (8 under Miri, which needs minutes for the text of the longer run)
     /// reverses with an alert, and the bar after the checkpoint adds one
     /// more on top of them; the restore drops exactly that one.
     #[test]
@@ -5731,7 +5758,7 @@ mod tests {
             };
             b.place_entry("F".into(), sign, Some(1.0), None, None, alert);
         };
-        let bars = 200;
+        let bars = if cfg!(miri) { 8 } else { 200 };
         for bar in 0..bars {
             broker.sync_currency_rate(bar, None);
             script_bar(&mut broker, bar, (100.0, 101.0, 99.0, 100.0), |b| {
