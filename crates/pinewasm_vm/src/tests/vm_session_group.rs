@@ -7,3 +7,4 @@ mod fill_recalculation;
 mod random_rollback;
 mod resample_extremes;
 mod snapshot_round_trip;
+mod strategy_rerun;
