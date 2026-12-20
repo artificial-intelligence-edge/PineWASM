@@ -43,6 +43,7 @@
 use crate::{
     BrokerError, BrokerLimits, CommissionSplit, StrategyPosition, StrategyProperties, StrategyTrade,
 };
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -58,6 +59,33 @@ const MAX_RETAINED_FILLED_ORDERS: u64 = 9_000;
 /// the retention window as soon as this fill does.
 fn retention_ordinal(trade: &StrategyTrade) -> u64 {
     trade.entry_order_ordinal.min(trade.exit_order_ordinal)
+}
+
+/// The closed-trade rows evicted since the latest bar-start checkpoint that a
+/// restore puts back (see [`Broker::bar_start_checkpoint`]).
+#[derive(Debug, Clone)]
+struct TradeEvictions {
+    /// The checkpoint this journal belongs to.
+    generation: u64,
+    /// The closed-trade count at that checkpoint. A restore drops every row
+    /// closed since, so those are not journaled, and the journal never holds
+    /// more rows than the ledger did at the checkpoint.
+    closed_before: u32,
+    rows: Vec<StrategyTrade>,
+}
+
+impl TradeEvictions {
+    /// Whether a restore needs `trade` back.
+    fn journals(&self, trade: &StrategyTrade) -> bool {
+        !closed_since(trade, self.closed_before)
+    }
+}
+
+/// Whether `trade` closed after the first `closed_before` trades had.
+/// `record_closed_trade` stamps each row with the count of trades closed
+/// before it.
+fn closed_since(trade: &StrategyTrade, closed_before: u32) -> bool {
+    trade.index.is_some_and(|index| index >= closed_before)
 }
 
 /// Bounds over the retained closed-trade rows that let the broker evict
@@ -104,12 +132,24 @@ impl TradeRetention {
     /// is therefore needed only when that floor is below
     /// `first_retained_order`. The pass recomputes both bounds, so every full
     /// pass is paid for by a different out-of-order row leaving the window.
-    fn prune(&mut self, trades: &mut VecDeque<StrategyTrade>, first_retained_order: u64) {
+    ///
+    /// With `evicted`, the removed rows that journal keeps are appended to it,
+    /// in the order they were removed.
+    fn prune(
+        &mut self,
+        trades: &mut VecDeque<StrategyTrade>,
+        first_retained_order: u64,
+        mut evicted: Option<&mut TradeEvictions>,
+    ) {
         while trades
             .front()
             .is_some_and(|trade| retention_ordinal(trade) < first_retained_order)
         {
-            trades.pop_front();
+            if let (Some(trade), Some(evicted)) = (trades.pop_front(), evicted.as_deref_mut()) {
+                if evicted.journals(&trade) {
+                    evicted.rows.push(trade);
+                }
+            }
         }
         if trades.is_empty() {
             *self = Self::new();
@@ -119,6 +159,11 @@ impl TradeRetention {
             trades.retain(|trade| {
                 let ordinal = retention_ordinal(trade);
                 if ordinal < first_retained_order {
+                    if let Some(evicted) = evicted.as_deref_mut() {
+                        if evicted.journals(trade) {
+                            evicted.rows.push(trade.clone());
+                        }
+                    }
                     return false;
                 }
                 if ordinal < newest_ordinal {
@@ -528,7 +573,8 @@ pub struct Broker {
     opening_execution_long_occupancy: u32,
     opening_execution_short_occupancy: u32,
     next_lot_id: u64,
-    /// Explicit `alert_message` events produced by successful order fills.
+    /// Explicit `alert_message` events produced by successful order fills,
+    /// in fill order, until [`Self::take_order_fill_alerts`] drains them.
     order_fill_alerts: Vec<OrderFillAlert>,
     /// Same-tick fills created by `strategy.close*(immediately=true)`.  The VM
     /// drains this counter after an execution to schedule
@@ -544,6 +590,10 @@ pub struct Broker {
     /// `record_closed_trade` and leaves through `prune_closed_trade_detail`,
     /// which keep these current.
     trade_retention: TradeRetention,
+    /// The rows closed before the latest bar-start checkpoint that
+    /// `prune_closed_trade_detail` has evicted from `trades` since. `None`
+    /// until a checkpoint is taken, so a run without one journals nothing.
+    trade_evictions: Option<TradeEvictions>,
     /// Number of successfully executed broker orders across the whole run.
     /// The current value is also the zero-based ordinal assigned to the next
     /// successful fill. One multi-lot close or reversal advances it once.
@@ -629,6 +679,151 @@ pub struct Broker {
     /// Optional bounds on the growable state, checked by the bar-walk entry
     /// points. Defaults to unlimited, matching the interpreter's behavior.
     limits: BrokerLimits,
+}
+
+/// The lanes that hold one entry per bar.
+#[derive(Debug, Clone, Default)]
+struct BarLanes {
+    snapshots: Vec<Option<StrategySnapshot>>,
+    equity: Vec<f64>,
+    margin_used: Vec<f64>,
+    currency_rates: Vec<Option<f64>>,
+}
+
+/// The entries of each per-bar lane from one bar on, with the index each
+/// copy starts at. A lane can be shorter than the bar (a bar skipped by
+/// `calc_bars_count` records no strategy snapshot), and a later bar fills the
+/// gap, so each lane keeps its own start.
+#[derive(Debug, Clone)]
+struct LaneTail {
+    from: [usize; 4],
+    entries: BarLanes,
+}
+
+impl BarLanes {
+    /// A copy of the entries from `bar` on.
+    fn tail(&self, bar: usize) -> LaneTail {
+        let from = [
+            bar.min(self.snapshots.len()),
+            bar.min(self.equity.len()),
+            bar.min(self.margin_used.len()),
+            bar.min(self.currency_rates.len()),
+        ];
+        LaneTail {
+            from,
+            entries: BarLanes {
+                snapshots: self.snapshots[from[0]..].to_vec(),
+                equity: self.equity[from[1]..].to_vec(),
+                margin_used: self.margin_used[from[2]..].to_vec(),
+                currency_rates: self.currency_rates[from[3]..].to_vec(),
+            },
+        }
+    }
+
+    /// Put every lane back to its length and entries when `tail` was taken.
+    /// The entries before each lane's start were not changed since.
+    fn restore(&mut self, tail: &LaneTail) {
+        let LaneTail { from, entries } = tail;
+        self.snapshots.truncate(from[0]);
+        self.snapshots.extend_from_slice(&entries.snapshots);
+        self.equity.truncate(from[1]);
+        self.equity.extend_from_slice(&entries.equity);
+        self.margin_used.truncate(from[2]);
+        self.margin_used.extend_from_slice(&entries.margin_used);
+        self.currency_rates.truncate(from[3]);
+        self.currency_rates
+            .extend_from_slice(&entries.currency_rates);
+    }
+}
+
+/// The broker state at the start of one bar, recorded by
+/// [`Broker::bar_start_checkpoint`]. Orders, fills and the position persist
+/// across the ticks of a realtime bar, so a tick rollback does not use this.
+/// A tick that re-runs a bar after it committed does: the committed run has
+/// already filled the bar's orders, placed new ones, counted its fills
+/// against the risk rules and sampled its equity, and a re-run from that
+/// state would apply the bar twice.
+///
+/// Its size does not grow with the length of the run: the closed-trade
+/// rows, the report P&L samples, the order-fill alerts and the per-bar lanes
+/// before `bar` are kept as marks, not copies. What it does copy is the live
+/// state of the bar's start: the order book, exit recipes and open lots, the
+/// risk rules, and fixed-size counters and metrics.
+#[derive(Debug, Clone)]
+pub struct BarStartCheckpoint {
+    /// Which checkpoint of its broker this is; the eviction journal is kept
+    /// for the latest one only.
+    generation: u64,
+    /// The broker with its run history taken out.
+    state: Box<Broker>,
+    /// The per-bar lane entries from `bar` on.
+    tail: LaneTail,
+    /// The number of report P&L samples.
+    report_pnl_samples: usize,
+    /// The number of order-fill alerts not yet drained.
+    order_fill_alerts: usize,
+}
+
+/// The parts of the broker that grow with the length of the run, which a
+/// bar-start checkpoint records as marks instead of copying. A bar changes
+/// each of them only in ways a mark can undo:
+/// - it appends to the per-bar lanes from its own index on (a copy of those
+///   entries is kept);
+/// - it appends report P&L samples and order-fill alerts (their counts are
+///   kept; a drain of the alerts makes the checkpoint stale, see
+///   [`Broker::take_order_fill_alerts`]);
+/// - it appends closed-trade rows at the back and evicts aged-out rows. While a
+///   checkpoint is current, `trade_evictions` holds the closed-trade count at
+///   the checkpoint and the evicted rows that had closed before it.
+struct RunHistory {
+    trades: VecDeque<StrategyTrade>,
+    trade_evictions: Option<TradeEvictions>,
+    report_pnl_samples: Vec<(u32, f64, f64)>,
+    order_fill_alerts: Vec<OrderFillAlert>,
+    lanes: BarLanes,
+}
+
+/// Rewind the closed-trade rows to a checkpoint taken when `closed_before`
+/// trades had closed. The rows are in increasing index order, so the ones
+/// [`closed_since`] the checkpoint are at the back. `evicted` holds the rows
+/// closed before the checkpoint and evicted since; they go back in index
+/// order.
+fn rewind_trades(
+    trades: &mut VecDeque<StrategyTrade>,
+    mut evicted: Vec<StrategyTrade>,
+    closed_before: u32,
+) {
+    while trades
+        .back()
+        .is_some_and(|trade| closed_since(trade, closed_before))
+    {
+        trades.pop_back();
+    }
+    if evicted.is_empty() {
+        return;
+    }
+    evicted.sort_by_key(|trade| trade.index);
+    let kept = core::mem::take(trades);
+    let mut merged = VecDeque::with_capacity(kept.capacity().max(kept.len() + evicted.len()));
+    let mut kept = kept.into_iter().peekable();
+    let mut evicted = evicted.into_iter().peekable();
+    loop {
+        let take_evicted = match (kept.peek(), evicted.peek()) {
+            (Some(row), Some(back)) => back.index < row.index,
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        let next = if take_evicted {
+            evicted.next()
+        } else {
+            kept.next()
+        };
+        match next {
+            Some(row) => merged.push_back(row),
+            None => break,
+        }
+    }
+    *trades = merged;
 }
 
 /// One bar's frozen view of the `strategy.*` read surface. The VM records
@@ -754,6 +949,7 @@ impl Broker {
             realized: 0.0,
             trades: VecDeque::new(),
             trade_retention: TradeRetention::new(),
+            trade_evictions: None,
             successful_order_fills_total: 0,
             first_entry_bar: None,
             first_entry_price: None,
@@ -1366,8 +1562,13 @@ impl Broker {
         let first_retained_order = self
             .successful_order_fills_total
             .saturating_sub(MAX_RETAINED_FILLED_ORDERS);
-        self.trade_retention
-            .prune(&mut self.trades, first_retained_order);
+        // A bar-start checkpoint keeps no copy of the rows: a restore puts
+        // back the ones evicted after it from this journal.
+        self.trade_retention.prune(
+            &mut self.trades,
+            first_retained_order,
+            self.trade_evictions.as_mut(),
+        );
     }
 
     fn first_retained_trade_index(&self) -> u32 {
@@ -2055,7 +2256,15 @@ impl Broker {
     }
 
     /// Drain explicit order-fill alert triggers for the host event stream.
+    ///
+    /// A bar-start checkpoint keeps only the number of alerts, so a drain
+    /// makes every earlier checkpoint stale: [`Self::restore_bar_start`]
+    /// refuses it afterwards.
     pub fn take_order_fill_alerts(&mut self) -> Vec<OrderFillAlert> {
+        if let Some(evicted) = &mut self.trade_evictions {
+            evicted.generation = evicted.generation.wrapping_add(1);
+            evicted.rows.clear();
+        }
         core::mem::take(&mut self.order_fill_alerts)
     }
 
@@ -4183,6 +4392,242 @@ impl Broker {
             + self.report_pnl_samples.capacity() * core::mem::size_of::<(u32, f64, f64)>()
     }
 
+    /// Move the run history out, leaving those fields empty.
+    ///
+    /// This names every field of the broker, with no `..`, so a new field
+    /// does not compile until it is placed here: either among the fields a
+    /// bar-start checkpoint clones (`_`), which must not grow with the length
+    /// of the run, or in [`RunHistory`] with a mark that
+    /// [`Self::bar_start_checkpoint`] records and [`Self::restore_bar_start`]
+    /// rewinds to. A field that only grows (every bar, fill or closed trade
+    /// appends to it) belongs in [`RunHistory`].
+    fn take_history(&mut self) -> RunHistory {
+        let Broker {
+            initial_capital: _,
+            default_qty_type: _,
+            default_qty_value: _,
+            commission_type: _,
+            commission_value: _,
+            slippage_ticks: _,
+            mintick: _,
+            pointvalue: _,
+            mincontract: _,
+            execution_price: _,
+            pyramiding: _,
+            process_orders_on_close: _,
+            calc_on_every_tick: _,
+            calc_on_order_fills: _,
+            calc_on_every_history_tick: _,
+            backtest_fill_limits_assumption: _,
+            close_entries_rule: _,
+            margin_long: _,
+            margin_short: _,
+            account_currency: _,
+            symbol_currency: _,
+            current_currency_rate: _,
+            max_position_size_rules: _,
+            allow_entry_rules: _,
+            risk_max_drawdown_rules: _,
+            drawdown_peak_equity: _,
+            risk_halted: _,
+            risk_max_intraday_loss_rules: _,
+            risk_max_intraday_filled_orders_rules: _,
+            risk_max_cons_loss_days_rules: _,
+            consecutive_loss_days: _,
+            intraday_filled_orders: _,
+            current_session_key: _,
+            session_start_equity: _,
+            intraday_peak_equity: _,
+            last_session_equity: _,
+            intraday_halt_key: _,
+            pending: _,
+            persistent_exits: _,
+            deferred_named_exits: _,
+            next_opening_placement_id: _,
+            opening_execution_id: _,
+            opening_execution_long_occupancy: _,
+            opening_execution_short_occupancy: _,
+            next_lot_id: _,
+            immediate_fill_count: _,
+            lots: _,
+            realized: _,
+            trade_retention: _,
+            successful_order_fills_total: _,
+            first_entry_bar: _,
+            first_entry_price: _,
+            first_entry_account_notional_per_unit: _,
+            closed_trades_total: _,
+            gross_profit: _,
+            gross_loss: _,
+            win_trades: _,
+            loss_trades: _,
+            even_trades: _,
+            realized_peak: _,
+            realized_trough: _,
+            max_drawdown: _,
+            max_runup: _,
+            report_max_drawdown: _,
+            report_max_runup: _,
+            equity_peak: _,
+            equity_trough: _,
+            max_drawdown_percent: _,
+            report_drawdown_percent: _,
+            max_runup_percent: _,
+            trade_percent_sum: _,
+            winning_trade_percent_sum: _,
+            losing_trade_percent_sum: _,
+            report_all: _,
+            report_long: _,
+            report_short: _,
+            maximum_margin_used: _,
+            ever_held_position: _,
+            margin_calls: _,
+            pending_close_margin: _,
+            total_liquidated: _,
+            largest_liquidation: _,
+            max_contracts_held: _,
+            max_contracts_held_long: _,
+            max_contracts_held_short: _,
+            max_trade_contracts_held: _,
+            max_trade_contracts_held_long: _,
+            max_trade_contracts_held_short: _,
+            position_entry_name: _,
+            limits: _,
+            trades,
+            trade_evictions,
+            report_pnl_samples,
+            order_fill_alerts,
+            snapshots,
+            equity,
+            margin_used,
+            currency_rates,
+        } = self;
+        RunHistory {
+            trades: core::mem::take(trades),
+            trade_evictions: trade_evictions.take(),
+            report_pnl_samples: core::mem::take(report_pnl_samples),
+            order_fill_alerts: core::mem::take(order_fill_alerts),
+            lanes: BarLanes {
+                snapshots: core::mem::take(snapshots),
+                equity: core::mem::take(equity),
+                margin_used: core::mem::take(margin_used),
+                currency_rates: core::mem::take(currency_rates),
+            },
+        }
+    }
+
+    fn put_history(&mut self, history: RunHistory) {
+        let RunHistory {
+            trades,
+            trade_evictions,
+            report_pnl_samples,
+            order_fill_alerts,
+            lanes:
+                BarLanes {
+                    snapshots,
+                    equity,
+                    margin_used,
+                    currency_rates,
+                },
+        } = history;
+        self.trades = trades;
+        self.trade_evictions = trade_evictions;
+        self.report_pnl_samples = report_pnl_samples;
+        self.order_fill_alerts = order_fill_alerts;
+        self.snapshots = snapshots;
+        self.equity = equity;
+        self.margin_used = margin_used;
+        self.currency_rates = currency_rates;
+    }
+
+    /// Record the broker state at the start of `bar`, before the VM begins
+    /// its risk session, so a realtime tick that re-runs the bar after it
+    /// committed can start the broker from there (see
+    /// [`Self::restore_bar_start`]).
+    ///
+    /// The live state of the bar's start (the order book, exit recipes, open
+    /// lots, risk rules, and fixed-size metrics, risk counters and margin
+    /// state) is cloned. The run history is not copied, so the cost of a
+    /// checkpoint does not grow with the number of bars, fills or closed
+    /// trades:
+    /// - a bar writes only its own entry of each per-bar lane (filling any
+    ///   gap before it), so the checkpoint keeps each lane's length and its
+    ///   entries from `bar` on, and a restore keeps every earlier entry in
+    ///   place;
+    /// - a bar only appends report P&L samples and order-fill alerts, so it
+    ///   keeps their counts. Draining the alerts makes the checkpoint stale;
+    /// - a bar appends closed-trade rows and evicts rows that leave the
+    ///   retention window. The checkpoint keeps the closed-trade count, and
+    ///   from now on the broker journals each of the rows closed so far that
+    ///   it evicts, until the next checkpoint. Only the latest checkpoint can
+    ///   be restored.
+    pub fn bar_start_checkpoint(&mut self, bar: usize) -> BarStartCheckpoint {
+        let mut history = self.take_history();
+        let state = Box::new(self.clone());
+        let tail = history.lanes.tail(bar);
+        let report_pnl_samples = history.report_pnl_samples.len();
+        let order_fill_alerts = history.order_fill_alerts.len();
+        // Start a new journal, keeping the old one's buffer.
+        let evicted = history
+            .trade_evictions
+            .get_or_insert_with(|| TradeEvictions {
+                generation: u64::MAX,
+                closed_before: 0,
+                rows: Vec::new(),
+            });
+        evicted.generation = evicted.generation.wrapping_add(1);
+        evicted.closed_before = self.closed_trades_total;
+        evicted.rows.clear();
+        let generation = evicted.generation;
+        self.put_history(history);
+        BarStartCheckpoint {
+            generation,
+            state,
+            tail,
+            report_pnl_samples,
+            order_fill_alerts,
+        }
+    }
+
+    /// Put the broker back to the state [`Self::bar_start_checkpoint`]
+    /// recorded at the start of its bar. Lane entries before that bar stay as
+    /// they are; the entries from it on return to their recorded values. The
+    /// closed-trade rows recorded since are dropped, and the rows evicted
+    /// since go back in their places. The broker can be restored to the same
+    /// checkpoint again.
+    ///
+    /// `checkpoint` must be one of this broker's own: another broker's is not
+    /// told apart. Returns `false`, and changes nothing, when it is not the
+    /// latest one (the eviction journal is kept for that one only), or when
+    /// the order-fill alerts were drained since it.
+    #[must_use]
+    pub fn restore_bar_start(&mut self, checkpoint: &BarStartCheckpoint) -> bool {
+        if !matches!(
+            &self.trade_evictions,
+            Some(evicted) if evicted.generation == checkpoint.generation
+        ) {
+            return false;
+        }
+        let mut history = self.take_history();
+        history.lanes.restore(&checkpoint.tail);
+        history
+            .report_pnl_samples
+            .truncate(checkpoint.report_pnl_samples);
+        history
+            .order_fill_alerts
+            .truncate(checkpoint.order_fill_alerts);
+        if let Some(evicted) = &mut history.trade_evictions {
+            rewind_trades(
+                &mut history.trades,
+                core::mem::take(&mut evicted.rows),
+                evicted.closed_before,
+            );
+        }
+        *self = (*checkpoint.state).clone();
+        self.put_history(history);
+        true
+    }
+
     /// The strategy snapshot for `index`, or `None` if that bar has not been
     /// recorded yet (an out-of-range history read maps to `na`).
     pub fn snapshot_at(&self, index: usize) -> Option<&StrategySnapshot> {
@@ -5175,6 +5620,455 @@ mod tests {
         broker.begin_script_execution();
         place(broker);
         broker.finish_bar(bar, close).expect("no caps set");
+    }
+
+    /// Everything `broker` holds but its eviction journal, which is
+    /// bookkeeping for the latest checkpoint rather than broker state.
+    fn broker_state(broker: &Broker) -> String {
+        let mut broker = broker.clone();
+        broker.trade_evictions = None;
+        let state = alloc::format!("{broker:?}");
+        // `f64::max` and `f64::min` of two zeros may return either one, and
+        // Miri picks at random, so two equal runs can differ in a zero's sign.
+        if cfg!(miri) {
+            without_zero_signs(&state)
+        } else {
+            state
+        }
+    }
+
+    /// `text` with every `-0.0` written as `0.0`. It looks only at the minus
+    /// signs: Miri needs minutes to search a long text for a longer pattern.
+    fn without_zero_signs(text: &str) -> String {
+        let mut parts = text.split('-');
+        let mut out = String::from(parts.next().unwrap_or_default());
+        for part in parts {
+            let zero = part
+                .strip_prefix("0.0")
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
+            if !zero {
+                out.push('-');
+            }
+            out.push_str(part);
+        }
+        out
+    }
+
+    #[test]
+    fn only_a_negative_zero_loses_its_sign() {
+        assert_eq!(
+            without_zero_signs(
+                "[-0.0, -0.05, 0.0, -1.0, 1e-5, -0.001] Some(-0.0) { x: -0.0 } -0.0"
+            ),
+            "[0.0, -0.05, 0.0, -1.0, 1e-5, -0.001] Some(0.0) { x: 0.0 } 0.0"
+        );
+    }
+
+    /// Takes a bar-start checkpoint of `broker` at `bar`, runs the bar with
+    /// `run_bar`, restores the checkpoint and runs the bar again, twice. The
+    /// restored broker prints exactly like the broker at the checkpoint, and
+    /// each run after a restore gives the same broker as the first. Returns
+    /// the broker after the first run, so a caller can check what the bar
+    /// changed.
+    fn assert_bar_start_round_trip(
+        broker: &mut Broker,
+        bar: usize,
+        run_bar: impl Fn(&mut Broker),
+    ) -> Broker {
+        broker.sync_currency_rate(bar, None);
+        let before = broker_state(broker);
+        let checkpoint = broker.bar_start_checkpoint(bar);
+        assert_eq!(broker_state(broker), before, "taking it changes nothing");
+        // The checkpoint copies no run history.
+        assert!(checkpoint.state.trades.is_empty());
+        assert!(checkpoint.state.report_pnl_samples.is_empty());
+        assert!(checkpoint.state.order_fill_alerts.is_empty());
+        assert!(checkpoint.state.equity.is_empty() && checkpoint.tail.entries.equity.len() <= 1);
+        run_bar(broker);
+        let after_first_run = broker.clone();
+        let once = broker_state(broker);
+        assert_ne!(once, before, "the bar changes the broker");
+        for _ in 0..2 {
+            assert!(broker.restore_bar_start(&checkpoint));
+            assert_eq!(broker_state(broker), before);
+            run_bar(broker);
+            assert_eq!(broker_state(broker), once);
+        }
+        after_first_run
+    }
+
+    /// A bar-start checkpoint puts back what an ordinary trading bar changes:
+    /// the bar fills an order with a fill alert, places new orders, counts a
+    /// fill against the intraday risk rule, closes a trade and samples equity
+    /// and margin. A risk halt and a margin call are covered by
+    /// `a_bar_start_checkpoint_undoes_a_halt_and_a_margin_call`.
+    #[test]
+    fn a_bar_start_checkpoint_restores_the_whole_broker() {
+        let cfg = BrokerConfig {
+            commission_type: "cash_per_order".into(),
+            commission_value: 1.5,
+            slippage: 2,
+            margin_long: 50.0,
+            ..config()
+        };
+        let mut broker = Broker::new_with_symbol(&cfg, 0.01, 1.0, 1.0, "USD");
+        broker.set_max_intraday_filled_orders(10.0);
+        let market = OrderMetadata::default;
+        let bar_of = |bar: usize| {
+            let close = 100.0 + bar as f64;
+            (close - 0.5, close + 1.0, close - 1.0, close)
+        };
+        for bar in 0..4 {
+            broker.sync_currency_rate(bar, None);
+            script_bar(&mut broker, bar, bar_of(bar), |b| {
+                if bar == 1 {
+                    b.place_entry("L".into(), 1.0, Some(1.0), None, None, market());
+                }
+                if bar == 3 {
+                    let alert = OrderMetadata {
+                        alert_message: Some("flip".into()),
+                        ..market()
+                    };
+                    b.place_entry("S".into(), -1.0, Some(2.0), None, None, alert);
+                }
+            });
+        }
+        let last = 4;
+        assert_bar_start_round_trip(&mut broker, last, |broker| {
+            script_bar(broker, last, bar_of(last), |b| {
+                b.place_entry("L".into(), 1.0, Some(1.0), None, None, market());
+            });
+        });
+    }
+
+    /// The order-fill alerts grow with every fill that carries an alert
+    /// message, and the VM drains them only at the end of a run, so a
+    /// checkpoint keeps their count, not a copy. Here every one of 200 bars
+    /// (8 under Miri, which needs minutes for the text of the longer run)
+    /// reverses with an alert, and the bar after the checkpoint adds one
+    /// more on top of them; the restore drops exactly that one.
+    #[test]
+    fn a_bar_start_checkpoint_keeps_the_count_of_the_fill_alerts() {
+        let mut broker = Broker::new_with_symbol(&config(), 0.01, 1.0, 1.0, "USD");
+        let flip = |b: &mut Broker, bar: usize| {
+            let sign = if bar % 2 == 0 { 1.0 } else { -1.0 };
+            let alert = OrderMetadata {
+                alert_message: Some(alloc::format!("flip {bar}")),
+                ..OrderMetadata::default()
+            };
+            b.place_entry("F".into(), sign, Some(1.0), None, None, alert);
+        };
+        let bars = if cfg!(miri) { 8 } else { 200 };
+        for bar in 0..bars {
+            broker.sync_currency_rate(bar, None);
+            script_bar(&mut broker, bar, (100.0, 101.0, 99.0, 100.0), |b| {
+                flip(b, bar);
+            });
+        }
+        let alerts = broker.order_fill_alerts.len();
+        assert_eq!(alerts, bars - 1, "each bar fills the previous bar's flip");
+        let checkpoint = broker.bar_start_checkpoint(bars);
+        assert_eq!(checkpoint.order_fill_alerts, alerts);
+        assert!(broker.restore_bar_start(&checkpoint));
+        let after = assert_bar_start_round_trip(&mut broker, bars, |broker| {
+            script_bar(broker, bars, (100.0, 101.0, 99.0, 100.0), |b| flip(b, bars));
+        });
+        assert_eq!(
+            after.order_fill_alerts.len(),
+            alerts + 1,
+            "the bar adds one"
+        );
+    }
+
+    /// A checkpoint keeps only the number of order-fill alerts, so draining
+    /// them makes it stale: a restore after the drain changes nothing and
+    /// reports it.
+    #[test]
+    fn a_drain_of_the_fill_alerts_makes_a_bar_start_checkpoint_stale() {
+        let mut broker = Broker::new_with_symbol(&config(), 0.01, 1.0, 1.0, "USD");
+        let alert = || OrderMetadata {
+            alert_message: Some("in".into()),
+            ..OrderMetadata::default()
+        };
+        broker.sync_currency_rate(0, None);
+        script_bar(&mut broker, 0, (100.0, 100.0, 100.0, 100.0), |b| {
+            b.place_entry("L".into(), 1.0, Some(1.0), None, None, alert());
+        });
+        broker.sync_currency_rate(1, None);
+        let checkpoint = broker.bar_start_checkpoint(1);
+        script_bar(&mut broker, 1, (100.0, 100.0, 100.0, 100.0), |b| {
+            b.place_entry("S".into(), -1.0, Some(1.0), None, None, alert());
+        });
+        assert_eq!(broker.take_order_fill_alerts().len(), 1);
+        let drained = broker_state(&broker);
+        assert!(!broker.restore_bar_start(&checkpoint));
+        assert_eq!(
+            broker_state(&broker),
+            drained,
+            "a refused restore changes nothing"
+        );
+        // A checkpoint taken after the drain restores as usual.
+        broker.sync_currency_rate(2, None);
+        assert_bar_start_round_trip(&mut broker, 2, |broker| {
+            script_bar(broker, 2, (100.0, 100.0, 100.0, 100.0), |b| {
+                b.place_entry("L".into(), 1.0, Some(1.0), None, None, alert());
+            });
+        });
+    }
+
+    /// A lane can be shorter than the bar of a checkpoint: with
+    /// `calc_bars_count`, the skipped bars record no strategy snapshot, and
+    /// the first bar that runs fills the gap. Here no lane has an entry yet.
+    /// The restore takes each lane back to its own length, not to the bar.
+    #[test]
+    fn a_bar_start_checkpoint_restores_a_lane_shorter_than_its_bar() {
+        let mut broker = Broker::new_with_symbol(&config(), 0.01, 1.0, 1.0, "USD");
+        let bar = 5;
+        assert!(broker.equity.is_empty() && broker.snapshots.is_empty());
+        let after = assert_bar_start_round_trip(&mut broker, bar, |broker| {
+            script_bar(broker, bar, (100.0, 100.0, 100.0, 100.0), |b| {
+                b.place_entry(
+                    "L".into(),
+                    1.0,
+                    Some(1.0),
+                    None,
+                    None,
+                    OrderMetadata::default(),
+                );
+            });
+        });
+        assert_eq!(after.equity.len(), bar + 1, "the bar fills the gap");
+    }
+
+    /// After 200 bars a checkpoint copies only the entries its own bar can
+    /// rewrite: none but the currency rate, which is synced before it. A copy
+    /// of a whole lane would restore the same state, at a cost that grows with
+    /// the run.
+    #[test]
+    fn a_bar_start_checkpoint_copies_no_lane_entry_of_an_earlier_bar() {
+        let mut broker = Broker::new_with_symbol(&config(), 0.01, 1.0, 1.0, "USD");
+        let bars = 200;
+        for bar in 0..bars {
+            broker.sync_currency_rate(bar, None);
+            script_bar(&mut broker, bar, (100.0, 100.0, 100.0, 100.0), |_| ());
+        }
+        broker.sync_currency_rate(bars, None);
+        let LaneTail { from, entries } = broker.bar_start_checkpoint(bars).tail;
+        assert_eq!(from, [bars; 4]);
+        assert!(entries.snapshots.is_empty());
+        assert!(entries.equity.is_empty());
+        assert!(entries.margin_used.is_empty());
+        assert_eq!(entries.currency_rates.len(), 1);
+    }
+
+    /// The bar after a checkpoint trips a risk halt in one broker and a margin
+    /// call in another. The checkpoint undoes both: the halt flag and the
+    /// forced close, and the margin call's count and liquidation.
+    #[test]
+    fn a_bar_start_checkpoint_undoes_a_halt_and_a_margin_call() {
+        let last = 3;
+        let crash = (100.0, 100.0, 40.0, 60.0);
+        for halt in [true, false] {
+            let cfg = BrokerConfig {
+                initial_capital: 1000.0,
+                margin_long: 50.0,
+                ..config()
+            };
+            let mut broker = Broker::new_with_symbol(&cfg, 0.01, 1.0, 1.0, "USD");
+            if halt {
+                broker.set_max_drawdown(50.0, RiskUnit::Cash);
+            }
+            for bar in 0..last {
+                broker.sync_currency_rate(bar, None);
+                script_bar(&mut broker, bar, (100.0, 100.0, 100.0, 100.0), |b| {
+                    if bar == 0 {
+                        let qty = if halt { 1.0 } else { 15.0 };
+                        b.place_entry(
+                            "L".into(),
+                            1.0,
+                            Some(qty),
+                            None,
+                            None,
+                            OrderMetadata::default(),
+                        );
+                    }
+                });
+            }
+            assert!(broker.position_size() > 0.0);
+            assert!(!broker.risk_halted);
+            assert_eq!(broker.margin_calls, 0);
+            let after = assert_bar_start_round_trip(&mut broker, last, |broker| {
+                script_bar(broker, last, crash, |_| {});
+            });
+            if halt {
+                assert!(after.risk_halted, "the bar trips the halt");
+            } else {
+                assert!(after.margin_calls > 0, "the bar makes a margin call");
+            }
+        }
+    }
+
+    /// Closed-trade rows leave the retention window during the bar after a
+    /// checkpoint, and the restore puts them back. `A` opens with the run's
+    /// first fill while `B` round-trips beside it, one fill a bar:
+    /// - with `A` closed on bar 10, the bar that makes the 9,001st fill evicts
+    ///   `A`'s row from the middle of the ledger, and the next bar evicts row
+    ///   0 from its front;
+    /// - with `A` held to bar 9,000, that bar closes it, and its row, opened
+    ///   by the run's first fill, is evicted as soon as it is recorded. The
+    ///   restore drops it with the bar's other rows.
+    #[test]
+    // The same bounded-budget exclusion as the retention-window walks below.
+    #[cfg_attr(
+        miri,
+        ignore = "9,001-bar walk exceeds the bounded Miri budget; covered natively and under AddressSanitizer"
+    )]
+    fn a_bar_start_checkpoint_restores_rows_evicted_from_the_retention_window() {
+        let cfg = BrokerConfig {
+            pyramiding: 2,
+            close_entries_rule: "ANY".into(),
+            process_orders_on_close: true,
+            ..config()
+        };
+        let market = OrderMetadata::default;
+        for close_a_on in [10, 9_000] {
+            let drive = |broker: &mut Broker, bar: usize| {
+                let price = if bar % 2 == 0 { 100.0 } else { 101.0 };
+                broker.sync_currency_rate(bar, None);
+                script_bar(broker, bar, (price, price, price, price), |b| {
+                    if bar == 0 {
+                        b.place_entry("A".into(), 1.0, Some(1.0), None, None, market());
+                    } else if bar % 2 == 1 {
+                        b.place_entry("B".into(), 1.0, Some(1.0), None, None, market());
+                    } else {
+                        b.place_close(Some("B".into()), None, None, market(), None);
+                    }
+                    if bar == close_a_on {
+                        b.place_close(Some("A".into()), None, None, market(), None);
+                    }
+                });
+            };
+            let mut broker = Broker::new_with_symbol(&cfg, 0.25, 1.0, 1.0, "");
+            let first = if close_a_on == 10 { 8_999 } else { 9_000 };
+            for bar in 0..first {
+                drive(&mut broker, bar);
+            }
+            for bar in first..=9_000 {
+                let rows = |broker: &Broker| -> Vec<Option<u32>> {
+                    broker.trades.iter().map(|trade| trade.index).collect()
+                };
+                let before = rows(&broker);
+                let closed_before = broker.closed_trades_total;
+                let after = assert_bar_start_round_trip(&mut broker, bar, |broker| {
+                    drive(broker, bar);
+                });
+                let kept: Vec<Option<u32>> = rows(&after)
+                    .into_iter()
+                    .filter(|index| index.is_some_and(|index| index < closed_before))
+                    .collect();
+                assert!(
+                    kept.len() < before.len(),
+                    "A closed on {close_a_on}: bar {bar} evicts a row that was there"
+                );
+                if close_a_on == 9_000 {
+                    let closed = (after.closed_trades_total - closed_before) as usize;
+                    assert!(
+                        rows(&after).len() - kept.len() < closed,
+                        "the bar evicts a row it closed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ticks on one open bar can fill more orders than the retention window
+    /// holds, so the bar evicts rows it closed itself. A restore drops those
+    /// rows anyway, so the journal does not keep them and stays within the
+    /// ledger of the checkpoint, which is empty here.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "9,100-fill bar exceeds the bounded Miri budget; covered natively and under AddressSanitizer"
+    )]
+    fn a_bar_that_outlives_the_retention_window_journals_none_of_its_own_rows() {
+        let cfg = BrokerConfig {
+            process_orders_on_close: true,
+            ..config()
+        };
+        let mut broker = Broker::new_with_symbol(&cfg, 0.25, 1.0, 1.0, "");
+        broker.sync_currency_rate(0, None);
+        let before = broker_state(&broker);
+        let checkpoint = broker.bar_start_checkpoint(0);
+        let market = OrderMetadata::default;
+        for fill in 0..9_100 {
+            script_bar(&mut broker, 0, (100.0, 100.0, 100.0, 100.0), |b| {
+                if fill % 2 == 0 {
+                    b.place_entry("L".into(), 1.0, Some(1.0), None, None, market());
+                } else {
+                    b.place_close(Some("L".into()), None, None, market(), None);
+                }
+            });
+        }
+        // The first 100 fills, which are 50 round trips, left the window.
+        assert_eq!(broker.closed_trades_total, 4_550);
+        assert_eq!(broker.trades.len(), 4_500);
+        let journal = broker.trade_evictions.as_ref().expect("a journal");
+        assert_eq!(journal.rows.len(), 0);
+        assert!(broker.restore_bar_start(&checkpoint));
+        assert_eq!(broker_state(&broker), before);
+    }
+
+    /// Several prunes in one bar can journal a row from the middle of the
+    /// ledger before rows ahead of it. The rewind drops the rows closed since
+    /// the checkpoint and puts every older row back in index order.
+    #[test]
+    fn a_trade_rewind_puts_journaled_rows_back_in_index_order() {
+        let row = |index: u32| retention_row(index, u64::from(index), u64::from(index));
+        let at_checkpoint: Vec<Option<u32>> = (0..8).map(Some).collect();
+        // Rows 0..8 were there; the bar closed rows 8..11, and its prunes
+        // evicted 5, then 0 and 1, then 9 (closed by the bar, so not
+        // journaled), then 2.
+        let mut trades: VecDeque<StrategyTrade> =
+            [3, 4, 6, 7, 8, 10].into_iter().map(row).collect();
+        let evicted: Vec<StrategyTrade> = [5, 0, 1, 2].into_iter().map(row).collect();
+        rewind_trades(&mut trades, evicted, 8);
+        let rewound: Vec<Option<u32>> = trades.iter().map(|trade| trade.index).collect();
+        assert_eq!(rewound, at_checkpoint);
+        // With nothing journaled, only the new rows go.
+        let mut trades: VecDeque<StrategyTrade> = (0..10).map(row).collect();
+        rewind_trades(&mut trades, Vec::new(), 8);
+        let rewound: Vec<Option<u32>> = trades.iter().map(|trade| trade.index).collect();
+        assert_eq!(rewound, at_checkpoint);
+    }
+
+    /// Only the latest checkpoint restores: the eviction journal is kept
+    /// for it alone. An older checkpoint is refused and changes nothing, and
+    /// the latest still restores after that.
+    #[test]
+    fn only_the_latest_bar_start_checkpoint_restores() {
+        let mut broker = Broker::new_with_symbol(&config(), 0.01, 1.0, 1.0, "USD");
+        let bar = |broker: &mut Broker, bar: usize| {
+            broker.sync_currency_rate(bar, None);
+            script_bar(broker, bar, (100.0, 101.0, 99.0, 100.0), |b| {
+                b.place_entry(
+                    "L".into(),
+                    1.0,
+                    Some(1.0),
+                    None,
+                    None,
+                    OrderMetadata::default(),
+                );
+            });
+        };
+        let older = broker.bar_start_checkpoint(0);
+        bar(&mut broker, 0);
+        let latest = broker.bar_start_checkpoint(1);
+        bar(&mut broker, 1);
+        let state = broker_state(&broker);
+        assert!(!broker.restore_bar_start(&older));
+        assert_eq!(broker_state(&broker), state);
+        assert!(broker.restore_bar_start(&latest));
+        assert_ne!(broker_state(&broker), state);
     }
 
     #[test]
@@ -6170,7 +7064,27 @@ mod tests {
                 let filled = ordinal + 1;
                 if filled > window {
                     let first = filled - window;
-                    retention.prune(&mut trades, first);
+                    let before: Vec<Option<u32>> = trades.iter().map(|row| row.index).collect();
+                    // Every second prune journals for a checkpoint taken
+                    // when half of the rows had closed.
+                    let closed_before = if ordinal % 2 == 0 { index } else { index / 2 };
+                    let mut evicted = TradeEvictions {
+                        generation: 0,
+                        closed_before,
+                        rows: Vec::new(),
+                    };
+                    retention.prune(&mut trades, first, Some(&mut evicted));
+                    // The journal holds exactly the removed rows that were
+                    // closed before the checkpoint.
+                    let kept: Vec<Option<u32>> = trades.iter().map(|row| row.index).collect();
+                    let removed: Vec<Option<u32>> = before
+                        .into_iter()
+                        .filter(|row| !kept.contains(row) && *row < Some(closed_before))
+                        .collect();
+                    let mut journaled: Vec<Option<u32>> =
+                        evicted.rows.iter().map(|row| row.index).collect();
+                    journaled.sort_unstable();
+                    assert_eq!(journaled, removed, "seed {seed:#x}: fill {ordinal}");
                     let mut kept_ahead = false;
                     rescanned.retain(|&(entry, exit)| {
                         let kept = entry >= first && exit >= first;

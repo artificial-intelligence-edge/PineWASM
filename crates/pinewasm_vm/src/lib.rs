@@ -1551,10 +1551,11 @@ pub struct RunOptions {
     /// feed/program payloads, and cumulative dynamic table/event growth. The
     /// VM checks predictable state with overflow-safe arithmetic before its
     /// first large allocation. This is not a process-RSS or allocator-capacity
-    /// ceiling. Realtime rollback snapshot allocations are outside this byte
-    /// counter; other collection, string, object, and drawing limits constrain
-    /// portions of their source state, but the duplicate can raise peak memory
-    /// above this value.
+    /// ceiling. Realtime rollback snapshot allocations, including the bar
+    /// start kept for a re-run of the last committed bar and its broker
+    /// checkpoint, are outside this byte counter; other collection, string,
+    /// object, and drawing limits constrain portions of their source state,
+    /// but the duplicate can raise peak memory above this value.
     #[serde(default = "default_max_vm_bytes_per_run")]
     pub max_vm_bytes_per_run: usize,
     /// Operand stack depth limit. Defaults to [`DEFAULT_MAX_STACK_DEPTH`].
@@ -2979,7 +2980,15 @@ struct Vm {
     /// its last bar (only when a realtime segment follows) and kept from the
     /// open-bar snapshot when a realtime bar commits; an append drops it.
     /// Its prior-bar alias rewrites stay in `realtime_alias_undo` with it.
-    committed_bar_start: Option<(usize, StateSnapshot)>,
+    /// For a strategy it also holds the broker's start of the bar: the
+    /// committed run has filled and placed the bar's orders and sampled its
+    /// equity, and the per-tick rollback deliberately leaves the broker alone.
+    committed_bar_start: Option<CommittedBarStart>,
+    /// The broker's start of the open realtime bar, recorded when its first
+    /// tick opens it and moved into `committed_bar_start` when it commits.
+    /// Ticks on the open bar do not restore it: orders, fills and the
+    /// position persist across them.
+    open_bar_broker_start: Option<broker::BarStartCheckpoint>,
     /// Original values of historical user-slot cells that an unconfirmed
     /// `table.delete` invalidated. The tick driver's snapshot is temporarily
     /// moved out of `Vm` while a tick runs, so this per-open-bar journal
@@ -3329,11 +3338,24 @@ impl DrawingRegistry {
 /// A clone-on-snapshot of all non-`varip` state that a realtime tick
 /// may mutate, taken at the realtime bar's start and restored (rollback)
 /// before each subsequent tick on that bar. `varip` slots are
-/// deliberately excluded — they persist across ticks.
+/// deliberately excluded — they persist across ticks. The broker is not in
+/// it either: orders, fills and the position persist across the ticks of a
+/// bar.
+///
+/// After the bar commits, the same snapshot is kept in a [`CommittedBarStart`]
+/// for a tick that re-runs the bar, together with the broker's
+/// [`broker::BarStartCheckpoint`] for a strategy, which that re-run restores
+/// on its first tick only. A realtime bar records the checkpoint when it
+/// opens and the history records one for its last bar; the VM holds at most
+/// one kept start and one open-bar checkpoint at a time.
 ///
 /// Snapshot allocations include duplicate slot/output cells, retained TA-engine
 /// payload, the heap arena (including collected slots), drawing/table state,
-/// and alert-dedup state. They are outside the deterministic VM byte counter.
+/// and alert-dedup state, and the kept start adds the broker checkpoint,
+/// whose size grows only with the live order book and open position, not
+/// with the length of the run. They are outside the deterministic
+/// VM byte counter; the cumulative byte and string reservations are not
+/// returned when a re-run restores a start either.
 /// Other collection/string/object and drawing limits constrain portions of the
 /// source state, but snapshot duplication can make peak process memory exceed
 /// [`RunOptions::max_vm_bytes_per_run`].
@@ -3345,6 +3367,15 @@ struct StateSnapshot {
     dynamic_ema: Vec<Option<DynamicEmaState>>,
     sma: sma::States,
     pivot_states: HashMap<usize, PivotPointState>,
+}
+
+/// The start of the last committed bar, for a realtime tick that re-runs it:
+/// the script state a tick rollback restores and, for a strategy, the broker
+/// state the per-tick rollback leaves alone.
+struct CommittedBarStart {
+    bar: usize,
+    state: StateSnapshot,
+    broker: Option<broker::BarStartCheckpoint>,
 }
 
 /// The bodies of `Vm::snapshot` and `Vm::restore` as free functions, generic
@@ -5754,6 +5785,7 @@ impl Vm {
             realtime_bar: None,
             realtime_driver: RealtimeDriverState::default(),
             committed_bar_start: None,
+            open_bar_broker_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: 0,
             heap: Heap::with_limit(options.max_collection_elements),
@@ -5874,9 +5906,15 @@ impl Vm {
             self.maybe_collect_heap();
             // The start of the last history bar, for a realtime tick that
             // re-runs it. Taken here, after the preamble and collection, the
-            // same point a realtime bar takes its open-bar snapshot.
+            // same point a realtime bar takes its open-bar snapshot. The broker
+            // start is taken here too, before its risk session begins.
             if self.has_realtime && bar + 1 == self.bars {
-                self.committed_bar_start = Some((bar, self.snapshot(bar)));
+                let state = self.snapshot(bar);
+                let broker = self
+                    .broker
+                    .as_mut()
+                    .map(|broker| broker.bar_start_checkpoint(bar));
+                self.committed_bar_start = Some(CommittedBarStart { bar, state, broker });
             }
             if let Some(broker) = self.broker.as_mut() {
                 let key = strategy_risk_session_key(&self.data, bar);
@@ -15758,7 +15796,7 @@ impl Vm {
     /// `committed_bar_start` records, so a re-run of that bar can undo them.
     pub(crate) fn journals_history_aliases(&self) -> bool {
         self.realtime_active
-            || matches!(&self.committed_bar_start, Some((bar, _)) if *bar == self.bar)
+            || matches!(&self.committed_bar_start, Some(start) if start.bar == self.bar)
     }
 
     /// Restore prior-bar slot cells rewritten by table deletion during the
@@ -16064,11 +16102,11 @@ impl Vm {
                     let opening_new_bar = start == vm_tick::TickStart::Append;
                     // The bar-start snapshot of the last committed bar, if this
                     // tick re-runs it. An append makes it stale.
-                    let committed_start = self
+                    let (committed_start, committed_broker) = self
                         .committed_bar_start
                         .take()
-                        .filter(|(start_bar, _)| !opening_new_bar && *start_bar == bar)
-                        .map(|(_, snapshot)| snapshot);
+                        .filter(|start| !opening_new_bar && start.bar == bar)
+                        .map_or((None, None), |start| (Some(start.state), start.broker));
                     if opening_new_bar {
                         self.append_bar(tick.time, tick.trading_day)?;
                     }
@@ -16114,15 +16152,55 @@ impl Vm {
                         // they name stay as committed and keep counting every
                         // execution.
                         self.restore(bar, snapshot)?;
+                        // The broker's start too: the committed run has
+                        // filled and placed the bar's orders, counted those
+                        // fills against the risk rules and sampled the bar's
+                        // equity, so a re-run from its committed book would
+                        // apply them again.
+                        // The checkpoint is the broker's latest: every
+                        // checkpoint is taken at a bar open, and an append
+                        // drops the kept start before its bar takes a new one.
+                        let () = debug_assert!(
+                            self.broker.is_some() == committed_broker.is_some(),
+                            "the kept start of bar {bar} has no broker checkpoint"
+                        );
+                        if let (Some(broker), Some(checkpoint)) =
+                            (self.broker.as_mut(), committed_broker.as_ref())
+                        {
+                            if !broker.restore_bar_start(checkpoint) {
+                                return Err(RuntimeError {
+                                    kind: RuntimeErrorKind::InvalidProgram,
+                                    message: format!(
+                                        "realtime broker rollback failed: the start of bar {bar} is not the broker's latest checkpoint"
+                                    ),
+                                    bar_index: Some(bar as u32),
+                                    instruction_offset: None,
+                                    span: None,
+                                });
+                            }
+                        }
                     } else if bar > 0 {
                         // Re-running the last committed bar with no recorded
                         // start (its history ran without a realtime segment):
                         // the cell holds that bar's own committed state, which
                         // the per-tick snapshot/restore owns. Carry forward,
-                        // clear nothing. `run` and `IncrementalSession` always
-                        // record the start when ticks can follow, so only an
-                        // internal caller that builds the VM without a
-                        // realtime segment reaches this branch.
+                        // clear nothing. Neither script nor broker state is
+                        // restored, so a re-run here applies the bar twice.
+                        //
+                        // No public entry point reaches this branch. `run`
+                        // and `IncrementalSession` set `has_realtime` before
+                        // the history runs whenever ticks can follow, and the
+                        // history then records the start of its last bar,
+                        // which always runs (a `calc_bars_count` window ends
+                        // at it). Every closing realtime tick records the
+                        // start of its bar, and an error ends the run or the
+                        // session. Only an in-crate caller that builds the VM
+                        // without a realtime segment gets here; debug builds
+                        // check that.
+                        let () = debug_assert!(
+                            !self.has_realtime,
+                            "re-run of bar {bar} with no recorded start"
+                        );
                         for (slot, def) in self.program.series_slots.iter().enumerate() {
                             if def.persistent && !def.varip {
                                 let row = &mut self.user_slots[slot];
@@ -16140,6 +16218,16 @@ impl Vm {
                     let snapshot = match committed_start {
                         Some(snapshot) => snapshot,
                         None => self.snapshot(bar),
+                    };
+                    // The broker's start of the bar, kept until the bar
+                    // commits so a later tick that re-runs it can restore it.
+                    // Ticks on the open bar do not use it.
+                    self.open_bar_broker_start = match committed_broker {
+                        Some(checkpoint) => Some(checkpoint),
+                        None => self
+                            .broker
+                            .as_mut()
+                            .map(|broker| broker.bar_start_checkpoint(bar)),
                     };
                     vm_tick::open_bar(&mut driver, bar, snapshot);
                 } else if let Some(snap) = &driver.bar_snapshot {
@@ -16288,7 +16376,11 @@ impl Vm {
                 // A closing tick commits the bar; keep its start for a tick
                 // that re-runs it.
                 let closing_start = if tick.is_bar_close {
-                    driver.bar_snapshot.take().map(|snapshot| (bar, snapshot))
+                    driver.bar_snapshot.take().map(|state| CommittedBarStart {
+                        bar,
+                        state,
+                        broker: self.open_bar_broker_start.take(),
+                    })
                 } else {
                     None
                 };
@@ -17058,6 +17150,7 @@ impl AotVmState {
                 vm.realtime_bar = None;
                 vm.realtime_driver = RealtimeDriverState::default();
                 vm.committed_bar_start = None;
+                vm.open_bar_broker_start = None;
                 vm.transient_vm_bytes = 0;
                 vm.preallocated_realtime_appends = 0;
                 vm.profile = None;
@@ -17138,6 +17231,7 @@ impl Vm {
             realtime_bar: None,
             realtime_driver: RealtimeDriverState::default(),
             committed_bar_start: None,
+            open_bar_broker_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: st.last_table_identity,
             heap: std::mem::take(&mut st.heap),
