@@ -96,6 +96,20 @@ fn standalone_loops_test_a_function_before_every_iteration() {
             &[1.0],
         ),
         (
+            // Every check stores the same count, and the array is new on
+            // each bar, so its size is the number of checks.
+            "a stateful call inside a call that stores it",
+            "seen = array.new_float()\nbars(x) =>\n    array.push(seen, ta.cum(1))\n    array.last(seen) > x\nint i = 0\nwhile bars(i)\n    i += 1\nplot(i - bar_index)\nplot(array.size(seen) - i)",
+            &[1.0, 1.0],
+        ),
+        (
+            // Each bar counts up to the sum of the counts before it, starting
+            // from 1, so the count doubles.
+            "a stateful call over an earlier bar of an argument that changes",
+            "more(x) =>\n    total = ta.cum(nz(x[1], 1))\n    x < total\nint i = 0\nwhile more(i)\n    i += 1\nplot(i / math.pow(2, bar_index))",
+            &[1.0],
+        ),
+        (
             "false at once",
             "int i = 9\nint runs = 0\nwhile below(i, 4)\n    runs += 1\n    i += 1\nplot(i)\nplot(runs)",
             &[9.0, 0.0],

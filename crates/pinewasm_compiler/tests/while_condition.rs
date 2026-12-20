@@ -378,6 +378,116 @@ fn a_stateful_call_the_loop_cannot_change_runs_once_per_bar() {
             "over(i)",
         ),
         (
+            "stored in a collection",
+            "seen = array.new_float()\nover(x) =>\n    array.push(seen, ta.ema(close, 3))\n    nz(array.last(seen), 0) > 11.4 + x * 0.5",
+            "over(i)",
+        ),
+        (
+            "stored in a field",
+            "type Trend\n    float value = 0.0\ntrend = Trend.new()\nover(x) =>\n    trend.value := ta.ema(close, 3)\n    nz(trend.value, 0) > 11.4 + x * 0.5",
+            "over(i)",
+        ),
+        (
+            "written to the log",
+            "over(x) =>\n    log.info(\"{0}\", ta.sma(close, 2))\n    e = ta.ema(close, 3)\n    nz(e, 0) > 11.4 + x * 0.5",
+            "over(i)",
+        ),
+        (
+            "at the start of a counted loop",
+            "over(x) =>\n    float gap = 0.0\n    for first = nz(ta.ema(close, 3), 0) to 100\n        gap := first - x * 0.5\n        break\n    gap > 11.4",
+            "over(i)",
+        ),
+        (
+            "in a point of a drawing",
+            "over(x) =>\n    mark = label.new(chart.point.now(nz(ta.ema(close, 3), 0)), \"e\")\n    mark.get_y() > 11.4 + x * 0.5",
+            "over(i)",
+        ),
+        (
+            "in a variable whose first value a changing argument needs",
+            "over(x) =>\n    float v = nz(ta.ema(close, 3), 0)\n    level = x * 0.5 - v\n    v := -11.4\n    v > level",
+            "over(i)",
+        ),
+        (
+            "in variables whose first values its loops need",
+            "over(x) =>\n    float a = 1.0\n    float b = 0.5\n    float c = 11.4\n    float level = 0.0\n    int n = 0\n    while n < a * x\n        level += b\n        n += 1\n    for k = 1 to 1\n        level += c\n    a := 0.0\n    b := 0.0\n    c := 0.0\n    e = ta.ema(close, 3)\n    nz(e, 0) > level + a + b + c",
+            "over(i)",
+        ),
+        (
+            "in the first operand of an and, beside a function that changes",
+            "below(x) =>\n    y = x + 1\n    y < 5",
+            "nz(ta.ema(close, 3), 0) > 11.4 + i * 0.5 and below(i)",
+        ),
+        (
+            "in the condition of a ternary, beside a function that changes",
+            "below(x) =>\n    y = x + 1\n    y < 5",
+            "nz(ta.ema(close, 3), 0) > 11.4 + i * 0.5 ? below(i) : false",
+        ),
+        (
+            "in the condition of an if",
+            "over(x) =>\n    r = false\n    if nz(ta.ema(close, 3), 0) > 11.4 + x * 0.5\n        r := true\n    r",
+            "over(i)",
+        ),
+        (
+            "in a branch that the loop cannot change",
+            "over(x) =>\n    float e = 0.0\n    if bar_index >= 0\n        e := nz(ta.ema(close, 3), 0)\n    e > 11.4 + x * 0.5",
+            "over(i)",
+        ),
+        (
+            "as the step of a counted loop",
+            "over(x) =>\n    float gap = 0.0\n    for first = 0.0 to 100 by nz(ta.ema(close, 3), 1)\n        gap := first - x * 0.5\n        if first > 0\n            break\n    gap > 11.4",
+            "over(i)",
+        ),
+        (
+            "over the result of a while loop",
+            "over(x) =>\n    float sum = 0.0\n    int k = 0\n    while true\n        sum += close\n        k += 1\n        if k == 3\n            break\n    e = ta.ema(sum / 3, 3)\n    level = 11.4 + x * 0.5\n    nz(e, 0) > level",
+            "over(i)",
+        ),
+        (
+            "beside a while loop that tests the argument",
+            "over(x) =>\n    int n = 0\n    while n < x\n        n += 1\n    e = ta.ema(close, 3)\n    level = 11.4 + n * 0.5\n    nz(e, 0) > level",
+            "over(i)",
+        ),
+        (
+            "beside a while loop that stores the argument",
+            "over(x) =>\n    float level = 0.0\n    while level == 0\n        level := 11.4 + x * 0.5\n    e = ta.ema(close, 3)\n    nz(e, 0) > level",
+            "over(i)",
+        ),
+        (
+            "beside a counted loop up to the argument",
+            "over(x) =>\n    float level = 10.9\n    for k = 0 to x\n        level += 0.5\n    e = ta.ema(close, 3)\n    nz(e, 0) > level",
+            "over(i)",
+        ),
+        (
+            "beside a counted loop from the argument",
+            "over(x) =>\n    float level = 13.4\n    for k = x to 3\n        level -= 0.5\n    e = ta.ema(close, 3)\n    nz(e, 0) > level",
+            "over(i)",
+        ),
+        (
+            "beside a counted loop that steps by the argument",
+            "over(x) =>\n    float level = 0.0\n    for k = 0 to 9 by x + 1\n        if k > 0\n            level := 10.9 + k * 0.5\n            break\n    e = ta.ema(close, 3)\n    nz(e, 0) > level",
+            "over(i)",
+        ),
+        (
+            "beside a branch that the argument selects",
+            "over(x) =>\n    float level = 11.4\n    if x > 0\n        level := 11.9\n    if x > 1\n        level := 12.4\n    if x > 2\n        level := 12.9\n    e = ta.ema(close, 3)\n    nz(e, 0) > level",
+            "over(i)",
+        ),
+        (
+            "beside a branch that stores the argument",
+            "over(x) =>\n    float level = 0.0\n    if close > 0\n        level := 11.4 + x * 0.5\n    e = ta.ema(close, 3)\n    nz(e, 0) > level",
+            "over(i)",
+        ),
+        (
+            "over a variable stored twice, read again after that",
+            "over(x) =>\n    float src = open\n    if close > 0\n        src := close\n    e = ta.ema(src, 3)\n    level = 11.4 + x * 0.5 + src * 0\n    nz(e, 0) > level",
+            "over(i)",
+        ),
+        (
+            "over a persistent variable that every check stores again",
+            "over(x) =>\n    var float held = 0.0\n    if close > 0\n        held := close\n    e = ta.ema(held, 3)\n    level = 11.4 + x * 0.5\n    nz(e, 0) > level",
+            "over(i)",
+        ),
+        (
             "beside a collection that changes",
             "levels = array.from(11.4)\nover() =>\n    e = ta.ema(close, 3)\n    level = array.last(levels)\n    nz(e, 0) > level",
             "over()",
@@ -452,6 +562,20 @@ fn per_call_site_history_also_runs_once_per_bar() {
             [3.0; BARS],
         ),
         (
+            // Each call returns an array of its own, so a check never sees
+            // the value that the check before it added.
+            "an array of levels that the function changes",
+            "full(x) =>\n    levels = ta.pivot_point_levels(\"Traditional\", bar_index % 2 == 0)\n    array.push(levels, 1.0)\n    array.size(levels) == 12 and x < 3\n",
+            "full(i)",
+            [3.0; BARS],
+        ),
+        (
+            "after an and that the loop cannot change",
+            "up() =>\n    e = ta.sma(close, 2)\n    close > e\n",
+            "bar_index >= 0 and up() and i < 3",
+            [0.0, 3.0, 0.0, 3.0],
+        ),
+        (
             // The length is invalid from the last bar on, so this initializer
             // must run on the first bar only.
             "a persistent variable's initializer",
@@ -472,6 +596,56 @@ fn per_call_site_history_also_runs_once_per_bar() {
             [expected.map(Some).to_vec()],
             "{case}"
         );
+    }
+}
+
+#[test]
+fn a_call_that_a_check_may_skip_stays_accepted_in_a_plain_loop() {
+    // Nothing in the loop can affect `up`, so the loop keeps its plain form and
+    // the average runs in the condition itself. It gives the same value
+    // however often it runs on a bar.
+    assert_eq!(
+        plots(
+            "after a function that the loop cannot change",
+            &run("up() =>\n    gap = close - open\n    gap > 0\nint i = 0\nwhile up() and ta.sma(close, 2) > 0 and i < 3\n    i += 1\nplot(i)"),
+        ),
+        [[0.0, 3.0, 0.0, 3.0].map(Some).to_vec()]
+    );
+}
+
+#[test]
+fn a_stateful_call_may_read_an_earlier_bar_of_a_variable_the_loop_assigns() {
+    // The loop assigns `i`, but no assignment changes what `i` was one bar
+    // ago, so the call gets the same argument at every check.
+    for (case, helper, condition, stored) in [
+        (
+            "a global",
+            "calm() =>\n    e = ta.sma(i[1], 2)\n    nz(e, 0) < 3\n",
+            "calm()",
+            "nz(ta.sma(i[1], 2), 0) < 3",
+        ),
+        (
+            "a parameter",
+            "calm(x) =>\n    e = ta.sma(x[1], 2)\n    nz(e, 0) < 3 and x < 99\n",
+            "calm(i)",
+            "nz(ta.sma(i[1], 2), 0) < 3",
+        ),
+        (
+            "history of an expression",
+            "calm() =>\n    before = (i[1] + 1)[1]\n    nz(before, 0) < 4\n",
+            "calm()",
+            "nz((i[1] + 1)[1], 0) < 4",
+        ),
+    ] {
+        let tested = format!(
+            "int i = 0\n{helper}while {condition} and i < bar_index + 2\n    i += 1\nplot(i)"
+        );
+        let written = format!(
+            "int i = 0\ncalm = {stored}\nwhile calm and i < bar_index + 2\n    i += 1\nplot(i)"
+        );
+        let expected = [vec![Some(2.0), Some(3.0), Some(4.0), Some(0.0)]];
+        assert_eq!(plots(case, &run(&written)), expected, "{case}, stored");
+        assert_eq!(plots(case, &run(&tested)), expected, "{case}");
     }
 }
 
@@ -503,6 +677,30 @@ fn a_stateful_call_that_would_run_for_every_check_is_e0222() {
             "ta.ema(array.get(a, 0), 3)",
         ),
         (
+            "its source is the text of a collection",
+            "a = array.from(1.0)\nover() =>\n    e = ta.ema(str.length(str.tostring(a)), 3)\n    e > 2\nwhile over()\n    array.clear(a)\nplot(1)",
+            "stateful `ta.ema`",
+            "ta.ema(str.length(str.tostring(a)), 3)",
+        ),
+        (
+            "its source is random",
+            "over() =>\n    e = ta.ema(math.random(), 3)\n    e > 2\nwhile over()\n    break\nplot(1)",
+            "stateful `ta.ema`",
+            "ta.ema(math.random(), 3)",
+        ),
+        (
+            "a counted loop evaluates it again for its end",
+            "over(x) =>\n    float sum = 0.0\n    for k = 0 to ta.ema(close, 3)\n        sum += x\n    sum < 9\nint i = 0\nwhile over(i)\n    i += 1\nplot(i)",
+            "stateful `ta.ema`",
+            "ta.ema(close, 3)",
+        ),
+        (
+            "its source is on a bar chosen at run time, which may be this one",
+            "int i = 0\nover(int back) =>\n    e = ta.ema(i[back], 3)\n    nz(e, 0) < 5\nwhile over(bar_index % 2)\n    i += 1\nplot(i)",
+            "stateful `ta.ema`",
+            "ta.ema(i[back], 3)",
+        ),
+        (
             "its source counts the checks",
             "over() =>\n    var int tests = 0\n    tests += 1\n    ta.ema(close + tests, 3) > 20\nint i = 0\nwhile over()\n    i += 1\nplot(i)",
             "stateful `ta.ema`",
@@ -519,6 +717,48 @@ fn a_stateful_call_that_would_run_for_every_check_is_e0222() {
             "below(x) =>\n    y = x + 1\n    y < 5\nint i = 0\nwhile below(i) and ta.ema(close, 3) > 0\n    i += 1\nplot(i)",
             "stateful `ta.ema`",
             "ta.ema(close, 3)",
+        ),
+        (
+            "only some checks reach it after an or",
+            "below(x) =>\n    y = x + 1\n    y < 5\nint i = 0\nwhile below(i) or ta.ema(close, 3) > 99\n    i += 1\nplot(i)",
+            "stateful `ta.ema`",
+            "ta.ema(close, 3)",
+        ),
+        (
+            "only some checks reach it in an arm",
+            "below(x) =>\n    y = x + 1\n    y < 5\nint i = 0\nwhile below(i) ? ta.ema(close, 3) > 0 : false\n    i += 1\nplot(i)",
+            "stateful `ta.ema`",
+            "ta.ema(close, 3)",
+        ),
+        (
+            "only some checks reach it in a branch",
+            "over(x) =>\n    r = 0.0\n    if x > 1\n        r := ta.sma(close, 2)\n    r >= 0 and x < 3\nint i = 0\nwhile over(i)\n    i += 1\nplot(i)",
+            "stateful `ta.sma`",
+            "ta.sma(close, 2)",
+        ),
+        (
+            "its source changes and it returns several values",
+            "over(x) =>\n    [mid, up, low] = ta.bb(close + x, 3, 1)\n    mid > 12 and up > low\nint i = 0\nwhile over(i)\n    i += 1\nplot(i)",
+            "stateful `ta.bb`",
+            "ta.bb(close + x, 3, 1)",
+        ),
+        (
+            "the levels restart on a bar that the loop chooses",
+            "over(x) =>\n    levels = ta.pivot_point_levels(\"Traditional\", x > 1)\n    array.size(levels) > x\nint i = 0\nwhile over(i)\n    i += 1\nplot(i)",
+            "stateful `ta.pivot_point_levels`",
+            "ta.pivot_point_levels(\"Traditional\", x > 1)",
+        ),
+        (
+            "its length is a constant until the loop changes it",
+            "over(int len) =>\n    e = ta.sma(close, len)\n    e > 0\nint len = 1\nwhile over(len)\n    len += 1\nplot(len)",
+            "stateful `ta.sma`",
+            "ta.sma(close, len)",
+        ),
+        (
+            "its timeframe is a constant until the loop changes it",
+            "fresh(string tf) =>\n    c = timeframe.change(tf)\n    c\nstring tf = \"5\"\nwhile fresh(tf)\n    tf := \"D\"\nplot(1)",
+            "stateful `timeframe.change`",
+            "timeframe.change(tf)",
         ),
         (
             "timeframe.change that only some checks reach",
@@ -546,6 +786,53 @@ fn a_stateful_call_that_would_run_for_every_check_is_e0222() {
         let span = found[0].primary_span().expect("the error names the call");
         assert_eq!(&text[span.start as usize..span.end as usize], at, "{case}");
     }
+}
+
+#[test]
+fn the_condition_does_not_keep_a_constant_that_the_loop_changes() {
+    // Each variable starts with a constant, so the compiler could take the
+    // value from before the loop for the call that reads it.
+    for (case, body, expected) in [
+        (
+            // Counts the bars back to the first one, whose close is the lowest.
+            "a length",
+            "int n = 1\nwhile ta.lowest(close, n) > 11 and n < 9\n    n += 1\nplot(n)",
+            [1.0, 2.0, 3.0, 4.0],
+        ),
+        (
+            "a transparency",
+            "int t = 0\nint i = 0\nwhile color.t(color.new(color.red, t)) < 30 and i < 9\n    i += 1\n    t += 10\nplot(i)",
+            [3.0; BARS],
+        ),
+        (
+            "the title of an enum member",
+            "enum Side\n    long = \"L\"\n    short = \"S\"\nSide side = Side.long\nint i = 0\nwhile str.tostring(side) == \"L\" and i < 9\n    i += 1\n    if i == 3\n        side := Side.short\nplot(i)",
+            [3.0; BARS],
+        ),
+    ] {
+        assert_eq!(
+            plots(case, &run(body)),
+            [expected.map(Some).to_vec()],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn the_condition_sees_a_trade_that_the_loop_closes() {
+    // `immediately` closes the trade within the bar, so the second check no
+    // longer finds one. The order of bar 0 fills on bar 1.
+    let script = "//@version=6\nstrategy(\"While condition\")\nif bar_index == 0\n    strategy.entry(\"L\", strategy.long, 1)\nholds() =>\n    price = nz(strategy.opentrades.entry_price(0), 0)\n    price > 0\nint i = 0\nwhile holds() and i < 5\n    i += 1\n    strategy.close_all(immediately = true)\nplot(i)\n";
+    let run = compile_and_run(
+        script,
+        &market(),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert_eq!(
+        plots("open trade", &run),
+        [[0.0, 1.0, 0.0, 0.0].map(Some).to_vec()]
+    );
 }
 
 #[test]

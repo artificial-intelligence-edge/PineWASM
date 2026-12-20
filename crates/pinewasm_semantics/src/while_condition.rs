@@ -2,13 +2,13 @@
 //!
 //! A condition that calls a user function hoists statements: the stores of the
 //! arguments and the function's inlined body. They are part of the test, so
-//! they run inside the loop, before every test.
+//! they run inside the loop, before every test. The exception is a statement
+//! that nothing in the loop can affect: every test would get the same result
+//! from it, so it runs once, ahead of the loop.
 //!
 //! A stateful construct (a `ta.*` call, history of an expression,
-//! `timeframe.change`) is the exception: its per-call-site state may advance
-//! only once per bar. When nothing it reads can change while the loop runs,
-//! every test would get the same value, so its statement runs once, ahead of
-//! the loop. Otherwise it is `E0222`, as it is in a loop body.
+//! `timeframe.change`) must be such an exception, because its per-call-site
+//! state may advance only once per bar. Otherwise it is `E0222`.
 //!
 //! A condition left with no statement inside the loop keeps the plain form. A
 //! `ta.*` call that is part of such a condition, because the condition hoists
@@ -19,6 +19,7 @@ use crate::temporal_fixedness::{
 use crate::*;
 
 /// The statements a `while` condition hoisted, by where they run.
+#[derive(Default)]
 pub(crate) struct ConditionStatements {
     /// Once, ahead of the loop.
     pub(crate) ahead: Vec<HirStmt>,
@@ -31,16 +32,10 @@ impl Analyzer<'_> {
     /// around `body`. `cond` is tested after them.
     pub(crate) fn place_condition_statements(
         &mut self,
-        mut hoisted: Vec<HirStmt>,
+        hoisted: Vec<HirStmt>,
         cond: &mut HirExpr,
         body: &[HirStmt],
     ) -> ConditionStatements {
-        if self.stateful_spans(&mut hoisted, cond).is_empty() {
-            return ConditionStatements {
-                ahead: Vec::new(),
-                every_test: hoisted,
-            };
-        }
         // In `gap = ta.ema(close, 3) - x` only `x` may change, so a stateful
         // construct is placed apart from the expression that uses it.
         let saved = std::mem::take(&mut self.pending_stmts);
@@ -94,9 +89,6 @@ impl Analyzer<'_> {
             HirStmt::Assign {
                 symbol, init: true, ..
             } if self.symbols[symbol.0 as usize].persistent => {}
-            HirStmt::Assign { value: expr, .. } | HirStmt::If { cond: expr, .. } => {
-                self.capture_stateful(expr);
-            }
             // `[m, s, h] = ta.macd(...)` yields several values at once.
             HirStmt::Destructure {
                 targets,
@@ -131,7 +123,13 @@ impl Analyzer<'_> {
                 self.pending_stmts.extend(stores);
                 return;
             }
-            _ => {}
+            HirStmt::If { cond, .. } => self.capture_stateful(cond),
+            // Only the end of a counted loop is evaluated again as it runs.
+            HirStmt::For { start, step, .. } => {
+                self.capture_stateful(start);
+                self.capture_stateful(step);
+            }
+            other => statement_exprs_mut(other, &mut |expr| self.capture_stateful(expr)),
         }
         self.pending_stmts.push(statement);
     }
@@ -147,13 +145,39 @@ impl Analyzer<'_> {
                 ..
             }
             | HirExprKind::Ternary { cond: first, .. } => self.capture_stateful(first),
-            // The bindings of a sequence are visible only inside it.
+            // The result of a sequence only reads its bindings. They become
+            // statements, so that each call in them is placed by itself.
             HirExprKind::EvalSequence { .. } => {
-                if !self.stateful_spans(&mut [], expr).is_empty() {
-                    *expr = self.capture_into_slot(expr.clone());
+                if self.stateful_spans(&mut [], expr).is_empty() {
+                    return;
+                }
+                let HirExprKind::EvalSequence { bindings, result } = expr.kind.clone() else {
+                    unreachable!("matched above")
+                };
+                for (slot, mut value) in bindings {
+                    self.capture_stateful(&mut value);
+                    let span = value.span;
+                    self.pending_stmts.push(HirStmt::Assign {
+                        symbol: SymbolId(slot.0),
+                        value,
+                        init: false,
+                        span,
+                    });
+                }
+                *expr = *result;
+            }
+            kind if keeps_state(kind) => {
+                let new_array = matches!(kind, HirExprKind::CallPivotPointLevels { .. });
+                *expr = self.capture_into_slot(expr.clone());
+                if new_array {
+                    // Every call returns an array of its own, so every test
+                    // may change the one that it gets.
+                    expr.kind = HirExprKind::CallCollection {
+                        func: CollectionFunc::ArrayCopy,
+                        args: vec![expr.clone()],
+                    };
                 }
             }
-            kind if keeps_state(kind) => *expr = self.capture_into_slot(expr.clone()),
             _ => expr_children_mut(expr, &mut |child| self.capture_stateful(child)),
         }
     }
@@ -162,82 +186,44 @@ impl Analyzer<'_> {
     /// running them once ahead of the loop, and of the statements that stay in
     /// it, changes nothing.
     fn settled_statements(&self, statements: &mut [HirStmt], body: &[HirStmt]) -> Vec<bool> {
-        let mut writes = Vec::with_capacity(statements.len());
-        let mut reads = Vec::with_capacity(statements.len());
-        let mut written = HashSet::new();
-        let mut rewritten = HashSet::new();
-        for statement in statements.iter_mut() {
-            let targets = loop_written_symbols(std::slice::from_ref(statement));
-            rewritten.extend(targets.intersection(&written));
-            written.extend(&targets);
-            writes.push(targets);
-            reads.push(read_symbols(statement));
-        }
         let mut changing = loop_written_symbols(body);
+        let mut writes = vec![HashSet::new(); statements.len()];
+        // The variables that a statement reads before the last store to them.
+        let mut early_reads = writes.clone();
+        let mut stored_from_here: HashSet<SymbolId> = HashSet::new();
+        for (index, statement) in statements.iter_mut().enumerate().rev() {
+            writes[index] = loop_written_symbols(std::slice::from_ref(statement));
+            stored_from_here.extend(&writes[index]);
+            early_reads[index] = read_symbols(statement);
+            early_reads[index].retain(|symbol| stored_from_here.contains(symbol));
+            // A persistent variable still holds what the test before this one
+            // stored, for example in `count += 1`.
+            changing.extend(early_reads[index].iter().filter(|symbol| {
+                self.symbols[symbol.0 as usize].persistent && !self.holds_last_bucket(**symbol)
+            }));
+        }
+        // A statement mostly depends on the ones before it, so few passes are
+        // needed even for a long function.
         let mut settled = vec![true; statements.len()];
         loop {
-            let next: Vec<_> = (0..statements.len())
-                .map(|index| {
-                    settled[index]
-                        && writes[index].is_disjoint(&changing)
-                        && self.statement_is_fixed(&statements[index], &changing)
-                })
-                .collect();
-            if next == settled {
+            let mut stable = true;
+            for (index, statement) in statements.iter().enumerate() {
+                if !settled[index]
+                    || (writes[index].is_disjoint(&changing)
+                        && statement_is_fixed(statement, &changing))
+                {
+                    continue;
+                }
+                settled[index] = false;
+                stable = false;
+                changing.extend(&writes[index]);
+                // It needs a value from before the last store, so the stores
+                // cannot all move ahead of it.
+                changing.extend(&early_reads[index]);
+            }
+            if stable {
                 return settled;
             }
-            for (index, settled) in next.iter().enumerate() {
-                if !settled {
-                    changing.extend(&writes[index]);
-                    // It may need the first of two values stored in a
-                    // variable, so neither store can move ahead of it.
-                    changing.extend(reads[index].intersection(&rewritten));
-                }
-            }
-            settled = next;
-        }
-    }
-
-    /// Whether `statement` stores the same values, and does nothing else, each
-    /// time it runs on one bar while only the variables in `changing` change.
-    /// A kind of statement that is not listed may do something else.
-    fn statement_is_fixed(&self, statement: &HirStmt, changing: &HashSet<SymbolId>) -> bool {
-        let fixed = |expr: &HirExpr| expr_is_fixed(expr, changing);
-        let block = |statements: &[HirStmt]| {
-            statements
-                .iter()
-                .all(|statement| self.statement_is_fixed(statement, changing))
-        };
-        match statement {
-            // A persistent variable keeps what the previous run stored, but
-            // its initializer runs only once.
-            HirStmt::Assign {
-                symbol,
-                value,
-                init,
-                ..
-            } => {
-                let persistent = self.symbols[symbol.0 as usize].persistent;
-                (*init || !persistent || self.holds_last_bucket(*symbol)) && fixed(value)
-            }
-            HirStmt::Destructure { value, .. } => fixed(value),
-            HirStmt::Eval { expr, .. } => fixed(expr),
-            HirStmt::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => fixed(cond) && block(then_branch) && block(else_branch),
-            HirStmt::For {
-                start,
-                end,
-                step,
-                body,
-                ..
-            } => fixed(start) && fixed(end) && fixed(step) && block(body),
-            HirStmt::While { cond, body, .. } => fixed(cond) && block(body),
-            HirStmt::Break { .. } | HirStmt::Continue { .. } => true,
-            _ => false,
         }
     }
 
@@ -282,17 +268,22 @@ fn keeps_state(kind: &HirExprKind) -> bool {
     )
 }
 
+/// The variable whose value on the current bar `kind` reads, or may read. No
+/// assignment changes a value that a variable had on an earlier bar.
+fn read_symbol(kind: &HirExprKind) -> Option<SymbolId> {
+    match kind {
+        HirExprKind::ReadVar { symbol, offset: 0 } | HirExprKind::ReadVarDynamic { symbol, .. } => {
+            Some(*symbol)
+        }
+        _ => None,
+    }
+}
+
 /// The variables that `statement` reads, also in the statements nested in it.
 fn read_symbols(statement: &mut HirStmt) -> HashSet<SymbolId> {
     let mut reads = HashSet::new();
     nested_exprs_mut(std::slice::from_mut(statement), &mut |expr| {
-        visit_expr(expr, &mut |expr| {
-            if let HirExprKind::ReadVar { symbol, .. }
-            | HirExprKind::ReadVarDynamic { symbol, .. } = &expr.kind
-            {
-                reads.insert(*symbol);
-            }
-        });
+        visit_expr(expr, &mut |expr| reads.extend(read_symbol(&expr.kind)));
     });
     reads
 }
@@ -328,31 +319,63 @@ fn nested_exprs_mut(statements: &mut [HirStmt], visitor: &mut dyn FnMut(&mut Hir
                 visitor(cond);
                 nested_exprs_mut(body, visitor);
             }
-            HirStmt::Plot { value, colors, .. } => {
-                visitor(value);
-                for (_, color) in colors {
-                    visitor(color);
-                }
-            }
             other => statement_exprs_mut(other, visitor),
         }
+    }
+}
+
+/// Whether `statement` stores the same values, and does nothing else, each time
+/// it runs on one bar while only the variables in `changing` change. A kind of
+/// statement that is not listed may do something else.
+fn statement_is_fixed(statement: &HirStmt, changing: &HashSet<SymbolId>) -> bool {
+    let fixed = |expr: &HirExpr| expr_is_fixed(expr, changing);
+    let block = |statements: &[HirStmt]| {
+        statements
+            .iter()
+            .all(|statement| statement_is_fixed(statement, changing))
+    };
+    match statement {
+        HirStmt::Assign { value, .. } | HirStmt::Destructure { value, .. } => fixed(value),
+        HirStmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => fixed(cond) && block(then_branch) && block(else_branch),
+        HirStmt::For {
+            start,
+            end,
+            step,
+            body,
+            ..
+        } => fixed(start) && fixed(end) && fixed(step) && block(body),
+        HirStmt::While { cond, body, .. } => fixed(cond) && block(body),
+        HirStmt::Break { .. } | HirStmt::Continue { .. } => true,
+        _ => false,
     }
 }
 
 /// Whether `expr` gives the same value each time it runs on one bar while only
 /// the variables in `changing` change. A stateful call is judged by its
 /// operands. A kind that is not listed may differ, and so may a read of a
-/// collection or an object, whose contents can change without an assignment.
+/// collection or an object, whose contents can change without an assignment,
+/// and a call that asks the broker, which can close a trade within the bar.
 fn expr_is_fixed(expr: &HirExpr, changing: &HashSet<SymbolId>) -> bool {
     let mut fixed = match &expr.kind {
-        HirExprKind::ReadVar { symbol, .. } | HirExprKind::ReadVarDynamic { symbol, .. } => {
-            !changing.contains(symbol)
+        kind @ (HirExprKind::ReadVar { .. } | HirExprKind::ReadVarDynamic { .. }) => {
+            read_symbol(kind).is_none_or(|symbol| !changing.contains(&symbol))
                 && !matches!(
                     expr.ty,
                     Type::Array(_) | Type::Matrix(_) | Type::Map(..) | Type::Object(_)
                 )
         }
-        HirExprKind::CallPure { func, .. } => *func != PureFunc::MathRandom,
+        HirExprKind::CallPure { func, .. } => !matches!(
+            func,
+            PureFunc::MathRandom
+                | PureFunc::StrategyOpenTrade(_)
+                | PureFunc::StrategyClosedTrade(_)
+                | PureFunc::StrategyDefaultEntryQty
+        ),
         HirExprKind::ConstInt(_)
         | HirExprKind::ConstFloat(_)
         | HirExprKind::ConstBool(_)

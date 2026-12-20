@@ -246,9 +246,11 @@ explicit. Lowering is infallible: it requires an error-free
   header, and an exit block. When the condition needs statements of its own
   (an inlined user function, the guard of an `and`/`or`), the analyzer has
   already rewritten the loop as `while true` around those statements and an
-  `if` on the condition, whose `else` is a `break`. Every iteration then starts
-  with them, also after a `continue`. A stateful call among them stays ahead of
-  the loop instead, so that its per-call-site state advances once per bar. A `for i = start to end [by step]` evaluates
+  `if` on the condition, whose `else` is a `break`. Every iteration then
+  starts with them, also after a `continue`. Statements that nothing in the
+  loop can affect run once instead, ahead of it. A stateful call must be one
+  of those, so that its per-call-site state advances once per bar; otherwise
+  it is `E0222`. A `for i = start to end [by step]` evaluates
   `start` and `step` once, and reevaluates `end` before each iteration. The
   initial `end` is used only to choose the direction of an
   implicit step. These values use hidden non-persistent slots; the loop stores
@@ -748,7 +750,8 @@ An `CsilProgram` contains:
   inline, group, confirm, display, active, defval, constraints }`), indexed by
   the input id that `READ_INPUT { input }` carries;
   rendered as `INPUT i input.kind title=… defval=…` in the text dump. One entry
-  per syntactic `input.*` call, in syntactic order. The validator checks that
+  per syntactic `input.*` call, in syntactic order, except that the body of a
+  `while` comes before its condition. The validator checks that
   each `id` equals its index and that `defval` (and every constraint value)
   matches the declaration's `kind`. Serialized for hosts and read by the VM to
   resolve the override-or-default value; see

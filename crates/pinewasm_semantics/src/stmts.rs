@@ -3,6 +3,7 @@
 //! variable declarations and (re)assignment, tuple destructuring, expression
 //! statements, and the `if`/`switch`/`for`/`while` statement forms.
 
+use crate::while_condition::ConditionStatements;
 use crate::*;
 
 /// The scalar type a `const` declaration argument must have (see
@@ -4398,9 +4399,10 @@ impl<'r> Analyzer<'r> {
     }
 
     /// `while cond` — the condition must be bool (`E0208`) and is re-checked
-    /// before every iteration. Statements that it hoists (the body of a user
-    /// function it calls, the guard of an `and`/`or`) are part of that check,
-    /// so they go into the loop, not ahead of it:
+    /// before every iteration. The statements that it hoists (the body of a
+    /// user function it calls, the guard of an `and`/`or`) are part of that
+    /// check, so those that the loop can affect run inside the loop (see
+    /// `while_condition`):
     ///
     /// ```text
     /// while true
@@ -4413,10 +4415,22 @@ impl<'r> Analyzer<'r> {
     ///
     /// `continue` in the body then starts with the hoisted statements again.
     /// Stateful `ta.*` calls / compound history in the body are `E0222`,
-    /// exactly as in `for`; `while_condition` places the ones in the condition.
+    /// exactly as in `for`.
     pub(crate) fn analyze_while(&mut self, while_stmt: &ast::WhileStmt) -> Option<HirStmt> {
         let span = while_stmt.span;
         let saved_pending = std::mem::take(&mut self.pending_stmts);
+        let reported = self.diagnostics.mark();
+        // The condition is tested again after the body, so it is analyzed
+        // after it: a value from before the loop is then no longer taken for a
+        // constant if the body assigns the variable.
+        self.scopes.push(HashMap::new());
+        self.loop_depth += 1;
+        self.branch_depth += 1;
+        let body = self.analyze_block_no_scope(&while_stmt.body);
+        self.branch_depth -= 1;
+        self.loop_depth -= 1;
+        self.scopes.pop();
+        let from_body = self.diagnostics.kept_since_mut(reported).len();
         let mut cond = self.analyze_expr(&while_stmt.cond);
         let hoisted = std::mem::replace(&mut self.pending_stmts, saved_pending);
         if !cond.ty.is_error() && cond.ty != Type::Bool {
@@ -4430,17 +4444,15 @@ impl<'r> Analyzer<'r> {
                 "expected a boolean expression",
             );
         }
-        self.scopes.push(HashMap::new());
-        self.loop_depth += 1;
-        self.branch_depth += 1;
-        let body = self.analyze_block_no_scope(&while_stmt.body);
-        self.branch_depth -= 1;
-        self.loop_depth -= 1;
-        self.scopes.pop();
-        if hoisted.is_empty() || cond.ty.is_error() {
-            return Some(HirStmt::While { cond, body, span });
-        }
-        let placed = self.place_condition_statements(hoisted, &mut cond, &body);
+        let placed = if hoisted.is_empty() || cond.ty.is_error() {
+            ConditionStatements::default()
+        } else {
+            self.place_condition_statements(hoisted, &mut cond, &body)
+        };
+        // The diagnostics stay in source order all the same.
+        self.diagnostics
+            .kept_since_mut(reported)
+            .rotate_left(from_body);
         self.pending_stmts.extend(placed.ahead);
         if placed.every_test.is_empty() {
             return Some(HirStmt::While { cond, body, span });

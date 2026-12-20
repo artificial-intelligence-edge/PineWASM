@@ -1293,21 +1293,26 @@ constructs are accepted at global scope or inside an `if` branch. See
 [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules).
 
 A `while` condition is tested before every iteration, so a stateful call in it
-must not run for every check. Some conditions need statements of their own: those
-that call a method, `timeframe.change`, or a user function with a parameter or
-more than one line. In such a condition, a stateful call or compound history that
-every check needs runs once per bar, before the loop, and every check uses that
-value
+must not run for every check. Some conditions need statements of their own, for
+example those that call a user method, a built-in method on an object's field,
+`timeframe.change`, or a user function with a parameter or more than one line. In
+such a condition, a stateful call or compound history runs once per bar, before
+the loop, and every check uses that value
 ([`a_stateful_call_the_loop_cannot_change_runs_once_per_bar`](../crates/pinewasm_compiler/tests/while_condition.rs)).
-It is `E0222` when its arguments can change during the loop, or when a check may
-skip it: after `and` or `or`, in an arm of `?:`, or in a branch
+It is `E0222` when its arguments can change during the loop. After `and` or `or`,
+in an arm of `?:`, in a branch, or as the end of a `for`, it is also `E0222` when
+anything else that this expression, branch or `for` reads can change
 ([`a_stateful_call_that_would_run_for_every_check_is_e0222`](../crates/pinewasm_compiler/tests/while_condition.rs)).
-An argument read from an array, matrix, map or object counts as one that can
-change. One form is not covered yet. A `ta.*` call written in the condition
-itself, or as the body of a one-line function without parameters, still runs for
-every check, and may then advance more than once per bar, when the condition
-needs no statements of its own, or when the call comes after `and`, `or` or `?:`
-and nothing that those statements read changes in the loop.
+An argument read from an array, matrix, map or object, or from a trade of the
+strategy, counts as one that can change. The value that a variable had on an
+earlier bar, such as `x[1]`, cannot
+([`a_stateful_call_may_read_an_earlier_bar_of_a_variable_the_loop_assigns`](../crates/pinewasm_compiler/tests/while_condition.rs)).
+
+One form is not covered yet. A `ta.*` call written in the condition itself, or as
+the body of a one-line function without parameters, still runs for every check,
+and may then advance more than once per bar, when the condition needs no
+statements of its own, or when the call comes after `and`, `or` or `?:` and
+nothing that those statements read changes in the loop.
 
 ### Once statements
 

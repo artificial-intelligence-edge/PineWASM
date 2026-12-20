@@ -2380,8 +2380,9 @@ impl Default for InputActive {
     }
 }
 
-/// One `input.*` declaration site. Allocated in syntactic order; the `id` is
-/// its index into [`HirProgram::inputs`] and the operand of the input read.
+/// One `input.*` declaration site. Allocated in syntactic order, except that
+/// the body of a `while` comes before its condition. The `id` is its index into
+/// [`HirProgram::inputs`] and the operand of the input read.
 ///
 /// The `title` doubles as the host-facing identifier when non-empty; the
 /// override map is keyed by `id` (stable and unambiguous — titles need not be
