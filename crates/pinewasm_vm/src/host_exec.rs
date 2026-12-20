@@ -151,7 +151,7 @@ impl Vm {
                 budget,
             ),
             CsilInstr::ReadRequest { func: _, selector } => {
-                let value = self.read_request(selector);
+                let value = self.read_request(selector, pc)?;
                 self.push(value, pc)
             }
             CsilInstr::BuildFootprint { selector } => {
@@ -1421,7 +1421,7 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
-        let (htf_seconds, calendar, chart_relative) = self.resolve_security_timeframe(
+        let (htf_seconds, calendar, chart_relative) = self.security_timeframe(
             spec.htf_seconds,
             spec.timeframe_expr,
             spec.calendar_months,
@@ -1458,7 +1458,7 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
         let (htf_seconds, calendar, chart_relative) =
-            self.resolve_security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
+            self.security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security_expr(
             expr,
