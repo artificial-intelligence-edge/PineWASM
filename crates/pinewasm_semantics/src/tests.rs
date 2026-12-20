@@ -2575,6 +2575,67 @@ fn while_condition_must_be_bool_e0208() {
 }
 
 #[test]
+fn while_condition_statements_run_inside_the_loop() {
+    // The call hoists the store of its argument and its local `y`. Both
+    // belong to the test, so the loop starts with them on every iteration.
+    let (dump, diagnostics) = check(
+        "indicator(\"W\")\nbelow(x) =>\n    y = x + 1\n    y < 5\nint i = 0\nwhile below(i)\n    i += 1\nplot(i)\n",
+    );
+    assert!(!has_errors(&diagnostics), "diagnostics: {diagnostics:?}");
+    let (before, in_loop) = dump.split_once("While\n").expect("a while loop");
+    let store = "Assign `y`";
+    assert!(!before.contains(store), "dump: {dump}");
+    let at = |text: &str| {
+        in_loop
+            .find(text)
+            .unwrap_or_else(|| panic!("no {text:?} in the loop: {dump}"))
+    };
+    // The loop itself always repeats: the test after the local leaves it.
+    assert!(at("ConstBool true") < at(store), "dump: {dump}");
+    assert!(at(store) < at("If\n"), "dump: {dump}");
+    assert!(at("If\n") < at("Break"), "dump: {dump}");
+}
+
+#[test]
+fn while_condition_statements_that_the_loop_cannot_change_run_ahead_of_it() {
+    // Every check would get the same limit, so the loop keeps its plain form
+    // and the function's statements run once.
+    let (dump, diagnostics) = check(
+        "indicator(\"W\")\nlimit() =>\n    n = bar_index % 3\n    n * 2\nint i = 0\nwhile i < limit()\n    i += 1\nplot(i)\n",
+    );
+    assert!(!has_errors(&diagnostics), "diagnostics: {diagnostics:?}");
+    let (before, _) = dump.split_once("While\n").expect("a while loop");
+    assert!(before.contains("Assign `n`"), "dump: {dump}");
+    assert!(!dump.contains("Break"), "dump: {dump}");
+}
+
+#[test]
+fn while_diagnostics_stay_in_source_order() {
+    // The condition is analyzed after the body, but reported before it.
+    let (_, diagnostics) =
+        check("indicator(\"W\")\nint i = 0\nwhile i < nowhere\n    i += nothing\nplot(i)\n");
+    let starts: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.is_error())
+        .map(|diagnostic| diagnostic.primary_span().expect("a label").start)
+        .collect();
+    assert_eq!(starts.len(), 2, "diagnostics: {diagnostics:?}");
+    assert!(starts.is_sorted(), "diagnostics: {diagnostics:?}");
+}
+
+#[test]
+fn while_condition_without_hoisted_statements_is_unchanged() {
+    for condition in ["i < 4", "i < 4 and close[i] > 0", "not (i >= 4)"] {
+        let (dump, diagnostics) = check(&format!(
+            "indicator(\"W\")\nint i = 0\nwhile {condition}\n    i += 1\nplot(i)\n"
+        ));
+        assert!(!has_errors(&diagnostics), "diagnostics: {diagnostics:?}");
+        assert!(dump.contains("While\n"), "dump: {dump}");
+        assert!(!dump.contains("Break"), "{condition}: {dump}");
+    }
+}
+
+#[test]
 fn for_bound_must_be_numeric_e0222() {
     let (_, diagnostics) = check("indicator(\"L\")\nfor i = 1 to true\n    plot(i)\n");
     assert!(error_codes(&diagnostics).contains(&"E0222"));

@@ -469,15 +469,75 @@ Notes on the grammar:
   as statements and, when consumed as a value, as expressions (`x = if cond
   ... else ...`, `y = switch subject ... => ...`). The two share syntax; the
   parser decides by position (an `if`/`switch` in expression position is an
-  expression). A block-form value `if`/`switch` at the tail of a statement is
-  terminated by its closing `DEDENT`, so no trailing `NEWLINE` is required
-  after it. See [the `if`/`switch` conditional
+  expression). A block-form value `if`/`switch` (or a loop used as a value)
+  at the tail of a statement or of a type field default is terminated by
+  its closing `DEDENT`, so no trailing `NEWLINE` is required after it, and
+  the next statement or field parses normally (a block-form field default is
+  then the one `E0236`). When such a value is a history offset or the last
+  element of a tuple, the closing `]` follows the block and ends the
+  expression. The construct around it may take the token it needs next (a `:`, another `]`,
+  a `to`, an arm's `=>`), but anything else after that `]` on its line, such
+  as `+ 1` or `, y = 2`, is one parse error (`E0110`): assign the value to a
+  variable first. A block construct's header (an `if`/`while`/`once` condition, a
+  `switch` subject, a `for` bound or step, a `for ... in` collection) cannot
+  end in such a block, because no body could follow it: that is one parse
+  error (`E0110`) at the header expression. The construct is kept with an
+  empty body, also when it is the value of an assignment (`x = for i =
+  ...`), and the next statement still parses. An `else` (or `else if`)
+  line after such an `if` condition is that `if`'s else-branch, and is not
+  reported again. A `for` header goes on instead when the line after a
+  block-form bound starts with `to` or `by` (no line can start with those):
+  that is the end bound or the step, and the indented block after that line
+  is the loop's body. A cut-off header that is itself
+  a conditional's branch, a history offset, a tuple element, an arm label,
+  an enum member title or part of another header is reported once, as a
+  header. See [the `if`/`switch` conditional
   forms](#if-and-switch-as-expressions) under Semantics for value rules.
+- **What may follow such a block.** Where a token has to come after the
+  expression (the `:` of a ternary after its then-branch, the `]` of a
+  history offset or a tuple), that token may start the line after the
+  block (`x = c ? if d` ... block ... `: 3`). After the `:` the expression
+  continues as written; after the `]` it ends. When the next line starts with anything else, the block has
+  ended the statement: that is one parse error (`E0110`), "expected `:`"
+  or "expected `]`" after the block, at the block-form expression, and the
+  next line still parses as the next statement. A conditional or a history
+  offset inside another is reported once, not once per level. Any other
+  line after the block is a line of its own, even one that starts with an
+  operator: `* 2`, `? 1 : 2`, `.abs()` and `, y = 2` are each a parse error
+  on that line, and `+ 1` or `-1` there is an expression statement of its
+  own. No line starts with `else`, `to`, `by`, `:`, `,`, `)` or `]`, so a
+  line that does, directly after a broken one and its block, is skipped as
+  the rest of it, without an error of its own. Inside parentheses a line
+  break does not end the line, so a
+  block-form `if`, `switch` or loop cannot start there (`f(if c` ...); that
+  is one parse error at the first token where the header had to end the
+  line, with a note saying why, and the next statement still parses. An
+  `if` whose header is broken (trailing text after the condition, or a
+  condition that does not parse), as a statement or as a value, is skipped
+  with its blocks and its `else if` and `else` lines, so those are not
+  reported again; so is a broken `else` header with any `else` lines after
+  it.
+- **A header with no block.** When the line after a block header (an
+  `if`, `else`, `switch`, loop, function, `enum` or `type` line, or a
+  `switch` arm's `=>`) is not indented, that is one parse error (`E0110`),
+  "expected indented block", at the start of that line. The line is not part
+  of the construct, so it is parsed as the next statement, member or arm
+  instead of being skipped. A line that cannot start with its first token (an
+  `else` or a `)`, say) is skipped with its block, and that token is not
+  reported a second time. `once` is a keyword only when an indented block
+  follows its line; without one, the line is read as an ordinary statement.
 - **`switch`.** A `switch` has an optional subject on its opening line; each
   arm is `label => body` (or `=> body` for the lone `default`). The body is a
   single inline statement (`=> expr`, `=> x := 1`) or an indented block. A
   `switch` arm's `=>` is the `FatArrow` token; a missing `=>` is a parse
-  error (`E0110`), and later arms/statements still parse.
+  error (`E0110`), and later arms/statements still parse. An arm label that
+  ends in a block-form `if`, `switch` or loop has used up its line end, so
+  unless `=>` comes right after that block, it is one parse error
+  (`E0110`) at the label. The arm is kept with an empty body, and the next
+  arm still parses. A `=>` at the start of the line after such a label's
+  block opens that label's body. This is a kept ambiguity: a default arm
+  (`=> ...`) written directly after a label that lost its `=>` is read as
+  that label's body, not as the default arm, and no error is reported.
 - **`once`.** `once` followed by an optional Boolean condition and an
   indented block is an effect statement. Outside that header it remains an
   ordinary identifier (`once = 1`); it is not globally reserved. A Once block
@@ -1261,7 +1321,12 @@ loops; the compiler currently reports `E0250` because it does not lower them.
 
 **`while` loop** — `while cond` runs its body while `cond` is `true`. The
 condition must be `bool` (`E0208`, like `if`; an `na` condition is treated as
-false and stops the loop) and is re-checked every iteration. A `while true`
+false and stops the loop) and is re-checked every iteration. A user function or
+method that the condition calls runs again for every check, and its effects
+happen in source order with the rest of the condition
+([`a_function_in_the_condition_runs_before_every_iteration`](../crates/pinewasm_compiler/tests/while_condition.rs),
+[`effects_in_the_condition_run_once_per_test_in_source_order`](../crates/pinewasm_compiler/tests/while_condition.rs)).
+A `while true`
 runs until the per-bar instruction budget cuts it with a structured
 `InstructionLimitExceeded` error — never a hang (pinned by
 [`infinite_while_true_hits_the_instruction_budget`](../crates/pinewasm_vm/src/tests.rs)).
@@ -1286,6 +1351,30 @@ error (**`E0222`**). The SMA storage supports repeated same-bar replacement, but
 form. Other stateful loop combinations are not covered by tests. The same
 constructs are accepted at global scope or inside an `if` branch. See
 [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules).
+
+A `while` condition is tested before every iteration, so a stateful call in it
+must not run for every check. Some conditions need statements of their own, for
+example those that call a user method, a built-in method on an object's field,
+`timeframe.change`, or a user function with a parameter or more than one line. In
+such a condition, a stateful call or compound history runs once per bar, before
+the loop, and every check uses that value
+([`a_stateful_call_the_loop_cannot_change_runs_once_per_bar`](../crates/pinewasm_compiler/tests/while_condition.rs)).
+It is `E0222` when its arguments can change during the loop. After `and` or `or`,
+in an arm of `?:`, in a branch, or as the end of a `for`, it is also `E0222` when
+anything else that this expression, branch or `for` reads can change, or when it
+has an effect such as `array.push`, which every check repeats
+([`a_stateful_call_that_would_run_for_every_check_is_e0222`](../crates/pinewasm_compiler/tests/while_condition.rs)).
+A call in the initializer of a `var` runs only once in all, so it is accepted.
+An argument read from an array, matrix, map or object, or from a trade of the
+strategy, counts as one that can change. The value that a variable had on an
+earlier bar, such as `x[1]`, cannot
+([`a_stateful_call_may_read_an_earlier_bar_of_a_variable_the_loop_assigns`](../crates/pinewasm_compiler/tests/while_condition.rs)).
+
+One form is not covered yet. A `ta.*` call written in the condition itself, or as
+the body of a one-line function without parameters, still runs for every check,
+and may then advance more than once per bar, when the condition needs no
+statements of its own, or when the call comes after `and`, `or` or `?:` and
+nothing that those statements read changes in the loop.
 
 ### Once statements
 
@@ -1479,7 +1568,13 @@ enum Signal
 Each member is referenced by dot notation, `Signal.buy`, and is a value of the
 distinct type `Signal`. An optional `= "title"` string supplies the member's
 display title (for an `input.enum` dropdown); when omitted, the title
-defaults to the member name (`neutral`'s title is `"neutral"`).
+defaults to the member name (`neutral`'s title is `"neutral"`). A title
+that is not a string literal (`a = 3`, or a block-form `if`, `switch` or
+loop) is one parse error (`E0110`) at that value; the whole value is
+skipped, block lines included, the member is kept without a title, and the
+members after it still parse. A title that goes on after its string
+(`a = "x" + "y"`) is reported at what follows the string. An `=` with no title after it (`a =`) is the
+same error, at the line end, and the member is kept too.
 
 Semantics:
 
@@ -1551,7 +1646,8 @@ a `matrix<T>` field has no test, so no claim is made for it (see
   its declared default, or `na` when it has none (`false` for a `bool` field,
   which is never `na`). A declared default is a literal (a sign before a
   number included), `na`, a built-in variable or constant, or an enum member;
-  a function call or other expression is `E0236`. `Name.copy(obj)`, or `obj.copy()`, is a
+  a function call or other expression, including a block-form `if`,
+  `switch` or loop, is `E0236`. `Name.copy(obj)`, or `obj.copy()`, is a
   **shallow copy**: a NEW handle whose field values are copied from `obj`
   (independent of the original).
 - **Field access.** `obj.field` reads a field; `obj.field := value` writes one.
@@ -2841,7 +2937,7 @@ assignment.
 | E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); and [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`. Their reassigned/series values, expressions outside that fold (user, library, method and `input.*` calls, ternaries, series, reassigned values), float-typed lengths, values the program computes as `na`, and out-of-range values are rejected. Documented runtime-length forms such as `ta.sma` and `ta.wma` instead validate the current integer length at runtime; `ta.wma` takes that form only for an int length with no compile-time value, so a calculated fixed length that folds to `na` or out of range is still `E0219`. Other structurally fixed parameters retain their callee-specific literal/range rules, including offsets, pivot widths, ALMA parameters, multipliers, percentages, SAR parameters, and boolean flags; each of them also accepts a calculated fixed value. |
 | E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
-| E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
+| E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body, or among the statements that a `while` condition must run for every check (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
 | E0223 | error | `break` or `continue` outside of a loop (including inside an `if` that is not itself inside a loop); it is only valid inside a `for` or `while` body |
 | E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (a pathological call graph inlines to more than 10 000 statements), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
 | E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used as a scalar value or written as a statement instead of being destructured |
@@ -3102,10 +3198,13 @@ status.
     `(expr)[n]`/`ta.obv`-family history site owns per-call-site state (hidden
     slots, ring buffers) that assumes it executes once per bar; a `for`/
     `while` body would advance it several times per bar, so PineWASM rejects
-    it outright rather than producing an ill-defined result. Pinned by
-    [`stateful_ta_in_a_loop_body_is_e0222`](../crates/pinewasm_semantics/src/tests.rs)
+    it outright rather than producing an ill-defined result. The same applies
+    to a stateful call among the statements that a `while` condition must run
+    for every check. Pinned by
+    [`stateful_ta_in_a_loop_body_is_e0222`](../crates/pinewasm_semantics/src/tests.rs),
+    [`compound_history_in_a_loop_body_is_e0222`](../crates/pinewasm_semantics/src/tests.rs)
     and
-    [`compound_history_in_a_loop_body_is_e0222`](../crates/pinewasm_semantics/src/tests.rs).
+    [`a_stateful_call_that_would_run_for_every_check_is_e0222`](../crates/pinewasm_compiler/tests/while_condition.rs).
 
 20. **Loop-local scoping mirrors branch scoping (assumed).** The counter is
     immutable inside the body (`E0217`), and the loop body is a nested scope
