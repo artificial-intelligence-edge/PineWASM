@@ -2150,6 +2150,9 @@ impl<'r> Analyzer<'r> {
         if let Some((_, true)) = known_int {
             self.ints_from_input_defaults.insert(id);
         }
+        if known_int.is_some() && self.ast_folds_through_call(value) {
+            self.ints_folded_through_calls.insert(id);
+        }
         if let Some(formula) = ta_int_formula {
             self.ta_int_formulas.insert(id, formula);
         }
@@ -2536,6 +2539,7 @@ impl<'r> Analyzer<'r> {
         symbol.const_int = None;
         self.known_numbers.remove(&symbol_id);
         self.ints_from_input_defaults.remove(&symbol_id);
+        self.ints_folded_through_calls.remove(&symbol_id);
         self.ta_int_inputs.remove(&symbol_id);
         self.ta_int_formulas.remove(&symbol_id);
         self.const_input_values.remove(&symbol_id);
@@ -3501,12 +3505,15 @@ impl<'r> Analyzer<'r> {
             subject_slot.as_ref().map(|(_, _, qualifier)| *qualifier),
         );
         let mut request_control = false;
-        for arm in &switch.arms {
+        for (index, arm) in switch.arms.iter().enumerate() {
             // An arm condition is tested only when the earlier arms fail; its
             // pending statements run before the whole switch.
+            let later = u32::from(index > 0);
+            self.conditional_operand_depth += later;
             let cond = self.without_arg_order_captures(|this| {
                 this.switch_arm_condition(subject_slot.clone(), arm, &mut seen_default)
             });
+            self.conditional_operand_depth -= later;
             if let Some(condition) = &cond {
                 control_qualifier = control_qualifier.join(condition.qualifier);
                 request_control |= self.unresolved_request_control(condition);
@@ -3658,7 +3665,9 @@ impl<'r> Analyzer<'r> {
         // pending statements run once before it: keep them inline.
         let (start, end, step) = self.without_arg_order_captures(|this| {
             let start = this.analyze_expr(&for_stmt.start);
+            this.repeated_operand_depth += 1;
             let end = this.analyze_expr(&for_stmt.end);
+            this.repeated_operand_depth -= 1;
             let step = for_stmt.step.as_ref().map(|s| this.analyze_expr(s));
             (start, end, step)
         });
@@ -4403,7 +4412,9 @@ impl<'r> Analyzer<'r> {
     pub(crate) fn analyze_while(&mut self, while_stmt: &ast::WhileStmt) -> Option<HirStmt> {
         // The condition is tested before every iteration; its pending
         // statements run once before the loop. Keep it inline.
+        self.repeated_operand_depth += 1;
         let cond = self.without_arg_order_captures(|this| this.analyze_expr(&while_stmt.cond));
+        self.repeated_operand_depth -= 1;
         if !cond.ty.is_error() && cond.ty != Type::Bool {
             self.error(
                 codes::E0208,

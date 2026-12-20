@@ -2433,9 +2433,9 @@ mod expr_op {
     /// `a` = function, `b` = ta slot, `c` = byte length of the length
     /// formula that follows inline (a multiple of 8). Formula words are
     /// `[op, 0, 0: u16, c: u32]`: op 0 reads `input.int` `c`, op 1 is a
-    /// constant held in the next 8-byte little-endian `i64`, ops 2..=6 are
-    /// negate, add, subtract, multiply and remainder over the formula's own
-    /// postfix stack.
+    /// constant held in the next 8-byte little-endian `i64`, ops 2..=8 are
+    /// negate, add, subtract, multiply, remainder, larger and smaller over
+    /// the formula's own postfix stack.
     pub const TA_FORMULA: u8 = 7;
 }
 
@@ -2448,6 +2448,8 @@ mod formula_op {
     pub const SUB: u8 = 4;
     pub const MUL: u8 = 5;
     pub const REM: u8 = 6;
+    pub const MAX: u8 = 7;
+    pub const MIN: u8 = 8;
 }
 
 /// Most operations one length formula may hold; also bounds its stack.
@@ -2563,7 +2565,12 @@ fn expr_formula(code: &[u8]) -> Option<i64> {
                 let top = stack.get_mut(depth.checked_sub(1)?)?;
                 *top = top.checked_neg()?;
             }
-            formula_op::ADD | formula_op::SUB | formula_op::MUL | formula_op::REM => {
+            formula_op::ADD
+            | formula_op::SUB
+            | formula_op::MUL
+            | formula_op::REM
+            | formula_op::MAX
+            | formula_op::MIN => {
                 depth = depth.checked_sub(1)?;
                 let rhs = *stack.get(depth)?;
                 let lhs = stack.get_mut(depth.checked_sub(1)?)?;
@@ -2571,6 +2578,8 @@ fn expr_formula(code: &[u8]) -> Option<i64> {
                     formula_op::ADD => lhs.checked_add(rhs)?,
                     formula_op::SUB => lhs.checked_sub(rhs)?,
                     formula_op::MUL => lhs.checked_mul(rhs)?,
+                    formula_op::MAX => (*lhs).max(rhs),
+                    formula_op::MIN => (*lhs).min(rhs),
                     // Guard MIN % -1 explicitly, as the compiler's evaluator does.
                     _ => {
                         if *lhs == i64::MIN && rhs == -1 {
@@ -3767,8 +3776,23 @@ mod tests {
         assert_eq!(expr_formula(&constants(&[i64::MAX, 1], ADD)), None);
         assert_eq!(expr_formula(&constants(&[i64::MIN, 1], SUB)), None);
         assert_eq!(expr_formula(&constants(&[i64::MIN], NEG)), None);
+        // The larger and the smaller value never fail.
+        assert_eq!(expr_formula(&constants(&[-5, 1], MAX)), Some(1));
+        assert_eq!(expr_formula(&constants(&[7, 1], MAX)), Some(7));
+        assert_eq!(expr_formula(&constants(&[-5, 1], MIN)), Some(-5));
+        assert_eq!(expr_formula(&constants(&[7, 1], MIN)), Some(1));
+        assert_eq!(
+            expr_formula(&constants(&[i64::MIN, i64::MAX], MAX)),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            expr_formula(&constants(&[i64::MIN, i64::MAX], MIN)),
+            Some(i64::MIN)
+        );
         // A malformed stack, an unknown op or a truncated constant.
         assert_eq!(expr_formula(&constants(&[1], ADD)), None);
+        assert_eq!(expr_formula(&constants(&[1], MAX)), None);
+        assert_eq!(expr_formula(&constants(&[1], MIN)), None);
         assert_eq!(expr_formula(&constants(&[1, 2], 9)), None);
         let truncated = constants(&[5], NEG);
         assert_eq!(expr_formula(&truncated[..12]), None);

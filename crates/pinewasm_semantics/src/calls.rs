@@ -855,6 +855,9 @@ impl<'r> Analyzer<'r> {
         let saved_request_branch_depth = std::mem::replace(&mut self.request_branch_depth, 0);
         let saved_conditional_stateful_context = self.conditional_stateful_context.take();
         let saved_ternary_branch_depth = std::mem::replace(&mut self.ternary_branch_depth, 0);
+        let saved_conditional_operand_depth =
+            std::mem::replace(&mut self.conditional_operand_depth, 0);
+        let saved_repeated_operand_depth = std::mem::replace(&mut self.repeated_operand_depth, 0);
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let saved_assignment_controls = std::mem::take(&mut self.assignment_controls);
         let saved_in_var_initializer = std::mem::replace(&mut self.in_var_initializer, false);
@@ -873,6 +876,8 @@ impl<'r> Analyzer<'r> {
         self.request_branch_depth = saved_request_branch_depth;
         self.conditional_stateful_context = saved_conditional_stateful_context;
         self.ternary_branch_depth = saved_ternary_branch_depth;
+        self.conditional_operand_depth = saved_conditional_operand_depth;
+        self.repeated_operand_depth = saved_repeated_operand_depth;
         self.loop_depth = saved_loop_depth;
         self.assignment_controls = saved_assignment_controls;
         self.in_var_initializer = saved_in_var_initializer;
@@ -1473,14 +1478,78 @@ impl<'r> Analyzer<'r> {
 
     /// The compile-time integer value of an expression, when statically
     /// known: an int literal, checked integer arithmetic over known values,
-    /// or a symbol carrying a propagated literal (`const_int` — an inlined
-    /// function parameter bound to a literal argument). `None` for anything
-    /// else; this is deliberately not a general constant folder.
+    /// `math.max`, `math.min` or `nz` of known values, or a symbol carrying a
+    /// propagated literal (`const_int` — an inlined function parameter bound
+    /// to a literal argument). `None` for anything else; this is deliberately
+    /// not a general constant folder.
     pub(crate) fn ast_const_int(&self, expr: &ast::Expr) -> Option<i64> {
         self.ast_known_int(expr).map(|(value, _)| value)
     }
 
-    /// The statically known integer and whether it uses a Pine input's default.
+    /// The built-in `math.max`, `math.min` or `nz` call `expr` is, when every
+    /// argument is positional. A user function of that name, or a variable or
+    /// import alias that makes `math.` mean something else, is not one. The
+    /// caller still has to know each argument as an int.
+    fn ast_known_int_call<'e>(&self, expr: &'e ast::Expr) -> Option<KnownIntCall<'e>> {
+        let ast::Expr::Call {
+            callee,
+            args,
+            type_args,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        if !type_args.is_empty()
+            || args.iter().any(|arg| arg.name.is_some())
+            || self.current_functions().contains_key(&callee.name)
+        {
+            return None;
+        }
+        match callee.name.as_str() {
+            name @ ("math.max" | "math.min") => {
+                let math_is_builtin =
+                    self.lookup_variable("math").is_none() && self.resolve_alias("math").is_none();
+                (math_is_builtin && args.len() >= 2).then_some(KnownIntCall::Extreme {
+                    max: name == "math.max",
+                    args,
+                })
+            }
+            "nz" => match args.as_slice() {
+                [value] => Some(KnownIntCall::Nz {
+                    value: &value.value,
+                    replacement: None,
+                }),
+                [value, replacement] => Some(KnownIntCall::Nz {
+                    value: &value.value,
+                    replacement: Some(&replacement.value),
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether the value [`Self::ast_known_int`] gives `expr` comes through a
+    /// `math.max`, `math.min` or `nz` call, directly or through a name.
+    pub(crate) fn ast_folds_through_call(&self, expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::Group { inner, .. } => self.ast_folds_through_call(inner),
+            ast::Expr::Unary { operand, .. } => self.ast_folds_through_call(operand),
+            ast::Expr::Binary { lhs, rhs, .. } => {
+                self.ast_folds_through_call(lhs) || self.ast_folds_through_call(rhs)
+            }
+            ast::Expr::Ident(ident) => self
+                .lookup_variable(&ident.name)
+                .is_some_and(|id| self.ints_folded_through_calls.contains(&id)),
+            ast::Expr::Call { .. } => self.ast_known_int_call(expr).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The statically known integer and whether it uses a Pine input's
+    /// default: an int literal, a symbol with a known value, or groups, signs,
+    /// checked `+ - * %`, `math.max`, `math.min` and `nz` over such values.
     pub(crate) fn ast_known_int(&self, expr: &ast::Expr) -> Option<(i64, bool)> {
         match expr {
             ast::Expr::Group { inner, .. } => self.ast_known_int(inner),
@@ -1516,15 +1585,43 @@ impl<'r> Analyzer<'r> {
                 let value = self.symbols[id.0 as usize].const_int?;
                 Some((value, self.ints_from_input_defaults.contains(&id)))
             }
+            ast::Expr::Call { .. } => match self.ast_known_int_call(expr)? {
+                KnownIntCall::Extreme { max, args } => {
+                    let (first, rest) = args.split_first()?;
+                    let mut folded = self.ast_known_int(&first.value)?;
+                    for arg in rest {
+                        let (value, uses_input_default) = self.ast_known_int(&arg.value)?;
+                        folded = (
+                            if max {
+                                folded.0.max(value)
+                            } else {
+                                folded.0.min(value)
+                            },
+                            folded.1 || uses_input_default,
+                        );
+                    }
+                    Some(folded)
+                }
+                // A known int is never `na`: an int input always has a value.
+                // The replacement only has to be an int, so the call is one.
+                KnownIntCall::Nz { value, replacement } => {
+                    if let Some(replacement) = replacement {
+                        self.ast_known_int(replacement)?;
+                    }
+                    self.ast_known_int(value)
+                }
+            },
             _ => None,
         }
     }
 
     /// The integer formula over inputs that [`Self::ast_known_int`] folds at
-    /// the input defaults, arm by arm: groups, signs, `+ - * %`, int
-    /// literals, symbols with a known value that does not come from an input
-    /// default, direct int inputs and stamped formula aliases. `None` when
-    /// the expression has any other form, reads no input, has more than
+    /// the input defaults, arm by arm: groups, signs, `+ - * %`, `math.max`,
+    /// `math.min`, int literals, symbols with a known value that does not come
+    /// from an input default, direct int inputs and stamped formula aliases.
+    /// `nz` contributes its value only when that is built from inputs,
+    /// constants and their larger or smaller values. `None` when the
+    /// expression has any other form, reads no input, has more than
     /// [`pinewasm_hir::TA_FORMULA_MAX_OPS`] operations or a constant beyond
     /// [`pinewasm_hir::TA_FORMULA_MAX_CONST`].
     pub(crate) fn ast_int_formula(
@@ -1591,6 +1688,41 @@ impl<'r> Analyzer<'r> {
                     push_const(ops, self.symbols[id.0 as usize].const_int?)?;
                 }
             }
+            ast::Expr::Call { .. } => match self.ast_known_int_call(expr)? {
+                KnownIntCall::Extreme { max, args } => {
+                    let op = if max {
+                        TaFormulaOp::Max
+                    } else {
+                        TaFormulaOp::Min
+                    };
+                    let (first, rest) = args.split_first()?;
+                    self.push_int_formula(&first.value, ops)?;
+                    for arg in rest {
+                        self.push_int_formula(&arg.value, ops)?;
+                        ops.push(op);
+                    }
+                }
+                KnownIntCall::Nz { value, .. } => {
+                    let mut inner = Vec::new();
+                    self.push_int_formula(value, &mut inner)?;
+                    // A sign or `+ - * %` can overflow or divide by zero at
+                    // a selected input. The value is then `na` and `nz` gives
+                    // the replacement, but a formula can only fail there.
+                    let never_na = inner.iter().all(|op| {
+                        matches!(
+                            op,
+                            TaFormulaOp::Input(_)
+                                | TaFormulaOp::Const(_)
+                                | TaFormulaOp::Max
+                                | TaFormulaOp::Min
+                        )
+                    });
+                    if !never_na {
+                        return None;
+                    }
+                    ops.append(&mut inner);
+                }
+            },
             _ => return None,
         }
         (ops.len() <= pinewasm_hir::TA_FORMULA_MAX_OPS).then_some(())
@@ -1794,6 +1926,7 @@ impl<'r> Analyzer<'r> {
             // Facts read from the source expression must resolve its names in
             // the same scope as its value did.
             let arg_known_int = self.ast_known_int(arg_expr);
+            let arg_through_call = arg_known_int.is_some() && self.ast_folds_through_call(arg_expr);
             let arg_ta_input = self.ast_ta_input(arg_expr);
             let arg_formula = match arg_known_int {
                 Some((value, true)) if arg_ta_input.is_none() => {
@@ -1947,6 +2080,9 @@ impl<'r> Analyzer<'r> {
             self.symbols[temp_id.0 as usize].const_int = arg_known_int.map(|(value, _)| value);
             if let Some((_, true)) = arg_known_int {
                 self.ints_from_input_defaults.insert(temp_id);
+            }
+            if arg_through_call {
+                self.ints_folded_through_calls.insert(temp_id);
             }
             if let Some(formula) = arg_formula {
                 self.ta_int_formulas.insert(temp_id, formula);
@@ -2302,6 +2438,17 @@ impl<'r> Analyzer<'r> {
             span,
         }
     }
+}
+
+/// A built-in call over ints that [`Analyzer::ast_known_int`] folds.
+enum KnownIntCall<'e> {
+    /// `math.max` (`max`) or `math.min` of two or more values.
+    Extreme { max: bool, args: &'e [ast::CallArg] },
+    /// `nz` of a value, with the replacement when one is written.
+    Nz {
+        value: &'e ast::Expr,
+        replacement: Option<&'e ast::Expr>,
+    },
 }
 
 /// The three `timestamp` overloads.
@@ -2697,8 +2844,10 @@ impl<'r> Analyzer<'r> {
         // reaches the clamp in `pinewasm_num::clamp_precision`.
         //
         // Both halves of the guard are load-bearing. `ast_const_int` folds
-        // literals, parentheses, negation, and inlined const parameters, and
-        // nothing else. The `Const` qualifier then excludes a value that is
+        // literals, parentheses, int arithmetic, and inlined const parameters.
+        // It also folds `math.max`, `math.min` and `nz`, for `ta.*` lengths;
+        // a precision written with one of those still reaches the clamp. The
+        // `Const` qualifier then excludes a value that is
         // merely *foldable* without being fixed at compile time: `analyze_declare`
         // stamps an `input.int(...)` default into `Symbol::const_int` (so a
         // `ta.*` length can bake it), but the host can override that input, so
@@ -2709,7 +2858,10 @@ impl<'r> Analyzer<'r> {
             && args.len() >= 2
             && checked[1].qualifier == Qualifier::Const
         {
-            if let Some(p) = self.ast_const_int(&args[1]) {
+            if let Some(p) = self
+                .ast_const_int(&args[1])
+                .filter(|_| !self.ast_folds_through_call(&args[1]))
+            {
                 if !(0..=100).contains(&p) {
                     self.error(
                         codes::E0248,

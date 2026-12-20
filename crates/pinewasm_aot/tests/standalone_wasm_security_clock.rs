@@ -389,6 +389,17 @@ fn a_requested_calculated_length_follows_the_input_like_the_chart() {
             n * 2 + m
         }),
         ("close + ta.change(close, n * m)", "close", |n, m| n * m),
+        (
+            "ta.sma(close, math.min(math.max(n, 3), m * 6))",
+            "close",
+            |n, m| n.max(3).min(m * 6),
+        ),
+        // The requested `ta.ema` carries its formula only inline.
+        (
+            "ta.ema(close, math.max(nz(n, 5), m + 1))",
+            "close",
+            |n, m| n.max(m + 1),
+        ),
     ] {
         let source = requested_formula(request, fast);
         let wasm = module(&source);
@@ -407,6 +418,8 @@ fn a_requested_calculated_length_follows_the_input_like_the_chart() {
             let literal = length(n, m).to_string();
             let twin = requested_formula(
                 &request
+                    .replace("math.min(math.max(n, 3), m * 6)", &literal)
+                    .replace("math.max(nz(n, 5), m + 1)", &literal)
                     .replace("n + 1", &literal)
                     .replace("n * 2 + m", &literal)
                     .replace("n * m", &literal),
@@ -452,6 +465,9 @@ fn a_requested_calculated_length_out_of_range_is_an_error() {
         ("ta.sma(close, n % m + 1)", 4, 0, PRELUDE),
         ("ta.ema(close, (n - 1) % m + 10)", i64::MIN + 1, -1, REQUEST),
         ("ta.change(close, n + m)", 100_000, 1, PRELUDE),
+        ("ta.sma(close, math.min(n, m))", 3, 0, PRELUDE),
+        ("ta.ema(close, math.min(n, m))", 3, 0, REQUEST),
+        ("ta.sma(close, math.max(n, m))", 100_001, 1, PRELUDE),
     ] {
         let source = requested_formula(request, "close");
         let wasm = module(&source);

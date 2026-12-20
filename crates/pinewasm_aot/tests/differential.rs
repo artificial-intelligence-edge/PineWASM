@@ -14394,10 +14394,12 @@ fn timeframe_change_with_a_const_timeframe_compiles_as_the_literal() {
 /// the same selections.
 #[test]
 fn calculated_ta_lengths_match_native_wasm() {
-    const SITES: [&str; 3] = [
+    const SITES: [&str; 5] = [
         "ta.sma(close, LEN)",
         "ta.rsi(close, LEN)",
         "ta.change(close, LEN)",
+        "ta.highest(high, LEN)",
+        "ta.lowest(low, LEN)",
     ];
     let data = synthetic_data(96);
     let options = |values: &[(u32, i64)]| RunOptions {
@@ -14478,6 +14480,25 @@ fn calculated_ta_lengths_match_native_wasm() {
             [2, 12, 0],
             vec![],
             vec![vec![(0, i64::MIN + 1), (1, 1)]],
+        ),
+        (
+            "math.max(a, 1) * c + b",
+            [10, 3, 1],
+            vec![vec![(0, 0)], vec![(0, -5)], vec![(0, 20)], vec![(2, 2)]],
+            vec![vec![(2, -1)]],
+        ),
+        (
+            "math.min(a, c) + b",
+            [10, 3, 50],
+            vec![vec![(2, 5)], vec![(0, 70)], vec![(0, -2)]],
+            // The smaller value itself cannot overflow, but the sum can.
+            vec![vec![(0, -10)], vec![(0, i64::MAX), (1, 1), (2, i64::MAX)]],
+        ),
+        (
+            "math.max(nz(a, 0), b, c) - 1",
+            [10, 3, 1],
+            vec![vec![(1, 30)], vec![(2, 40)], vec![(0, i64::MIN + 1)]],
+            vec![vec![(0, -3), (1, 0), (2, 0)]],
         ),
     ];
     for (formula, [a, b, c], valid, invalid) in rows {

@@ -4464,6 +4464,57 @@ fn one_resident_module_follows_calculated_lengths_across_evaluations() {
 }
 
 #[test]
+fn guarded_lengths_build_a_module_that_follows_the_input() {
+    // A length guarded with `math.max`, `math.min` or `nz` is a fixed length
+    // of each run, so no call here needs a run-time window.
+    let script = |call: &str| {
+        format!(
+            "indicator(\"Guarded length\")\nn = input.int(10, \"Length\", minval=1)\nkind = input.string(\"A\", \"Kind\", options=[\"A\", \"B\"])\nx = {call}\nplot(na(x[1]) ? 0 : x > x[1] ? 1 : -1, \"Signal\")\n"
+        )
+    };
+    let bars = spaced_walk(420, 3_600_000, false);
+    for (call, guarded, length) in [
+        (
+            "ta.highest(high, LEN)",
+            "math.max(nz(n, 0), 1)",
+            (|n: i64| n.max(1)) as fn(i64) -> i64,
+        ),
+        ("ta.lowest(low, LEN)", "math.min(n, 50)", |n| n.min(50)),
+        ("ta.highest(high, LEN)", "nz(n)", |n| n),
+        ("ta.wma(close, LEN)", "math.max(n, 2)", |n| n.max(2)),
+        ("ta.wma(close, LEN)", "nz(n)", |n| n),
+        ("ta.sma(close, LEN)", "math.max(n, 2)", |n| n.max(2)),
+        ("ta.vwma(close, LEN)", "math.max(n, 2)", |n| n.max(2)),
+        ("ta.median(close, LEN)", "nz(n)", |n| n),
+        ("ta.rsi(close, LEN)", "math.max(n, 3)", |n| n.max(3)),
+        // An average picked by an input, as a moving-average menu does.
+        (
+            "kind == \"A\" ? ta.sma(close, LEN) : ta.wma(close, LEN)",
+            "math.max(n, 2)",
+            |n| n.max(2),
+        ),
+    ] {
+        let wasm = compile_standalone_wasm_sliced(&script(&call.replace("LEN", guarded)), 0, true)
+            .unwrap_or_else(|error| panic!("{call} {guarded}: {error}"));
+        audit_standalone_wasm(&wasm).expect("importless");
+        let mut module = StandaloneWasm::new(&wasm);
+        let mut seen = Vec::new();
+        for n in [10_i64, 1, 70] {
+            let params = format!("\"params\":{{\"length\":{n}}},");
+            let got = posture_signals(&module.evaluate(&wire(&params, &bars)).expect("evaluates"));
+            let literal = script(&call.replace("LEN", &length(n).to_string()));
+            assert_same_signals(
+                &got,
+                &vm_posture(&literal, 0, &bars, "60"),
+                &format!("{call} {guarded} with n = {n}"),
+            );
+            seen.push(got);
+        }
+        assert_ne!(seen[0], seen[2], "{call} {guarded} follows the input");
+    }
+}
+
+#[test]
 fn a_request_that_never_executes_cannot_fail_the_evaluation() {
     // The interpreter evaluates a request only when its instruction runs, so
     // a timeframe or length it could not serve is harmless behind a branch

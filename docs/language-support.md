@@ -853,9 +853,9 @@ sign = switch          // subjectless: arms are bool conditions
   length reads the whole part, so `7 / 2` as a length is `3`. An input
   reaches such a calculation only through a variable that holds it
   (`x = input.int(20)`, then `x / 2`). A length calculated with `+`, `-`,
-  `*`, `%` and signs follows the selected inputs (see the `ta.*` length
-  rules below); any other calculation, such as `x / 2`, keeps the input
-  default and reports `W0010`. An `input.*` call written inside the calculation
+  `*`, `%`, signs, `math.max`, `math.min` and `nz` follows the selected
+  inputs (see the `ta.*` length rules below); any other calculation, such as
+  `x / 2`, keeps the input default and reports `W0010`. An `input.*` call written inside the calculation
   (`ta.rma(src, input.int(20) / 2)`) is not folded and stays `E0219`.
   `ta.wma` folds the same calculations to a fixed length first; only an `int`
   length with no compile-time value, such as `bar_index % 3 + 2` or
@@ -2077,27 +2077,46 @@ Shared rules:
   input can therefore disable a guarded moving average. Executing the call
   with an invalid length raises `InvalidTaLength`. In
   every other function a length calculated from int inputs with `+`, `-`,
-  `*`, `%`, a sign, parentheses, an alias or a helper or library parameter
-  (`ta.sma(close, n + 1)`, `ta.rsi(close, n * 2)`,
-  `ta.highest(high, n + 2)`, `math.sum(close, a + b)`) follows the selected
-  inputs too. The program carries the calculation, and each run evaluates it
-  with checked integer arithmetic. A selection that overflows, divides by
-  zero or puts the length out of range rejects the run. The same holds
-  inside `request.security()` on the chart's own symbol. A few places still
+  `*`, `%`, a sign, parentheses, `math.max`, `math.min`, `nz`, an alias or a
+  helper or library parameter (`ta.sma(close, n + 1)`,
+  `ta.rsi(close, n * 2)`, `ta.highest(high, math.max(nz(n, 0), 1))`,
+  `math.sum(close, a + b)`) follows the selected inputs too. The program
+  carries the calculation, and each run evaluates it with checked integer
+  arithmetic. A selection that overflows, divides by zero or puts the length
+  out of range rejects the run. The same holds inside `request.security()` on
+  the chart's own symbol. An int input always has a value, so `nz(n)` is `n`.
+  `nz` follows the inputs only where its argument is built from inputs,
+  constants and their `math.max` or `math.min`. A sign, `+`, `-`, `*` or `%`
+  in it can overflow or divide by zero for another selection: `nz` then gives
+  its replacement, which the carried calculation cannot do. A few places still
   keep the length that the inputs' defaults give, and each one warns
   `W0010`: a request for another symbol (its host series is chosen by a
   fixed key before the run); a calculation of more than 32 operations or
-  with a constant above 2^53 - 1; a calculated `ta.ema` length that
-  reads a `series` name, such as a `series int` helper parameter; and a
+  with a constant above 2^53 - 1; `nz` of a calculation with a sign, `+`,
+  `-`, `*` or `%` (`ta.rsi(close, nz(n + 1))`); a calculated `ta.ema` length
+  that reads a `series` name, such as a `series int` helper parameter; and a
   negated input as a requested `ta.atr` length (`ta.atr(-n)`). A function
   with a fixed length also keeps the defaults' value, with `W0010`, for a
   calculation that divides, rounds or casts (`ta.rsi(close, n / 2)`,
   `ta.wma(close, math.round(math.sqrt(n)))`; see
   [Calculated fixed arguments](#calculated-fixed-arguments)), while a
   run-time-length function such as `ta.sma` reads it on each bar. Pass the
-  input directly to keep such a length adjustable. `ta.change` retains its
-  fixed-length restrictions and defaults to length 1. Wrong argument counts
-  are `E0204`, and non-numeric sources are `E0205`. See compatibility note 14.
+  input directly to keep such a length adjustable. A run-time-length function
+  also reads a length written with `math.max`, `math.min` or `nz` each time the
+  call runs, and checks it only then, in four cases: the carried calculation
+  cannot follow it (`ta.sma(close, nz(n + 1))`); the inputs' defaults put it
+  out of range; the call is in a `while` condition or the end bound of a
+  `for`; or the call can be skipped and an input's `minval` or `options` do
+  not keep the length at 1 or more. A selection of 0 can therefore turn off
+  `n > 0 ? ta.sma(close, nz(n)) : close`. With `minval = 1`, or written as
+  `math.max(n, 1)`, the length is a fixed one, and a selection above 100000
+  rejects the run even where the call would be skipped. A call of
+  `ta.highest`, `ta.lowest`, `ta.median`, `ta.mode` or `ta.range` that can be
+  skipped always reads such a length each time it runs, because their run-time
+  window counts bars and their fixed window counts executions. `ta.change`
+  retains its fixed-length restrictions and defaults to length 1. Wrong
+  argument counts are `E0204`, and non-numeric sources are `E0205`. See
+  compatibility note 14.
 - **One hidden slot per call site.** Each syntactic `ta.*` call site owns
   one hidden, non-persistent series slot (`%h0`, `%h1`, ... — the same
   machinery as materialized history): when the site executes, it stores the
@@ -2144,7 +2163,7 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `ta.stdev(source, length, biased = true)` | float | Standard deviation from the window's mean. `biased = true` (the default) divides by `length` (population); `false` divides by `length − 1` (sample; `na` for `length` 1). |
 | `ta.dev(source, length)` | float | Mean **absolute** deviation from the window's sma. |
 | `ta.variance(source, length, biased = true)` | float | As `ta.stdev` without the square root. |
-| `ta.highest(source = high, length)` / `ta.lowest(source = low, length)` | float | Highest/lowest source value in the window. The one-argument and named-`length` forms read the default high/low series. Runtime integer lengths, including `math.max(nz(n, 0), 1)` and lengths that change on each bar, run in chart and standalone WebAssembly. |
+| `ta.highest(source = high, length)` / `ta.lowest(source = low, length)` | float | Highest/lowest source value in the window. The one-argument and named-`length` forms read the default high/low series. A length guarded with `math.max`, `math.min` or `nz`, such as `math.max(nz(n, 0), 1)`, follows the selected input as a fixed length. Runtime integer lengths, including lengths that change on each bar, run in chart and standalone WebAssembly. |
 | `ta.highestbars(source = high, length)` / `ta.lowestbars(source = low, length)` | **int** | Offset (≤ 0) of the highest/lowest bar in the window: 0 = current bar, −1 = one bar back, ... The one-argument and named-`length` forms read the default high/low series. Ties resolve to the most recent bar (*assumed*). |
 | `ta.mom(source, length)` | float | `source − source[length]` (endpoints only; middle `na`s do not poison). |
 | `ta.roc(source, length)` | float | `100 · (source − source[length]) / source[length]`; a zero denominator is `na`. |
@@ -2216,8 +2235,8 @@ they return a constant, because they can have side effects. Neither are
 tuple elements, and variables reassigned with `:=` or a compound operator,
 in any branch or loop. A `var` written after the call is reported as not
 provably fixed. An int length calculated from input variables with only
-`+`, `-`, `*`, `%` and signs follows the selected inputs (see the `ta.*`
-length rules in
+`+`, `-`, `*`, `%`, signs, `math.max`, `math.min` and `nz` follows the
+selected inputs (see the `ta.*` length rules in
 [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions)). Any other value
 calculated from an input variable, such as `n / 2`, a rounded length or a
 fixed float parameter, keeps the input default and reports `W0010`.
@@ -2884,7 +2903,7 @@ assignment.
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |
 | W0008 | warning | A stateful call is guarded by the lazily evaluated right-hand side of `and` or `or`, so some bars can skip it and its history can drift. Evaluate the call once before the boolean expression and reference its result. |
 | W0009 | warning | A stateful call appears in a ternary branch. Only the selected arm runs, so the call's history can advance unevenly; evaluate it before the conditional and select its saved result. |
-| W0010 | warning | A compile-time argument of a stateful call, such as a window length or a fixed float parameter like the `ta.alma` offset, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length inside any request (`ta.atr(-n)`). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`) and fixed float parameters (`ta.alma(close, 9, o / 2, 6)` with `o = input.float(1.7)`). Reported once for each argument and value, and for a request only when the script has no error. |
+| W0010 | warning | A compile-time argument of a stateful call, such as a window length or a fixed float parameter like the `ta.alma` offset, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, `math.max`, `math.min`, `nz`, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for `nz` of a calculation with a sign, `+`, `-`, `*` or `%` in a function with a fixed length (`ta.rsi(close, nz(n + 1))`), for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length inside any request (`ta.atr(-n)`). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`) and fixed float parameters (`ta.alma(close, 9, o / 2, 6)` with `o = input.float(1.7)`). Reported once for each argument and value, and for a request only when the script has no error. |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
 canonical meaning as the doc comment); emission sites reference the constants,

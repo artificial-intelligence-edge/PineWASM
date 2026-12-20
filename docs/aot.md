@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `371e7133fd79b958f96816f16616859603bee7449fd7e0219b19562896caa523` |
-| `pinewasm_aot_runtime_broker.wasm` | `c025c795ec756491a4a53afa6dc82cfdfa70854475624d446e52692503ffc0b5` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `cedc1fcc7c38c5528a23de58ea05aa50973c2955e503de2a94a08f1ed19216d9` |
+| `pinewasm_aot_runtime_broker.wasm` | `87c7c62999d9cac3cc5c25f274975546a3df12251758e3d1f5c7d821b9125fad` |
 | `pinewasm_aot_runtime_ta.wasm` | `42ae1d03f24a4396657ad820c14b6ca50739d4fc92dd352f212abfe78ee74ad9` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -1212,16 +1212,17 @@ is refused as a malformed key table. The evaluator mirrors the interpreter's
 propagation, a non-finite result reading as `na`, and input-bound lengths read
 from the input table. A length calculated from int inputs is word 7: its
 header names the function and ta slot and the byte length of an inline postfix
-formula (input, constant, negate, add, subtract, multiply, remainder) that the
-runtime evaluates with checked `i64` arithmetic over the input table; overflow,
-a zero divisor, `i64::MIN % -1` or a length outside 1..=100000 (2..=100000 for
-`ta.hma`) stops the run with status 14. Word 7 serves every function above,
-the engine functions included. A calculated length with a formula table row,
-on the chart or in a request, is also evaluated once in the run prelude with
-the same checked arithmetic, and status 12 rejects an invalid selection before
-any bar runs, so status 14 is reached by a requested `ta.ema` length, whose
-formula is only inline. An `input.source` inside the expression reads its
-declared default, as everywhere in standalone WebAssembly. A destructured
+formula (input, constant, negate, add, subtract, multiply, remainder, larger,
+smaller) that the runtime evaluates with checked `i64` arithmetic over the
+input table; overflow, a zero divisor, `i64::MIN % -1` or a length outside
+1..=100000 (2..=100000 for `ta.hma`) stops the run with status 14. Word 7
+serves every function above, the engine functions included. A calculated length
+with a formula table row, on the chart or in a request, is also evaluated once
+in the run prelude with the same checked arithmetic, and status 12 rejects an
+invalid selection before any bar runs, so status 14 is reached by a requested
+`ta.ema` length, whose formula is only inline. An `input.source` inside the
+expression reads its declared default, as everywhere in standalone
+WebAssembly. A destructured
 `request.security(sym, tf, ta.macd(source, fast, slow, signal))` with constant
 lengths reaches the module as three `ta.ema` programs, one per component, as
 the compiler rewrites it (`docs/runtime.md`), so it needs no node of its own

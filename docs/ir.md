@@ -706,8 +706,11 @@ An `CsilProgram` contains:
 - `ta_input_formulas` — optional calculated integer TA parameters. Each
   entry carries a target, as above, and `ops`: a postfix formula of at most
   32 operations over int inputs (`Input(i)`, `Const(c)` with
-  `|c| <= 2^53 - 1`, `Neg`, `Add`, `Sub`, `Mul`, `Rem`), such as
-  `[Input(0), Const(2), Mul]` for `n * 2`. The same target also has exactly
+  `|c| <= 2^53 - 1`, `Neg`, `Add`, `Sub`, `Mul`, `Rem`, `Max`, `Min`), such as
+  `[Input(0), Const(2), Mul]` for `n * 2` or `[Input(0), Const(1), Max]` for
+  `math.max(n, 1)`. `Max` and `Min` never fail. They need no higher runtime
+  ABI: a reader of ABI 3 without them cannot decode the operation, so it
+  refuses the program. The same target also has exactly
   one `ta_input_bindings` entry, not negated, whose input is the formula's
   first input. At run start the formula is evaluated over the selected int
   inputs (a missing or wrong-kind value uses that input's default) with

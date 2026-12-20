@@ -285,6 +285,9 @@ struct Analyzer<'r> {
     const_input_values: HashMap<SymbolId, InputValue>,
     /// Symbols whose cached integer value depends on an input's default.
     ints_from_input_defaults: HashSet<SymbolId>,
+    /// Symbols whose cached integer value came through a `math.max`,
+    /// `math.min` or `nz` call (see `Analyzer::keeps_runtime_length`).
+    ints_folded_through_calls: HashSet<SymbolId>,
     /// Per run-time `ta.ema` call site whose length is computed from inputs:
     /// the length those inputs' defaults give. A `request.security` compound
     /// has no run-time lengths, so its secondary context keeps this value.
@@ -501,6 +504,13 @@ struct Analyzer<'r> {
     /// qualifier. Global-only calls (`plot`, `hline`, `alertcondition`, ...)
     /// may not appear there.
     ternary_operand_depth: u32,
+    /// Depth of ternary arms, right sides of `and`/`or` and conditions of
+    /// later `switch` arms being analyzed, whatever decides them: a call
+    /// there may be skipped.
+    conditional_operand_depth: u32,
+    /// Depth of `while` conditions and `for` end bounds being analyzed: the
+    /// loop evaluates them again before each iteration.
+    repeated_operand_depth: u32,
     /// The nearest Pine expression context that conditionally evaluates a
     /// stateful call. Lazy boolean RHS expressions and ternary branches get
     /// different warning codes. The context is saved and
@@ -965,6 +975,7 @@ impl<'r> Analyzer<'r> {
             const_input_property_transparencies: HashMap::new(),
             const_input_values: HashMap::new(),
             ints_from_input_defaults: HashSet::new(),
+            ints_folded_through_calls: HashSet::new(),
             input_default_ema_lengths: HashMap::new(),
             input_formula_ema_lengths: HashMap::new(),
             request_default_lengths: std::cell::RefCell::new(Vec::new()),
@@ -1019,6 +1030,8 @@ impl<'r> Analyzer<'r> {
             builtin_reads: HashMap::new(),
             ternary_branch_depth: 0,
             ternary_operand_depth: 0,
+            conditional_operand_depth: 0,
+            repeated_operand_depth: 0,
             conditional_stateful_context: None,
             allow_tuple_expr: false,
             defer_tuple_na: false,
@@ -1151,8 +1164,11 @@ impl<'r> Analyzer<'r> {
         context: ConditionalStatefulContext,
         active: bool,
     ) -> HirExpr {
+        self.conditional_operand_depth += 1;
         if !active {
-            return self.analyze_expr_expecting(expr, expected);
+            let result = self.analyze_expr_expecting(expr, expected);
+            self.conditional_operand_depth -= 1;
+            return result;
         }
         let saved = self.conditional_stateful_context;
         self.conditional_stateful_context = Some(context);
@@ -1165,6 +1181,7 @@ impl<'r> Analyzer<'r> {
             self.ternary_branch_depth -= 1;
         }
         self.conditional_stateful_context = saved;
+        self.conditional_operand_depth -= 1;
         result
     }
 

@@ -1091,12 +1091,16 @@ pub enum TaFormulaOp {
     Mul,
     /// Pop `rhs`, pop `lhs`, push the truncating remainder `lhs % rhs`.
     Rem,
+    /// Pop `rhs`, pop `lhs`, push the larger value.
+    Max,
+    /// Pop `rhs`, pop `lhs`, push the smaller value.
+    Min,
 }
 
 /// An integer TA parameter calculated from one or more integer inputs
-/// (`n + 1`, `n * 2`, `a * b - 1`). The parameter's [`TaInputBinding`] names
-/// the same target and the formula's first input; the formula replaces the
-/// binding's single-input value when the run starts.
+/// (`n + 1`, `n * 2`, `a * b - 1`, `math.max(n, 1)`). The parameter's
+/// [`TaInputBinding`] names the same target and the formula's first input;
+/// the formula replaces the binding's single-input value when the run starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaInputFormula {
     /// Instruction slot or state parameter specialized for the fresh run.
@@ -1146,7 +1150,12 @@ pub fn eval_ta_formula(
                     None => return None,
                 };
             }
-            TaFormulaOp::Add | TaFormulaOp::Sub | TaFormulaOp::Mul | TaFormulaOp::Rem => {
+            TaFormulaOp::Add
+            | TaFormulaOp::Sub
+            | TaFormulaOp::Mul
+            | TaFormulaOp::Rem
+            | TaFormulaOp::Max
+            | TaFormulaOp::Min => {
                 if depth < 2 {
                     return None;
                 }
@@ -1156,6 +1165,8 @@ pub fn eval_ta_formula(
                     TaFormulaOp::Add => lhs.checked_add(rhs),
                     TaFormulaOp::Sub => lhs.checked_sub(rhs),
                     TaFormulaOp::Mul => lhs.checked_mul(rhs),
+                    TaFormulaOp::Max => Some(if lhs >= rhs { lhs } else { rhs }),
+                    TaFormulaOp::Min => Some(if lhs <= rhs { lhs } else { rhs }),
                     // Guard MIN % -1 explicitly, as the interpreter's integer
                     // operations do: the Aeneas std model of signed
                     // `checked_rem` returns `Some(0)` there, so a proof over
@@ -1224,7 +1235,12 @@ pub fn ta_formula_shape_error(ops: &[TaFormulaOp]) -> Option<&'static str> {
                     return Some("negates an empty stack");
                 }
             }
-            TaFormulaOp::Add | TaFormulaOp::Sub | TaFormulaOp::Mul | TaFormulaOp::Rem => {
+            TaFormulaOp::Add
+            | TaFormulaOp::Sub
+            | TaFormulaOp::Mul
+            | TaFormulaOp::Rem
+            | TaFormulaOp::Max
+            | TaFormulaOp::Min => {
                 if depth < 2 {
                     return Some("has a binary operation without two operands");
                 }
@@ -3238,9 +3254,27 @@ mod ta_formula_tests {
             eval(&[Input(0), Input(1), Mul, Input(2), Sub], &[3, 4, 2]),
             Some(10)
         );
+        // The larger and the smaller value never fail, even at the ends of
+        // the range.
+        assert_eq!(eval(&[Input(0), Const(1), Max], &[-5]), Some(1));
+        assert_eq!(eval(&[Input(0), Const(1), Max], &[7]), Some(7));
+        assert_eq!(eval(&[Input(0), Const(1), Min], &[-5]), Some(-5));
+        assert_eq!(eval(&[Input(0), Const(1), Min], &[7]), Some(1));
+        for (lhs, rhs) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (4, 4)] {
+            assert_eq!(
+                eval(&[Input(0), Input(1), Max], &[lhs, rhs]),
+                Some(lhs.max(rhs))
+            );
+            assert_eq!(
+                eval(&[Input(0), Input(1), Min], &[lhs, rhs]),
+                Some(lhs.min(rhs))
+            );
+        }
         // A missing input, a malformed stack or too many operations.
         assert_eq!(eval(&[Input(3)], &[1]), None);
         assert_eq!(eval(&[Add], &[]), None);
+        assert_eq!(eval(&[Input(0), Max], &[1]), None);
+        assert_eq!(eval(&[Min], &[]), None);
         assert_eq!(eval(&[Const(1), Const(2)], &[]), None);
         assert_eq!(eval(&[Neg], &[]), None);
         let mut long = vec![Const(1)];
@@ -3266,6 +3300,10 @@ mod ta_formula_tests {
             None
         );
         assert!(ta_formula_shape_error(&[Input(0), Add]).is_some());
+        assert_eq!(ta_formula_shape_error(&[Input(0), Const(1), Max]), None);
+        assert_eq!(ta_formula_shape_error(&[Input(0), Const(1), Min]), None);
+        assert!(ta_formula_shape_error(&[Input(0), Max]).is_some());
+        assert!(ta_formula_shape_error(&[Input(0), Min]).is_some());
         assert!(ta_formula_shape_error(&[Input(0), Input(1)]).is_some());
         assert_eq!(
             ta_formula_inputs(&[Input(2), Input(0), Input(2), Add, Add]),

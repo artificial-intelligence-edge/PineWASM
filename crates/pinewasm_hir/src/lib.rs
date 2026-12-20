@@ -3011,6 +3011,8 @@ impl HtfExpr {
                             TaFormulaOp::Sub => write!(out, "s"),
                             TaFormulaOp::Mul => write!(out, "m"),
                             TaFormulaOp::Rem => write!(out, "r"),
+                            TaFormulaOp::Max => write!(out, "max"),
+                            TaFormulaOp::Min => write!(out, "min"),
                         };
                     }
                     out.push('(');
@@ -4595,6 +4597,14 @@ mod ta_formula_fragment_tests {
         let times = formula(vec![Input(0), Const(2), Mul]);
         assert_ne!(plus.selector_fragment(), times.selector_fragment());
         assert_eq!(plus.selector_fragment(), "tf6:ta.sma:i0.c1.a(s5:close)");
+        // Spelled out, so neither can be taken for `m`, the multiplication.
+        let larger = formula(vec![Input(0), Const(1), Max]);
+        let smaller = formula(vec![Input(0), Const(1), Min]);
+        assert_eq!(larger.selector_fragment(), "tf6:ta.sma:i0.c1.max(s5:close)");
+        assert_eq!(
+            smaller.selector_fragment(),
+            "tf6:ta.sma:i0.c1.min(s5:close)"
+        );
         assert!(plus.uses_input());
         // The plain and input-backed forms keep their fragments.
         let plain = HtfExpr::Ta {
