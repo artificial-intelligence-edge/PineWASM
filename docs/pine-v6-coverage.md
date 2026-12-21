@@ -361,6 +361,18 @@ zero-length selection, including when a helper forwards the input
 ([`direct_chart_ta_inputs_fail_only_when_the_call_runs`](../crates/pinewasm_vm/src/ta_input_install.rs),
 [`a_series_parameter_forwarding_a_direct_input_preserves_the_length_guard`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs)).
 
+A window length written with `math.max`, `math.min` or `nz` over int inputs
+follows the selected input
+([`calculated_lengths_follow_the_selected_input`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs),
+[`guarded_lengths_build_a_module_that_follows_the_input`](../crates/pinewasm_aot/tests/standalone_wasm.rs)).
+It is a run-time length where a fixed one could reject a run that skips the
+call, or give other values
+([`a_selection_that_turns_off_a_guarded_call_still_runs`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs),
+[`a_skipped_call_whose_length_can_divide_by_zero_still_runs`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs),
+[`a_guarded_length_held_in_a_reassigned_var_keeps_its_route`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs),
+[`a_guarded_window_keeps_counting_bars`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs),
+[`a_guarded_statistic_keeps_its_values_over_gaps`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs)).
+
 | Feature | Status | Tests | Notes |
 |---|---|---|---|
 | Namespaced identifiers (dotted names, `ta.sma(...)`) | verified | [`parse_dotted_name_folds_into_one_identifier`](../crates/pinewasm_parse/src/tests.rs), [`parse_assignment_to_namespaced_name_is_a_targeted_error`](../crates/pinewasm_parse/src/tests.rs), [`unknown_dotted_identifier_is_e0201_with_namespace_note`](../crates/pinewasm_semantics/src/tests.rs), [`ta_change_sma.pine`](../tests/compile-pass/ta_change_sma.pine) | `IDENT ("." IDENT)*` folds into one identifier; number fractions still lex as one token (`1.5`). Only meaningful as built-in references (unresolved dotted names get `E0201`/`E0202` plus a namespacing note; no field access); `ta.sma = 1` is a targeted parse error. |

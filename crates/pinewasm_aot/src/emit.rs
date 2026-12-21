@@ -4084,6 +4084,17 @@ pub(crate) struct FormulaLocals {
     pub ok: u32,
 }
 
+/// Push the larger (`max`) or the smaller of two `i64` locals. Neither can
+/// fail, so a formula step built from this is always valid.
+fn emit_i64_extreme(f: &mut Function, max: bool, lhs_local: u32, rhs_local: u32) {
+    f.instruction(&I::LocalGet(lhs_local))
+        .instruction(&I::LocalGet(rhs_local))
+        .instruction(&I::LocalGet(lhs_local))
+        .instruction(&I::LocalGet(rhs_local))
+        .instruction(&if max { I::I64GeS } else { I::I64LeS })
+        .instruction(&I::Select);
+}
+
 /// Push a calculated TA parameter evaluated with the checked integer
 /// emitters, and AND each step's validity into `l.ok`. An invalid step
 /// leaves the canonical value 0, so no later step can trap, even as a
@@ -4131,6 +4142,14 @@ pub(crate) fn emit_ta_formula_checked(
             TaFormulaOp::Sub => Some(BinaryOp::Subtract),
             TaFormulaOp::Mul => Some(BinaryOp::Multiply),
             TaFormulaOp::Rem => Some(BinaryOp::Remainder),
+            TaFormulaOp::Max | TaFormulaOp::Min => {
+                f.instruction(&I::LocalSet(l.rhs))
+                    .instruction(&I::LocalSet(l.lhs));
+                emit_i64_extreme(f, *op == TaFormulaOp::Max, l.lhs, l.rhs);
+                // This step's validity: choosing an operand cannot overflow.
+                f.instruction(&I::I32Const(1));
+                None
+            }
         };
         if let Some(op) = binary {
             f.instruction(&I::LocalSet(l.rhs))
@@ -4155,13 +4174,26 @@ pub(crate) fn emit_ta_formula_checked(
     }
 }
 
-/// Push a calculated TA parameter with wrapping operations and no locals,
-/// for body sites. Valid only after the run prelude: it evaluated the same
+/// Two `i64` locals that hold nothing live at a body site, for the formula
+/// operations that read an operand twice.
+#[derive(Clone, Copy)]
+pub(crate) struct FormulaScratch {
+    pub lhs: u32,
+    pub rhs: u32,
+}
+
+/// Push a calculated TA parameter with wrapping operations, for body sites.
+/// Only `Max` and `Min` use `scratch`; deeper postfix operands stay on the
+/// operand stack. Valid only after the run prelude: it evaluated the same
 /// formula over the same run-constant input cells with checked arithmetic
 /// and rejected the run on any overflow, zero divisor or out-of-range
 /// result, so these operations compute the same exact value and
 /// `i64.rem_s` never sees a zero divisor.
-pub(crate) fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::TaFormulaOp]) {
+pub(crate) fn emit_ta_formula_wrapping(
+    f: &mut Function,
+    ops: &[pinewasm_hir::TaFormulaOp],
+    scratch: FormulaScratch,
+) {
     use pinewasm_hir::TaFormulaOp;
     for op in ops {
         match op {
@@ -4187,6 +4219,11 @@ pub(crate) fn emit_ta_formula_wrapping(f: &mut Function, ops: &[pinewasm_hir::Ta
             TaFormulaOp::Rem => {
                 f.instruction(&I::I64RemS);
             }
+            TaFormulaOp::Max | TaFormulaOp::Min => {
+                f.instruction(&I::LocalSet(scratch.rhs))
+                    .instruction(&I::LocalSet(scratch.lhs));
+                emit_i64_extreme(f, *op == TaFormulaOp::Max, scratch.lhs, scratch.rhs);
+            }
         }
     }
 }
@@ -4197,9 +4234,10 @@ pub(crate) fn emit_ta_binding_value(
     f: &mut Function,
     program: &CsilProgram,
     binding: &pinewasm_hir::TaInputBinding,
+    scratch: FormulaScratch,
 ) {
     match program.ta_input_formula(binding.target) {
-        Some(ops) => emit_ta_formula_wrapping(f, ops),
+        Some(ops) => emit_ta_formula_wrapping(f, ops, scratch),
         None => emit_ta_input_value(f, program, binding, ta_input_rule(program, binding)),
     }
 }
