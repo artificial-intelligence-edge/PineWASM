@@ -1,7 +1,7 @@
 # PineWASM language server
 
 `pinewasm` is the language-tooling host for PineWASM's implemented subset of
-Pine Script® v6. Pine Script is a trademark of TradingView, Inc.; PineWASM is
+Pine Script® v6. Pine Script® is a trademark of TradingView, Inc.; PineWASM is
 not affiliated with it. One compiler-backed analysis core is exposed to editors
 over the Language Server Protocol:
 

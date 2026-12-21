@@ -558,8 +558,8 @@ broker supplies them. For an exit display label, prefer a nonempty `comment`,
 then `exitOrderName`, then `exitId`. Empty comments are absent, as in the
 interpreter. Neither projection carries signals. Each is advertised in the
 module's `pinewasm_capabilities` section
-and cannot be combined with the other or with full results; see the [strategy
-projections in the AOT guide](aot.md#compact-strategy-trade-ledger).
+and cannot be combined with the other or with full results. The AOT guide
+describes the [objectives projection](aot.md#compact-strategy-objectives) in detail.
 
 Native-heap standalone WebAssembly modules default to the conservative 100,000-element ceiling.
 Because a standalone WebAssembly host cannot overwrite the CSAW header after `prepare`, a caller
