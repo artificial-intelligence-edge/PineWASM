@@ -82,12 +82,12 @@ fn lex_comments_and_blank_lines_are_skipped() {
 }
 
 #[test]
-fn lex_version_directive_token() {
+fn lex_directives_are_kept_beside_the_tokens() {
     use TokenKind::*;
-    assert_eq!(
-        token_kinds("//@version=6\nx = 1\n"),
-        vec![VersionDirective, Newline, Ident, Eq, Number, Newline, Eof]
-    );
+    let source = "//@version=6\nx = 1\n    //@strategy_alert_message=go\n";
+    assert_eq!(token_kinds(source), vec![Ident, Eq, Number, Newline, Eof]);
+    let directives: Vec<_> = lex(source).directives.iter().map(|t| t.kind).collect();
+    assert_eq!(directives, [VersionDirective, AlertMessageDirective]);
 }
 
 #[test]
@@ -1267,12 +1267,129 @@ fn version_directive_can_follow_top_level_code() {
     }
 }
 
+/// The indentation of a directive line means nothing, as for any comment line.
 #[test]
-fn indented_version_directive_is_an_error() {
-    let result = parse("    //@version=6\nplot(close)\n");
-    assert!(has_errors(&result.diagnostics));
-    // The rest of the file still parses.
-    assert_eq!(result.program.items.len(), 1);
+fn a_version_directive_may_have_any_indentation() {
+    for newline in ["\n", "\r\n", "\r"] {
+        for indent in ["", " ", "  ", "   ", "    ", "        ", "\t", " \t"] {
+            for (before, after) in [
+                ("", "indicator(\"t\")\nplot(close)\n"),
+                ("// note\n\n", "indicator(\"t\")\nplot(close)\n"),
+                ("indicator(\"t\")\n", "plot(close)\n"),
+                ("indicator(\"t\")\nplot(close)\n", ""),
+            ] {
+                let source =
+                    format!("{before}{indent}//@version=6\n{after}").replace('\n', newline);
+                let result = parse(&source);
+                assert!(
+                    result.diagnostics.is_empty(),
+                    "{source:?}: {:?}",
+                    result.diagnostics
+                );
+                assert_eq!(result.program.items.len(), 2, "{source:?}");
+                let version = result.program.version.expect("a version");
+                let span = version.span.start as usize..version.span.end as usize;
+                assert_eq!((version.version, &source[span]), (6, "//@version=6"));
+            }
+        }
+    }
+}
+
+/// A directive line in the middle of a statement or a block leaves it as a
+/// comment of the same length does, down to the spans.
+#[test]
+fn a_directive_changes_nothing_around_it() {
+    for script in [
+        "x = close\nLINE\n  + 1\nplot(x)\n",
+        "f(a) =>\n    b = a * 2\nLINE\n    b + 1\nplot(f(close))\n",
+        "if close > open\nLINE\n    plot(close)\nplot(open)\n",
+        "plot(math.max(close,\nLINE\n    open))\n",
+        "x = switch\n    close > open => 1\nLINE\n    => 2\nplot(x)\n",
+    ] {
+        for indent in ["", "  ", "    ", "        "] {
+            let with = |line: &str| parse(&script.replace("LINE", &format!("{indent}{line}")));
+            let (directive, comment) = (with("//@version=6"), with("// a comment"));
+            assert!(
+                directive.diagnostics.is_empty(),
+                "{:?}",
+                directive.diagnostics
+            );
+            assert_eq!(directive.program.items, comment.program.items, "{script:?}");
+            assert_eq!(directive.program.version.map(|v| v.version), Some(6));
+        }
+    }
+}
+
+#[test]
+fn an_indented_directive_keeps_its_own_rules() {
+    let codes = |source: &str| -> Vec<_> {
+        let diagnostics = parse(source).diagnostics;
+        diagnostics.into_iter().filter_map(|d| d.code).collect()
+    };
+    assert_eq!(codes("  //@version=abc\nplot(close)\n"), ["E0110"]);
+    assert_eq!(
+        codes("//@version=6\n    //@version=5\nplot(close)\n"),
+        ["W0005"]
+    );
+    let repeated = parse("    //@version=6\n//@version=5\nplot(close)\n");
+    assert_eq!(repeated.program.version.map(|v| v.version), Some(6));
+    let messages = "  //@strategy_alert_message=one\nx = 1\n\t//@strategy_alert_message= two \n";
+    assert_eq!(
+        parse(messages).program.strategy_alert_message.as_deref(),
+        Some("two")
+    );
+    // A first statement indented by less than a block is accepted after a
+    // directive; a whole block is not, and neither is one after a comment.
+    for directives in [
+        "//@version=6\n",
+        "  //@version=6\n",
+        "//@strategy_alert_message=go\n",
+        "//@version=6\n//@strategy_alert_message=go\n",
+        "//@version=6\n// note\n\n",
+        "// note\n//@version=6\n",
+    ] {
+        let first = |indent: &str| codes(&format!("{directives}{indent}indicator(\"t\")\n"));
+        for indent in ["", " ", "  ", "   "] {
+            assert!(first(indent).is_empty(), "{directives:?} {indent:?}");
+        }
+        assert_eq!(first("    "), ["E0110"], "{directives:?}");
+    }
+    assert_eq!(codes("// note\n  indicator(\"t\")\n"), ["E0110"]);
+}
+
+/// A directive is read wherever it stands: in lines that error recovery
+/// skips, at the end of a file with no line end, and inside the block that
+/// its version decides about.
+#[test]
+fn a_directive_is_read_wherever_it_stands() {
+    let skipped = parse("    x = 1\n    //@version=6\n    y = 2\nplot(close)\n");
+    assert_eq!(skipped.diagnostics.len(), 1, "{:?}", skipped.diagnostics);
+    assert_eq!(skipped.program.version.map(|v| v.version), Some(6));
+    assert_eq!(skipped.program.items.len(), 1);
+    // The program begins with whatever comes first.
+    for (source, start) in [
+        ("//@version=6\nx = 1\n", 0),
+        ("  //@version=6\nx = 1\n", 2),
+        ("x = 1\n//@version=6\n", 0),
+        ("// note\nx = 1\n//@version=6\n", 8),
+    ] {
+        assert_eq!(parse(source).program.span.start, start, "{source:?}");
+    }
+    let last = parse("plot(close)\n  //@version=6");
+    assert!(last.diagnostics.is_empty(), "{:?}", last.diagnostics);
+    assert_eq!(last.program.version.map(|v| v.version), Some(6));
+    for source in [
+        "//@version=5\nonce\n    x = 1\n",
+        "once\n    //@version=5\n    x = 1\n",
+        "once\n    x = 1\n//@version=5\n",
+    ] {
+        let diagnostics = parse(source).diagnostics;
+        assert_eq!(diagnostics.len(), 1, "{source:?}: {diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("require version 6"),
+            "{source:?}: {diagnostics:?}"
+        );
+    }
 }
 
 #[test]

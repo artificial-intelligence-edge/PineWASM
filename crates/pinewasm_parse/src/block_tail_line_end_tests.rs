@@ -1777,12 +1777,6 @@ fn a_missing_block_does_not_hide_another_error_at_the_same_token() {
             (5, 25),
         ),
         (
-            "if c\n//@version=six\nafter = 1\n",
-            "version directive",
-            "malformed version directive; expected `//@version=6`",
-            (5, 19),
-        ),
-        (
             "//@version=5\nif c\nonce d\n    after = 1\n",
             "identifier",
             "`once` blocks require version 6",
@@ -1801,6 +1795,29 @@ fn a_missing_block_does_not_hide_another_error_at_the_same_token() {
         );
         assert_eq!(after_count(&result), 1, "{source:?}");
     }
+}
+
+/// A directive line is not among the tokens, so it never stands where a block
+/// is missing: the next line does. The directive's own error is still reported.
+#[test]
+fn a_missing_block_does_not_hide_a_malformed_directive() {
+    let result = parse("if c\n//@version=six\nafter = 1\n");
+    assert_eq!(
+        reported(&result.diagnostics),
+        [
+            (
+                Some(codes::E0110),
+                "expected indented block, found identifier",
+                (20, 25)
+            ),
+            (
+                Some(codes::E0110),
+                "malformed version directive; expected `//@version=6`",
+                (5, 19)
+            ),
+        ]
+    );
+    assert_eq!(after_count(&result), 1);
 }
 
 /// A part of a statement that fails (a call's arguments, a tuple, a

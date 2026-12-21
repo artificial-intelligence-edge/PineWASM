@@ -39,9 +39,12 @@ produced by the indentation-aware lexer (see
 [Indentation](#indentation-and-blocks) below); terminals are quoted.
 
 ```
-program          ::= { version-directive NEWLINE | top-item } EOF
-version-directive::= "//@version=" INTEGER            (* on a top-level line; a repeat
-                                                           is ignored with W0005 *)
+program          ::= { top-item } EOF
+version-directive::= "//@version=" INTEGER            (* a line of its own, with any
+                                                           indentation, anywhere in the
+                                                           script; like a comment line, it
+                                                           is no part of the rules below.
+                                                           A repeat is ignored with W0005 *)
 
 top-item         ::= indicator-decl | strategy-decl | library-decl | import-decl
                    | func-def | method-def | enum-decl | type-decl | statement
@@ -267,10 +270,10 @@ Notes on the grammar:
   A map has no single-binding form (`E0235`,
   [`for_in_over_map_without_key_binding_is_e0235`](../crates/pinewasm_semantics/src/tests.rs)).
   Any other iterable is `E0235`.
-- The **version directive** may appear on any top-level line, including after
-  imports or executable statements. A repeated directive is ignored with
-  warning `W0005` (the first one applies); an *indented* directive is currently rejected as unexpected
-  indentation. A `//@version=` comment trailing a
+- The **version directive** may appear on any line of its own, including after
+  imports or executable statements and inside a block. Its indentation means
+  nothing, as for any comment line. A repeated directive is ignored with
+  warning `W0005` (the first one applies). A `//@version=` comment trailing a
   statement on the same line is treated as a plain comment. A malformed
   directive (e.g. `//@version=abc`) is `E0110`. A version below `6` is
   rejected with `E0249`, because PineWASM implements only version 6
@@ -608,7 +611,7 @@ an indented effect block; it does not add a globally reserved token. See
 
 **Comments** — `//` to end of line. Ordinary comments produce no tokens.
 `//@version=N` and `//@strategy_alert_message=...` annotations are recognized
-on top-level lines; the version can also follow imports or statements.
+on lines of their own, wherever those lines are and however they are indented.
 
 **Number literals** — decimal only:
 
@@ -2953,7 +2956,7 @@ assignment.
 | E0100 | error | Inconsistent indentation: dedent does not match any enclosing block |
 | E0101 | error | Unexpected character (e.g. `!` without `=`, non-ASCII symbol). A lone `:` is a real token (the ternary branch separator); strays are parse errors (`E0110`), not lexer errors |
 | E0102 | error | Unterminated string literal (including a `"""`/`'''` multiline string without its closing delimiter) |
-| E0110 | error | Parse error: unexpected token, malformed version directive, misplaced version directive, trailing tokens after a statement, expression or declared type nested too deeply, integer literal out of range, assignment to a namespaced name or to `na`, a dot not followed by an identifier, a ternary `?` without its `:` or a stray `:` outside a ternary, a type-annotated declaration using `:=` instead of `=`, a `var`/`varip` declaration using `:=` instead of `=`, etc. |
+| E0110 | error | Parse error: unexpected token, malformed version directive, trailing tokens after a statement, expression or declared type nested too deeply, integer literal out of range, assignment to a namespaced name or to `na`, a dot not followed by an identifier, a ternary `?` without its `:` or a stray `:` outside a ternary, a type-annotated declaration using `:=` instead of `=`, a `var`/`varip` declaration using `:=` instead of `=`, etc. |
 | E0201 | error | Unknown identifier (with "did you mean" suggestion when close to a built-in) |
 | E0202 | error | Unknown function |
 | E0203 | error | Called a name that is a value, not a function |

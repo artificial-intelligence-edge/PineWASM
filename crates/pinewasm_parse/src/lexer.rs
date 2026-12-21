@@ -139,6 +139,12 @@ fn append_inconsistent_indentation_diagnostic(
 
 pub struct LexResult {
     pub tokens: Vec<Token>,
+    /// The `//@version=` and `//@strategy_alert_message=` lines, in source
+    /// order. They are not among the tokens: like any comment line, they have
+    /// no effect on the statements and blocks around them. The one exception is
+    /// the first statement, which may be indented a little after a directive
+    /// (see `handle_line_start`).
+    pub directives: Vec<Token>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -161,6 +167,7 @@ pub fn lex_with_source_id(source: &str, source_id: SourceId) -> LexResult {
     if source.len() > MAX_SOURCE_LEN {
         return LexResult {
             tokens: vec![Token::new(TokenKind::Eof, Span::new(source_id, 0, 0))],
+            directives: Vec::new(),
             diagnostics: vec![source_too_large_diagnostic(source.len())],
         };
     }
@@ -173,6 +180,7 @@ struct Lexer<'s> {
     source_id: SourceId,
     pos: usize,
     tokens: Vec<Token>,
+    directives: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
     indent_stack: Vec<u32>,
     /// Number of unmatched `(` tokens in the current statement. Wrapped lines
@@ -182,10 +190,6 @@ struct Lexer<'s> {
     paren_depth: u32,
     /// True while no real token has been produced on the current line.
     at_line_start: bool,
-    /// `tokens.len()` right after line-start processing; used to detect
-    /// whether a `//@version=` comment is the first thing on its line (a
-    /// directive) or trailing a statement (a plain comment).
-    line_start_token_count: usize,
 }
 
 impl<'s> Lexer<'s> {
@@ -196,11 +200,11 @@ impl<'s> Lexer<'s> {
             source_id,
             pos: 0,
             tokens: Vec::new(),
+            directives: Vec::new(),
             diagnostics: Vec::new(),
             indent_stack: vec![0],
             paren_depth: 0,
             at_line_start: true,
-            line_start_token_count: 0,
         }
     }
 
@@ -267,15 +271,15 @@ impl<'s> Lexer<'s> {
                     continue;
                 }
                 Some(b'/') if self.peek_at(1) == Some(b'/') => {
-                    // Version and `//@strategy_alert_message` directives are real
-                    // tokens even though they look like comments, and they
-                    // participate in normal Indent/Dedent processing (an indented
-                    // directive is a parse error, not a silently skipped line).
-                    // Other comment-only lines are skipped entirely.
-                    if !self.is_version_directive() && !self.is_alert_message_directive() {
+                    // A comment line has no indentation to speak of and no
+                    // token. A directive is a comment line too; it is kept
+                    // beside the tokens.
+                    if self.is_version_directive() || self.is_alert_message_directive() {
+                        self.lex_directive();
+                    } else {
                         self.skip_to_line_end();
-                        continue;
                     }
+                    continue;
                 }
                 Some(_) => {}
             }
@@ -295,6 +299,12 @@ impl<'s> Lexer<'s> {
                 && self.tokens.last().map(|t| t.kind) == Some(TokenKind::Newline)
             {
                 self.tokens.pop();
+                break;
+            }
+            // The first statement after a directive may be indented by one to
+            // three columns, or by more that do not make whole blocks. Scripts
+            // are written that way, and it was always accepted.
+            if self.tokens.is_empty() && !self.directives.is_empty() && width % TAB_WIDTH != 0 {
                 break;
             }
             let current = *self.indent_stack.last().expect("indent stack never empty");
@@ -324,7 +334,6 @@ impl<'s> Lexer<'s> {
             break;
         }
         self.at_line_start = false;
-        self.line_start_token_count = self.tokens.len();
         true
     }
 
@@ -334,6 +343,17 @@ impl<'s> Lexer<'s> {
 
     fn is_alert_message_directive(&self) -> bool {
         has_prefix(self.bytes, self.pos, &ALERT_MESSAGE_DIRECTIVE)
+    }
+
+    /// Keep the directive that starts here and runs to the end of its line.
+    fn lex_directive(&mut self) {
+        let start = self.pos;
+        let step = tok_step(self.bytes, start, true, self.paren_depth);
+        self.pos = start + step.len;
+        if let StepClass::Lexeme(kind) = step.class {
+            self.directives
+                .push(Token::new(kind, self.span(start, self.pos)));
+        }
     }
 
     fn skip_to_line_end(&mut self) {
@@ -363,8 +383,9 @@ impl<'s> Lexer<'s> {
         if self.lex_triple_quoted_string(start) {
             return;
         }
-        let first_on_line = self.tokens.len() == self.line_start_token_count;
-        let step = tok_step(self.bytes, start, first_on_line, self.paren_depth);
+        // `handle_line_start` has taken the comments and directives that begin
+        // a line, so one met here stands behind something else.
+        let step = tok_step(self.bytes, start, false, self.paren_depth);
         if step.len == 0 {
             return;
         }
@@ -461,6 +482,7 @@ impl<'s> Lexer<'s> {
         self.push(TokenKind::Eof, end, end);
         LexResult {
             tokens: self.tokens,
+            directives: self.directives,
             diagnostics: self.diagnostics,
         }
     }
@@ -744,8 +766,8 @@ fn one_or_two(bytes: &[u8], next: usize, one: TokenKind, two: TokenKind) -> TokS
     }
 }
 
-/// The decision `lex_token` makes at `pos`; `first_on_line` is
-/// `tokens.len() == line_start_token_count`. At or past the end it consumes
+/// The decision `lex_token` makes at `pos`; `first_on_line` says that nothing
+/// but blanks stands before `pos` on its line. At or past the end it consumes
 /// nothing (`len == 0`); otherwise `len >= 1`.
 pub(crate) fn tok_step(bytes: &[u8], pos: usize, first_on_line: bool, paren_depth: u32) -> TokStep {
     if pos >= bytes.len() {

@@ -20640,13 +20640,16 @@ fn strategy_same_type_risk_calls_apply_the_strictest_rule() {
 
 #[test]
 fn strategy_alert_message_annotation_is_parsed_into_metadata() {
-    let src = "//@version=6\n//@strategy_alert_message=Buy signal fired\nstrategy(\"S\", initial_capital=10000)\nplot(close)\n";
-    let program = compile(src);
-    let info = program
-        .metadata
-        .strategy
-        .expect("strategy metadata present");
-    assert_eq!(info.alert_message, "Buy signal fired");
+    for indent in ["", "  ", "    "] {
+        let program = compile(&format!(
+            "//@version=6\n{indent}//@strategy_alert_message=Buy signal fired\nstrategy(\"S\", initial_capital=10000)\nplot(close)\n"
+        ));
+        let info = program
+            .metadata
+            .strategy
+            .expect("strategy metadata present");
+        assert_eq!(info.alert_message, "Buy signal fired", "{indent:?}");
+    }
     // Absent annotation leaves the message empty.
     let bare = compile("//@version=6\nstrategy(\"S\")\nplot(close)\n");
     assert_eq!(

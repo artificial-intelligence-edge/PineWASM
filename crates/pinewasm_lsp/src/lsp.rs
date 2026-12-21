@@ -1678,7 +1678,9 @@ mod tests {
     fn version_5_document_offers_conversion_and_per_site_fixes() {
         let (sandbox, root) = scratch_workspace("migrate");
         let path = root.join("old.pine");
-        let source = "//@version=5\nindicator(\"T\")\nx = 5 / 2\nplot(x, offset = bar_index % 2)\n";
+        // The version line may be indented, like any comment line.
+        let source =
+            "  //@version=5\nindicator(\"T\")\nx = 5 / 2\nplot(x, offset = bar_index % 2)\n";
         std::fs::write(&path, source).unwrap();
         let mut state = ServerState::new(Workspace::new(&root).unwrap());
         let uri = Url::from_file_path(root.canonicalize().unwrap().join("old.pine")).unwrap();
