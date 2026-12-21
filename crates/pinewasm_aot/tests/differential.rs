@@ -8353,6 +8353,47 @@ fn runtime_ta_input_lengths_match_recompiled_defaults_and_vm() {
     }
 }
 
+/// A pivot may equal an older bar but not a newer one, in a compiled module as
+/// in the interpreter. The module links the indicator engine. The standalone
+/// artifacts link two further copies, tested in `standalone_wasm.rs` and
+/// `standalone_wasm_strategy.rs`.
+#[test]
+fn a_compiled_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
+    let mut data = synthetic_data(8);
+    data.close = vec![1.0, 5.0, 5.0, 2.0, 2.0, 3.0, 3.0, 3.0];
+    let source = concat!(
+        "indicator(\"ties\")\n",
+        "plot(ta.pivothigh(close, 1, 1))\nplot(ta.pivotlow(close, 1, 1))\n",
+        "plot(ta.pivothigh(close, 2, 0))\nplot(ta.pivotlow(close, 0, 2))\n",
+    );
+    let module = compile_program_to_wasm(&compile_csil(source)).expect("a module");
+    assert_eq!(module.layout.execution_mode, ExecutionMode::Native);
+    // The helper compares every plot of the module with the interpreter's.
+    let outcome = differential_with_outcome(source, &data, "ties");
+    let pivots: Vec<Vec<(usize, f64)>> = outcome
+        .plots
+        .iter()
+        .map(|plot| {
+            let values = plot.values.iter().enumerate();
+            values
+                .filter_map(|(bar, value)| match value {
+                    Value::Float(x) if !x.is_nan() => Some((bar, *x)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        pivots,
+        [
+            vec![(3, 5.0)],
+            vec![(5, 2.0)],
+            vec![(2, 5.0), (5, 3.0), (6, 3.0), (7, 3.0)],
+            vec![(2, 1.0), (6, 2.0)],
+        ]
+    );
+}
+
 /// An adjustable `ta.sma` or `ta.change` length reserves the largest legal
 /// window only in the slot it reads. A uniform ring multiplied that window by
 /// every slot, making an adjustable average consume unnecessary memory in

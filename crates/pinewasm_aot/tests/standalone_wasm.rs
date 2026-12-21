@@ -715,6 +715,28 @@ fn signals_match_the_edge_detected_standalone_plot_lane() {
     }
 }
 
+/// An indicator's standalone artifact carries its own copy of the pivot rule:
+/// an equal older bar is allowed, an equal newer bar is not.
+#[test]
+fn a_standalone_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
+    let bars: Vec<Bar> = [1.0, 5.0, 5.0, 2.0, 2.0, 3.0]
+        .iter()
+        .enumerate()
+        .map(|(i, &close)| bar(1_700_000_000_000 + i as i64 * 60_000, close, close))
+        .collect();
+    // Long from the pivot high of 5 that bar 3 confirms, short from the pivot
+    // low of 2 that bar 5 confirms.
+    let source = "indicator(\"ties\")\nvar int side = 0\n\
+         if not na(ta.pivothigh(close, 1, 1))\n    side := 1\n\
+         if not na(ta.pivotlow(close, 1, 1))\n    side := -1\nplot(side)\n";
+    let mut module = StandaloneWasm::new(&compile_standalone_wasm(source));
+    let out = module.evaluate(&wire_v1(&bars)).expect("evaluate succeeds");
+    assert_eq!(
+        signals(&out),
+        [(bars[3].time, 1, 2.0), (bars[5].time, -1, 3.0)]
+    );
+}
+
 #[test]
 fn numeric_math_overloads_match_expected_values_in_emitted_wasm() {
     // Each case is a math overload PineWASM implements, with its expected

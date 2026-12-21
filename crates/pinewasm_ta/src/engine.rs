@@ -1315,7 +1315,8 @@ macro_rules! valuewhen_arm {
 
 /// The `State::Pivot` arm (`ta.pivothigh` / `ta.pivotlow`): push the source;
 /// once the window is ready, the cell `$left` from the oldest is the output
-/// when strictly beyond every other cell (`$is_high` picks the side).
+/// when no older cell lies beyond it and every newer cell lies strictly
+/// inside it (`$is_high` picks the side).
 macro_rules! pivot_arm {
     (
         $op:ident, $push:ident, $ready:ident, $get:ident, $ring:expr, $cells:expr, $x:expr,
@@ -1324,15 +1325,22 @@ macro_rules! pivot_arm {
         $ring.$push($cells, $x);
         let left = $left;
         if $ring.$ready($cells) {
-            // The candidate sits `rightbars` cells back; it is a pivot
-            // when **strictly** beyond every neighbor on both sides.
+            // The candidate sits `rightbars` cells back. An older neighbor
+            // may equal it and a newer one may not, so of equal extremes at
+            // most `rightbars` cells apart only the last can be a pivot.
             let center = $ring.$get($cells, left);
             let mut is_pivot = true;
             let mut i = 0u32;
             while i < $ring.cap() {
                 if i != left {
                     let x = $ring.$get($cells, i);
-                    let ok = if $is_high {
+                    let ok = if i < left {
+                        if $is_high {
+                            $op!(ge center, x)
+                        } else {
+                            $op!(le center, x)
+                        }
+                    } else if $is_high {
                         $op!(gt center, x)
                     } else {
                         $op!(lt center, x)
