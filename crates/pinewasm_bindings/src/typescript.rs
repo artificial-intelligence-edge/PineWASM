@@ -752,12 +752,13 @@ export interface TaInputBinding {
 /**
  * An integer TA parameter calculated from integer inputs. `ops` is postfix:
  * `{ Input: i }` pushes input `i`, `{ Const: c }` pushes `c`, `"Neg"` negates
- * the top value and `"Add"`, `"Sub"`, `"Mul"`, `"Rem"` combine the top two.
- * `c` is a 64-bit integer, so it crosses the binding as a `bigint`.
+ * the top value and `"Add"`, `"Sub"`, `"Mul"`, `"Rem"`, `"Max"`, `"Min"`
+ * combine the top two. `c` is a 64-bit integer, so it crosses the binding as
+ * a `bigint`.
  */
 export interface TaInputFormula {
   readonly target: TaInputTarget;
-  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: bigint } | "Neg" | "Add" | "Sub" | "Mul" | "Rem">;
+  readonly ops: ReadonlyArray<{ readonly Input: number } | { readonly Const: bigint } | "Neg" | "Add" | "Sub" | "Mul" | "Rem" | "Max" | "Min">;
 }
 
 export interface StyleColorPaletteEntry {
@@ -2505,6 +2506,8 @@ mod rendering_contract_tests {
             TaFormulaOp::Sub,
             TaFormulaOp::Mul,
             TaFormulaOp::Rem,
+            TaFormulaOp::Max,
+            TaFormulaOp::Min,
         ];
         let sampled: BTreeSet<String> = samples
             .iter()
@@ -2529,7 +2532,9 @@ mod rendering_contract_tests {
                     | TaFormulaOp::Add
                     | TaFormulaOp::Sub
                     | TaFormulaOp::Mul
-                    | TaFormulaOp::Rem => None,
+                    | TaFormulaOp::Rem
+                    | TaFormulaOp::Max
+                    | TaFormulaOp::Min => None,
                 };
                 match (serde_json::to_value(op).unwrap(), payload) {
                     (serde_json::Value::String(name), None) => format!("\"{name}\""),
@@ -2566,16 +2571,16 @@ mod rendering_contract_tests {
 
     #[test]
     fn ta_formula_op_declaration_check_rejects_drift() {
-        let line = "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\">;";
+        let line = "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\" | \"Max\" | \"Min\">;";
         assert_eq!(CONTRACT.matches(line).count(), 1);
         for (to, why) in [
             ("| string>;", "a bare string"),
             (
-                "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\">;",
+                "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\" | \"Max\">;",
                 "a dropped name",
             ),
             (
-                "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\" | \"Div\">;",
+                "| \"Neg\" | \"Add\" | \"Sub\" | \"Mul\" | \"Rem\" | \"Max\" | \"Min\" | \"Div\">;",
                 "an extra name",
             ),
         ] {

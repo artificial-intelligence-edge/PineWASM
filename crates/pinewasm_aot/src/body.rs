@@ -1568,6 +1568,17 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         Ok(())
     }
 
+    /// Scratch for a bound parameter's formula. A site pushes the parameter
+    /// before it computes anything from it, and no value stays in `ti2` or
+    /// `ti3` from one instruction, or from its budget charge, to the next. So
+    /// neither local is live here.
+    fn formula_scratch(&self) -> crate::emit::FormulaScratch {
+        crate::emit::FormulaScratch {
+            lhs: self.ctx.locals.ti2,
+            rhs: self.ctx.locals.ti3,
+        }
+    }
+
     /// Push a validated bound parameter, retaining constants for literal sites.
     fn emit_ta_parameter(&mut self, target: pinewasm_hir::TaInputTarget, default: i64) {
         if let Some(binding) = self
@@ -1577,7 +1588,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             .iter()
             .find(|b| b.target == target)
         {
-            crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding);
+            let scratch = self.formula_scratch();
+            crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding, scratch);
         } else {
             self.f.instruction(&I::I64Const(default));
         }
@@ -2623,7 +2635,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                         binding.target == pinewasm_hir::TaInputTarget::Change { slot: *slot }
                     })
                 {
-                    crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding);
+                    let scratch = self.formula_scratch();
+                    crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding, scratch);
                     self.f
                         .instruction(&I::LocalSet(l.ti0))
                         .instruction(&I::LocalGet(l.bar))

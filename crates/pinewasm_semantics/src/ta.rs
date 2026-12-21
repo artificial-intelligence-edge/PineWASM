@@ -164,17 +164,137 @@ impl<'r> Analyzer<'r> {
     /// length can still be known at compile time (a helper parameter bound to
     /// a constant argument), but it is not a `simple int`.
     fn ast_reads_series_name(&self, expr: &ast::Expr) -> bool {
+        self.ast_reads_name(expr, &|symbol| {
+            self.symbols[symbol.0 as usize].qualifier > Qualifier::Simple
+        })
+    }
+
+    /// Whether a length expression reads a name that `wanted` accepts.
+    fn ast_reads_name(&self, expr: &ast::Expr, wanted: &dyn Fn(SymbolId) -> bool) -> bool {
         match expr {
-            ast::Expr::Group { inner, .. } => self.ast_reads_series_name(inner),
-            ast::Expr::Unary { operand, .. } => self.ast_reads_series_name(operand),
+            ast::Expr::Group { inner, .. } => self.ast_reads_name(inner, wanted),
+            ast::Expr::Unary { operand, .. } => self.ast_reads_name(operand, wanted),
             ast::Expr::Binary { lhs, rhs, .. } => {
-                self.ast_reads_series_name(lhs) || self.ast_reads_series_name(rhs)
+                self.ast_reads_name(lhs, wanted) || self.ast_reads_name(rhs, wanted)
             }
-            ast::Expr::Ident(name) => self.lookup_variable(&name.name).is_some_and(|symbol| {
-                self.symbols[symbol.0 as usize].qualifier > Qualifier::Simple
-            }),
+            ast::Expr::Ident(name) => self.lookup_variable(&name.name).is_some_and(wanted),
+            ast::Expr::Call { args, .. } => args
+                .iter()
+                .any(|arg| self.ast_reads_name(&arg.value, wanted)),
             _ => false,
         }
+    }
+
+    /// Whether a length known only through a `math.max`, `math.min` or `nz`
+    /// call keeps the run-time route its function has. That route checks the
+    /// length when the call runs; the fixed form checks it before the first
+    /// bar and counts on one execution a bar. So the fixed form takes over
+    /// only where a loop does not repeat the call, the input defaults give a
+    /// length inside `min..=max`, no later `:=` changes a persistent name the
+    /// length reads, a formula follows every other selection, and no selection
+    /// turns off a call behind a condition by a length below `min`
+    /// (`n > 0 ? ta.sma(close, nz(n)) : close`). A request has no run-time
+    /// window to keep.
+    fn keeps_runtime_length(&self, length: &ast::Expr, (min, max): (i64, i64)) -> bool {
+        let Some((value, uses_input_default)) = self.ast_known_int(length) else {
+            return false;
+        };
+        if self.in_request_expression || !self.ast_folds_through_call(length) {
+            return false;
+        }
+        if self.repeated_operand_depth > 0
+            || !(min..=max).contains(&value)
+            || self.ast_reads_name(length, &|symbol| self.symbol_is_temporal(symbol))
+        {
+            return true;
+        }
+        if !uses_input_default {
+            return false;
+        }
+        if self.ast_reads_series_name(length) {
+            return true;
+        }
+        self.default_derived_formula(length, value)
+            .is_none_or(|ops| {
+                self.call_may_be_skipped()
+                    && self
+                        .formula_lower_bound(&ops)
+                        .is_none_or(|lowest| lowest < min)
+            })
+    }
+
+    /// Whether a length takes the run-time route of a function that has its
+    /// own: it is no direct input, and either has no compile-time value or
+    /// [keeps](Self::keeps_runtime_length) that route.
+    fn takes_runtime_length(&self, length: &ast::Expr) -> bool {
+        self.ast_ta_input(length).is_none()
+            && (self.ast_const_int(length).is_none()
+                || self.keeps_runtime_length(length, TA_LENGTH_RANGE))
+    }
+
+    /// Whether a length takes the run-time window of `ta.highest`, `ta.lowest`,
+    /// `ta.median`, `ta.mode` or `ta.range`. The two windows of an extremum
+    /// differ on bars that skip the call, and those of a statistic over `na`
+    /// cells. So a length known only through a `math.max`, `math.min` or `nz`
+    /// call, which had no compile-time value before those were read, keeps the
+    /// run-time window and its values. No request evaluates these functions.
+    fn takes_runtime_window(&self, length: &ast::Expr) -> bool {
+        self.ast_ta_input(length).is_none()
+            && (self.ast_const_int(length).is_none() || self.ast_folds_through_call(length))
+    }
+
+    /// Whether the call being analyzed sits in an `if` or `switch` branch, a
+    /// ternary arm, the right side of `and`/`or` or the condition of a later
+    /// `switch` arm.
+    fn call_may_be_skipped(&self) -> bool {
+        !self.assignment_controls.is_empty() || self.conditional_operand_depth > 0
+    }
+
+    /// A lower bound of a length formula over the values its inputs can be
+    /// set to, from their declared `minval` or `options`. `None` is no known
+    /// bound, which orders below every integer, or a remainder whose divisor
+    /// a selection can set to 0. Overflow is left out: it takes a value far
+    /// above the largest legal length.
+    fn formula_lower_bound(&self, ops: &[pinewasm_hir::TaFormulaOp]) -> Option<i64> {
+        use pinewasm_hir::TaFormulaOp;
+        let int = |value: &InputValue| match value {
+            InputValue::Int(value) => Some(*value),
+            _ => None,
+        };
+        let mut stack: Vec<Option<i64>> = Vec::new();
+        for op in ops {
+            let lowest = match op {
+                TaFormulaOp::Input(input) => {
+                    let constraints = &self.inputs.get(*input as usize)?.constraints;
+                    let option = constraints.options.iter().filter_map(int).min();
+                    option.or_else(|| constraints.min.as_ref().and_then(int))
+                }
+                TaFormulaOp::Const(value) => Some(*value),
+                TaFormulaOp::Neg => {
+                    stack.pop()?;
+                    None
+                }
+                TaFormulaOp::Add
+                | TaFormulaOp::Sub
+                | TaFormulaOp::Mul
+                | TaFormulaOp::Rem
+                | TaFormulaOp::Max
+                | TaFormulaOp::Min => {
+                    let rhs = stack.pop()?;
+                    let lhs = stack.pop()?;
+                    match op {
+                        TaFormulaOp::Max => lhs.max(rhs),
+                        TaFormulaOp::Min => lhs.min(rhs),
+                        TaFormulaOp::Add => lhs.zip(rhs).and_then(|(l, r)| l.checked_add(r)),
+                        TaFormulaOp::Rem if rhs < Some(1) => return None,
+                        TaFormulaOp::Rem => lhs.filter(|lowest| *lowest >= 0).map(|_| 0),
+                        _ => None,
+                    }
+                }
+            };
+            stack.push(lowest);
+        }
+        stack.pop()?
     }
 
     /// `W0010`: a compile-time argument is calculated from an input, so the
@@ -534,9 +654,10 @@ impl<'r> Analyzer<'r> {
                 } else {
                     self.ast_const_int(other)
                 };
-                if let Some(value) =
-                    known.filter(|_| !allow_dynamic || !self.temporal_dependencies(&hir))
-                {
+                let runtime = allow_dynamic
+                    && (self.temporal_dependencies(&hir)
+                        || self.keeps_runtime_length(arg, (min, max)));
+                if let Some(value) = known.filter(|_| !runtime) {
                     return if value < min {
                         e0219(
                             self,
@@ -666,7 +787,7 @@ impl<'r> Analyzer<'r> {
             && matches!(args.len(), 1 | 2)
         {
             let length = args.last().expect("checked arity");
-            if self.ast_const_int(length).is_none() && self.ast_ta_input(length).is_none() {
+            if self.takes_runtime_window(length) {
                 return self.analyze_dynamic_extremum(func, ta, args, span);
             }
         }
@@ -678,9 +799,10 @@ impl<'r> Analyzer<'r> {
             // defaults so it can issue the corresponding diagnostic.
             let fixed = match self.ast_known_int(length) {
                 Some((value, uses_input_default)) => {
-                    !uses_input_default
-                        || self.ast_reads_series_name(length)
-                        || !(TA_LENGTH_RANGE.0..=TA_LENGTH_RANGE.1).contains(&value)
+                    self.ast_reads_series_name(length)
+                        || (!self.keeps_runtime_length(length, TA_LENGTH_RANGE)
+                            && (!uses_input_default
+                                || !(TA_LENGTH_RANGE.0..=TA_LENGTH_RANGE.1).contains(&value)))
                 }
                 None => false,
             };
@@ -688,17 +810,17 @@ impl<'r> Analyzer<'r> {
                 return self.analyze_simple_length_ema(func, args, span);
             }
         }
-        if series_length && ta == TaFunc::Vwma && args.len() == 2 {
-            let length = &args[1];
-            if self.ast_const_int(length).is_none() && self.ast_ta_input(length).is_none() {
-                return self.analyze_dynamic_vwma(func, args, span);
-            }
+        if series_length
+            && ta == TaFunc::Vwma
+            && args.len() == 2
+            && self.takes_runtime_length(&args[1])
+        {
+            return self.analyze_dynamic_vwma(func, args, span);
         }
         if series_length
             && matches!(ta, TaFunc::Median | TaFunc::Mode | TaFunc::Range)
             && args.len() == 2
-            && self.ast_const_int(&args[1]).is_none()
-            && self.ast_ta_input(&args[1]).is_none()
+            && self.takes_runtime_window(&args[1])
         {
             return self.analyze_dynamic_statistic(func, ta, args, span);
         }
@@ -1969,6 +2091,12 @@ impl<'r> Analyzer<'r> {
                 return input;
             }
         }
+        // This fold has no `nz`, so a name that holds one adds no value here
+        // either. A name that holds `math.max` or `math.min` of foldable
+        // numbers has its value in `known_numbers`.
+        if self.ints_folded_through_calls.contains(&symbol) {
+            return None;
+        }
         let value = self.symbols.get(symbol.0 as usize)?.const_int?;
         Some(KnownNumber {
             value: InputValue::Int(value),
@@ -2201,7 +2329,12 @@ impl<'r> Analyzer<'r> {
                         Some(TaParamInput::DirectOnCall(input, negated)),
                     );
                 }
-                let known_int = self.ast_known_int(other);
+                // A length that the number fold below gives a value has no
+                // run-time route to keep: without `nz`, it was always fixed.
+                let keeps_runtime = allow_runtime
+                    && self.keeps_runtime_length(arg, (min, max))
+                    && !(self.ast_foldable_number(other) && self.ta_known_number(&hir).is_some());
+                let known_int = self.ast_known_int(other).filter(|_| !keeps_runtime);
                 // A calculated int length folds when nothing simpler gives
                 // its value. A kept fraction (`7 / 2`) reads the whole part.
                 let foldable = binding.is_none()

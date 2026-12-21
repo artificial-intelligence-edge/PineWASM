@@ -14432,13 +14432,16 @@ fn timeframe_change_with_a_const_timeframe_compiles_as_the_literal() {
 /// `ta.sma` (`WindowMean`), `ta.rsi` (`CallTa`) and `ta.change`
 /// (`ReadUserSlot`). The run prelude checks the formula; the native module
 /// equals the interpreter wherever the selection is valid, and both reject
-/// the same selections.
+/// the same selections. `ta.highest` and `ta.lowest` have a formula too, but
+/// read a length with `math.max`, `math.min` or `nz` when the call runs.
 #[test]
 fn calculated_ta_lengths_match_native_wasm() {
-    const SITES: [&str; 3] = [
+    const SITES: [&str; 5] = [
         "ta.sma(close, LEN)",
         "ta.rsi(close, LEN)",
         "ta.change(close, LEN)",
+        "ta.highest(high, LEN)",
+        "ta.lowest(low, LEN)",
     ];
     let data = synthetic_data(96);
     let options = |values: &[(u32, i64)]| RunOptions {
@@ -14520,6 +14523,25 @@ fn calculated_ta_lengths_match_native_wasm() {
             vec![],
             vec![vec![(0, i64::MIN + 1), (1, 1)]],
         ),
+        (
+            "math.max(a, 1) * c + b",
+            [10, 3, 1],
+            vec![vec![(0, 0)], vec![(0, -5)], vec![(0, 20)], vec![(2, 2)]],
+            vec![vec![(2, -1)]],
+        ),
+        (
+            "math.min(a, c) + b",
+            [10, 3, 50],
+            vec![vec![(2, 5)], vec![(0, 70)], vec![(0, -2)]],
+            // The smaller value itself cannot overflow, but the sum can.
+            vec![vec![(0, -10)], vec![(0, i64::MAX), (1, 1), (2, i64::MAX)]],
+        ),
+        (
+            "math.max(nz(a, 0), b, c) - 1",
+            [10, 3, 1],
+            vec![vec![(1, 30)], vec![(2, 40)], vec![(0, i64::MIN + 1)]],
+            vec![vec![(0, -3), (1, 0), (2, 0)]],
+        ),
     ];
     for (formula, [a, b, c], valid, invalid) in rows {
         for site in SITES {
@@ -14528,7 +14550,20 @@ fn calculated_ta_lengths_match_native_wasm() {
                 site.replace("LEN", formula)
             );
             let program = compile_csil(&source);
-            assert_eq!(program.ta_input_formulas.len(), 1, "{source}");
+            let extremum = site.starts_with("ta.highest") || site.starts_with("ta.lowest");
+            let read_at_run_time = extremum && formula.contains("math.");
+            assert_eq!(
+                program.ta_input_formulas.len(),
+                usize::from(!read_at_run_time),
+                "{source}"
+            );
+            // A rejected run-time length hands the run to the interpreter,
+            // which raises the error.
+            let rejected = if read_at_run_time {
+                status::ABI_MISMATCH
+            } else {
+                status::INVALID_TA_LENGTH
+            };
             let aot = compile_program_to_wasm(&program).expect("compiles to Wasm");
             assert!(!aot.layout.imports_interpreter, "{source}: native");
             for selection in std::iter::once(Vec::new()).chain(valid.iter().cloned()) {
@@ -14544,7 +14579,7 @@ fn calculated_ta_lengths_match_native_wasm() {
                 let context = format!("{site} {formula} {selection:?}");
                 let options = options(selection);
                 let actual = run_aot(&aot, &program, &data, &options);
-                assert_eq!(actual.status, status::INVALID_TA_LENGTH, "{context}");
+                assert_eq!(actual.status, rejected, "{context}");
                 assert!(
                     actual
                         .plots

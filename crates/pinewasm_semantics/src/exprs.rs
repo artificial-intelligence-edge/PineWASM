@@ -2276,13 +2276,16 @@ impl<'r> Analyzer<'r> {
             subject_slot.as_ref().map(|(_, _, qualifier)| *qualifier),
         );
         let mut request_control = false;
-        for arm in &switch.arms {
+        for (index, arm) in switch.arms.iter().enumerate() {
             let is_default = arm.label.is_none();
             // An arm condition is tested only when the earlier arms fail; its
             // pending statements run before the whole switch.
+            let later = u32::from(index > 0);
+            self.conditional_operand_depth += later;
             let cond = self.without_arg_order_captures(|this| {
                 this.switch_arm_condition(subject_slot.clone(), arm, &mut seen_default)
             });
+            self.conditional_operand_depth -= later;
             if is_default {
                 has_default = true;
             } else if cond.is_none() {

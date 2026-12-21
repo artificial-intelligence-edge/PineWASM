@@ -1,6 +1,7 @@
-//! TA lengths calculated from int inputs (`n + 1`, `n * 2`, an alias, a
-//! helper or library parameter) follow the selected input values, on the
-//! chart and inside `request.security()` on the chart's own symbol. A
+//! TA lengths calculated from int inputs (`n + 1`, `n * 2`,
+//! `math.max(n, 1)`, `nz(n)`, an alias, a helper or library parameter)
+//! follow the selected input values, on the chart and inside
+//! `request.security()` on the chart's own symbol. A
 //! request for another symbol keeps the defaults, its host selector and
 //! `W0010`.
 
@@ -158,6 +159,54 @@ const FORMS: &[Form] = &[
         helper: true,
         default: 11,
         selected: 21,
+    },
+    Form {
+        name: "math.max(nz(n, 0), 1)",
+        prelude: "",
+        length: "math.max(nz(n, 0), 1)",
+        helper: false,
+        default: 10,
+        selected: 20,
+    },
+    Form {
+        name: "math.max(n, 12)",
+        prelude: "",
+        length: "math.max(n, 12)",
+        helper: false,
+        default: 12,
+        selected: 20,
+    },
+    Form {
+        name: "math.min(n, 15)",
+        prelude: "",
+        length: "math.min(n, 15)",
+        helper: false,
+        default: 10,
+        selected: 15,
+    },
+    Form {
+        name: "nz(n) + 1",
+        prelude: "",
+        length: "nz(n) + 1",
+        helper: false,
+        default: 11,
+        selected: 21,
+    },
+    Form {
+        name: "guarded alias",
+        prelude: "int m = math.max(nz(n, 0), 1)\n",
+        length: "m",
+        helper: false,
+        default: 10,
+        selected: 20,
+    },
+    Form {
+        name: "guarded helper",
+        prelude: "",
+        length: "math.max(n, 1)",
+        helper: true,
+        default: 10,
+        selected: 20,
     },
 ];
 
@@ -1069,9 +1118,7 @@ fn calculated_lengths_that_do_not_fold_keep_their_existing_route() {
     for (length, rsi_codes) in [
         ("n / 2", ["W0010"]),
         ("int(n / 2)", ["W0010"]),
-        ("math.max(n, 3)", ["W0010"]),
         ("n > 5 ? n : 5", ["E0219"]),
-        ("nz(n)", ["E0219"]),
     ] {
         let source = script("", &format!("plot(ta.sma(close, {length}))"));
         let result = compiled(&source);
@@ -1092,6 +1139,596 @@ fn calculated_lengths_that_do_not_fold_keep_their_existing_route() {
         ));
         assert_eq!(codes(&request), vec!["E0244"], "{length}");
     }
+}
+
+/// Only the built-in `math.max`, `math.min` and `nz` over values known as
+/// ints give a length a formula, and `nz` only where no selection can make
+/// its value `na`.
+#[test]
+fn only_builtin_max_min_and_nz_of_known_ints_fold() {
+    for (prelude, call, formulas) in [
+        ("", "ta.sma(close, math.max(nz(n, 0), 1))", 1),
+        // The product overflows for a large input. `nz` then gives the
+        // replacement, which a formula cannot express.
+        ("", "ta.rsi(close, nz(n * 9007199254740991 % 97 + 1, 5))", 0),
+        (
+            "m = n * 9007199254740991 % 97 + 1\n",
+            "ta.rsi(close, nz(m) + 2)",
+            0,
+        ),
+        // A float operand and a per-bar operand are not known ints.
+        ("", "ta.sma(close, int(math.max(n, 1.5)))", 0),
+        ("", "ta.sma(close, math.max(n, bar_index % 5 + 1))", 0),
+        // Named arguments, and a variable that takes the name `math`.
+        ("", "ta.sma(close, nz(source = n, replacement = 1))", 0),
+        ("math = 5\n", "ta.sma(close, math.max(n, 3))", 0),
+    ] {
+        let source = script(prelude, &format!("plot({call})"));
+        assert_eq!(
+            program(&source).ta_input_formulas.len(),
+            formulas,
+            "{prelude}{call}"
+        );
+    }
+}
+
+/// A call behind a condition that the input's default turns off. Its length
+/// is out of range at the default, so it keeps the run-time route and is
+/// checked only when the call runs.
+#[test]
+fn a_guarded_length_that_the_default_puts_out_of_range_still_compiles() {
+    for (call, lengths) in [
+        ("ta.sma(close, LEN)", &["nz(n)", "math.min(n, 10)"][..]),
+        ("ta.highest(close, LEN)", &["nz(n)", "math.min(n, 10)"]),
+        ("ta.vwma(close, LEN)", &["nz(n)", "math.min(n, 10)"]),
+        ("ta.median(close, LEN)", &["nz(n)", "math.min(n, 10)"]),
+        ("ta.ema(close, LEN)", &["nz(n)", "math.min(n, 10)"]),
+        ("ta.wma(close, LEN)", &["nz(n)"]),
+        // In range where the call folds, out of range after it.
+        ("ta.sma(close, LEN - 5)", &["math.max(n, 5)"]),
+    ] {
+        for length in lengths {
+            for (prelude, written) in [
+                (String::new(), *length),
+                (format!("m = {length}\n"), "m"),
+                (
+                    format!("f(simple int m) => {}\n", call.replace("LEN", "m")),
+                    "",
+                ),
+            ] {
+                let guarded = if written.is_empty() {
+                    format!("f({length})")
+                } else {
+                    call.replace("LEN", written)
+                };
+                let source = format!(
+                    "//@version=6\nindicator(\"guarded\")\nn = input.int(0)\n{prelude}plot(n > 0 ? {guarded} : close)\n"
+                );
+                assert!(program(&source).ta_input_formulas.is_empty(), "{source}");
+                assert_eq!(
+                    plots(&run(&source, &[])),
+                    plots(&run(&script("", "plot(close)"), &[])),
+                    "{source}"
+                );
+                let literal = script("", &format!("plot({})", call.replace("LEN", "8")));
+                assert_eq!(
+                    plots(&run(&source, &[(0, 8)])),
+                    plots(&run(&literal, &[])),
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+/// The same default is no compile error where the call runs on every bar. Only
+/// the run that uses it fails, and a selection in range works.
+#[test]
+fn a_guarded_default_out_of_range_fails_only_its_own_run() {
+    for call in [
+        "ta.sma(close, LEN)",
+        "ta.vwma(close, LEN)",
+        "ta.wma(close, LEN)",
+        "ta.ema(close, LEN)",
+        "ta.highest(close, LEN)",
+        "ta.median(close, LEN)",
+    ] {
+        for default in ["0", "200000"] {
+            let source = format!(
+                "//@version=6\nindicator(\"default\")\nn = input.int({default})\nplot({})\n",
+                call.replace("LEN", "nz(n)")
+            );
+            assert!(
+                runtime_error(&run(&source, &[])).contains("length"),
+                "{source}"
+            );
+            let literal = script("", &format!("plot({})", call.replace("LEN", "8")));
+            assert_eq!(
+                plots(&run(&source, &[(0, 8)])),
+                plots(&run(&literal, &[])),
+                "{source}"
+            );
+        }
+    }
+}
+
+/// A request has no run-time window. A guarded length there is always fixed:
+/// it follows the input through its formula, or keeps the default and warns.
+#[test]
+fn a_guarded_length_in_a_request_is_always_fixed() {
+    for call in [
+        "ta.sma(close, LEN)",
+        "ta.wma(close, LEN)",
+        "ta.vwma(close, LEN)",
+        "ta.ema(close, LEN)",
+        "ta.rsi(close, LEN)",
+    ] {
+        let source = |length: &str| {
+            let request = format!(
+                "request.security(syminfo.tickerid, \"1D\", {})",
+                call.replace("LEN", length)
+            );
+            script("", &format!("plot({request})"))
+        };
+        for (length, warned, at_20) in [
+            ("nz(n)", 0, 20),
+            ("math.max(nz(n, 0), 2)", 0, 20),
+            ("nz(n + 1)", 1, 11),
+        ] {
+            let result = run(&source(length), &[(0, 20)]);
+            assert_eq!(warnings(&result, "W0010"), warned, "{call} {length}");
+            assert_eq!(
+                plots(&result),
+                plots(&run(&source(&at_20.to_string()), &[])),
+                "{call} {length}"
+            );
+        }
+    }
+}
+
+/// A chart `ta.ema` that the default puts out of range has no length to hand
+/// to a request that reads it through a name, so the request is still refused.
+#[test]
+fn a_guarded_average_with_a_zero_default_is_refused_in_a_request() {
+    let source = "//@version=6\nindicator(\"shared\")\nn = input.int(0)\ne = n > 0 ? ta.ema(close, nz(n)) : close\nplot(request.security(syminfo.tickerid, \"1D\", e))\n";
+    assert_eq!(codes(&compiled(source)), vec!["E0244"]);
+}
+
+/// The fold is for `ta.*` lengths. A precision written with the same calls
+/// still reaches the run-time clamp, and only a written-out one is checked.
+#[test]
+fn a_guarded_precision_still_compiles() {
+    let rounded = |precision: &str| script("", &format!("plot(math.round(close, {precision}))"));
+    for (guarded, clamped) in [("math.max(101, 1)", "100"), ("math.min(0, -1)", "0")] {
+        assert_eq!(
+            plots(&run(&rounded(guarded), &[])),
+            plots(&run(&rounded(clamped), &[])),
+            "{guarded}"
+        );
+    }
+    assert_eq!(codes(&compiled(&rounded("101"))), vec!["E0248"]);
+}
+
+/// `math.max` is not folded where an import takes the name `math`.
+#[test]
+fn an_import_named_math_is_not_folded() {
+    let libraries = [(
+        "me/Own/1".into(),
+        "//@version=6\nlibrary(\"Own\")\nexport half(int a) => a / 2\n".into(),
+    )];
+    let source = "//@version=6\nindicator(\"alias\")\nimport me/Own/1 as math\nn = input.int(10)\nplot(ta.sma(close, math.max(n, 3)))\n";
+    assert!(program_with(source, &libraries)
+        .ta_input_formulas
+        .is_empty());
+    assert_eq!(
+        plots(&run_with(source, &libraries, &[(0, 20)])),
+        plots(&run(&script("", "plot(ta.sma(close, 20))"), &[]))
+    );
+}
+
+/// The ways a script can skip a call, with `CALL` where the call goes.
+const SKIPS: &[(&str, &str)] = &[
+    ("", "n > 0 ? CALL : close"),
+    ("float x = close\nif n > 0\n    x := CALL\n", "x"),
+    ("x = switch\n    n > 0 => CALL\n    => close\n", "x"),
+    ("", "n > 0 and close > CALL ? 1 : 0"),
+    (
+        "x = switch\n    n == 0 => 1\n    close > CALL => 2\n    => 3\n",
+        "x",
+    ),
+    (
+        "x = 0\nswitch\n    n == 0 =>\n        x := 1\n    close > CALL =>\n        x := 2\n    =>\n        x := 3\n",
+        "x",
+    ),
+    ("f(simple int l) => WRAPPED\n", "n > 0 ? f(LEN) : close"),
+];
+
+/// A script that skips `call` while `n` is 0.
+fn skipped(skip: (&str, &str), input: &str, call: &str, length: &str) -> String {
+    let fill = |text: &str| {
+        text.replace("CALL", &call.replace("LEN", length))
+            .replace("WRAPPED", &call.replace("LEN", "l"))
+            .replace("LEN", length)
+    };
+    format!(
+        "//@version=6\nindicator(\"skipped\")\nn = {input}\n{}plot({})\n",
+        fill(skip.0),
+        fill(skip.1)
+    )
+}
+
+/// Selecting 0 turns the call off, so a length that can reach 0 keeps the
+/// run-time route, which never sees it. A formula would reject the run.
+#[test]
+fn a_selection_that_turns_off_a_guarded_call_still_runs() {
+    for call in [
+        "ta.sma(close, LEN)",
+        "ta.highest(close, LEN)",
+        "ta.vwma(close, LEN)",
+        "ta.median(close, LEN)",
+        "ta.wma(close, LEN)",
+        "ta.ema(close, LEN)",
+    ] {
+        for length in ["nz(n)", "math.min(nz(n), 50)"] {
+            for &skip in SKIPS {
+                let source = skipped(skip, "input.int(10)", call, length);
+                let twin = |literal: &str| skipped(skip, "input.int(10)", call, literal);
+                for n in [0_i64, 1, 20] {
+                    assert_eq!(
+                        plots(&run(&source, &[(0, n)])),
+                        plots(&run(&twin(&n.max(1).to_string()), &[(0, n)])),
+                        "n = {n}\n{source}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// No selection reaches 0 where the input's own limits or the guard exclude
+/// it, so a call that can be skipped has a fixed length like any other.
+#[test]
+fn a_guarded_call_whose_length_stays_positive_has_a_fixed_length() {
+    for (input, length) in [
+        ("input.int(10, minval=1)", "nz(n)"),
+        ("input.int(10, options=[5, 10, 20])", "math.min(n, 50)"),
+        ("input.int(10, minval=0)", "nz(n) + 1"),
+        ("input.int(10, minval=0)", "nz(n) % 7 + 1"),
+        ("input.int(10)", "math.max(n, 1)"),
+        ("input.int(10)", "math.max(nz(n, 0), 2)"),
+    ] {
+        for &skip in SKIPS {
+            for call in ["ta.sma(close, LEN)", "ta.wma(close, LEN)"] {
+                let source = skipped(skip, input, call, length);
+                assert_eq!(program(&source).ta_input_formulas.len(), 1, "{source}");
+            }
+        }
+    }
+    // A selection can reach 0 here, or the compiler cannot tell. The formula
+    // would reject it.
+    for (input, length) in [
+        ("input.int(10)", "nz(n)"),
+        ("input.int(10)", "math.min(n, 50)"),
+        ("input.int(10)", "nz(n) + 1"),
+        ("input.int(10)", "nz(n) % 7 + 1"),
+        ("input.int(10, minval=1)", "nz(n) % 7"),
+        ("input.int(10, minval=1)", "nz(n) - 5"),
+        ("input.int(10, minval=1)", "20 - nz(n)"),
+        ("input.int(10, minval=1)", "-nz(n) + 20"),
+        ("input.int(10, options=[0, 10])", "nz(n)"),
+    ] {
+        let source = skipped(SKIPS[0], input, "ta.sma(close, LEN)", length);
+        assert!(program(&source).ta_input_formulas.is_empty(), "{source}");
+    }
+}
+
+/// Without `nz`, `ta.wma` always had a fixed length here, one that ignored the
+/// input. It now follows the input and rejects a selection out of range, as
+/// `ta.rsi` does, also where the call would be skipped.
+#[test]
+fn a_skipped_wma_without_nz_has_a_fixed_length() {
+    for call in ["ta.wma(close, LEN)", "ta.rsi(close, LEN)"] {
+        let source = skipped(SKIPS[0], "input.int(10)", call, "math.min(n, 50)");
+        assert_eq!(program(&source).ta_input_formulas.len(), 1, "{call}");
+        assert!(
+            runtime_error(&run(&source, &[(0, 0)])).contains("length"),
+            "{call}"
+        );
+        let literal = skipped(SKIPS[0], "input.int(10)", call, "20");
+        assert_eq!(
+            plots(&run(&source, &[(0, 20)])),
+            plots(&run(&literal, &[(0, 20)])),
+            "{call}"
+        );
+    }
+}
+
+/// A remainder fails for a selected divisor of 0, and `math.max` does not
+/// hide that: the formula would reject a run whose call is skipped.
+#[test]
+fn a_skipped_call_whose_length_can_divide_by_zero_still_runs() {
+    let source = |length: &str| {
+        format!(
+            "//@version=6\nindicator(\"divisor\")\na = input.int(10)\nb = input.int(3, minval=0)\nplot(b > 0 ? ta.sma(close, {length}) : close)\n"
+        )
+    };
+    let guarded = source("math.max(a % b, 2)");
+    assert!(program(&guarded).ta_input_formulas.is_empty());
+    for b in [0_i64, 3, 7] {
+        let literal = source(&10_i64.checked_rem(b).unwrap_or(2).max(2).to_string());
+        assert_eq!(
+            plots(&run(&guarded, &[(1, b)])),
+            plots(&run(&literal, &[(1, b)])),
+            "b = {b}"
+        );
+    }
+    // A divisor that no selection sets to 0 leaves the length fixed.
+    for length in ["math.max(a % 7, 2)", "math.max(a % (b + 1), 2)"] {
+        assert_eq!(
+            program(&source(length)).ta_input_formulas.len(),
+            1,
+            "{length}"
+        );
+    }
+}
+
+/// On bars that skip the call, a run-time window counts bars and a fixed one
+/// counts executions. A guarded length keeps counting bars there, and where a
+/// `while` condition runs the call more than once on a bar.
+#[test]
+fn a_guarded_window_keeps_counting_bars() {
+    const BRANCH: &str = "float x = na\nif close > close[1]\n    x := CALL\n";
+    for (function, place) in [
+        ("highest", BRANCH),
+        ("lowest", BRANCH),
+        ("median", BRANCH),
+        ("mode", BRANCH),
+        ("range", "x = close > close[1] ? CALL : na\n"),
+        (
+            "highest",
+            "x = switch\n    close > close[1] => 1\n    CALL > close + 0.2 => 2\n    => 3\n",
+        ),
+        (
+            "highest",
+            "x = 0\nwhile CALL > close - 1 + x and x < 5\n    x += 1\n",
+        ),
+        (
+            "vwma",
+            "x = 0\nwhile CALL > close - 1 + x and x < 5\n    x += 1\n",
+        ),
+    ] {
+        let source = |length: &str| {
+            let call = format!("ta.{function}(close, {length})");
+            script(&place.replace("CALL", &call), "plot(x)")
+        };
+        let guarded = run(&source("math.max(n, 2)"), &[]);
+        assert_eq!(
+            plots(&guarded),
+            plots(&run(&source("bar_index < 0 ? 1 : 10"), &[])),
+            "{}",
+            source("math.max(n, 2)")
+        );
+        assert_ne!(
+            plots(&guarded),
+            plots(&run(&source("10"), &[])),
+            "{function}: the two forms differ here\n{place}"
+        );
+    }
+}
+
+/// The run-time window of these functions skips the `na` cells in it, and
+/// their fixed one gives `na`. A guarded length keeps the run-time one, so it
+/// keeps its values, and still follows the input.
+#[test]
+fn a_guarded_statistic_keeps_its_values_over_gaps() {
+    for function in ["median", "mode", "range"] {
+        let source = |length: &str| {
+            script(
+                "s = bar_index % 20 == 10 ? na : close\n",
+                &format!("plot(ta.{function}(s, {length}))"),
+            )
+        };
+        for (guarded, length) in [
+            ("math.max(n, 2)", (|n| n) as fn(i64) -> i64),
+            ("nz(n)", |n| n),
+            ("math.min(n, 12)", |n| n.min(12)),
+            ("math.max(7, 3)", |_| 7),
+        ] {
+            assert!(
+                program(&source(guarded)).ta_input_formulas.is_empty(),
+                "{function} {guarded}"
+            );
+            for n in [10_i64, 14] {
+                let result = run(&source(guarded), &[(0, n)]);
+                let reference = format!("bar_index < 0 ? 1 : {}", length(n));
+                assert_eq!(warnings(&result, "W0010"), 0);
+                assert_eq!(
+                    plots(&result),
+                    plots(&run(&source(&reference), &[])),
+                    "{function} {guarded} with n = {n}"
+                );
+            }
+        }
+        assert_ne!(
+            plots(&run(&source("math.max(n, 2)"), &[])),
+            plots(&run(&source("10"), &[])),
+            "{function}: the two forms differ over gaps"
+        );
+    }
+}
+
+/// `len = len` in a block reads the outer name and declares a new one. The
+/// new name still knows that its value came through a call.
+#[test]
+fn a_guarded_length_redeclared_in_a_block_keeps_its_route() {
+    let source = |call: &str, length: &str| {
+        script(
+            &format!(
+                "len = {length}\nfloat x = close\nif n > 0 and close > open\n    len = len\n    x := {call}\n"
+            ),
+            "plot(x)",
+        )
+        .replace("input.int(10, minval=1)", "input.int(10)")
+    };
+    for call in ["ta.highest(close, len)", "ta.sma(close, len)"] {
+        for n in [0_i64, 10, 20] {
+            let result = run(&source(call, "nz(n)"), &[(0, n)]);
+            let reference = format!("bar_index < 0 ? 1 : {}", n.max(1));
+            assert_eq!(
+                plots(&result),
+                plots(&run(&source(call, &reference), &[(0, n)])),
+                "{call} with n = {n}"
+            );
+        }
+    }
+}
+
+/// A helper's `var` still has its first value where the call reads it, and a
+/// later `:=` changes it. Only the run-time route can follow that.
+#[test]
+fn a_guarded_length_held_in_a_reassigned_var_keeps_its_route() {
+    let source = |call: &str, held: &str, read: &str, update: &str| {
+        let call = call.replace("LEN", read);
+        script(
+            &format!("f(simple int l) =>\n    var m = {held}\n    j = m\n    x = {call}\n{update}    x\n"),
+            "plot(f(n))",
+        )
+    };
+    let update = "    if bar_index % 20 == 19\n        m := m + 1\n";
+    for call in [
+        "ta.sma(close, LEN)",
+        "ta.vwma(close, LEN)",
+        "ta.highest(close, LEN)",
+        "ta.median(close, LEN)",
+    ] {
+        for (held, read) in [
+            ("math.max(l, 2)", "m"),
+            ("nz(l)", "j"),
+            ("l", "math.max(m, 2)"),
+            ("math.max(10, 3)", "m"),
+        ] {
+            let moving = source(call, held, read, update);
+            let twin = script(
+                "",
+                &format!("plot({})", call.replace("LEN", "n + int(bar_index / 20)")),
+            );
+            assert_eq!(
+                plots(&run(&moving, &[])),
+                plots(&run(&twin, &[])),
+                "{moving}"
+            );
+        }
+        // Without a later write the `var` is as fixed as a plain name.
+        let still = program(&source(call, "math.max(l, 2)", "j", ""));
+        let follows = ["sma", "vwma"].iter().any(|name| call.contains(name));
+        assert_eq!(
+            still.ta_input_formulas.len(),
+            usize::from(follows),
+            "{call}"
+        );
+    }
+    let wma = source("ta.wma(close, LEN)", "nz(l)", "m", update);
+    assert!(compiled(&wma).success, "{wma}");
+}
+
+/// A function with only a fixed window follows a guarded length wherever the
+/// call is, with no warning: pivots, offsets and averages alike.
+#[test]
+fn guarded_fixed_arguments_follow_in_a_call_that_can_be_skipped() {
+    for (call, length) in [
+        ("ta.pivothigh(high, LEN, 4)", "math.max(n, 3)"),
+        ("ta.pivothigh(high, 4, LEN)", "nz(n)"),
+        ("ta.pivotlow(low, LEN, LEN)", "math.min(nz(n), 30)"),
+        ("ta.rsi(close, LEN)", "nz(n)"),
+        ("ta.hma(close, LEN)", "math.max(nz(n, 2), 2)"),
+        ("ta.stdev(close, LEN)", "math.max(n, 2)"),
+        ("ta.change(close, LEN)", "nz(n)"),
+        ("ta.linreg(close, 20, LEN)", "math.min(n, 15)"),
+    ] {
+        for place in ["plot(CALL)", "plot(n > 0 ? CALL : close)"] {
+            let source =
+                |length: &str| script("", &place.replace("CALL", &call.replace("LEN", length)));
+            let formulas = program(&source(length)).ta_input_formulas.len();
+            assert_eq!(formulas, call.matches("LEN").count(), "{call} {length}");
+            for n in [10_i64, 6] {
+                let result = run(&source(length), &[(0, n)]);
+                assert_eq!(warnings(&result, "W0010"), 0, "{call} {length}");
+                assert_eq!(
+                    plots(&result),
+                    plots(&run(&source(&n.to_string()), &[(0, n)])),
+                    "{call} {length} in {place} with n = {n}"
+                );
+            }
+        }
+    }
+}
+
+/// The end bound of a `for` is evaluated again before each iteration, so it
+/// cannot hold a fixed window.
+#[test]
+fn a_guarded_length_in_a_for_end_bound_still_compiles() {
+    for function in [
+        "sma", "highest", "lowest", "vwma", "median", "mode", "range", "ema",
+    ] {
+        for length in ["math.max(n, 2)", "nz(n)", "math.max(9, 2)"] {
+            let source = script(
+                "x = 0\n",
+                &format!(
+                    "for i = 0 to (close > ta.{function}(close, {length}) ? 1 : 2)\n    x += 1\nplot(x)"
+                ),
+            );
+            let result = run(&source, &[(0, 4)]);
+            assert!(has_values(&plots(&result)[0]), "{source}");
+        }
+    }
+}
+
+/// Where no formula can follow the input, a function with a run-time route
+/// reads the length on each bar and still follows it. One without such a
+/// route keeps the default and warns.
+#[test]
+fn a_folded_length_without_a_formula_follows_on_the_run_time_route() {
+    for call in [
+        "ta.sma(close, LEN)",
+        "ta.highest(close, LEN)",
+        "ta.wma(close, LEN)",
+        "ta.vwma(close, LEN)",
+        "ta.median(close, LEN)",
+        "ta.ema(close, LEN)",
+    ] {
+        for (prelude, length) in [("", "nz(n + 1)"), ("m = nz(n + 1)\n", "m")] {
+            let source = script(prelude, &format!("plot({})", call.replace("LEN", length)));
+            assert!(program(&source).ta_input_formulas.is_empty(), "{source}");
+            for n in [10_i64, 20] {
+                let result = run(&source, &[(0, n)]);
+                assert_eq!(warnings(&result, "W0010"), 0, "{source}");
+                let literal = call.replace("LEN", &(n + 1).to_string());
+                assert_eq!(
+                    plots(&result),
+                    plots(&run(&script("", &format!("plot({literal})")), &[])),
+                    "{source} with n = {n}"
+                );
+            }
+        }
+    }
+    // A `series` parameter is not run-constant, so it has no formula either.
+    let series = script(
+        "f(series int l) => ta.sma(close, math.max(l, 2))\n",
+        "plot(f(n))",
+    );
+    let result = run(&series, &[(0, 20)]);
+    assert_eq!(warnings(&result, "W0010"), 0);
+    assert_eq!(
+        plots(&result),
+        plots(&run(&script("", "plot(ta.sma(close, 20))"), &[]))
+    );
+
+    let fixed = run(&script("", "plot(ta.rsi(close, nz(n + 1)))"), &[(0, 20)]);
+    assert_eq!(warnings(&fixed, "W0010"), 1, "{:?}", fixed.diagnostics);
+    assert_eq!(
+        plots(&fixed),
+        plots(&run(&script("", "plot(ta.rsi(close, 11))"), &[]))
+    );
 }
 
 #[test]
@@ -1308,6 +1945,9 @@ fn a_formula_at_the_defaults_equals_the_compile_time_fold() {
         ("", "(a + 3) % b + 1", |a, b| (a + 3) % b + 1),
         ("", "-a % b + 30", |a, b| -a % b + 30),
         ("", "a * 2 - b * 3 + 50", |a, b| a * 2 - b * 3 + 50),
+        ("", "math.max(a, b, 4)", |a, b| a.max(b).max(4)),
+        ("", "math.min(a, b) + 30", |a, b| a.min(b) + 30),
+        ("", "nz(math.max(a, 2), b) * 3", |a, _| a.max(2) * 3),
         ("m = a - b\n", "m * m + 1", |a, b| (a - b) * (a - b) + 1),
         (
             "f(simple int x) => ta.sma(close, x * 3 - b + 20)\n",
@@ -1362,7 +2002,11 @@ fn a_formula_at_the_defaults_equals_the_compile_time_fold() {
 /// adds no binding or formula row.
 #[test]
 fn a_series_helper_parameter_keeps_the_default_and_warns() {
-    for (call, default) in [("ta.sma(close, len)", 11), ("ta.rsi(close, len)", 11)] {
+    for (call, default) in [
+        ("ta.sma(close, len)", 11),
+        ("ta.rsi(close, len)", 11),
+        ("ta.ema(close, math.max(len, 2))", 11),
+    ] {
         let source = script(&format!("f(series int len) => {call}\n"), "plot(f(n + 1))");
         let program = program(&source);
         assert_eq!(abi(&program), 0, "{call}");

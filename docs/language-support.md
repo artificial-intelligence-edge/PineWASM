@@ -913,13 +913,14 @@ sign = switch          // subjectless: arms are bool conditions
   length reads the whole part, so `7 / 2` as a length is `3`. An input
   reaches such a calculation only through a variable that holds it
   (`x = input.int(20)`, then `x / 2`). A length calculated with `+`, `-`,
-  `*`, `%` and signs follows the selected inputs (see the `ta.*` length
-  rules below); any other calculation, such as `x / 2`, keeps the input
-  default and reports `W0010`. An `input.*` call written inside the calculation
+  `*`, `%`, signs, `math.max`, `math.min` and `nz` follows the selected
+  inputs (see the `ta.*` length rules below); any other calculation, such as
+  `x / 2`, keeps the input default and reports `W0010`, or is `E0219` if it
+  uses `nz`. An `input.*` call written inside the calculation
   (`ta.rma(src, input.int(20) / 2)`) is not folded and stays `E0219`.
-  `ta.wma` folds the same calculations to a fixed length first; only an `int`
-  length with no compile-time value, such as `bar_index % 3 + 2` or
-  `input.int(20) / 2`, is read at run time.
+  `ta.wma` folds the same calculations to a fixed length first. It reads at run
+  time an `int` length with no compile-time value, such as
+  `bar_index % 3 + 2` or `input.int(20) / 2`, and some lengths that use `nz`.
   Documented runtime-length forms, including `ta.sma`, follow their own
   current-bar integer-length rules below.
 - **Division or remainder by zero produces `na`**, for both int and float
@@ -2194,6 +2195,39 @@ Shared rules:
   input directly to keep such a length adjustable. `ta.change` retains its
   fixed-length restrictions and defaults to length 1. Wrong argument counts
   are `E0204`, and non-numeric sources are `E0205`. See compatibility note 14.
+- **Lengths with `math.max`, `math.min` and `nz`.** An int length written
+  with these calls (`math.max(n, 2)`, `math.min(n, 50)`, `nz(n)`), in the call
+  itself or through a name or a helper parameter, follows the selected inputs
+  as well. An int input always has a value, so `nz(n)` is `n`.
+
+  Most functions, such as `ta.rsi` and `ta.atr`, carry the calculation like any
+  other, and so does a request for the chart's own symbol. `ta.highest`,
+  `ta.lowest`, `ta.median`, `ta.mode`, `ta.range` and `ta.ema` read the length
+  each time the call runs. `ta.sma`, `ta.vwma` and `ta.wma` carry the
+  calculation, but read the length when the call runs if one of these is true:
+
+  - the calculation cannot be carried;
+  - the inputs' defaults put the length out of range;
+  - the length reads a `var` that a later `:=` changes;
+  - the call is in a `while` condition or in the end bound of a `for`;
+  - the call can be skipped, and the compiler cannot show from `minval` or
+    `options` that the length stays at 1 or more. It does not look through
+    `-`, `*` or a sign.
+
+  A length that is read when the call runs is also checked only then, so a
+  selection of 0 can turn off `n > 0 ? ta.sma(close, nz(n)) : close`. A carried
+  length is checked before the first bar: with `math.max(n, 1)` in that script,
+  a selection above 100000 rejects the run even if no bar makes the call.
+  `ta.wma` always carries a length that uses `math.max` or `math.min` without
+  `nz`.
+
+  `nz` is carried only over inputs, constants and their `math.max` or
+  `math.min`. A sign, `+`, `-`, `*` or `%` in its argument can overflow or
+  divide by zero for another selection. `nz` then gives its replacement, which
+  the carried calculation cannot do. A function that has only a fixed length
+  keeps the defaults' value for such a length, with `W0010`
+  (`ta.rsi(close, nz(n + 1))`), and rejects `nz` in a calculation that divides,
+  rounds or casts (`nz(n) / 2`) with `E0219`.
 - **One hidden slot per call site.** Each syntactic `ta.*` call site owns
   one hidden, non-persistent series slot (`%h0`, `%h1`, ... — the same
   machinery as materialized history): when the site executes, it stores the
@@ -2293,7 +2327,9 @@ whose value is fixed at compile time. The length of a top-level
 - variables that hold an `input.int`, `input.float` or `input.price` value;
 - `+ - * / %` and unary `-`;
 - the built-ins `int`, `float`, `math.floor`, `math.ceil`, `math.round`
-  (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`.
+  (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`;
+- in an int length, `nz` together with `+ - * %`, signs, `math.min` and
+  `math.max` only.
 
 The compiler computes the value as the program would at run time and uses
 the result as if it were written as a literal: `int / int` keeps its
@@ -2312,18 +2348,20 @@ they return a constant, because they can have side effects. Neither are
 tuple elements, and variables reassigned with `:=` or a compound operator,
 in any branch or loop. A `var` written after the call is reported as not
 provably fixed. An int length calculated from input variables with only
-`+`, `-`, `*`, `%` and signs follows the selected inputs (see the `ta.*`
-length rules in
+`+`, `-`, `*`, `%`, signs, `math.max`, `math.min` and `nz` follows the
+selected inputs (see the `ta.*` length rules in
 [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions)). Any other value
 calculated from an input variable, such as `n / 2`, a rounded length or a
-fixed float parameter, keeps the input default and reports `W0010`.
+fixed float parameter, keeps the input default and reports `W0010`. With `nz`
+in it, such a value is `E0219`.
 
 `ta.wma` is the exception for a length outside the fold: an `int` length
 with no compile-time value (a call, an `input.*` call written inside the
 expression, a ternary, a `series` or reassigned value, a tuple element) is
 read on each execution instead of reporting `E0219`. The fold runs first,
 so a length it folds never takes that run-time form, and a calculation it
-folds to `na` or out of range is still `E0219`.
+folds to `na` or out of range is still `E0219`. A length that uses `nz` can
+take the run-time form as well, by the `ta.*` length rules.
 
 Tests: [`ta_calculated_fixed_arguments.rs`](../crates/pinewasm_compiler/tests/ta_calculated_fixed_arguments.rs),
 [`calculated_fixed_arguments`](../crates/pinewasm_semantics/src/tests.rs),
@@ -2934,7 +2972,7 @@ assignment.
 | E0216 | error | Function name used as a value without calling it |
 | E0217 | error | `:=` target is not assignable: undeclared variable (declare it first with `=`), built-in series, function name, the counter of an enclosing `for` loop ("cannot reassign the loop counter"), or, inside a function, a global or caller variable or one of the function's own parameters |
 | E0218 | error | `:=` type mismatch: the value's type does not equal the variable's type (and is not the permitted int → float widening) |
-| E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); and [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`. Their reassigned/series values, expressions outside that fold (user, library, method and `input.*` calls, ternaries, series, reassigned values), float-typed lengths, values the program computes as `na`, and out-of-range values are rejected. Documented runtime-length forms such as `ta.sma` and `ta.wma` instead validate the current integer length at runtime; `ta.wma` takes that form only for an int length with no compile-time value, so a calculated fixed length that folds to `na` or out of range is still `E0219`. Other structurally fixed parameters retain their callee-specific literal/range rules, including offsets, pivot widths, ALMA parameters, multipliers, percentages, SAR parameters, and boolean flags; each of them also accepts a calculated fixed value. |
+| E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); and [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; an int length also accepts `nz` together with `+ - * %`, signs, `math.min` and `math.max`. Their reassigned/series values, expressions outside that fold (user, library, method and `input.*` calls, ternaries, series, reassigned values), float-typed lengths, values the program computes as `na`, and out-of-range values are rejected. Documented runtime-length forms such as `ta.sma` and `ta.wma` instead validate the current integer length at runtime; `ta.wma` takes that form only for an int length with no compile-time value or with `nz`, so any other calculated fixed length that folds to `na` or out of range is still `E0219`. Other structurally fixed parameters retain their callee-specific literal/range rules, including offsets, pivot widths, ALMA parameters, multipliers, percentages, SAR parameters, and boolean flags; each of them also accepts a calculated fixed value. |
 | E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body, or among the statements that a `while` condition must run for every check (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
@@ -2980,7 +3018,7 @@ assignment.
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |
 | W0008 | warning | A stateful call is guarded by the lazily evaluated right-hand side of `and` or `or`, so some bars can skip it and its history can drift. Evaluate the call once before the boolean expression and reference its result. |
 | W0009 | warning | A stateful call appears in a ternary branch. Only the selected arm runs, so the call's history can advance unevenly; evaluate it before the conditional and select its saved result. |
-| W0010 | warning | A compile-time argument of a stateful call, such as a window length or a fixed float parameter like the `ta.alma` offset, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length inside any request (`ta.atr(-n)`). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`) and fixed float parameters (`ta.alma(close, 9, o / 2, 6)` with `o = input.float(1.7)`). Reported once for each argument and value, and for a request only when the script has no error. |
+| W0010 | warning | A compile-time argument of a stateful call, such as a window length or a fixed float parameter like the `ta.alma` offset, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, `math.max`, `math.min`, `nz`, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for `nz` of a calculation with a sign, `+`, `-`, `*` or `%` (`ta.rsi(close, nz(n + 1))`), for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length inside any request (`ta.atr(-n)`). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`) and fixed float parameters (`ta.alma(close, 9, o / 2, 6)` with `o = input.float(1.7)`). A function that can read a length with `math.max`, `math.min` or `nz` when the call runs, such as `ta.sma`, does that instead, outside requests. Reported once for each argument and value, and for a request only when the script has no error. |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
 canonical meaning as the doc comment); emission sites reference the constants,
