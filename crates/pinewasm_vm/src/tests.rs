@@ -1480,8 +1480,7 @@ plot(close, display = X + display.price_scale)\n";
 /// window, which does not.)
 #[test]
 fn dynamic_slot_read_with_a_ring_below_the_program_ring() {
-    let source = "indicator(\"D\")\n\
-max_bars_back(close, 10)\n\
+    let source = "indicator(\"D\", max_bars_back = 10)\n\
 x = close + 1.0\n\
 deep = close * 2\n\
 plot(ta.sma(deep, 100))\n\
@@ -1498,11 +1497,28 @@ plot(x[bar_index % 11])\n";
     assert_eq!(floats(&outcome.plots[1].values), want);
 }
 
+/// `max_bars_back(x, 10)` says what `x` needs. It leaves every other series,
+/// and `x` itself, with the default limit of 500 bars.
+#[test]
+fn a_small_max_bars_back_call_limits_no_series() {
+    let program = compile(
+        "indicator(\"M\")\nx = close * 1.0\ny = open * 1.0\nmax_bars_back(x, 10)\n\
+plot(y[bar_index % 50])\nplot(x[bar_index % 50])\nplot(open[bar_index % 50])\n",
+    );
+    let bars = 120;
+    let data = data_from_close(&(0..bars).map(|bar| bar as f64).collect::<Vec<_>>());
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let expected: Vec<Option<f64>> = (0..bars).map(|bar| Some((bar - bar % 50) as f64)).collect();
+    for plot in &outcome.plots {
+        assert_eq!(floats(&plot.values), expected);
+    }
+}
+
 #[test]
 fn dynamic_user_slot_history_offset_beyond_max_bars_back_errors() {
     let program = compile(
-        "indicator(\"DynVar\")\n\
-max_bars_back(close, 1)\n\
+        "indicator(\"DynVar\", max_bars_back = 1)\n\
 x = close + 1.0\n\
 offset = bar_index\n\
 plot(x[offset])\n",

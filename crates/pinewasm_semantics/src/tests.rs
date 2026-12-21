@@ -4622,6 +4622,52 @@ fn deep_offset_on_broken_target_does_not_cascade_e0233() {
 }
 
 #[test]
+fn a_max_bars_back_call_never_lowers_the_ceiling() {
+    // The length is the least that one series needs. The other series keep the
+    // declared limit, or the default without one.
+    for (declaration, length, ceiling) in [
+        ("indicator(\"I\")", 10, 500),
+        ("indicator(\"I\")", 500, 500),
+        ("indicator(\"I\")", 501, 501),
+        ("indicator(\"I\", max_bars_back=100)", 10, 100),
+        ("indicator(\"I\", max_bars_back=100)", 300, 300),
+        ("strategy(\"S\", max_bars_back=1000)", 600, 1000),
+        ("strategy(\"S\")", 10, 500),
+        // Zero declares nothing.
+        ("strategy(\"S\", max_bars_back=0)", 10, 500),
+    ] {
+        let source = format!("{declaration}\nx = close * 2\nmax_bars_back(x, {length})\nplot(x)\n");
+        assert_eq!(history_ceiling(&source), ceiling, "{declaration}, {length}");
+    }
+    // Two calls: the deeper one counts, in either order.
+    for (first, second) in [(600, 800), (800, 600), (800, 10)] {
+        let source = format!(
+            "indicator(\"I\")\nmax_bars_back(close, {first})\nmax_bars_back(open, {second})\nplot(close)\n"
+        );
+        assert_eq!(history_ceiling(&source), 800, "{first}, {second}");
+    }
+    // Beside a literal offset, and inside a block.
+    for (body, ceiling) in [
+        ("max_bars_back(close, 10)\nplot(close[30])\n", 500),
+        ("max_bars_back(close, 10)\nplot(close[700])\n", 700),
+        (
+            "if close > open\n    max_bars_back(close, 10)\nplot(close)\n",
+            500,
+        ),
+        (
+            "if close > open\n    max_bars_back(close, 900)\nplot(close)\n",
+            900,
+        ),
+    ] {
+        assert_eq!(
+            history_ceiling(&format!("indicator(\"I\")\n{body}")),
+            ceiling,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn max_bars_back_function_inside_expression_is_e0212() {
     let result = analyze_ok("indicator(\"I\")\ny = max_bars_back(close, 100)\nplot(close)\n");
     assert!(

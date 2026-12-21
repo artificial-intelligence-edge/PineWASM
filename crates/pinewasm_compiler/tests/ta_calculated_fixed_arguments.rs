@@ -1092,10 +1092,10 @@ fn float_parameters_fold_their_int_arguments_as_floats() {
 
 #[test]
 fn max_bars_back_accepts_a_calculated_length() {
-    let main = script("max_bars_back(close, 10 / 2)\nplot(close)");
+    let main = script("max_bars_back(close, 1201 / 2)\nplot(close)");
     assert_clean(&main, None);
     let compiled = compile(&main, None);
-    assert_eq!(compiled.program.unwrap().metadata.max_bars_back, 5);
+    assert_eq!(compiled.program.unwrap().metadata.max_bars_back, 600);
     let input_length = script("n = input.int(10)\nmax_bars_back(close, n / 2)\nplot(close)");
     let compiled = compile(&input_length, None);
     assert!(!compiled.success, "{:?}", compiled.diagnostics);

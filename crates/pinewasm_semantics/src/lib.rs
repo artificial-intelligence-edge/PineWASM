@@ -220,14 +220,15 @@ struct Analyzer<'r> {
     /// The `strategy(...)` declaration, when the script declared one.
     /// Mutually exclusive with `indicator` (`E0240`).
     strategy: Option<StrategyInfo>,
-    /// The history ceiling the script has asked for so far. `Some(n)` once
-    /// something requests a buffer of `n` bars: `indicator(max_bars_back=n)`,
-    /// a top-level `max_bars_back(source, n)` call, or (settled at the end of
-    /// analysis, see [`Self::check_max_bars_back_offsets`]) a literal history
-    /// offset deeper than every other request. `None` means nothing has, and
-    /// the default ceiling [`MAX_BARS_BACK_DEFAULT`] applies. When requests
-    /// disagree, the larger wins, so a script asking for more buffer gets it.
-    max_bars_back: Option<u32>,
+    /// The history ceiling that `indicator(max_bars_back=n)` or
+    /// `strategy(max_bars_back=n)` declares for every series. `None` leaves the
+    /// default, [`MAX_BARS_BACK_DEFAULT`].
+    declared_max_bars_back: Option<u32>,
+    /// The deepest history that one series is known to need: the largest
+    /// top-level `max_bars_back(source, n)` call or (settled at the end of
+    /// analysis, see [`Self::check_max_bars_back_offsets`]) literal history
+    /// offset, 0 without either. It raises the ceiling and never lowers it.
+    requested_max_bars_back: u32,
     /// Every literal history offset seen during analysis, paired with its
     /// source span, kept until the whole program is analyzed. Each one is a
     /// buffer requirement known at compile time, and a
@@ -962,7 +963,8 @@ impl<'r> Analyzer<'r> {
             discarded_call: None,
             indicator: None,
             strategy: None,
-            max_bars_back: None,
+            declared_max_bars_back: None,
+            requested_max_bars_back: 0,
             max_bars_back_offsets: Vec::new(),
             suggestions: suggestions::Suggestions::new(),
             synthetic_slots: 0,
@@ -1646,20 +1648,18 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// The effective history ceiling: the largest request the script has made
-    /// (see [`Self::raise_max_bars_back`]), else the default
-    /// [`MAX_BARS_BACK_DEFAULT`].
+    /// The effective history ceiling: what the script declares, else the
+    /// default [`MAX_BARS_BACK_DEFAULT`], raised to its largest request.
     fn effective_max_bars_back(&self) -> u32 {
-        self.max_bars_back.unwrap_or(MAX_BARS_BACK_DEFAULT)
+        self.declared_max_bars_back
+            .unwrap_or(MAX_BARS_BACK_DEFAULT)
+            .max(self.requested_max_bars_back)
     }
 
-    /// Record a request for a history buffer of `limit` bars; the largest
-    /// request wins.
+    /// Record a request for a history buffer of at least `limit` bars. A
+    /// request never lowers the ceiling.
     fn raise_max_bars_back(&mut self, limit: u32) {
-        self.max_bars_back = Some(match self.max_bars_back {
-            Some(existing) => existing.max(limit),
-            None => limit,
-        });
+        self.requested_max_bars_back = self.requested_max_bars_back.max(limit);
     }
 
     /// After the whole program is analyzed (so every `max_bars_back` request
@@ -1670,7 +1670,7 @@ impl<'r> Analyzer<'r> {
     /// declaration: a constant offset sizes its own buffer, and
     /// `max_bars_back` is for the offsets it cannot see. The deepest literal
     /// therefore counts as one more request, and the ceiling rises to it when
-    /// it is past the default and every declared limit. Only an offset past
+    /// it is deeper than the ceiling so far. Only an offset past
     /// [`MAX_BARS_BACK_LIMIT`] cannot be met by any buffer; that is `E0233`.
     ///
     /// Raising the ceiling, and not merely admitting the offset, keeps what
@@ -1699,9 +1699,7 @@ impl<'r> Analyzer<'r> {
                 deepest = deepest.max(offset);
             }
         }
-        if deepest > self.effective_max_bars_back() {
-            self.raise_max_bars_back(deepest);
-        }
+        self.raise_max_bars_back(deepest);
     }
 
     /// Pre-scan the top-level items for a `library(...)` declaration and record
