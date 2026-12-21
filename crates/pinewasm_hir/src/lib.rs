@@ -3678,11 +3678,11 @@ pub struct HirProgram {
     #[serde(default)]
     pub strategy: Option<StrategyInfo>,
     pub body: Vec<HirStmt>,
-    /// Effective historical-buffer ceiling: the largest of
-    /// `indicator(max_bars_back=...)`, top-level `max_bars_back(...)`, the
-    /// deepest literal history offset, and the default. Semantics rejects a
-    /// literal offset past the hard limit; dynamic offsets are checked by the
-    /// VM against this carried value.
+    /// Effective historical-buffer ceiling: the `max_bars_back` argument of
+    /// the declaration, or the default without one, raised to the largest
+    /// top-level `max_bars_back(...)` call and the deepest literal history
+    /// offset. Semantics rejects a literal offset past the hard limit; dynamic
+    /// offsets are checked by the VM against this carried value.
     #[serde(default = "default_max_bars_back")]
     pub max_bars_back: u32,
     /// All user variables, indexed by `SymbolId`.

@@ -395,7 +395,7 @@ impl<'r> Analyzer<'r> {
             }
         }
         if let Some(limit) = max_bars_back {
-            self.raise_max_bars_back(limit);
+            self.declared_max_bars_back = Some(limit);
         }
         let named = |name: &str| idx(name).and_then(|i| bound.get(i).copied().flatten());
         let shorttitle =
@@ -719,7 +719,7 @@ impl<'r> Analyzer<'r> {
             .and_then(|e| self.strategy_const_bool("calc_on_every_history_tick", e))
             .unwrap_or(false);
         if let Some(limit) = max_bars_back {
-            self.raise_max_bars_back(limit);
+            self.declared_max_bars_back = Some(limit);
         }
 
         self.strategy = Some(StrategyInfo {
@@ -3111,11 +3111,12 @@ impl<'r> Analyzer<'r> {
     /// Analyze a top-level `max_bars_back(series, length)` call. It produces no
     /// executable statement: its job is to (a) analyze the `series` argument
     /// so its own errors surface and (b) raise the program-wide history depth
-    /// with its const-int `length`. The ceiling is settled once the whole
-    /// program is analyzed (`check_max_bars_back_offsets`), and both execution
-    /// tiers use the resulting metadata to size bounded user-slot history
-    /// rings. Not allowed inside a function body (it is a script-global
-    /// setting), mirroring `plot`.
+    /// to its const-int `length`, when that is deeper: the length is the least
+    /// the series needs, so it never lowers the depth. The ceiling is settled
+    /// once the whole program is analyzed (`check_max_bars_back_offsets`), and
+    /// both execution tiers use the resulting metadata to size bounded
+    /// user-slot history rings. Not allowed inside a function body (it is a
+    /// script-global setting), mirroring `plot`.
     pub(crate) fn analyze_max_bars_back_call(
         &mut self,
         callee: &ast::Ident,

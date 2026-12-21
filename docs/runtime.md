@@ -1720,20 +1720,25 @@ non-`varip` slot. Ring reuse and realtime rollback are verified by
 ## `max_bars_back`: the error contract
 
 `max_bars_back` sets how far history can be read; a history reference beyond
-that limit is a runtime error. `indicator(max_bars_back=N)` or a top-level
-`max_bars_back(source, N)` call raises the limit for the references the
-compiler cannot size by itself. A constant offset is not one of those: it
+that limit is a runtime error. `indicator(max_bars_back=N)` sets the limit for
+the references the compiler cannot size by itself, and a top-level
+`max_bars_back(source, N)` call raises it. A constant offset is not one of those: it
 states its own depth, and the limit covers it without a declaration.
 
 This VM applies a buffer-limit contract for history reads and uses that limit when sizing
 its bounded per-slot history rings. One program-wide **effective ceiling**
 stands for the buffer. The semantic analyzer settles it as the largest of:
 
-- the default, `500`;
-- every `indicator(max_bars_back=N)` metadata argument and top-level
-  `max_bars_back(source, N)` call (both validated to `1..=5000`, `E0219`
-  otherwise);
+- the `max_bars_back=N` argument of `indicator()` or `strategy()`, or `500`
+  without one;
+- every top-level `max_bars_back(source, N)` call;
 - every literal history offset in the script, up to the hard limit of `5000`.
+
+`N` must be in `1..=5000` (`E0219` otherwise); `strategy()` also takes `0`, which
+declares nothing. In a call, `N` is the least that `source` needs, so it can
+raise the ceiling but never lower it: in a script that declares no limit,
+`max_bars_back(x, 10)` leaves every series at `500` (**verified** by
+`a_small_max_bars_back_call_limits_no_series`).
 
 Literal offsets are collected with their spans and counted in a **deferred
 end-of-program pass**, as the declarations are (a `max_bars_back` call may

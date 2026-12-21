@@ -2313,7 +2313,7 @@ functions, pivot widths, ALMA `offset` and `sigma`, `ta.bb`/`ta.bbw`/`ta.kc`/
 percentages) accept, besides a literal or a direct input, an expression
 whose value is fixed at compile time. The length of a top-level
 `max_bars_back(source, length)` call accepts the same expressions, so
-`max_bars_back(close, 10 / 2)` requests 5 bars; its length must still be
+`max_bars_back(close, 1201 / 2)` requests 600 bars; its length must still be
 `const` or `simple`, so a value calculated from an input variable is
 `E0206` there. It is built only from:
 
@@ -2986,7 +2986,7 @@ assignment.
 | E0230 | error | `input.*` declaration error: a non-constant argument (`input.int(close)`), a wrong-typed default (`input.int("x")`), a numeric default outside its declared `minval`/`maxval` or absent from its `options` list, `minval`/`maxval`/`step` combined with `options`, a malformed `options` list, a missing `defval`, too many arguments, or an `input.source` default that does not name a builtin series. (Named-argument binding errors for `input.*` are `E0228`, shared with every other call.) |
 | E0231 | error | Reserved for deferred time-argument errors; never emitted |
 | E0232 | error | Reserved for deferred `request.*` argument errors; never emitted |
-| E0233 | error | A literal history offset exceeds 5000 bars, the most a history buffer holds. A literal offset within that limit needs no declaration: it raises the effective `max_bars_back` ceiling (default 500, also raised by the largest `indicator(max_bars_back=N)` argument or top-level `max_bars_back(source, N)` call) to its own depth. An invalid `max_bars_back` argument itself is `E0219`; a too-deep dynamic offset is the structured runtime error `HistoryBufferLimitExceeded`. See [`runtime.md`](runtime.md). |
+| E0233 | error | A literal history offset exceeds 5000 bars, the most a history buffer holds. A literal offset within that limit needs no declaration: it raises the effective `max_bars_back` ceiling (500, or the declaration's `max_bars_back=N`; the largest top-level `max_bars_back(source, N)` call raises it too) to its own depth. An invalid `max_bars_back` argument itself is `E0219`; a too-deep dynamic offset is the structured runtime error `HistoryBufferLimitExceeded`. See [`runtime.md`](runtime.md). |
 | E0234 | error | Collection type-argument / element-type error. This covers malformed/unknown generic types, an element/key/value that does not match its array/map/matrix type, incompatible collection operands, invalid dimensions/index argument types, and unsupported nested shapes. The only implicit element coercion is int → float widening. |
 | E0235 | error | Collection operation/receiver error. The receiver is not the required array/map/matrix type, an operation is unavailable for that element type (for example, `array.every` on strings), or a collection call uses a disallowed argument form. |
 | E0236 | error | User-defined type declaration error, including a field default that is a function call or other expression rather than a literal, a built-in variable or constant, or an enum member |
