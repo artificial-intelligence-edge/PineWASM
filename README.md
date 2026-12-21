@@ -64,7 +64,7 @@ Repeating the timed runs requires a separate checkout containing the measured Pi
 
 ## Quickstart
 
-Open [AI Edge Studio][studio] to load a sample and edit Pine Script in your browser without signing in.
+Open [AI Edge Studio][studio] to load a sample and edit Pine Script® in your browser without signing in.
 A free account lets you run one compatible browser optimization study at a time.
 
 Install [PineWASM from npm](https://www.npmjs.com/package/@aiedge/pinewasm) in your project.
