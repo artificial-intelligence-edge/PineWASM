@@ -127,6 +127,7 @@ pub(crate) fn parse_into(
     // counts as errors left out, and the list says so once, at the end.
     diagnostics.extend(lexed.diagnostics);
     let mut parser = Parser::new(source, lexed.tokens, diagnostics);
+    parser.directives = lexed.directives;
     let program = parser.parse_program();
     ParseResult {
         program,
@@ -197,6 +198,9 @@ enum NamedDecl {
 struct Parser<'s> {
     source: &'s str,
     tokens: Vec<Token>,
+    /// The directive lines, which are not among `tokens` (see
+    /// [`crate::LexResult::directives`]).
+    directives: Vec<Token>,
     pos: usize,
     diagnostics: Diagnostics,
     expr_depth: u32,
@@ -274,6 +278,7 @@ impl<'s> Parser<'s> {
         Parser {
             source,
             tokens,
+            directives: Vec::new(),
             pos: 0,
             diagnostics,
             expr_depth: 0,
@@ -510,42 +515,29 @@ impl<'s> Parser<'s> {
     // -- grammar ------------------------------------------------------------
 
     fn parse_program(&mut self) -> Program {
-        let start_span = self.peek().span;
+        let mut directives = std::mem::take(&mut self.directives).into_iter().peekable();
+        let first = self.peek().span;
+        let start_span = directives
+            .peek()
+            .map(|directive| directive.span)
+            .filter(|directive| directive.start < first.start)
+            .unwrap_or(first);
         let mut version = None;
         let mut strategy_alert_message = None;
         let mut items = Vec::new();
 
-        while !self.at(TokenKind::Eof) {
+        loop {
+            // A directive belongs to the whole script, wherever it stands.
+            // Reading the ones before each item keeps errors in source order,
+            // item by item.
+            let next = self.peek().span.start;
+            while let Some(directive) = directives.next_if(|d| d.span.start < next) {
+                self.read_directive(directive, &mut version, &mut strategy_alert_message);
+            }
             match self.peek_kind() {
+                TokenKind::Eof => break,
                 TokenKind::Newline => {
                     self.bump();
-                }
-                TokenKind::AlertMessageDirective => {
-                    // `//@strategy_alert_message=...` — capture the rest-of-line
-                    // message text as strategy metadata (last one wins). It may
-                    // appear anywhere at top level.
-                    let t = self.bump();
-                    let text = self.text(t);
-                    if let Some(msg) = text.strip_prefix("//@strategy_alert_message=") {
-                        strategy_alert_message = Some(msg.trim().to_string());
-                    }
-                    self.eat(TokenKind::Newline);
-                }
-                TokenKind::VersionDirective => {
-                    let t = self.bump();
-                    // Compiler annotations may follow code, including an
-                    // import. The version belongs to the complete script.
-                    if version.is_some() {
-                        // PineWASM accepts a repeated directive with warning
-                        // W0005; the first one decides the version.
-                        self.diagnostics.push(
-                            Diagnostic::warning(codes::W0005, "duplicate version directive")
-                                .with_label(t.span, "ignored; the first directive applies"),
-                        );
-                    } else {
-                        version = self.parse_version_directive(t);
-                    }
-                    self.eat(TokenKind::Newline);
                 }
                 TokenKind::Indent => {
                     let t = self.bump();
@@ -585,6 +577,30 @@ impl<'s> Parser<'s> {
             strategy_alert_message,
             items,
             span: start_span.to(end_span),
+        }
+    }
+
+    /// Take the version or the alert message from a directive line. The first
+    /// version applies, with warning W0005 on a repeated one, and the last
+    /// alert message.
+    fn read_directive(
+        &mut self,
+        directive: Token,
+        version: &mut Option<VersionDirective>,
+        strategy_alert_message: &mut Option<String>,
+    ) {
+        if directive.kind == TokenKind::AlertMessageDirective {
+            let text = self.text(directive);
+            if let Some(message) = text.strip_prefix("//@strategy_alert_message=") {
+                *strategy_alert_message = Some(message.trim().to_string());
+            }
+        } else if version.is_some() {
+            self.diagnostics.push(
+                Diagnostic::warning(codes::W0005, "duplicate version directive")
+                    .with_label(directive.span, "ignored; the first directive applies"),
+            );
+        } else {
+            *version = self.parse_version_directive(directive);
         }
     }
 

@@ -1347,6 +1347,22 @@ fn finish(source: &str, mut state: State, range: Option<(u32, u32)>) -> Migratio
         state.text = next;
         state.offsets.push(map);
     }
+    // A rewrite can remove the version line, which may stand between two
+    // arguments of a call. The script still declares its version: put the line
+    // on top.
+    let directives = |text: &str| text.matches("//@version=").count();
+    if directives(&state.text) < directives(source)
+        && pinewasm_parse::parse(&state.text).program.version.is_none()
+    {
+        if let Some(version) = pinewasm_parse::parse(source).program.version {
+            let line = &source[version.span.start as usize..version.span.end as usize];
+            let mut edits = EditSet::default();
+            edits.insert_lines(0, format!("{line}\n"));
+            let (next, map) = edits.apply(&state.text);
+            state.text = next;
+            state.offsets.push(map);
+        }
+    }
     if range.is_none() {
         let original = pinewasm_parse::parse(source).program.version;
         if let (Some(v), Some(o)) = (pinewasm_parse::parse(&state.text).program.version, original) {

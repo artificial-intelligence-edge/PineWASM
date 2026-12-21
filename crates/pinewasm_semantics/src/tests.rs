@@ -9064,13 +9064,14 @@ fn version_directive_below_6_is_rejected_with_e0249() {
     // meaning (`5 / 2` truncates, `and`/`or` evaluate both sides, `bool` has
     // `na`), so compiling them as version 6 would silently change results.
     // They are rejected with E0249.
-    for version in [1u8, 4, 5] {
+    for (version, indent) in [(1u8, ""), (4, ""), (5, ""), (5, "  "), (5, "    ")] {
         let (_dump, diagnostics) = check(&format!(
-            "//@version={version}\nindicator(\"V\")\nx = close - close[1]\nplot(x)\n"
+            "{indent}//@version={version}\nindicator(\"V\")\nx = close - close[1]\nplot(x)\n"
         ));
-        assert!(
-            error_codes(&diagnostics).contains(&"E0249"),
-            "v{version}: expected E0249, got {diagnostics:?}"
+        assert_eq!(
+            error_codes(&diagnostics),
+            ["E0249"],
+            "{indent:?}v{version}: {diagnostics:?}"
         );
         assert!(
             !warning_codes(&diagnostics).contains(&"W0003"),

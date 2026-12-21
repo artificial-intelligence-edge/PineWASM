@@ -4,7 +4,7 @@
 //! valid v6 and not merely different.
 
 use pinewasm_compiler::{compile, CompileOptions};
-use pinewasm_migrate::{migrate, MigrationOptions, Status};
+use pinewasm_migrate::{migrate, migrate_range, MigrationOptions, Status};
 use pretty_assertions::assert_eq;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +60,44 @@ fn every_existing_literal_alpha_survives_legacy_transp_removal() {
             format!("//@version=6\nindicator(\"Alpha\")\nplot(close, color = {color})\n");
         golden(&input, &expected, Compile::Yes);
     }
+}
+
+#[test]
+fn an_indented_version_directive_becomes_6_in_place() {
+    golden(
+        "  //@version=5\nindicator(\"t\")\nplot(close)\n",
+        "  //@version=6\nindicator(\"t\")\nplot(close)\n",
+        Compile::Yes,
+    );
+}
+
+/// The version line may stand anywhere, also between the arguments of a call.
+/// Where a rewrite removes the text around it, the script keeps its version.
+#[test]
+fn a_version_directive_inside_a_rewritten_call_is_kept() {
+    let call = "plot(close, color = color.new(#FF5252, 50))\n";
+    for indent in ["", "    "] {
+        let input = format!(
+            "indicator(\"t\")\nplot(close, color = color.red,\n{indent}//@version=5\n     transp = 50)\n"
+        );
+        golden(
+            &input,
+            &format!("//@version=6\nindicator(\"t\")\n{call}"),
+            Compile::Yes,
+        );
+        // One rewrite alone leaves the script at version 5.
+        let one = migrate_range(&input, &MigrationOptions::default(), 0, input.len() as u32);
+        assert_eq!(
+            one.output,
+            format!("//@version=5\nindicator(\"t\")\n{call}")
+        );
+    }
+    // Where the line survives, it stays where it is.
+    golden(
+        "indicator(\"t\")\nplot(close,\n//@version=5\n     color = color.red, transp = 50)\n",
+        "indicator(\"t\")\nplot(close,\n//@version=6\n     color = color.new(#FF5252, 50))\n",
+        Compile::Yes,
+    );
 }
 
 #[test]
