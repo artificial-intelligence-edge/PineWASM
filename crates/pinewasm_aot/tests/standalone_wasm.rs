@@ -4488,8 +4488,8 @@ fn one_resident_module_follows_calculated_lengths_across_evaluations() {
 #[test]
 fn guarded_lengths_build_a_module_that_follows_the_input() {
     // `ta.highest` and `ta.lowest` read these lengths when the call runs. The
-    // other calls have no run-time window in a module, so their calculation is
-    // carried and evaluated once for each run.
+    // other calls carry the calculation, because `minval` keeps the length in
+    // range, and evaluate it once for each run.
     let script = |call: &str| {
         format!(
             "indicator(\"Guarded length\")\nn = input.int(10, \"Length\", minval=1)\nkind = input.string(\"A\", \"Kind\", options=[\"A\", \"B\"])\nx = {call}\nplot(na(x[1]) ? 0 : x > x[1] ? 1 : -1, \"Signal\")\n"

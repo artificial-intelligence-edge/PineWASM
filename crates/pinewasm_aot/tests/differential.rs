@@ -15141,9 +15141,10 @@ fn calculated_ta_lengths_match_native_wasm() {
 /// of 0 is one more illegal length, not a trap.
 #[test]
 fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
-    const SITES: [&str; 6] = [
+    const SITES: [&str; 7] = [
         "x := ta.rsi(close, LEN)",
         "x := ta.wma(close, LEN)",
+        "x := ta.vwma(close, LEN)",
         "x := ta.linreg(close, 10, LEN)",
         "x := ta.sma(close, LEN)",
         "x := ta.change(close, LEN)",
@@ -15159,10 +15160,10 @@ fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
             ("60 % n - 1", 7, 7, 0),
             ("math.max(n, m) * 2", -1, 9, -1),
         ] {
-            // `ta.sma` and `ta.wma` read a guarded `math.max` at run time.
-            if length.contains("math.max") && (site.contains("sma") || site.contains("wma")) {
-                continue;
-            }
+            // `ta.sma` and `ta.vwma` read a guarded `math.max` at run time, so
+            // no input binding carries it. The call still checks it.
+            let read_at_run_time =
+                length.contains("math.max") && (site.contains("ta.sma") || site.contains("vwma"));
             for reached in [false, true] {
                 let guard = if reached { "bar_index >= 5" } else { "n > 0" };
                 let source = format!(
@@ -15170,8 +15171,9 @@ fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
                     site.replace("LEN", length)
                 );
                 let program = compile_csil(&source);
-                assert!(
+                assert_eq!(
                     program.ta_input_bindings.iter().any(|b| b.validate_on_call),
+                    !read_at_run_time,
                     "{source}"
                 );
                 let aot = compile_program_to_wasm(&program).expect("compiles to Wasm");
@@ -15206,6 +15208,50 @@ fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
                     assert_eq!(Some(actual.err_pc), error.instruction_offset, "{context}");
                 }
             }
+        }
+    }
+}
+
+/// One script can hold a length checked at its call, the same input read at
+/// run time and a length that varies per bar. With an input default of 0, each
+/// skips while its guard is false and follows the selected input otherwise.
+#[test]
+fn a_zero_default_drives_call_checked_and_bar_varying_averages_together() {
+    let source = "indicator(\"mixed lengths\")\nn = input.int(0)\n\
+                  float a = close\nfloat b = close\nfloat c = close\nfloat d = close\n\
+                  if n > 0\n    a := ta.sma(close, n)\n    b := ta.sma(close, nz(n))\n    \
+                  c := ta.wma(close, n + bar_index % 3)\n    \
+                  d := ta.vwma(close, n + bar_index % 3)\n\
+                  plot(a)\nplot(b)\nplot(c)\nplot(d)\n";
+    let data = synthetic_data(48);
+    let program = compile_csil(source);
+    let aot = compile_program_to_wasm(&program).expect("compiles to Wasm");
+    assert!(!aot.layout.imports_interpreter, "native");
+    let skipped = run(&program, &data, &RunOptions::default());
+    for n in [None, Some(0), Some(-2), Some(1), Some(5)] {
+        let options = RunOptions {
+            inputs: n
+                .map(|n| (0, InputValue::Int(n)))
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+            ..RunOptions::default()
+        };
+        let context = format!("n = {n:?}");
+        let vm = run(&program, &data, &options);
+        assert!(vm.errors.is_empty(), "{context}: {:?}", vm.errors);
+        let actual = run_aot(&aot, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{context}");
+        assert_outcomes_match(&vm, &actual, data.bars(), &context);
+        assert_eq!(vm.plots[0].values, vm.plots[1].values, "{context}");
+        let averages = n.is_some_and(|n| n > 0);
+        for lane in [0, 2, 3] {
+            // Length 1 repeats the close for the fixed average only.
+            let differs = averages && !(lane == 0 && n == Some(1));
+            assert_eq!(
+                vm.plots[lane].values != skipped.plots[0].values,
+                differs,
+                "{context}: plot {lane}"
+            );
         }
     }
 }
