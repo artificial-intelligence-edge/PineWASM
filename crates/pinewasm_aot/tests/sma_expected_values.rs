@@ -15,7 +15,11 @@ fn assert_native(body: &str, expected: &[Option<f64>]) {
 }
 
 fn assert_native_shared_slot(body: &str, expected: &[Option<f64>], shared: bool) {
-    for options in [CompileOptions::default(), CompileOptions::all()] {
+    // A run that wraps a full-size ring is long; one build and one evaluation
+    // of it are enough.
+    let long = expected.len() > 1_000;
+    let builds = [CompileOptions::all(), CompileOptions::default()];
+    for options in builds.into_iter().take(if long { 1 } else { 2 }) {
         let result = compile(
             &format!("//@version=6\nindicator(\"Native SMA missing observations\")\n{body}\n"),
             options,
@@ -28,17 +32,18 @@ fn assert_native_shared_slot(body: &str, expected: &[Option<f64>], shared: bool)
                 .functions
                 .iter()
                 .flat_map(|f| &f.code)
-                .filter_map(|i| {
-                    if let CsilInstr::WindowMean { slot, .. } = i {
-                        Some(*slot)
-                    } else {
-                        None
-                    }
+                .filter_map(|i| match i {
+                    CsilInstr::WindowMean { slot, .. }
+                    | CsilInstr::WindowMeanDynamic { slot }
+                    | CsilInstr::WindowStatisticDynamic { slot, .. } => Some(*slot),
+                    _ => None,
                 })
                 .collect::<Vec<_>>();
             for instruction in program.functions.iter_mut().flat_map(|f| &mut f.code) {
                 match instruction {
-                    CsilInstr::WindowMean { slot, .. } => *slot = slots[0],
+                    CsilInstr::WindowMean { slot, .. }
+                    | CsilInstr::WindowMeanDynamic { slot }
+                    | CsilInstr::WindowStatisticDynamic { slot, .. } => *slot = slots[0],
                     CsilInstr::StoreUserSlotCurrent { slot } if slots.contains(slot) => {
                         *slot = slots[0];
                     }
@@ -50,7 +55,7 @@ fn assert_native_shared_slot(body: &str, expected: &[Option<f64>], shared: bool)
             }
             pinewasm_csil::validate(&program).expect("shared numeric SMA slot is valid CSIL");
         }
-        let universal = compile_program(&program).expect("literal/input SMA remains native");
+        let universal = compile_program(&program).expect("window averages are native");
         assert_eq!(universal.layout.execution_mode, ExecutionMode::Native);
         let wasm = compile_standalone_wasm_program(
             &program,
@@ -64,7 +69,7 @@ fn assert_native_shared_slot(body: &str, expected: &[Option<f64>], shared: bool)
         let mut host = StandaloneWasmHost::new(&wasm);
         let wire = standalone_wasm_wire(&synthetic_data(expected.len()), None);
         // Reusing a resident module must reset dense observation counts.
-        for _ in 0..2 {
+        for _ in 0..if long { 1 } else { 2 } {
             host.evaluate(&wire).expect("native run");
             let lane = host.plot_lane(0);
             for (bar, (actual, expected)) in lane.iter().zip(expected).enumerate() {
@@ -139,6 +144,98 @@ fn native_shared_slot_restores_history_when_the_current_bar_becomes_missing() {
     assert_native_shared_slot(
         "float first=ta.sma(float(bar_index*10),2)\nfloat middle=ta.sma(float(bar_index*10+1),2)\nfloat last=ta.sma(bar_index==2?na:float(bar_index*10+2),2)\nplot(last)",
         &[None,Some(7.0),Some(7.0),Some(22.0),Some(37.0)],
+        true,
+    );
+}
+
+/// A length the compiler cannot fold: 2, read on every bar.
+const RUNTIME_TWO: &str = "n = bar_index < 0 ? 3 : 2\n";
+
+#[test]
+fn native_runtime_length_averages_match_hand_computed_values() {
+    let feed =
+        "float x = bar_index==0?11.0:bar_index==1?15.0:bar_index==2?10.0:bar_index==3?7.0:13.0\n";
+    for (func, length, value) in [
+        ("wma", 2, 11.0),
+        ("wma", 3, 10.5),
+        ("wma", 4, 10.8),
+        ("sma", 2, 10.0),
+        ("sma", 3, 10.0),
+        ("sma", 4, 11.25),
+        ("sma", 5, 11.2),
+    ] {
+        assert_native(
+            &format!(
+                "{feed}n = bar_index == 4 ? {length} : 1\nm = ta.{func}(x, n)\nplot(bar_index == 4 ? m : na)"
+            ),
+            &[None, None, None, None, Some(value)],
+        );
+    }
+    // The length reaches back past bars on which it was shorter.
+    assert_native(
+        "float x = bar_index + 1.0\nplot(ta.sma(x, bar_index % 3 + 1))",
+        &[
+            Some(1.0),
+            Some(1.5),
+            Some(2.0),
+            Some(4.0),
+            Some(4.5),
+            Some(5.0),
+        ],
+    );
+    assert_native(
+        "float x = bar_index + 1.0\nplot(ta.wma(x, bar_index % 3 + 1))",
+        &[
+            Some(1.0),
+            Some(5.0 / 3.0),
+            Some(14.0 / 6.0),
+            Some(4.0),
+            Some(14.0 / 3.0),
+            Some(32.0 / 6.0),
+        ],
+    );
+}
+
+/// Three evaluations of one site on one bar keep one observation, the last.
+#[test]
+fn native_shared_slot_runtime_averages_replace_the_current_observation() {
+    let sma = |bars: usize| -> Vec<Option<f64>> {
+        std::iter::once(None)
+            .chain((1..bars).map(|bar| Some(10.0 * bar as f64 - 3.0)))
+            .collect()
+    };
+    let body = |func: &str| {
+        format!(
+            "{RUNTIME_TWO}float first=ta.{func}(float(bar_index*10),n)\nfloat middle=ta.{func}(float(bar_index*10+1),n)\nfloat last=ta.{func}(float(bar_index*10+2),n)\nplot(last)"
+        )
+    };
+    assert_native_shared_slot(&body("sma"), &sma(12), true);
+    // (10b - 8 + 2 (10b + 2)) / 3
+    let wma: Vec<_> = std::iter::once(None)
+        .chain((1..12).map(|bar| Some((30.0 * f64::from(bar) - 4.0) / 3.0)))
+        .collect();
+    assert_native_shared_slot(&body("wma"), &wma, true);
+    // More observations than the ring has cells, so each bar's first
+    // evaluation overwrites an old cell and the next ones put it back.
+    let bars = pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two() as usize + 9;
+    assert_native_shared_slot(&body("sma"), &sma(bars), true);
+}
+
+#[test]
+fn native_shared_slot_runtime_averages_restore_history_for_a_missing_replacement() {
+    let body = |func: &str| {
+        format!(
+            "{RUNTIME_TWO}float first=ta.{func}(float(bar_index*10),n)\nfloat last=ta.{func}(bar_index==2?na:float(bar_index*10+2),n)\nplot(last)"
+        )
+    };
+    assert_native_shared_slot(
+        &body("sma"),
+        &[None, Some(7.0), Some(7.0), Some(22.0), Some(37.0)],
+        true,
+    );
+    assert_native_shared_slot(
+        &body("wma"),
+        &[None, Some(26.0 / 3.0), None, None, Some(116.0 / 3.0)],
         true,
     );
 }

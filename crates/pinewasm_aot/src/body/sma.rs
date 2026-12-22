@@ -1,6 +1,8 @@
-//! Slot-based SMA uses a dense observation clock, separate from bar history.
+//! Slot-based window averages use a dense observation clock, separate from
+//! bar history: the fixed and run-time-length `ta.sma`, and the
+//! run-time-length `ta.wma`.
 use super::{mem_f64, mem_u32_at, BodyEmitter, VTy};
-use crate::emit::SMA_META_BYTES;
+use crate::emit::{self, SMA_META_BYTES};
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
 
 fn float_at(offset: u32) -> MemArg {
@@ -24,11 +26,68 @@ impl BodyEmitter<'_, '_> {
     }
 
     pub(super) fn emit_window_mean(&mut self, slot: u32, length: u32) {
+        self.emit_ta_parameter(pinewasm_hir::TaInputTarget::Sma { slot }, i64::from(length));
+        self.f.instruction(&I::LocalSet(self.ctx.locals.ti0));
+        self.begin_observation(slot);
+        self.record_observation(slot, true);
+        self.emit_observation_mean(slot);
+    }
+
+    /// `ta.sma` whose length is on the stack: the fixed form's window over a
+    /// ring that holds the longest legal length.
+    pub(super) fn emit_window_mean_dynamic(&mut self, pc: usize, slot: u32) {
+        self.emit_window_length(pc as u32);
+        self.begin_observation(slot);
+        self.record_observation(slot, true);
+        self.emit_observation_mean(slot);
+    }
+
+    /// `ta.wma` whose length is on the stack. Every execution records one
+    /// observation, a missing source as NaN, so a window that reaches one is
+    /// `na`.
+    pub(super) fn emit_window_weighted_mean_dynamic(&mut self, pc: usize, slot: u32) {
+        self.emit_window_length(pc as u32);
+        self.begin_observation(slot);
+        self.record_observation(slot, false);
+        self.emit_observation_weighted_mean(slot);
+    }
+
+    /// Pop a run-time length into ti0. The dispatch unit was charged by the
+    /// caller. Validate the length, then charge its remaining cost before
+    /// touching the observations, in the same order as the interpreter.
+    fn emit_window_length(&mut self, pc: u32) {
+        let l = self.ctx.locals;
+        self.want(1);
+        if self.consumed() == VTy::F64 {
+            // Truncate toward zero. Saturation maps NaN to zero and outlying
+            // values to an endpoint, all outside the legal positive range.
+            self.f.instruction(&I::I64TruncSatF64S);
+        }
+        self.f.instruction(&I::LocalSet(l.ti0));
+        // An integer na is the minimum, below the range.
+        emit::emit_ta_integer_out_of_range(
+            self.f,
+            l.ti0,
+            1,
+            i64::from(pinewasm_csil::MAX_WINDOW_LENGTH),
+        );
+        self.f.instruction(&I::If(BlockType::Empty));
+        self.reached_ta_length_stop(pc);
+        self.f
+            .instruction(&I::End)
+            .instruction(&I::LocalGet(l.ti0))
+            .instruction(&I::I64Const(1))
+            .instruction(&I::I64Sub)
+            .instruction(&I::LocalSet(l.ti3));
+        self.emit_budget_charge_local(pc);
+    }
+
+    /// Leave the state's base in t32a and the number of observations before
+    /// this evaluation in t32b, undoing an earlier evaluation on this bar.
+    fn begin_observation(&mut self, slot: u32) {
         let l = self.ctx.locals;
         let state = self.ctx.slots.sma(slot);
-        self.emit_ta_parameter(pinewasm_hir::TaInputTarget::Sma { slot }, i64::from(length));
         self.f
-            .instruction(&I::LocalSet(l.ti0))
             .instruction(&I::GlobalGet(self.ctx.globals.slot_global(slot)))
             .instruction(&I::I32Const(state.relative_offset as i32))
             .instruction(&I::I32Add)
@@ -69,16 +128,26 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::I32Add)
             .instruction(&I::I32Store(mem_u32_at(0)))
             .instruction(&I::End);
+    }
 
-        // Append only present source values. Save the overwritten cell so
-        // a second evaluation on this bar can restore the prior history.
-        self.f
-            .instruction(&l.cur_get(slot))
-            .instruction(&I::LocalTee(l.tf0))
-            .instruction(&I::LocalGet(l.tf0))
-            .instruction(&I::F64Eq)
-            .instruction(&I::If(BlockType::Empty))
-            .instruction(&I::LocalGet(l.t32a));
+    /// Append the slot's current value and store the new count, also left in
+    /// t32b. With `skip_missing`, a missing value appends nothing. Save the
+    /// overwritten cell so a second evaluation on this bar can restore the
+    /// prior history.
+    fn record_observation(&mut self, slot: u32, skip_missing: bool) {
+        let l = self.ctx.locals;
+        let state = self.ctx.slots.sma(slot);
+        self.f.instruction(&l.cur_get(slot));
+        if skip_missing {
+            self.f
+                .instruction(&I::LocalTee(l.tf0))
+                .instruction(&I::LocalGet(l.tf0))
+                .instruction(&I::F64Eq)
+                .instruction(&I::If(BlockType::Empty));
+        } else {
+            self.f.instruction(&I::LocalSet(l.tf0));
+        }
+        self.f.instruction(&I::LocalGet(l.t32a));
         self.sma_cell_addr(l.t32b, state.mask);
         self.f
             .instruction(&I::F64Load(float_at(SMA_META_BYTES)))
@@ -90,11 +159,22 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::LocalGet(l.t32b))
             .instruction(&I::I32Const(1))
             .instruction(&I::I32Add)
-            .instruction(&I::LocalSet(l.t32b))
-            .instruction(&I::End)
+            .instruction(&I::LocalSet(l.t32b));
+        if skip_missing {
+            self.f.instruction(&I::End);
+        }
+        self.f
             .instruction(&I::LocalGet(l.t32a))
             .instruction(&I::LocalGet(l.t32b))
-            .instruction(&I::I32Store(mem_u32_at(4)))
+            .instruction(&I::I32Store(mem_u32_at(4)));
+    }
+
+    /// Push the mean of the newest ti0 observations, `na` while there are
+    /// fewer.
+    fn emit_observation_mean(&mut self, slot: u32) {
+        let l = self.ctx.locals;
+        let state = self.ctx.slots.sma(slot);
+        self.f
             .instruction(&I::LocalGet(l.t32b))
             .instruction(&I::LocalGet(l.ti0))
             .instruction(&I::I32WrapI64)
@@ -130,6 +210,70 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::F64ConvertI64S)
             .instruction(&I::F64Div);
         self.canonicalize_f64();
+        self.f.instruction(&I::End);
+        self.pushed(VTy::F64);
+    }
+
+    /// Push the linearly weighted mean of the newest ti0 observations, oldest
+    /// weight 1, `na` while there are fewer. The operations and their order
+    /// are the interpreter's (`sma::States::weighted_mean`); the weight counts
+    /// in f64, which is exact up to the longest legal length.
+    fn emit_observation_weighted_mean(&mut self, slot: u32) {
+        let l = self.ctx.locals;
+        let state = self.ctx.slots.sma(slot);
+        let weight = l.tf1;
+        self.f
+            .instruction(&I::LocalGet(l.t32b))
+            .instruction(&I::LocalGet(l.ti0))
+            .instruction(&I::I32WrapI64)
+            .instruction(&I::I32LtU)
+            .instruction(&I::If(BlockType::Result(ValType::F64)))
+            .instruction(&I::F64Const(f64::NAN.into()))
+            .instruction(&I::Else)
+            .instruction(&I::F64Const(0.0.into()))
+            .instruction(&I::LocalSet(l.wm_sum))
+            .instruction(&I::F64Const(1.0.into()))
+            .instruction(&I::LocalSet(weight))
+            .instruction(&I::LocalGet(l.t32b))
+            .instruction(&I::LocalGet(l.ti0))
+            .instruction(&I::I32WrapI64)
+            .instruction(&I::I32Sub)
+            .instruction(&I::LocalSet(l.wm_i))
+            .instruction(&I::Loop(BlockType::Empty))
+            .instruction(&I::LocalGet(l.wm_sum))
+            .instruction(&I::LocalGet(weight));
+        self.sma_cell_addr(l.wm_i, state.mask);
+        self.f
+            .instruction(&I::F64Load(float_at(SMA_META_BYTES)))
+            .instruction(&I::F64Mul)
+            .instruction(&I::F64Add)
+            .instruction(&I::LocalSet(l.wm_sum))
+            .instruction(&I::LocalGet(weight))
+            .instruction(&I::F64Const(1.0.into()))
+            .instruction(&I::F64Add)
+            .instruction(&I::LocalSet(weight))
+            .instruction(&I::LocalGet(l.wm_i))
+            .instruction(&I::I32Const(1))
+            .instruction(&I::I32Add)
+            .instruction(&I::LocalTee(l.wm_i))
+            .instruction(&I::LocalGet(l.t32b))
+            .instruction(&I::I32LtU)
+            .instruction(&I::BrIf(0))
+            .instruction(&I::End)
+            .instruction(&I::LocalGet(l.wm_sum))
+            // (n * (n + 1)) / 2
+            .instruction(&I::LocalGet(l.ti0))
+            .instruction(&I::F64ConvertI64S)
+            .instruction(&I::LocalTee(weight))
+            .instruction(&I::LocalGet(weight))
+            .instruction(&I::F64Const(1.0.into()))
+            .instruction(&I::F64Add)
+            .instruction(&I::F64Mul)
+            .instruction(&I::F64Const(2.0.into()))
+            .instruction(&I::F64Div)
+            .instruction(&I::F64Div);
+        // A missing observation or an overflow is one canonical na.
+        self.canonicalize_carried_f64();
         self.f.instruction(&I::End);
         self.pushed(VTy::F64);
     }

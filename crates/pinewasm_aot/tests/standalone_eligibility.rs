@@ -47,17 +47,17 @@ const EMISSION_REFUSALS: &[(&str, &str, &str, &str)] = &[];
 /// accepted, and is reviewed in the typed matrix grid and the census first.
 ///
 /// The matrix has 8,227 cells, of which the front end rejects 46. The
-/// indicator count over the fixtures is three above the census's 32 because
+/// indicator count over the fixtures is three above the census's 33 because
 /// the census leaves `strategy()` sources out of its indicator column, and
 /// here every program is built both ways.
 const PINNED_COUNTS: &[(&str, &str, usize, usize)] = &[
     // (corpus, build, programs, accepted)
-    ("matrix", "strategy", 8181, 7839),
-    ("matrix", "indicator", 8181, 7839),
-    ("fixtures", "strategy", 51, 12),
-    ("fixtures", "indicator", 51, 35),
-    ("fixtures", "strategy+slice", 51, 12),
-    ("fixtures", "indicator+slice", 51, 35),
+    ("matrix", "strategy", 8181, 7869),
+    ("matrix", "indicator", 8181, 7869),
+    ("fixtures", "strategy", 52, 12),
+    ("fixtures", "indicator", 52, 36),
+    ("fixtures", "strategy+slice", 52, 12),
+    ("fixtures", "indicator+slice", 52, 36),
 ];
 
 struct Build {
@@ -568,6 +568,43 @@ fn calculated_ta_lengths_are_eligible() {
                 "ta.atr({length}) {module_type:?}"
             );
         }
+    }
+}
+
+/// Run-time window averages are eligible and compile; the run-time median,
+/// mode and range are refused by both, for the opcode.
+#[test]
+fn runtime_window_averages_are_eligible() {
+    let program = |call: &str| {
+        front_end(&format!(
+            "//@version=6\nindicator(\"windows\")\nn = bar_index % 4 + 1\nplot({call}, \"Backtest Signal\")\n"
+        ))
+        .expect("the front end accepts a run-time length")
+    };
+    let options = StandaloneWasmOptions {
+        signal_plot: None,
+        module_type: StandaloneWasmModuleType::Indicator,
+    };
+    let config = StandaloneWasmBuildConfig::default();
+    for call in [
+        "ta.sma(close, n)",
+        "ta.wma(close, n)",
+        "ta.vwma(close, n)",
+        "ta.wma(close, n / 2 + 1)",
+    ] {
+        let verdict = compare(&program(call), &options, &config);
+        assert_eq!(verdict, Verdict::BothAccept, "{call}");
+    }
+    for call in [
+        "ta.median(close, n)",
+        "ta.mode(close, n)",
+        "ta.range(close, n)",
+    ] {
+        let refusal = refusal(&program(call), &options, &config);
+        assert!(
+            format!("{refusal:?}").contains("WindowStatisticDynamic"),
+            "{call}: {refusal:?}"
+        );
     }
 }
 

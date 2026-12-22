@@ -1,0 +1,12 @@
+//@version=6
+indicator("Run-time window averages")
+// Every length below changes from bar to bar, so each window is read with the
+// length of the current bar.
+hma(float src, simple int base) =>
+    n = base + bar_index % 3
+    ta.wma(2 * ta.wma(src, n / 2) - ta.wma(src, n), math.round(math.sqrt(n)))
+len = close > open ? 3 : 5
+plot(ta.sma(close, len))
+plot(ta.wma(close, len))
+plot(ta.vwma(close, len))
+plot(hma(close, 6))

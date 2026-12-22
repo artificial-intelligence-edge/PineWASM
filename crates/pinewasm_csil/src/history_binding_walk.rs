@@ -97,8 +97,8 @@ pub(crate) fn observer<L: Lookup>(instr: &CsilInstr, values: &L) -> Option<histo
         }),
         // A run-time `ta.wma` keeps its window in its own per-site ring and
         // reads only the current cell of its slot; nothing reads that slot's
-        // history (and the standalone tier refuses the instruction), so a
-        // history ring for it would only cost memory. `WindowMeanDynamic`
+        // history, on the native tiers either, so a history ring for it
+        // would only cost memory. `WindowMeanDynamic`
         // keeps the observer although it also has a ring.
         CsilInstr::WindowStatisticDynamic {
             func: pinewasm_hir::TaFunc::Wma,

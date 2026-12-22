@@ -490,7 +490,9 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             _ => {}
         }
         match &program.main().code[pc] {
-            CsilInstr::WindowExtremumDynamic { .. } => true,
+            CsilInstr::WindowMeanDynamic { .. }
+            | CsilInstr::WindowExtremumDynamic { .. }
+            | CsilInstr::WindowStatisticDynamic { .. } => true,
             CsilInstr::WindowMean { .. } | CsilInstr::CallTa { .. } => {
                 !program.ta_input_bindings.is_empty()
             }
@@ -2732,9 +2734,17 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             Csil::WindowMean { slot, length } => {
                 self.emit_window_mean(*slot, *length);
             }
-            Csil::WindowMeanDynamic { .. } => return Err(self.unsup(instr)),
+            Csil::WindowMeanDynamic { slot } => {
+                self.emit_window_mean_dynamic(pc, *slot);
+            }
             Csil::WindowExtremumDynamic { slot, highest } => {
                 self.emit_window_extremum_dynamic(pc, *slot, *highest);
+            }
+            Csil::WindowStatisticDynamic {
+                slot,
+                func: pinewasm_hir::TaFunc::Wma,
+            } => {
+                self.emit_window_weighted_mean_dynamic(pc, *slot);
             }
             Csil::WindowStatisticDynamic { .. } => return Err(self.unsup(instr)),
             Csil::EmaSimpleDynamic { slot } => {

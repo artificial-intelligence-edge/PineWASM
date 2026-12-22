@@ -464,8 +464,8 @@ programs. Reproduce the current aggregate with:
 cargo xtask aot-census
 ```
 
-On the current 51 compiler-supported fixtures, 48 compile natively and
-3 use the interpreter-hosted tier; 31 of the native modules also pass the
+On the current 52 compiler-supported fixtures, 49 compile natively and
+3 use the interpreter-hosted tier; 32 of the native modules also pass the
 zero-import standalone audit. One hosted fixture is the `strategy()` source
 that places no orders and reads no broker state, so its module would have no
 host to return strategy results from. `inputs.pine` uses the hosted tier to
@@ -586,6 +586,13 @@ rings are internal working state (CSAW ABI §5.4), so this is a producer
 layout choice: the header's `ring_mask` still publishes the deepest ring, and
 the standalone WebAssembly exports, JSON protocol, parameter bounds, and
 256 MiB memory maximum are unchanged.
+
+A `ta.sma`, `ta.vwma` or `ta.wma` whose length is read on each bar keeps its
+window in an observation area after the slot rings, one for each average
+(two for `ta.vwma`). Each area holds 131,072 cells, about 1 MiB, because the
+length can reach 100,000. The slot itself keeps only its current value. The
+bar count is not known at build, so a module close to its memory maximum can
+build and then report that a longer run does not fit.
 
 standalone WebAssembly keeps current values in typed Wasm locals. When a slot has no past read,
 window reader, or persistent carry, its backing history writes and per-bar
@@ -1655,9 +1662,9 @@ programs as linked chart modules in an interpreter with no imports to offer,
 and requires each run to equal `pinewasm_vm::run`'s: plot lanes bit for bit,
 and color series, styles, alerts, logs, drawings and strategy results as the
 same wire values. `cargo xtask chart-test` builds the chart runtime and runs
-it. Of the 50 fixtures, all compile as linked chart modules; one
-(`drawings.pine`) hands its run back with status 6, as it does when it
-imports its host.
+it. Of the 52 fixtures, 51 compile as linked chart modules. The build refuses
+the other one (`drawings.pine`) because it moves a table, which needs the
+interpreter.
 
 The same suite sweeps the limits. It runs ten programs under the string
 budgets from none to one byte more than the run reserves (every one of them

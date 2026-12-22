@@ -217,10 +217,13 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `READ_USER_SLOT`s for `ta.change`; `STORE_USER_SLOT_CURRENT` +
   `WINDOW_MEAN` for fixed `ta.sma` lengths or `WINDOW_MEAN_DYNAMIC` for
   runtime integer lengths). Variable-length `ta.highest` and `ta.lowest`
-  similarly use `WINDOW_EXTREMUM_DYNAMIC`. The dynamic opcodes evaluate length on each
-  bar, check 1..=100000, and retain enough source history for any valid
-  window. Chart and standalone WebAssembly evaluate dynamic extrema natively.
-  Dynamic SMA uses the hosted VM. Two textually identical calls keep
+  similarly use `WINDOW_HIGHEST_DYNAMIC` and `WINDOW_LOWEST_DYNAMIC`. The
+  dynamic opcodes evaluate length on each bar and check 1..=100000. The
+  extrema retain enough source history for any valid window; a run-time SMA or
+  WMA instead reads an observation ring of its own, which holds the longest
+  valid window whatever the bar history is. Chart and standalone WebAssembly
+  evaluate all of them natively. Run-time `ta.median`, `ta.mode` and
+  `ta.range` use the hosted VM. Two textually identical calls keep
   independent state — **verified by test**
   `ta_call_sites_keep_independent_state`. **Conditional-execution rule:**
   a call site inside an `if` branch stores nothing on bars where the branch

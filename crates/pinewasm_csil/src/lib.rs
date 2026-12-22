@@ -841,8 +841,8 @@ pub enum CsilInstr {
         length: u32,
     },
     /// Pop a runtime integer length and push the mean of that many recent
-    /// cells. The VM checks the [`MAX_WINDOW_LENGTH`] maximum on each execution; this
-    /// instruction retains enough source history for any legal runtime length.
+    /// present cells. The [`MAX_WINDOW_LENGTH`] maximum is checked on each
+    /// execution, and the site's observation ring holds any legal length.
     WindowMeanDynamic {
         slot: u32,
     },

@@ -3,11 +3,11 @@
 //! `TYPED_MATRIX_BLESS=1 cargo test -p pinewasm_aot --test typed_matrix`
 
 pub const PINNED: &str = r"# Cell lines: <source>|<consumer>|<context><TAB><outcome>. Total lines: @total<TAB><outcome><TAB><count>.
-@total	UnsupportedOpcode	342
+@total	UnsupportedOpcode	312
 @total	frontend:E0219	26
 @total	frontend:E0226	20
-@total	ok	7837
-@total	ok:runtime-error	2
+@total	ok	7853
+@total	ok:runtime-error	16
 int.literal|identity|widen	ok
 int.literal|identity|float	ok
 int.literal|identity|direct	ok
@@ -726,8 +726,8 @@ int.series.bar_index|ta.change(v)|float	ok
 int.series.bar_index|ta.change(v)|direct	ok
 int.series.bar_index|ta.highest(v,3)|float	ok
 int.series.bar_index|ta.highest(v,3)|direct	ok
-int.series.bar_index|ta.sma(close,v)|float	UnsupportedOpcode
-int.series.bar_index|ta.sma(close,v)|direct	UnsupportedOpcode
+int.series.bar_index|ta.sma(close,v)|float	ok:runtime-error
+int.series.bar_index|ta.sma(close,v)|direct	ok:runtime-error
 int.series.bar_index|ta.ema(close,v)|float	frontend:E0219
 int.series.bar_index|ta.ema(close,v)|direct	frontend:E0219
 int.series.bar_index|close[v]|float	ok
@@ -1311,8 +1311,8 @@ int.var.later|ta.change(v)|float	ok
 int.var.later|ta.change(v)|direct	ok
 int.var.later|ta.highest(v,3)|float	ok
 int.var.later|ta.highest(v,3)|direct	ok
-int.var.later|ta.sma(close,v)|float	UnsupportedOpcode
-int.var.later|ta.sma(close,v)|direct	UnsupportedOpcode
+int.var.later|ta.sma(close,v)|float	ok:runtime-error
+int.var.later|ta.sma(close,v)|direct	ok:runtime-error
 int.var.later|ta.ema(close,v)|float	frontend:E0219
 int.var.later|ta.ema(close,v)|direct	frontend:E0219
 int.var.later|close[v]|float	ok
@@ -1506,8 +1506,8 @@ int.field|ta.change(v)|float	ok
 int.field|ta.change(v)|direct	ok
 int.field|ta.highest(v,3)|float	ok
 int.field|ta.highest(v,3)|direct	ok
-int.field|ta.sma(close,v)|float	UnsupportedOpcode
-int.field|ta.sma(close,v)|direct	UnsupportedOpcode
+int.field|ta.sma(close,v)|float	ok
+int.field|ta.sma(close,v)|direct	ok
 int.field|ta.ema(close,v)|float	frontend:E0219
 int.field|ta.ema(close,v)|direct	frontend:E0219
 int.field|close[v]|float	ok
@@ -1701,8 +1701,8 @@ int.field.var|ta.change(v)|float	ok
 int.field.var|ta.change(v)|direct	ok
 int.field.var|ta.highest(v,3)|float	ok
 int.field.var|ta.highest(v,3)|direct	ok
-int.field.var|ta.sma(close,v)|float	UnsupportedOpcode
-int.field.var|ta.sma(close,v)|direct	UnsupportedOpcode
+int.field.var|ta.sma(close,v)|float	ok
+int.field.var|ta.sma(close,v)|direct	ok
 int.field.var|ta.ema(close,v)|float	frontend:E0219
 int.field.var|ta.ema(close,v)|direct	frontend:E0219
 int.field.var|close[v]|float	ok
@@ -1896,8 +1896,8 @@ int.field.bounded|ta.change(v)|float	ok
 int.field.bounded|ta.change(v)|direct	ok
 int.field.bounded|ta.highest(v,3)|float	ok
 int.field.bounded|ta.highest(v,3)|direct	ok
-int.field.bounded|ta.sma(close,v)|float	UnsupportedOpcode
-int.field.bounded|ta.sma(close,v)|direct	UnsupportedOpcode
+int.field.bounded|ta.sma(close,v)|float	ok
+int.field.bounded|ta.sma(close,v)|direct	ok
 int.field.bounded|ta.ema(close,v)|float	frontend:E0219
 int.field.bounded|ta.ema(close,v)|direct	frontend:E0219
 int.field.bounded|close[v]|float	ok
@@ -2091,8 +2091,8 @@ int.array|ta.change(v)|float	ok
 int.array|ta.change(v)|direct	ok
 int.array|ta.highest(v,3)|float	ok
 int.array|ta.highest(v,3)|direct	ok
-int.array|ta.sma(close,v)|float	UnsupportedOpcode
-int.array|ta.sma(close,v)|direct	UnsupportedOpcode
+int.array|ta.sma(close,v)|float	ok
+int.array|ta.sma(close,v)|direct	ok
 int.array|ta.ema(close,v)|float	frontend:E0219
 int.array|ta.ema(close,v)|direct	frontend:E0219
 int.array|close[v]|float	ok
@@ -2286,8 +2286,8 @@ int.function|ta.change(v)|float	ok
 int.function|ta.change(v)|direct	ok
 int.function|ta.highest(v,3)|float	ok
 int.function|ta.highest(v,3)|direct	ok
-int.function|ta.sma(close,v)|float	UnsupportedOpcode
-int.function|ta.sma(close,v)|direct	UnsupportedOpcode
+int.function|ta.sma(close,v)|float	ok
+int.function|ta.sma(close,v)|direct	ok
 int.function|ta.ema(close,v)|float	ok
 int.function|ta.ema(close,v)|direct	ok
 int.function|close[v]|float	ok
@@ -2481,8 +2481,8 @@ int.tuple|ta.change(v)|float	ok
 int.tuple|ta.change(v)|direct	ok
 int.tuple|ta.highest(v,3)|float	ok
 int.tuple|ta.highest(v,3)|direct	ok
-int.tuple|ta.sma(close,v)|float	UnsupportedOpcode
-int.tuple|ta.sma(close,v)|direct	UnsupportedOpcode
+int.tuple|ta.sma(close,v)|float	ok:runtime-error
+int.tuple|ta.sma(close,v)|direct	ok:runtime-error
 int.tuple|ta.ema(close,v)|float	frontend:E0219
 int.tuple|ta.ema(close,v)|direct	frontend:E0219
 int.tuple|close[v]|float	ok
@@ -2676,8 +2676,8 @@ int.history|ta.change(v)|float	ok
 int.history|ta.change(v)|direct	ok
 int.history|ta.highest(v,3)|float	ok
 int.history|ta.highest(v,3)|direct	ok
-int.history|ta.sma(close,v)|float	UnsupportedOpcode
-int.history|ta.sma(close,v)|direct	UnsupportedOpcode
+int.history|ta.sma(close,v)|float	ok:runtime-error
+int.history|ta.sma(close,v)|direct	ok:runtime-error
 int.history|ta.ema(close,v)|float	frontend:E0219
 int.history|ta.ema(close,v)|direct	frontend:E0219
 int.history|close[v]|float	ok
@@ -2871,8 +2871,8 @@ int.ternary|ta.change(v)|float	ok
 int.ternary|ta.change(v)|direct	ok
 int.ternary|ta.highest(v,3)|float	ok
 int.ternary|ta.highest(v,3)|direct	ok
-int.ternary|ta.sma(close,v)|float	UnsupportedOpcode
-int.ternary|ta.sma(close,v)|direct	UnsupportedOpcode
+int.ternary|ta.sma(close,v)|float	ok
+int.ternary|ta.sma(close,v)|direct	ok
 int.ternary|ta.ema(close,v)|float	frontend:E0219
 int.ternary|ta.ema(close,v)|direct	frontend:E0219
 int.ternary|close[v]|float	ok
@@ -3066,8 +3066,8 @@ int.loop|ta.change(v)|float	ok
 int.loop|ta.change(v)|direct	ok
 int.loop|ta.highest(v,3)|float	ok
 int.loop|ta.highest(v,3)|direct	ok
-int.loop|ta.sma(close,v)|float	UnsupportedOpcode
-int.loop|ta.sma(close,v)|direct	UnsupportedOpcode
+int.loop|ta.sma(close,v)|float	ok
+int.loop|ta.sma(close,v)|direct	ok
 int.loop|ta.ema(close,v)|float	frontend:E0219
 int.loop|ta.ema(close,v)|direct	frontend:E0219
 int.loop|close[v]|float	ok
@@ -3261,8 +3261,8 @@ int.switch|ta.change(v)|float	ok
 int.switch|ta.change(v)|direct	ok
 int.switch|ta.highest(v,3)|float	ok
 int.switch|ta.highest(v,3)|direct	ok
-int.switch|ta.sma(close,v)|float	UnsupportedOpcode
-int.switch|ta.sma(close,v)|direct	UnsupportedOpcode
+int.switch|ta.sma(close,v)|float	ok
+int.switch|ta.sma(close,v)|direct	ok
 int.switch|ta.ema(close,v)|float	frontend:E0219
 int.switch|ta.ema(close,v)|direct	frontend:E0219
 int.switch|close[v]|float	ok
@@ -3456,8 +3456,8 @@ int.na|ta.change(v)|float	ok
 int.na|ta.change(v)|direct	ok
 int.na|ta.highest(v,3)|float	ok
 int.na|ta.highest(v,3)|direct	ok
-int.na|ta.sma(close,v)|float	UnsupportedOpcode
-int.na|ta.sma(close,v)|direct	UnsupportedOpcode
+int.na|ta.sma(close,v)|float	ok:runtime-error
+int.na|ta.sma(close,v)|direct	ok:runtime-error
 int.na|ta.ema(close,v)|float	ok:runtime-error
 int.na|ta.ema(close,v)|direct	ok:runtime-error
 int.na|close[v]|float	ok
@@ -3651,8 +3651,8 @@ int.quotient|ta.change(v)|float	ok
 int.quotient|ta.change(v)|direct	ok
 int.quotient|ta.highest(v,3)|float	ok
 int.quotient|ta.highest(v,3)|direct	ok
-int.quotient|ta.sma(close,v)|float	UnsupportedOpcode
-int.quotient|ta.sma(close,v)|direct	UnsupportedOpcode
+int.quotient|ta.sma(close,v)|float	ok:runtime-error
+int.quotient|ta.sma(close,v)|direct	ok:runtime-error
 int.quotient|ta.ema(close,v)|float	frontend:E0219
 int.quotient|ta.ema(close,v)|direct	frontend:E0219
 int.quotient|close[v]|float	ok
@@ -3846,8 +3846,8 @@ int.quotient.var|ta.change(v)|float	ok
 int.quotient.var|ta.change(v)|direct	ok
 int.quotient.var|ta.highest(v,3)|float	ok
 int.quotient.var|ta.highest(v,3)|direct	ok
-int.quotient.var|ta.sma(close,v)|float	UnsupportedOpcode
-int.quotient.var|ta.sma(close,v)|direct	UnsupportedOpcode
+int.quotient.var|ta.sma(close,v)|float	ok:runtime-error
+int.quotient.var|ta.sma(close,v)|direct	ok:runtime-error
 int.quotient.var|ta.ema(close,v)|float	frontend:E0219
 int.quotient.var|ta.ema(close,v)|direct	frontend:E0219
 int.quotient.var|close[v]|float	ok

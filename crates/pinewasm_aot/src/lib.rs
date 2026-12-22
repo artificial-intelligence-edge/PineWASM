@@ -389,7 +389,9 @@ pub struct Layout {
     /// history offset + 1, every mean or dynamic extremum window, and
     /// `max_bars_back + 1`), published as the header's `ring_mask + 1`.
     /// Each slot's own ring is
-    /// planned separately and is often smaller (`emit::SlotLayout`).
+    /// planned separately and is often smaller (`emit::SlotLayout`). The
+    /// observation ring of a run-time `ta.sma` or `ta.wma` is not a slot
+    /// ring: it follows them in the slot area and does not raise this value.
     pub ring: u32,
     pub slot_count: u32,
     pub plot_count: u32,
