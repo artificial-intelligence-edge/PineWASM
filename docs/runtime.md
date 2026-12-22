@@ -194,7 +194,10 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   Standalone WebAssembly reports an executed length failure as status 12,
   `Indicator failure: TA input length out of range`. A signal-only strategy
   slice can remove a call whose result does not contribute to its signals.
-  An eliminated call produces no call-time length error in that slice.
+  An eliminated call produces no call-time length error in that slice. A
+  `request.security` that shares the length still checks it when the request
+  runs, and stops with status 14,
+  `Indicator failure: request.security length is out of range`.
 
   A `ta.ema` length computed from inputs (`n + 1`, `n * 2`, an alias of one)
   is not an input-backed parameter. It is a run-time length

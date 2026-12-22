@@ -2648,8 +2648,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                         binding.target == pinewasm_hir::TaInputTarget::Change { slot: *slot }
                     })
                 {
-                    // The dispatch unit is already charged, or this read is
-                    // free: a slice keeps it only to hold its binding.
+                    // The budget code before this instruction has already
+                    // charged its dispatch unit.
                     let target = binding.target;
                     self.emit_ta_call_input_check(pc as u32, false, |bound| bound == target);
                     let scratch = self.formula_scratch();

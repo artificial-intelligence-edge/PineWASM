@@ -142,7 +142,9 @@ name resolution, type checking, and qualifier checking, and produces a
   syntactic call site allocates its own hidden `%hN` slot (the same
   synthetic-symbol machinery as materialized history), its `source` is
   coerced to float, and its `length` carries the validated default integer
-  (1..=100000, `E0219` otherwise; `ta.change` defaults to 1). An input-backed
+  (1..=100000; `ta.change` defaults to 1). A default outside that range is
+  `E0219`, except where the call checks it: `length` is then 1 and the binding
+  has `validate_on_call` (see `ta_input_bindings` below). An input-backed
   length additionally records a `ta_input_bindings` entry, and a length
   calculated from int inputs also records a `ta_input_formulas` entry. In MIR,
   `ta.change` lowers to `StoreUserSeriesCurrent` + two `ReadUserSeries`

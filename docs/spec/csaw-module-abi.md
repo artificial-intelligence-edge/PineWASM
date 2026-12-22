@@ -733,8 +733,8 @@ a compatible host may map it through the embedded program's source map.
 
 A chart-tier module returns 6 when an executed TA call cannot represent its
 selected length as a legal native window. This applies to dynamic
-`ta.highest` and `ta.lowest` and to directly input-bound `ta.ema`,
-`ta.rma`, `ta.wma`, and `ta.hma` lengths checked at the call. The usual
+`ta.highest` and `ta.lowest` and to input-backed int parameters checked at
+the call (`validate_on_call`, [the IR reference](../ir.md)). The usual
 interpreter replay reproduces the error on its bar and the preceding effects.
 
 Status 8 is a module-integrity failure: a correctly emitted module's linked
@@ -754,8 +754,8 @@ eagerly validated input-backed TA parameter is outside its legal range.
 
 A standalone WebAssembly artifact can also return 12 at an executed
 instruction. It records the failing bar and instruction offset for an
-invalid dynamic `ta.highest` or `ta.lowest` length, a directly input-bound
-moving average length checked at the call, or a run-time-length `ta.ema`
+invalid dynamic `ta.highest` or `ta.lowest` length, an input-backed int
+parameter checked at the call, or a run-time-length `ta.ema`
 whose length is invalid or changes during the run. In either phase,
 standalone WebAssembly reports "Indicator failure: TA input length out of
 range", corresponding to the interpreter's `RuntimeErrorKind::InvalidTaLength`.
@@ -772,7 +772,7 @@ WebAssembly glue reports a fixed message.
   interpreter's ceiling) stops the run when it first executes: "Indicator
   failure: this request.security timeframe is not available in standalone
   WebAssembly".
-- 14: a compound request's input-bound `ta.*` length is out of range when the
+- 14: a compound request's input-backed `ta.*` length is out of range when the
   request first executes: "Indicator failure: request.security length is out
   of range".
 - 15: the artifact carries a kept `int / int` quotient, and the integers that

@@ -1219,8 +1219,14 @@ input table; overflow, a zero divisor, `i64::MIN % -1` or a length outside
 serves every function above, the engine functions included. A calculated length
 with a formula table row, on the chart or in a request, is also evaluated once
 in the run prelude with the same checked arithmetic, and status 12 rejects an
-invalid selection before any bar runs, so status 14 is reached by a requested
-`ta.ema` length, whose formula is only inline. An `input.source` inside the
+invalid selection before any bar runs. Two invalid selections pass the prelude.
+A requested `ta.ema` length has its formula only inline, and reaches status 14.
+A binding with `validate_on_call`, direct or calculated, is checked where its
+call runs: a reached chart call stops with status 12. A request can share that
+call's binding, and a signal slice can remove the chart call when only the
+request uses its value; the request then stops with status 14. The slice never
+removes a `ta.sma` or `ta.change` call that follows inputs, so those stop with
+status 12. An `input.source` inside the
 expression reads its declared default, as everywhere in standalone
 WebAssembly. A destructured
 `request.security(sym, tf, ta.macd(source, fast, slow, signal))` with constant

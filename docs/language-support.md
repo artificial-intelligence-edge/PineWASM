@@ -2216,6 +2216,21 @@ Shared rules:
   after the preceding effects. A literal or constant out of range is still
   `E0219`, also behind a guard.
 
+  The call can check a calculated length only if the program carries the
+  calculation. Otherwise the length is still checked at the inputs' defaults,
+  and an illegal default is `E0219`, also behind a guard:
+
+  - in every function, a calculation that reads a `series int` helper
+    parameter (`f(series int l) => ta.sma(close, l)`, called as `f(n * 2)`).
+    `f(n)`, which passes the input itself, is checked at the call;
+  - in every function except `ta.ema`, a calculation of more than 32
+    operations or with a constant above 2^53 - 1;
+  - in a function without a run-time length, such as `ta.rsi`, and in
+    `ta.wma`, a calculation that divides, rounds, casts or uses `math.abs`
+    or `math.sqrt` (`n / 2`);
+  - in those functions and `ta.ema`, an input held in a variable declared
+    `series int` (`series int l = n`).
+
   Every other parameter is checked before the first bar. So with
   `len = input.int(20, minval=1)`, a selection above 100000 rejects a run of
   `len <= 100 ? ta.sma(close, len) : close` although no bar makes the call.
@@ -2389,9 +2404,12 @@ in it, such a value is `E0219`.
 with no compile-time value (a call, an `input.*` call written inside the
 expression, a ternary, a `series` or reassigned value, a tuple element) is
 read on each execution instead of reporting `E0219`. The fold runs first,
-so a length it folds never takes that run-time form, and a calculation it
-folds to `na` or out of range is still `E0219`. A length that uses `nz` can
-take the run-time form as well, by the `ta.*` length rules.
+so a length it folds never takes that run-time form. A calculation it folds
+to `na` is `E0219`. One it folds out of range is `E0219` too, unless the
+program carries the calculation and the call checks it: see "Lengths checked
+when the call runs" in
+[The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). A length
+that uses `nz` can take the run-time form as well, by the `ta.*` length rules.
 
 Tests: [`ta_calculated_fixed_arguments.rs`](../crates/pinewasm_compiler/tests/ta_calculated_fixed_arguments.rs),
 [`calculated_fixed_arguments`](../crates/pinewasm_semantics/src/tests.rs),
@@ -3002,7 +3020,7 @@ assignment.
 | E0216 | error | Function name used as a value without calling it |
 | E0217 | error | `:=` target is not assignable: undeclared variable (declare it first with `=`), built-in series, function name, the counter of an enclosing `for` loop ("cannot reassign the loop counter"), or, inside a function, a global or caller variable or one of the function's own parameters |
 | E0218 | error | `:=` type mismatch: the value's type does not equal the variable's type (and is not the permitted int → float widening) |
-| E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); and [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; an int length also accepts `nz` together with `+ - * %`, signs, `math.min` and `math.max`. Their reassigned/series values, expressions outside that fold (user, library, method and `input.*` calls, ternaries, series, reassigned values), float-typed lengths, values the program computes as `na`, and out-of-range values are rejected. Documented runtime-length forms such as `ta.sma` and `ta.wma` instead validate the current integer length at runtime; `ta.wma` takes that form only for an int length with no compile-time value or with `nz`, so any other calculated fixed length that folds to `na` or out of range is still `E0219`. Other structurally fixed parameters retain their callee-specific literal/range rules, including offsets, pivot widths, ALMA parameters, multipliers, percentages, SAR parameters, and boolean flags; each of them also accepts a calculated fixed value. |
+| E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); and [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; an int length also accepts `nz` together with `+ - * %`, signs, `math.min` and `math.max`. Their reassigned/series values, expressions outside that fold (user, library, method and `input.*` calls, ternaries, series, reassigned values), float-typed lengths, values the program computes as `na`, and out-of-range values are rejected. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead, if it is an input itself or a calculation the program carries: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma` and `ta.wma` instead validate the current integer length at runtime; `ta.wma` takes that form only for an int length with no compile-time value or with `nz`, so any other calculated fixed length that folds to `na`, or out of range without a carried calculation, is still `E0219`. Other structurally fixed parameters retain their callee-specific literal/range rules, including offsets, pivot widths, ALMA parameters, multipliers, percentages, SAR parameters, and boolean flags; each of them also accepts a calculated fixed value. |
 | E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body, or among the statements that a `while` condition must run for every check (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
