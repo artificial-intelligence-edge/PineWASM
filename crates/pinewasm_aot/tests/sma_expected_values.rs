@@ -100,6 +100,20 @@ fn first_party_native_sma_retains_values_across_long_missing_runs() {
     );
 }
 
+/// The call runs on even bars only; each window holds the two newest sources
+/// it saw, not the skipped bars between them.
+#[test]
+fn native_sma_in_a_branch_reaches_back_past_skipped_bars() {
+    for length in ["2", "bar_index < 0 ? 3 : 2"] {
+        assert_native(
+            &format!(
+                "float x=10.0*(bar_index+1)\nfloat m=na\nif bar_index%2==0\n    m:=ta.sma(x,{length})\nplot(m)"
+            ),
+            &[None, None, Some(20.0), None, Some(40.0), None, Some(60.0)],
+        );
+    }
+}
+
 #[test]
 fn native_shared_slot_sma_matches_the_loop_lifecycle() {
     for final_output in [false, true] {
@@ -211,14 +225,17 @@ fn native_shared_slot_runtime_averages_replace_the_current_observation() {
     };
     assert_native_shared_slot(&body("sma"), &sma(12), true);
     // (10b - 8 + 2 (10b + 2)) / 3
-    let wma: Vec<_> = std::iter::once(None)
-        .chain((1..12).map(|bar| Some((30.0 * f64::from(bar) - 4.0) / 3.0)))
-        .collect();
-    assert_native_shared_slot(&body("wma"), &wma, true);
+    let wma = |bars: usize| -> Vec<Option<f64>> {
+        std::iter::once(None)
+            .chain((1..bars).map(|bar| Some((30.0 * bar as f64 - 4.0) / 3.0)))
+            .collect()
+    };
+    assert_native_shared_slot(&body("wma"), &wma(12), true);
     // More observations than the ring has cells, so each bar's first
     // evaluation overwrites an old cell and the next ones put it back.
     let bars = pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two() as usize + 9;
     assert_native_shared_slot(&body("sma"), &sma(bars), true);
+    assert_native_shared_slot(&body("wma"), &wma(bars), true);
 }
 
 #[test]
