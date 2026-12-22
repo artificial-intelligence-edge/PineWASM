@@ -19,6 +19,26 @@ pub(crate) enum TaParamInput {
     DirectOnCall(u32, bool),
     /// An integer formula over inputs.
     Formula(Vec<pinewasm_hir::TaFormulaOp>),
+    /// A formula whose value is checked when its chart call runs.
+    FormulaOnCall(Vec<pinewasm_hir::TaFormulaOp>),
+}
+
+impl TaParamInput {
+    fn direct(input: u32, negated: bool, on_call: bool) -> Self {
+        if on_call {
+            Self::DirectOnCall(input, negated)
+        } else {
+            Self::Direct(input, negated)
+        }
+    }
+
+    fn formula(ops: Vec<pinewasm_hir::TaFormulaOp>, on_call: bool) -> Self {
+        if on_call {
+            Self::FormulaOnCall(ops)
+        } else {
+            Self::Formula(ops)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -297,6 +317,56 @@ impl<'r> Analyzer<'r> {
         stack.pop()?
     }
 
+    /// Whether an int parameter that follows inputs through `ops` is checked
+    /// when its call runs, and not before the first bar. `value` is what the
+    /// input defaults give. An illegal one says nothing about a call that a
+    /// guard skips, and a selection may turn off a call that can be skipped by
+    /// a value below `min`. The guard itself is not examined: it may read
+    /// another input, or stand outside the function that holds the call. A
+    /// selection above `max` is still rejected before the run where the
+    /// inputs exclude every value below `min`. A length written inside a
+    /// request has no chart call to check it.
+    fn call_checked(
+        &self,
+        ops: &[pinewasm_hir::TaFormulaOp],
+        value: Option<i64>,
+        (min, max): (i64, i64),
+    ) -> bool {
+        !self.in_request_expression
+            && (value.is_none_or(|value| !(min..=max).contains(&value))
+                || (self.call_may_be_skipped()
+                    && self
+                        .formula_lower_bound(ops)
+                        .is_none_or(|lowest| lowest < min)))
+    }
+
+    /// [`Self::call_checked`] for one input, optionally negated.
+    fn direct_call_checked(
+        &self,
+        input: u32,
+        negated: bool,
+        value: Option<i64>,
+        bounds: (i64, i64),
+    ) -> bool {
+        use pinewasm_hir::TaFormulaOp;
+        let ops = [TaFormulaOp::Input(input), TaFormulaOp::Neg];
+        self.call_checked(&ops[..=usize::from(negated)], value, bounds)
+    }
+
+    /// The formula of a length that the input defaults put outside its range,
+    /// when its chart call can check it. The call's state then starts with the
+    /// smallest legal value, which no executed call uses.
+    fn out_of_range_formula(
+        &self,
+        length: &ast::Expr,
+        value: i64,
+    ) -> Option<Vec<pinewasm_hir::TaFormulaOp>> {
+        if self.in_request_expression {
+            return None;
+        }
+        self.default_derived_formula(length, value)
+    }
+
     /// `W0010`: a compile-time argument is calculated from an input, so the
     /// call keeps the value the input defaults give. One warning for each
     /// argument and value: every call of an inlined helper analyzes its body
@@ -359,7 +429,7 @@ impl<'r> Analyzer<'r> {
             TaParamInput::Direct(input, negated) | TaParamInput::DirectOnCall(input, negated) => {
                 (*input, *negated)
             }
-            TaParamInput::Formula(ops) => (
+            TaParamInput::Formula(ops) | TaParamInput::FormulaOnCall(ops) => (
                 pinewasm_hir::ta_formula_first_input(ops)
                     .expect("a TA formula reads at least one input"),
                 false,
@@ -368,10 +438,13 @@ impl<'r> Analyzer<'r> {
         self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
             input,
             negated,
-            validate_on_call: matches!(param_input, TaParamInput::DirectOnCall(..)),
+            validate_on_call: matches!(
+                param_input,
+                TaParamInput::DirectOnCall(..) | TaParamInput::FormulaOnCall(..)
+            ),
             target,
         });
-        if let TaParamInput::Formula(ops) = param_input {
+        if let TaParamInput::Formula(ops) | TaParamInput::FormulaOnCall(ops) = param_input {
             self.ta_input_formulas
                 .push(pinewasm_hir::TaInputFormula { target, ops });
         }
@@ -519,12 +592,7 @@ impl<'r> Analyzer<'r> {
 
         let slot = self.allocate_synthetic_slot(Type::Float, span);
         if let TaLengthArg::Fixed(_, param_input) = &length {
-            let param_input = param_input.clone().or_else(|| {
-                args.get(1)
-                    .and_then(|arg| self.ast_ta_input(arg))
-                    .map(|(input, negated)| TaParamInput::Direct(input, negated))
-            });
-            if let Some(param_input) = param_input {
+            if let Some(param_input) = param_input.clone() {
                 let target = match ta {
                     TaFunc::Sma => pinewasm_hir::TaInputTarget::Sma { slot: slot.0 },
                     TaFunc::Change => pinewasm_hir::TaInputTarget::Change { slot: slot.0 },
@@ -658,6 +726,34 @@ impl<'r> Analyzer<'r> {
                     && (self.temporal_dependencies(&hir)
                         || self.keeps_runtime_length(arg, (min, max)));
                 if let Some(value) = known.filter(|_| !runtime) {
+                    let direct = self.ast_ta_input(arg);
+                    // A value calculated from inputs follows them through a
+                    // formula; without one it keeps the value the defaults
+                    // give.
+                    let calculated =
+                        direct.is_none() && matches!(self.ast_known_int(other), Some((_, true)));
+                    let simple = hir.qualifier <= Qualifier::Simple;
+                    if !(min..=max).contains(&value) {
+                        let input = match direct {
+                            Some((input, negated))
+                                if self.direct_call_checked(
+                                    input,
+                                    negated,
+                                    Some(value),
+                                    (min, max),
+                                ) =>
+                            {
+                                Some(TaParamInput::DirectOnCall(input, negated))
+                            }
+                            None if calculated && simple => self
+                                .out_of_range_formula(arg, value)
+                                .map(TaParamInput::FormulaOnCall),
+                            _ => None,
+                        };
+                        if input.is_some() {
+                            return Some(TaLengthArg::Fixed(min as u32, input));
+                        }
+                    }
                     return if value < min {
                         e0219(
                             self,
@@ -671,19 +767,23 @@ impl<'r> Analyzer<'r> {
                             "length is too large",
                         )
                     } else {
-                        if self.ast_ta_input(arg).is_none()
-                            && matches!(self.ast_known_int(other), Some((_, true)))
-                        {
-                            // A value calculated from inputs follows them
-                            // through a formula; without one it keeps the
-                            // value the defaults give.
-                            let formula = (hir.qualifier <= Qualifier::Simple)
+                        if let Some((input, negated)) = direct {
+                            let on_call =
+                                self.direct_call_checked(input, negated, Some(value), (min, max));
+                            return Some(TaLengthArg::Fixed(
+                                value as u32,
+                                Some(TaParamInput::direct(input, negated, on_call)),
+                            ));
+                        }
+                        if calculated {
+                            let formula = simple
                                 .then(|| self.default_derived_formula(arg, value))
                                 .flatten();
                             if let Some(ops) = formula {
+                                let on_call = self.call_checked(&ops, Some(value), (min, max));
                                 return Some(TaLengthArg::Fixed(
                                     value as u32,
-                                    Some(TaParamInput::Formula(ops)),
+                                    Some(TaParamInput::formula(ops, on_call)),
                                 ));
                             }
                             self.warn_fixed_at_input_default(
@@ -699,11 +799,21 @@ impl<'r> Analyzer<'r> {
                 // The normal analysis above already surfaced argument errors.
                 if let Some(input) = self.selected_ta_int_input(&hir) {
                     if let InputValue::Int(default) = self.inputs[input as usize].defval {
-                        let Some(value) = (if negated {
+                        let value = if negated {
                             default.checked_neg()
                         } else {
                             Some(default)
-                        }) else {
+                        };
+                        if self.direct_call_checked(input, negated, value, (min, max)) {
+                            let length = value
+                                .filter(|value| (min..=max).contains(value))
+                                .unwrap_or(min);
+                            return Some(TaLengthArg::Fixed(
+                                length as u32,
+                                Some(TaParamInput::DirectOnCall(input, negated)),
+                            ));
+                        }
+                        let Some(value) = value else {
                             return e0219(
                                 self,
                                 format!("must be at least {min}"),
@@ -794,15 +904,17 @@ impl<'r> Analyzer<'r> {
         if length_qualifier == Some(Qualifier::Simple) && ta == TaFunc::Ema && args.len() == 2 {
             let length = &args[1];
             // Direct inputs bind to the engine. Calculated lengths depending
-            // on input defaults use the simple-int EMA path when eligible.
-            // Keep fixed analysis for series reads and out-of-range calculated
+            // on input defaults use the simple-int EMA path when eligible; it
+            // checks the length when the call runs. Keep fixed analysis for
+            // series reads and, inside a request, for out-of-range calculated
             // defaults so it can issue the corresponding diagnostic.
             let fixed = match self.ast_known_int(length) {
                 Some((value, uses_input_default)) => {
                     self.ast_reads_series_name(length)
                         || (!self.keeps_runtime_length(length, TA_LENGTH_RANGE)
                             && (!uses_input_default
-                                || !(TA_LENGTH_RANGE.0..=TA_LENGTH_RANGE.1).contains(&value)))
+                                || (self.in_request_expression
+                                    && !(TA_LENGTH_RANGE.0..=TA_LENGTH_RANGE.1).contains(&value))))
                 }
                 None => false,
             };
@@ -2312,22 +2424,29 @@ impl<'r> Analyzer<'r> {
                 };
                 // A helper can declare a series parameter while forwarding a
                 // direct input. The binding already proves its origin.
-                if let Some((input, negated)) =
-                    binding.filter(|_| mode.validate_direct_input_on_call && hir.ty == Type::Int)
-                {
+                if let Some((input, negated)) = binding.filter(|_| hir.ty == Type::Int) {
                     let default = match self.inputs.get(input as usize).map(|decl| &decl.defval) {
-                        Some(InputValue::Int(default)) => apply_sign(*default, negated)
-                            .filter(|value| (min..=max).contains(value))
-                            .unwrap_or(min),
-                        _ => return IntArgument::Rejected,
+                        Some(InputValue::Int(default)) => apply_sign(*default, negated),
+                        _ => None,
                     };
-                    if allow_runtime {
-                        self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
+                    if mode.validate_direct_input_on_call
+                        || self.direct_call_checked(input, negated, default, (min, max))
+                    {
+                        if allow_runtime {
+                            self.defer_temporal_fixedness_at(
+                                &hir,
+                                func_name,
+                                param_name,
+                                arg.span(),
+                            );
+                        }
+                        return IntArgument::Fixed(
+                            default
+                                .filter(|value| (min..=max).contains(value))
+                                .unwrap_or(min),
+                            Some(TaParamInput::DirectOnCall(input, negated)),
+                        );
                     }
-                    return IntArgument::Fixed(
-                        default,
-                        Some(TaParamInput::DirectOnCall(input, negated)),
-                    );
                 }
                 // A length that the number fold below gives a value has no
                 // run-time route to keep: without `nz`, it was always fixed.
@@ -2393,6 +2512,18 @@ impl<'r> Analyzer<'r> {
                 (value, binding)
             }
         };
+        // The call checks a calculated length that the input defaults put out
+        // of range. A literal or constant never has a formula.
+        let out_of_range = value
+            .filter(|value| !(min..=max).contains(value))
+            .zip(formula_source.filter(|(_, simple)| *simple))
+            .and_then(|(value, (source, _))| self.out_of_range_formula(source, value));
+        if let Some(ops) = out_of_range {
+            if let Some(hir) = &deferred {
+                self.defer_temporal_fixedness_at(hir, func_name, param_name, arg.span());
+            }
+            return IntArgument::Fixed(min, Some(TaParamInput::FormulaOnCall(ops)));
+        }
         let error = match value {
             Some(v) if v < min => format!("must be at least {min}, found {v}"),
             Some(v) if v > max => format!("must be at most {max}, found {v}"),
@@ -2408,7 +2539,8 @@ impl<'r> Analyzer<'r> {
                         .filter(|(_, simple)| *simple)
                         .and_then(|(source, _)| self.default_derived_formula(source, v))
                     {
-                        return IntArgument::Fixed(v, Some(TaParamInput::Formula(ops)));
+                        let on_call = self.call_checked(&ops, Some(v), (min, max));
+                        return IntArgument::Fixed(v, Some(TaParamInput::formula(ops, on_call)));
                     }
                     self.warn_fixed_at_input_default(func_name, param_name, v, arg.span());
                 }

@@ -30,23 +30,15 @@ impl CsilProgram {
         }
     }
 
-    /// A legal initialization value for a direct chart input checked at the
-    /// call site. It cannot reach the engine when the selected input is invalid.
+    /// A legal initialization value for a chart int parameter checked at the
+    /// call site: the smallest one its target accepts. It cannot reach the
+    /// engine when the selected value is invalid. `None` for a parameter that
+    /// is checked before the run, and for a float or percent parameter.
     pub fn ta_call_input_placeholder(&self, binding: &TaInputBinding) -> Option<i64> {
-        let TaInputTarget::State { state, param: 0 } = binding.target else {
+        if !binding.validate_on_call {
             return None;
-        };
-        if binding.validate_on_call
-            && self
-                .ta_states
-                .get(state as usize)?
-                .func
-                .validates_chart_input_length_on_call()
-        {
-            self.ta_input_bounds(binding).map(|(min, _)| min)
-        } else {
-            None
         }
+        self.ta_input_bounds(binding).map(|(min, _)| min)
     }
 
     /// Resolve an override with the same wrong-kind fallback as `READ_INPUT`.

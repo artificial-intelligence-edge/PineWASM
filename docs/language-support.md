@@ -2173,16 +2173,16 @@ Shared rules:
   and standalone WebAssembly modules run that route natively; a chart-tier
   WebAssembly module uses the hosted VM. A direct integer input used as the
   length of a chart `ta.ema`, `ta.wma`, `ta.hma`, or `ta.rma` call is
-  checked when execution reaches the call. A zero-default
-  input can therefore disable a guarded moving average. Executing the call
-  with an invalid length raises `InvalidTaLength`. In
+  checked when execution reaches the call; for the other functions and int
+  parameters see "Lengths checked when the call runs" below. In
   every other function a length calculated from int inputs with `+`, `-`,
   `*`, `%`, a sign, parentheses, an alias or a helper or library parameter
   (`ta.sma(close, n + 1)`, `ta.rsi(close, n * 2)`,
   `ta.highest(high, n + 2)`, `math.sum(close, a + b)`) follows the selected
   inputs too. The program carries the calculation, and each run evaluates it
   with checked integer arithmetic. A selection that overflows, divides by
-  zero or puts the length out of range rejects the run. The same holds
+  zero or puts the length out of range rejects the run, or stops it at the
+  call where the length is checked there. The same holds
   inside `request.security()` on the chart's own symbol. A few places still
   keep the length that the inputs' defaults give, and each one warns
   `W0010`: a request for another symbol (its host series is chosen by a
@@ -2198,6 +2198,32 @@ Shared rules:
   input directly to keep such a length adjustable. `ta.change` retains its
   fixed-length restrictions and defaults to length 1. Wrong argument counts
   are `E0204`, and non-numeric sources are `E0205`. See compatibility note 14.
+- **Lengths checked when the call runs.** An int parameter of a chart `ta.*`
+  call or `math.sum` that comes from inputs (a length, the `ta.linreg` offset,
+  each length of `ta.macd`) is checked when execution reaches the call, not
+  before, in two cases:
+
+  - the inputs' defaults put it out of range;
+  - the call can be skipped (it is in an `if` or `switch` branch, a `?:` arm,
+    or after `and` or `or`), and the inputs' `minval` or `options` do not show
+    that it stays at its minimum or more. The compiler does not look through
+    `-`, `*` or a sign.
+
+  An input of 0 can therefore turn off `len > 0 ? ta.sma(close, len) : close`,
+  also as the default, in a helper or in a library function, and
+  `on ? ta.sma(close, len) : na` accepts any `len` while `on` is false. A call
+  that is reached with an illegal value raises `InvalidTaLength` on that bar,
+  after the preceding effects. A literal or constant out of range is still
+  `E0219`, also behind a guard.
+
+  Every other parameter is checked before the first bar. So with
+  `len = input.int(20, minval=1)`, a selection above 100000 rejects a run of
+  `len <= 100 ? ta.sma(close, len) : close` although no bar makes the call.
+
+  A request reads a chart call at the length the defaults give. When the
+  defaults give an illegal one, `request.security(symbol, "1D", s)` with
+  `s = ta.sma(close, len)` is `E0244`, and a call written inside the request,
+  `request.security(symbol, "1D", ta.sma(close, len))`, is `E0219`.
 - **Lengths with `math.max`, `math.min` and `nz`.** An int length written
   with these calls (`math.max(n, 2)`, `math.min(n, 50)`, `nz(n)`), in the call
   itself or through a name or a helper parameter, follows the selected inputs
@@ -2219,8 +2245,9 @@ Shared rules:
 
   A length that is read when the call runs is also checked only then, so a
   selection of 0 can turn off `n > 0 ? ta.sma(close, nz(n)) : close`. A carried
-  length is checked before the first bar: with `math.max(n, 1)` in that script,
-  a selection above 100000 rejects the run even if no bar makes the call.
+  length follows the rule above: with `math.max(n, 1)` in that script,
+  a selection above 100000 rejects the run even if no bar makes the call, while
+  `n > 0 ? ta.rsi(close, math.min(n, 50)) : close` accepts a selection of 0.
   `ta.wma` always carries a length that uses `math.max` or `math.min` without
   `nz`.
 

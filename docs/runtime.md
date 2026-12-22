@@ -183,8 +183,11 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   allocation; existing artifact memory limits still apply. An eagerly
   rejected parameter returns status 12 before the first bar.
 
-  Direct chart EMA, RMA, WMA, and HMA input lengths compiled with CSIL
-  runtime ABI 4 are checked when the call executes. A native chart module
+  Integer parameters whose binding has `validate_on_call` (CSIL runtime
+  ABI 4; [the IR reference](ir.md) lists when the compiler sets it) are
+  checked when the call executes, whether the parameter is an input itself or
+  calculated from inputs. A selected divisor of zero or an overflow is one more
+  illegal value there. A native chart module
   that encounters an invalid length at such a call or at a dynamic
   highest/lowest call returns status 6 for interpreter replay. Replay
   reports the error on the failing bar with the preceding effects.

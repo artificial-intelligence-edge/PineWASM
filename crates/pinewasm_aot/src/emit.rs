@@ -3005,29 +3005,15 @@ fn emit_run(
 
     for binding in &program.ta_input_bindings {
         let rule = ta_input_rule(program, binding);
-        // A calculated parameter is evaluated here, once per run, with
-        // checked arithmetic; `t32c` records whether every step was valid.
-        // Body sites recompute it with wrapping operations, which agree
-        // because this check has already rejected every invalid selection.
-        let formula = program.ta_input_formula(binding.target);
-        match formula {
-            Some(ops) => emit_ta_formula_checked(
-                &mut f,
-                ops,
-                FormulaLocals {
-                    lhs: locals.ti1,
-                    rhs: locals.ti2,
-                    value: locals.ti3,
-                    one: locals.t32a,
-                    valid: locals.t32b,
-                    ok: locals.t32c,
-                },
-            ),
-            None => emit_ta_input_value(&mut f, program, binding, rule),
-        }
-        f.instruction(&I::LocalSet(locals.ti0));
+        // The value goes to `ti0` and the test for an illegal one to the
+        // stack. An int parameter, calculated or not, is evaluated here with
+        // checked arithmetic. Body sites recompute it with wrapping
+        // operations, which agree: an illegal selection stops here, or at the
+        // call before the site reads it.
         match rule {
             Some(pinewasm_hir::TaParamRule::FloatBits { positive }) => {
+                emit_ta_input_value(&mut f, program, binding, rule);
+                f.instruction(&I::LocalSet(locals.ti0));
                 // Reinterpret the host's exact bits. Ordered comparison with
                 // MAX rejects both infinities and NaNs.
                 f.instruction(&I::LocalGet(locals.ti0))
@@ -3045,6 +3031,8 @@ fn emit_run(
                 }
             }
             Some(pinewasm_hir::TaParamRule::Percent) => {
+                emit_ta_input_value(&mut f, program, binding, rule);
+                f.instruction(&I::LocalSet(locals.ti0));
                 f.instruction(&I::LocalGet(locals.ti0))
                     .instruction(&I::F64ReinterpretI64)
                     .instruction(&I::F64Const(0.0.into()))
@@ -3062,20 +3050,13 @@ fn emit_run(
                     .instruction(&I::I32Eqz)
                     .instruction(&I::I32Or);
             }
-            _ => {
-                let (min, max) = program.ta_input_bounds(binding).expect("validated binding");
-                emit_ta_integer_out_of_range(&mut f, locals.ti0, min, max);
-                if formula.is_some() {
-                    f.instruction(&I::LocalGet(locals.t32c))
-                        .instruction(&I::I32Eqz)
-                        .instruction(&I::I32Or);
-                }
-            }
+            _ => emit_ta_int_binding_checked(&mut f, program, binding, &locals),
         }
         f.instruction(&I::If(BlockType::Empty));
         if let Some(placeholder) = program.ta_call_input_placeholder(binding) {
-            // Initialize every engine state with a legal length. A guarded call
-            // may never run; if it does, the body checks the original selection.
+            // Initialize every engine state with a legal parameter. A guarded
+            // call may never run; if it does, the body checks the original
+            // selection before the call or its cost reads it.
             f.instruction(&I::I64Const(placeholder))
                 .instruction(&I::LocalSet(locals.ti0));
         } else {
@@ -4184,11 +4165,12 @@ pub(crate) struct FormulaScratch {
 
 /// Push a calculated TA parameter with wrapping operations, for body sites.
 /// Only `Max` and `Min` use `scratch`; deeper postfix operands stay on the
-/// operand stack. Valid only after the run prelude: it evaluated the same
-/// formula over the same run-constant input cells with checked arithmetic
-/// and rejected the run on any overflow, zero divisor or out-of-range
-/// result, so these operations compute the same exact value and
-/// `i64.rem_s` never sees a zero divisor.
+/// operand stack. Valid only where [`emit_ta_int_binding_checked`] accepted
+/// the same formula over the same run-constant input cells, in the run
+/// prelude or, for a parameter checked at its call, just before this site. It
+/// stops the run on any overflow, zero divisor or out-of-range result, so
+/// these operations compute the same exact value and `i64.rem_s` never sees a
+/// zero divisor.
 pub(crate) fn emit_ta_formula_wrapping(
     f: &mut Function,
     ops: &[pinewasm_hir::TaFormulaOp],
@@ -4239,6 +4221,41 @@ pub(crate) fn emit_ta_binding_value(
     match program.ta_input_formula(binding.target) {
         Some(ops) => emit_ta_formula_wrapping(f, ops, scratch),
         None => emit_ta_input_value(f, program, binding, ta_input_rule(program, binding)),
+    }
+}
+
+/// Leave a bound int parameter's selected value in `ti0` and push whether it
+/// is illegal: outside its bounds, or a formula that overflows or divides by
+/// zero. No step can trap. Uses every int scratch local.
+pub(crate) fn emit_ta_int_binding_checked(
+    f: &mut Function,
+    program: &CsilProgram,
+    binding: &pinewasm_hir::TaInputBinding,
+    locals: &Locals,
+) {
+    let formula = program.ta_input_formula(binding.target);
+    match formula {
+        Some(ops) => emit_ta_formula_checked(
+            f,
+            ops,
+            FormulaLocals {
+                lhs: locals.ti1,
+                rhs: locals.ti2,
+                value: locals.ti3,
+                one: locals.t32a,
+                valid: locals.t32b,
+                ok: locals.t32c,
+            },
+        ),
+        None => emit_ta_input_value(f, program, binding, None),
+    }
+    f.instruction(&I::LocalSet(locals.ti0));
+    let (min, max) = program.ta_input_bounds(binding).expect("validated binding");
+    emit_ta_integer_out_of_range(f, locals.ti0, min, max);
+    if formula.is_some() {
+        f.instruction(&I::LocalGet(locals.t32c))
+            .instruction(&I::I32Eqz)
+            .instruction(&I::I32Or);
     }
 }
 

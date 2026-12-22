@@ -714,7 +714,10 @@ impl TaFunc {
         self.engine_param_rule_set().rule_at(index)
     }
 
-    /// These chart TA functions accept a direct input as a runtime-checked window.
+    /// The chart functions that check a directly passed input length when the
+    /// call runs, whatever the input's default and constraints are. Every
+    /// other int parameter does so only where the default is illegal or a
+    /// selection may turn the call off, which the analyzer decides.
     pub fn validates_chart_input_length_on_call(self) -> bool {
         matches!(self, Self::Ema | Self::Rma | Self::Wma | Self::Hma)
     }

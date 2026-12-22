@@ -3556,7 +3556,17 @@ pub(crate) fn ta_formula_default(
 /// The value a binding's target must carry at the input defaults: the
 /// formula row's value for a calculated parameter, inside the target's
 /// bounds, and otherwise the bound input's default ([`ta_binding_default`]).
+/// A parameter checked at its call may have no legal default; its target then
+/// carries the [placeholder](CsilProgram::ta_call_input_placeholder).
 fn expected_binding_default(
+    program: &CsilProgram,
+    binding: &pinewasm_hir::TaInputBinding,
+) -> Option<i64> {
+    legal_binding_default(program, binding).or_else(|| program.ta_call_input_placeholder(binding))
+}
+
+/// The legal value the input defaults give a binding's target, if any.
+fn legal_binding_default(
     program: &CsilProgram,
     binding: &pinewasm_hir::TaInputBinding,
 ) -> Option<i64> {
@@ -3570,8 +3580,7 @@ fn expected_binding_default(
             let (min, max) = program.ta_input_bounds(binding)?;
             (min <= value && value <= max).then_some(value)
         }
-        None => ta_binding_default(&program.ta_states, &program.inputs, binding)
-            .or_else(|| program.ta_call_input_placeholder(binding)),
+        None => ta_binding_default(&program.ta_states, &program.inputs, binding),
     }
 }
 
@@ -3677,9 +3686,7 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
             .filter(|binding| binding.target == formula.target);
         let binding = bindings.next();
         if bindings.next().is_some()
-            || !binding.is_some_and(|binding| {
-                Some(binding.input) == first && !binding.negated && !binding.validate_on_call
-            })
+            || !binding.is_some_and(|binding| Some(binding.input) == first && !binding.negated)
         {
             bad(
                 errors,
@@ -3771,7 +3778,7 @@ fn invalid_call_binding(
             // A shared request may reuse the old eagerly valid default, but
             // must never read the chart engine's initialization placeholder.
             || (secondary.contains_key(&binding.target)
-                && program.resolve_ta_input(binding, None).is_none()))
+                && program.resolve_ta_binding(binding, |_| None).is_none()))
 }
 
 struct BindingContext<'a> {

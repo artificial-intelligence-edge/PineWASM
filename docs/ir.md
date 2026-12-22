@@ -704,12 +704,28 @@ An `CsilProgram` contains:
   between the declared input default and the target's default. The VM admits the selected state
   sizes before specializing an owned clone; AOT reads bindings from the input table, validates
   bounds, installs actual engine parameters, and meters actual window sizes.
-  Direct bindings require runtime ABI 1 by default. Compiling a chart EMA,
-  RMA, WMA, or HMA with a directly input-bound length sets
-  `validate_on_call: true` and requires ABI 4, even when the input default
-  is a legal length. An invalid selection uses a legal length for engine
-  initialization and raises `InvalidTaLength` only if the call executes.
-  Previously serialized packages without the flag retain eager validation.
+  Direct bindings require runtime ABI 1 by default. A binding with
+  `validate_on_call: true` requires ABI 4. The flag is valid on every integer
+  parameter of a chart call: `Sma`, `Change`, and any `State` parameter with an
+  integer rule, direct or with a formula row. Validation rejects it on a
+  decimal or percent parameter. The compiler sets it for:
+
+  - the length of a chart EMA, RMA, WMA or HMA that is an input itself, also
+    when the input default is legal;
+  - a parameter that the input defaults put outside its range;
+  - a parameter of a call that can be skipped, when the inputs' `minval` or
+    `options` do not show that it stays at its minimum or more. The compiler
+    does not look at what the guard reads, so `on ? ta.sma(close, len) : na`
+    is ABI 4 unless `len` has a sufficient `minval` or `options`.
+
+  A flagged target whose defaults are illegal carries the parameter's smallest
+  legal value (2 for `ta.hma`, 0 for the `ta.linreg` offset, the
+  `ta.valuewhen` occurrence and the pivot bars, otherwise 1). It only
+  initializes the engine; an expression for a request must not read it. An
+  invalid selection uses the same value and raises `InvalidTaLength` only if
+  the call executes. Previously serialized packages without the flag retain
+  eager validation. A reader of ABI 4 from before the flag was valid on every
+  integer parameter refuses a program that uses the new places.
 - `ta_input_formulas` — optional calculated integer TA parameters. Each
   entry carries a target, as above, and `ops`: a postfix formula of at most
   32 operations over int inputs (`Input(i)`, `Const(c)` with
@@ -723,8 +739,10 @@ An `CsilProgram` contains:
   inputs (a missing or wrong-kind value uses that input's default) with
   checked `i64` arithmetic, the same arithmetic the compiler used to fold it
   at the defaults; overflow, a zero divisor or a result outside the target's
-  bounds rejects the run with `InvalidTaLength`. Validation requires the
-  baked default to equal the formula at the declared defaults, and a `State`
+  bounds rejects the run with `InvalidTaLength`, or stops it at the call when
+  the binding has `validate_on_call`. Validation requires the baked default to
+  equal the formula at the declared defaults, or the smallest legal value where
+  a `validate_on_call` binding has no legal default, and a `State`
   target to have a `CALL_TA` or same-feed request user. A binding's `input`
   names only the first input a formula reads: a host that reports which
   inputs a program depends on must read the formula table too. Programs with

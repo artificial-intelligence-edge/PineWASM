@@ -360,6 +360,15 @@ integer input's length only when the call executes. A guard can skip a
 zero-length selection, including when a helper forwards the input
 ([`direct_chart_ta_inputs_fail_only_when_the_call_runs`](../crates/pinewasm_vm/src/ta_input_install.rs),
 [`a_series_parameter_forwarding_a_direct_input_preserves_the_length_guard`](../crates/pinewasm_compiler/tests/calculated_ta_lengths.rs)).
+Every other int parameter that follows inputs, direct or calculated, is checked
+at its call where the defaults are illegal or a selection may turn the call off
+([`every_guarded_length_skips_and_follows_in_a_block`](../crates/pinewasm_compiler/tests/call_checked_ta_lengths.rs),
+[`every_guarded_length_skips_and_follows_in_a_library`](../crates/pinewasm_compiler/tests/call_checked_ta_lengths.rs),
+[`a_reached_illegal_length_stops_at_the_call`](../crates/pinewasm_compiler/tests/call_checked_ta_lengths.rs),
+[`call_checked_lengths_stop_at_the_same_call_as_the_interpreter`](../crates/pinewasm_aot/tests/differential.rs),
+[`a_call_checked_length_stops_only_a_run_that_reaches_the_call`](../crates/pinewasm_aot/tests/standalone_wasm.rs)).
+A request never reads such a call without a legal default
+([`a_request_never_reads_a_placeholder_length`](../crates/pinewasm_compiler/tests/call_checked_ta_lengths.rs)).
 
 A window length written with `math.max`, `math.min` or `nz` over int inputs
 follows the selected input

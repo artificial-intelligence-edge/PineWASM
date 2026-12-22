@@ -5872,6 +5872,117 @@ fn request_ta_engine_calculated_lengths_follow_their_inputs() {
     }
 }
 
+/// A chart length checked at its call, in one module used for several runs:
+/// valid, invalid, valid. A skipped call never reports its length; a reached
+/// one stops the module as it stops the interpreter, and the next run starts
+/// clean.
+#[test]
+fn a_call_checked_length_stops_only_a_run_that_reaches_the_call() {
+    let bars = spaced_walk(90, 3_600_000, false);
+    for site in [
+        "x := ta.rsi(close, LEN)",
+        "x := ta.hma(close, LEN)",
+        "x := ta.linreg(close, 10, LEN)",
+        "x := ta.sma(close, LEN)",
+        "x := ta.change(close, LEN)",
+        "[line, signal, hist] = ta.macd(close, 3, LEN, 4)\n    x := line",
+    ] {
+        for (length, default, valid, invalid) in [
+            ("n", -1, 9, -1),
+            ("n", 20, 9, -1),
+            ("n * 2", -1, 5, -1),
+            ("60 % n - 1", 7, 7, 0),
+        ] {
+            for guard in ["n > 0", "bar_index >= 5"] {
+                let source = format!(
+                    "indicator(\"S\")\nn = input.int({default}, \"N\")\nfloat x = close\nif {guard}\n    {}\nplot(x)\n",
+                    site.replace("LEN", length)
+                );
+                let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+                audit_standalone_wasm(&wasm).expect("importless");
+                let mut module = StandaloneWasm::new(&wasm);
+                for n in [valid, invalid, valid, invalid] {
+                    let what = format!("n = {n}\n{source}");
+                    let input = wire(
+                        &format!("\"timeframe\":\"60\",{}", params(&[("n", n)])),
+                        &bars,
+                    );
+                    let expected = vm_plot(&source, 0, &bars, "60", &[(0, n)]);
+                    if n == invalid && guard != "n > 0" {
+                        assert_eq!(
+                            module.evaluate(&input).expect_err(&what),
+                            "Indicator failure: TA input length out of range",
+                            "{what}"
+                        );
+                        let errors = expected.expect_err(&what);
+                        assert_eq!(
+                            errors[0].kind,
+                            pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+                            "{what}"
+                        );
+                        assert_eq!(errors[0].bar_index, Some(5), "{what}");
+                        continue;
+                    }
+                    let got = module
+                        .evaluate_plot(&input, 0, bars.len())
+                        .unwrap_or_else(|error| panic!("{what}: {error}"));
+                    assert_same_values(&got, &expected.expect("interpreter"), &what);
+                }
+            }
+        }
+    }
+}
+
+/// A request that shares a guarded chart call reads its real length, never
+/// the legal one the skipped call only starts its state with.
+#[test]
+fn a_request_beside_a_call_checked_length_never_uses_the_placeholder() {
+    let bars = spaced_walk(120, 3_600_000, false);
+    for call in [
+        "ta.sma(close, LEN)",
+        "ta.rsi(close, LEN)",
+        "ta.wma(close, LEN)",
+    ] {
+        for length in ["n", "n * 2"] {
+            let source = format!(
+                "indicator(\"S\")\nn = input.int(4, \"N\")\non = input.bool(true, \"On\")\nfloat x = close\nif on\n    s = {}\n    x := request.security(syminfo.tickerid, \"240\", s)\nplot(x)\n",
+                call.replace("LEN", length)
+            );
+            let wasm = compile_standalone_wasm_indicator(&source).expect("compiles");
+            let mut module = StandaloneWasm::new(&wasm);
+            for n in [4, 0, 3] {
+                let what = format!("n = {n}\n{source}");
+                let input = wire(
+                    &format!("\"timeframe\":\"60\",{}", params(&[("n", n)])),
+                    &bars,
+                );
+                match vm_plot(&source, 0, &bars, "60", &[(0, n)]) {
+                    Ok(expected) => {
+                        assert_ne!(n, 0, "{what}");
+                        let got = module
+                            .evaluate_plot(&input, 0, bars.len())
+                            .unwrap_or_else(|error| panic!("{what}: {error}"));
+                        assert_same_values(&got, &expected, &what);
+                    }
+                    Err(errors) => {
+                        assert_eq!(n, 0, "{what}: {errors:?}");
+                        assert_eq!(
+                            errors[0].kind,
+                            pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+                            "{what}"
+                        );
+                        assert_eq!(
+                            module.evaluate(&input).expect_err(&what),
+                            "Indicator failure: TA input length out of range",
+                            "{what}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_calculated_request_length_out_of_range_stops_the_module_and_the_interpreter() {
     // `ta.hma` needs a length of at least 2 on both paths; the other engine

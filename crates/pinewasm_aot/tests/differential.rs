@@ -14598,6 +14598,83 @@ fn calculated_ta_lengths_match_native_wasm() {
     }
 }
 
+/// A length checked at its call: one site for each way the engine reads a
+/// parameter, as an engine state's first and second parameter, `ta.sma`'s
+/// window and `ta.change`'s history offset. While the call is skipped the
+/// native module equals the interpreter. A reached call stops both at the
+/// same bar and instruction, after the same plot values. A selected divisor
+/// of 0 is one more illegal length, not a trap.
+#[test]
+fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
+    const SITES: [&str; 6] = [
+        "x := ta.rsi(close, LEN)",
+        "x := ta.wma(close, LEN)",
+        "x := ta.linreg(close, 10, LEN)",
+        "x := ta.sma(close, LEN)",
+        "x := ta.change(close, LEN)",
+        "[di, dm, adx] = ta.dmi(4, LEN)\n    x := adx",
+    ];
+    let data = synthetic_data(48);
+    for site in SITES {
+        for (length, default, valid, invalid) in [
+            ("n", -1, 9, -1),
+            ("n", 20, 9, -1),
+            ("n * 2 - 1", -1, 5, -1),
+            ("n * 2 - 1", 20, 5, -1),
+            ("60 % n - 1", 7, 7, 0),
+            ("math.max(n, m) * 2", -1, 9, -1),
+        ] {
+            // `ta.sma` and `ta.wma` read a guarded `math.max` at run time.
+            if length.contains("math.max") && (site.contains("sma") || site.contains("wma")) {
+                continue;
+            }
+            for reached in [false, true] {
+                let guard = if reached { "bar_index >= 5" } else { "n > 0" };
+                let source = format!(
+                    "indicator(\"call checked\")\nn = input.int({default})\nm = input.int(-1)\nfloat x = close\nif {guard}\n    {}\nplot(x)\n",
+                    site.replace("LEN", length)
+                );
+                let program = compile_csil(&source);
+                assert!(
+                    program.ta_input_bindings.iter().any(|b| b.validate_on_call),
+                    "{source}"
+                );
+                let aot = compile_program_to_wasm(&program).expect("compiles to Wasm");
+                assert!(!aot.layout.imports_interpreter, "{source}: native");
+                for n in [valid, invalid] {
+                    let context = format!("n = {n}\n{source}");
+                    let options = RunOptions {
+                        inputs: std::collections::HashMap::from([(0, InputValue::Int(n))]),
+                        ..RunOptions::default()
+                    };
+                    let vm = run(&program, &data, &options);
+                    let actual = run_aot(&aot, &program, &data, &options);
+                    if n == valid || !reached {
+                        assert!(vm.errors.is_empty(), "{context}: {:?}", vm.errors);
+                        assert_eq!(actual.status, status::OK, "{context}");
+                        assert_outcomes_match(&vm, &actual, data.bars(), &context);
+                        continue;
+                    }
+                    let [error] = vm.errors.as_slice() else {
+                        panic!("{context}: expected one error, got {:?}", vm.errors);
+                    };
+                    assert_eq!(
+                        error.kind,
+                        pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+                        "{context}"
+                    );
+                    assert_eq!(error.bar_index, Some(5), "{context}");
+                    // The native chart module hands a reached failure to the
+                    // interpreter, which reports the exact error.
+                    assert_eq!(actual.status, status::ABI_MISMATCH, "{context}");
+                    assert_eq!(Some(actual.err_bar), error.bar_index, "{context}");
+                    assert_eq!(Some(actual.err_pc), error.instruction_offset, "{context}");
+                }
+            }
+        }
+    }
+}
+
 /// Calculated compile-time `ta.*` arguments fold to fixed engine parameters,
 /// so a script with a calculated `ta.wma` length or ALMA offset compiles to
 /// native code and both back ends agree with the interpreter.

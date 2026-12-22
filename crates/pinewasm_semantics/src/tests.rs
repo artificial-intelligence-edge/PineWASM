@@ -4077,33 +4077,30 @@ fn a_rejected_request_does_not_report_the_length_it_would_have_kept() {
 }
 
 #[test]
-fn a_calculated_ema_length_that_the_defaults_put_out_of_range_is_e0219() {
-    // The same rule as a direct input whose default is out of range, on the
-    // chart and inside a request.
-    for (call, reason) in [
-        ("ta.ema(close, n - 20)", "must be at least 1, found -10"),
-        (
-            "ta.ema(close, n * 10001)",
-            "must be at most 100000, found 100010",
-        ),
-        (
-            "request.security(syminfo.tickerid, \"D\", ta.ema(close, n - 20))",
-            "must be at least 1, found -10",
-        ),
-    ] {
-        let source = format!(
+fn a_calculated_ema_length_out_of_range_at_the_defaults_is_e0219_only_in_a_request() {
+    let script = |call: &str| {
+        format!(
             "//@version=6\nindicator(\"Out of range\")\nn = input.int(10, \"N\")\nplot({call})\n"
-        );
-        let (_, diagnostics) = check(&source);
-        let errors: Vec<_> = diagnostics.iter().filter(|d| d.is_error()).collect();
-        assert_eq!(errors.len(), 1, "{call}: {diagnostics:?}");
-        assert_eq!(errors[0].code.as_deref(), Some("E0219"), "{call}");
-        assert_eq!(
-            errors[0].message,
-            format!("invalid `ta.ema` argument `length`: {reason}"),
-            "{call}"
-        );
+        )
+    };
+    // On the chart the call checks its length when it runs, as for a direct
+    // input whose default is out of range.
+    for call in ["ta.ema(close, n - 20)", "ta.ema(close, n * 10001)"] {
+        let (dump, diagnostics) = check(&script(call));
+        assert!(!has_errors(&diagnostics), "{call}: {diagnostics:?}");
+        assert!(dump.contains("TaCallDynamic ta.ema"), "{call}: {dump}");
     }
+
+    // A length written inside a request has no chart call to check it.
+    let call = "request.security(syminfo.tickerid, \"D\", ta.ema(close, n - 20))";
+    let (_, diagnostics) = check(&script(call));
+    let errors: Vec<_> = diagnostics.iter().filter(|d| d.is_error()).collect();
+    assert_eq!(errors.len(), 1, "{diagnostics:?}");
+    assert_eq!(errors[0].code.as_deref(), Some("E0219"));
+    assert_eq!(
+        errors[0].message,
+        "invalid `ta.ema` argument `length`: must be at least 1, found -10"
+    );
 
     // In range for the defaults, the length is a run-time one and its range
     // is checked when the call runs.

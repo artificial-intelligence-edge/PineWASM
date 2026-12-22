@@ -1296,6 +1296,31 @@ impl<'r> Analyzer<'r> {
             });
     }
 
+    /// Whether the length stored for a chart TA site is the one its input
+    /// defaults give. A chart call that checks its length when it runs may
+    /// store the smallest legal length instead, only to start its state. A
+    /// request must never read that one, so a site without a real default is
+    /// `E0244`.
+    fn stored_length_is_default(
+        &self,
+        binding: Option<&pinewasm_hir::TaInputBinding>,
+        length: u32,
+    ) -> bool {
+        let Some(binding) = binding else {
+            return true;
+        };
+        let default = |input: u32| match self.inputs.get(input as usize)?.defval {
+            InputValue::Int(value) => Some(value),
+            _ => None,
+        };
+        let value = match self.ta_input_formula(binding.target) {
+            Some(ops) => pinewasm_hir::eval_ta_formula(ops, default),
+            None if binding.negated => default(binding.input).and_then(i64::checked_neg),
+            None => default(binding.input),
+        };
+        value == Some(i64::from(length))
+    }
+
     /// The secondary-context node of a TA site with a run-constant length.
     /// A calculated length lowers to [`HtfExpr::TaFormula`] for the chart's
     /// own feed and keeps its default for another symbol; a direct input
@@ -1532,7 +1557,9 @@ impl<'r> Analyzer<'r> {
             } if matches!(func, TaFunc::Sma | TaFunc::Change) => {
                 let binding = self.ta_input_bindings.iter().find(|binding| matches!(binding.target,
                     pinewasm_hir::TaInputTarget::Sma { slot: target } | pinewasm_hir::TaInputTarget::Change { slot: target } if target == slot.0));
-                if binding.is_some_and(|binding| binding.negated) {
+                if binding.is_some_and(|binding| binding.negated)
+                    || !self.stored_length_is_default(binding, *length)
+                {
                     return None;
                 }
                 let src = self.lower_htf_expr(source, next_ta_slot, next_history_slot)?;
@@ -1551,6 +1578,9 @@ impl<'r> Analyzer<'r> {
                 let length = u32::try_from(length)
                     .ok()
                     .filter(|length| (1..=100_000).contains(length))?;
+                if !self.stored_length_is_default(binding, length) {
+                    return None;
+                }
                 let ta_slot = *next_ta_slot;
                 *next_ta_slot += 1;
                 // A negated input (`ta.atr(-n)`) keeps its default length
@@ -1594,14 +1624,8 @@ impl<'r> Analyzer<'r> {
                 let length = u32::try_from(length).ok().filter(|length| {
                     (*func != TaFunc::Hma || *length >= 2) && (1..=100_000).contains(length)
                 })?;
-                if let Some(binding) = binding.filter(|binding| binding.validate_on_call) {
-                    // An aliased chart call may have a valid length solely
-                    // for engine initialization. Requests need a real default.
-                    if self.inputs.get(binding.input as usize)?.defval
-                        != InputValue::Int(i64::from(length))
-                    {
-                        return None;
-                    }
+                if !self.stored_length_is_default(binding, length) {
+                    return None;
                 }
                 let src = self.lower_htf_expr(&args[0], next_ta_slot, next_history_slot)?;
                 let ta_slot = *next_ta_slot;
