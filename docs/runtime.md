@@ -183,15 +183,21 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   allocation; existing artifact memory limits still apply. An eagerly
   rejected parameter returns status 12 before the first bar.
 
-  Direct chart EMA, RMA, WMA, and HMA input lengths compiled with CSIL
-  runtime ABI 4 are checked when the call executes. A native chart module
+  Integer parameters whose binding has `validate_on_call` (CSIL runtime
+  ABI 4; [the IR reference](ir.md) lists when the compiler sets it) are
+  checked when the call executes, whether the parameter is an input itself or
+  calculated from inputs. A selected divisor of zero or an overflow is one more
+  illegal value there. A native chart module
   that encounters an invalid length at such a call or at a dynamic
   highest/lowest call returns status 6 for interpreter replay. Replay
   reports the error on the failing bar with the preceding effects.
   Standalone WebAssembly reports an executed length failure as status 12,
   `Indicator failure: TA input length out of range`. A signal-only strategy
   slice can remove a call whose result does not contribute to its signals.
-  An eliminated call produces no call-time length error in that slice.
+  An eliminated call produces no call-time length error in that slice. A
+  `request.security` that shares the length still checks it when the request
+  runs, and stops with status 14,
+  `Indicator failure: request.security length is out of range`.
 
   A `ta.ema` length computed from inputs (`n + 1`, `n * 2`, an alias of one)
   is not an input-backed parameter. It is a run-time length
@@ -211,30 +217,38 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `READ_USER_SLOT`s for `ta.change`; `STORE_USER_SLOT_CURRENT` +
   `WINDOW_MEAN` for fixed `ta.sma` lengths or `WINDOW_MEAN_DYNAMIC` for
   runtime integer lengths). Variable-length `ta.highest` and `ta.lowest`
-  similarly use `WINDOW_EXTREMUM_DYNAMIC`. The dynamic opcodes evaluate length on each
-  bar, check 1..=100000, and retain enough source history for any valid
-  window. Chart and standalone WebAssembly evaluate dynamic extrema natively.
-  Dynamic SMA uses the hosted VM. Two textually identical calls keep
+  similarly use `WINDOW_HIGHEST_DYNAMIC` and `WINDOW_LOWEST_DYNAMIC`. The
+  dynamic opcodes evaluate length on each bar and check 1..=100000. The
+  extrema retain enough source history for any valid window; a run-time SMA or
+  WMA instead reads an observation ring of its own, which holds the longest
+  valid window whatever the bar history is. A fixed-length SMA also reads an
+  observation ring, sized for its length. Chart and standalone WebAssembly
+  evaluate all of them natively. Run-time `ta.median`, `ta.mode` and
+  `ta.range` use the hosted VM. Two textually identical calls keep
   independent state — **verified by test**
   `ta_call_sites_keep_independent_state`. **Conditional-execution rule:**
   a call site inside an `if` branch stores nothing on bars where the branch
-  does not execute, leaving `na` gaps in its state; a `ta.change` offset
-  read or a `ta.sma` window that crosses a gap is `na`, and the compiler
+  does not execute. That leaves an `na` gap in its bar history, so a
+  `ta.change` read that lands on a gap is `na`. A `ta.sma` records no
+  observation on such a bar, so its window reaches back past the gap
+  (**verified by test** `native_sma_in_a_branch_reaches_back_past_skipped_bars`,
+  `crates/pinewasm_aot/tests/sma_expected_values.rs`). The compiler
   warns `W0004` at such sites (should be executed on every bar for
   consistent results). A call site inside a `var` initializer executes
   only once — one bar of state, result permanently `na` after the first
   bar — and warns `W0004` with run-once wording (**verified by test**
   `ta_call_in_var_initializer_warns_w0004`,
-  `crates/pinewasm_semantics/src/tests.rs`). Uses the same gap rule as
-  hidden history slots (**assumed**) — **verified by test**
+  `crates/pinewasm_semantics/src/tests.rs`). `ta.change` uses the same gap
+  rule as hidden history slots (**assumed**). The `ta.sma` warning, and its
+  warm-up after a skipped first bar, are **verified by test**
   `ta_sma_in_a_branch_warns_and_gap_bars_produce_na_windows`. Warm-up:
   `ta.change` is `na` for the first `length` bars
   (`ta_change_default_length_hand_computed`,
-  `ta_change_length_two_hand_computed`); `ta.sma` is `na` until `length`
-  bars exist at the site and whenever any window value is `na` — the
-  any-na-in-window rule is an **assumed** design choice, pinned by
+  `ta_change_length_two_hand_computed`); `ta.sma` is `na` until the
+  site has recorded `length` present observations. An `na` source records
+  none and leaves the mean unchanged, as pinned by
   `ta_sma_warm_up_and_values_hand_computed` and
-  `ta_sma_window_with_na_input_is_na`.
+  `ta_sma_ignores_na_source_values`.
 - **The ta engine: VM-owned state, one entry per call site.** Every
   **engine-backed** stateful call site (`fixnan`, `math.sum`, and the
   `ta.*` batch from `ta.ema` through the oscillators, cumulative volume

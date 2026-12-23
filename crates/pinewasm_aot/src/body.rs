@@ -490,7 +490,9 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             _ => {}
         }
         match &program.main().code[pc] {
-            CsilInstr::WindowExtremumDynamic { .. } => true,
+            CsilInstr::WindowMeanDynamic { .. }
+            | CsilInstr::WindowExtremumDynamic { .. }
+            | CsilInstr::WindowStatisticDynamic { .. } => true,
             CsilInstr::WindowMean { .. } | CsilInstr::CallTa { .. } => {
                 !program.ta_input_bindings.is_empty()
             }
@@ -1609,10 +1611,16 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         }
         match instr {
             CsilInstr::WindowMean { slot, length } => {
-                self.emit_ta_parameter(TaInputTarget::Sma { slot: *slot }, i64::from(*length));
+                let target = TaInputTarget::Sma { slot: *slot };
+                self.emit_ta_call_input_check(pc, true, |bound| bound == target);
+                self.emit_ta_parameter(target, i64::from(*length));
             }
             CsilInstr::CallTa { state } => {
-                self.emit_ta_call_input_check(*state, pc);
+                self.emit_ta_call_input_check(
+                    pc,
+                    true,
+                    |bound| matches!(bound, TaInputTarget::State { state: s, .. } if s == *state),
+                );
                 let decl = &self.ctx.program.ta_states[*state as usize];
                 let first = decl.params.first().copied().unwrap_or(1);
                 let second = decl.params.get(1).copied().unwrap_or(1);
@@ -1661,26 +1669,33 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
     }
 
     /// An invalid selected length fails only when dispatch reaches the call.
-    /// Charge its dispatch unit before reporting the error at this bar and PC.
-    fn emit_ta_call_input_check(&mut self, state: u32, pc: u32) {
+    /// Check every call-checked parameter whose target `reads` accepts, and
+    /// stop with the error at this bar and PC. `charge` first takes the
+    /// dispatch unit that the budget code after the check has not taken yet.
+    ///
+    /// The scratch locals hold nothing live here: this runs at the start of an
+    /// instruction, and every value kept from one instruction to the next is
+    /// on the operand stack or in a stack or slot local.
+    fn emit_ta_call_input_check(
+        &mut self,
+        pc: u32,
+        charge: bool,
+        reads: impl Fn(pinewasm_hir::TaInputTarget) -> bool,
+    ) {
         let program = self.ctx.program;
-        let target = pinewasm_hir::TaInputTarget::State { state, param: 0 };
-        let Some(binding) = program
+        for binding in program
             .ta_input_bindings
             .iter()
-            .find(|binding| binding.validate_on_call && binding.target == target)
-        else {
-            return;
-        };
-        let (min, max) = program.ta_input_bounds(binding).expect("validated binding");
-        let local = self.ctx.locals.ti0;
-        crate::emit::emit_ta_input_value(self.f, program, binding, None);
-        self.f.instruction(&I::LocalSet(local));
-        crate::emit::emit_ta_integer_out_of_range(self.f, local, min, max);
-        self.f.instruction(&I::If(BlockType::Empty));
-        self.emit_budget_charge(1, pc);
-        self.reached_ta_length_stop(pc);
-        self.f.instruction(&I::End);
+            .filter(|binding| binding.validate_on_call && reads(binding.target))
+        {
+            crate::emit::emit_ta_int_binding_checked(self.f, program, binding, self.ctx.locals);
+            self.f.instruction(&I::If(BlockType::Empty));
+            if charge {
+                self.emit_budget_charge(1, pc);
+            }
+            self.reached_ta_length_stop(pc);
+            self.f.instruction(&I::End);
+        }
     }
 
     /// CSAW callers treat status 12 as a pre-run rejection. Preserve that
@@ -2635,6 +2650,10 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                         binding.target == pinewasm_hir::TaInputTarget::Change { slot: *slot }
                     })
                 {
+                    // The budget code before this instruction has already
+                    // charged its dispatch unit.
+                    let target = binding.target;
+                    self.emit_ta_call_input_check(pc as u32, false, |bound| bound == target);
                     let scratch = self.formula_scratch();
                     crate::emit::emit_ta_binding_value(self.f, self.ctx.program, binding, scratch);
                     self.f
@@ -2715,9 +2734,17 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             Csil::WindowMean { slot, length } => {
                 self.emit_window_mean(*slot, *length);
             }
-            Csil::WindowMeanDynamic { .. } => return Err(self.unsup(instr)),
+            Csil::WindowMeanDynamic { slot } => {
+                self.emit_window_mean_dynamic(pc, *slot);
+            }
             Csil::WindowExtremumDynamic { slot, highest } => {
                 self.emit_window_extremum_dynamic(pc, *slot, *highest);
+            }
+            Csil::WindowStatisticDynamic {
+                slot,
+                func: pinewasm_hir::TaFunc::Wma,
+            } => {
+                self.emit_window_weighted_mean_dynamic(pc, *slot);
             }
             Csil::WindowStatisticDynamic { .. } => return Err(self.unsup(instr)),
             Csil::EmaSimpleDynamic { slot } => {

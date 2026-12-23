@@ -1422,19 +1422,25 @@ fn a_guarded_call_whose_length_stays_positive_has_a_fixed_length() {
     }
 }
 
-/// Without `nz`, `ta.wma` always had a fixed length here, one that ignored the
-/// input. It now follows the input and rejects a selection out of range, as
-/// `ta.rsi` does, also where the call would be skipped.
+/// Without `nz`, `ta.wma` has a fixed length here, as `ta.rsi` does. It follows
+/// the input, and the call checks it: a selection out of range stops only a run
+/// that reaches the call.
 #[test]
 fn a_skipped_wma_without_nz_has_a_fixed_length() {
     for call in ["ta.wma(close, LEN)", "ta.rsi(close, LEN)"] {
         let source = skipped(SKIPS[0], "input.int(10)", call, "math.min(n, 50)");
         assert_eq!(program(&source).ta_input_formulas.len(), 1, "{call}");
-        assert!(
-            runtime_error(&run(&source, &[(0, 0)])).contains("length"),
+        let literal = skipped(SKIPS[0], "input.int(10)", call, "20");
+        assert_eq!(
+            plots(&run(&source, &[(0, 0)])),
+            plots(&run(&literal, &[(0, 0)])),
             "{call}"
         );
-        let literal = skipped(SKIPS[0], "input.int(10)", call, "20");
+        let reached = source.replace("n > 0 ?", "bar_index >= 5 ?");
+        assert_ne!(reached, source, "{call}: the guard is replaced");
+        let result = run(&reached, &[(0, 0)]);
+        assert!(runtime_error(&result).contains("length"), "{call}");
+        assert_eq!(result.runtime_errors[0].bar_index, Some(5), "{call}");
         assert_eq!(
             plots(&run(&source, &[(0, 20)])),
             plots(&run(&literal, &[(0, 20)])),

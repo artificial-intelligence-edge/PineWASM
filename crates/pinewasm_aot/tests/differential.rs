@@ -3889,25 +3889,520 @@ fn integer_valuewhen_runs_natively_and_preserves_history_offsets() {
     differential_program(&program, &synthetic_data(8), "integer valuewhen");
 }
 
-#[test]
-fn dynamic_sma_length_uses_explicit_hosted_wasm_fallback() {
-    let program = compile_csil("//@version=6\nindicator(\"Dynamic SMA\")\nlength = bar_index < 3 ? 2 : 3\nplot(ta.sma(close, length))\n");
-    assert!(matches!(
-        compile_program(&program),
-        Err(AotError::UnsupportedOpcode(ref opcode)) if opcode == "WindowMeanDynamic"
-    ));
-    let artifact = compile_program_to_wasm(&program).expect("valid dynamic SMA uses hosted VM");
-    assert_eq!(
-        artifact.layout.execution_mode,
-        ExecutionMode::InterpreterHosted
+/// Whether `instr` averages a window whose length is read on each bar.
+fn is_runtime_average(instr: &pinewasm_csil::CsilInstr) -> bool {
+    use pinewasm_csil::CsilInstr as C;
+    matches!(
+        instr,
+        C::WindowMeanDynamic { .. }
+            | C::WindowStatisticDynamic {
+                func: pinewasm_hir::TaFunc::Wma,
+                ..
+            }
+    )
+}
+
+/// Compile a script with run-time window averages to both native modules and
+/// require the interpreter's bits from each on every bar of `data`.
+fn runtime_averages_match(
+    source: &str,
+    data: &MarketData,
+    options: &RunOptions,
+    context: &str,
+) -> pinewasm_vm::RunOutcome {
+    let program = compile_csil(source);
+    assert!(
+        program.main().code.iter().any(is_runtime_average),
+        "{context}: the length must be read at run time"
     );
-    assert!(artifact.layout.imports_interpreter);
-    let data = synthetic_data(5);
-    let expected = run(&program, &data, &RunOptions::default());
-    assert!(expected.errors.is_empty(), "{:?}", expected.errors);
-    let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
-    assert!(actual.errors.is_empty(), "{:?}", actual.errors);
-    assert_eq!(actual.plots[0].values, expected.plots[0].values);
+    let expected = run(&program, data, options);
+    assert!(
+        expected.errors.is_empty(),
+        "{context}: {:?}",
+        expected.errors
+    );
+    assert_eq!(expected.bars_executed as usize, data.bars(), "{context}");
+
+    let chart = compile_program_to_wasm(&program).expect("chart module");
+    assert_eq!(
+        chart.layout.execution_mode,
+        ExecutionMode::Native,
+        "{context}: {:?}",
+        chart.layout.native_blocker
+    );
+    assert!(!chart.layout.imports_interpreter, "{context}");
+    let actual = run_aot(&chart, &program, data, options);
+    assert_eq!(actual.status, status::OK, "{context}");
+    assert_outcomes_match(&expected, &actual, data.bars(), context);
+
+    let mut host = StandaloneWasmHost::new(&standalone_indicator(&program, context));
+    // The input document spells a missing volume by leaving it out.
+    let wire = standalone_wasm_wire(data, None).replace(",\"volume\":NaN", "");
+    host.evaluate(&wire)
+        .unwrap_or_else(|error| panic!("{context}: standalone: {error}"));
+    for plot in &expected.plots {
+        let lane = host.plot_lane(plot.slot as usize);
+        assert_eq!(lane.len(), plot.values.len(), "{context}");
+        for (bar, (expected, got)) in plot.values.iter().zip(&lane).enumerate() {
+            match expected {
+                Value::Na => assert!(
+                    got.is_nan(),
+                    "{context}: standalone plot {} bar {bar}: {got}",
+                    plot.slot
+                ),
+                Value::Float(value) => assert_eq!(
+                    value.to_bits(),
+                    got.to_bits(),
+                    "{context}: standalone plot {} bar {bar}: {value} and {got}",
+                    plot.slot
+                ),
+                other => panic!("{context}: unexpected {other:?}"),
+            }
+        }
+    }
+    expected
+}
+
+fn plot_floats(outcome: &pinewasm_vm::RunOutcome, plot: usize) -> Vec<Option<f64>> {
+    outcome.plots[plot]
+        .values
+        .iter()
+        .map(|value| match value {
+            Value::Na => None,
+            Value::Float(value) => Some(*value),
+            other => panic!("unexpected plot value {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn runtime_sma_length_compiles_to_native_modules_with_matching_values() {
+    runtime_averages_match(
+        "//@version=6\nindicator(\"Dynamic SMA\")\nlength = bar_index < 3 ? 2 : 3\nplot(ta.sma(close, length))\n",
+        &synthetic_data(5),
+        &RunOptions::default(),
+        "dynamic SMA",
+    );
+}
+
+/// Lengths that move every bar, over warm-up, missing sources at the front,
+/// in the middle and at the end, a call a branch skips, two identical calls,
+/// a negative zero and a sum that overflows.
+#[test]
+fn runtime_averages_match_the_vm_through_missing_cells_and_skipped_calls() {
+    let mut data = synthetic_data(60);
+    data.close[20] = -0.0;
+    data.close[21] = -0.0;
+    data.close[22] = -0.0;
+    for (source, name) in [
+        ("close", "present"),
+        ("bar_index < 5 ? na : close", "leading na"),
+        (
+            "bar_index % 7 == 3 or bar_index == 30 or bar_index == 31 ? na : close",
+            "middle na",
+        ),
+        ("bar_index > 50 ? na : close", "trailing na"),
+        ("bar_index % 5 < 2 ? 1.7e308 : close", "overflow"),
+        ("float(na)", "never present"),
+    ] {
+        for func in ["sma", "wma"] {
+            let script = format!(
+                "//@version=6\nindicator('Run-time averages')\n\
+                 length = bar_index % 4 == 0 ? 6 : bar_index % 3 + 1\n\
+                 float src = {source}\n\
+                 plot(ta.{func}(src, length))\n\
+                 plot(ta.{func}(src, length))\n\
+                 plot(bar_index % 3 != 1 ? ta.{func}(src, length) : na)\n\
+                 plot(ta.{func}(bar_index, length))\n"
+            );
+            let context = format!("{func} {name}");
+            let outcome = runtime_averages_match(&script, &data, &RunOptions::default(), &context);
+            assert_eq!(plot_floats(&outcome, 0), plot_floats(&outcome, 1));
+            let present = plot_floats(&outcome, 0).iter().flatten().count();
+            assert_eq!(present == 0, name == "never present", "{context}");
+        }
+    }
+}
+
+/// A missing source records no SMA observation and leaves the mean alone. It
+/// is one WMA observation, so the WMA is `na` until it leaves the window.
+#[test]
+fn a_missing_source_skips_the_runtime_sma_and_blanks_the_runtime_wma() {
+    let mut data = synthetic_data(8);
+    data.close = vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
+    let outcome = runtime_averages_match(
+        "//@version=6\nindicator('Missing source')\nn = bar_index == 99 ? 3 : 2\n\
+         float src = bar_index == 3 ? na : close\nplot(ta.sma(src, n))\nplot(ta.wma(src, n))\n",
+        &data,
+        &RunOptions::default(),
+        "missing source",
+    );
+    assert_eq!(
+        plot_floats(&outcome, 0),
+        [
+            None,
+            Some(1.5),
+            Some(3.0),
+            Some(3.0),
+            Some(10.0),
+            Some(24.0),
+            Some(48.0),
+            Some(96.0)
+        ]
+    );
+    let wma = |old: f64, new: f64| Some((old + 2.0 * new) / 3.0);
+    assert_eq!(
+        plot_floats(&outcome, 1),
+        [
+            None,
+            wma(1.0, 2.0),
+            wma(2.0, 4.0),
+            None,
+            None,
+            wma(16.0, 32.0),
+            wma(32.0, 64.0),
+            wma(64.0, 128.0)
+        ]
+    );
+}
+
+/// A run-time `ta.vwma` divides two run-time averages. A volume that moves on
+/// every bar, and is sometimes zero or missing, keeps the two apart.
+#[test]
+fn runtime_vwma_matches_the_vm_with_changing_zero_and_missing_volume() {
+    let mut data = synthetic_data(5);
+    data.close = vec![2.0, 4.0, 6.0, 8.0, 10.0];
+    data.volume = vec![1.0, 3.0, 5.0, 2.0, 2.0];
+    let script = "//@version=6\nindicator('Run-time VWMA')\n\
+                  n = bar_index == 4 ? 3 : 2\n\
+                  plot(ta.vwma(close, n))\nplot(ta.sma(close, n))\n";
+    let outcome = runtime_averages_match(script, &data, &RunOptions::default(), "vwma");
+    let ratio = |weighted: f64, volume: f64, n: f64| Some((weighted / n) / (volume / n));
+    assert_eq!(
+        plot_floats(&outcome, 0),
+        [
+            None,
+            ratio(14.0, 4.0, 2.0),
+            ratio(42.0, 8.0, 2.0),
+            ratio(46.0, 7.0, 2.0),
+            ratio(66.0, 9.0, 3.0)
+        ]
+    );
+
+    let mut data = synthetic_data(80);
+    for bar in 0..data.bars() {
+        data.volume[bar] = match bar % 11 {
+            3 | 4 => 0.0,
+            7 => f64::NAN,
+            _ => 100.0 + ((bar * 37) % 53) as f64,
+        };
+    }
+    let script = "//@version=6\nindicator('Run-time VWMA')\n\
+                  n = bar_index % 5 + 1\nfloat src = bar_index % 13 == 2 ? na : close\n\
+                  plot(ta.vwma(src, n))\nplot(ta.sma(src, n))\nplot(ta.vwma(close, n))\n";
+    let outcome = runtime_averages_match(script, &data, &RunOptions::default(), "vwma volume");
+    let (vwma, sma) = (plot_floats(&outcome, 0), plot_floats(&outcome, 1));
+    let differing = vwma
+        .iter()
+        .zip(&sma)
+        .filter(|(vwma, sma)| vwma.is_some() && sma.is_some() && vwma != sma)
+        .count();
+    assert!(differing > 40, "{differing} bars weigh by volume");
+}
+
+#[test]
+fn constant_runtime_average_lengths_give_the_literal_length_bits() {
+    let mut data = synthetic_data(150);
+    for bar in 0..data.bars() {
+        data.close[bar] /= 3.0;
+    }
+    for func in ["sma", "wma"] {
+        for length in [1, 2, 3, 7, 64] {
+            let script = format!(
+                "//@version=6\nindicator('Constant length')\n\
+                 n = bar_index == 999999 ? 5 : {length}\n\
+                 float src = bar_index % 71 == 5 ? na : close\n\
+                 plot(ta.{func}(src, n))\nplot(ta.{func}(src, {length}))\n"
+            );
+            let context = format!("{func}({length})");
+            let outcome = runtime_averages_match(&script, &data, &RunOptions::default(), &context);
+            let bits = |plot| -> Vec<_> {
+                plot_floats(&outcome, plot)
+                    .into_iter()
+                    .map(|value| value.map(f64::to_bits))
+                    .collect()
+            };
+            assert_eq!(bits(0), bits(1), "{context}");
+        }
+    }
+}
+
+/// A calculated length can keep an int division's fraction. Every window
+/// reads the whole part, and an `na` operand is an invalid length only where
+/// the call runs.
+#[test]
+fn runtime_averages_read_the_whole_part_of_a_calculated_length() {
+    let data = synthetic_data(40);
+    for func in ["sma", "wma"] {
+        for length in [
+            "l / 2",
+            "bar_index % 2 == 0 ? l / 2 : l",
+            "math.round(math.sqrt(l))",
+            "int(l * 0.7)",
+        ] {
+            let script = format!(
+                "//@version=6\nindicator('Calculated length')\nl = bar_index % 5 + 4\n\
+                 n = {length}\nplot(ta.{func}(close, n))\n"
+            );
+            runtime_averages_match(
+                &script,
+                &data,
+                &RunOptions::default(),
+                &format!("{func}: {length}"),
+            );
+        }
+    }
+}
+
+/// A deterministic feed whose `open` lane carries the window length and whose
+/// `volume` lane marks the missing sources.
+fn random_window_feed(bars: usize, seed: u64, longest: u64) -> MarketData {
+    let mut state = seed;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    let mut data = synthetic_data(bars);
+    for bar in 0..bars {
+        data.open[bar] = (next() % longest + 1) as f64;
+        data.close[bar] = (next() % 2_000_003) as f64 / 997.0 - 900.0;
+        data.volume[bar] = (next() % 10) as f64;
+    }
+    data
+}
+
+const RANDOM_WINDOWS: &str = "//@version=6\nindicator('Random windows')\nn = int(open)\n\
+    float gaps = volume < 1 ? na : close\nplot(ta.sma(gaps, n))\nplot(ta.wma(close, n))\n\
+    plot(ta.wma(volume < 1 and bar_index % 40 == 0 ? na : close, n))\n";
+
+#[test]
+fn random_runtime_windows_match_the_vm() {
+    for seed in 1..=6 {
+        let data = random_window_feed(600, seed, 48);
+        let outcome = runtime_averages_match(
+            RANDOM_WINDOWS,
+            &data,
+            &RunOptions::default(),
+            &format!("seed {seed}"),
+        );
+        assert!(plot_floats(&outcome, 2).iter().flatten().count() > 100);
+    }
+}
+
+/// More bars than an observation ring has cells, and windows close to the
+/// longest legal one on both sides of the wrap.
+#[test]
+fn runtime_windows_match_the_vm_after_the_observation_ring_wraps() {
+    let longest = pinewasm_csil::MAX_WINDOW_LENGTH as usize;
+    let ring = pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two() as usize;
+    let mut data = random_window_feed(ring + 4_000, 9, 6);
+    let last = data.bars() - 1;
+    for (bar, length) in [
+        (longest - 2, longest),
+        (longest - 1, longest),
+        (ring - 1, longest - 1),
+        (ring, longest),
+        (ring + 1, longest),
+        (last, longest),
+    ] {
+        data.open[bar] = length as f64;
+    }
+    // Every bar is an observation, so the count passes the ring.
+    data.volume.fill(5.0);
+    let options = RunOptions {
+        max_vm_bytes_per_run: 4 << 30,
+        ..RunOptions::default()
+    };
+    let outcome = runtime_averages_match(RANDOM_WINDOWS, &data, &options, "wrapped ring");
+    for plot in 0..3 {
+        let values = plot_floats(&outcome, plot);
+        assert_eq!(values[longest - 2], None);
+        assert!(values[longest - 1].is_some());
+        assert!(values[last].is_some());
+    }
+}
+
+/// The length's cost is charged before the window is read, warm-up included,
+/// and every budget cut stops where the interpreter stops.
+#[test]
+fn runtime_averages_charge_the_selected_length_even_during_warmup() {
+    for func in ["sma", "wma"] {
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator('Dynamic length budget')\nplot(ta.{func}(low, bar_index + 100))\n"
+        ));
+        let data = synthetic_data(1);
+        let aot = compile_program(&program).expect("native chart lowering");
+        for (per_bar, per_run) in [(50, u64::MAX), (u64::MAX, 50)] {
+            let options = RunOptions {
+                max_instructions_per_bar: per_bar,
+                max_instructions_per_run: per_run,
+                ..RunOptions::default()
+            };
+            let expected = run(&program, &data, &options);
+            let pc = expected.errors[0].instruction_offset.unwrap() as usize;
+            assert!(is_runtime_average(&program.main().code[pc]), "{func}");
+            assert_eq!(
+                chart_budget_cut_matches(&program, &aot, &data, per_bar, per_run),
+                Some(false),
+                "{func}"
+            );
+        }
+
+        // Every per-bar and per-run cut, up to the first budget that is
+        // exactly enough.
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator('Budget sweep')\nx = close * 2.0\n\
+             plot(ta.{func}(low, bar_index % 2 + 4) + x)\n\
+             plot(ta.sma(close, input.int(3)))\n"
+        ));
+        let data = synthetic_data(3);
+        let aot = compile_program(&program).expect("native chart lowering");
+        for per_run in [false, true] {
+            let first_pass = (0..200)
+                .find(|&cut| {
+                    let (bar, run) = if per_run {
+                        (u64::MAX, cut)
+                    } else {
+                        (cut, u64::MAX)
+                    };
+                    chart_budget_cut_matches(&program, &aot, &data, bar, run) == Some(true)
+                })
+                .expect("a budget that is exactly enough");
+            assert!(first_pass > 5, "{func}: {first_pass}");
+        }
+    }
+}
+
+#[test]
+fn runtime_averages_only_reject_invalid_lengths_when_the_call_executes() {
+    let data = synthetic_data(7);
+    let options = RunOptions::default();
+    for func in ["sma", "wma", "vwma"] {
+        for invalid in ["0", "-1", "100001", "int(na)"] {
+            let context = format!("{func}: {invalid}");
+            let source = format!(
+                "//@version=6\nindicator('Reached average')\n\
+                 n = bar_index >= 2 ? {invalid} : 1\n\
+                 plot(bar_index < 2 or bar_index >= 5 ? ta.{func}(high, n) : close)\n"
+            );
+            let program = compile_csil(&source);
+            let expected = run(&program, &data, &options);
+            let error = &expected.errors[0];
+            assert_eq!(
+                error.kind,
+                pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+                "{context}"
+            );
+            assert_eq!(error.bar_index, Some(5), "{context}");
+            let aot = compile_program(&program).expect("native chart lowering");
+            let actual = run_aot(&aot, &program, &data, &options);
+            assert_eq!(actual.status, status::ABI_MISMATCH, "{context}");
+            assert_eq!(Some(actual.err_bar), error.bar_index, "{context}");
+            assert_eq!(Some(actual.err_pc), error.instruction_offset, "{context}");
+            assert_outcomes_match(&expected, &actual, 5, &context);
+
+            let mut host = StandaloneWasmHost::new(&standalone_indicator(&program, &context));
+            let before_bad_call = standalone_wasm_wire(&synthetic_data(5), None);
+            let first = host
+                .evaluate(&before_bad_call)
+                .expect("invalid branch skipped");
+            let error = host
+                .evaluate(&standalone_wasm_wire(&data, None))
+                .unwrap_err();
+            assert_eq!(error, "Indicator failure: TA input length out of range");
+            assert_eq!(host.evaluate(&before_bad_call).expect("recovered"), first);
+        }
+    }
+}
+
+/// `calls` call sites of a run-time average, summed into one plot.
+fn many_runtime_averages(func: &str, calls: usize) -> pinewasm_csil::CsilProgram {
+    let mut source = String::from(
+        "//@version=6\nindicator('Many averages')\nn = bar_index % 7 + 2\nfloat total = 0.0\n",
+    );
+    for call in 0..calls {
+        source.push_str(&format!("total += ta.{func}(close + {call}, n)\n"));
+    }
+    source.push_str("plot(total)\n");
+    let program = compile_csil(&source);
+    let sites = program
+        .main()
+        .code
+        .iter()
+        .filter(|instr| is_runtime_average(instr))
+        .count();
+    assert_eq!(sites, calls);
+    program
+}
+
+#[test]
+fn many_runtime_averages_fit_and_complete_ten_thousand_bars() {
+    let data = synthetic_data(10_000);
+    let options = RunOptions {
+        max_vm_bytes_per_run: 4 << 30,
+        ..RunOptions::default()
+    };
+    for func in ["sma", "wma"] {
+        let program = many_runtime_averages(func, 128);
+        let expected = run(&program, &data, &options);
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        assert_eq!(expected.bars_executed as usize, data.bars());
+        let mut host = StandaloneWasmHost::new(&standalone_indicator(&program, func));
+        host.evaluate(&standalone_wasm_wire(&data, None))
+            .unwrap_or_else(|error| panic!("{func}: {error}"));
+        let lane = host.plot_lane(0);
+        for (bar, (expected, got)) in plot_floats(&expected, 0).iter().zip(&lane).enumerate() {
+            match expected {
+                None => assert!(got.is_nan(), "{func} bar {bar}: {got}"),
+                Some(value) => assert_eq!(value.to_bits(), got.to_bits(), "{func} bar {bar}"),
+            }
+        }
+    }
+}
+
+/// Each site reserves an observation area of about 1 MiB. A module near its
+/// memory maximum can build and then have no room for a long run's bars: it
+/// reports that, returns no result, and still completes a shorter run. Past
+/// the maximum the build itself is refused.
+#[test]
+fn runtime_averages_report_when_their_history_does_not_fit() {
+    let program = many_runtime_averages("wma", 250);
+    let mut host = StandaloneWasmHost::new(&standalone_indicator(&program, "near the maximum"));
+    let short = standalone_wasm_wire(&synthetic_data(50), None);
+    let first = host.evaluate(&short).expect("a short run fits");
+    let error = host
+        .evaluate(&standalone_wasm_wire(&synthetic_data(40_000), None))
+        .unwrap_err();
+    assert!(error.contains("memory allocation failed"), "{error}");
+    assert_eq!(host.evaluate(&short).expect("recovered"), first);
+
+    let refused = compile_standalone_wasm_program(
+        &many_runtime_averages("wma", 257),
+        &StandaloneWasmOptions {
+            module_type: StandaloneWasmModuleType::Indicator,
+            signal_plot: None,
+        },
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(AotError::UnsupportedOpcode(reason))
+                if reason == "observation history exceeds the standalone WebAssembly memory maximum"
+        ),
+        "{refused:?}"
+    );
 }
 
 #[test]
@@ -4065,27 +4560,43 @@ fn dynamic_ta_median_mode_and_range_use_hosted_wasm_with_matching_values() {
     let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
     assert!(expected.errors.is_empty(), "{:?}", expected.errors);
     assert_eq!(actual.plots, expected.plots);
+
+    for call in [
+        "ta.median(close, n)",
+        "ta.median(bar_index, n)",
+        "ta.mode(close, n)",
+        "ta.mode(bar_index, n)",
+        "ta.range(close, n)",
+        "ta.range(bar_index, n)",
+    ] {
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator('Refused')\nn = bar_index % 3 + 1\nplot({call})\n"
+        ));
+        let refused = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                module_type: StandaloneWasmModuleType::Indicator,
+                signal_plot: None,
+            },
+        );
+        assert!(
+            matches!(
+                &refused,
+                Err(AotError::UnsupportedOpcode(opcode)) if opcode == "WindowStatisticDynamic"
+            ),
+            "{call}: {refused:?}"
+        );
+    }
 }
 
 #[test]
-fn runtime_wma_length_uses_hosted_wasm_with_matching_values() {
-    let program = compile_csil(
+fn runtime_wma_length_compiles_to_native_modules_with_matching_values() {
+    runtime_averages_match(
         "//@version=6\nindicator(\"Run-time WMA\")\nlength = bar_index % 3 + 2\nplot(ta.wma(close, length))\nplot(ta.wma(bar_index, length))\n",
+        &synthetic_data(8),
+        &RunOptions::default(),
+        "run-time WMA",
     );
-    assert!(matches!(
-        compile_program(&program),
-        Err(AotError::UnsupportedOpcode(ref opcode)) if opcode == "WindowStatisticDynamic"
-    ));
-    let artifact = compile_program_to_wasm(&program).expect("run-time WMA uses hosted VM");
-    assert_eq!(
-        artifact.layout.execution_mode,
-        ExecutionMode::InterpreterHosted
-    );
-    let data = synthetic_data(8);
-    let expected = run(&program, &data, &RunOptions::default());
-    let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
-    assert!(expected.errors.is_empty(), "{:?}", expected.errors);
-    assert_eq!(actual.plots, expected.plots);
 }
 
 /// `ta.wma` lengths with a compile-time value, including a selected input
@@ -11602,7 +12113,9 @@ fn a_ta_result_guard_in_a_carried_chart_module_names_the_written_call() {
 /// This compares the chart module itself: every matrix cell whose program
 /// contains `PINE_INT_DIV` and builds natively on the chart tier is run with
 /// its host sites served, and every plot must equal the interpreter's bit
-/// for bit, `na` as the canonical NaN. The cells are the matrix's own
+/// for bit, `na` as the canonical NaN. A quotient that truncates to a zero
+/// `ta.sma` length stops the interpreter; the module must stop on the same
+/// bar and instruction. The cells are the matrix's own
 /// (`typed_matrix/cells.rs`), selected by what they compile to, so cells
 /// added later are covered without an edit here.
 #[test]
@@ -11611,6 +12124,7 @@ fn kept_quotient_matrix_cells_match_the_interpreter_on_the_chart_tier() {
     let options = RunOptions::default();
     let started = std::time::Instant::now();
     let (mut compared, mut carried, mut hosted, mut rerouted) = (0, 0, 0, 0);
+    let mut invalid_lengths = 0;
     for cell in matrix::cells() {
         let result =
             pinewasm_compiler::compile(&cell.program, pinewasm_compiler::CompileOptions::all());
@@ -11640,13 +12154,30 @@ fn kept_quotient_matrix_cells_match_the_interpreter_on_the_chart_tier() {
         };
         carried += usize::from(analyze(&program).is_err());
         let reference = run(&program, &data, &options);
-        assert!(
-            reference.errors.is_empty(),
-            "{}: {:?}",
-            cell.id,
-            reference.errors
-        );
         let aot_run = run_aot(&aot, &program, &data, &options);
+        if let Some(error) = reference.errors.first() {
+            assert_eq!(
+                error.kind,
+                pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+                "{}: {:?}",
+                cell.id,
+                reference.errors
+            );
+            assert!(
+                is_runtime_average(&program.main().code[aot_run.err_pc as usize]),
+                "{}",
+                cell.id
+            );
+            assert_eq!(aot_run.status, status::ABI_MISMATCH, "{}", cell.id);
+            assert_eq!(Some(aot_run.err_bar), error.bar_index, "{}", cell.id);
+            assert_eq!(
+                Some(aot_run.err_pc),
+                error.instruction_offset,
+                "{}",
+                cell.id
+            );
+            invalid_lengths += 1;
+        }
         if aot_run.status == status::ABI_MISMATCH {
             // A guarded value the module cannot hold: the loader reruns on
             // the interpreter. Bars before it must still agree.
@@ -11682,6 +12213,10 @@ fn kept_quotient_matrix_cells_match_the_interpreter_on_the_chart_tier() {
         started.elapsed()
     );
     assert!(carried >= 400, "only {carried} carried cells");
+    assert_eq!(
+        invalid_lengths, 4,
+        "cells whose quotient gives a zero average length"
+    );
     assert!(
         compared > carried,
         "no as-written quotient cell was compared"
@@ -14594,6 +15129,129 @@ fn calculated_ta_lengths_match_native_wasm() {
                     "{context}"
                 );
             }
+        }
+    }
+}
+
+/// A length checked at its call: one site for each way the engine reads a
+/// parameter, as an engine state's first and second parameter, `ta.sma`'s
+/// window and `ta.change`'s history offset. While the call is skipped the
+/// native module equals the interpreter. A reached call stops both at the
+/// same bar and instruction, after the same plot values. A selected divisor
+/// of 0 is one more illegal length, not a trap.
+#[test]
+fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
+    const SITES: [&str; 7] = [
+        "x := ta.rsi(close, LEN)",
+        "x := ta.wma(close, LEN)",
+        "x := ta.vwma(close, LEN)",
+        "x := ta.linreg(close, 10, LEN)",
+        "x := ta.sma(close, LEN)",
+        "x := ta.change(close, LEN)",
+        "[di, dm, adx] = ta.dmi(4, LEN)\n    x := adx",
+    ];
+    let data = synthetic_data(48);
+    for site in SITES {
+        for (length, default, valid, invalid) in [
+            ("n", -1, 9, -1),
+            ("n", 20, 9, -1),
+            ("n * 2 - 1", -1, 5, -1),
+            ("n * 2 - 1", 20, 5, -1),
+            ("60 % n - 1", 7, 7, 0),
+            ("math.max(n, m) * 2", -1, 9, -1),
+        ] {
+            // `ta.sma` and `ta.vwma` read a guarded `math.max` at run time, so
+            // no input binding carries it. The call still checks it.
+            let read_at_run_time =
+                length.contains("math.max") && (site.contains("ta.sma") || site.contains("vwma"));
+            for reached in [false, true] {
+                let guard = if reached { "bar_index >= 5" } else { "n > 0" };
+                let source = format!(
+                    "indicator(\"call checked\")\nn = input.int({default})\nm = input.int(-1)\nfloat x = close\nif {guard}\n    {}\nplot(x)\n",
+                    site.replace("LEN", length)
+                );
+                let program = compile_csil(&source);
+                assert_eq!(
+                    program.ta_input_bindings.iter().any(|b| b.validate_on_call),
+                    !read_at_run_time,
+                    "{source}"
+                );
+                let aot = compile_program_to_wasm(&program).expect("compiles to Wasm");
+                assert!(!aot.layout.imports_interpreter, "{source}: native");
+                for n in [valid, invalid] {
+                    let context = format!("n = {n}\n{source}");
+                    let options = RunOptions {
+                        inputs: std::collections::HashMap::from([(0, InputValue::Int(n))]),
+                        ..RunOptions::default()
+                    };
+                    let vm = run(&program, &data, &options);
+                    let actual = run_aot(&aot, &program, &data, &options);
+                    if n == valid || !reached {
+                        assert!(vm.errors.is_empty(), "{context}: {:?}", vm.errors);
+                        assert_eq!(actual.status, status::OK, "{context}");
+                        assert_outcomes_match(&vm, &actual, data.bars(), &context);
+                        continue;
+                    }
+                    let [error] = vm.errors.as_slice() else {
+                        panic!("{context}: expected one error, got {:?}", vm.errors);
+                    };
+                    assert_eq!(
+                        error.kind,
+                        pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+                        "{context}"
+                    );
+                    assert_eq!(error.bar_index, Some(5), "{context}");
+                    // The native chart module hands a reached failure to the
+                    // interpreter, which reports the exact error.
+                    assert_eq!(actual.status, status::ABI_MISMATCH, "{context}");
+                    assert_eq!(Some(actual.err_bar), error.bar_index, "{context}");
+                    assert_eq!(Some(actual.err_pc), error.instruction_offset, "{context}");
+                }
+            }
+        }
+    }
+}
+
+/// One script can hold a length checked at its call, the same input read at
+/// run time and a length that varies per bar. With an input default of 0, each
+/// skips while its guard is false and follows the selected input otherwise.
+#[test]
+fn a_zero_default_drives_call_checked_and_bar_varying_averages_together() {
+    let source = "indicator(\"mixed lengths\")\nn = input.int(0)\n\
+                  float a = close\nfloat b = close\nfloat c = close\nfloat d = close\n\
+                  if n > 0\n    a := ta.sma(close, n)\n    b := ta.sma(close, nz(n))\n    \
+                  c := ta.wma(close, n + bar_index % 3)\n    \
+                  d := ta.vwma(close, n + bar_index % 3)\n\
+                  plot(a)\nplot(b)\nplot(c)\nplot(d)\n";
+    let data = synthetic_data(48);
+    let program = compile_csil(source);
+    let aot = compile_program_to_wasm(&program).expect("compiles to Wasm");
+    assert!(!aot.layout.imports_interpreter, "native");
+    let skipped = run(&program, &data, &RunOptions::default());
+    for n in [None, Some(0), Some(-2), Some(1), Some(5)] {
+        let options = RunOptions {
+            inputs: n
+                .map(|n| (0, InputValue::Int(n)))
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+            ..RunOptions::default()
+        };
+        let context = format!("n = {n:?}");
+        let vm = run(&program, &data, &options);
+        assert!(vm.errors.is_empty(), "{context}: {:?}", vm.errors);
+        let actual = run_aot(&aot, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{context}");
+        assert_outcomes_match(&vm, &actual, data.bars(), &context);
+        assert_eq!(vm.plots[0].values, vm.plots[1].values, "{context}");
+        let averages = n.is_some_and(|n| n > 0);
+        for lane in [0, 2, 3] {
+            // Length 1 repeats the close for the fixed average only.
+            let differs = averages && !(lane == 0 && n == Some(1));
+            assert_eq!(
+                vm.plots[lane].values != skipped.plots[0].values,
+                differs,
+                "{context}: plot {lane}"
+            );
         }
     }
 }

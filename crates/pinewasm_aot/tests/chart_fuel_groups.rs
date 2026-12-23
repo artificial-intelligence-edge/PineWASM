@@ -449,3 +449,38 @@ fn every_standalone_window_keeps_its_counters_private() {
     assert!(tally.groups > 500, "{} windows", tally.groups);
     assert!(tally.largest > 8, "largest precharge {}", tally.largest);
 }
+
+/// A run-time average charges its length from its own code, so no window may
+/// contain it. The instructions on both sides of it are still grouped.
+#[test]
+fn a_runtime_average_is_never_in_a_window() {
+    for func in ["sma", "wma", "vwma"] {
+        let source = format!(
+            "//@version=6\nindicator(\"Run-time average\")\n\
+             n = bar_index % 5 + 1\nx = close * 2.0 + open * 3.0 - high * 0.5\n\
+             y = ta.{func}(x, n)\nz = y * 2.0 + x * 3.0 - low * 0.5\nplot(z)\n"
+        );
+        let program = compile(&source, CompileOptions::default())
+            .program
+            .expect("the script compiles");
+        let chart = compile_program_to_wasm(&program).expect("the script compiles to Wasm");
+        assert!(
+            matches!(chart.layout.execution_mode, ExecutionMode::Native),
+            "{func}: {:?}",
+            chart.layout.native_blocker
+        );
+        let standalone = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Indicator,
+            },
+        )
+        .expect("the script compiles to a standalone WebAssembly module");
+        for (wasm, standalone) in [(&chart.wasm, false), (&standalone, true)] {
+            let mut tally = Tally::default();
+            check_module(func, wasm, standalone, &mut tally);
+            assert!(tally.groups >= 2, "{func}: {} windows", tally.groups);
+        }
+    }
+}

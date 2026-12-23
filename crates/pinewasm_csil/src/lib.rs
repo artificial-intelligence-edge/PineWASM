@@ -100,7 +100,7 @@ pub const INDEXED_SCAN_ABI_VERSION: u32 = 2;
 /// 1 and 2 allow. Readers without it reject such programs instead of running
 /// the defaults.
 pub const TA_INPUT_FORMULA_ABI_VERSION: u32 = 3;
-/// Direct input lengths validated at the call site require this ABI.
+/// Int TA parameters validated at the call site require this ABI.
 pub const TA_LENGTH_CALL_ABI_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -841,8 +841,8 @@ pub enum CsilInstr {
         length: u32,
     },
     /// Pop a runtime integer length and push the mean of that many recent
-    /// cells. The VM checks the [`MAX_WINDOW_LENGTH`] maximum on each execution; this
-    /// instruction retains enough source history for any legal runtime length.
+    /// present cells. The [`MAX_WINDOW_LENGTH`] maximum is checked on each
+    /// execution, and the site's observation ring holds any legal length.
     WindowMeanDynamic {
         slot: u32,
     },

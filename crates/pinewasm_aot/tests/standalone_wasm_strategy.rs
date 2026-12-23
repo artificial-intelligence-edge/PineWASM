@@ -506,12 +506,19 @@ fn posture_lane(signals: &[Signal], bars: &[Bar]) -> Vec<i8> {
 /// `strategy.opentrades.entry_bar_index(0)` plot (na there = the lot opened
 /// on the final bar's close pass, invisible to every snapshot).
 fn interpreter_posture(source: &str, data: &MarketData) -> Vec<i8> {
-    let with_plot = format!(
+    posture_of(&compile_csil(&with_open_entry_plot(source)), data)
+}
+
+fn with_open_entry_plot(source: &str) -> String {
+    format!(
         "{source}\nplot(strategy.opentrades == 0 ? na : \
          strategy.opentrades.entry_bar_index(0), 'OpenEntryRef')\n"
-    );
-    let program = compile_csil(&with_plot);
-    let outcome = run(&program, data, &RunOptions::default());
+    )
+}
+
+/// [`interpreter_posture`] of a program compiled with the appended plot.
+fn posture_of(program: &pinewasm_csil::CsilProgram, data: &MarketData) -> Vec<i8> {
+    let outcome = run(program, data, &RunOptions::default());
     assert!(
         outcome.errors.is_empty(),
         "interpreter run failed: {:?}",
@@ -975,6 +982,89 @@ fn strategy_length_wrapped_extrema_follow_the_trial_inputs() {
             .unwrap()
             .is_empty());
     }
+}
+
+/// Average lengths that depend on the bar and on an input, reached through a
+/// helper and through a library export. The Hull average halves the length
+/// with an int division and takes its square root.
+const RUNTIME_AVERAGES: &str = concat!(
+    "strategy(\"Run-time averages\")\n",
+    "import me/Averages/1 as avg\n",
+    "base = input.int(6, \"Base\", minval = 1)\n",
+    "l = base + bar_index % 4\n",
+    "wma(float src, int n) => ta.wma(src, n)\n",
+    "hull(float src, int n) => wma(2 * wma(src, n / 2) - wma(src, n), math.round(math.sqrt(n)))\n",
+    "fast = hull(close, l)\n",
+    "slow = avg.mean(close, l * 2)\n",
+    "if fast > slow\n",
+    "    strategy.entry(\"L\", strategy.long)\n",
+    "if fast < slow\n",
+    "    strategy.close(\"L\")\n",
+);
+
+fn compile_with_averages(source: &str) -> pinewasm_csil::CsilProgram {
+    let library = "//@version=6\nlibrary(\"Averages\")\nexport mean(float src, int n) =>\n    ta.sma(src, n)\n";
+    let result = pinewasm_compiler::compile_with_libraries(
+        source,
+        &[("me/Averages/1".to_string(), library.to_string())],
+        CompileOptions::all(),
+    );
+    assert!(result.success, "{:?}", result.diagnostics);
+    result.program.expect("program")
+}
+
+/// One resident module follows each trial's input, repeats a trial exactly,
+/// and holds the position the interpreter holds on every bar.
+#[test]
+fn a_strategy_with_bar_varying_average_lengths_follows_the_trial_inputs() {
+    let bars = synthetic_bars();
+    let data = market_data(&bars);
+    let program = compile_with_averages(RUNTIME_AVERAGES);
+    let runtime_windows = |name: &str| {
+        program
+            .main()
+            .code
+            .iter()
+            .filter(|instr| format!("{instr:?}").starts_with(name))
+            .count()
+    };
+    assert_eq!(runtime_windows("WindowStatisticDynamic"), 3);
+    assert_eq!(runtime_windows("WindowMeanDynamic"), 1);
+    let wasm =
+        compile_standalone_wasm_program_with_config(&program, &strategy_options(), &sliced())
+            .expect("bar-varying averages compile");
+    pinewasm_aot::audit_standalone_wasm(&wasm).expect("standalone audit");
+    let mut module = StandaloneWasm::new(&wasm);
+
+    let mut lanes = Vec::new();
+    for base in [6, 1, 17, 6] {
+        let request = wire(&bars).replacen(
+            "\"params\":{}",
+            &format!("\"params\":{{\"base\":{base}}}"),
+            1,
+        );
+        let out = module.evaluate(&request);
+        // Bar 0 of a base of 1 divides it to a zero length.
+        if base == 1 {
+            assert_eq!(
+                out.expect_err("a zero length stops the run"),
+                "Indicator failure: TA input length out of range"
+            );
+            continue;
+        }
+        let out = out.unwrap_or_else(|error| panic!("base {base}: {error}"));
+        let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+        assert!(lane.contains(&1) && lane.contains(&0), "base {base} trades");
+        let twin = RUNTIME_AVERAGES.replace("input.int(6,", &format!("input.int({base},"));
+        assert_eq!(
+            lane,
+            posture_of(&compile_with_averages(&with_open_entry_plot(&twin)), &data),
+            "base {base}"
+        );
+        lanes.push((out, lane));
+    }
+    assert_eq!(lanes[0].0, lanes[2].0, "the repeated trial");
+    assert_ne!(lanes[0].1, lanes[1].1, "the length follows the input");
 }
 
 /// Strategies that each trade on one decimal TA factor set by an `input.int`:

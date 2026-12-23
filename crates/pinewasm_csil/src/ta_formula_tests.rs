@@ -269,16 +269,58 @@ fn call_validated_lengths_reject_invalid_serialized_bindings() {
     absent.ta_input_bindings[0].input = u32::MAX;
     assert!(rejected(&absent).contains("input kind"));
 
-    for body in ["plot(ta.sma(close, n))", "plot(ta.rsi(close, n))"] {
+    let flagged = |body: &str| {
         let mut p = compile(body);
-        p.ta_input_bindings[0].validate_on_call = true;
+        for binding in &mut p.ta_input_bindings {
+            binding.validate_on_call = true;
+        }
         p.header.runtime_abi_version = crate::TA_LENGTH_CALL_ABI_VERSION;
-        assert!(rejected(&p).contains("requires an eligible chart length"));
+        p
+    };
+    // Every int parameter may carry the flag, direct or calculated.
+    for body in [
+        "plot(ta.sma(close, n))",
+        "plot(ta.change(close, n))",
+        "plot(ta.rsi(close, n))",
+        "plot(ta.linreg(close, 5, n))",
+        "[a, c, d] = ta.macd(close, 3, n, 4)\nplot(a)",
+        "plot(ta.wma(close, n + 1))",
+        "plot(ta.sma(close, n + 1))",
+        "plot(ta.linreg(close, 5, n + 1))",
+    ] {
+        let p = flagged(body);
+        validate(&p).unwrap_or_else(|errors| panic!("{body}: {errors:?}"));
+        // The stored value is still the default, not the initialization value.
+        let mut q = p.clone();
+        q.inputs[0].defval = InputValue::Int(7);
+        assert!(rejected(&q).contains("default"), "{body}");
+        // An illegal default needs the smallest legal value.
+        q.inputs[0].constraints.min = None;
+        q.inputs[0].defval = InputValue::Int(-5);
+        assert!(rejected(&q).contains("default"), "{body}");
+        let binding = q.ta_input_bindings[0];
+        let min = q.ta_call_input_placeholder(&binding).expect("an int rule");
+        q.set_ta_inputs(&HashMap::from([(binding.target, min)]));
+        validate(&q).unwrap_or_else(|errors| panic!("{body}: {errors:?}"));
+        // Without the flag that value has no meaning.
+        q.ta_input_bindings[0].validate_on_call = false;
+        q.header.runtime_abi_version = crate::TA_INPUT_FORMULA_ABI_VERSION;
+        validate(&q).expect_err(body);
     }
-    let mut formula = compile("plot(ta.wma(close, n + 1))");
-    formula.ta_input_bindings[0].validate_on_call = true;
-    formula.header.runtime_abi_version = crate::TA_LENGTH_CALL_ABI_VERSION;
-    assert!(rejected(&formula).contains("target needs exactly one binding"));
+    // Decimal and percent parameters have no such value.
+    for body in [
+        "plot(ta.alma(close, 9, f, 6))",
+        "plot(ta.percentile_nearest_rank(close, 9, f))",
+    ] {
+        assert!(rejected(&flagged(body)).contains("requires an eligible chart length"));
+    }
+    // A formula's binding keeps its other rules.
+    let mut negated = flagged("plot(ta.wma(close, n + 1))");
+    negated.ta_input_bindings[0].negated = true;
+    assert!(rejected(&negated).contains("target needs exactly one binding"));
+    let mut other = flagged("plot(ta.wma(close, n + 1))");
+    other.ta_input_bindings[0].input = 1;
+    assert!(rejected(&other).contains("target needs exactly one binding"));
 }
 
 #[test]
@@ -295,6 +337,21 @@ fn request_lengths_cannot_inherit_a_chart_initialization_placeholder() {
         panic!("WMA state target");
     };
     p.ta_states[state as usize].params[param as usize] = 1;
+    assert!(rejected(&p).contains("requires an eligible chart length"));
+}
+
+#[test]
+fn request_formulas_cannot_inherit_a_chart_initialization_placeholder() {
+    let mut p = compile(
+        "x = ta.wma(close, b * 2)\nplot(x)\nplot(request.security(syminfo.tickerid, '1D', x))",
+    );
+    assert_eq!(p.ta_input_formulas.len(), 1);
+    let binding = p.ta_input_bindings[0];
+    p.ta_input_bindings[0].validate_on_call = true;
+    p.header.runtime_abi_version = crate::TA_LENGTH_CALL_ABI_VERSION;
+    validate(&p).unwrap();
+    p.inputs[binding.input as usize].defval = InputValue::Int(0);
+    p.set_ta_inputs(&HashMap::from([(binding.target, 1)]));
     assert!(rejected(&p).contains("requires an eligible chart length"));
 }
 

@@ -3854,6 +3854,12 @@ fn slot_gc_depths(program: &CsilProgram) -> Vec<(u32, bool)> {
                 CsilInstr::ReadUserSlot { slot, offset } => (*slot, *offset),
                 CsilInstr::ReadUserSlotDynamic { slot } => (*slot, program.metadata.max_bars_back),
                 CsilInstr::WindowMean { slot, length } => (*slot, length.saturating_sub(1)),
+                // A run-time `ta.wma` reads its own observation ring and only
+                // the current cell of its slot.
+                CsilInstr::WindowStatisticDynamic {
+                    func: pinewasm_hir::TaFunc::Wma,
+                    ..
+                } => continue,
                 CsilInstr::WindowMeanDynamic { slot }
                 | CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic { slot, .. } => {
@@ -4976,7 +4982,38 @@ impl<'p> TypeInference<'p> {
                 results.push(VTy::F64);
                 stack.push(Cell::Ty(VTy::F64));
             }
-            I::WindowMeanDynamic { .. } => return Err(unsupported(instr)),
+            I::WindowMeanDynamic { slot }
+            | I::WindowStatisticDynamic {
+                slot,
+                func: pinewasm_hir::TaFunc::Wma,
+            } => {
+                let fresh = self.consult(*slot);
+                if self.slot_pin[*slot as usize].is_none()
+                    && self.pin_fresh_slot(*slot, VTy::F64, fresh)?
+                {
+                    return Ok(None);
+                }
+                if self.slot_pin[*slot as usize] != Some(VTy::F64) {
+                    return Err(AotError::TypeConflict(format!(
+                        "run-time window average over non-f64 slot {slot}"
+                    )));
+                }
+                if matches!(instr, I::WindowMeanDynamic { .. }) {
+                    // `ta.sma` truncates a length that carries a fraction.
+                    let length = pop!();
+                    let Some(ty) = self.demand_numeric(&length, pc)? else {
+                        return Ok(None);
+                    };
+                    ops.push(ty);
+                } else {
+                    // `ta.wma` takes an int. A fractional int never reaches
+                    // the length (`fraction::reads_whole_part`).
+                    demand_pop!(VTy::I64);
+                    ops.push(VTy::I64);
+                }
+                results.push(VTy::F64);
+                stack.push(Cell::Ty(VTy::F64));
+            }
             I::WindowExtremumDynamic { slot, .. } => {
                 let fresh = self.consult(*slot);
                 if self.slot_pin[*slot as usize].is_none()
@@ -4997,6 +5034,8 @@ impl<'p> TypeInference<'p> {
                 results.push(VTy::F64);
                 stack.push(Cell::Ty(VTy::F64));
             }
+            // The run-time median, mode and range need a sorting or scanning
+            // kernel that the linked runtime does not export.
             I::WindowStatisticDynamic { .. } => return Err(unsupported(instr)),
             I::EmaSimpleDynamic { .. } => {
                 // Only the standalone WebAssembly tier lowers a run-time EMA

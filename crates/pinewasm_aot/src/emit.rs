@@ -2149,7 +2149,8 @@ pub(crate) struct SlotLayout {
     ema: Vec<Option<EmaLayout>>,
 }
 
-/// Dense observation rings are independent of bar-indexed slot history.
+/// Dense observation rings of the fixed and run-time `ta.sma` and the
+/// run-time `ta.wma`, independent of bar-indexed slot history.
 /// Metadata stores last-bar-plus-one, observation count, bar-start count,
 /// and the overwritten current-bar cell used for same-bar replacement.
 pub(crate) const SMA_META_BYTES: u32 = 24;
@@ -2211,10 +2212,12 @@ fn lane_read(instruction: &CsilInstr) -> Option<u32> {
         CsilInstr::ReadUserSlot { slot, offset } if *offset != 0 => Some(*slot),
         CsilInstr::ReadUserSlotDynamic { slot }
         | CsilInstr::WindowMean { slot, .. }
-        | CsilInstr::WindowMeanDynamic { slot }
         | CsilInstr::WindowExtremumDynamic { slot, .. }
-        | CsilInstr::WindowStatisticDynamic { slot, .. }
         | CsilInstr::EmaSimpleDynamic { slot } => Some(*slot),
+        // A run-time average reads its own observation ring, not the lane.
+        CsilInstr::WindowStatisticDynamic { slot, func } if *func != pinewasm_hir::TaFunc::Wma => {
+            Some(*slot)
+        }
         _ => None,
     }
 }
@@ -2280,8 +2283,14 @@ fn slot_rings(program: &CsilProgram, slot_count: usize) -> Result<Vec<u32>, AotE
                 CsilInstr::WindowMean { slot, length } => {
                     (*slot as usize, length.saturating_sub(1))
                 }
-                CsilInstr::WindowMeanDynamic { slot }
-                | CsilInstr::WindowExtremumDynamic { slot, .. }
+                // A run-time average reads its own observation ring
+                // ([`SmaLayout`]) and only the current cell of its slot.
+                CsilInstr::WindowMeanDynamic { .. }
+                | CsilInstr::WindowStatisticDynamic {
+                    func: pinewasm_hir::TaFunc::Wma,
+                    ..
+                } => continue,
+                CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic { slot, .. } => {
                     (*slot as usize, pinewasm_csil::MAX_WINDOW_LENGTH - 1)
                 }
@@ -2344,12 +2353,34 @@ impl SlotLayout {
                 ));
             }
         }
+        // Each averaged slot's observation ring. A fixed mean needs its slot
+        // ring's cells; a run-time average may be asked for the longest legal
+        // window, whatever its slot's own ring is.
+        let mut observations = vec![0u32; rings.len()];
+        for instruction in program.functions.iter().flat_map(|function| &function.code) {
+            let (slot, cells) = match instruction {
+                CsilInstr::WindowMean { slot, .. } => (*slot as usize, rings[*slot as usize]),
+                CsilInstr::WindowMeanDynamic { slot }
+                | CsilInstr::WindowStatisticDynamic {
+                    slot,
+                    func: pinewasm_hir::TaFunc::Wma,
+                } => (
+                    *slot as usize,
+                    pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two(),
+                ),
+                _ => continue,
+            };
+            observations[slot] = observations[slot].max(cells);
+        }
         let mut sma = vec![None; rings.len()];
         for instruction in program.functions.iter().flat_map(|function| &function.code) {
             let slot = match instruction {
-                CsilInstr::WindowMean { slot, .. } | CsilInstr::WindowMeanDynamic { slot } => {
-                    *slot as usize
-                }
+                CsilInstr::WindowMean { slot, .. }
+                | CsilInstr::WindowMeanDynamic { slot }
+                | CsilInstr::WindowStatisticDynamic {
+                    slot,
+                    func: pinewasm_hir::TaFunc::Wma,
+                } => *slot as usize,
                 _ => continue,
             };
             if sma[slot].is_some() {
@@ -2357,21 +2388,20 @@ impl SlotLayout {
             }
             sma[slot] = Some(SmaLayout {
                 relative_offset: bytes - offsets[slot],
-                mask: rings[slot] - 1,
+                mask: observations[slot] - 1,
             });
-            bytes = rings[slot]
+            bytes = observations[slot]
                 .checked_mul(8)
                 .and_then(|cells| cells.checked_add(SMA_META_BYTES))
                 .and_then(|state| bytes.checked_add(state))
                 .ok_or_else(|| {
                     AotError::UnsupportedOpcode(
-                        "SMA observation history exceeds the wasm32 address space".into(),
+                        "observation history exceeds the wasm32 address space".into(),
                     )
                 })?;
             if standalone_wasm && u64::from(bytes) > MEMORY_MAX_PAGES * 65536 {
                 return Err(AotError::UnsupportedOpcode(
-                    "SMA observation history exceeds the standalone WebAssembly memory maximum"
-                        .into(),
+                    "observation history exceeds the standalone WebAssembly memory maximum".into(),
                 ));
             }
         }
@@ -2479,7 +2509,7 @@ impl SlotLayout {
     }
 
     pub(crate) fn sma(&self, slot: u32) -> SmaLayout {
-        self.sma[slot as usize].expect("SMA instruction has a planned observation ring")
+        self.sma[slot as usize].expect("window average has a planned observation ring")
     }
 
     pub(crate) fn ema(&self, slot: u32) -> EmaLayout {
@@ -3005,29 +3035,15 @@ fn emit_run(
 
     for binding in &program.ta_input_bindings {
         let rule = ta_input_rule(program, binding);
-        // A calculated parameter is evaluated here, once per run, with
-        // checked arithmetic; `t32c` records whether every step was valid.
-        // Body sites recompute it with wrapping operations, which agree
-        // because this check has already rejected every invalid selection.
-        let formula = program.ta_input_formula(binding.target);
-        match formula {
-            Some(ops) => emit_ta_formula_checked(
-                &mut f,
-                ops,
-                FormulaLocals {
-                    lhs: locals.ti1,
-                    rhs: locals.ti2,
-                    value: locals.ti3,
-                    one: locals.t32a,
-                    valid: locals.t32b,
-                    ok: locals.t32c,
-                },
-            ),
-            None => emit_ta_input_value(&mut f, program, binding, rule),
-        }
-        f.instruction(&I::LocalSet(locals.ti0));
+        // The value goes to `ti0` and the test for an illegal one to the
+        // stack. An int parameter, calculated or not, is evaluated here with
+        // checked arithmetic. Body sites recompute it with wrapping
+        // operations, which agree: an illegal selection stops here, or at the
+        // call before the site reads it.
         match rule {
             Some(pinewasm_hir::TaParamRule::FloatBits { positive }) => {
+                emit_ta_input_value(&mut f, program, binding, rule);
+                f.instruction(&I::LocalSet(locals.ti0));
                 // Reinterpret the host's exact bits. Ordered comparison with
                 // MAX rejects both infinities and NaNs.
                 f.instruction(&I::LocalGet(locals.ti0))
@@ -3045,6 +3061,8 @@ fn emit_run(
                 }
             }
             Some(pinewasm_hir::TaParamRule::Percent) => {
+                emit_ta_input_value(&mut f, program, binding, rule);
+                f.instruction(&I::LocalSet(locals.ti0));
                 f.instruction(&I::LocalGet(locals.ti0))
                     .instruction(&I::F64ReinterpretI64)
                     .instruction(&I::F64Const(0.0.into()))
@@ -3062,20 +3080,13 @@ fn emit_run(
                     .instruction(&I::I32Eqz)
                     .instruction(&I::I32Or);
             }
-            _ => {
-                let (min, max) = program.ta_input_bounds(binding).expect("validated binding");
-                emit_ta_integer_out_of_range(&mut f, locals.ti0, min, max);
-                if formula.is_some() {
-                    f.instruction(&I::LocalGet(locals.t32c))
-                        .instruction(&I::I32Eqz)
-                        .instruction(&I::I32Or);
-                }
-            }
+            _ => emit_ta_int_binding_checked(&mut f, program, binding, &locals),
         }
         f.instruction(&I::If(BlockType::Empty));
         if let Some(placeholder) = program.ta_call_input_placeholder(binding) {
-            // Initialize every engine state with a legal length. A guarded call
-            // may never run; if it does, the body checks the original selection.
+            // Initialize every engine state with a legal parameter. A guarded
+            // call may never run; if it does, the body checks the original
+            // selection before the call or its cost reads it.
             f.instruction(&I::I64Const(placeholder))
                 .instruction(&I::LocalSet(locals.ti0));
         } else {
@@ -3094,7 +3105,7 @@ fn emit_run(
         }
     }
 
-    // Like the TA engine, SMA observation state starts fresh on every run,
+    // Like the TA engine, observation state starts fresh on every run,
     // including reuse of a resident module. Counts define readable cells;
     // stale ring contents cannot become observations in a new evaluation.
     for (slot, state) in slots.sma.iter().enumerate() {
@@ -4184,11 +4195,12 @@ pub(crate) struct FormulaScratch {
 
 /// Push a calculated TA parameter with wrapping operations, for body sites.
 /// Only `Max` and `Min` use `scratch`; deeper postfix operands stay on the
-/// operand stack. Valid only after the run prelude: it evaluated the same
-/// formula over the same run-constant input cells with checked arithmetic
-/// and rejected the run on any overflow, zero divisor or out-of-range
-/// result, so these operations compute the same exact value and
-/// `i64.rem_s` never sees a zero divisor.
+/// operand stack. Valid only where [`emit_ta_int_binding_checked`] accepted
+/// the same formula over the same run-constant input cells, in the run
+/// prelude or, for a parameter checked at its call, just before this site. It
+/// stops the run on any overflow, zero divisor or out-of-range result, so
+/// these operations compute the same exact value and `i64.rem_s` never sees a
+/// zero divisor.
 pub(crate) fn emit_ta_formula_wrapping(
     f: &mut Function,
     ops: &[pinewasm_hir::TaFormulaOp],
@@ -4239,6 +4251,41 @@ pub(crate) fn emit_ta_binding_value(
     match program.ta_input_formula(binding.target) {
         Some(ops) => emit_ta_formula_wrapping(f, ops, scratch),
         None => emit_ta_input_value(f, program, binding, ta_input_rule(program, binding)),
+    }
+}
+
+/// Leave a bound int parameter's selected value in `ti0` and push whether it
+/// is illegal: outside its bounds, or a formula that overflows or divides by
+/// zero. No step can trap. Uses every int scratch local.
+pub(crate) fn emit_ta_int_binding_checked(
+    f: &mut Function,
+    program: &CsilProgram,
+    binding: &pinewasm_hir::TaInputBinding,
+    locals: &Locals,
+) {
+    let formula = program.ta_input_formula(binding.target);
+    match formula {
+        Some(ops) => emit_ta_formula_checked(
+            f,
+            ops,
+            FormulaLocals {
+                lhs: locals.ti1,
+                rhs: locals.ti2,
+                value: locals.ti3,
+                one: locals.t32a,
+                valid: locals.t32b,
+                ok: locals.t32c,
+            },
+        ),
+        None => emit_ta_input_value(f, program, binding, None),
+    }
+    f.instruction(&I::LocalSet(locals.ti0));
+    let (min, max) = program.ta_input_bounds(binding).expect("validated binding");
+    emit_ta_integer_out_of_range(f, locals.ti0, min, max);
+    if formula.is_some() {
+        f.instruction(&I::LocalGet(locals.t32c))
+            .instruction(&I::I32Eqz)
+            .instruction(&I::I32Or);
     }
 }
 
@@ -4368,8 +4415,14 @@ mod slot_write_tests {
                 CsilInstr::WindowMean { slot, length } => {
                     (*slot as usize, length.saturating_sub(1))
                 }
-                CsilInstr::WindowMeanDynamic { slot }
-                | CsilInstr::WindowExtremumDynamic { slot, .. }
+                // A run-time average reads its own observation ring
+                // ([`SmaLayout`]) and only the current cell of its slot.
+                CsilInstr::WindowMeanDynamic { .. }
+                | CsilInstr::WindowStatisticDynamic {
+                    func: pinewasm_hir::TaFunc::Wma,
+                    ..
+                } => continue,
+                CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic { slot, .. } => {
                     (*slot as usize, pinewasm_csil::MAX_WINDOW_LENGTH - 1)
                 }
@@ -4431,10 +4484,93 @@ mod slot_write_tests {
             .code
             .push(CsilInstr::WindowMeanDynamic { slot: 0 });
         assert_slot_rings_match(&program, slot_count);
+        // A run-time average reads its own observation ring, so it adds no
+        // bar history to its slot.
+        assert_eq!(slot_rings(&program, slot_count).unwrap()[0], 8);
+        program.functions[0]
+            .code
+            .push(CsilInstr::WindowExtremumDynamic {
+                slot: 0,
+                highest: true,
+            });
+        assert_slot_rings_match(&program, slot_count);
         assert_eq!(
             slot_rings(&program, slot_count).unwrap()[0],
             pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two()
         );
+    }
+
+    /// A program over one numeric slot and exactly `windows`, planned as a
+    /// standalone module plans it.
+    fn window_plan(windows: &[CsilInstr]) -> SlotLayout {
+        let mut program = pinewasm_compiler::compile(
+            "indicator('Window plan')\nx = close\ny = open\nplot(x + y)\n",
+            pinewasm_compiler::CompileOptions::default(),
+        )
+        .program
+        .unwrap();
+        assert!(program.series_slots.len() >= 2);
+        program.functions[0].code.extend_from_slice(windows);
+        let mut layout = history_fixture().1;
+        layout.slot_count = program.series_slots.len() as u32;
+        SlotLayout::plan(&program, &layout, SlotLanes::Standalone).unwrap()
+    }
+
+    #[test]
+    fn runtime_averages_keep_one_slot_cell_and_a_full_observation_ring() {
+        let ring = pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two();
+        for window in [
+            CsilInstr::WindowMeanDynamic { slot: 0 },
+            CsilInstr::WindowStatisticDynamic {
+                slot: 0,
+                func: pinewasm_hir::TaFunc::Wma,
+            },
+        ] {
+            let empty = window_plan(&[]);
+            let plan = window_plan(std::slice::from_ref(&window));
+            assert_eq!(plan.rings, empty.rings, "{window:?}");
+            assert_eq!(plan.rings[0], 1);
+            assert!(!plan.retains_history(0), "nothing reads the slot's lane");
+            assert_eq!(plan.sma(0).mask, ring - 1);
+            assert_eq!(plan.offsets[0] + plan.sma(0).relative_offset, empty.bytes);
+            assert_eq!(plan.bytes - empty.bytes, ring * 8 + SMA_META_BYTES);
+
+            // A fixed mean on the same slot shares the larger ring, in
+            // either order.
+            let fixed = CsilInstr::WindowMean { slot: 0, length: 5 };
+            for windows in [[window.clone(), fixed.clone()], [fixed, window]] {
+                let shared = window_plan(&windows);
+                assert_eq!(shared.rings[0], 8);
+                assert_eq!(shared.sma(0).mask, ring - 1, "{windows:?}");
+            }
+        }
+        // The other run-time statistics read bar history and have no ring.
+        let median = window_plan(&[CsilInstr::WindowStatisticDynamic {
+            slot: 0,
+            func: pinewasm_hir::TaFunc::Median,
+        }]);
+        assert_eq!(median.rings[0], ring);
+        assert!(median.sma[0].is_none());
+    }
+
+    #[test]
+    fn fixed_averages_keep_their_observation_offsets() {
+        let plan = window_plan(&[
+            CsilInstr::WindowMean { slot: 1, length: 5 },
+            CsilInstr::WindowMean { slot: 0, length: 3 },
+            CsilInstr::WindowMean { slot: 1, length: 2 },
+        ]);
+        assert_eq!(plan.rings[..2], [4, 8]);
+        let lanes: u32 = plan.rings.iter().map(|ring| ring * 8).sum();
+        // The first use in the code decides the order, not the slot number.
+        assert_eq!(plan.offsets[1] + plan.sma(1).relative_offset, lanes);
+        assert_eq!(plan.sma(1).mask, 7);
+        assert_eq!(
+            plan.offsets[0] + plan.sma(0).relative_offset,
+            lanes + 8 * 8 + SMA_META_BYTES
+        );
+        assert_eq!(plan.sma(0).mask, 3);
+        assert_eq!(plan.bytes, lanes + (8 + 4) * 8 + 2 * SMA_META_BYTES);
     }
 
     #[test]

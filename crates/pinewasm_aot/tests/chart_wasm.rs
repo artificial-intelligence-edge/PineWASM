@@ -2569,10 +2569,10 @@ fn every_public_fixture_matches_the_interpreter() {
     assert_eq!(
         (linked, refused, rerouted, compared, failing),
         (
-            50,
+            51,
             vec!["drawings.pine: unsupported opcode for AOT: table position replacement requires interpreter".to_string()],
             Vec::new(),
-            150,
+            153,
             0,
         ),
         "the linked chart fixture counts changed; review the boundary and update this assertion"

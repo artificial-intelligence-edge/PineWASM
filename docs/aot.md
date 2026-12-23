@@ -464,8 +464,8 @@ programs. Reproduce the current aggregate with:
 cargo xtask aot-census
 ```
 
-On the current 51 compiler-supported fixtures, 48 compile natively and
-3 use the interpreter-hosted tier; 31 of the native modules also pass the
+On the current 52 compiler-supported fixtures, 49 compile natively and
+3 use the interpreter-hosted tier; 32 of the native modules also pass the
 zero-import standalone audit. One hosted fixture is the `strategy()` source
 that places no orders and reads no broker state, so its module would have no
 host to return strategy results from. `inputs.pine` uses the hosted tier to
@@ -586,6 +586,13 @@ rings are internal working state (CSAW ABI §5.4), so this is a producer
 layout choice: the header's `ring_mask` still publishes the deepest ring, and
 the standalone WebAssembly exports, JSON protocol, parameter bounds, and
 256 MiB memory maximum are unchanged.
+
+A `ta.sma`, `ta.vwma` or `ta.wma` whose length is read on each bar keeps its
+window in an observation area after the slot rings, one for each average
+(two for `ta.vwma`). Each area holds 131,072 cells, about 1 MiB, because the
+length can reach 100,000. The slot itself keeps only its current value. The
+bar count is not known at build, so a module close to its memory maximum can
+build and then report that a longer run does not fit.
 
 standalone WebAssembly keeps current values in typed Wasm locals. When a slot has no past read,
 window reader, or persistent carry, its backing history writes and per-bar
@@ -1219,8 +1226,14 @@ input table; overflow, a zero divisor, `i64::MIN % -1` or a length outside
 serves every function above, the engine functions included. A calculated length
 with a formula table row, on the chart or in a request, is also evaluated once
 in the run prelude with the same checked arithmetic, and status 12 rejects an
-invalid selection before any bar runs, so status 14 is reached by a requested
-`ta.ema` length, whose formula is only inline. An `input.source` inside the
+invalid selection before any bar runs. Two invalid selections pass the prelude.
+A requested `ta.ema` length has its formula only inline, and reaches status 14.
+A binding with `validate_on_call`, direct or calculated, is checked where its
+call runs: a reached chart call stops with status 12. A request can share that
+call's binding, and a signal slice can remove the chart call when only the
+request uses its value; the request then stops with status 14. The slice never
+removes a `ta.sma` or `ta.change` call that follows inputs, so those stop with
+status 12. An `input.source` inside the
 expression reads its declared default, as everywhere in standalone
 WebAssembly. A destructured
 `request.security(sym, tf, ta.macd(source, fast, slow, signal))` with constant
@@ -1649,9 +1662,9 @@ programs as linked chart modules in an interpreter with no imports to offer,
 and requires each run to equal `pinewasm_vm::run`'s: plot lanes bit for bit,
 and color series, styles, alerts, logs, drawings and strategy results as the
 same wire values. `cargo xtask chart-test` builds the chart runtime and runs
-it. Of the 50 fixtures, all compile as linked chart modules; one
-(`drawings.pine`) hands its run back with status 6, as it does when it
-imports its host.
+it. Of the 52 fixtures, 51 compile as linked chart modules. The build refuses
+the other one (`drawings.pine`) because it moves a table, which needs the
+interpreter.
 
 The same suite sweeps the limits. It runs ten programs under the string
 budgets from none to one byte more than the run reserves (every one of them

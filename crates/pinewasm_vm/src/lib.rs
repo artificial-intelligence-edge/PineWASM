@@ -2928,7 +2928,7 @@ struct Vm {
     /// over the shared cell region their ring buffers index into.
     ta_state: ta::TaStates,
     /// Invalid run-constant lengths reported only when their call executes.
-    invalid_ta_calls: Vec<(u32, pinewasm_hir::TaInputBinding)>,
+    invalid_ta_calls: ta_input_install::InvalidCalls,
     /// Runtime-simple EMA lengths share the TA engine's smoothing primitive,
     /// keyed by their synthetic call-site slot.
     dynamic_ema: Vec<Option<DynamicEmaState>>,
@@ -5650,29 +5650,9 @@ impl Vm {
             ta_input_install::install(&program.ta_input_bindings, &resolver, &mut ta_values)
         {
             let binding = &program.ta_input_bindings[index];
-            let formula_inputs = program
-                .ta_input_formula(binding.target)
-                .map(pinewasm_hir::ta_formula_inputs);
             return Err(RuntimeError {
                 kind: RuntimeErrorKind::InvalidTaLength,
-                message: match (program.ta_input_bounds(binding), formula_inputs) {
-                    (Some((min, max)), Some(inputs)) => format!(
-                        "calculated length from inputs {{{}}} is outside the legal TA parameter range {min}..={max} or overflows",
-                        inputs
-                            .iter()
-                            .map(u32::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    (Some((min, max)), None) => format!(
-                        "input {} is outside the legal TA parameter range {min}..={max}",
-                        binding.input
-                    ),
-                    (None, _) => format!(
-                        "input {} violates the TA float parameter rule",
-                        binding.input
-                    ),
-                },
+                message: ta_input_install::invalid_length_message(program, binding),
                 bar_index: None,
                 instruction_offset: None,
                 span: None,
@@ -5718,8 +5698,7 @@ impl Vm {
         let state_bytes = planned_bytes
             .and_then(|bytes| {
                 invalid_ta_calls
-                    .capacity()
-                    .checked_mul(size_of::<(u32, pinewasm_hir::TaInputBinding)>())
+                    .reserved_bytes()
                     .and_then(|reserved| bytes.checked_add(reserved))
             })
             .ok_or_else(|| {
@@ -14435,6 +14414,22 @@ impl Vm {
         Ok(())
     }
 
+    /// The error of a reached call whose selected int parameter is illegal.
+    #[cold]
+    #[inline(never)]
+    fn invalid_ta_length(
+        &self,
+        program: &CsilProgram,
+        binding: &pinewasm_hir::TaInputBinding,
+        pc: usize,
+    ) -> RuntimeError {
+        self.fail(
+            RuntimeErrorKind::InvalidTaLength,
+            ta_input_install::invalid_length_message(program, binding),
+            pc,
+        )
+    }
+
     #[inline(never)]
     fn exec_window_mean(
         &mut self,
@@ -14835,6 +14830,12 @@ impl Vm {
                 }
             }
             CsilInstr::ReadUserSlot { slot, offset } => {
+                // Only `ta.change` reads its source's hidden slot back.
+                if *offset != 0 {
+                    if let Some(binding) = self.invalid_ta_calls.change(*slot).copied() {
+                        return Err(self.invalid_ta_length(program, &binding, pc));
+                    }
+                }
                 let value = vm_slots::slot_read(
                     &self.user_slots,
                     self.bar,
@@ -14983,6 +14984,9 @@ impl Vm {
             }
 
             CsilInstr::WindowMean { slot, length } => {
+                if let Some(binding) = self.invalid_ta_calls.mean(*slot).copied() {
+                    return Err(self.invalid_ta_length(program, &binding, pc));
+                }
                 self.exec_window_mean(*slot, *length, pc, budget)?;
             }
             CsilInstr::WindowMeanDynamic { slot } => {
@@ -15192,22 +15196,8 @@ impl Vm {
                         pc,
                     ));
                 };
-                if let Ok(index) = self
-                    .invalid_ta_calls
-                    .binary_search_by_key(state, |(state, _)| *state)
-                {
-                    let binding = &self.invalid_ta_calls[index].1;
-                    let (min, max) = program
-                        .ta_input_bounds(binding)
-                        .expect("validated chart TA length binding");
-                    return Err(self.fail(
-                        RuntimeErrorKind::InvalidTaLength,
-                        format!(
-                            "input {} is outside the legal TA parameter range {min}..={max}",
-                            binding.input
-                        ),
-                        pc,
-                    ));
+                if let Some(binding) = self.invalid_ta_calls.state(*state).copied() {
+                    return Err(self.invalid_ta_length(program, &binding, pc));
                 }
                 // Honest metering: window-rescanning functions cost
                 // their window length in total (one unit was already
@@ -17351,7 +17341,7 @@ impl Vm {
             fill_colors: std::mem::take(&mut st.fill_colors),
             ta_state: std::mem::take(&mut st.ta_state),
             // Native CALL_TA instructions perform their check in the module.
-            invalid_ta_calls: Vec::new(),
+            invalid_ta_calls: ta_input_install::InvalidCalls::default(),
             dynamic_ema: std::mem::take(&mut st.dynamic_ema),
             sma: std::mem::take(&mut st.sma),
             stack: std::mem::take(&mut st.stack),

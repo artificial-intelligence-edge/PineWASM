@@ -284,17 +284,24 @@ the native contract and requires the interpreter.
 
 Each user series slot has one ring of `ring(s)` 8-byte cells. `ring(s)` is a
 power of two large enough for the program's declared history requirement and
-for every history access and window over slot `s`; a slot read by an
-input-backed window is sized for that input's largest legal value. Rings are
+for every history access and bar-history window over slot `s`; a slot read by
+an input-backed window is sized for that input's largest legal value. Rings are
 laid out in slot order, so the cell for slot `s` and bar `b` is:
 
 ```text
 slots_base + 8*(ring(0) + ... + ring(s-1)) + (b & (ring(s) - 1))*8
 ```
 
-`slot_bytes` is the sum of `8*ring(s)` over every slot. The header publishes
-`ring_mask` as the deepest ring minus one; it is informational and does not
-locate any other slot's cells.
+A `ta.sma` call, and a `ta.wma` or `ta.vwma` call whose length is read on each
+bar, takes its window from an observation area instead, not from its slot's
+ring. An area belongs to one averaged slot and holds a small state record and
+its own ring; the area of an average with a run-time length has room for the
+longest legal window. Observation areas follow the last slot ring.
+
+`slot_bytes` is the sum of `8*ring(s)` over every slot, plus the observation
+areas and the other per-site state after the rings. The header publishes
+`ring_mask` as the deepest slot ring minus one; it is informational, does not
+locate any other slot's cells, and does not cover observation areas.
 
 Float and integer values occupy all 8 bytes. Bool3, color, string, and
 reference values occupy the low 4 bytes; the high 4 bytes are padding and
@@ -733,8 +740,9 @@ a compatible host may map it through the embedded program's source map.
 
 A chart-tier module returns 6 when an executed TA call cannot represent its
 selected length as a legal native window. This applies to dynamic
-`ta.highest` and `ta.lowest` and to directly input-bound `ta.ema`,
-`ta.rma`, `ta.wma`, and `ta.hma` lengths checked at the call. The usual
+`ta.highest`, `ta.lowest`, `ta.sma`, `ta.vwma` and `ta.wma` lengths and to
+input-backed int parameters checked at the call (`validate_on_call`,
+[the IR reference](../ir.md)). The usual
 interpreter replay reproduces the error on its bar and the preceding effects.
 
 Status 8 is a module-integrity failure: a correctly emitted module's linked
@@ -754,8 +762,9 @@ eagerly validated input-backed TA parameter is outside its legal range.
 
 A standalone WebAssembly artifact can also return 12 at an executed
 instruction. It records the failing bar and instruction offset for an
-invalid dynamic `ta.highest` or `ta.lowest` length, a directly input-bound
-moving average length checked at the call, or a run-time-length `ta.ema`
+invalid dynamic `ta.highest`, `ta.lowest`, `ta.sma`, `ta.vwma` or `ta.wma`
+length, an input-backed int parameter checked at the call, or a
+run-time-length `ta.ema`
 whose length is invalid or changes during the run. In either phase,
 standalone WebAssembly reports "Indicator failure: TA input length out of
 range", corresponding to the interpreter's `RuntimeErrorKind::InvalidTaLength`.
@@ -772,7 +781,7 @@ WebAssembly glue reports a fixed message.
   interpreter's ceiling) stops the run when it first executes: "Indicator
   failure: this request.security timeframe is not available in standalone
   WebAssembly".
-- 14: a compound request's input-bound `ta.*` length is out of range when the
+- 14: a compound request's input-backed `ta.*` length is out of range when the
   request first executes: "Indicator failure: request.security length is out
   of range".
 - 15: the artifact carries a kept `int / int` quotient, and the integers that

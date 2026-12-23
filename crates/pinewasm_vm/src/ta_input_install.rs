@@ -30,29 +30,108 @@ impl Resolve for ProgramInputs<'_> {
 
 impl ProgramInputs<'_> {
     /// Invalid selections still need a legal engine allocation. Retain
-    /// their state and binding separately so only an executed call fails.
-    pub(crate) fn invalid_calls(&self) -> Vec<(u32, TaInputBinding)> {
-        let mut invalid: Vec<_> = self
-            .program
-            .ta_input_bindings
-            .iter()
-            .filter_map(|binding| {
-                if !binding.validate_on_call
-                    || self
-                        .program
-                        .resolve_ta_input(binding, self.inputs.get(&binding.input))
-                        .is_some()
-                {
-                    return None;
-                }
-                match binding.target {
-                    TaInputTarget::State { state, .. } => Some((state, *binding)),
-                    _ => None,
-                }
-            })
-            .collect();
-        invalid.sort_unstable_by_key(|(state, _)| *state);
+    /// their bindings separately so only an executed call fails.
+    pub(crate) fn invalid_calls(&self) -> InvalidCalls {
+        let mut invalid = InvalidCalls::default();
+        for binding in &self.program.ta_input_bindings {
+            if !binding.validate_on_call
+                || self
+                    .program
+                    .resolve_ta_binding(binding, |input| self.inputs.get(&input).cloned())
+                    .is_some()
+            {
+                continue;
+            }
+            match binding.target {
+                TaInputTarget::State { state, .. } => invalid.states.push((state, *binding)),
+                TaInputTarget::Sma { slot } => invalid.means.push((slot, *binding)),
+                TaInputTarget::Change { slot } => invalid.changes.push((slot, *binding)),
+            }
+        }
+        // A stable sort keeps the first invalid parameter of one state first.
+        for calls in [
+            &mut invalid.states,
+            &mut invalid.means,
+            &mut invalid.changes,
+        ] {
+            calls.sort_by_key(|(id, _)| *id);
+            calls.dedup_by_key(|(id, _)| *id);
+        }
         invalid
+    }
+}
+
+/// The calls of one run whose selected int parameter is illegal, by the
+/// instruction that reads it: the TA state of `CallTa`, and the source slot of
+/// `WindowMean` and of the `ReadUserSlot` that `ta.change` looks back with.
+/// Each list is sorted and holds one binding for a call.
+#[derive(Default)]
+pub(crate) struct InvalidCalls {
+    states: Vec<(u32, TaInputBinding)>,
+    means: Vec<(u32, TaInputBinding)>,
+    changes: Vec<(u32, TaInputBinding)>,
+}
+
+impl InvalidCalls {
+    /// The heap bytes the lists hold, for the run's memory budget.
+    pub(crate) fn reserved_bytes(&self) -> Option<usize> {
+        [&self.states, &self.means, &self.changes]
+            .iter()
+            .try_fold(0_usize, |total, calls| {
+                calls
+                    .capacity()
+                    .checked_mul(size_of::<(u32, TaInputBinding)>())
+                    .and_then(|bytes| total.checked_add(bytes))
+            })
+    }
+
+    #[inline]
+    pub(crate) fn state(&self, state: u32) -> Option<&TaInputBinding> {
+        find(&self.states, state)
+    }
+
+    #[inline]
+    pub(crate) fn mean(&self, slot: u32) -> Option<&TaInputBinding> {
+        find(&self.means, slot)
+    }
+
+    #[inline]
+    pub(crate) fn change(&self, slot: u32) -> Option<&TaInputBinding> {
+        find(&self.changes, slot)
+    }
+}
+
+#[inline]
+fn find(calls: &[(u32, TaInputBinding)], id: u32) -> Option<&TaInputBinding> {
+    if calls.is_empty() {
+        return None;
+    }
+    let index = calls.binary_search_by_key(&id, |(id, _)| *id).ok()?;
+    Some(&calls[index].1)
+}
+
+/// What an illegal parameter reports, before the run or at its call.
+pub(crate) fn invalid_length_message(program: &CsilProgram, binding: &TaInputBinding) -> String {
+    let formula_inputs = program
+        .ta_input_formula(binding.target)
+        .map(pinewasm_hir::ta_formula_inputs);
+    match (program.ta_input_bounds(binding), formula_inputs) {
+        (Some((min, max)), Some(inputs)) => format!(
+            "calculated length from inputs {{{}}} is outside the legal TA parameter range {min}..={max} or overflows",
+            inputs
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        (Some((min, max)), None) => format!(
+            "input {} is outside the legal TA parameter range {min}..={max}",
+            binding.input
+        ),
+        (None, _) => format!(
+            "input {} violates the TA float parameter rule",
+            binding.input
+        ),
     }
 }
 
