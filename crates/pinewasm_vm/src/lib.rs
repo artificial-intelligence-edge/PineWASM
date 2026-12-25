@@ -39,6 +39,7 @@ use pinewasm_hir::{
 use pinewasm_mir::heap::{CollectionKind, ElemType, Heap, HeapObj, HeapRestoreError};
 use pinewasm_mir::{HandleId, Value};
 use pinewasm_span::Span;
+use pinewasm_tz::{DaySession, SessionMiss};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
@@ -3292,6 +3293,9 @@ struct Vm {
     /// place when a realtime tick appends a bar (see
     /// [`Vm::time_function_bucket_open`]).
     time_func_memo: HashMap<String, resample::BucketOpens>,
+    /// How far the feed has been checked against its day session, for a chart
+    /// bar past its end ([`Vm::session_bar_open`]).
+    session_scan: resample::SessionScan,
     /// Memoized compiled regex patterns for `str.match`. Most patterns are
     /// const strings; caching keeps the per-bar pure-call path cheap while
     /// still allowing dynamic series string patterns.
@@ -6062,6 +6066,7 @@ impl Vm {
             pivot_hlc_memo: HashMap::new(),
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
+            session_scan: resample::SessionScan::default(),
             regex_memo: HashMap::new(),
             regex_memo_bytes: 0,
             string_bytes_allocated: 0,
@@ -9160,14 +9165,22 @@ impl Vm {
         }
         let requested_step_ms = requested_seconds.saturating_mul(1000).max(1);
         let chart_step_ms = chart_seconds.saturating_mul(1000).max(1);
+        let intraday = requested_step_ms < MS_PER_DAY;
         if requested_seconds == chart_seconds {
-            let Some(open) = self.chart_time_for_offset(
-                bars_back.saturating_add(timeframe_bars_back),
-                chart_step_ms,
-                false,
-            ) else {
+            let offset = bars_back.saturating_add(timeframe_bars_back);
+            let Some((index, mut open)) = self.chart_open_for_offset(offset, chart_step_ms) else {
                 return Ok(None);
             };
+            if index.is_none() && intraday {
+                if let Some(session) = self.data.day_session() {
+                    let scan = &mut self.session_scan;
+                    if self.data.fills_session(session, chart_step_ms, scan) {
+                        let bar =
+                            self.session_bar_open(session, offset, chart_step_ms, pc, budget)?;
+                        open = bar.unwrap_or(open);
+                    }
+                }
+            }
             return Ok(Some((open, open.saturating_add(chart_step_ms))));
         }
 
@@ -9176,6 +9189,48 @@ impl Vm {
         else {
             return Ok(None);
         };
+        if let Some(session) = intraday.then(|| self.data.day_session()).flatten() {
+            let time = match target_index {
+                Some(index) => {
+                    // Grouping the feed also checks that every bar has a bucket.
+                    self.time_function_bucket_open(&requested, index, pc, budget)?;
+                    target_time
+                }
+                None => self
+                    .session_bar_open(session, bars_back, chart_step_ms, pc, budget)?
+                    .ok_or_else(|| self.session_clock_error(&requested, pc))?,
+            };
+            let mut bucket = session.bucket(&self.data.exchange_zone(), time, requested_step_ms);
+            if let (Ok(own), true) = (bucket, timeframe_bars_back != 0) {
+                let steps = timeframe_bars_back.saturating_neg();
+                let that_day = resample::session_bucket_that_day(
+                    &self.data.exchange_zone(),
+                    session,
+                    requested_step_ms,
+                    own.open_ms,
+                    steps,
+                );
+                bucket = match that_day {
+                    Some(bucket) => bucket,
+                    None => {
+                        // The bars of the feed tell which other days traded.
+                        self.time_function_bucket_open(&requested, self.bar, pc, budget)?;
+                        self.time_func_memo
+                            .get(&requested)
+                            .and_then(|opens| {
+                                opens.session_bucket_after(&self.data, own.open_ms, steps)
+                            })
+                            .unwrap_or(Err(SessionMiss::Outside))
+                    }
+                };
+            }
+            // The bar opens inside the session, so only a clock that changes there
+            // leaves it without a bucket.
+            return match bucket {
+                Ok(bucket) => Ok(Some((bucket.open_ms, bucket.close_ms))),
+                Err(_) => Err(self.session_clock_error(&requested, pc)),
+            };
+        }
         let base_open = match target_index {
             Some(index) => self.time_function_bucket_open(&requested, index, pc, budget)?,
             None => Some(Self::bucket_open_from_anchor(
@@ -9285,20 +9340,42 @@ impl Vm {
         None
     }
 
-    fn chart_time_for_offset(&self, bars_back: i64, step_ms: i64, close_time: bool) -> Option<i64> {
-        let (target_index, target_open) = self.chart_open_for_offset(bars_back, step_ms)?;
-        if let Some(index) = target_index {
-            return Some(if close_time {
-                self.data.time_close_at(index)
-            } else {
-                target_open
-            });
-        }
-        Some(if close_time {
-            target_open.saturating_add(step_ms)
-        } else {
-            target_open
-        })
+    /// Where the chart bar `bars_back` before the current one opens, for one after
+    /// the feed's last bar, when only bars of `session` come after it
+    /// ([`resample::session_bar_after`]). `None` when the clock changes on the way,
+    /// so that this cannot be counted.
+    fn session_bar_open(
+        &mut self,
+        session: DaySession,
+        bars_back: i64,
+        step_ms: i64,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Option<i64>, RuntimeError> {
+        let last = self.bars - 1;
+        let steps = (self.bar as i64)
+            .saturating_sub(bars_back)
+            .saturating_sub(last as i64);
+        // Each trading day on the way is looked at.
+        let days = steps / session.buckets_per_day(step_ms) + 1;
+        self.charge_extra_work(budget, days.unsigned_abs(), pc)?;
+        let (zone, last) = (self.data.exchange_zone(), self.data.time_at(last));
+        Ok(resample::session_bar_after(
+            &zone, session, step_ms, last, steps,
+        ))
+    }
+
+    /// `time(timeframe, bars_back)` met a day whose clock changes inside the
+    /// session.
+    fn session_clock_error(&self, timeframe: &str, pc: usize) -> RuntimeError {
+        self.fail(
+            RuntimeErrorKind::Unsupported,
+            format!(
+                "`time(\"{timeframe}\")`: {}",
+                self.data.session_clock_refusal(timeframe)
+            ),
+            pc,
+        )
     }
 
     /// The open time of the `requested_timeframe` bucket that chart bar
@@ -9359,7 +9436,7 @@ impl Vm {
                 let refusal = match self.time_func_memo.get_mut(requested_timeframe) {
                     Some(opens) => self.data.timeframe_bucket_refusal_incremental(
                         requested_timeframe,
-                        opens.clock_scan_mut(),
+                        opens.scan_mut(),
                     ),
                     None => self.data.timeframe_bucket_refusal(requested_timeframe),
                 };
@@ -17287,6 +17364,7 @@ pub(crate) struct AotVmState {
     pivot_hlc_memo: HashMap<i64, PivotHlcSeries>,
     pivot_states: HashMap<usize, PivotPointState>,
     time_func_memo: HashMap<String, resample::BucketOpens>,
+    session_scan: resample::SessionScan,
     regex_memo: HashMap<String, Result<Arc<Regex>, String>>,
     regex_memo_bytes: usize,
     string_bytes_allocated: usize,
@@ -17500,6 +17578,7 @@ impl AotVmState {
             pivot_hlc_memo: HashMap::new(),
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
+            session_scan: resample::SessionScan::default(),
             regex_memo: HashMap::new(),
             regex_memo_bytes: 0,
             string_bytes_allocated: 0,
@@ -17723,6 +17802,7 @@ impl Vm {
             pivot_hlc_memo: std::mem::take(&mut st.pivot_hlc_memo),
             pivot_states: std::mem::take(&mut st.pivot_states),
             time_func_memo: std::mem::take(&mut st.time_func_memo),
+            session_scan: st.session_scan,
             regex_memo: std::mem::take(&mut st.regex_memo),
             regex_memo_bytes: st.regex_memo_bytes,
             string_bytes_allocated: st.string_bytes_allocated,
@@ -17772,6 +17852,7 @@ impl Vm {
         st.pivot_hlc_memo = std::mem::take(&mut self.pivot_hlc_memo);
         st.pivot_states = std::mem::take(&mut self.pivot_states);
         st.time_func_memo = std::mem::take(&mut self.time_func_memo);
+        st.session_scan = self.session_scan;
         st.regex_memo = std::mem::take(&mut self.regex_memo);
         st.regex_memo_bytes = self.regex_memo_bytes;
         st.string_bytes_allocated = self.string_bytes_allocated;

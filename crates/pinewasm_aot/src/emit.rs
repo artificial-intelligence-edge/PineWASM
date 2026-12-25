@@ -117,15 +117,15 @@ fn append_metadata_sections(
         // Present only when the request must carry more than `version`,
         // `params` and `bars`: `timeframe` when the program reads the chart
         // timeframe, and the exchange's `timezone` and `session_hours` when
-        // it groups bars into buckets. The entry point refuses a request
-        // without them.
+        // it has a `request.security` or `time(timeframe)` lane. The entry
+        // point refuses a request without them.
         let mut required = Vec::new();
-        let groups_bars = !spec.projection.security_specs.is_empty();
+        let has_lane = !spec.projection.security_specs.is_empty();
         // A lane compares its timeframe with the chart's, too.
-        if spec.projection.reads_timeframe() || groups_bars {
+        if spec.projection.reads_timeframe() || has_lane {
             required.push("timeframe");
         }
-        if groups_bars {
+        if has_lane {
             required.extend(["timezone", "session_hours"]);
         }
         if !required.is_empty() {
@@ -1716,8 +1716,16 @@ fn emit_module(
     let period_addr = checked_add_u32(broker_cfg_addr, broker_cfg_aligned, "period match table")?;
     let period_len = checked_len_u32(period_table.len(), "period match table")?;
     let period_aligned = checked_align8(period_len, "period match table")?;
+    // The time zones a module that can group bars carries (`zones.rs`);
+    // empty, and so absent, in every other module.
+    let zone_table: &[u8] = standalone_wasm
+        .filter(|spec| spec.projection.groups_bars())
+        .map_or(&[], |_| crate::zones::zone_table());
+    let zone_addr = checked_add_u32(period_addr, period_aligned, "zone table")?;
+    let zone_len = checked_len_u32(zone_table.len(), "zone table")?;
+    let zone_aligned = checked_align8(zone_len, "zone table")?;
     // A linked chart module's host plan follows, read once by `chartInit`.
-    let host_plan_addr = checked_add_u32(period_addr, period_aligned, "chart host plan")?;
+    let host_plan_addr = checked_add_u32(zone_addr, zone_aligned, "chart host plan")?;
     let host_plan_len = chart
         .map(|plan| checked_len_u32(plan.len(), "chart host plan"))
         .transpose()?
@@ -1885,6 +1893,10 @@ fn emit_module(
             tables.resize((period_addr - tables_base) as usize, 0);
             tables.extend_from_slice(&period_table);
         }
+        if !zone_table.is_empty() {
+            tables.resize((zone_addr - tables_base) as usize, 0);
+            tables.extend_from_slice(zone_table);
+        }
         let tables_len = checked_len_u32(tables.len(), "standalone static tables")?;
         data.passive(tables);
         code.function(&emit_standalone_wasm_evaluate(
@@ -1897,6 +1909,7 @@ fn emit_module(
             tables_segment,
             tables_len,
             (period_addr, period_len),
+            (zone_addr, zone_len),
             max_bars,
             relocation_bound.expect("standalone mode has a relocation bound"),
         ));
@@ -3757,6 +3770,7 @@ fn emit_standalone_wasm_evaluate(
     tables_segment: u32,
     tables_len: u32,
     period_table: (u32, u32),
+    zone_table: (u32, u32),
     max_bars: u32,
     relocation_bound: StandaloneRelocationBound,
 ) -> Function {
@@ -3860,9 +3874,10 @@ fn emit_standalone_wasm_evaluate(
     status_gate(&mut f, tmp);
 
     // standalone_wasm_fill_lanes(json', len, slice_end, keytab, keytab_len),
-    // then the same call to standalone_wasm_fill_calendar_buckets in a
-    // module with a calendar request lane, and to
-    // standalone_wasm_fill_security_lanes in a module with any lane.
+    // then the same call with the zone table (zones, zones_len) to
+    // standalone_wasm_fill_calendar_buckets in a module with a calendar
+    // request lane, and to standalone_wasm_fill_security_lanes in a module
+    // with any lane.
     let mut fills = vec![standalone_wasm::FILL_LANES];
     if spec.projection.has_calendar_lane() {
         fills.push(standalone_wasm::FILL_CALENDAR_BUCKETS);
@@ -3875,8 +3890,12 @@ fn emit_standalone_wasm_evaluate(
             .instruction(&I::LocalGet(1))
             .instruction(&I::LocalGet(slice_end))
             .instruction(&I::I32Const(rt.reserved_hi() as i32))
-            .instruction(&I::I32Const(spec.keytab.len() as i32))
-            .instruction(&blob(fill))
+            .instruction(&I::I32Const(spec.keytab.len() as i32));
+        if fill != standalone_wasm::FILL_LANES {
+            f.instruction(&I::I32Const(zone_table.0 as i32))
+                .instruction(&I::I32Const(zone_table.1 as i32));
+        }
+        f.instruction(&blob(fill))
             .instruction(&I::If(BlockType::Empty));
         fail(&mut f);
         f.instruction(&I::End);

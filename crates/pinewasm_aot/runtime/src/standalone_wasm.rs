@@ -80,6 +80,8 @@ mod status {
     pub const SECURITY_SESSION_UNSETTLED: i32 = 16;
     pub const SECURITY_TIMEZONE_UNSUPPORTED: i32 = 17;
     pub const SECURITY_CALENDAR_CHART: i32 = 18;
+    pub const SECURITY_BAR_OUTSIDE_SESSION: i32 = 19;
+    pub const SECURITY_CLOCK_CHANGE: i32 = 20;
 }
 
 // ---------------------------------------------------------------------------
@@ -746,10 +748,16 @@ pub extern "C" fn standalone_wasm_set_status_error(code: i32) {
             b"Indicator failure: where this market's session starts each requested bucket is not settled in PineWASM yet",
         ]),
         status::SECURITY_TIMEZONE_UNSUPPORTED => set_err(&[
-            b"Indicator failure: standalone WebAssembly groups bars only on a fixed-offset exchange clock, and this request's timezone is not one",
+            b"Indicator failure: standalone WebAssembly groups bars only on a fixed-offset exchange clock or a time zone the module carries, and this request's timezone is neither",
         ]),
         status::SECURITY_CALENDAR_CHART => set_err(&[
             b"Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks or months yet",
+        ]),
+        status::SECURITY_BAR_OUTSIDE_SESSION => set_err(&[
+            b"Indicator failure: a bar opens outside this market's session, so no requested bucket holds it",
+        ]),
+        status::SECURITY_CLOCK_CHANGE => set_err(&[
+            b"Indicator failure: the exchange's clock changes during these bars, and where a requested bucket starts across a repeated or skipped hour is not settled in PineWASM yet",
         ]),
         status::HEAP_REROUTE => set_err(&[b"Indicator failure: native heap error"]),
         status::ALLOC_FAILED => set_alloc_err(),
@@ -1783,7 +1791,9 @@ unsafe fn key_table<'a>(keytab_ptr: *const u8, keytab_len: usize) -> Option<&'a 
 /// # Safety
 ///
 /// As for [`standalone_wasm_fill_lanes`], whose call over the same request
-/// and key table must have returned 0.
+/// and key table must have returned 0. For a nonzero `zones_len`, the
+/// module's zone table must be readable at `zones_ptr` for the instance's
+/// life (`zone_table`).
 #[no_mangle]
 pub unsafe extern "C" fn standalone_wasm_fill_security_lanes(
     json_ptr: *const u8,
@@ -1791,6 +1801,8 @@ pub unsafe extern "C" fn standalone_wasm_fill_security_lanes(
     slice_end: u32,
     keytab_ptr: *const u8,
     keytab_len: usize,
+    zones_ptr: *const u8,
+    zones_len: usize,
 ) -> i32 {
     // SAFETY: the caller upholds this function's contract.
     let tables = unsafe {
@@ -1802,10 +1814,27 @@ pub unsafe extern "C" fn standalone_wasm_fill_security_lanes(
     let (Some(text), Some(tab)) = tables else {
         return -1;
     };
-    match fill_security_pass(text, slice_end, tab) {
+    // SAFETY: the caller passes the module's zone table, which lives for
+    // the instance, or a zero length.
+    let zones = unsafe { zone_table(zones_ptr, zones_len) };
+    match fill_security_pass(text, slice_end, tab, zones) {
         Ok(()) => 0,
         Err(()) => -1,
     }
+}
+
+/// The module's zone table (`carried_zone`), empty for a zero length.
+///
+/// # Safety
+///
+/// For a nonzero `len`, `ptr..ptr + len` must be readable for the rest of
+/// the instance's life: the emitted entry point passes its static tables.
+unsafe fn zone_table(ptr: *const u8, len: usize) -> &'static [u8] {
+    if len == 0 || ptr.is_null() {
+        return &[];
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe { core::slice::from_raw_parts(ptr, len) }
 }
 
 /// What a calendar lane's status cell holds once
@@ -1813,7 +1842,12 @@ pub unsafe extern "C" fn standalone_wasm_fill_security_lanes(
 /// a charge, which is not negative, nor a negated status code.
 const CALENDAR_BUCKETS_WRITTEN: i64 = i64::MIN;
 
-fn fill_security_pass(text: &[u8], slice_end: u32, tab: &[u8]) -> Result<(), ()> {
+fn fill_security_pass(
+    text: &[u8],
+    slice_end: u32,
+    tab: &[u8],
+    zones: &'static [u8],
+) -> Result<(), ()> {
     let bars = load_u32(OFF_BARS);
     let builtin_base = load_u32(OFF_BUILTIN_BASE);
     let lane_addr = |lane: u32, bar: u32| builtin_base + lane * 8 * bars + bar * 8;
@@ -1834,7 +1868,7 @@ fn fill_security_pass(text: &[u8], slice_end: u32, tab: &[u8]) -> Result<(), ()>
         // A module with lanes requires the exchange's clock and session.
         let exchange = match exchange {
             Some(exchange) => exchange,
-            None => *exchange.insert(request_exchange(text)?),
+            None => *exchange.insert(request_exchange(text, zones)?),
         };
         let cell = u32::from(u16::from_le_bytes([entry.cell[6], entry.cell[7]]));
         // A calendar lane's cell: its written buckets' marker, or the status
@@ -1876,6 +1910,8 @@ pub unsafe extern "C" fn standalone_wasm_fill_calendar_buckets(
     slice_end: u32,
     keytab_ptr: *const u8,
     keytab_len: usize,
+    zones_ptr: *const u8,
+    zones_len: usize,
 ) -> i32 {
     // SAFETY: the caller upholds this function's contract.
     let tables = unsafe {
@@ -1887,13 +1923,21 @@ pub unsafe extern "C" fn standalone_wasm_fill_calendar_buckets(
     let (Some(text), Some(tab)) = tables else {
         return -1;
     };
-    match fill_calendar_pass(text, slice_end, tab) {
+    // SAFETY: the caller passes the module's zone table, which lives for
+    // the instance, or a zero length.
+    let zones = unsafe { zone_table(zones_ptr, zones_len) };
+    match fill_calendar_pass(text, slice_end, tab, zones) {
         Ok(()) => 0,
         Err(()) => -1,
     }
 }
 
-fn fill_calendar_pass(text: &[u8], slice_end: u32, tab: &[u8]) -> Result<(), ()> {
+fn fill_calendar_pass(
+    text: &[u8],
+    slice_end: u32,
+    tab: &[u8],
+    zones: &'static [u8],
+) -> Result<(), ()> {
     let bars = load_u32(OFF_BARS);
     let builtin_base = load_u32(OFF_BUILTIN_BASE);
     let lane_addr = |lane: u32, bar: u32| builtin_base + lane * 8 * bars + bar * 8;
@@ -1918,7 +1962,7 @@ fn fill_calendar_pass(text: &[u8], slice_end: u32, tab: &[u8]) -> Result<(), ()>
         };
         let exchange = match exchange {
             Some(exchange) => exchange,
-            None => *exchange.insert(request_exchange(text)?),
+            None => *exchange.insert(request_exchange(text, zones)?),
         };
         let cell = u32::from(u16::from_le_bytes([entry.cell[6], entry.cell[7]]));
         let out = BUILTIN_LANE_COUNT
@@ -1950,10 +1994,16 @@ fn calendar_buckets(
     // The interpreter refuses such market data whatever runs, so this comes
     // before any refusal a site would only report if it ran.
     check_nominal_closes(exchange.chart.seconds, bars, lane_addr)?;
-    let offset = exchange.calendar_grouping(calendar)?;
+    let zone = exchange.calendar_grouping(calendar)?;
     let chart_seconds = exchange.chart.seconds;
     for bar in 0..bars {
         let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
+        // The exchange's offset at the bar's nominal close
+        // (`calendar_month_bucket_id`, `calendar_week_bucket_id`).
+        let close = open
+            .saturating_add(chart_seconds.saturating_mul(1000))
+            .saturating_sub(1);
+        let offset = i64::from(zone.offset_at(close.div_euclid(1000)));
         store_i64(
             lane_addr(out, bar),
             calendar_bucket_id(open, chart_seconds, offset, calendar),
@@ -2059,9 +2109,10 @@ fn request_timeframe(text: &[u8]) -> Result<crate::calendar::ChartTimeframe, ()>
 /// The exchange clock and session a module with lanes groups bars on.
 #[derive(Clone, Copy)]
 struct Exchange {
-    /// The fixed offset east of UTC, in seconds, or `None` for a timezone
-    /// that is not a fixed offset (an IANA zone, whose clocks may change).
-    offset: Option<i32>,
+    /// The exchange's clock: a fixed offset, or the rules of a time zone the
+    /// module carries; `None` for any other name, which the sites that
+    /// group on it refuse.
+    zone: Option<pinewasm_tz::TimeZone<'static>>,
     session: pinewasm_tz::SessionShape,
     /// The chart timeframe: its nominal length (a month is 30 days),
     /// multiplier and unit class.
@@ -2069,36 +2120,62 @@ struct Exchange {
 }
 
 impl Exchange {
-    /// Whether bars can be grouped into buckets of `seconds`, mirroring
-    /// `pinewasm_vm`'s `MarketData::bucket_refusal` for a module, which has
-    /// no trading-day lane or host-supplied requested bars: `Ok` with the
-    /// offset to group on, or the status a reading site stops with.
-    fn grouping(self, seconds: i64) -> Result<i64, SecurityError> {
+    /// How the bars `0..bars` (opening at `time_at`) are grouped into buckets
+    /// of `seconds`, mirroring `pinewasm_vm`'s `MarketData::bucket_refusal`
+    /// and `resample` for a module, which has no trading-day lane or
+    /// host-supplied requested bars: `Ok` with the rule, or the status a
+    /// reading site stops with.
+    fn grouping(
+        self,
+        seconds: i64,
+        bars: u32,
+        time_at: &impl Fn(u32) -> i64,
+    ) -> Result<Rule, SecurityError> {
         use pinewasm_tz::SessionShape as S;
-        // No longer than the chart's: never refused. A literal still groups on
-        // its grid; the chart's own period (`Period::Own`) never reaches here.
+        let step_ms = seconds.saturating_mul(1000);
+        // No longer than the chart's: never refused, and grouped on its grid
+        // at the first bar's offset, so a repeated hour cannot merge two bars.
+        // The chart's own period (`Period::Own`) never reaches here.
         if seconds <= self.chart.seconds {
-            return Ok(self.offset.map_or(0, i64::from));
+            let shift_ms = match (self.zone, bars) {
+                (Some(zone), 1..) => offset_ms_at(&zone, time_at(0)),
+                _ => 0,
+            };
+            return Ok(Rule::Clock { shift_ms, step_ms });
         }
-        let offset = self
-            .offset
+        let zone = self
+            .zone
             .ok_or(SecurityError::Status(status::SECURITY_TIMEZONE_UNSUPPORTED))?;
-        let continuous =
-            self.session == S::Continuous || (self.session == S::Absent && offset == 0);
-        let settled = continuous || (seconds == 86_400 && self.session == S::WithinDay);
-        if !settled {
-            return Err(SecurityError::Status(status::SECURITY_SESSION_UNSETTLED));
+        let intraday = seconds < 86_400;
+        if let (true, S::SinglePeriod(session)) = (intraday, self.session) {
+            return session_miss(session, &zone, bars, time_at).map(|()| Rule::Session {
+                session,
+                zone,
+                width_ms: step_ms,
+            });
         }
-        Ok(i64::from(offset))
+        if intraday && clock_changes(&zone, bars, time_at) {
+            return Err(SecurityError::Status(status::SECURITY_CLOCK_CHANGE));
+        }
+        let continuous = self.session == S::Continuous
+            || (self.session == S::Absent && zone == pinewasm_tz::TimeZone::Fixed(0));
+        if continuous || (seconds == 86_400 && self.session.within_one_day()) {
+            Ok(Rule::Local { zone, step_ms })
+        } else {
+            Err(SecurityError::Status(status::SECURITY_SESSION_UNSETTLED))
+        }
     }
 
     /// Whether bars can be grouped into `calendar` weeks or months: `Ok`
-    /// with the offset to date bars on, or the status a reading site stops
+    /// with the clock to date bars on, or the status a reading site stops
     /// with. This mirrors `bucket_refusal_with` for a calendar request and
     /// never consults the chart's length: the interpreter exempts a
     /// calendar request only when its calendar is the chart's own (`W` on a
     /// `1W` chart), not when the chart is merely as long (`W` on `7D`).
-    fn calendar_grouping(self, calendar: Calendar) -> Result<i64, SecurityError> {
+    fn calendar_grouping(
+        self,
+        calendar: Calendar,
+    ) -> Result<pinewasm_tz::TimeZone<'static>, SecurityError> {
         use pinewasm_tz::SessionShape as S;
         // The interpreter dates a monthly chart's bar by its open plus a
         // nominal 30 days, which puts the February and March bars of every
@@ -2117,35 +2194,98 @@ impl Exchange {
             ));
         }
         // Every calendar bucket follows the exchange's date, so even the
-        // chart's own calendar needs its offset: no UTC fallback here.
-        let offset = self
-            .offset
+        // chart's own calendar needs its clock: no UTC fallback here.
+        let zone = self
+            .zone
             .ok_or(SecurityError::Status(status::SECURITY_TIMEZONE_UNSUPPORTED))?;
         let own = matches!(calendar, Calendar::Weeks(weeks)
             if self.chart.flags & timeframe_flag::WEEKLY != 0
                 && self.chart.multiplier == i64::from(weeks));
-        let continuous =
-            self.session == S::Continuous || (self.session == S::Absent && offset == 0);
-        if own || continuous || self.session == S::WithinDay {
-            Ok(i64::from(offset))
+        let continuous = self.session == S::Continuous
+            || (self.session == S::Absent && zone == pinewasm_tz::TimeZone::Fixed(0));
+        if own || continuous || self.session.within_one_day() {
+            Ok(zone)
         } else {
             Err(SecurityError::Status(status::SECURITY_SESSION_UNSETTLED))
         }
     }
 }
 
+/// The offset of `zone` east of UTC at the instant `time_ms`, in
+/// milliseconds (`pinewasm_vm::session::offset_at_ms`).
+fn offset_ms_at(zone: &pinewasm_tz::TimeZone<'_>, time_ms: i64) -> i64 {
+    i64::from(zone.offset_at(time_ms.div_euclid(1000))).saturating_mul(1000)
+}
+
+/// `time_ms` on the exchange's wall clock (`MarketData::local_time_at`).
+fn local_ms(zone: &pinewasm_tz::TimeZone<'_>, time_ms: i64) -> i64 {
+    time_ms.saturating_add(offset_ms_at(zone, time_ms))
+}
+
+/// Whether the offset differs from bar 0's at any later bar
+/// (`MarketData::clock_changes`).
+fn clock_changes(
+    zone: &pinewasm_tz::TimeZone<'_>,
+    bars: u32,
+    time_at: &impl Fn(u32) -> i64,
+) -> bool {
+    if matches!(zone, pinewasm_tz::TimeZone::Fixed(_)) || bars == 0 {
+        return false;
+    }
+    let first = offset_ms_at(zone, time_at(0));
+    (1..bars).any(|bar| offset_ms_at(zone, time_at(bar)) != first)
+}
+
+/// Whether every bar has an intraday bucket of `session`, and which status
+/// the first one without stops with (`MarketData::session_miss`): a bar
+/// outside the session, or a day whose clock changes between the session's
+/// open and close, including a day whose session opens twice because the
+/// clock went back.
+fn session_miss(
+    session: pinewasm_tz::DaySession,
+    zone: &pinewasm_tz::TimeZone<'_>,
+    bars: u32,
+    time_at: &impl Fn(u32) -> i64,
+) -> Result<(), SecurityError> {
+    const DAY_MS: i64 = 86_400_000;
+    let mut last_open: Option<i64> = None;
+    for bar in 0..bars {
+        match session.bucket(zone, time_at(bar), DAY_MS) {
+            Err(pinewasm_tz::SessionMiss::Outside) => {
+                return Err(SecurityError::Status(status::SECURITY_BAR_OUTSIDE_SESSION));
+            }
+            Err(pinewasm_tz::SessionMiss::ClockChange) => {
+                return Err(SecurityError::Status(status::SECURITY_CLOCK_CHANGE));
+            }
+            Ok(day)
+                if last_open.is_some_and(|open| {
+                    day.open_ms != open && day.open_ms.saturating_sub(open) < DAY_MS / 2
+                }) =>
+            {
+                return Err(SecurityError::Status(status::SECURITY_CLOCK_CHANGE));
+            }
+            Ok(day) => last_open = Some(day.open_ms),
+        }
+    }
+    Ok(())
+}
+
 /// The request's `timezone`, `session_hours` and `timeframe`, all required,
 /// from walks of its top-level keys: a fixed-offset timezone in the forms
-/// `pinewasm_tz::parse_fixed` reads (anything else is kept as `None`, for
-/// the sites that group on it to refuse), a session specification, and the
-/// chart timeframe.
-fn request_exchange(text: &[u8]) -> Result<Exchange, ()> {
+/// `pinewasm_tz::parse_fixed` reads or a zone the module carries (anything
+/// else is kept as `None`, for the sites that group on it to refuse), a
+/// session specification, and the chart timeframe.
+fn request_exchange(text: &[u8], zones: &'static [u8]) -> Result<Exchange, ()> {
     let chart = request_timeframe(text)?;
     let timezone = request_string_field(text, b"timezone")?
         .ok_or_else(|| set_err(&[b"missing required field: ", b"timezone"]))?;
     let session = request_string_field(text, b"session_hours")?
         .ok_or_else(|| set_err(&[b"missing required field: ", b"session_hours"]))?;
-    let offset = pinewasm_tz::parse_fixed(utf8_field(timezone, b"timezone")?);
+    let name = utf8_field(timezone, b"timezone")?;
+    let zone = match pinewasm_tz::parse_fixed(name) {
+        Some(offset) => Some(pinewasm_tz::TimeZone::Fixed(offset)),
+        None => carried_zone(zones, name),
+    };
     let session =
         pinewasm_tz::session_shape(utf8_field(session, b"session_hours")?).ok_or_else(|| {
             set_err(&[
@@ -2153,10 +2293,44 @@ fn request_exchange(text: &[u8]) -> Result<Exchange, ()> {
             ]);
         })?;
     Ok(Exchange {
-        offset,
+        zone,
         session,
         chart,
     })
+}
+
+/// The time zone `name` denotes in the module's zone table, matched without
+/// regard to ASCII case after surrounding whitespace is removed, as
+/// `pinewasm_tz::resolve` matches it: a fixed offset when the zone has only
+/// ever kept one. `None` for a name the table does not hold.
+///
+/// The table (`pinewasm_aot::zones`): a little-endian `u32` count, then per
+/// entry a `u8` name length, the lowercase ASCII name, and the `u32` offset
+/// and `u32` length of its TZif bytes from the table's start.
+fn carried_zone(zones: &'static [u8], name: &str) -> Option<pinewasm_tz::TimeZone<'static>> {
+    let name = name.trim().as_bytes();
+    let read_u32 = |at: usize| -> Option<usize> {
+        let bytes = zones.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+    };
+    let count = read_u32(0)?;
+    let mut at = 4usize;
+    for _ in 0..count {
+        let len = usize::from(*zones.get(at)?);
+        let entry = zones.get(at + 1..at + 1 + len)?;
+        let data_at = read_u32(at + 1 + len)?;
+        let data_len = read_u32(at + 5 + len)?;
+        at += 9 + len;
+        if entry.eq_ignore_ascii_case(name) {
+            let tzif = zones.get(data_at..data_at.checked_add(data_len)?)?;
+            let zone = pinewasm_tz::Zone::from_tzif(tzif)?;
+            return Some(match zone.constant_offset() {
+                Some(offset) => pinewasm_tz::TimeZone::Fixed(offset),
+                None => pinewasm_tz::TimeZone::Rules(zone),
+            });
+        }
+    }
+    None
 }
 
 /// A request field's bytes as text, or the error that it is not UTF-8.
@@ -2268,8 +2442,8 @@ mod security_source {
     /// Not a series: the lane is a compound expression evaluated once per
     /// higher-timeframe bucket (see [`eval_security_expr`]).
     pub const EXPR: u8 = 9;
-    /// A `time(timeframe)` call: each bar's bucket opening time, the open
-    /// time of the bucket's first bar, which is what `time` returns in PineWASM.
+    /// A `time(timeframe)` call: where each bar's bucket opens, which is the
+    /// open of its first bar unless the bucket belongs to a day session.
     pub const TIME_OPEN: u8 = 10;
 }
 
@@ -2959,8 +3133,10 @@ fn expr_window(
 /// same-feed model of `pinewasm_vm::resample`, without its intermediate
 /// vectors.
 ///
-/// Buckets follow the UTC clock ([`clock_bucket_id`]), not the feed's first
-/// bar; a bucket is a run of consecutive bars with the same bucket id. Its value is the requested
+/// Buckets follow the exchange's clock ([`clock_bucket_id`]), not the feed's
+/// first bar, and intraday buckets of a day session start at its open
+/// ([`pinewasm_tz::DaySession::bucket`]); a bucket is a run of consecutive
+/// bars with the same bucket id. Its value is the requested
 /// source over the aggregated bar (open first, high max, low min, close
 /// last, volume summed), or the compound expression evaluated once for the
 /// bucket. With lookahead off a chart bar sees its own bucket only on the
@@ -3018,16 +3194,14 @@ fn fill_security_lane(
     // first bar. It also has no lower-than-chart check: such a request
     // resamples into its own, narrower buckets.
     //
-    // Fixed buckets follow the exchange's clock: bar opens shifted by its
-    // fixed offset, for a session whose bucket starts are settled. Calendar
-    // buckets date each bar on that clock by its nominal close
-    // (`calendar_buckets`).
+    // Fixed buckets follow the exchange's clock: each bar's open on that
+    // clock, for a session whose bucket starts are settled, or walked from
+    // the open of a day session that holds every bar. Calendar buckets date
+    // each bar on that clock by its nominal close (`calendar_buckets`).
+    let time_at = |bar: u32| load_f64(lane_addr(LANE_TIME, bar)) as i64;
     let rule = match period {
         Period::Own => Rule::Own,
-        Period::Fixed(seconds) => Rule::Clock {
-            shift_ms: exchange.grouping(seconds)?.saturating_mul(1000),
-            step_ms: seconds.saturating_mul(1000),
-        },
+        Period::Fixed(seconds) => exchange.grouping(seconds, bars, &time_at)?,
         Period::Calendar(_) if written => Rule::Written,
         Period::Calendar(_) => return Err(SecurityError::Calendar),
     };
@@ -3041,7 +3215,17 @@ fn fill_security_lane(
         header.engine_lanes,
     )
     .ok_or(SecurityError::Malformed)?;
-    let time_at = |bar: u32| load_f64(lane_addr(LANE_TIME, bar)) as i64;
+    // The open of the bucket that holds `bar`, which also identifies it: no
+    // two days share it. `Exchange::grouping` has already refused a feed
+    // with a bar that no bucket holds.
+    let session_open = |session: pinewasm_tz::DaySession,
+                        zone: &pinewasm_tz::TimeZone<'_>,
+                        width_ms: i64,
+                        bar: u32| {
+        session
+            .bucket(zone, time_at(bar), width_ms)
+            .map_or(0, |bucket| bucket.open_ms)
+    };
 
     let gaps_on = flags & SECURITY_GAPS_ON != 0;
     let lookahead_on = flags & SECURITY_LOOKAHEAD_ON != 0;
@@ -3053,6 +3237,16 @@ fn fill_security_lane(
             first.saturating_add(shift_ms),
             step_ms,
         ),
+        Rule::Local { zone, step_ms } => clock_bucket_id(
+            local_ms(&zone, time_at(bar)),
+            local_ms(&zone, first),
+            step_ms,
+        ),
+        Rule::Session {
+            session,
+            zone,
+            width_ms,
+        } => session_open(session, &zone, width_ms, bar),
         // Every read of a bar's bucket precedes the store of its value
         // below, which overwrites it.
         Rule::Written => load_i64(lane_addr(lanes.out, bar)),
@@ -3131,8 +3325,13 @@ fn fill_security_lane(
             expr_state.prev_close = htf.close;
             value
         } else if source == security_source::TIME_OPEN {
-            // Integer milliseconds stored as f64, exact below 2^53.
-            load_f64(lane_addr(LANE_TIME, start))
+            // Integer milliseconds stored as f64, exact below 2^53. A day
+            // session's bucket opens on the clock, also when its first bars
+            // are missing; any other opens with its first bar.
+            match rule {
+                Rule::Session { .. } => id as f64,
+                _ => load_f64(lane_addr(LANE_TIME, start)),
+            }
         } else {
             htf_source(&htf, source)
         };
@@ -3169,8 +3368,20 @@ fn fill_security_lane(
 enum Rule {
     /// Each bar is its own bucket.
     Own,
-    /// Fixed-width buckets on the exchange's clock.
+    /// Fixed-width buckets of bar opens shifted by one offset (a width no
+    /// longer than the chart's, at the first bar's offset).
     Clock { shift_ms: i64, step_ms: i64 },
+    /// Fixed-width buckets of each bar's open on the exchange's wall clock.
+    Local {
+        zone: pinewasm_tz::TimeZone<'static>,
+        step_ms: i64,
+    },
+    /// Intraday buckets from the open of a day session.
+    Session {
+        session: pinewasm_tz::DaySession,
+        zone: pinewasm_tz::TimeZone<'static>,
+        width_ms: i64,
+    },
     /// The buckets [`calendar_buckets`] wrote into the output lane.
     Written,
 }

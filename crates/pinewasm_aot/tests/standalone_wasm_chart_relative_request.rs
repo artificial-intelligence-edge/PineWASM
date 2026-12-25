@@ -429,3 +429,36 @@ fn the_module_still_requires_the_exchange_fields() {
         }
     }
 }
+
+/// Only a module that can group bars carries the time zones to group them on.
+#[test]
+fn a_module_that_reads_only_the_charts_own_bars_carries_no_time_zones() {
+    let zones = |wasm: &[u8]| wasm.windows(5).filter(|bytes| *bytes == b"TZif2").count();
+    let own = |declarations: &str, held: Option<&str>| {
+        zones(&build(
+            &script(declarations, "timeframe.period", "on"),
+            held,
+        ))
+    };
+    assert_eq!(own("", None), 0);
+    // Blank text is the chart's own period, and so is a held blank input.
+    let blank = build(&script("", "\"\"", "on"), None);
+    let held = "tf = input.timeframe(\"60\", \"TF\")\n";
+    assert_eq!(zones(&blank), 0);
+    assert_eq!(zones(&build(&script(held, "tf", "on"), Some(""))), 0);
+    // Each of these can group: a literal, a calendar week, a held timeframe,
+    // one option of an input, and the hour a script asks of `time`.
+    let options = "tf = input.string(\"\", \"TF\", options = [\"\", \"60\"])\n";
+    for (declarations, timeframe, held) in [
+        ("", "\"60\"", None),
+        ("", "\"W\"", None),
+        (held, "tf", Some("60")),
+        (options, "tf", None),
+    ] {
+        let wasm = build(&script(declarations, timeframe, "on"), held);
+        assert!(zones(&wasm) > 50, "{declarations}{timeframe}");
+        assert!(wasm.len() > blank.len() + 50_000, "{}", wasm.len());
+    }
+    let change = "plot(timeframe.change(\"60\") ? 1 : 0)\n";
+    assert!(own(change, None) > 50);
+}

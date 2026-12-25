@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `38646e47d3f03db731dee3c9fcc7bb75dc2a4ddf86598831b34e8b3a95acd96b` |
-| `pinewasm_aot_runtime_broker.wasm` | `808645418829ffe63d52f1e54648fa33407056c532951513ea45a2c7b5ec365d` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `1547882ff8dd7620dd8e342821b7dce752933b5f2faf7b24ade31a045e505e50` |
+| `pinewasm_aot_runtime_broker.wasm` | `b4420ccd6c104b0e5c7dbc84d559994ab5c0b47d9bf238dfd50d2c7354ff4ead` |
 | `pinewasm_aot_runtime_ta.wasm` | `f743ff2f93248f27dd39ddacc94390139fa9b9c914feb19303daa33de830a5cb` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -757,8 +757,8 @@ Like the interpreter's `time`, a site compares the literal's length with the
 chart timeframe's: a shorter one reads `na` (and every bar is a change), the
 chart's own reads the bar's open time, and only a longer one reads a lane.
 That lane is a same-symbol `request.security` lane of a new source, the open
-time of each bucket's first bar, grouped as such a lane is: on the UTC clock,
-a width under a day from midnight and a wider one from the first bar's day.
+time of each bucket's first bar (where the bucket opens on the clock, for the
+intraday buckets of a day session), grouped as such a lane is.
 Its first read takes the interpreter's one-time charge of a unit per bar;
 every spelling of a timeframe (`"D"`, `"1D"`) keeps its own lane, as the
 interpreter keeps a cache entry, and a charge, per string. The interpreter
@@ -769,15 +769,14 @@ no charge and no need for the `timeframe` field. A calendar week or month
 follows trading days the request does not carry, so such a
 `timeframe.change` or `time` keeps `host.vm`, and a strategy refusal names
 `timeframe.change` for the former; so does a fixed width too long for a
-lane. The lane assumes the exchange keeps UTC, as a `request.security` lane
-does: for another exchange timezone the interpreter's fixed buckets start at
-that timezone's midnight instead.
+lane. The next section gives the clock and session that both kinds of lane
+group on.
 
 ### The exchange clock and session
 
-A module that groups bars into buckets, through a same-symbol
-`request.security` lane or a served `time(timeframe)` or
-`timeframe.change`, requires the request's `timeframe`, `timezone` and
+A module with a same-symbol `request.security` lane, a chart-relative one
+included, or a served `time(timeframe)` or `timeframe.change` on a fixed
+width, requires the request's `timeframe`, `timezone` and
 `session_hours` strings and lists them in `"required_fields"`. They are the market data's
 `syminfo.timezone` and `syminfo.session_hours` (`docs/runtime.md`, "Exchange
 time zones and sessions"); a host sends `"session_hours":""` when the feed
@@ -785,11 +784,17 @@ declares no session. A request without either is refused (`missing required
 field: timezone`), as is one whose `session_hours` is not a session
 specification.
 
-The module groups bars as the interpreter does, on the exchange's clock, but
-carries no time zone database: it reads only a fixed-offset `timezone`
-(`pinewasm_tz::parse_fixed`). The decision for each lane is made when the
-request fills it, and acted on only when a site reading it executes, as in
-the interpreter:
+The module groups bars as the interpreter does, on the exchange's clock. It
+reads a fixed-offset `timezone` (`pinewasm_tz::parse_fixed`), and carries the
+rules of the 97 exchange time zones that charting hosts offer
+(`crates/pinewasm_aot/src/zones.rs`, from the same embedded IANA release as
+the interpreter), under every name whose data in that release is the same, 226
+in all: `America/Denver` as well as `US/Mountain`, but not `Etc/GMT`, whose
+abbreviation is not that of `Etc/UTC`. Names match without regard to ASCII case
+and to spaces around them. Only a module that can group bars carries the zones,
+in its static tables: about 61 KB. A module whose lanes are all chart-relative
+carries none. The decision for each lane is made when the request fills it, and
+acted on only when a site reading it executes, as in the interpreter:
 
 - a chart-relative lane (`""`, `timeframe.period`, or a timeframe input
   that selects `""`): each bar is its own bucket, whatever the session or
@@ -797,25 +802,35 @@ the interpreter:
 - a literal no longer than the chart's timeframe: never refused, whatever
   the session or timezone. It still groups on its own grid, so a literal
   equal to the chart period puts two bars that open within one slot of that
-  grid in one bucket. On a fixed-offset clock the interpreter groups it the
-  same way; under any other timezone the module groups it on UTC, where the
-  interpreter holds the exchange's offset at the first bar;
-- a fixed offset, with buckets the session settles (`docs/runtime.md`'s
-  table, without a `tradingDay` lane, which requests do not carry): grouped
-  from local midnight, bar for bar as the interpreter groups them;
-- a fixed offset with a session that leaves the buckets' start unsettled:
+  grid in one bucket, at the exchange's offset at the first bar, as the
+  interpreter does. Under a timezone the module does not carry it groups on
+  UTC;
+- a fixed offset or a carried zone, with buckets the session settles
+  (`docs/runtime.md`'s table, without a `tradingDay` lane, which requests do
+  not carry): each bar's open read on the exchange's clock at that instant,
+  grouped from local midnight, or from the open of a day session for a width
+  under a day, bar for bar as the interpreter groups them;
+- a width under a day when the exchange's clock changes during the bars, or
+  between a day session's open and close (also a session that opens twice
+  on one day because the clock went back): status 20, `Indicator failure:
+  the exchange's clock changes during these bars, and where a requested
+  bucket starts across a repeated or skipped hour is not settled in PineWASM
+  yet` (the interpreter refuses the same grouping);
+- the same for a width under a day on a day session, when some bar opens outside
+  the session's hours or weekdays: status 19, `Indicator failure: a bar opens
+  outside this market's session, so no requested bucket holds it` (the
+  interpreter refuses the same grouping and names the bar);
+- a session that leaves the buckets' start unsettled:
   status 16, `Indicator failure: where this market's session starts each
   requested bucket is not settled in PineWASM yet` (the interpreter refuses
   the same grouping);
 - calendar weeks or months, which never take the exemption for a literal no
   longer than the chart (see "Calendar weeks and months");
-- any other timezone, an IANA name included: status 17, `Indicator failure:
-  standalone WebAssembly groups bars only on a fixed-offset exchange clock,
-  and this request's timezone is not one`. The interpreter follows such a
-  zone; a module refuses rather than group on a clock that may be wrong.
-  The module cannot tell an IANA name from an unknown one; a host sends a
-  timezone the interpreter accepts (its market-data validation refuses any
-  other).
+- any other timezone: status 17, `Indicator failure: standalone WebAssembly
+  groups bars only on a fixed-offset exchange clock or a time zone the module
+  carries, and this request's timezone is neither`. The interpreter follows
+  every zone of its database; a module refuses one it does not carry rather
+  than group on a clock that may be wrong.
 
 #### Calendar weeks and months
 
@@ -823,7 +838,7 @@ A same-symbol request for `W`, `nW`, `M` or `nM` groups bars by calendar
 date, as the interpreter does without a `timeClose` or `tradingDay` lane,
 which a request does not carry: each bar is dated by its nominal close (its
 open plus the chart timeframe's nominal length) minus one millisecond, read on
-the exchange's fixed-offset clock. A week starts on Monday; `n` weeks are
+the exchange's clock at that instant. A week starts on Monday; `n` weeks are
 blocks counted from the first Monday of the year that holds the week's
 Monday, so they restart each year; `n` months divide the absolute month index
 (`year * 12 + month - 1`) by `n`, so `3M` is calendar quarters and `12M`
@@ -866,8 +881,9 @@ Each calendar lane then decides, in this order, mirroring the interpreter's
 - a nominal length below the chart's (`W` on a `2W` or `8D` chart): status
   13, as the interpreter stops such a request. A fixed width below the chart
   is left to the host (`request_timeframes`), but a calendar lane refuses it;
-- a timezone that is not a fixed offset: status 17, even for the chart's own
-  calendar, because every calendar bucket follows the exchange's date;
+- a timezone that is neither a fixed offset nor a carried zone: status 17,
+  even for the chart's own calendar, because every calendar bucket follows
+  the exchange's date;
 - the chart's own calendar (`W` on a `1W` chart, `2W` on a `2W` chart): never
   refused, whatever the session;
 - otherwise grouped when the session is `24x7` (or `0000-0000`), absent on a
@@ -888,8 +904,8 @@ arithmetic at the literal's fixed offset, read by the shared
 upper-case `UTC` or `GMT` prefix is dropped, and what is left is a sign and
 one or two hour digits, four digits `HHMM`, or one or two digits on either
 side of a colon. Hours run to 14 and minutes to 59. Anything else keeps
-`host.vm`: an IANA name, whose clocks may change and whose rules a module
-does not carry, and a name the interpreter would stop on. An `na` time gives
+`host.vm`: an IANA name, whose clocks may change, and a name the
+interpreter would stop on. An `na` time gives
 `na`. A calendar call without a timezone
 reads the exchange timezone, which the request does not carry, and one whose
 timezone is chosen at run time reads a string the module does not have; both
@@ -1163,9 +1179,9 @@ over a fixed-width timeframe or calendar weeks or months (`W`, `2W`, `M`,
 `close`, `volume`, `hl2`, `hlc3`, `ohlc4`, `hlcc4`) or a compound expression.
 Each request is a key-table entry of kind 4; after the bars are loaded the
 runtime resamples them into one extra lane per request with the interpreter's
-same-feed model: buckets on the UTC clock (the module is not
-told a timezone, and the interpreter's default is UTC), so a `60` bucket opens
-on the hour whatever bar the feed starts on, and the interpreter's visibility
+same-feed model: buckets on the exchange's clock and session (see "The
+exchange clock and session"), whatever bar the feed starts on, and the
+interpreter's visibility
 rules for `gaps` and `lookahead` (with gaps
 on, a value appears on the bar where the visible bucket changes). A read is a
 lane load at the current bar. The lane is rebuilt on every evaluation from the

@@ -508,8 +508,11 @@ higher-timeframe bucket read the clock the exchange actually kept.
   script naming one stops the run (`Unsupported`).
 `syminfo.session_hours` declares the hours a symbol trades as a
 session specification on the exchange's clock (`"24x7"`, `"0930-1600"`,
-`"1700-1600:1234567"`). Where a higher-timeframe bucket starts depends on the
-session: intraday buckets can start at the session's
+`"1700-1600:1234567"`). The digits after the colon are the weekdays it trades,
+`1` for Sunday to `7` for Saturday. A session without them trades all seven days,
+so an exchange that closes at the weekend needs `"0930-1600:23456"`. Where a
+higher-timeframe bucket starts depends on the
+session: intraday buckets start at the session's
 open, and a session that opens the evening before belongs to the next day. Until
 the bucket start is settled for each case, `time(timeframe)`,
 `timeframe.change`, `request.security` and `ta.pivot_point_levels` group bars
@@ -520,8 +523,9 @@ only where the session leaves no doubt:
 | A chart-relative `request.security` (`""`, `timeframe.period`, or a timeframe input that selects `""`) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
 | Any other fixed timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket | — |
 | The chart's own calendar (`W` on a `1W` chart, `3M` on a `3M` chart) | always: each bar is grouped by its nominal close date, so bars that open in different weeks or months can merge. A calendar request on any other chart, a `7D` or `30D` one included, follows the rows below | — |
-| Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused |
-| One day | as above, or the session opens and closes within one local day, or the host supplies a `tradingDay` lane (which then groups the days) | refused |
+| Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused, unless the next row applies |
+| Under a day, when the session is one period within one local day (`0930-1600:23456`) | every bar opens inside the session, on one of its weekdays, and the exchange's clock does not change between the open and the close of a day with bars | refused, naming the first bar outside the session, or the clock |
+| One day | the session is `24x7`, or none is declared and the exchange keeps UTC, or the session opens and closes within one local day, or the host supplies a `tradingDay` lane (which then groups the days) | refused |
 | Several days (`2D`) | the session is `24x7`, or none is declared and the exchange keeps UTC | refused |
 | Weeks, months | as for one day | refused |
 
@@ -533,14 +537,76 @@ timeframe for `request.security` whatever the session;
 `tradingDay` lane its daily anchor follows the lane. A refusal
 stops the run when the grouping first executes (`Unsupported`, naming the
 timeframe and the session). Grouped buckets walk from local midnight on the
-exchange's clock, daylight-saving changes included.
+exchange's clock, daylight-saving changes included, except the ones described
+next.
+
+**Intraday buckets of a day session.** With the session `0930-1600`, the `60`
+buckets open at 09:30, 10:30, ... and the last one, from 15:30, closes at 16:00.
+The open is read on the clock of the bar's own date. A bucket opens there also
+when its first bars are missing, and `time(timeframe)` returns that open. For a
+timeframe above the chart's, `time_close(timeframe)` returns the bucket's close,
+which is never later than the session's. The chart's own timeframe has no such
+buckets: on a `60` chart, `time_close`, `time_close("")` and `time_close("60")`
+are the bar's open plus an hour, so 16:30 for the bar from 15:30. A width of the
+whole session or more gives one bucket a day.
+
+`timeframe_bars_back` steps through the session's buckets, empty ones included,
+and from one trading day to the next. PineWASM knows the hours and weekdays of a
+session, not its holidays and early closes. Between the feed's first and last bar
+it takes a weekday without bars for a holiday and steps over it; before and after
+them it counts every weekday of the session, so a live run can name a holiday as
+the next trading day where a later run does not. An early close looks like an
+afternoon without trades, whose buckets count. So the last bucket of such a day
+keeps its usual close, and an offset also steps through the hours after it: New
+York closed at 13:00 on 3 July 2024, and on the first bar of 5 July
+`time("60", timeframe_bars_back = 1)` is 15:30 on 3 July. TradingView, which
+knows the early close, steps over the closed hours to 12:30. An offset from or
+onto a day whose clock changes inside the session, or reads its open twice, is
+refused.
+
+**Chart bars past the end of the feed.** A negative `bars_back` can name a chart
+bar after the feed's last one:
+
+- `time("")` and `time_close("")` place it the chart's length apart, counted from
+  the current bar: on a daily chart the bar after Friday's is on Saturday. An
+  intraday chart that fills a session of one period within one local day goes on
+  along the session instead, inside its hours and then from the next trading day's
+  open. The feed shows such a chart when no bar opens outside the session and the
+  last bar opens where one of the session's bars of that length does. When the
+  clock changes inside the session on a day on the way, from the last bar's day to
+  the named bar's, or goes back over its close, the bars stay the chart's length
+  apart.
+- A timeframe between the chart's and a day on a day session returns the session's
+  bucket of that bar. After the feed's last bar only bars of the session count:
+  they go on at the chart's length to the end of that day, and then from the
+  next trading day's open. A bar of the feed outside the session, such as one of
+  the closing auction, does not change that. The call is refused when the clock
+  changes inside the session on a day on the way, or goes back over its close.
+  With `timeframe_bars_back`, a bucket on another day is looked up among the
+  days of the feed's bars, so a bar without a bucket is refused there as usual.
+- Every other timeframe and session counts in steps of the timeframe's length from
+  the feed's first bar, up to where the chart's length puts the bar. This is a
+  known limit: days, weeks and months count from the first bar there, so the
+  bucket can be another one than the feed gives the bar once it holds it. On a
+  30-minute chart of `0930-1600:23456` whose first bar opens at 09:30 on the same
+  clock and whose last one opens on a Friday at 15:30, `time("", bars_back = -1)`
+  is Monday at 09:30, and `time("D", bars_back = -1)` is still Friday at 09:30.
+
+Holidays and early closes to come are not known: every weekday of the session
+counts. `timeframe_bars_back` counts steps of the timeframe's own length for a
+timeframe of a day or more, and can land on a day without trading (**verified**:
+`a_bar_after_the_feed_is_the_one_a_longer_feed_holds`,
+`a_bar_outside_the_session_does_not_hide_the_next_bars_bucket` and
+`any_other_bucket_after_the_feed_counts_from_its_first_bar`, in
+`crates/pinewasm_vm/src/tests/day_session_buckets.rs`).
 
 **Size and host requirements.** The embedded database (TZif data, a name table
 and the reader) rides in the interpreter and so in the JavaScript package:
 measured on the release build, the embedded database adds 464,761 bytes
 (+4.8%) to `pinewasm_bg.wasm`, reaching 10,120,293 bytes, or 145,076 bytes
-(+4.4%) gzipped, reaching 3,462,227 bytes. A standalone module carries none of it (`docs/aot.md`): its runtime
-links only the fixed-offset and session readers. An IANA exchange or argument
+(+4.4%) gzipped, reaching 3,462,227 bytes. A standalone module that can group bars
+carries only the exchange time zones that charting hosts offer, about 61 KB, and
+any other module none (`docs/aot.md`). An IANA exchange or argument
 follows its own clock rather than UTC, `timestamp` with an IANA zone folds to the right
 instant at compile time, and a feed on a non-UTC exchange must declare its
 session for higher-timeframe buckets. Hosts must send a timezone PineWASM
@@ -556,7 +622,8 @@ time — modeled via the same RESAMPLE machinery as `request.security`, plus
 runtime session filtering. The chart feed is resampled to `timeframe`
 (memoized once per run per timeframe, then extended by each realtime-appended
 bar; see the realtime notes below), `bars_back` first shifts the chart bar,
-and `timeframe_bars_back` shifts the selected higher-timeframe bucket. The
+and `timeframe_bars_back` shifts the selected higher-timeframe bucket (through
+the session's buckets, for an intraday timeframe on a day session). The
 `timeframe`, `session`, and `timezone` arguments are runtime strings; invalid
 runtime values return `na`, not a panic. Session strings support `24x7`,
 comma-separated `HHMM-HHMM[:days]` windows, overnight spans, and fixed-offset
@@ -604,7 +671,8 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   calendar months and multiples of them start on the first trading day of
   the month (the trading-day lane, else the bar's close date in exchange
   time), weeks start on Monday and multi-week blocks restart at the year's
-  first Monday, a fixed width under a day walks from local midnight, and a
+  first Monday, a fixed width under a day walks from local midnight, or from
+  the open of a day session, and a
   width of a day or more walks from the first bar's local midnight. A
   timeframe shorter than the chart's makes `time` `na` and every bar a
   change; the chart's own makes every bar its own bucket. A literal or
@@ -1935,7 +2003,8 @@ selector.
   exchange clock (`syminfo.timezone`), not the feed's first bar: a width
   under a day walks from local midnight and restarts every day, so `60`
   buckets open on the hour and `240` buckets at 00:00, 04:00, ... whatever
-  bar the feed starts on. A width of a day or more, such as `7D`, walks from
+  bar the feed starts on. On a day session they walk from the session's open
+  instead (see [Exchange time zones and sessions](#exchange-time-zones-and-sessions)). A width of a day or more, such as `7D`, walks from
   local midnight of the first bar's day. `W` requests use Monday
   calendar weeks; multiweek blocks restart at the first Monday of the year
   containing that week's Monday. Host `tradingDay` date identities are used

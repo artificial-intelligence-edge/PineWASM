@@ -327,3 +327,305 @@ fn civil_dates_round_trip() {
     );
     assert_eq!(weekday_of(days_from_civil(2024, 1, 25)), 4);
 }
+
+/// The one period of `hours`.
+fn day_session(hours: &str) -> DaySession {
+    match session_shape(hours) {
+        Some(SessionShape::SinglePeriod(session)) => session,
+        other => panic!("{hours}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_session_with_one_period_keeps_its_hours_and_days() {
+    assert!(session_shape("0930-1600").is_some_and(SessionShape::within_one_day));
+    assert_eq!(
+        session_shape("0900-1130,1230-1500"),
+        Some(SessionShape::SeveralPeriods)
+    );
+    assert_eq!(
+        session_shape("0930-1600,0930-1600"),
+        Some(SessionShape::SeveralPeriods)
+    );
+    for hours in [
+        "24x7",
+        "0000-0000",
+        "1700-1600",
+        "0930-0000",
+        "1700-1700",
+        "",
+    ] {
+        let shape = session_shape(hours).expect(hours);
+        assert!(!shape.within_one_day(), "{hours}: {shape:?}");
+    }
+    // Digit 1 is Sunday.
+    assert_eq!(day_session("0930-1600:1").days, 0b000_0001);
+    assert_eq!(day_session("0930-1600:23456").days, 0b011_1110);
+    assert_eq!(day_session("0930-1600").days, 0b111_1111);
+}
+
+/// Widths in minutes against the open and close minute of the bucket that
+/// holds each bar of a `0930-1600` day, worked out by walking the buckets.
+#[test]
+fn buckets_start_at_the_sessions_open_and_end_at_its_close() {
+    const MINUTE: i64 = 60_000;
+    let session = day_session("0930-1600:23456");
+    for offset in [0, -5 * 3600, 5 * 3600 + 1800, 14 * 3600, -(14 * 3600)] {
+        let zone = TimeZone::Fixed(offset);
+        // Thursday 2024-01-04, local midnight.
+        let midnight = 19_726 * 86_400_000 - i64::from(offset) * 1000;
+        for width in [1, 7, 15, 45, 60, 90, 240, 389, 390, 391, 720, 1439] {
+            let (mut open, close) = (570, 960);
+            while open < close {
+                let end = (open + width).min(close);
+                let expected = SessionBucket {
+                    open_ms: midnight + open * MINUTE,
+                    close_ms: midnight + end * MINUTE,
+                };
+                for time in [
+                    expected.open_ms,
+                    expected.open_ms + 1,
+                    (expected.open_ms + expected.close_ms) / 2,
+                    expected.close_ms - 1,
+                ] {
+                    assert_eq!(
+                        session.bucket(&zone, time, width * MINUTE),
+                        Ok(expected),
+                        "offset {offset}, width {width}, time {time}"
+                    );
+                }
+                open = end;
+            }
+            for outside in [570 * MINUTE - 1, 960 * MINUTE, 0, 1439 * MINUTE] {
+                assert_eq!(
+                    session.bucket(&zone, midnight + outside, width * MINUTE),
+                    Err(SessionMiss::Outside)
+                );
+                assert!(!session.holds(&zone, midnight + outside), "{outside}");
+            }
+        }
+        assert!(session.holds(&zone, midnight + 570 * MINUTE));
+        assert!(session.holds(&zone, midnight + 960 * MINUTE - 1));
+        // Saturday and Sunday do not trade; Monday does.
+        let noon = midnight + 720 * MINUTE;
+        for (days, trades) in [(1, true), (2, false), (3, false), (4, true)] {
+            let bucket = session.bucket(&zone, noon + days * 86_400_000, 60 * MINUTE);
+            assert_eq!(bucket.is_ok(), trades, "{days} days after Thursday");
+            assert_eq!(session.holds(&zone, noon + days * 86_400_000), trades);
+        }
+    }
+}
+
+#[test]
+fn buckets_at_extreme_times_and_widths_do_not_panic() {
+    let session = day_session("0000-2359");
+    for time in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX] {
+        for width in [i64::MIN, -1, 0, 1, 60_000, i64::MAX] {
+            for offset in [0, i32::MIN, i32::MAX, -18_000] {
+                let _ = session.bucket(&TimeZone::Fixed(offset), time, width);
+            }
+        }
+    }
+}
+
+/// Every bucket of a day, by its number, is the one that holds its own open;
+/// the day and number of a bar lead back to its bucket.
+#[test]
+fn buckets_are_numbered_from_the_open_of_each_day() {
+    const MINUTE: i64 = 60_000;
+    let session = day_session("0930-1600:23456");
+    let zone = TimeZone::Fixed(-5 * 3600);
+    let thursday = 19_726;
+    for (width, per_day) in [(5, 78), (60, 7), (45, 9), (240, 2), (390, 1), (720, 1)] {
+        assert_eq!(session.buckets_per_day(width * MINUTE), per_day, "{width}");
+        for index in 0..per_day {
+            let bucket = session
+                .bucket_on(&zone, thursday, index, width * MINUTE)
+                .expect("a trading day");
+            for time in [bucket.open_ms, bucket.close_ms - 1] {
+                assert_eq!(session.bucket(&zone, time, width * MINUTE), Ok(bucket));
+                assert_eq!(
+                    session.position(&zone, time, width * MINUTE),
+                    (thursday, index)
+                );
+            }
+        }
+        // One past the last bucket is after the close.
+        assert_eq!(
+            session.bucket_on(&zone, thursday, per_day, width * MINUTE),
+            Err(SessionMiss::Outside)
+        );
+    }
+    // Thursday, Friday, the weekend, Monday.
+    let trades: Vec<bool> = (0..5)
+        .map(|day| session.trades_on(thursday + day))
+        .collect();
+    assert_eq!(trades, [true, true, false, false, true]);
+}
+
+#[test]
+fn trading_days_are_counted_by_weekday() {
+    // Against a walk over the calendar, for every set of weekdays.
+    for days in 1..128_u8 {
+        let digits: String = (1..=7_u8)
+            .filter(|digit| days >> (digit - 1) & 1 == 1)
+            .map(|digit| char::from(b'0' + digit))
+            .collect();
+        let session = day_session(&format!("0930-1600:{digits}"));
+        let trading: Vec<i64> = (19_600..19_900)
+            .filter(|day| session.trades_on(*day))
+            .collect();
+        let from = trading.len() / 2;
+        for (place, day) in trading.iter().enumerate() {
+            let steps = place as i64 - from as i64;
+            assert_eq!(
+                session.trading_day_after(trading[from], steps),
+                *day,
+                "{digits}: {steps}"
+            );
+            if steps >= 0 {
+                assert_eq!(
+                    session.trading_days_between(trading[from], *day),
+                    steps,
+                    "{digits}"
+                );
+            }
+        }
+        // From any day, one without trading too, the count ends on a day that
+        // trades.
+        for start in 19_750..19_757_i64 {
+            let after = trading.partition_point(|day| *day <= start);
+            let before = trading.partition_point(|day| *day < start);
+            assert_eq!(session.trading_day_after(start, 0), start);
+            for steps in 1..=20_usize {
+                assert_eq!(
+                    session.trading_day_after(start, steps as i64),
+                    trading[after + steps - 1],
+                    "{digits}: {steps} after {start}"
+                );
+                assert_eq!(
+                    session.trading_day_after(start, -(steps as i64)),
+                    trading[before - steps],
+                    "{digits}: {steps} before {start}"
+                );
+            }
+        }
+        // A day without trading may be the end of the count.
+        assert_eq!(
+            session.trading_days_between(trading[from], trading[from] + 700),
+            100 * i64::from(days.count_ones())
+        );
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn buckets_follow_the_clock_of_their_own_date() {
+    const MINUTE: i64 = 60_000;
+    let zone = resolve("America/New_York").expect("a zone");
+    let session = day_session("0930-1600:23456");
+    // The clocks changed on Sunday 2024-03-10 and Sunday 2024-11-03. Friday
+    // before and Monday after: 09:30 is another instant, and each day's
+    // buckets start there.
+    for (time, open, close) in [
+        (
+            1_709_908_200_000_i64,
+            1_709_908_200_000_i64,
+            1_709_911_800_000_i64,
+        ),
+        (1_709_930_700_000, 1_709_929_800_000, 1_709_931_600_000),
+        (1_710_163_800_000, 1_710_163_800_000, 1_710_167_400_000),
+        (1_730_490_300_000, 1_730_489_400_000, 1_730_491_200_000),
+        (1_730_730_600_000, 1_730_730_600_000, 1_730_734_200_000),
+    ] {
+        assert_eq!(
+            session.bucket(&zone, time, 60 * MINUTE),
+            Ok(SessionBucket {
+                open_ms: open,
+                close_ms: close
+            }),
+            "{time}"
+        );
+        let (day, index) = session.position(&zone, time, 60 * MINUTE);
+        assert_eq!(
+            session
+                .bucket_on(&zone, day, index, 60 * MINUTE)
+                .map(|b| b.open_ms),
+            Ok(open),
+            "{time}"
+        );
+    }
+    // A session that holds the changed hour has no buckets on that day only.
+    let night = day_session("0100-0900");
+    for (time, miss) in [
+        (1_709_967_600_000_i64, None),
+        (1_710_050_400_000, Some(SessionMiss::ClockChange)),
+        (1_710_140_400_000, None),
+    ] {
+        let bucket = night.bucket(&zone, time, 60 * MINUTE);
+        assert_eq!(bucket.err(), miss, "{time}: {bucket:?}");
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn a_session_the_clock_repeats_has_no_settled_buckets_on_that_day() {
+    const MINUTE: i64 = 60_000;
+    let zone = resolve("America/New_York").expect("a zone");
+    // Sunday 3 November 2024: the hour from 01:00 came twice, first at 05:00
+    // UTC. The hours before and after it came once.
+    let sunday = days_from_civil(2024, 11, 3);
+    for (hours, twice) in [
+        ("0100-0200", true),
+        ("0130-0145", true),
+        // Opens twice and closes once: the first opening already has none.
+        ("0130-0900", true),
+        ("0000-0059", false),
+        ("0000-0100", false),
+        ("0200-0300", false),
+        ("0930-1600", false),
+    ] {
+        let session = day_session(hours);
+        assert_eq!(session.opens_twice(&zone, sunday), twice, "{hours}");
+        let bucket = session.bucket_on(&zone, sunday, 0, 15 * MINUTE);
+        let miss = twice.then_some(SessionMiss::ClockChange);
+        assert_eq!(bucket.err(), miss, "{hours}");
+        for day in [sunday - 1, sunday + 1] {
+            assert!(!session.opens_twice(&zone, day), "{hours}");
+            assert!(session.bucket_on(&zone, day, 0, 15 * MINUTE).is_ok());
+        }
+    }
+    // The hour from 02:00 on 10 March 2024 never came: nothing opens twice.
+    let march = days_from_civil(2024, 3, 10);
+    for hours in ["0100-0200", "0200-0300", "0300-0400"] {
+        assert!(!day_session(hours).opens_twice(&zone, march), "{hours}");
+        assert!(!day_session(hours).closes_twice(&zone, march), "{hours}");
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn a_clock_that_goes_back_over_the_close_reads_it_twice() {
+    let zone = resolve("America/New_York").expect("a zone");
+    let sunday = days_from_civil(2024, 11, 3);
+    for (hours, twice) in [
+        ("0000-0130", true),
+        ("0000-0200", true),
+        // The last moment is 00:59:59.999, which came once.
+        ("0000-0100", false),
+        ("0000-0101", true),
+        ("0200-0300", false),
+        ("0930-1600", false),
+    ] {
+        let session = day_session(hours);
+        assert_eq!(session.closes_twice(&zone, sunday), twice, "{hours}");
+        for day in [sunday - 1, sunday + 1] {
+            assert!(!session.closes_twice(&zone, day), "{hours}");
+        }
+    }
+    // In Cairo the last hour of Thursday 31 October 2024 came twice.
+    let zone = resolve("Africa/Cairo").expect("a zone");
+    let thursday = days_from_civil(2024, 10, 31);
+    assert!(day_session("0000-2359").closes_twice(&zone, thursday));
+    assert!(!day_session("0000-2300").closes_twice(&zone, thursday));
+}

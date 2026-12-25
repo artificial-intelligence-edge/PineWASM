@@ -1440,8 +1440,14 @@ mod session_shape_tests {
         }
         assert_eq!(session_shape("24x7"), Some(S::Continuous));
         assert_eq!(session_shape("0000-0000:23456"), Some(S::Continuous));
-        assert_eq!(session_shape("0930-1600"), Some(S::WithinDay));
-        assert_eq!(session_shape("0900-1130,1230-1500"), Some(S::WithinDay));
+        assert!(matches!(
+            session_shape("0930-1600"),
+            Some(S::SinglePeriod(_))
+        ));
+        assert_eq!(
+            session_shape("0900-1130,1230-1500"),
+            Some(S::SeveralPeriods)
+        );
         assert_eq!(session_shape("1700-1600"), Some(S::Overnight));
         assert_eq!(session_shape("1700-1700"), Some(S::Overnight));
         assert_eq!(session_shape("0930-1600,1800-0200"), Some(S::Overnight));

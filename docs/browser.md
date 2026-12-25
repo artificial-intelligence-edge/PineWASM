@@ -528,8 +528,10 @@ A module that groups bars into higher-timeframe buckets (a same-symbol
 lists `"timeframe"`, `"timezone"` and `"session_hours"`: the chart
 timeframe and the market data's `syminfo.timezone` and
 `syminfo.session_hours`, sent as strings (`"session_hours":""` for none). It refuses a request without them. It groups
-bars on a fixed-offset clock only, and an executed site stops on an IANA
-timezone or an unsettled session with an `Indicator failure` message; see
+bars on a fixed offset or on one of the exchange time zones it carries. An
+executed site stops with an `Indicator failure` message on any other timezone,
+an unsettled session, a bar outside a day session, and intraday buckets across
+a clock change; see
 [the exchange clock and session](aot.md#the-exchange-clock-and-session).
 A module with a request also lists `request_timeframes`, the smallest
 timeframes in seconds of its requests that are not for the chart's own period:

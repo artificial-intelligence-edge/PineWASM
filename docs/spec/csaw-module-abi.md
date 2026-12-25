@@ -731,8 +731,10 @@ The complete v6 status namespace is:
 |   14 | `SECURITY_LENGTH_OUT_OF_RANGE`   | native standalone WebAssembly `run` | an executed compound `request.security` has a `ta.*` length outside 1..=100000 |
 |   15 | `INT_FRACTION_RANGE`  | native standalone WebAssembly `run`  | a whole number `f64` cannot hold exactly met a kept `int / int` quotient   |
 |   16 | `SECURITY_SESSION_UNSETTLED` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars into buckets whose start the request's session leaves unsettled |
-|   17 | `SECURITY_TIMEZONE_UNSUPPORTED` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars on an exchange clock that is not a fixed offset |
+|   17 | `SECURITY_TIMEZONE_UNSUPPORTED` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars on an exchange clock that is neither a fixed offset nor a time zone the module carries |
 |   18 | `SECURITY_CALENDAR_CHART` | native standalone WebAssembly `run` | an executed `request.security` groups a monthly chart's bars into calendar weeks or months |
+|   19 | `SECURITY_BAR_OUTSIDE_SESSION` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars into intraday buckets of a day session, and some bar opens outside the session |
+|   20 | `SECURITY_CLOCK_CHANGE` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars into intraday buckets, and the exchange's clock changes during the bars or inside a day's session |
 
 For statuses 1, 4, 5, 6, 7, 9, and 10, `run` writes the returned status to
 `err_code`, the failing bar to `err_bar`, and the failing program instruction
@@ -770,7 +772,7 @@ whose length is invalid or changes during the run. In either phase,
 standalone WebAssembly reports "Indicator failure: TA input length out of
 range", corresponding to the interpreter's `RuntimeErrorKind::InvalidTaLength`.
 
-Statuses 13 to 18 are used only inside a standalone WebAssembly
+Statuses 13 to 20 are used only inside a standalone WebAssembly
 artifact; generic CSAW chart-tier consumers do not receive them. Each writes
 the status, bar, and instruction offset like status 1, and the standalone
 WebAssembly glue reports a fixed message.
@@ -794,12 +796,23 @@ WebAssembly glue reports a fixed message.
   request's session leaves unsettled, where the interpreter refuses the same
   grouping: "Indicator failure: where this market's session starts each
   requested bucket is not settled in PineWASM yet".
-- 17: an executed request groups bars on an exchange clock that is not a
-  fixed offset: "Indicator failure: standalone WebAssembly groups bars only
-  on a fixed-offset exchange clock, and this request's timezone is not one".
+- 17: an executed request groups bars on an exchange clock that is neither a
+  fixed offset nor a time zone the module carries: "Indicator failure:
+  standalone WebAssembly groups bars only on a fixed-offset exchange clock or a
+  time zone the module carries, and this request's timezone is neither".
 - 18: an executed request groups a monthly chart's bars into calendar weeks
   or months: "Indicator failure: standalone WebAssembly does not regroup a
   monthly chart into calendar weeks or months yet".
+- 19: an executed request groups bars into buckets shorter than a day on a
+  session with one period a day, and some bar opens outside its hours or
+  weekdays, where the interpreter refuses the same grouping: "Indicator failure:
+  a bar opens outside this market's session, so no requested bucket holds it".
+- 20: an executed request groups bars into buckets shorter than a day, and the
+  exchange's clock changes during the bars or, on a session with one period a
+  day, between a day's open and close, where the interpreter refuses the same
+  grouping: "Indicator failure: the exchange's clock changes during these bars,
+  and where a requested bucket starts across a repeated or skipped hour is not
+  settled in PineWASM yet".
 
 Statuses 6, 7, and 10 are request reroute signals, not final user errors. The
 embedding consumer MUST discard the native result and rerun the original
