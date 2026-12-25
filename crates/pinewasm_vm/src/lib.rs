@@ -36,7 +36,7 @@ use pinewasm_hir::{
     InputActiveBinaryOp, InputActiveExpr, InputActiveUnaryOp, InputDecl, InputKind, InputValue,
     LogLevel, PivotSystem, StrategyInfo, TaFunc, TaInputTarget, MAX_INPUT_ACTIVE_STRING_BYTES,
 };
-use pinewasm_mir::heap::{ElemType, Heap, HeapObj, HeapRestoreError};
+use pinewasm_mir::heap::{CollectionKind, ElemType, Heap, HeapObj, HeapRestoreError};
 use pinewasm_mir::{HandleId, Value};
 use pinewasm_span::Span;
 use serde::{Deserialize, Serialize};
@@ -1641,9 +1641,15 @@ pub struct RunOptions {
     /// external hosts cannot inject NaN/negative account parameters.
     #[serde(default)]
     pub strategy: StrategyRunOverrides,
-    /// Total live collection-element budget across the whole run (guards
-    /// against heap-growth bombs — a loop that pushes forever). Exceeding it
-    /// aborts the run with a structured [`RuntimeErrorKind::CollectionLimitExceeded`].
+    /// Budget of live elements across all collections and objects of the run:
+    /// each array item, matrix cell, map pair and object or drawing field is
+    /// one. It guards against unbounded growth, such as a loop that keeps
+    /// creating arrays. Defaults to 4,000,000. Exceeding it aborts the run
+    /// with a structured [`RuntimeErrorKind::CollectionLimitExceeded`].
+    ///
+    /// The size of one collection has limits of its own that no option
+    /// changes: an array or matrix holds at most 100,000 elements and a map
+    /// 50,000 pairs.
     #[serde(default = "default_max_collection_elements")]
     pub max_collection_elements: usize,
 }
@@ -2101,8 +2107,11 @@ pub enum RuntimeErrorKind {
     CollectionIndexOutOfBounds,
     /// A string operation received an invalid substring range.
     StringIndexOutOfBounds,
-    /// A collection operation would push the run's total live element count
-    /// past `RunOptions::max_collection_elements` (a heap-growth bomb guard).
+    /// A collection operation would push the run's live elements past
+    /// `RunOptions::max_collection_elements`, make one collection larger than
+    /// it may be (100,000 elements for an array or matrix, 50,000 pairs for a
+    /// map), or exceed the 1,000,000 live objects a run may have. The message
+    /// names the limit.
     CollectionLimitExceeded,
     /// Metered VM-owned state would exceed `RunOptions::max_vm_bytes_per_run`
     /// (or its size arithmetic overflowed).
@@ -2818,20 +2827,125 @@ const INLINE_CALL_ARGS: usize = 4;
 
 /// Arena size below which the heap is never collected. A script holding a few
 /// `var` collections stays under this for its whole run and pays nothing;
-/// above it, [`Vm::maybe_collect_heap`] tracks twice the live set.
+/// above it, [`GcThresholds`] tracks twice the arena.
 const GC_MIN_ARENA: usize = 4_096;
 
-/// Element count at which the next bar boundary collects: half the headroom
-/// still available above what the heap currently holds live.
+/// The most of `max_collection_elements` that spaces the collections. A run
+/// that keeps fewer live elements is collected as if this were its budget, so
+/// at most half as many elements of garbage wait, however large the budget is.
 ///
-/// Expressed against headroom rather than as a multiple of the live set so it
-/// scales with any `max_collection_elements`, including the deliberately tiny
-/// caps the limit tests use. At least 1, so a heap already at its cap does not
-/// arm a threshold it trivially meets every bar.
-fn re_arm_elem_threshold(heap: &Heap) -> usize {
-    let live = heap.live_elements();
-    let headroom = heap.max_elements().saturating_sub(live);
-    live.saturating_add(headroom / 2).max(1)
+/// Also how many live elements or objects a run may keep before the cost of a
+/// collection spaces them ([`GC_VISITS_PER_ADDED`]).
+const GC_SPACING: usize = 100_000;
+
+/// How many live elements, or objects, a collection may visit for each one the
+/// run adds before the next collection, once it keeps [`GC_SPACING`] of them.
+const GC_VISITS_PER_ADDED: usize = 16;
+
+/// The live elements up to which a collection stays cheap enough to run more
+/// often than that near a full budget. Below it, garbage alone never exhausts
+/// the element budget, whatever budget the host sets.
+const GC_CHEAP_ELEMENTS: usize = 1_000_000;
+
+/// When the next bar boundary collects the heap: as soon as one of the three
+/// counts is reached.
+///
+/// The interpreter keeps one for its heap, and the host of a compiled module
+/// one for a heap that is all the host's. A module with a heap of its own
+/// computes the same three numbers (`pinewasm_aot::heap`), so that every
+/// engine collects at the same bars and runs out of a budget at the same
+/// instruction.
+///
+/// The counts are separate because the budgets run out independently: one
+/// large array per bar exhausts the elements while the arena is still tiny,
+/// and a million empty arrays do the reverse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GcThresholds {
+    /// Arena slots, collected ones included ([`Heap::arena_len`]).
+    arena: usize,
+    /// Live elements ([`Heap::live_elements`]).
+    elements: usize,
+    /// Live objects ([`Heap::len`]).
+    objects: usize,
+}
+
+impl GcThresholds {
+    /// For a heap nothing has been allocated on: half the element budget, of
+    /// which at most [`GC_SPACING`] count. The objects are never due before
+    /// the arena is.
+    pub(crate) fn fresh(heap: &Heap) -> Self {
+        let spacing = heap.max_elements().min(GC_SPACING);
+        GcThresholds {
+            arena: GC_MIN_ARENA,
+            elements: spacing.div_ceil(2).max(1),
+            objects: heap.max_objects(),
+        }
+    }
+
+    /// Whether a bar boundary must collect `heap`.
+    pub(crate) fn reached(&self, heap: &Heap) -> bool {
+        heap.arena_len() >= self.arena
+            || heap.live_elements() >= self.elements
+            || heap.len() >= self.objects
+    }
+
+    /// For a heap that has just been collected.
+    ///
+    /// * The arena doubles. Collected slots are never reissued, so it only
+    ///   grows; a count taken from the live objects would soon be below it,
+    ///   and every later bar would collect.
+    /// * The elements and the objects each wait until half the room that is
+    ///   left in their budget is taken, so garbage alone never exhausts it.
+    ///   At most [`GC_SPACING`] of the element budget count: a compiled module
+    ///   cannot reuse the memory below a record it placed while there was
+    ///   garbage, so a longer wait would cost it memory for the rest of the
+    ///   run.
+    pub(crate) fn after_collecting(heap: &Heap) -> Self {
+        let (elements, objects) = (heap.max_elements(), heap.max_objects());
+        GcThresholds {
+            arena: GC_MIN_ARENA.max(heap.arena_len().saturating_mul(2)),
+            elements: gc_next_due(
+                heap.live_elements(),
+                elements,
+                elements.min(GC_SPACING),
+                GC_CHEAP_ELEMENTS,
+            )
+            .max(1),
+            objects: gc_next_due(heap.len(), objects, objects, GC_SPACING),
+        }
+    }
+}
+
+/// The count at which the next collection is due, after one that left `live`
+/// of a budget of `limit`: when half the room that is left in `counted` of it
+/// is taken.
+///
+/// A collection charges no instructions, and visits all that is live. A run
+/// that keeps [`GC_SPACING`] or more under a larger limit therefore first adds
+/// one for every [`GC_VISITS_PER_ADDED`] it keeps, but while it keeps fewer
+/// than `cheap`, no more than half of the room that is left in `limit`. From
+/// there on the result can be past `limit`, and is then never reached: such a
+/// run can stop at the limit before its garbage is collected.
+fn gc_next_due(live: usize, limit: usize, counted: usize, cheap: usize) -> usize {
+    let mut least = if live >= GC_SPACING && limit > GC_SPACING {
+        live / GC_VISITS_PER_ADDED
+    } else {
+        0
+    };
+    if live < cheap {
+        least = least.min(limit.saturating_sub(live) / 2);
+    }
+    live.saturating_add((counted.saturating_sub(live) / 2).max(least))
+}
+
+/// Free the buffer room that `items` no longer needs, once it fills at most a
+/// quarter of it, so that a collection does not keep the memory of elements
+/// it has given back to the budget. Room for as many again stays, so pushes
+/// and pops keep a constant amortised cost.
+fn give_back_room<T>(items: &mut Vec<T>) {
+    if items.capacity() > 4 && items.len() <= items.capacity() / 4 {
+        items.shrink_to(items.len() * 2);
+    }
 }
 
 /// Whether `instr` gathers its window into `Vm::window_scratch`: the
@@ -2985,6 +3099,10 @@ struct Vm {
     /// The global ring can be much deeper because of an unrelated numeric
     /// window; rooting every cell would retain unreachable local collections.
     gc_history_depths: Vec<u32>,
+    /// Whether a heap reference was ever stored in each slot
+    /// ([`Self::store_slot`]). The others hold no root, so [`Self::gc_roots`]
+    /// skips them, however deep their history is.
+    holds_refs: Vec<bool>,
     /// Per-slot "ever stored" flag, persisted across bars. Set by
     /// `StoreUserSlotCurrent` only (not by carry-forward); consulted by
     /// `JumpIfSlotWritten` to give `var` initializers run-once semantics.
@@ -3087,20 +3205,9 @@ struct Vm {
     distance_cache: distance_scan::Cache,
     // Live cache high-water reservation, retained across rollback/rebuilds.
     distance_cache_reserved_bytes: usize,
-    /// Arena size at which the next bar boundary collects the heap. Re-armed to
-    /// twice the surviving live set after each collection, so the arena stays
-    /// within a constant factor of what the program actually holds and a script
-    /// that allocates nothing per bar never collects at all.
-    gc_threshold: usize,
-    /// Live element count at which the next bar boundary collects. Tracked
-    /// separately from the arena because the two budgets run out
-    /// independently: one large array per bar exhausts elements while the
-    /// arena is still tiny, and a million empty arrays do the reverse.
-    ///
-    /// Re-armed to half the *remaining* headroom rather than a multiple of the
-    /// live set, so a program legitimately holding most of the budget collects
-    /// a bounded number of times instead of on every bar.
-    gc_elem_threshold: usize,
+    /// When the next bar boundary collects the heap. A script that allocates
+    /// nothing per bar never reaches it.
+    gc_due: GcThresholds,
     /// The per-kind live drawing-object registry. For each registered
     /// drawing kind (`line`/`label`/`box`) an insertion-ordered list of the
     /// live object handles; creation appends, and when the list would exceed
@@ -3697,7 +3804,7 @@ pub(crate) mod vm_rollback {
 // for `Try` (the same exemption as `pinewasm_mir::Heap::alloc`).
 #[allow(clippy::question_mark)]
 pub(crate) mod vm_heap_ops {
-    use pinewasm_mir::{ElemType, HandleId, Heap, HeapLimitError, HeapObj, Value};
+    use pinewasm_mir::{CollectionKind, ElemType, HandleId, Heap, HeapLimitError, HeapObj, Value};
 
     /// The shape of a [`Value`] the kernels inspect. [`value_view`] is the
     /// only function that reads a `Value` (its `f64` payload has no Aeneas
@@ -3916,7 +4023,7 @@ pub(crate) mod vm_heap_ops {
             Err(error) => return Err(error),
         };
         let bytes = clone_bytes(value);
-        if let Err(error) = heap.reserve(1) {
+        if let Err(error) = heap.reserve_growth(h, 1) {
             return Err(HeapOpError::Heap(error));
         }
         if let Err(attempted) = reserve_string_bytes(allocated, max_string, bytes) {
@@ -4061,10 +4168,9 @@ pub(crate) mod vm_heap_ops {
         elem_ty: ElemType,
         initial_arg: &Value,
     ) -> Result<HandleId, HeapOpError> {
-        if let Err(error) = heap.reserve(size) {
+        if let Err(error) = heap.check_new(CollectionKind::Array, size) {
             return Err(HeapOpError::Heap(error));
         }
-        heap.release(size);
 
         let bytes = match repeated_clone_bytes(initial_arg, size) {
             Ok(bytes) => bytes,
@@ -4149,10 +4255,9 @@ pub(crate) mod vm_heap_ops {
             Err(error) => return Err(error),
         };
         // Non-charging preflight: `Heap::alloc` charges the cells itself.
-        if let Err(error) = heap.reserve(count) {
+        if let Err(error) = heap.check_new(CollectionKind::Matrix, count) {
             return Err(HeapOpError::Heap(error));
         }
-        heap.release(count);
         let bytes = match repeated_clone_bytes(initial_arg, count) {
             Ok(bytes) => bytes,
             Err(error) => return Err(error),
@@ -5383,9 +5488,10 @@ fn vm_preallocation_bytes_for_rings(
         size_of::<Option<u32>>(),
     )?;
 
-    // History rings, per-slot GC depths, written flags, and the bounded stack.
-    // Each slot is charged the ring `Vm::new_owned` allocates for it, from the
-    // same plan, so the charge is exactly the allocated ring cells.
+    // History rings, per-slot GC depths, reference and written flags, and the
+    // bounded stack. Each slot is charged the ring `Vm::new_owned` allocates
+    // for it, from the same plan, so the charge is exactly the allocated ring
+    // cells.
     let slots = program.series_slots.len();
     bytes = bytes.checked_add(run_sized_bytes(
         program,
@@ -5395,7 +5501,7 @@ fn vm_preallocation_bytes_for_rings(
     )?)?;
     add_product(&mut bytes, slots, size_of::<Vec<Value>>())?;
     add_product(&mut bytes, slots, size_of::<u32>())?;
-    add_product(&mut bytes, slots, size_of::<bool>())?;
+    add_product(&mut bytes, slots, 2 * size_of::<bool>())?;
     // Dynamic EMA call sites are indexed by series slot. Realtime rollback
     // retains a second copy while a forming bar is evaluated.
     add_product(
@@ -5849,6 +5955,7 @@ impl Vm {
             bars,
             Value::Na,
         );
+        let heap = Heap::with_limit(options.max_collection_elements);
         Ok(Vm {
             program: Arc::clone(&program_owner),
             data: data.clone(),
@@ -5857,6 +5964,7 @@ impl Vm {
             slot_mask: layout.slot_mask,
             run_cells,
             gc_history_depths,
+            holds_refs: vec![false; program.series_slots.len()],
             written: layout.written,
             plots: layout.plots,
             plot_colors: program
@@ -5905,11 +6013,10 @@ impl Vm {
             open_bar_broker_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: 0,
-            heap: Heap::with_limit(options.max_collection_elements),
+            gc_due: GcThresholds::fresh(&heap),
+            heap,
             distance_cache: distance_scan::Cache::default(),
             distance_cache_reserved_bytes: 0,
-            gc_threshold: GC_MIN_ARENA,
-            gc_elem_threshold: options.max_collection_elements.div_ceil(2).max(1),
             drawings: {
                 // Start from the default max live count per registered kind,
                 // then apply any `indicator(max_*_count=)` override.
@@ -10031,8 +10138,13 @@ impl Vm {
         // often have no history reads, even when an unrelated dynamic numeric
         // window makes the shared ring 131072 cells deep. This runs just after
         // the bar preamble, so the current cell already contains any `var`
-        // carry-forward reference.
+        // carry-forward reference. A slot that never held a reference has no
+        // root in any of its cells: skipping it keeps a collection from
+        // scanning the history of every numeric series.
         for (slot, history) in self.user_slots.iter().enumerate() {
+            if !self.holds_refs[slot] {
+                continue;
+            }
             let depth = (self.gc_history_depths[slot] as usize).min(self.bar);
             for offset in 0..=depth {
                 let index = vm_layout::ring_cell(self.bar - offset, history.len());
@@ -10083,28 +10195,36 @@ impl Vm {
         (self.heap.live_elements(), self.heap.len())
     }
 
-    /// Collect the heap if the arena has grown past [`Vm::gc_threshold`], then
-    /// re-arm the threshold at twice the surviving live set.
-    ///
-    /// Called only at a bar boundary. A program whose collections all persist
-    /// keeps its live set, sees nothing reclaimed, and doubles the threshold, so
-    /// the amortized cost of collecting is proportional to allocation rate
-    /// rather than to chart length.
+    /// Store `value` in the current cell of `slot` ([`vm_slots::slot_store`]).
+    /// Every store of a script goes through here, so [`Self::holds_refs`] is
+    /// set for each slot that can hold a reference: a carried, restored or
+    /// rebased cell holds one only if a store put one in its slot.
+    #[inline(always)]
+    fn store_slot(&mut self, slot: usize, value: Value) -> bool {
+        if matches!(value, Value::Ref(_)) {
+            if let Some(holds_refs) = self.holds_refs.get_mut(slot) {
+                *holds_refs = true;
+            }
+        }
+        vm_slots::slot_store(
+            &mut self.user_slots,
+            &mut self.written,
+            self.bar,
+            self.slot_mask,
+            slot,
+            value,
+        )
+    }
+
+    /// Collect the heap if it has reached [`Vm::gc_due`], then set when to
+    /// collect next. Called only at a bar boundary.
     fn maybe_collect_heap(&mut self) {
-        let arena_pressure = self.heap.arena_len() >= self.gc_threshold;
-        let elem_pressure = self.heap.live_elements() >= self.gc_elem_threshold;
-        if !arena_pressure && !elem_pressure {
+        if !self.gc_due.reached(&self.heap) {
             return;
         }
         let roots = self.gc_roots();
         self.heap.collect(&roots);
-        // Re-arm against the *arena*, not the live set. Collected slots are
-        // never reissued, so `arena_len` only grows: re-arming from the live
-        // count would leave the threshold below an arena that is already past
-        // it, and every later bar would sweep. Doubling keeps the sweeps
-        // geometric, so their total cost stays linear in allocations.
-        self.gc_threshold = GC_MIN_ARENA.max(self.heap.arena_len().saturating_mul(2));
-        self.gc_elem_threshold = re_arm_elem_threshold(&self.heap);
+        self.gc_due = GcThresholds::after_collecting(&self.heap);
     }
 
     /// The number of elements an O(n) collection call processes, for metering.
@@ -10297,7 +10417,7 @@ impl Vm {
                         })
                     })
                     .unwrap_or(ElemType::Float);
-                self.check_capacity(args.len(), pc)?;
+                self.check_capacity(CollectionKind::Array, args.len(), pc)?;
                 let string_bytes = self.projected_string_clone_bytes(args.iter(), pc)?;
                 let charged_before = self.string_bytes_allocated;
                 self.reserve_string_bytes(string_bytes, pc)?;
@@ -10349,7 +10469,7 @@ impl Vm {
                             )
                         })?
                 };
-                self.check_capacity(piece_count, pc)?;
+                self.check_capacity(CollectionKind::Array, piece_count, pc)?;
                 let charged_before = self.string_bytes_allocated;
                 self.reserve_string_bytes(string_bytes, pc)?;
                 let mut items = Vec::with_capacity(piece_count);
@@ -10603,7 +10723,7 @@ impl Vm {
                     Ok(Value::Na)
                 } else {
                     self.heap
-                        .reserve(1)
+                        .reserve_growth(h, 1)
                         .map_err(|e| self.heap_limit_err(e, pc))?;
                     if let Some(HeapObj::Map { entries, .. }) = self.heap.get_mut(h) {
                         entries.push((key, val));
@@ -10621,7 +10741,11 @@ impl Vm {
                     entries
                         .iter()
                         .position(|(k, _)| values_equal(k, &key))
-                        .map(|idx| entries.remove(idx).1)
+                        .map(|idx| {
+                            let (_, value) = entries.remove(idx);
+                            give_back_room(entries);
+                            value
+                        })
                 } else {
                     None
                 };
@@ -10638,6 +10762,7 @@ impl Vm {
                 let removed = if let Some(HeapObj::Map { entries, .. }) = self.heap.get_mut(h) {
                     let n = entries.len();
                     entries.clear();
+                    give_back_room(entries);
                     n
                 } else {
                     0
@@ -10654,7 +10779,7 @@ impl Vm {
                     ),
                     _ => (0, 0),
                 };
-                self.check_capacity(count, pc)?;
+                self.check_capacity(CollectionKind::Array, count, pc)?;
                 let charged_before = self.string_bytes_allocated;
                 self.reserve_string_bytes(clone_bytes, pc)?;
                 let keys: Vec<Value> = match self.heap.get(h) {
@@ -10682,7 +10807,7 @@ impl Vm {
                     ),
                     _ => (0, 0),
                 };
-                self.check_capacity(count, pc)?;
+                self.check_capacity(CollectionKind::Array, count, pc)?;
                 let charged_before = self.string_bytes_allocated;
                 self.reserve_string_bytes(clone_bytes, pc)?;
                 let vals: Vec<Value> = match self.heap.get(h) {
@@ -10713,7 +10838,7 @@ impl Vm {
                     ),
                     _ => (0, 0),
                 };
-                self.check_capacity(count, pc)?;
+                self.check_capacity(CollectionKind::Map, count, pc)?;
                 let charged_before = self.string_bytes_allocated;
                 self.reserve_string_bytes(clone_bytes, pc)?;
                 let entries: Vec<(Value, Value)> = match self.heap.get(h) {
@@ -10764,7 +10889,7 @@ impl Vm {
                     }
                     _ => (0, 0),
                 };
-                self.reserve_cells(new_count, pc)?;
+                self.reserve_cells(h, new_count, pc)?;
                 if let Err(error) = self.reserve_string_bytes(clone_bytes, pc) {
                     self.heap.release(new_count);
                     return Err(error);
@@ -10991,7 +11116,7 @@ impl Vm {
                         pc,
                     )
                 })?;
-                self.check_capacity(count, pc)?;
+                self.check_capacity(CollectionKind::Matrix, count, pc)?;
                 let clone_bytes = match self.heap.get(h) {
                     Some(HeapObj::Matrix { items, .. }) => {
                         self.projected_string_clone_bytes(items.iter(), pc)?
@@ -11064,7 +11189,7 @@ impl Vm {
                             pc,
                         )
                     })?;
-                self.reserve_cells(width, pc)?;
+                self.reserve_cells(h, width, pc)?;
                 let clone_bytes = match line_h.and_then(|line_h| self.heap.get(line_h)) {
                     Some(HeapObj::Array { items, .. }) => {
                         self.projected_string_clone_bytes(items.iter(), pc)?
@@ -11144,7 +11269,7 @@ impl Vm {
                             pc,
                         )
                     })?;
-                self.reserve_cells(height, pc)?;
+                self.reserve_cells(h, height, pc)?;
                 // Rebuilding the row-major grid clones every retained matrix
                 // cell plus every inserted column cell.
                 let clone_bytes = match (
@@ -11224,6 +11349,7 @@ impl Vm {
                 let mut removed = Vec::with_capacity(cols);
                 if let Some(HeapObj::Matrix { rows: r, items, .. }) = self.heap.get_mut(h) {
                     removed.extend(items.drain(ri * cols..(ri + 1) * cols));
+                    give_back_room(items);
                     *r -= 1;
                 }
                 if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(result) {
@@ -11315,7 +11441,7 @@ impl Vm {
                         pc,
                     )
                 })?;
-                self.check_capacity(count, pc)?;
+                self.check_capacity(CollectionKind::Matrix, count, pc)?;
                 let clone_bytes = match self.heap.get(h) {
                     Some(HeapObj::Matrix { items, .. }) => {
                         self.projected_string_clone_bytes(items.iter(), pc)?
@@ -11403,7 +11529,7 @@ impl Vm {
                         pc,
                     )
                 })?;
-                self.check_capacity(count, pc)?;
+                self.check_capacity(CollectionKind::Matrix, count, pc)?;
                 let clone_bytes = match self.heap.get(h) {
                     Some(HeapObj::Matrix { items, .. }) => self.projected_string_clone_bytes(
                         (fr as usize..tr as usize).flat_map(|r| {
@@ -11470,7 +11596,7 @@ impl Vm {
                         pc,
                     )
                 })?;
-                self.reserve_cells(add_count, pc)?;
+                self.reserve_cells(h, add_count, pc)?;
                 let clone_bytes = match self.heap.get(h2) {
                     Some(HeapObj::Matrix { items, .. }) => {
                         self.projected_string_clone_bytes(items.iter(), pc)?
@@ -11525,7 +11651,7 @@ impl Vm {
                     let s = value_as_f64(&args[1]).unwrap_or(f64::NAN);
                     a.iter().map(|x| x + sign * s).collect()
                 };
-                self.check_capacity(rows * cols, pc)?;
+                self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
                 self.alloc_float_matrix(rows, cols, out, pc)
             }
 
@@ -11551,7 +11677,7 @@ impl Vm {
                     let out_cells = rows.checked_mul(c2).ok_or_else(|| {
                         self.dim_err(func, &format!("result {rows}x{c2} matrix is too large"), pc)
                     })?;
-                    self.check_capacity(out_cells, pc)?;
+                    self.check_capacity(CollectionKind::Matrix, out_cells, pc)?;
                     let mut out = vec![0.0; out_cells];
                     for i in 0..rows {
                         for k in 0..cols {
@@ -11565,7 +11691,7 @@ impl Vm {
                 } else {
                     let s = value_as_f64(&args[1]).unwrap_or(f64::NAN);
                     let out: Vec<f64> = a.iter().map(|x| x * s).collect();
-                    self.check_capacity(rows * cols, pc)?;
+                    self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
                     self.alloc_float_matrix(rows, cols, out, pc)
                 }
             }
@@ -11592,7 +11718,7 @@ impl Vm {
                         return Err(self.dim_err(func, "Kronecker result matrix is too large", pc))
                     }
                 };
-                self.check_capacity(out_cells, pc)?;
+                self.check_capacity(CollectionKind::Matrix, out_cells, pc)?;
                 let mut out = vec![0.0; out_cells];
                 for i in 0..rows {
                     for j in 0..cols {
@@ -11626,7 +11752,7 @@ impl Vm {
                 for _ in 0..p {
                     acc = matmul(&acc, &a, n, n, n);
                 }
-                self.check_capacity(n * n, pc)?;
+                self.check_capacity(CollectionKind::Matrix, n * n, pc)?;
                 self.alloc_float_matrix(n, n, acc, pc)
             }
 
@@ -11648,7 +11774,7 @@ impl Vm {
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
                 match lu_inverse(&a, rows) {
                     Some(inv) => {
-                        self.check_capacity(rows * cols, pc)?;
+                        self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
                         self.alloc_float_matrix(rows, cols, inv, pc)
                     }
                     None => Err(self.fail(
@@ -11688,7 +11814,7 @@ impl Vm {
                     return Err(self.oob(func, r, rows, "row", pc));
                 }
                 let ri = r as usize;
-                self.check_capacity(cols, pc)?;
+                self.check_capacity(CollectionKind::Array, cols, pc)?;
                 let clone_bytes = match self.heap.get(h) {
                     Some(HeapObj::Matrix { items, .. }) => self.projected_string_clone_bytes(
                         (0..cols).map(|c| &items[ri * cols + c]),
@@ -11717,7 +11843,7 @@ impl Vm {
                     return Err(self.oob(func, c, cols, "column", pc));
                 }
                 let ci = c as usize;
-                self.check_capacity(rows, pc)?;
+                self.check_capacity(CollectionKind::Array, rows, pc)?;
                 let clone_bytes = match self.heap.get(h) {
                     Some(HeapObj::Matrix { items, .. }) => self.projected_string_clone_bytes(
                         (0..rows).map(|r| &items[r * cols + ci]),
@@ -11790,7 +11916,7 @@ impl Vm {
                     ));
                 }
                 let (_, vectors) = jacobi_eigen(&a, rows);
-                self.check_capacity(rows * cols, pc)?;
+                self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
                 self.alloc_float_matrix(rows, cols, vectors, pc)
             }
             // Moore-Penrose pseudo-inverse of a full-rank matrix (normal
@@ -11800,7 +11926,7 @@ impl Vm {
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
                 match pinv_full_rank(&a, rows, cols) {
                     Some(p) => {
-                        self.check_capacity(rows * cols, pc)?;
+                        self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
                         // A^+ has the transposed shape: cols × rows.
                         self.alloc_float_matrix(cols, rows, p, pc)
                     }
@@ -11952,30 +12078,29 @@ impl Vm {
         }
     }
 
-    /// Charge `count` cells against the heap budget before growing an
-    /// EXISTING object in place (`Heap::get_mut` + splice/extend, no
-    /// `Heap::alloc` follows) — this is the only charge for that growth.
-    fn reserve_cells(&mut self, count: usize, pc: usize) -> Result<(), RuntimeError> {
+    /// Charge `count` cells for growing the collection `h` in place
+    /// (`Heap::get_mut` + splice/extend, no `Heap::alloc` follows): the only
+    /// charge for that growth, and the only check of the size it reaches.
+    fn reserve_cells(&mut self, h: HandleId, count: usize, pc: usize) -> Result<(), RuntimeError> {
         self.heap
-            .reserve(count)
+            .reserve_growth(h, count)
             .map_err(|e| self.heap_limit_err(e, pc))
     }
 
-    /// Check that `count` additional cells would fit the heap budget, without
-    /// charging them, before building a fresh output buffer for an operation
-    /// whose result is handed to `Heap::alloc` (or `alloc_float_matrix`, which
-    /// itself calls `Heap::alloc`) right after. `Heap::alloc` charges the
-    /// real count itself, so charging it here too would double-count every
-    /// cell of the new object — and since nothing ever un-charges a
-    /// pre-charge that isn't followed by a matching release, that budget
-    /// would leak for the rest of the run. This still fails fast (before the
-    /// potentially large buffer is built) without leaving any lasting charge.
-    fn check_capacity(&mut self, count: usize, pc: usize) -> Result<(), RuntimeError> {
+    /// Check that a new `kind` of `count` elements would fit the limits,
+    /// before building the output of an operation whose result is handed to
+    /// `Heap::alloc` right after. `Heap::alloc` charges the cells itself, so
+    /// nothing is charged here; this only fails before a potentially large
+    /// buffer is built.
+    fn check_capacity(
+        &self,
+        kind: CollectionKind,
+        count: usize,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
         self.heap
-            .reserve(count)
-            .map_err(|e| self.heap_limit_err(e, pc))?;
-        self.heap.release(count);
-        Ok(())
+            .check_new(kind, count)
+            .map_err(|e| self.heap_limit_err(e, pc))
     }
 
     /// Bounds-check a matrix cell coordinate against `rows × cols`.
@@ -12120,7 +12245,9 @@ impl Vm {
                     return Err(self.empty_error(func, pc));
                 }
                 let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    items.pop().unwrap_or(Value::Na)
+                    let value = items.pop().unwrap_or(Value::Na);
+                    give_back_room(items);
+                    value
                 } else {
                     Value::Na
                 };
@@ -12132,7 +12259,9 @@ impl Vm {
                     return Err(self.empty_error(func, pc));
                 }
                 let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    items.remove(0)
+                    let value = items.remove(0);
+                    give_back_room(items);
+                    value
                 } else {
                     Value::Na
                 };
@@ -12191,7 +12320,9 @@ impl Vm {
                 let idx = self.index_arg(func, &args[1], pc)?;
                 let i = self.resolve_access_index(func, idx, len, pc)?;
                 let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    items.remove(i)
+                    let value = items.remove(i);
+                    give_back_room(items);
+                    value
                 } else {
                     Value::Na
                 };
@@ -12201,6 +12332,7 @@ impl Vm {
             F::ArrayClear => {
                 if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
                     items.clear();
+                    give_back_room(items);
                 }
                 self.heap.release(len);
                 Ok(Value::Na)
@@ -12300,7 +12432,7 @@ impl Vm {
                 Ok(Value::Int(idx))
             }
             F::ArrayCopy => {
-                self.check_capacity(len, pc)?;
+                self.check_capacity(CollectionKind::Array, len, pc)?;
                 let clone_bytes = match self.heap.get(h) {
                     Some(HeapObj::Array { items, .. }) => {
                         self.projected_string_clone_bytes(items.iter(), pc)?
@@ -12329,7 +12461,7 @@ impl Vm {
                 }
                 let (from, to) = (from as usize, to as usize);
                 let count = to - from;
-                self.check_capacity(count, pc)?;
+                self.check_capacity(CollectionKind::Array, count, pc)?;
                 let clone_bytes = match self.heap.get(h) {
                     Some(HeapObj::Array { items, .. }) => {
                         self.projected_string_clone_bytes(items[from..to].iter(), pc)?
@@ -12365,7 +12497,7 @@ impl Vm {
                         ));
                     }
                 };
-                self.reserve_cells(src_len, pc)?;
+                self.reserve_cells(h, src_len, pc)?;
                 if let Err(error) = self.reserve_string_bytes(clone_bytes, pc) {
                     self.heap.release(src_len);
                     return Err(error);
@@ -15168,14 +15300,7 @@ impl Vm {
                     return Ok(flow);
                 }
                 let value = self.pop(pc)?;
-                if !vm_slots::slot_store(
-                    &mut self.user_slots,
-                    &mut self.written,
-                    self.bar,
-                    self.slot_mask,
-                    *slot as usize,
-                    value,
-                ) {
+                if !self.store_slot(*slot as usize, value) {
                     return Err(self.fail(
                         RuntimeErrorKind::InvalidProgram,
                         format!("series slot {slot} out of range"),
@@ -16471,7 +16596,11 @@ impl Vm {
                         // session the way it used to for a chart. Only on a
                         // genuine append: re-running the last committed bar is
                         // owned by the per-tick snapshot, whose heap clone must
-                        // not be collected out from under it.
+                        // not be collected out from under it. The collector
+                        // keeps the history cells the current bar can read, so
+                        // the bar number comes first: with the previous one it
+                        // would keep one bar more than the historical loop.
+                        self.bar = bar;
                         self.maybe_collect_heap();
                     } else if let Some(snapshot) = committed_start.as_ref() {
                         // Re-running the last committed bar from its start.
@@ -17198,8 +17327,8 @@ pub(crate) struct AotVmState {
     /// The host references a module's collection has sent since the last
     /// one: roots of the next [`Vm::collect_aot_host_heap`].
     pub(crate) module_roots: Vec<HandleId>,
-    pub(crate) host_gc_arena_due: usize,
-    pub(crate) host_gc_elems_due: usize,
+    /// When a module that keeps its whole heap here is due to collect it.
+    pub(crate) gc_due: GcThresholds,
     /// The interpreter [`AotVmState::enter`] assembled around this state,
     /// kept between hosted calls. While it is parked it holds every
     /// container [`Vm::from_aot_state`] moves, and the fields above that
@@ -17321,23 +17450,20 @@ impl AotVmState {
         let unshown_bar = strategy_info
             .as_ref()
             .and_then(|_| first_unshown_bar(&data));
+        let heap = Heap::with_limit(options.max_collection_elements);
         AotVmState {
             broker,
             broker_open: None,
             run_refusal,
             unshown_bar,
             module_roots: Vec::new(),
-            host_gc_arena_due: GC_MIN_ARENA,
-            host_gc_elems_due: crate::aot_host::host_gc_threshold(
-                0,
-                options.max_collection_elements.div_ceil(2).max(1),
-            ),
+            gc_due: GcThresholds::fresh(&heap),
             data,
             stack: Vec::new(),
             call_args: Vec::new(),
             random_draws: 0,
             last_table_identity: 0,
-            heap: Heap::with_limit(options.max_collection_elements),
+            heap,
             distance_cache: distance_scan::Cache::default(),
             distance_cache_reserved_bytes: 0,
             drawings: {
@@ -17476,8 +17602,6 @@ impl AotVmState {
         let slot_mask = self.slot_mask;
         let vm = match self.parked.take() {
             Some(mut vm) => {
-                vm.gc_threshold = GC_MIN_ARENA;
-                vm.gc_elem_threshold = options.max_collection_elements.div_ceil(2).max(1);
                 vm.slot_mask = slot_mask;
                 if vm.window_scratch.capacity() != 0 {
                     vm.window_scratch = Vec::new();
@@ -17540,14 +17664,15 @@ impl Vm {
             data: std::mem::take(&mut st.data),
             options: Arc::clone(options),
             // The native tier drives its own bar loop, so this Vm never reaches
-            // `run_history`'s collection point; the threshold is inert here.
-            gc_threshold: GC_MIN_ARENA,
-            gc_elem_threshold: options.max_collection_elements.div_ceil(2).max(1),
+            // `run_history`'s collection point: this is inert here.
+            gc_due: st.gc_due,
             user_slots: std::mem::take(&mut st.user_slots),
             slot_mask: st.slot_mask,
             // No bar is appended through this Vm, so nothing here ever grows.
             run_cells: usize::MAX,
             gc_history_depths: std::mem::take(&mut st.gc_history_depths),
+            // The module owns every slot, so nothing is stored in one here.
+            holds_refs: Vec::new(),
             written: std::mem::take(&mut st.written),
             plots: std::mem::take(&mut st.plots),
             plot_colors: std::mem::take(&mut st.plot_colors),

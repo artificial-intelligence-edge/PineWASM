@@ -35,6 +35,7 @@
 //! memory near what is live when temporaries are its latest allocations).
 
 use crate::analysis::GcRef;
+use crate::heap_defaults;
 use std::collections::BTreeMap;
 use wasm_encoder::{BlockType, Function, Instruction as I, MemArg, ValType};
 
@@ -79,12 +80,15 @@ pub struct GcGlobals {
     /// i64: objects allocated so far this run, on both heaps
     /// (`Heap::arena_len`).
     pub arena: u32,
-    /// i64: the arena size at which the next bar boundary collects
-    /// (`gc_threshold`).
+    /// i64: the arena size at which the next bar boundary collects. This
+    /// and the next two are the interpreter's `GcThresholds`.
     pub arena_due: u32,
     /// i64: the remaining element budget at or below which the next bar
-    /// boundary collects (`max − gc_elem_threshold`).
+    /// boundary collects.
     pub elems_due: u32,
+    /// i64: the remaining object budget at or below which the next bar
+    /// boundary collects.
+    pub objs_due: u32,
     /// i32: the current collection's mark, one more per collection.
     pub epoch: u32,
 }
@@ -92,6 +96,20 @@ pub struct GcGlobals {
 /// The initial `arena_due`: the arena size below which the interpreter
 /// never collects (`GC_MIN_ARENA`).
 pub const GC_MIN_ARENA: i64 = 4_096;
+
+/// The most of the element limit that spaces the interpreter's collections,
+/// and the live elements or objects from which on their cost does
+/// (`GC_SPACING`).
+pub const GC_SPACING: i64 = 100_000;
+
+/// How many live elements, or objects, the interpreter's collection may visit
+/// for each one added, once the run keeps [`GC_SPACING`] of them
+/// (`GC_VISITS_PER_ADDED`).
+pub const GC_VISITS_PER_ADDED: i64 = 16;
+
+/// The live elements up to which the interpreter collects more often than
+/// that near a full budget (`GC_CHEAP_ELEMENTS`).
+pub const GC_CHEAP_ELEMENTS: i64 = 1_000_000;
 
 /// Function indices of the emitted heap helpers.
 #[derive(Debug, Clone, Copy)]
@@ -315,11 +333,15 @@ pub fn new_fn(g: HeapGlobals, alloc: u32, lane: Lane) -> Function {
         .instruction(&I::I32Const(0))
         .instruction(&I::Return)
         .instruction(&I::End);
-    // elems_left < size -> 0
-    f.instruction(&I::GlobalGet(g.elems))
+    // size > MAX_COLLECTION_SIZE or elems_left < size -> 0
+    f.instruction(&I::LocalGet(size))
+        .instruction(&I::I32Const(heap_defaults::MAX_COLLECTION_SIZE as i32))
+        .instruction(&I::I32GtU)
+        .instruction(&I::GlobalGet(g.elems))
         .instruction(&I::LocalGet(size))
         .instruction(&I::I64ExtendI32U)
         .instruction(&I::I64LtS)
+        .instruction(&I::I32Or)
         .instruction(&I::If(BlockType::Empty))
         .instruction(&I::I32Const(0))
         .instruction(&I::Return)
@@ -332,10 +354,10 @@ pub fn new_fn(g: HeapGlobals, alloc: u32, lane: Lane) -> Function {
         .instruction(&I::I32GtU)
         .instruction(&I::Select)
         .instruction(&I::LocalSet(cap));
-    // cap > (ALLOC_MAX_BYTES - 16) >> log2 -> fail. The call site bounds
-    // `size` only by i32::MAX and the host-written element budget, so with
-    // a budget of 2^29 (2^30 for the i32 lane) or more, `16 + (cap << log2)`
-    // would wrap u32 into a small allocation the fill loop then overruns.
+    // cap > (ALLOC_MAX_BYTES - 16) >> log2 -> fail. MAX_COLLECTION_SIZE
+    // keeps `cap` far below this. The guard stays so that no larger limit can
+    // make `16 + (cap << log2)` wrap u32 into a small allocation, which the
+    // fill loop would then overrun.
     f.instruction(&I::LocalGet(cap))
         .instruction(&I::I32Const(
             ((ALLOC_MAX_BYTES - record as u32) >> lane.log2) as i32,
@@ -423,7 +445,8 @@ pub fn new_fn(g: HeapGlobals, alloc: u32, lane: Lane) -> Function {
 }
 
 /// `push(h: i32, v: T) -> i32` — append; doubles the buffer when full.
-/// Returns 0 on success, 1 on element-budget or allocation failure.
+/// Returns 0 on success, 1 when the array is full and on element-budget or
+/// allocation failure.
 pub fn push_fn(g: HeapGlobals, alloc: u32, lane: Lane) -> Function {
     let h = 0u32;
     // param 1 = value
@@ -431,17 +454,20 @@ pub fn push_fn(g: HeapGlobals, alloc: u32, lane: Lane) -> Function {
     let cap = 3u32;
     let newbuf = 4u32;
     let mut f = Function::new([(3, ValType::I32)]);
-    // elems_left < 1 -> 1
-    f.instruction(&I::GlobalGet(g.elems))
+    // len >= MAX_COLLECTION_SIZE or elems_left < 1 -> 1
+    f.instruction(&I::LocalGet(h))
+        .instruction(&I::I32Load(m32(ARR_LEN)))
+        .instruction(&I::LocalTee(len))
+        .instruction(&I::I32Const(heap_defaults::MAX_COLLECTION_SIZE as i32))
+        .instruction(&I::I32GeU)
+        .instruction(&I::GlobalGet(g.elems))
         .instruction(&I::I64Const(1))
         .instruction(&I::I64LtS)
+        .instruction(&I::I32Or)
         .instruction(&I::If(BlockType::Empty))
         .instruction(&I::I32Const(1))
         .instruction(&I::Return)
         .instruction(&I::End);
-    f.instruction(&I::LocalGet(h))
-        .instruction(&I::I32Load(m32(ARR_LEN)))
-        .instruction(&I::LocalSet(len));
     f.instruction(&I::LocalGet(h))
         .instruction(&I::I32Load(m32(ARR_CAP)))
         .instruction(&I::LocalSet(cap));
@@ -877,6 +903,16 @@ pub fn var_fn(int_lane: bool) -> Function {
     f
 }
 
+/// Push `a` when `a cmp b` holds and `b` when it does not.
+fn pick(f: &mut Function, a: &I<'_>, b: &I<'_>, cmp: &I<'_>) {
+    f.instruction(a)
+        .instruction(b)
+        .instruction(a)
+        .instruction(b)
+        .instruction(cmp)
+        .instruction(&I::Select);
+}
+
 /// One root of the collector, as emitted: every cell of a slot's history
 /// lane from the current bar back `depth` bars.
 #[derive(Debug, Clone, Copy)]
@@ -914,8 +950,8 @@ pub struct CollectHost {
 /// ([`crate::host_gc_site::ROOTS`]); the host then collects its own heap from
 /// those references and its drawing registry
 /// ([`crate::host_gc_site::COLLECT`]) and reports what stays live. The
-/// budgets become the limits minus both live counts, and the thresholds
-/// re-arm exactly as the interpreter's do. A failed host call stops the run
+/// budgets become the limits minus both live counts, and the next collection
+/// is due exactly when the interpreter's is. A failed host call stops the run
 /// with the host's status.
 ///
 /// With `trim` (a module whose heap is the bump region [`alloc_fn`] serves)
@@ -935,23 +971,25 @@ pub fn collect_fn(
     let bar = 0u32;
     let n_e = 1u32;
     let n_o = 2u32;
-    let wide = 3u32;
-    let h = 4u32;
-    let v = 5u32;
-    let k = 6u32;
-    let k_max = 7u32;
-    let count = 8u32;
-    let status = 9u32;
-    let changed = 10u32;
-    let top = 11u32;
-    let end = 12u32;
+    let limit = 3u32;
+    let least = 4u32;
+    let wait = 5u32;
+    let h = 6u32;
+    let v = 7u32;
+    let k = 8u32;
+    let k_max = 9u32;
+    let count = 10u32;
+    let status = 11u32;
+    let changed = 12u32;
+    let top = 13u32;
+    let end = 14u32;
     let heads: BTreeMap<u32, u32> = traced
         .keys()
         .enumerate()
-        .map(|(i, &tid)| (tid, 13 + i as u32))
+        .map(|(i, &tid)| (tid, 15 + i as u32))
         .collect();
     let mut c = Collect {
-        f: Function::new([(3, ValType::I64), (9 + heads.len() as u32, ValType::I32)]),
+        f: Function::new([(5, ValType::I64), (9 + heads.len() as u32, ValType::I32)]),
         gc,
         field_counts,
         heads: &heads,
@@ -1114,45 +1152,100 @@ pub fn collect_fn(
             .instruction(&I::I64Sub)
             .instruction(&I::GlobalSet(budget));
     }
-    // arena_due = max(GC_MIN_ARENA, 2 * arena)
+    // When to collect next, as the interpreter's
+    // `GcThresholds::after_collecting` decides it. The module keeps what
+    // remains of the two budgets, so their thresholds are remainders too.
+    // arena_due = max(2 * arena, GC_MIN_ARENA)
     f.instruction(&I::GlobalGet(gc.arena))
         .instruction(&I::I64Const(1))
         .instruction(&I::I64Shl)
-        .instruction(&I::LocalTee(wide))
-        .instruction(&I::I64Const(GC_MIN_ARENA))
-        .instruction(&I::LocalGet(wide))
-        .instruction(&I::I64Const(GC_MIN_ARENA))
-        .instruction(&I::I64GtS)
-        .instruction(&I::Select)
-        .instruction(&I::GlobalSet(gc.arena_due));
-    // threshold = max(live + max(limit - live, 0) / 2, 1)
-    // (`re_arm_elem_threshold`); elems_due = limit - threshold
-    f.instruction(&I::I32Const(0))
-        .instruction(&I::I64Load(m64(u64::from(crate::header::OFF_MAX_ELEMS))))
-        .instruction(&I::LocalGet(n_e))
+        .instruction(&I::LocalSet(wait));
+    pick(
+        f,
+        &I::LocalGet(wait),
+        &I::I64Const(GC_MIN_ARENA),
+        &I::I64GtS,
+    );
+    f.instruction(&I::GlobalSet(gc.arena_due));
+    // Push what remains of a budget when it is due (`gc_next_due`):
+    // remaining - max((counted - live) / 2, least), where `least` is
+    // live / GC_VISITS_PER_ADDED when GC_SPACING or more stay live under a
+    // larger limit, else 0. While fewer than `cheap` stay live, it is at most
+    // half of limit - live. `limit` keeps the budget's limit. `cheap` is left
+    // out where it is GC_SPACING, below which `least` is 0 anyway.
+    let due = |f: &mut Function,
+               header: u32,
+               live: u32,
+               remaining: u32,
+               counted: Option<i64>,
+               cheap: Option<i64>| {
+        f.instruction(&I::I32Const(0))
+            .instruction(&I::I64Load(m64(u64::from(header))))
+            .instruction(&I::LocalSet(limit))
+            .instruction(&I::LocalGet(live))
+            .instruction(&I::I64Const(GC_VISITS_PER_ADDED))
+            .instruction(&I::I64DivU)
+            .instruction(&I::I64Const(0))
+            .instruction(&I::LocalGet(live))
+            .instruction(&I::I64Const(GC_SPACING))
+            .instruction(&I::I64GeS)
+            .instruction(&I::LocalGet(limit))
+            .instruction(&I::I64Const(GC_SPACING))
+            .instruction(&I::I64GtS)
+            .instruction(&I::I32And)
+            .instruction(&I::Select)
+            .instruction(&I::LocalSet(least));
+        if let Some(cheap) = cheap {
+            f.instruction(&I::LocalGet(limit))
+                .instruction(&I::LocalGet(live))
+                .instruction(&I::I64Sub)
+                .instruction(&I::I64Const(1))
+                .instruction(&I::I64ShrS)
+                .instruction(&I::LocalSet(wait));
+            pick(f, &I::LocalGet(wait), &I::LocalGet(least), &I::I64LtS);
+            f.instruction(&I::LocalGet(least))
+                .instruction(&I::LocalGet(live))
+                .instruction(&I::I64Const(cheap))
+                .instruction(&I::I64LtS)
+                .instruction(&I::Select)
+                .instruction(&I::LocalSet(least));
+        }
+        match counted {
+            Some(most) => pick(f, &I::LocalGet(limit), &I::I64Const(most), &I::I64LtS),
+            None => {
+                f.instruction(&I::LocalGet(limit));
+            }
+        }
+        // A room below zero stays below zero, and `least` replaces it.
+        f.instruction(&I::LocalGet(live))
+            .instruction(&I::I64Sub)
+            .instruction(&I::I64Const(1))
+            .instruction(&I::I64ShrS)
+            .instruction(&I::LocalSet(wait))
+            .instruction(&I::GlobalGet(remaining));
+        pick(f, &I::LocalGet(wait), &I::LocalGet(least), &I::I64GtS);
+        f.instruction(&I::I64Sub);
+    };
+    due(f, crate::header::OFF_MAX_OBJS, n_o, g.objs, None, None);
+    f.instruction(&I::GlobalSet(gc.objs_due));
+    // At least one element is live when the elements are due, so at most
+    // limit - 1 remain.
+    let elems = crate::header::OFF_MAX_ELEMS;
+    due(
+        f,
+        elems,
+        n_e,
+        g.elems,
+        Some(GC_SPACING),
+        Some(GC_CHEAP_ELEMENTS),
+    );
+    f.instruction(&I::LocalSet(wait))
+        .instruction(&I::LocalGet(limit))
+        .instruction(&I::I64Const(1))
         .instruction(&I::I64Sub)
-        .instruction(&I::LocalTee(wide))
-        .instruction(&I::I64Const(0))
-        .instruction(&I::LocalGet(wide))
-        .instruction(&I::I64Const(0))
-        .instruction(&I::I64GtS)
-        .instruction(&I::Select)
-        .instruction(&I::I64Const(1))
-        .instruction(&I::I64ShrU)
-        .instruction(&I::LocalGet(n_e))
-        .instruction(&I::I64Add)
-        .instruction(&I::LocalTee(wide))
-        .instruction(&I::I64Const(1))
-        .instruction(&I::LocalGet(wide))
-        .instruction(&I::I64Const(1))
-        .instruction(&I::I64GtS)
-        .instruction(&I::Select)
-        .instruction(&I::LocalSet(wide));
-    f.instruction(&I::I32Const(0))
-        .instruction(&I::I64Load(m64(u64::from(crate::header::OFF_MAX_ELEMS))))
-        .instruction(&I::LocalGet(wide))
-        .instruction(&I::I64Sub)
-        .instruction(&I::GlobalSet(gc.elems_due));
+        .instruction(&I::LocalSet(limit));
+    pick(f, &I::LocalGet(wait), &I::LocalGet(limit), &I::I64LtS);
+    f.instruction(&I::GlobalSet(gc.elems_due));
     f.instruction(&I::I32Const(0)).instruction(&I::End);
     c.f
 }

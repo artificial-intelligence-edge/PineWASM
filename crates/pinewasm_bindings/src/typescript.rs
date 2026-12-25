@@ -431,6 +431,12 @@ export interface RunOptions {
   readonly inputs?: Map<number, InputValue>;
   readonly externalSources?: Map<number, ExternalSourceLane>;
   readonly strategy?: StrategyRunOverrides;
+  /**
+   * Budget of live elements across all collections and objects of the run: each
+   * array item, matrix cell, map pair and object or drawing field is one.
+   * Defaults to 4,000,000. It does not change the size limits of one
+   * collection: 100,000 elements for an array or matrix, 50,000 pairs for a map.
+   */
   readonly maxCollectionElements?: IntegerInput;
 }
 
@@ -1208,6 +1214,10 @@ export interface StandaloneWasmOptions {
   readonly signal_plot?: IntegerInput | null;
   readonly module_type: "strategy" | "indicator";
   readonly signal_semantics?: "position-events" | "posture-events" | null;
+  /**
+   * The module's budget of live elements, as `RunOptions.maxCollectionElements`:
+   * 1 to 4,000,000, and 4,000,000 by default.
+   */
   readonly max_collection_elements?: number | null;
   /** Compile only what can reach the designated plot. Defaults to `true`. */
   readonly signal_slice?: boolean | null;

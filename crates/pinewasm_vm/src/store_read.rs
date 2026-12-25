@@ -1,7 +1,7 @@
 //! Successful store/current-read pairs. Both logical charges and the
 //! store's failure path are preserved; allocating or reference reads delegate.
 
-use crate::{vm_charge, vm_dispatch, vm_layout, vm_slots, Vm};
+use crate::{vm_charge, vm_dispatch, vm_layout, Vm};
 use pinewasm_csil::{CsilInstr, CsilProgram};
 use pinewasm_mir::Value;
 
@@ -167,14 +167,7 @@ impl Vm {
             return None;
         }
         let value = self.stack.pop().expect("validated store operand");
-        let stored = vm_slots::slot_store(
-            &mut self.user_slots,
-            &mut self.written,
-            self.bar,
-            self.slot_mask,
-            slot as usize,
-            value,
-        );
+        let stored = self.store_slot(slot as usize, value);
         assert_successful_store(stored);
         #[cfg(test)]
         crate::tests::lane_rows::observe(self, pc + 1);

@@ -5747,6 +5747,7 @@ fn a_script_cannot_read_a_drawing_or_object_handle() {
 fn heap_budget_reroute(
     source: &str,
     bars: usize,
+    options: &RunOptions,
     context: &str,
 ) -> (pinewasm_aot::AotModule, pinewasm_vm::RunOutcome) {
     let data = synthetic_data(bars);
@@ -5758,9 +5759,8 @@ fn heap_budget_reroute(
         ExecutionMode::Native,
         "{context}"
     );
-    let options = RunOptions::default();
-    let outcome = run(&program, &data, &options);
-    let aot_run = run_aot(&aot, &program, &data, &options);
+    let outcome = run(&program, &data, options);
+    let aot_run = run_aot(&aot, &program, &data, options);
     assert_eq!(
         aot_run.status,
         status::HEAP_REROUTE,
@@ -5785,7 +5785,7 @@ fn heap_limit_error(outcome: &pinewasm_vm::RunOutcome) -> Option<&str> {
 #[test]
 fn hosted_drawing_fields_count_against_the_native_element_budget() {
     // 99,990 native elements and one label's 14 fields are 100,004 elements
-    // on the interpreter's single heap: over the 100,000 budget on bar 0. The
+    // on the interpreter's single heap: over a budget of 100,000 on bar 0. The
     // module keeps the array and the label on two heaps, each under budget,
     // and the run must stop with an element-limit error instead of finishing
     // with three labels.
@@ -5793,7 +5793,11 @@ fn hosted_drawing_fields_count_against_the_native_element_budget() {
                   var a = array.new_float(99990, 0.0)\n\
                   label.new(bar_index, close, \"x\")\n\
                   plot(array.size(a))\n";
-    let (aot, outcome) = heap_budget_reroute(source, 3, "split element budget");
+    let options = RunOptions {
+        max_collection_elements: 100_000,
+        ..RunOptions::default()
+    };
+    let (aot, outcome) = heap_budget_reroute(source, 3, &options, "split element budget");
     assert!(aot.layout.native_heap && aot.layout.imports_vm);
     assert!(
         heap_limit_error(&outcome).is_some_and(|message| message.contains("element limit")),
@@ -5811,7 +5815,8 @@ fn hosted_drawings_count_against_the_native_object_budget() {
                   label.new(bar_index, close, \"x\")\n\
                   label.new(bar_index, open, \"y\")\n\
                   plot(close)\n";
-    let (aot, outcome) = heap_budget_reroute(source, 2, "split object budget");
+    let options = RunOptions::default();
+    let (aot, outcome) = heap_budget_reroute(source, 2, &options, "split object budget");
     assert!(aot.layout.native_heap && aot.layout.imports_vm);
     assert!(
         heap_limit_error(&outcome).is_some_and(|message| message.contains("object limit")),
@@ -5825,13 +5830,17 @@ fn a_spent_host_heap_budget_reroutes_instead_of_failing_the_run() {
     // A label a bar. The interpreter collects each label the live cap
     // evicts, so the run is clean at any length. With the program's heap all
     // on the host (a getter keeps it there) the module has no collector and
-    // its host never collects: after 7,142 labels of 14 fields its element
-    // budget is spent. Without a reroute that would surface as a
+    // its host never collects: after 7,142 labels of 14 fields an element
+    // budget of 100,000 is spent. Without a reroute that would surface as a
     // `CollectionLimitExceeded` host error the interpreter never raises.
     let hosted = "//@version=6\nindicator(\"host budget\", overlay=true)\n\
                   lb = label.new(bar_index, close, \"x\")\n\
                   plot(label.get_x(lb))\n";
-    let (aot, outcome) = heap_budget_reroute(hosted, 8000, "host heap budget");
+    let options = RunOptions {
+        max_collection_elements: 100_000,
+        ..RunOptions::default()
+    };
+    let (aot, outcome) = heap_budget_reroute(hosted, 8000, &options, "host heap budget");
     assert!(aot.layout.imports_vm);
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     assert_eq!(outcome.drawings.labels.len(), 50);
@@ -6206,10 +6215,11 @@ fn a_collection_returns_the_memory_above_the_last_live_record() {
     let source = "//@version=6\nindicator(\"churn\")\n\
                   var keep = array.new_float()\n\
                   array.push(keep, close)\n\
-                  tmp = array.new_float(120000, close)\n\
+                  tmp = array.new_float(60000, close)\n\
+                  more = array.new_float(60000, open)\n\
                   var float[] late = array.new_float(1, 0.0)\n\
                   if bar_index % 7 == 0\n    late := array.new_float(3, close)\n\
-                  plot(array.sum(tmp) + array.size(keep) + array.sum(late))\n";
+                  plot(array.sum(tmp) + array.sum(more) + array.size(keep) + array.sum(late))\n";
     let program = compile_csil(source);
     let aot = compile_program(&program).expect("inside the AOT subset");
     let plan = analyze(&program)
@@ -6241,9 +6251,10 @@ fn a_collection_that_reaches_nothing_returns_the_whole_heap() {
     // reaches nothing and the next bar allocates from the start of the heap
     // again, every bar, without running out of memory or budget.
     let source = "//@version=6\nindicator(\"temporaries\")\n\
-                  tmp = array.new_float(120000, close)\n\
+                  tmp = array.new_float(60000, close)\n\
+                  more = array.new_float(60000, open)\n\
                   first = array.from(close, open)\n\
-                  plot(array.sum(tmp) + array.sum(first))\n";
+                  plot(array.sum(tmp) + array.sum(more) + array.sum(first))\n";
     let program = compile_csil(source);
     let aot = compile_program(&program).expect("inside the AOT subset");
     let plan = analyze(&program)
@@ -6271,6 +6282,225 @@ fn a_collection_that_reaches_nothing_returns_the_whole_heap() {
         actual.err_pc
     );
     assert_outcomes_match(&outcome, &actual, data.bars(), "temporaries");
+}
+
+#[test]
+fn an_array_past_100_000_elements_stops_both_engines_at_the_same_place() {
+    // The default budget leaves room for forty such arrays; the array's own
+    // size stops the run. The module checks it also while the buffer, which
+    // doubles when it is full, still has room.
+    for (body, fits) in [
+        ("a = array.new_float(100000, 1.0)", true),
+        ("a = array.new_float(100001, 1.0)", false),
+        ("a = array.new_int(99999, 1)\na.push(2)", true),
+        ("a = array.new_int(99999, 1)\na.push(2)\na.push(3)", false),
+        ("a = array.new_bool(99999, true)\na.push(false)\na.pop()\na.push(true)", true),
+        ("a = array.new_float(99999, 1.0)\nb = array.new_float(99999, 1.0)\na.push(2.0)\nb.push(2.0)", true),
+        ("var a = array.new_float(99998, 1.0)\na.push(close)", false),
+    ] {
+        let source = format!("//@version=6\nindicator(\"size\")\n{body}\nplot(a.size())\n");
+        let program = compile_csil(&source);
+        let aot = compile_program(&program).expect("inside the AOT subset");
+        assert!(aot.layout.native_heap, "{body}");
+        let data = synthetic_data(3);
+        let limit = RunOptions::default().max_collection_elements;
+        assert_eq!(collector_agrees_at(&program, &aot, &data, limit, body), fits, "{body}");
+    }
+}
+
+#[test]
+fn both_engines_collect_at_the_same_element_counts() {
+    // Whether the arrays of bar 2 fit tells whether the garbage of the bar
+    // before was collected at its start. A large limit first collects at
+    // 50,000 live elements, then when half of what the kept ones leave of
+    // 100,000 is taken, or a sixteenth of them if 100,000 or more were kept.
+    let source = |kept: usize, objects: usize, garbage: usize, sizes: [usize; 3]| {
+        let [a, b, c] = sizes;
+        format!(
+            "//@version=6\nindicator(\"garbage\")\nvar k = array.new_float({kept}, 1.0)\nfloat s = array.size(k)\n\
+             if bar_index == 0\n    for i = 1 to {objects}\n        e = array.new_float(0)\n        s += array.size(e)\n\
+             if bar_index == 1\n    g = array.new_float({garbage}, 1.0)\n    s := array.size(g)\n\
+             if bar_index == 2\n    a = array.new_float({a}, 1.0)\n    b = array.new_float({b}, 1.0)\n\
+             \x20   c = array.new_float({c}, 1.0)\n    s := array.size(a) + array.size(b) + array.size(c)\nplot(s)\n"
+        )
+    };
+    for (limit, kept, objects, garbage, sizes, fits) in [
+        // 49,999 live elements wait: 49,999 + 150,002 is over the limit.
+        (200_000, 1, 1, 49_998, [75_000, 75_000, 2], false),
+        (200_000, 1, 1, 49_999, [75_000, 75_000, 2], true),
+        // The collection of bar 1 keeps 60,000, so the next one is due at
+        // 80,000: 79,999 + 240,000 is over the limit.
+        (300_000, 60_000, 1, 19_999, [80_000; 3], false),
+        (300_000, 60_000, 1, 20_000, [80_000; 3], true),
+        // The number of objects the run has made does not delay it.
+        (200_000, 1, 960_000, 49_998, [75_000, 75_000, 2], false),
+        (200_000, 1, 960_000, 49_999, [75_000, 75_000, 2], true),
+        // With 99,999 kept every element of garbage is collected.
+        (300_000, 99_999, 1, 1, [100_000, 100_000, 1], true),
+        // With 100,000 kept, 6,250 are added first: 106,249 + 200,000 is over
+        // the limit.
+        (300_000, 100_000, 1, 6_249, [100_000, 100_000, 0], false),
+        (300_000, 100_000, 1, 6_250, [100_000, 100_000, 0], true),
+        // While fewer than 1,000,000 are kept, that is at most half of the
+        // room that is left: with 100,000 kept of 110,000, 5,000.
+        (110_000, 100_000, 1, 4_999, [5_002, 0, 0], false),
+        (110_000, 100_000, 1, 5_000, [5_002, 0, 0], true),
+        // A small limit has half of the room that is left in it: with 90,000
+        // kept of 100,000 the next one is due at 95,000.
+        (100_000, 90_000, 1, 4_999, [5_002, 0, 0], false),
+        (100_000, 90_000, 1, 5_000, [5_002, 0, 0], true),
+    ] {
+        let program = compile_csil(&source(kept, objects, garbage, sizes));
+        let aot = compile_program(&program).expect("inside the AOT subset");
+        let plan = analyze(&program).expect("lowers natively").heap;
+        assert!(
+            plan.is_some_and(|plan| plan.gc.is_some()),
+            "the module must collect"
+        );
+        let context = format!("limit {limit}, kept {kept}, objects {objects}, garbage {garbage}");
+        let finished = collector_agrees_at(&program, &aot, &synthetic_data(4), limit, &context);
+        assert_eq!(finished, fits, "{context}");
+    }
+}
+
+/// `body` as a script whose module has a native heap with a collector.
+fn collecting_module(body: &str) -> (pinewasm_csil::CsilProgram, AotModule) {
+    let program = compile_csil(&format!(
+        "//@version=6\nindicator(\"garbage\", max_bars_back = 5000)\n{body}"
+    ));
+    let aot = compile_program(&program).expect("inside the AOT subset");
+    let plan = analyze(&program).expect("lowers natively").heap;
+    assert!(
+        aot.layout.native_heap && plan.is_some_and(|plan| plan.gc.is_some()),
+        "the module must collect: {body}"
+    );
+    (program, aot)
+}
+
+#[test]
+fn garbage_alone_never_spends_the_object_budget() {
+    // 70,000 arrays or objects a bar, 2,170,000 in all, none of them live for
+    // longer than its bar, under the default limits: 4,000,000 elements and
+    // 1,000,000 objects.
+    for (declare, make) in [
+        ("", "a = array.new_float(1, close)\n        s += a.get(0)"),
+        ("", "a = array.new_float(0)\n        s += a.size()"),
+        (
+            "type P\n    float a\n    float b\n",
+            "p = P.new(close, open)\n        s += p.b",
+        ),
+    ] {
+        let (program, aot) = collecting_module(&format!(
+            "{declare}float s = 0\nif bar_index < 31\n    for i = 1 to 70000\n        {make}\nplot(s)\n"
+        ));
+        let limit = RunOptions::default().max_collection_elements;
+        assert!(
+            collector_agrees_at(&program, &aot, &synthetic_data(32), limit, make),
+            "{make}"
+        );
+    }
+}
+
+#[test]
+fn both_engines_collect_at_the_same_object_counts() {
+    // Bar 0 makes 600,000 empty arrays, so that the arena is not due again
+    // before 1,200,000. Whether the 600,000 of bar 2 fit under the 1,000,000
+    // live objects tells whether the garbage of bar 1 was collected at its
+    // start. One array is kept, so half the room is reached at 500,000.
+    for (garbage, fits) in [(499_998, false), (499_999, true)] {
+        let (program, aot) = collecting_module(&format!(
+            "var k = array.new_float(1, 1.0)\nfloat s = array.size(k)\n\
+             n = bar_index == 1 ? {garbage} : bar_index < 3 ? 600000 : 0\nif n > 0\n    for i = 1 to n\n\
+             \x20       e = array.new_float(0)\n        s += array.size(e)\nplot(s)\n"
+        ));
+        let limit = RunOptions::default().max_collection_elements;
+        let context = format!("garbage {garbage}");
+        let finished = collector_agrees_at(&program, &aot, &synthetic_data(4), limit, &context);
+        assert_eq!(finished, fits, "{context}");
+    }
+}
+
+#[test]
+fn both_engines_let_a_nearly_full_object_budget_wait() {
+    // A chain of 920,000 objects stays live, so 57,500 more are added before
+    // the next collection, not 40,000. Whether the 50,000 of bar 2 fit under
+    // the 1,000,000 live objects tells whether the garbage of bar 1 was
+    // collected at its start.
+    for (garbage, fits) in [(57_499, false), (57_500, true)] {
+        let (program, aot) = collecting_module(&format!(
+            "type Node\n    float v\n    Node next\nvar Node head = na\n\
+             if bar_index == 0\n    for i = 1 to 920000\n        head := Node.new(close, head)\n\
+             float s = 0\n\
+             n = bar_index == 1 ? {garbage} : bar_index == 2 ? 50000 : 0\nif n > 0\n    for i = 1 to n\n\
+             \x20       e = array.new_float(0)\n        s += array.size(e)\nplot(s)\n"
+        ));
+        let limit = RunOptions::default().max_collection_elements;
+        let context = format!("garbage {garbage}");
+        let finished = collector_agrees_at(&program, &aot, &synthetic_data(4), limit, &context);
+        assert_eq!(finished, fits, "{context}");
+    }
+}
+
+#[test]
+fn the_history_of_a_series_does_not_delay_a_collection() {
+    // Eleven series read up to 5,000 bars back, and one through a window of any
+    // length. None can hold a reference. As without them, the collection after
+    // one that kept one element is due at 50,000.
+    let reads: String = (0..11)
+        .map(|i| format!("x{i} = close + {i}\nt += nz(x{i}[bar_index % 5000])\n"))
+        .collect();
+    for (garbage, fits) in [(49_998, false), (49_999, true)] {
+        let (program, aot) = collecting_module(&format!(
+            "float t = 0\n{reads}t += nz(ta.highest(x0, 1 + bar_index % 9))\n\
+             var k = array.new_float(1, 1.0)\nfloat s = array.size(k)\n\
+             if bar_index == 0\n    g = array.new_float(50000, 1.0)\n    s := array.size(g)\n\
+             if bar_index == 1\n    g = array.new_float({garbage}, 1.0)\n    s := array.size(g)\n\
+             if bar_index == 2\n    a = array.new_float(75000, 1.0)\n    b = array.new_float(75002, 1.0)\n\
+             \x20   s := array.size(a) + array.size(b)\nplot(s + t)\n"
+        ));
+        let context = format!("garbage {garbage}");
+        let finished = collector_agrees_at(&program, &aot, &synthetic_data(4), 200_000, &context);
+        assert_eq!(finished, fits, "{context}");
+    }
+}
+
+#[test]
+fn a_hosts_drawings_count_towards_the_next_collection() {
+    // The labels live on the host's heap, 14 elements each, and the arrays on
+    // the module's. 3,567 labels and one element are 49,939, which wait:
+    // 49,939 + 150,202 is over the limit. 3,572 labels are 50,008, which are
+    // collected down to the 50 labels that stay.
+    for (labels, fits) in [(3_567, false), (3_572, true)] {
+        let source = format!(
+            "//@version=6\nindicator(\"labels\", overlay=true)\nvar k = array.new_float(1, 1.0)\nfloat s = array.size(k)\n\
+             if bar_index == 1\n    for i = 1 to {labels}\n        label.new(bar_index, i, \"x\")\n\
+             if bar_index == 2\n    a = array.new_float(75100, 1.0)\n    b = array.new_float(75102, 1.0)\n\
+             \x20   s := array.size(a) + array.size(b)\nplot(s)\n"
+        );
+        let program = compile_csil(&source);
+        let aot = compile_program(&program).expect("inside the AOT subset");
+        assert!(aot.layout.native_heap && aot.layout.imports_vm);
+        let context = format!("{labels} labels");
+        let finished = collector_agrees_at(&program, &aot, &synthetic_data(4), 200_000, &context);
+        assert_eq!(finished, fits, "{context}");
+    }
+}
+
+#[test]
+fn the_module_and_the_interpreter_share_their_heap_limits() {
+    use pinewasm_aot::heap_defaults as module;
+    assert_eq!(
+        module::MAX_ELEMENTS,
+        pinewasm_mir::DEFAULT_MAX_COLLECTION_ELEMENTS as u64
+    );
+    assert_eq!(
+        module::MAX_OBJECTS,
+        pinewasm_mir::DEFAULT_MAX_LIVE_OBJECTS as u64
+    );
+    assert_eq!(
+        module::MAX_COLLECTION_SIZE as usize,
+        pinewasm_mir::MAX_COLLECTION_SIZE
+    );
 }
 
 #[test]

@@ -149,7 +149,7 @@ identified below; `run` reports through it.
 | `0x38` |    8 | f64  | `mintick`        | `prepare`, consumer             | minimum price increment; default `0.01`               |
 | `0x40` |    4 | u32  | `scratch_base`   | `prepare`                       | first scratch cell (§5.8)                             |
 | `0x44` |    4 | —    | reserved         | —                               | consumers MUST ignore                                 |
-| `0x48` |    8 | u64  | `max_elements`   | native-heap `prepare`, consumer | native-heap live-element budget; default 100,000      |
+| `0x48` |    8 | u64  | `max_elements`   | native-heap `prepare`, consumer | native-heap live-element budget; default 4,000,000    |
 | `0x50` |    8 | u64  | `max_objects`    | native-heap `prepare`, consumer | native-heap object budget; default 1,000,000          |
 | `0x58` |    4 | u32  | `alerts_base`    | `prepare`                       | first alert-lane entry (§5.9)                         |
 | `0x5C` |    4 | u32  | `alert_count`    | `prepare`, `run`                | entries committed by the current run                  |
@@ -659,8 +659,9 @@ After a successful `prepare` and header verification, the consumer writes:
    object count.
 
 The defaults are 64,000,000 instructions per bar, mintick `0.01`,
-100,000 live collection elements, and 1,000,000 heap objects. A consumer MAY
-retain a default by writing that value explicitly.
+4,000,000 live collection elements, and 1,000,000 heap objects. A consumer MAY
+retain a default by writing that value explicitly. An array of more than 100,000
+elements ends the run with `HEAP_REROUTE` whatever the element count allows.
 
 ### 8.4 Native `run`
 

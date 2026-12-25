@@ -473,9 +473,9 @@ non-zero, non-`na` number; `array.every` is `true` iff all elements are true and
 `array.some` iff at least one is. An empty array is the vacuous case (`every` →
 `true`, `some` → `false`); these `na`/empty rules are how PineWASM defines them. Both accept a bool or numeric receiver.
 Constructing/growing an array charges the new elements against the run's
-`max_collection_elements` budget (`RunOptions`, serde default 100 000) and
-raises a structured `CollectionLimitExceeded` runtime error past the cap, never
-a panic. Out-of-bounds indices → `CollectionIndexOutOfBounds`; a method on an
+`max_collection_elements` budget (`RunOptions`, serde default 4 000 000) and
+raises a structured `CollectionLimitExceeded` runtime error past that budget, or
+past the 100 000 elements that one array may hold, never a panic. Out-of-bounds indices → `CollectionIndexOutOfBounds`; a method on an
 `na` receiver → `NaMethodReceiver`.
 
 The text dump renders `CALL_COLLECTION array.push 2`. Method syntax
@@ -518,8 +518,8 @@ scanning/duplicating operations `put`/`get`/`contains`/`remove`/`clear`/`keys`/
 `values`/`copy`/`put_all` are O(n), charged the receiver's entry count (a Vec-
 backed lookup scans entries, so their cost is honest), and `put_all` additionally
 charges the source map's entries. Constructing/growing a map charges its new
-entries against the same `max_collection_elements` budget; a method on an `na`
-map is a structured `NaMethodReceiver` error, never a panic.
+entries against the same `max_collection_elements` budget, and one map may hold
+50 000 pairs; a method on an `na` map is a structured `NaMethodReceiver` error, never a panic.
 
 **The `matrix.*` surface also rides the same opcode** — no new opcode. The matrix functions are additional `CollectionFunc` tags in the same
 data table (`matrix.get`/`set`/`rows`/`columns`/`elements_count`/`fill`/`copy`/
@@ -554,8 +554,8 @@ cell coordinates and row/column indices → `CollectionIndexOutOfBounds`; a shap
 disagreement (`mult` inner dimensions, elementwise `sum`/`diff` shapes, `concat`
 column counts, non-square `det`/`inv`, bad `reshape` element count) → the new
 `MatrixDimensionMismatch`; a singular `inv` → the new `MatrixSingular`; a method
-on an `na` matrix → `NaMethodReceiver`; growth past the budget →
-`CollectionLimitExceeded`. Linear-algebra kernels use LU / Gauss-Jordan with
+on an `na` matrix → `NaMethodReceiver`; growth past the budget, or past the
+100 000 elements of one matrix, → `CollectionLimitExceeded`. Linear-algebra kernels use LU / Gauss-Jordan with
 partial pivoting; `matrix.eigenvalues`/`eigenvectors` use the cyclic Jacobi
 algorithm for **symmetric** matrices and `matrix.pinv` the normal equations for
 **full-rank** matrices (non-symmetric eigen / rank-deficient pinv →

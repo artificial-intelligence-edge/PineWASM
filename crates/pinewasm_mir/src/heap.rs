@@ -203,6 +203,17 @@ impl HeapObj {
         }
     }
 
+    /// Which size-limited collection this is, or `None` for an object: its
+    /// type fixes how many fields it has.
+    pub fn collection_kind(&self) -> Option<CollectionKind> {
+        match self {
+            HeapObj::Array { .. } => Some(CollectionKind::Array),
+            HeapObj::Matrix { .. } => Some(CollectionKind::Matrix),
+            HeapObj::Map { .. } => Some(CollectionKind::Map),
+            HeapObj::Object { .. } => None,
+        }
+    }
+
     pub fn kind_name(&self) -> &'static str {
         match self {
             HeapObj::Array { .. } => "array",
@@ -380,27 +391,64 @@ fn remap_values(values: &mut [Value], remap: &[Option<usize>]) -> Option<HandleI
     dangling
 }
 
-/// Which heap budget a [`HeapLimitError`] tripped: the run-wide live
-/// *element* count, or the run-wide live *object* (arena slot) count.
+/// A collection whose size has a limit of its own, whatever the run's budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionKind {
+    Array,
+    Matrix,
+    Map,
+}
+
+impl CollectionKind {
+    /// The most elements one such collection may hold: items of an array,
+    /// cells of a matrix, pairs of a map.
+    pub const fn max_size(self) -> usize {
+        match self {
+            CollectionKind::Array | CollectionKind::Matrix => MAX_COLLECTION_SIZE,
+            CollectionKind::Map => MAX_MAP_PAIRS,
+        }
+    }
+
+    /// Fails when one such collection may not hold `size` elements.
+    fn check_size(self, size: usize) -> Result<(), HeapLimitError> {
+        let limit = self.max_size();
+        if size > limit {
+            return Err(HeapLimitError {
+                kind: HeapLimitKind::Size(self),
+                limit,
+                attempted: size,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Which heap limit a [`HeapLimitError`] tripped: the run-wide live *element*
+/// count, the run-wide live *object* (arena slot) count, or the size of one
+/// collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeapLimitKind {
     Elements,
     Objects,
+    Size(CollectionKind),
 }
 
-/// Structured error raised when a collection operation would push the run's
-/// total live element count past [`Heap::max_elements`], or allocate more
-/// objects than [`DEFAULT_MAX_LIVE_OBJECTS`]. Surfaced to the VM as a runtime
+/// Structured error raised when a collection operation would make a collection
+/// larger than [`CollectionKind::max_size`], push the run's total live element
+/// count past [`Heap::max_elements`], or allocate more objects than
+/// [`DEFAULT_MAX_LIVE_OBJECTS`]. Surfaced to the VM as a runtime
 /// error rather than aborting the process;
 /// never a panic. The VM maps this into its own `RuntimeError` so this crate
 /// stays free of VM types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeapLimitError {
-    /// Which budget was hit.
+    /// Which limit was hit.
     pub kind: HeapLimitKind,
-    /// The cap that was hit (`Heap::max_elements` or the object cap).
+    /// The cap that was hit (`Heap::max_elements`, the object cap or
+    /// [`CollectionKind::max_size`]).
     pub limit: usize,
-    /// How many elements (or objects) the operation attempted to add.
+    /// How many elements (or objects) the operation attempted to add; for
+    /// [`HeapLimitKind::Size`], the size the collection would have reached.
     pub attempted: usize,
 }
 
@@ -440,6 +488,18 @@ impl std::fmt::Display for HeapLimitError {
                 "collection element limit exceeded: adding {} element(s) would exceed the limit of {}",
                 self.attempted, self.limit
             ),
+            HeapLimitKind::Size(collection) => {
+                let (name, elements) = match collection {
+                    CollectionKind::Array => ("an array", "elements"),
+                    CollectionKind::Matrix => ("a matrix", "elements"),
+                    CollectionKind::Map => ("a map", "pairs"),
+                };
+                write!(
+                    f,
+                    "collection size limit exceeded: {name} can hold {} {elements}, and this one would hold {}",
+                    self.limit, self.attempted
+                )
+            }
             HeapLimitKind::Objects => write!(
                 f,
                 "collection object limit exceeded: allocating another object would exceed the limit of {} live objects",
@@ -452,10 +512,17 @@ impl std::fmt::Display for HeapLimitError {
 impl std::error::Error for HeapLimitError {}
 
 /// Default `max_collection_elements` cap (per the `RunOptions` contract): the
-/// total number of live collection elements across the whole run. Guards
-/// against heap-growth bombs (e.g. a loop that pushes forever). The VM plumbs
-/// its `RunOptions` value in; this constant is the documented default.
-pub const DEFAULT_MAX_COLLECTION_ELEMENTS: usize = 100_000;
+/// total number of live elements across the whole run, where a field of an
+/// object or drawing counts as one. Guards against heap-growth bombs (e.g. a
+/// loop that keeps creating arrays). The VM plumbs its `RunOptions` value in;
+/// this constant is the documented default.
+pub const DEFAULT_MAX_COLLECTION_ELEMENTS: usize = 4_000_000;
+
+/// The most items one array, or cells one matrix, may hold.
+pub const MAX_COLLECTION_SIZE: usize = 100_000;
+
+/// The most pairs one map may hold.
+pub const MAX_MAP_PAIRS: usize = MAX_COLLECTION_SIZE / 2;
 
 /// Cap on the number of live heap *objects* ([`Heap::len`]). The element budget
 /// alone does not bound them: a zero-element allocation (an empty array, map,
@@ -596,6 +663,11 @@ impl Heap {
         self.max_elements
     }
 
+    /// The cap on [`Heap::len`].
+    pub fn max_objects(&self) -> usize {
+        self.max_objects
+    }
+
     pub fn live_elements(&self) -> usize {
         self.live_elements
     }
@@ -618,13 +690,14 @@ impl Heap {
 
     /// Allocate `obj`, returning its handle. The object's initial elements are
     /// charged against the element budget, and the arena slot against the
-    /// object budget; a construction that already exceeds either cap (e.g.
-    /// `array.new<float>(200_000)`, or the millionth-and-first live array)
-    /// fails without allocating.
+    /// object budget; a construction that is too large for its kind (e.g.
+    /// `array.new<float>(200_000)`) or exceeds either budget (e.g. the
+    /// millionth-and-first live array) fails without allocating.
     ///
-    /// The budget is against *live* objects, so a program that churns
-    /// collections bar over bar is charged only for what it still holds rather
-    /// than for everything it has ever built.
+    /// Both budgets are against *live* objects, and garbage counts as live until
+    /// [`Heap::collect`] drops it. The caller therefore has to collect before
+    /// garbage fills either budget, the object budget as well: empty and
+    /// one-element arrays spend it long before they spend the elements.
     #[allow(clippy::question_mark)]
     pub fn alloc(&mut self, mut obj: HeapObj) -> Result<HandleId, HeapLimitError> {
         if self.len() >= self.max_objects {
@@ -655,6 +728,11 @@ impl Heap {
         let count = obj.element_count();
         // Explicit `if let` rather than `?`: the Aeneas extraction has no model
         // for `Try`.
+        if let Some(kind) = obj.collection_kind() {
+            if let Err(error) = kind.check_size(count) {
+                return Err(error);
+            }
+        }
         if let Err(error) = self.reserve(count) {
             return Err(error);
         }
@@ -706,7 +784,8 @@ impl Heap {
     }
 
     /// Mutable access to a heap object. Callers that grow the object must call
-    /// [`Heap::reserve`] first so the element budget stays accurate.
+    /// [`Heap::reserve_growth`] first, which checks its size and keeps the
+    /// element budget accurate.
     pub fn get_mut(&mut self, h: HandleId) -> Option<&mut HeapObj> {
         if let Some(revision) = self.prefix_revisions.get_mut(&h) {
             *revision = revision.saturating_add(1);
@@ -889,21 +968,56 @@ impl Heap {
         freed
     }
 
-    /// Charge `additional` elements against the run-wide budget, failing (with
-    /// no state change) if it would exceed the cap. Callers invoke this
-    /// *before* growing an object so the failure leaves the heap untouched.
-    /// Shrinking or replacing in place needs no reservation; callers that
-    /// remove elements should call [`Heap::release`] to return budget.
-    pub fn reserve(&mut self, additional: usize) -> Result<(), HeapLimitError> {
-        let after = self.live_elements.saturating_add(additional);
-        if after > self.max_elements {
+    /// Fails when [`Heap::alloc`] could not take a new collection of `size`
+    /// elements: too large for its kind, or over the run-wide budget. Charges
+    /// nothing, so a caller can ask before it builds the collection.
+    #[allow(clippy::question_mark)]
+    pub fn check_new(&self, kind: CollectionKind, size: usize) -> Result<(), HeapLimitError> {
+        if let Err(error) = kind.check_size(size) {
+            return Err(error);
+        }
+        self.check_budget(size)
+    }
+
+    /// Charge `additional` elements for growing the collection `h` in place,
+    /// failing (with no state change) if it would become too large for its
+    /// kind or exceed the run-wide budget. Callers invoke this *before* they
+    /// grow it, so the failure leaves the heap untouched. Shrinking or
+    /// replacing in place needs no reservation; callers that remove elements
+    /// should call [`Heap::release`] to return budget.
+    #[allow(clippy::question_mark)]
+    pub fn reserve_growth(&mut self, h: HandleId, additional: usize) -> Result<(), HeapLimitError> {
+        if let Some(object) = self.get(h) {
+            if let Some(kind) = object.collection_kind() {
+                let size = object.element_count().saturating_add(additional);
+                if let Err(error) = kind.check_size(size) {
+                    return Err(error);
+                }
+            }
+        }
+        self.reserve(additional)
+    }
+
+    /// Fails when `additional` more elements would exceed the run-wide budget.
+    fn check_budget(&self, additional: usize) -> Result<(), HeapLimitError> {
+        if self.live_elements.saturating_add(additional) > self.max_elements {
             return Err(HeapLimitError {
                 kind: HeapLimitKind::Elements,
                 limit: self.max_elements,
                 attempted: additional,
             });
         }
-        self.live_elements = after;
+        Ok(())
+    }
+
+    /// Charge `additional` elements against the run-wide budget, failing (with
+    /// no state change) if it would exceed the cap.
+    #[allow(clippy::question_mark)]
+    fn reserve(&mut self, additional: usize) -> Result<(), HeapLimitError> {
+        if let Err(error) = self.check_budget(additional) {
+            return Err(error);
+        }
+        self.live_elements = self.live_elements.saturating_add(additional);
         Ok(())
     }
 
@@ -1799,6 +1913,74 @@ mod tests {
         // One more still fits (2 + 1 == 3).
         heap.reserve(1).unwrap();
         assert_eq!(heap.live_elements(), 3);
+    }
+
+    #[test]
+    fn each_kind_of_collection_has_a_size_limit() {
+        let collection = |kind, size: usize| match kind {
+            CollectionKind::Array => float_array(vec![Value::Na; size]),
+            CollectionKind::Matrix => HeapObj::Matrix {
+                elem_ty: ElemType::Float,
+                rows: size,
+                cols: 1,
+                items: vec![Value::Na; size],
+            },
+            CollectionKind::Map => HeapObj::Map {
+                key_ty: ElemType::Int,
+                val_ty: ElemType::Float,
+                entries: vec![(Value::Int(0), Value::Na); size],
+            },
+        };
+        for (kind, limit, named) in [
+            (
+                CollectionKind::Array,
+                100_000,
+                "an array can hold 100000 elements",
+            ),
+            (
+                CollectionKind::Matrix,
+                100_000,
+                "a matrix can hold 100000 elements",
+            ),
+            (CollectionKind::Map, 50_000, "a map can hold 50000 pairs"),
+        ] {
+            let mut heap = Heap::new();
+            let error = HeapLimitError {
+                kind: HeapLimitKind::Size(kind),
+                limit,
+                attempted: limit + 1,
+            };
+            let over = limit + 1;
+            assert_eq!(
+                error.to_string(),
+                format!("collection size limit exceeded: {named}, and this one would hold {over}")
+            );
+            assert_eq!(heap.check_new(kind, limit), Ok(()));
+            let full = heap.alloc(collection(kind, limit)).expect("the limit fits");
+            assert_eq!(heap.check_new(kind, over), Err(error.clone()));
+            assert_eq!(heap.alloc(collection(kind, over)), Err(error.clone()));
+            assert_eq!(heap.reserve_growth(full, 1), Err(error));
+            assert_eq!(heap.reserve_growth(full, 0), Ok(()));
+            // Nothing above was charged, and a second one does not count
+            // against the first one's limit.
+            assert_eq!((heap.live_elements(), heap.len()), (limit, 1));
+            heap.alloc(collection(kind, limit)).expect("another one");
+            // Under a smaller budget for the run, growth is refused earlier.
+            let mut heap = Heap::with_limit(2);
+            let small = heap.alloc(collection(kind, 1)).expect("one element");
+            assert_eq!(heap.reserve_growth(small, 1), Ok(()));
+            let error = heap.reserve_growth(small, 1).expect_err("a full budget");
+            assert_eq!((error.kind, error.limit), (HeapLimitKind::Elements, 2));
+            assert_eq!(heap.check_new(kind, 1), Err(error));
+            assert_eq!(heap.live_elements(), 2);
+        }
+        // An object has as many fields as its type, so only the budget counts.
+        let object = HeapObj::Object {
+            type_id: 0,
+            fields: vec![Value::Na; 100_001],
+            table_identity: None,
+        };
+        Heap::new().alloc(object).expect("an object");
     }
 
     #[test]

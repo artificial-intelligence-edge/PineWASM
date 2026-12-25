@@ -549,8 +549,11 @@ fn a_collection_keeps_a_table_with_unset_cell_attributes() {
         .expect("cell (1, 0)")
         .tooltip = Some(Value::Ref(temps[1]));
     assert!(vm.gc_roots().contains(&temps[1]));
-    vm.gc_threshold = 0;
-    vm.gc_elem_threshold = 0;
+    vm.gc_due = crate::GcThresholds {
+        arena: 0,
+        elements: 0,
+        objects: 0,
+    };
     vm.maybe_collect_heap();
     assert!(vm.heap.get(temps[0]).is_none());
     assert_eq!(items(&vm.heap, temps[1]), vec![Value::Float(0.0); 3]);

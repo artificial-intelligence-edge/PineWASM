@@ -2826,9 +2826,9 @@ drawing handles; see
 and
 [`array_new_label_holds_a_retrievable_label`](../crates/pinewasm_vm/src/tests.rs).
 
-Growing an array past
-`RunOptions.max_collection_elements` (default 100 000) is a structured
-`CollectionLimitExceeded` error — the heap-growth-bomb guard. The runtime detail
+An array holds at most 100 000 elements. Growing it past that, or all
+collections and objects of the run past `RunOptions.max_collection_elements`
+(default 4 000 000), is a structured `CollectionLimitExceeded` error. The runtime detail
 (heap, limits, error kinds, realtime rollback) is in
 [`runtime.md`](runtime.md#collections-the-reference-value-heap); the
 `CALL_COLLECTION` opcode and its metering in [`ir.md`](ir.md).
@@ -2876,9 +2876,9 @@ and `chart.point` values by
 | `map.put_all(dest, src)` | void | Copy every entry of `src` into `dest`, overwriting on key collision. Both maps must share key/value types (`E0234`). |
 
 A key or value argument whose type does not match the map's key/value type is
-`E0234`; a non-map receiver is `E0235`. Growing a map past
-`RunOptions.max_collection_elements` is the same structured `CollectionLimitExceeded`
-guard as arrays. See [`ir.md`](ir.md) for the constructor's `ConstInt` type-tag
+`E0234`; a non-map receiver is `E0235`. A map holds at most 50 000 pairs; growing
+it past that, or past the run's element budget, is the same structured
+`CollectionLimitExceeded` error as for arrays. See [`ir.md`](ir.md) for the constructor's `ConstInt` type-tag
 lowering and per-function metering, and
 [`runtime.md`](runtime.md#collections-the-reference-value-heap) for the heap.
 

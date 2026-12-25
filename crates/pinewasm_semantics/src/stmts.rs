@@ -4026,9 +4026,8 @@ impl<'r> Analyzer<'r> {
         // snapshot: that copy held every entry a second time against
         // `RunOptions::max_collection_elements`, so the loop needed three
         // times the map's size and stopped a valid loop over a map larger
-        // than a third of the budget. Without it a map of up to half the
-        // budget (the 50,000-pair map limit, with the default budget of 100,000)
-        // fits.
+        // than a third of the budget. Without it any map fits that takes up to
+        // half the budget.
         let keys_name = format!("%forin_keys{uid}");
         let values_name = format!("%forin_values{uid}");
         let key_name = format!("%forin_key{uid}");

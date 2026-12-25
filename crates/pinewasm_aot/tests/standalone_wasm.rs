@@ -1521,49 +1521,33 @@ fn standalone_wasm_admits_integer_loops_behind_the_minimum_guard() {
 }
 
 #[test]
-fn configured_standalone_wasm_heap_budget_is_baked_into_prepare_without_changing_the_default() {
-    let program = compile_csil(concat!(
-        "indicator(\"Heap budget\")\n",
-        "var xs = array.new_float(0)\n",
-        "if bar_index == 0\n",
-        "    xs := array.new_float(100001, close)\n",
-        "plot(close > open ? 1 : -1)\n",
-    ));
+fn a_configured_heap_budget_is_baked_into_the_module() {
+    const FULL: &str = "Indicator failure: native heap error";
     let options = StandaloneWasmOptions {
         signal_plot: Some(0),
         module_type: StandaloneWasmModuleType::Strategy,
     };
-    let input = wire_v1(&alternating(1));
-
-    let default_wasm =
-        compile_standalone_wasm_program(&program, &options).expect("default heap artifact");
-    let mut default_standalone_wasm = StandaloneWasm::new(&default_wasm);
-    assert_eq!(
-        default_standalone_wasm
-            .evaluate(&input)
-            .expect_err("100k default must remain bounded"),
-        "Indicator failure: native heap error"
-    );
-
-    let expanded_wasm = compile_standalone_wasm_program_with_config(
-        &program,
-        &options,
-        &StandaloneWasmBuildConfig {
-            max_collection_elements: 4_000_000,
-            ..StandaloneWasmBuildConfig::default()
-        },
-    )
-    .expect("expanded heap artifact");
-    let mut expanded_standalone_wasm = StandaloneWasm::new(&expanded_wasm);
-    assert_eq!(
-        signals(
-            &expanded_standalone_wasm
-                .evaluate(&input)
-                .expect("expanded budget evaluates")
-        )
-        .len(),
-        1
-    );
+    let evaluate = |arrays: &str, max_collection_elements: Option<u64>| {
+        let program = compile_csil(&format!(
+            "indicator(\"Heap budget\")\n{arrays}\nplot(close > open ? 1 : -1)\n"
+        ));
+        let mut config = StandaloneWasmBuildConfig::default();
+        if let Some(elements) = max_collection_elements {
+            config.max_collection_elements = elements;
+        }
+        let wasm = compile_standalone_wasm_program_with_config(&program, &options, &config)
+            .expect("heap artifact");
+        let run = StandaloneWasm::new(&wasm).evaluate(&wire_v1(&alternating(1)));
+        run.map(|out| signals(&out).len())
+    };
+    // 120,000 elements in two arrays fit the default, 4,000,000.
+    let two = "var a = array.new_float(60000, close)\nvar b = array.new_float(60000, open)";
+    assert_eq!(evaluate(two, None), Ok(1));
+    assert_eq!(evaluate(two, Some(120_000)), Ok(1));
+    assert_eq!(evaluate(two, Some(119_999)), Err(FULL.to_string()));
+    // No budget makes room for a larger array.
+    let large = "var a = array.new_float(100001, close)";
+    assert_eq!(evaluate(large, None), Err(FULL.to_string()));
 }
 
 #[test]
@@ -3711,6 +3695,32 @@ fn a_resident_standalone_indicator_collects_and_reuses_its_heap() {
     // keep the resident instance within the asserted memory bound.
     let memory = resident.memory.data(&resident.store).len();
     assert!(memory < 64_000_000, "{memory} bytes");
+}
+
+#[test]
+fn a_long_run_leaves_little_garbage_below_what_it_keeps() {
+    // 80 KB of temporaries a bar, 160 MB in all, beside ten windows whose
+    // length changes from bar to bar. A record that stays is made every 97
+    // bars, above the garbage of that moment, and the memory below it is not
+    // used again. So the module's memory grows with the garbage that waits for
+    // a collection: at most 50,000 elements and one bar's, 480 KB, for each of
+    // the 20 records.
+    let windows: String = (0..10)
+        .map(|i| format!("w += nz(ta.highest(close + {i}, len))\n"))
+        .collect();
+    let source = format!(
+        "indicator('long run')\ntype Level\n    float price\n    int start\n\
+         int len = 5 + bar_index % 30\nfloat w = 0\n{windows}\
+         var Level last = Level.new(0.0, 0)\nif bar_index % 97 == 96\n    last := Level.new(high, bar_index)\n\
+         float s = 0\nfor i = 1 to 5\n    t = array.new_float(2000, close)\n    s += t.get(i)\n\
+         x = s + w\nplot(x > x[1] or last.start % 2 == 1 ? 1 : -1)\n"
+    );
+    let bars = alternating(2_000);
+    let mut module = StandaloneWasm::new(&compile_standalone_wasm(&source));
+    let actual = signals(&module.evaluate(&wire_v1(&bars)).unwrap());
+    assert_eq!(actual, vm_posture(&source, 0, &bars, "1"));
+    let memory = module.memory.data(&module.store).len();
+    assert!(memory < 24_000_000, "{memory} bytes");
 }
 
 #[test]

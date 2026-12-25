@@ -769,26 +769,84 @@ heap-level half (a push through one handle is visible through an aliased
 handle) is **verified** by `aliasing_two_handles_observe_one_mutation`
 (`crates/pinewasm_mir/src/heap.rs`).
 
-**Lifetime.** The VM collects unreachable heap objects at bar boundaries when
-the arena or element budget reaches a threshold. It marks persistent slots,
+**Lifetime.** The VM collects unreachable heap objects at bar boundaries, when
+one of three counts reaches a threshold (`GcThresholds`): the objects the run
+ever made, its live elements or its live objects. It marks persistent slots,
 the cells each slot can still read, operand values, and live
-drawings. An unrelated dynamic numeric window can enlarge the shared history
+drawings. A slot that never held a reference is skipped, however deep its
+history is. An unrelated dynamic numeric window can enlarge the shared history
 ring without keeping every short-lived collection in it alive. A `var`-held
 collection persists through its carried-forward handle. These cases are
-verified by `unrelated_dynamic_window_does_not_pin_bar_local_arrays`,
+verified by `a_collection_skips_the_series_that_never_held_a_reference`,
+`unrelated_dynamic_window_does_not_pin_bar_local_arrays`,
 `collection_history_reader_survives_unrelated_dynamic_window_gc`, and
 `persistent_collections_survive_collection`; handle aliasing is verified by
 `aliasing_two_handles_share_mutations`.
 
-**Element limit.** `Heap::reserve` charges each grow against
-`max_collection_elements` (default 100,000; see the resource-limits table)
-and fails with a structured `HeapLimitError` — never a panic, never
-unbounded growth — before mutating; shrinks call `Heap::release` to return
-budget. This is the heap-growth-bomb guard (e.g. a loop pushing past the cap).
-The VM maps `HeapLimitError` to a structured `CollectionLimitExceeded`
-`RuntimeError` — **verified** end-to-end (a `for` loop pushing past a small cap
-aborts without hanging) by `heap_limit_bomb_is_structured_error_no_hang`
-(`crates/pinewasm_vm/src/tests.rs`); the limit mechanism itself is **verified** by
+The first such clean-up is due at 4,096 objects made or at 50,000 live elements
+(half of a smaller element budget). The next one is due when the run has made
+twice as many objects as at the last one, and at least 4,096, or has used half
+of the room that was left in the element budget, of which at most 100,000 count,
+or in the budget of 1,000,000 live objects. A run that keeps 100,000 or more
+elements or objects under a larger budget first adds one for every sixteen it
+keeps, because a clean-up visits all of them and charges no instructions. While
+it keeps fewer than 1,000,000 elements, it adds at most half of the room that
+is left in the element budget.
+
+Garbage alone therefore exhausts neither budget: a run stops for what it keeps,
+or for one bar that creates more than half of what is left. The exception is a
+run that keeps at least 1,000,000 elements or 100,000 objects, and more than
+eight ninths of that budget. It can reach the limit before its garbage is
+collected, and does so if it keeps more than sixteen seventeenths.
+
+A compiled module cannot reuse the memory below a record that it placed above
+garbage, so its memory grows with the garbage that waits. That is why no more than
+100,000 elements of the budget count: while a run keeps fewer, at most 50,000
+elements of garbage wait, and what the last bar created.
+
+The interpreter and the compiled modules that collect do so at the same bars, and
+reach a limit at the same instruction. A live bar is cleaned up as a history bar
+is, when it opens. **Verified** by
+`garbage_alone_never_reaches_a_limit`,
+`a_collection_is_due_when_half_of_the_room_is_taken`,
+`a_small_budget_stops_no_run_that_fits_in_it`,
+`a_run_that_keeps_nearly_all_of_a_large_budget_stops_at_the_limit` and
+`a_live_run_reaches_a_limit_where_a_history_run_does`
+(`crates/pinewasm_vm/src/tests/collection_sizes.rs`),
+`a_heap_that_is_all_the_hosts_is_collected_when_the_interpreters_is`
+(`crates/pinewasm_vm/src/aot_host.rs`), and
+`garbage_alone_never_spends_the_object_budget`,
+`both_engines_collect_at_the_same_element_counts`,
+`both_engines_collect_at_the_same_object_counts`,
+`both_engines_let_a_nearly_full_object_budget_wait` and
+`the_history_of_a_series_does_not_delay_a_collection`
+(`crates/pinewasm_aot/tests/differential.rs`), and for a module's memory by
+`a_long_run_leaves_little_garbage_below_what_it_keeps`
+(`crates/pinewasm_aot/tests/standalone_wasm.rs`).
+
+**Size limits.** One array or matrix holds at most 100,000 elements, and one map
+50,000 pairs, whatever else the run holds. A host cannot change these limits.
+
+**Element budget.** All collections and objects of a run share one budget of
+live elements, `max_collection_elements` (default 4,000,000; see the
+resource-limits table). An array item, a matrix cell, a map pair and a field of
+an object or drawing each count as one. This is the guard against unbounded
+growth, such as a loop that keeps creating arrays. A run also holds at most
+1,000,000 live objects, which bounds collections that have no elements.
+
+Both are checked before a collection is built (`Heap::check_new`) or grows
+(`Heap::reserve_growth`), its own size first. A failure is a structured
+`HeapLimitError`, never a panic, and leaves the collection and the budget as they
+were; shrinks call `Heap::release` to return budget. An emptied collection
+returns its memory too: a collection that shrinks keeps room for at most four
+times the elements it holds, or for four elements if that is more (**verified** by
+`a_collection_gives_its_memory_back_as_it_shrinks`). The VM maps
+`HeapLimitError` to a structured `CollectionLimitExceeded` `RuntimeError` whose
+message names the limit. **Verified** end-to-end by the tests in
+`crates/pinewasm_vm/src/tests/collection_sizes.rs` and by
+`heap_limit_bomb_is_structured_error_no_hang`
+(`crates/pinewasm_vm/src/tests.rs`); the mechanism itself by
+`each_kind_of_collection_has_a_size_limit`,
 `reserve_enforces_limit_with_structured_error`,
 `alloc_that_overflows_limit_fails_without_allocating`, and
 `zero_limit_rejects_every_growth`.
@@ -1485,7 +1543,7 @@ the script through indexed accessor functions:
 | `max_vm_bytes_per_run`     | 268,435,456 (256 MiB) | overflow-safe logical-payload preflight covers slot rings and the SMA/WMA observation rings, each no longer than the run (an incremental session charges their growth with the append that needs it), written flags, TA state, output/result copies, stack/profile buffers, nested feed/run-option/program clones, the resolved input table with its string copies, strategy bar state, realtime traces, synthesized identity lanes, and incremental feed/output growth before large nested allocation. Script-selected security/pivot/time memo caches charge their projected storage and O(bars) construction before compute (a security memo that replaces one dropped by a live tick charges only the growth), and each resolved request selector charges its bytes. Sparse table cells and log/alert/order growth reserve conservative cumulative bytes before effects, so clear/cancel churn cannot recycle the cap. The counter is not a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot allocations—including duplicated slot/output cells, retained TA-engine payload, the heap arena (including collected slots), drawing/table state, alert-dedup state, the bar start kept for a re-run of the last committed bar and its broker checkpoint—are outside this byte counter. Other collection/string/object and drawing limits constrain portions of the source state, but snapshot duplication can make peak process memory exceed `max_vm_bytes_per_run`. Exhaustion aborts with `VmMemoryLimitExceeded` — **verified**: `vm_preallocation_budget_accepts_exact_limit_and_rejects_one_byte_over`, `nested_market_data_and_run_options_are_rejected_before_vm_cloning`, `vm_preallocation_budget_counts_the_run_input_table_at_exact_limit`, `realtime_trace_is_included_in_the_preallocation_budget`, `realtime_preallocation_reserves_synthesized_identity_lanes`, `incremental_advance_uses_the_one_shot_realtime_memory_budget`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`, `tampered_slot_ring_is_rejected_before_nested_allocation`, `preflight_charges_each_slot_its_own_ring`, `preflight_still_refuses_many_deep_slot_rings`, `an_append_whose_buffers_do_not_fit_changes_nothing`, `a_selected_length_decides_what_its_window_reserves`, `script_selected_resample_caches_respect_the_vm_memory_budget`, `table_merge_cells_respects_cumulative_vm_memory_budget`, `event_stream_respects_cumulative_vm_memory_budget`, and the public-API every-bar order test `a_per_order_reservation_bounds_every_bar_orders` in `crates/pinewasm_aot/tests/order_reservation_bound.rs`                                                                |
 | `max_stack_depth`          | 4,096                 | checked on every push; exceeding it aborts with `StackOverflow` — assumed (no dedicated test; guard is unconditional in `Vm::push`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `max_bars`                 | none                  | caps a history-only bar loop at `min(max_bars, data bars)`. A nonempty realtime segment requires the complete supplied history and rejects a truncating value before execution — **verified**: `max_bars_limits_execution`, `realtime_rejects_a_truncated_historical_feed`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `max_collection_elements` | 100,000 | A budget of live collection elements (array items, matrix cells, map entries). Constructors and growth preflight the cap; explicit shrink returns budget. The VM collects unreachable objects at bar boundaries under arena or element pressure, marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, and heap reserve/collect tests. |
+| `max_collection_elements` | 4,000,000 | A budget of live elements across all collections and objects (array items, matrix cells, map pairs, object and drawing fields). On a 64-bit host an element takes 32 bytes and a map pair 64, so the default allows about 128 MB of them, or twice that in maps, plus the room that collections keep spare as they grow and shrink. Strings have a budget of their own, and the copies that a realtime session keeps of the heap are not counted. Separately, one array or matrix holds at most 100,000 elements and one map 50,000 pairs; no option changes that. Constructors and growth preflight both; explicit shrink returns budget. The VM collects unreachable objects at bar boundaries (see [collections](#collections-the-reference-value-heap) for when), marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, the tests in `crates/pinewasm_vm/src/tests/collection_sizes.rs`, `both_engines_collect_at_the_same_element_counts` and heap reserve/collect tests. |
 
 **Loop metering.** Loops (`for`, `while`) introduce no special charge:
 every instruction the loop executes — the header comparison, the body, and
