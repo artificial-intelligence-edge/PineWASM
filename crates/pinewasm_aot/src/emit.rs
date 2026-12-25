@@ -3111,7 +3111,12 @@ fn emit_run(
                 .instruction(&I::Return);
         }
         f.instruction(&I::End);
-        if let pinewasm_hir::TaInputTarget::State { state, param } = binding.target {
+        // The engine reads the parameter from its declaration table. A module
+        // without the engine has no table: the state is one of a request, whose
+        // host resolves the length itself, and only the check above is needed.
+        if let (true, pinewasm_hir::TaInputTarget::State { state, param }) =
+            (layout.links_ta, binding.target)
+        {
             let offset = ta_decl_addr + state * pinewasm_ta::Decl::SIZE as u32 + 8 + param * 8;
             f.instruction(&I::I32Const(0))
                 .instruction(&I::LocalGet(locals.ti0))
