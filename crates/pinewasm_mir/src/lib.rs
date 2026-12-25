@@ -42,8 +42,8 @@ mod slot_table;
 pub mod value;
 
 pub use heap::{
-    ElemType, Heap, HeapLimitError, HeapLimitKind, HeapObj, HeapRestoreError,
-    DEFAULT_MAX_COLLECTION_ELEMENTS, DEFAULT_MAX_LIVE_OBJECTS,
+    CollectionKind, ElemType, Heap, HeapLimitError, HeapLimitKind, HeapObj, HeapRestoreError,
+    DEFAULT_MAX_COLLECTION_ELEMENTS, DEFAULT_MAX_LIVE_OBJECTS, MAX_COLLECTION_SIZE, MAX_MAP_PAIRS,
 };
 pub use lower::{
     lower, lower_with_diagnostics, MAX_RISK_HOISTED_NODES, MAX_RISK_OPERAND_DEPTH,

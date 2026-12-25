@@ -2903,11 +2903,11 @@ fn erased_drawings_match_the_interpreter_bar_for_bar() {
     let wasm = compile_strategy_standalone_wasm(DRAWING_STRATEGY);
     pinewasm_aot::audit_standalone_wasm(&wasm).expect("standalone audit");
     // One line per bar at most, `field_count` elements each, against the
-    // default 100,000-element budget and the 1,000,000-object cap.
+    // default 4,000,000-element budget and the 1,000,000-object cap.
     let fields = u64::from(line_field_count(&program));
     assert_eq!(
         capabilities(&wasm)["max_bars"].as_u64(),
-        Some((100_000 / fields).min(1_000_000))
+        Some((4_000_000 / fields).min(1_000_000))
     );
 
     // Posture, from the OUT signal document.
@@ -3380,7 +3380,7 @@ fn split_strategy_pieces_collect_and_preserve_live_object_array_roots() {
         .map(Result::unwrap)
         .collect::<Vec<_>>();
     assert!(
-        ops.windows(8).any(|ops| matches!(
+        ops.windows(12).any(|ops| matches!(
             ops,
             [
                 wasmparser::Operator::GlobalGet { .. },
@@ -3390,12 +3390,16 @@ fn split_strategy_pieces_collect_and_preserve_live_object_array_roots() {
                 wasmparser::Operator::GlobalGet { .. },
                 wasmparser::Operator::I64LeS,
                 wasmparser::Operator::I32Or,
+                wasmparser::Operator::GlobalGet { .. },
+                wasmparser::Operator::GlobalGet { .. },
+                wasmparser::Operator::I64LeS,
+                wasmparser::Operator::I32Or,
                 wasmparser::Operator::If {
                     blockty: wasmparser::BlockType::Empty
                 },
             ]
         )),
-        "the emitted wrapper must check its collector thresholds"
+        "the emitted wrapper must check its arena, element and object thresholds"
     );
     let bars = &synthetic_bars()[..COUNT];
     assert!(

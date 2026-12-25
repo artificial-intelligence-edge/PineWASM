@@ -561,10 +561,10 @@ module's `pinewasm_capabilities` section
 and cannot be combined with the other or with full results. The AOT guide
 describes the [objectives projection](aot.md#compact-strategy-objectives) in detail.
 
-Native-heap standalone WebAssembly modules default to the conservative 100,000-element ceiling.
-Because a standalone WebAssembly host cannot overwrite the CSAW header after `prepare`, a caller
-may bake a larger `max_collection_elements` into the artifact, up to the
-4,000,000-element browser ceiling.
+Native-heap standalone WebAssembly modules default to a budget of 4,000,000 live
+elements, which is also the ceiling. Because a standalone WebAssembly host cannot
+overwrite the CSAW header after `prepare`, a caller may bake a smaller
+`max_collection_elements` into the artifact.
 
 The current pre-1.0 package reports these machine-readable refusal classes:
 

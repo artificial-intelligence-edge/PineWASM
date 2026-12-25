@@ -421,6 +421,7 @@ impl Globals {
                 arena: next(),
                 arena_due: next(),
                 elems_due: next(),
+                objs_due: next(),
                 epoch: next(),
             }),
         });
@@ -1461,7 +1462,7 @@ fn emit_module(
     let mut memory = MemorySection::new();
 
     let heap_globals = match globals.heap {
-        Some(heap::HeapGlobals { gc: Some(_), .. }) => 8,
+        Some(heap::HeapGlobals { gc: Some(_), .. }) => 9,
         Some(_) => 4,
         None => 0,
     };
@@ -1500,9 +1501,9 @@ fn emit_module(
         }
     }
     if let Some(heap::HeapGlobals { gc: Some(_), .. }) = globals.heap {
-        // arena, arena_due, elems_due (i64) then epoch (i32) — the plan
-        // order.
-        for _ in 0..3 {
+        // arena, arena_due, elems_due, objs_due (i64) then epoch (i32) —
+        // the plan order.
+        for _ in 0..4 {
             globals_sec.global(
                 GlobalType {
                     val_type: ValType::I64,
@@ -3181,9 +3182,11 @@ fn emit_run(
             .instruction(&I::I64Load(mem_u64(header::OFF_MAX_OBJS)))
             .instruction(&I::GlobalSet(g.objs));
         if let Some(gc) = g.gc {
-            // The interpreter's fresh-heap thresholds: an arena of
-            // `GC_MIN_ARENA`, and half the element limit rounded up (at
-            // least 1), kept as the remaining budget at which they meet.
+            // The interpreter's thresholds for a fresh heap
+            // (`GcThresholds::fresh`): an arena of `GC_MIN_ARENA`, half the
+            // element limit rounded up (from 1 to half of `GC_SPACING`) and
+            // all of the object limit, the last two kept as the remaining
+            // budgets at which they are met.
             f.instruction(&I::I64Const(0))
                 .instruction(&I::GlobalSet(gc.arena))
                 .instruction(&I::I64Const(heap::GC_MIN_ARENA))
@@ -3199,6 +3202,12 @@ fn emit_run(
                 .instruction(&I::I64And)
                 .instruction(&I::I64Add)
                 .instruction(&I::LocalTee(locals.ti0))
+                .instruction(&I::I64Const(heap::GC_SPACING / 2))
+                .instruction(&I::LocalGet(locals.ti0))
+                .instruction(&I::I64Const(heap::GC_SPACING / 2))
+                .instruction(&I::I64LtU)
+                .instruction(&I::Select)
+                .instruction(&I::LocalTee(locals.ti0))
                 .instruction(&I::I64Const(1))
                 .instruction(&I::LocalGet(locals.ti0))
                 .instruction(&I::I64Const(1))
@@ -3206,6 +3215,8 @@ fn emit_run(
                 .instruction(&I::Select)
                 .instruction(&I::I64Sub)
                 .instruction(&I::GlobalSet(gc.elems_due));
+            f.instruction(&I::I64Const(0))
+                .instruction(&I::GlobalSet(gc.objs_due));
         }
     }
 
@@ -3352,15 +3363,23 @@ fn emit_run(
                     .instruction(&I::Return)
                     .instruction(&I::End);
             };
+            let depths = crate::analysis::slot_gc_depths(program);
             for (slot, ty) in analysis.slot_ty.iter().enumerate() {
+                let (depth, input_bound) = depths.get(slot).copied().unwrap_or((0, true));
                 let slot = slot as u32;
                 if *ty != VTy::Ref || !slots.retains_history(slot) {
                     continue;
                 }
-                // Rings can be shorter than the permitted history ceiling.
-                // Retaining their occupied cells is conservative and never
-                // reclaims a reference a later native instruction can read.
-                for offset in 0..=slots.mask(slot) {
+                // The cells the interpreter roots, so that both heaps keep
+                // the same objects. A ring can be shorter than the permitted
+                // history. All of it is kept for a slot whose depth an input
+                // sets, so that nothing a later instruction reads is lost.
+                let last = if input_bound {
+                    slots.mask(slot)
+                } else {
+                    depth.min(slots.mask(slot))
+                };
+                for offset in 0..=last {
                     f.instruction(&I::LocalGet(locals.bar))
                         .instruction(&I::I32Const(offset as i32))
                         .instruction(&I::I32GeU)
@@ -3396,11 +3415,11 @@ fn emit_run(
 
         // The interpreter's collection point: just after the preamble has
         // dropped every reference the previous bar left in a non-`var`
-        // cell, when the arena or the live elements have reached their
-        // thresholds (`Vm::maybe_collect_heap`). Part of every bar's start,
-        // and it uses no local but the bar: a failed collection has already
-        // recorded its status in the header (`stop`), which is read back to
-        // return it.
+        // cell, when the arena, the live elements or the live objects have
+        // reached their thresholds (`Vm::maybe_collect_heap`). Part of every
+        // bar's start, and it uses no local but the bar: a failed collection
+        // has already recorded its status in the header (`stop`), which is
+        // read back to return it.
         if let (Some(g), Some(collect)) = (
             globals.heap,
             hosts.heap.as_ref().and_then(|fns| fns.collect),
@@ -3411,6 +3430,10 @@ fn emit_run(
                 .instruction(&I::I64GeS)
                 .instruction(&I::GlobalGet(g.elems))
                 .instruction(&I::GlobalGet(gc.elems_due))
+                .instruction(&I::I64LeS)
+                .instruction(&I::I32Or)
+                .instruction(&I::GlobalGet(g.objs))
+                .instruction(&I::GlobalGet(gc.objs_due))
                 .instruction(&I::I64LeS)
                 .instruction(&I::I32Or)
                 .instruction(&I::If(BlockType::Empty))

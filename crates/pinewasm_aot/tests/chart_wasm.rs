@@ -1386,6 +1386,60 @@ fn a_runtime_error_is_the_interpreters() {
     }
 }
 
+/// A map keeps a module's whole heap on its host. The host collects what each
+/// bar leaves behind as the interpreter does, so 2,170,000 arrays and objects
+/// that live for one bar reach none of the default limits.
+#[test]
+fn a_heap_that_is_all_the_hosts_never_fills_with_garbage() {
+    let source = "//@version=6\nindicator(\"Garbage\")\ntype P\n    float a\n    float b\n\
+                  var m = map.new<string, float>()\nm.put(\"n\", close)\nfloat s = 0\n\
+                  if bar_index < 31\n    for i = 1 to 23334\n        a = array.from(close)\n\
+                  \x20       b = array.new<float>()\n        p = P.new(close, open)\n        s += a.size() + b.size() + p.a\n\
+                  plot(s + m.size())\n";
+    let module = assert_source_matches(source, &RunOptions::default(), &[32]);
+    assert!(!module.layout.native_heap, "the heap is the host's");
+}
+
+/// A host heap keeps the objects the interpreter keeps, also those in history
+/// cells: at every budget both engines reach the limit in the same bar or not
+/// at all.
+#[test]
+fn a_heap_that_is_all_the_hosts_reaches_a_budget_with_the_interpreters() {
+    let source = "//@version=6\nindicator(\"Budget\")\nvar m = map.new<string, float>()\nm.put(\"n\", close)\n\
+                  a = array.new_float(bar_index % 5 + 3, close)\nb = a[2]\n\
+                  g = array.new_float(bar_index % 11 == 0 ? 40 : 2, open)\n\
+                  plot(m.size() + (na(b) ? 0 : b.size()) + g.size())\n";
+    let program = compile_csil(source);
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    assert!(!module.layout.native_heap, "the heap is the host's");
+    let loaded = Loaded::new(&module);
+    let data = synthetic_data(120);
+    let (mut finished, mut stopped) = (0, 0);
+    for limit in 1..=160 {
+        let options = RunOptions {
+            max_collection_elements: limit,
+            ..RunOptions::default()
+        };
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        match assert_agrees(&reference, &chart, &format!("element limit {limit}")) {
+            Agreement::Finished => finished += 1,
+            Agreement::Stopped | Agreement::HandedBack => {
+                assert_eq!(
+                    (Some(chart.err_bar), Some(chart.err_pc)),
+                    (
+                        reference.errors[0].bar_index,
+                        reference.errors[0].instruction_offset
+                    ),
+                    "element limit {limit}"
+                );
+                stopped += 1;
+            }
+        }
+    }
+    assert!(finished > 20 && stopped > 20, "{finished} {stopped}");
+}
+
 /// How the runs of one sweep stood to the interpreter's, and where the
 /// module stopped itself.
 #[derive(Debug, Default)]

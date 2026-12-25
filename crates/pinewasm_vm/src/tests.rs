@@ -9223,6 +9223,8 @@ fn request_security_memo_is_invalidated_on_a_realtime_appended_bar() {
 
 #[path = "tests/chart_relative_requests.rs"]
 mod chart_relative_requests;
+#[path = "tests/collection_sizes.rs"]
+mod collection_sizes;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
 #[path = "tests/run_sized_buffers.rs"]
@@ -15711,8 +15713,11 @@ plot(array.size(table.all))
     assert_eq!(vm.drawings.table_cells.len(), 1);
     assert!(!vm.drawings.table_cells.contains_key(&old_table.0));
     assert!(!vm.gc_roots().contains(&old_table));
-    vm.gc_threshold = 0;
-    vm.gc_elem_threshold = 0;
+    vm.gc_due = crate::GcThresholds {
+        arena: 0,
+        elements: 0,
+        objects: 0,
+    };
     vm.maybe_collect_heap();
     assert!(vm.heap.get(old_table).is_none());
 }

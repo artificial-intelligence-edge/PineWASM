@@ -659,9 +659,9 @@ quantity, and contract-value increments. The legacy signal document and the
 five-export surface remain available unchanged. See the [browser evaluation
 contract](browser.md#ahead-of-time-artifacts) for the additional fields.
 
-The same explicit standalone WebAssembly build configuration can raise a native-heap artifact's
-`max_collection_elements` above the conservative 100,000 default, up to the
-bounded 4,000,000-element browser ceiling. Standalone WebAssembly needs this compile-time
+The same explicit standalone WebAssembly build configuration can lower a native-heap artifact's
+`max_collection_elements` from its default of 4,000,000 live elements, which is
+also the ceiling. Standalone WebAssembly needs this compile-time
 setting because its consumer ABI has no loader hook that can rewrite the heap
 budget after `prepare`; ordinary CSAW artifacts keep their loader-controlled
 behavior unchanged.
@@ -1041,10 +1041,10 @@ section, and the entry point refuses a request whose executed bar count
 (after `fraction`) exceeds it, before any work, with the request error
 `request executes N bars, but this artifact's drawing allocation bound admits
 at most M (pinewasm_capabilities max_bars)`. Failing closed is what the
-soundness relation allows. With the default 100,000-element budget one
-`line.new` site (10 fields) admits 10,000 bars; raising
-`max_collection_elements` (up to 4,000,000) raises the bound, and the VM run
-it stands in for uses the same element budget.
+soundness relation allows. With the default 4,000,000-element budget one
+`line.new` site (10 fields) admits 400,000 bars; a smaller
+`max_collection_elements` lowers the bound, and the VM run it stands in for uses
+the same element budget.
 
 `str.tostring`, string concatenation, and table cells stay uncertified
 (string byte limits, `na` receivers, out-of-range cells), as does a
@@ -1363,12 +1363,15 @@ again with those lanes. It keeps the second analysis only when the second
 typed pass gives every site the same lane and the native plan then passes;
 otherwise the program keeps its first analysis, unchanged.
 
-The interpreter collects its heap at each bar boundary, just after the slot
-preamble, when its arena or its live elements have reached a threshold, and
-returns the budget of every object nothing can reach. A native-heap module
-does the same when its analysis has a collector plan (`analysis::GcPlan`). It
+The interpreter collects its heap at a bar boundary, just after the slot
+preamble, when the objects it ever made, its live elements or its live objects
+have reached a threshold, and returns the budget of every object nothing can
+reach ([runtime.md](runtime.md#collections-the-reference-value-heap) has the
+rule). A native-heap module does the same when its analysis has a collector plan
+(`analysis::GcPlan`), and its array constructors and `array.push` check the size
+limit of one array as the interpreter does. It
 counts the interpreter's arena (one object per native allocation and per
-hosted one) and keeps both thresholds as the interpreter does. Each record
+hosted one) and keeps the three thresholds as the interpreter does. Each record
 ends in a `{mark, link}` trailer: a collection marks every native record
 reachable from the slot cells the interpreter roots, the current one and as
 many bars back as any instruction reads the slot, tracing objects through
@@ -1381,10 +1384,11 @@ instruction and it hands a run back exactly where the interpreter stops. A
 collection also lowers the bump pointer to the end of the highest record
 still reached, so temporaries allocated after the live records are reused
 (a strategy's heap shares its arena band with the broker and keeps its
-memory). Memory below the highest live record is not reused, so a module that
-keeps placing live records above its garbage can still fill its linear
-memory, which hands the run back like any memory failure (§6). A program
-whose analysis cannot count
+memory). An array that shrinks keeps its buffer. Memory below the highest live
+record is not reused, so a module that keeps placing live records above its
+garbage can still fill its linear memory, which hands the run back like any
+memory failure (§6). The rule keeps little garbage waiting for that reason. A
+program whose analysis cannot count
 exactly (a cell or field that can hold references of more than one kind, a
 native reference stored in a host object, `*.all`, or a reference slot whose
 history depth depends on an input) gets no collector: its counts then only

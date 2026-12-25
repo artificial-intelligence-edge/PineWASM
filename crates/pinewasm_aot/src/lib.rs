@@ -265,8 +265,10 @@ pub const HEAP_HOT_LOOP_SITES: u32 = 4;
 /// Native heap-budget defaults, mirrored from `pinewasm_mir::heap` (the
 /// loader overwrites the element cell from `RunOptions`).
 pub mod heap_defaults {
-    pub const MAX_ELEMENTS: u64 = 100_000;
+    pub const MAX_ELEMENTS: u64 = 4_000_000;
     pub const MAX_OBJECTS: u64 = 1_000_000;
+    /// The most items one array may hold, whatever the run's budget.
+    pub const MAX_COLLECTION_SIZE: u32 = 100_000;
 }
 
 /// Mapping from the compiler's pure functions to [`pinewasm_num`]'s id
@@ -1423,14 +1425,13 @@ impl StandaloneWasmSignalSemantics {
 /// Largest native-heap element budget a standalone WebAssembly artifact may bake in.
 ///
 /// standalone WebAssembly has no loader capable of overwriting the ordinary CSAW header after
-/// `prepare`, so a build that needs more than the conservative default must
-/// declare its bounded budget at compile time. Four million is the largest
-/// element budget the browser host uses.
+/// `prepare`, so a build that needs another budget than the default, which is
+/// also the largest, must declare it at compile time.
 pub const STANDALONE_WASM_MAX_COLLECTION_ELEMENTS: u64 = 4_000_000;
 
 /// Optional standalone WebAssembly artifact configuration. [`compile_standalone_wasm_program`] uses
 /// [`Default`], preserving the original artifact contract for Rust callers;
-/// hosts that need explicit posture events or a larger bounded native heap
+/// hosts that need explicit posture events or a smaller native heap budget
 /// use [`compile_standalone_wasm_program_with_config`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct StandaloneWasmBuildConfig {

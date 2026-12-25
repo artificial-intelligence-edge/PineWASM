@@ -111,12 +111,6 @@ pub mod vm_status {
     pub const HEAP_REROUTE: i32 = 7;
 }
 
-/// Do not let a larger safety allowance postpone reclamation by tens of
-/// millions of dead elements. Preserve the normal threshold for smaller runs.
-pub(crate) fn host_gc_threshold(live: usize, normal_due: usize) -> usize {
-    normal_due.min(live.saturating_add(1_000_000))
-}
-
 /// Reserved site ids of a module's collection, equal to `pinewasm_aot`'s
 /// `host_gc_site`. Real sites index the module's site table, which never
 /// comes near them, and neither reads or writes `cells[0]`, the per-bar
@@ -982,10 +976,7 @@ impl VmHost {
         }
         self.core.state.unpark();
         let roots = std::mem::take(&mut self.core.state.module_roots);
-        if conditional
-            && self.core.state.heap.arena_len() < self.core.state.host_gc_arena_due
-            && self.core.state.heap.live_elements() < self.core.state.host_gc_elems_due
-        {
+        if conditional && !self.core.state.gc_due.reached(&self.core.state.heap) {
             cells[1] = self.core.state.heap.live_elements() as i64;
             cells[2] = self.core.state.heap.len() as i64;
             return vm_status::OK;
@@ -1001,12 +992,7 @@ impl VmHost {
             )
             .collect_aot_host_heap(&roots);
         self.core.state.unpark();
-        self.core.state.host_gc_arena_due =
-            crate::GC_MIN_ARENA.max(self.core.state.heap.arena_len().saturating_mul(2));
-        self.core.state.host_gc_elems_due = host_gc_threshold(
-            self.core.state.heap.live_elements(),
-            crate::re_arm_elem_threshold(&self.core.state.heap),
-        );
+        self.core.state.gc_due = crate::GcThresholds::after_collecting(&self.core.state.heap);
         let (Ok(elements), Ok(objects)) = (i64::try_from(elements), i64::try_from(objects)) else {
             self.core.mismatch = Some("live heap counts overflow a scratch cell".to_string());
             return vm_status::ABI_MISMATCH;
@@ -1444,17 +1430,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn host_collection_growth_is_bounded_without_changing_small_allowances() {
-        assert_eq!(super::host_gc_threshold(0, 50_000), 50_000);
-        assert_eq!(super::host_gc_threshold(0, 16_000_000), 1_000_000);
-        assert_eq!(super::host_gc_threshold(2_000_000, 17_000_000), 3_000_000);
-        assert_eq!(
-            super::host_gc_threshold(usize::MAX - 1, usize::MAX),
-            usize::MAX
-        );
-    }
-
     /// Inline copy of the layout rejection test in `vm_call`, for comparison in the tests below.
     fn old_rejects_layout(nargs: usize, len: usize) -> bool {
         len < 1 + nargs
@@ -1886,6 +1861,90 @@ mod tests {
             ..MarketData::default()
         };
         (program, data)
+    }
+
+    /// A module whose whole heap is the host's asks for a collection at every
+    /// bar. The host makes it at the bars at which the interpreter does, so
+    /// 2,100,000 arrays or objects that live for one bar never reach a
+    /// default limit.
+    #[test]
+    fn a_heap_that_is_all_the_hosts_is_collected_when_the_interpreters_is() {
+        const BARS: usize = 21_000;
+        const PER_BAR: usize = 100;
+        let program = compile(
+            "//@version=6\nindicator(\"t\")\ntype P\n    float a\n    float b\nn = array.new_float(1, close)\np = P.new(close, open)\nplot(array.size(n) + p.a)\n",
+        );
+        let data = MarketData {
+            open: vec![1.0; BARS],
+            high: vec![1.0; BARS],
+            low: vec![1.0; BARS],
+            close: vec![1.0; BARS],
+            volume: vec![1.0; BARS],
+            ..MarketData::default()
+        };
+        let site = |wanted: fn(&CsilInstr) -> bool, args: &[u8]| SiteSpec {
+            pc: program.main().code.iter().position(wanted).expect("a site") as u32,
+            args: args.to_vec(),
+            ret: Some(tag::REF),
+        };
+        let sites = vec![
+            site(
+                |i| {
+                    matches!(
+                        i,
+                        CsilInstr::CallCollection {
+                            func: pinewasm_hir::CollectionFunc::ArrayNewFloat,
+                            ..
+                        }
+                    )
+                },
+                &[tag::I64, tag::F64],
+            ),
+            site(
+                |i| matches!(i, CsilInstr::NewObject { .. }),
+                &[tag::F64, tag::F64],
+            ),
+        ];
+        let price = 1.0f64.to_bits() as i64;
+        for (made, site, first, elements) in [
+            ("one-element arrays", 0, 1, 1),
+            ("empty arrays", 0, 0, 0),
+            ("two-field objects", 1, price, 2),
+        ] {
+            let options = RunOptions::default();
+            let mut vm = Vm::new(&program, &data, &options).expect("a VM");
+            let mut host = VmHost::new(program.clone(), data.clone(), options, BARS, sites.clone());
+            let mut collections = 0;
+            for bar in 0..BARS {
+                let before = vm.heap.len();
+                vm.bar = bar;
+                vm.maybe_collect_heap();
+                let live = (vm.heap.live_elements(), vm.heap.len());
+                collections += usize::from(live.1 < before);
+                let mut cells = [0; 3];
+                let due = host.vm_call(super::gc_site::COLLECT_IF_DUE, bar as u32, &mut cells);
+                assert_eq!(due, vm_status::OK, "{made}, bar {bar}");
+                assert_eq!(
+                    cells[1..],
+                    [live.0 as i64, live.1 as i64],
+                    "{made}, bar {bar}"
+                );
+                for _ in 0..PER_BAR {
+                    let mut cells = [i64::MAX, first, price];
+                    let status = host.vm_call(site, bar as u32, &mut cells);
+                    assert_eq!(status, vm_status::OK, "{made}, bar {bar}");
+                    vm.heap
+                        .alloc(pinewasm_mir::HeapObj::Object {
+                            type_id: 0,
+                            fields: vec![Value::Float(1.0); elements],
+                            table_identity: None,
+                        })
+                        .expect("within the limits");
+                }
+            }
+            assert_eq!(vm.heap.arena_len(), BARS * PER_BAR);
+            assert!((5..100).contains(&collections), "{made}: {collections}");
+        }
     }
 
     /// A host over `source` whose one site is its first `StrConcat`, with

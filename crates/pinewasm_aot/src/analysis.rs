@@ -3836,7 +3836,7 @@ fn gc_cell(elem: Elem, host_types: &BTreeSet<u32>) -> GcCell {
 /// cells (`user_slot_gc_depths` in `pinewasm_vm`), and whether that depth
 /// depends on an input value (an input-backed `ta.change` or average reads
 /// the slot).
-fn slot_gc_depths(program: &CsilProgram) -> Vec<(u32, bool)> {
+pub(crate) fn slot_gc_depths(program: &CsilProgram) -> Vec<(u32, bool)> {
     let mut depths = vec![(0u32, false); program.series_slots.len()];
     for binding in &program.ta_input_bindings {
         let slot = match binding.target {
