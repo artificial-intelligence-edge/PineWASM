@@ -1778,6 +1778,7 @@ mod tests {
         (outer, root)
     }
 
+    #[cfg(unix)]
     const TRACKED_ALIAS_CONFIG: &str = "[alias]\nxtask = \"run --locked -p pinewasm_xtask --\"\n";
 
     #[cfg(unix)]

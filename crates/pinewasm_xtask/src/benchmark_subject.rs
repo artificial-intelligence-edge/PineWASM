@@ -1519,6 +1519,7 @@ mod tests {
     // not startup performance. Cold executable checks on macOS can take more
     // than two seconds even for a tiny shell script. Keep a bounded allowance
     // here without changing any benchmark manifest or production timeout.
+    #[cfg(unix)]
     const FIXTURE_PROCESS_TIMEOUT_SECONDS: u64 = 30;
 
     /// Validate a hypothetical manifest through the real entry point, from a

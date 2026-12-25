@@ -1657,7 +1657,7 @@ mod rendering_contract_tests {
         // `crate_name::Struct` restricts the search to one crate, for a name
         // that more than one crate declares.
         let (crate_dir, struct_name) = match struct_name.split_once("::") {
-            Some((krate, name)) => (Some(format!("/{krate}/")), name),
+            Some((krate, name)) => (Some(krate), name),
             None => (None, struct_name),
         };
         let heads = [
@@ -1666,11 +1666,7 @@ mod rendering_contract_tests {
         ];
         let found: Vec<_> = sources
             .iter()
-            .filter(|(path, _)| {
-                crate_dir
-                    .as_deref()
-                    .is_none_or(|dir| path.to_string_lossy().contains(dir))
-            })
+            .filter(|(path, _)| crate_dir.is_none_or(|dir| path.iter().any(|part| part == dir)))
             .flat_map(|(path, text)| {
                 heads
                     .iter()
