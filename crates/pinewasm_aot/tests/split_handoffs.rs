@@ -527,7 +527,7 @@ fn every_split_fixture_hands_over_its_counters_and_cells() {
                 continue;
             };
             let mut id = path.display().to_string();
-            if id.ends_with("regression/language-indicator.pine") {
+            if path.ends_with("regression/language-indicator.pine") {
                 // This fixture uses table deletion/same-position replacement,
                 // so its full output is checked on the hosted tier instead of being
                 // counted as a native split module.
@@ -540,7 +540,7 @@ fn every_split_fixture_hands_over_its_counters_and_cells() {
                     ExecutionMode::InterpreterHosted
                 );
             }
-            if id.ends_with("regression/language-strategy.pine") {
+            if path.ends_with("regression/language-strategy.pine") {
                 // The color inputs are replaced with fixed defaults, so the
                 // strategy stays native and keeps its split coverage.
                 assert!(
@@ -572,7 +572,7 @@ fn every_split_fixture_hands_over_its_counters_and_cells() {
                 let pieces = tally.pieces;
                 check_module(&id, &module.wasm, &mut tally);
                 if tally.pieces > pieces {
-                    split.push((id, tally.pieces - pieces));
+                    split.push((path, id, tally.pieces - pieces));
                 }
             }
         }
@@ -583,11 +583,11 @@ fn every_split_fixture_hands_over_its_counters_and_cells() {
     let pieces_of = |name: &str| {
         split
             .iter()
-            .find(|(id, _)| id.ends_with(name))
-            .map_or(0, |(_, pieces)| *pieces)
+            .find(|(path, ..)| path.ends_with(name))
+            .map_or(0, |(_, _, pieces)| *pieces)
     };
     assert!(
-        pieces_of("regression/language-strategy.pine (fixed-color handoff fixture)") >= 2,
+        pieces_of("regression/language-strategy.pine") >= 2,
         "language-strategy must split: {split:?}"
     );
 }
