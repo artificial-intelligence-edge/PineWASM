@@ -254,9 +254,9 @@ fn a_large_enum_writes_its_titles_without_deep_nesting() {
 }
 
 #[test]
-fn a_tuple_result_standing_alone_is_rejected_not_lowered() {
-    // A tuple can only be destructured; written as a statement, directly or
-    // as a helper's tail, it is E0225 rather than reaching lowering.
+fn a_method_that_returns_a_tuple_may_stand_alone() {
+    // Written as a statement, directly or as a helper's tail, the method runs
+    // and nothing reads its tuple.
     let header = "//@version=6\nindicator(\"Tuple\")\n\
         method bounds(array<float> a) => [a.min(), a.max()]\n\
         var arr = array.from(1.0, 2.0)\n";
@@ -266,6 +266,10 @@ fn a_tuple_result_standing_alone_is_rejected_not_lowered() {
         "f(array<float> a, bool c) =>\n    if c\n        a.bounds()\nf(arr, true)\n",
         "arr.bounds()\n",
     ] {
-        assert_rejected(&format!("{header}{tail}plot(close)\n"), "E0225");
+        run(
+            &format!("{header}{tail}plot(close)\n"),
+            &[100.0, 101.0],
+            RunOptions::default(),
+        );
     }
 }

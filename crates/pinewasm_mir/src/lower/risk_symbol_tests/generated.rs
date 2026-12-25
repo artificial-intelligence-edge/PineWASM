@@ -104,7 +104,7 @@ fn corpus_programs_collect_identically() {
     let mut with_directives = 0;
     for hir in &programs {
         let hoisted = collect_hoisted_risk_directives(hir);
-        assert!(hoisted.oversized.is_empty());
+        assert!(hoisted.refused.is_empty());
         assert_eq!(hoisted.directives, unnarrowed(hir));
         with_directives += usize::from(!hoisted.directives.is_empty());
     }
@@ -361,7 +361,7 @@ fn sweep(seeds: std::ops::Range<u64>, reassign: bool) -> Sweep {
         sweep.with_directives += 1;
         sweep.narrowed += usize::from(followed_count(&hir) < hir.symbols.len());
         sweep.reassigning += usize::from(source.contains(":="));
-        if !hoisted.oversized.is_empty() {
+        if !hoisted.refused.is_empty() {
             sweep.oversized += 1;
             continue;
         }

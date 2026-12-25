@@ -5,11 +5,11 @@
 //! Lowering requires an error-free `HirProgram`, which the pipeline
 //! guarantees by gating on semantic diagnostics, and always produces a body.
 //! Its one diagnostic of its own is `E0251`, for a `strategy.risk.*` argument
-//! too large to hoist ([`lower_with_diagnostics`]).
+//! that cannot be evaluated ahead of the script ([`lower_with_diagnostics`]).
 
 use crate::{BlockId, MirBody, MirInstr, MirMetadata, SlotDef, Terminator, Value, ValueId};
 use pinewasm_hir::{
-    HirExpr, HirExprKind, HirProgram, HirStmt, OrderKind, PlotColorRole, PureFunc, SymbolId,
+    BinOp, HirExpr, HirExprKind, HirProgram, HirStmt, OrderKind, PlotColorRole, PureFunc, SymbolId,
     TaFunc, Type, UnOp,
 };
 use pinewasm_span::{codes, Diagnostic, Diagnostics, Span};
@@ -109,10 +109,11 @@ pub fn lower(hir: &HirProgram) -> MirBody {
 }
 
 /// [`lower`], with the diagnostics lowering raises itself: one `E0251` per
-/// `strategy.risk.*` argument whose hoisted form is over
-/// [`MAX_RISK_OPERAND_NODES`] or [`MAX_RISK_OPERAND_DEPTH`]. The body is
-/// complete either way; a caller that compiles a script must not ship it
-/// when a diagnostic is an error.
+/// `strategy.risk.*` argument that cannot be evaluated ahead of the script:
+/// one whose hoisted form is over [`MAX_RISK_OPERAND_NODES`] or
+/// [`MAX_RISK_OPERAND_DEPTH`], or that reads a variable with no single value
+/// there. The body is complete either way; a caller that compiles a script
+/// must not ship it when a diagnostic is an error.
 pub fn lower_with_diagnostics(hir: &HirProgram) -> (MirBody, Vec<Diagnostic>) {
     // strategy.risk.* directives are active for every execution, regardless of
     // where they appear in the source. Emit each syntactic directive exactly
@@ -129,9 +130,9 @@ pub fn lower_with_diagnostics(hir: &HirProgram) -> (MirBody, Vec<Diagnostic>) {
     let series_slots =
         crate::slot_table::series_slot_table(&SlotDefs, &hir.symbols, temp_slot_count);
     let diagnostics = hoisted
-        .oversized
+        .refused
         .iter()
-        .map(|(kind, span)| oversized_risk_operand(*kind, *span))
+        .map(|(kind, span, reason)| refused_risk_operand(*kind, *span, *reason))
         .collect::<Diagnostics>()
         .finish();
 
@@ -230,14 +231,42 @@ struct HoistedRisk {
     /// Each directive as an `HirStmt::Order` with the expanded operands, in
     /// source order.
     directives: Vec<HirStmt>,
-    /// The operands over a limit, each with its directive's kind. Such a
-    /// directive keeps its operands as written.
-    oversized: Vec<(OrderKind, Span)>,
+    /// The operands that cannot be hoisted, each with its directive's kind.
+    /// Such a directive keeps its operands as written.
+    refused: Vec<(OrderKind, Span, Unhoistable)>,
     /// What is left of [`MAX_RISK_HOISTED_NODES`].
     budget: usize,
 }
 
-fn oversized_risk_operand(kind: OrderKind, span: Span) -> Diagnostic {
+/// Why an expression cannot be evaluated ahead of the script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unhoistable {
+    /// It is over [`MAX_RISK_OPERAND_NODES`], [`MAX_RISK_OPERAND_DEPTH`] or
+    /// what is left of [`MAX_RISK_HOISTED_NODES`].
+    Oversized,
+    /// It reads a variable with no definition at that place, such as one that
+    /// the loop around it changes. Its slot is empty ahead of the script, so
+    /// reading it there would give a wrong value without a notice.
+    Unknown,
+}
+
+fn refused_risk_operand(kind: OrderKind, span: Span, reason: Unhoistable) -> Diagnostic {
+    if reason == Unhoistable::Unknown {
+        return Diagnostic::error(
+            codes::E0251,
+            format!(
+                "`strategy.{}` argument has no single value ahead of the script",
+                kind.member()
+            ),
+        )
+        .with_label(
+            span,
+            "this reads a variable that can hold more than one value here, such as one that a loop changes",
+        )
+        .with_note(
+            "a risk command applies from the start of every execution, so its argument is evaluated ahead of the script; calculate the value outside the loop, or read it from an input",
+        );
+    }
     Diagnostic::error(
         codes::E0251,
         format!(
@@ -269,9 +298,15 @@ fn oversized_risk_operand(kind: OrderKind, span: Span) -> Diagnostic {
 /// A definition is substituted when it is assigned, not when a directive
 /// reads it: a variable holds the value its expression had at the assignment,
 /// whatever is reassigned afterwards. Each stored definition is therefore
-/// closed (it reads no defined symbol) and substituting it is one copy. A
+/// closed (it reads no variable) and substituting it is one copy. For the same
+/// reason the qualifier of the assigned value decides whether it is recorded,
+/// not that of the variable: a later assignment can make the variable a
+/// series, which says nothing about the value it holds before. A
 /// reassigned `var` variable is a series, which no directive may read, so a
 /// definition never has to stand for a value kept from an earlier execution.
+///
+/// A symbol without a definition has no value that is known ahead of the
+/// script. A directive that reads one is refused ([`Unhoistable::Unknown`]).
 ///
 /// The definitions exist only to be substituted into directive operands, so
 /// the collection follows only the symbols those operands can reach
@@ -280,7 +315,7 @@ fn oversized_risk_operand(kind: OrderKind, span: Span) -> Diagnostic {
 fn collect_hoisted_risk_directives(hir: &HirProgram) -> HoistedRisk {
     let mut hoisted = HoistedRisk {
         directives: Vec::new(),
-        oversized: Vec::new(),
+        refused: Vec::new(),
         budget: MAX_RISK_HOISTED_NODES,
     };
     if let Some(followed) = RiskSymbols::of(hir) {
@@ -289,7 +324,7 @@ fn collect_hoisted_risk_directives(hir: &HirProgram) -> HoistedRisk {
     hoisted
 }
 
-/// The symbols whose `simple` definitions [`collect_risk_from_stmts`] keeps:
+/// The symbols whose definitions [`collect_risk_from_stmts`] keeps:
 /// the ones an expansion of a risk directive's operand can look up.
 ///
 /// A substitution ([`substitute_definitions`]) looks up the symbols its
@@ -411,6 +446,12 @@ fn substituted_reads(expr: &HirExpr, reads: &mut Vec<SymbolId>) {
                 substituted_reads(arg, reads);
             }
         }
+        HirExprKind::EvalSequence { bindings, result } => {
+            for (_, value) in bindings {
+                substituted_reads(value, reads);
+            }
+            substituted_reads(result, reads);
+        }
         _ => {}
     }
 }
@@ -454,7 +495,7 @@ impl<'h> AssignmentIndex<'h> {
 /// What a followed symbol holds at one point of the source-order scan.
 #[derive(Clone)]
 enum Definition {
-    /// Its value as an expression that reads no defined symbol. Shared:
+    /// Its value as an expression that reads no variable. Shared:
     /// every branch environment that leaves the symbol alone holds the same
     /// allocation.
     Closed(Rc<Closed>),
@@ -496,25 +537,13 @@ fn collect_risk_from_stmts(
                 if !followed.follows(*symbol) {
                     continue;
                 }
-                if hir.symbol(*symbol).qualifier <= pinewasm_hir::Qualifier::Simple {
-                    // Substituted now, against the definitions in force here:
-                    // a later reassignment of what `value` reads, or of the
-                    // symbol itself, does not reach back into this value.
-                    let definition = match substitute(value, definitions, &mut out.budget) {
-                        Some(closed) => Definition::Closed(Rc::new(closed)),
-                        None => Definition::Oversized,
-                    };
-                    definitions.insert(*symbol, definition);
-                } else {
-                    // A followed symbol can be a series: the condition of an
-                    // `if` around a followed assignment is followed whatever
-                    // its qualifier. No substitution needs its value, since
-                    // semantics rejects a series operand, a simple value
-                    // cannot read a series, and a merge under a series
-                    // condition records nothing. The map holds only simple
-                    // definitions, so this removes nothing; it states that.
-                    definitions.remove(symbol);
-                }
+                // Substituted now, against the definitions in force here: a
+                // later reassignment of what `value` reads, or of the symbol
+                // itself, does not reach back into this value.
+                match define(value, definitions, &mut out.budget) {
+                    Some(definition) => definitions.insert(*symbol, definition),
+                    None => definitions.remove(symbol),
+                };
             }
             HirStmt::Order {
                 kind,
@@ -524,8 +553,8 @@ fn collect_risk_from_stmts(
                 let mut expanded = Vec::with_capacity(operands.len());
                 for operand in operands {
                     match substitute(operand, definitions, &mut out.budget) {
-                        Some(closed) => expanded.push(closed.expr),
-                        None => out.oversized.push((*kind, operand.span)),
+                        Ok(closed) => expanded.push(closed.expr),
+                        Err(reason) => out.refused.push((*kind, operand.span, reason)),
                     }
                 }
                 out.directives.push(HirStmt::Order {
@@ -557,9 +586,9 @@ fn collect_risk_from_stmts(
                 // assignments into one hidden result slot followed by a read
                 // of that slot. Preserve that value in the hoisting
                 // environment by merging definitions from both paths into an
-                // equivalent ternary. Series-controlled merges are irrelevant
-                // here: semantics rejects them as risk arguments.
-                let changed_symbols = then_definitions
+                // equivalent ternary. A merge under a series condition records
+                // nothing. The order is fixed, since the merges share a budget.
+                let mut changed_symbols = then_definitions
                     .keys()
                     .chain(else_definitions.keys())
                     .chain(definitions.keys())
@@ -575,25 +604,19 @@ fn collect_risk_from_stmts(
                 if changed_symbols.is_empty() {
                     continue;
                 }
+                changed_symbols.sort_unstable_by_key(|symbol| symbol.0);
                 // The condition is evaluated before either branch runs, so it
                 // reads the definitions in force before the `if`: substitute
                 // it before any merged definition replaces one of them.
-                let cond_definition =
-                    (cond.qualifier <= pinewasm_hir::Qualifier::Simple).then(|| {
-                        match substitute(cond, definitions, &mut out.budget) {
-                            Some(closed) => Definition::Closed(Rc::new(closed)),
-                            None => Definition::Oversized,
-                        }
-                    });
+                let cond_definition = define(cond, definitions, &mut out.budget);
+                let initializes_once = is_initializer_guard(cond, then_branch, else_branch, hir);
                 for symbol in changed_symbols {
                     let merged = match (
                         &cond_definition,
                         then_definitions.get(&symbol),
                         else_definitions.get(&symbol),
                     ) {
-                        (Some(cond_definition), Some(then_value), Some(else_value))
-                            if hir.symbol(symbol).qualifier <= pinewasm_hir::Qualifier::Simple =>
-                        {
+                        (Some(cond_definition), Some(then_value), Some(else_value)) => {
                             Some(merge_definitions(
                                 cond,
                                 cond_definition,
@@ -602,6 +625,14 @@ fn collect_risk_from_stmts(
                                 &hir.symbol(symbol).ty,
                                 &mut out.budget,
                             ))
+                        }
+                        // The statements of a `var` initializer run once,
+                        // before the variable is first read, so the value they
+                        // leave in a slot of their own is the only one it has.
+                        (_, Some(then_value), None)
+                            if initializes_once && !definitions.contains_key(&symbol) =>
+                        {
+                            Some(then_value.clone())
                         }
                         _ => None,
                     };
@@ -613,7 +644,10 @@ fn collect_risk_from_stmts(
             }
             HirStmt::For { body, .. } | HirStmt::While { body, .. } => {
                 // A loop may execute zero or many times, but a risk directive
-                // in its body is one globally-active syntactic rule.
+                // in its body is one globally-active syntactic rule. What the
+                // body assigns has no single value at the start of a pass,
+                // which may follow another pass, nor after the loop.
+                forget_assigned(body, definitions);
                 let mut body_definitions = definitions.clone();
                 collect_risk_from_stmts(body, hir, followed, &mut body_definitions, out);
             }
@@ -634,9 +668,112 @@ fn collect_risk_from_stmts(
     }
 }
 
+/// Whether an `if` is the guard that semantics puts around the statements of a
+/// `var` or `varip` initializer: `if not flag`, which sets its hidden flag last.
+fn is_initializer_guard(
+    cond: &HirExpr,
+    then_branch: &[HirStmt],
+    else_branch: &[HirStmt],
+    hir: &HirProgram,
+) -> bool {
+    let HirExprKind::Unary {
+        op: UnOp::Not,
+        operand,
+    } = &cond.kind
+    else {
+        return false;
+    };
+    let HirExprKind::ReadVar {
+        symbol: flag,
+        offset: 0,
+    } = &operand.kind
+    else {
+        return false;
+    };
+    let hidden = hir.symbol(*flag);
+    hidden.synthetic
+        && hidden.persistent
+        && else_branch.is_empty()
+        && matches!(
+            then_branch.last(),
+            Some(HirStmt::Assign { symbol, value, .. })
+                if symbol == flag && matches!(value.kind, HirExprKind::ConstBool(true))
+        )
+}
+
+/// Drop the definition of every symbol that `stmts` assign.
+fn forget_assigned(stmts: &[HirStmt], definitions: &mut Definitions) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Assign { symbol, .. } => {
+                definitions.remove(symbol);
+            }
+            HirStmt::Destructure { targets, .. } => {
+                for target in targets {
+                    definitions.remove(target);
+                }
+            }
+            HirStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                forget_assigned(then_branch, definitions);
+                forget_assigned(else_branch, definitions);
+            }
+            HirStmt::For { body, .. } | HirStmt::While { body, .. } => {
+                forget_assigned(body, definitions);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a symbol holds once `expr` is assigned to it here, or `None` when
+/// that is not known ahead of the script: `expr` is a series, or reads a
+/// variable that has no definition.
+fn define(expr: &HirExpr, definitions: &Definitions, budget: &mut usize) -> Option<Definition> {
+    if expr.qualifier > pinewasm_hir::Qualifier::Simple {
+        return None;
+    }
+    match substitute(expr, definitions, budget) {
+        Ok(closed) => Some(Definition::Closed(Rc::new(closed))),
+        Err(Unhoistable::Oversized) => Some(Definition::Oversized),
+        Err(Unhoistable::Unknown) => None,
+    }
+}
+
+/// Whether `cond ? then : else` is the form in which semantics lowers `and`
+/// and `or` when the right side needs statements of its own:
+/// `x == true ? true : x or y`, or `x == false ? false : x and y`. Then `else`
+/// alone has the value of the whole, for a missing `x` too, and it skips `y`
+/// in the same cases, because the operator does not evaluate its right side
+/// when the left one decides. Keeping only `else` copies `x` once instead of
+/// twice, so a chain of such operators grows by one operand at each step
+/// instead of doubling.
+fn is_short_circuit(cond: &HirExpr, then_value: &HirExpr, else_value: &HirExpr) -> bool {
+    let (
+        HirExprKind::Binary {
+            op: BinOp::Eq,
+            lhs: tested,
+            rhs: decisive,
+        },
+        HirExprKind::ConstBool(result),
+        HirExprKind::Binary { op, lhs, .. },
+    ) = (&cond.kind, &then_value.kind, &else_value.kind)
+    else {
+        return false;
+    };
+    let skipping = if *result { BinOp::Or } else { BinOp::And };
+    matches!(&decisive.kind, HirExprKind::ConstBool(decisive) if decisive == result)
+        && *op == skipping
+        && lhs == tested
+}
+
 /// The value both paths of an `if` leave in a symbol: `cond ? then : else`
-/// over the closed branch values, with the closed condition. `cond` is the
-/// condition as written, for the qualifier and span of the ternary.
+/// over the closed branch values, with the closed condition, or `else` alone
+/// where that is enough ([`is_short_circuit`]). `cond` is the condition as
+/// written, for the qualifier and span of the ternary.
 fn merge_definitions(
     cond: &HirExpr,
     cond_definition: &Definition,
@@ -653,6 +790,9 @@ fn merge_definitions(
     else {
         return Definition::Oversized;
     };
+    if is_short_circuit(&cond_closed.expr, &then_closed.expr, &else_closed.expr) {
+        return Definition::Closed(Rc::clone(else_closed));
+    }
     let nodes = 1 + cond_closed.nodes + then_closed.nodes + else_closed.nodes;
     let depth = 1 + cond_closed
         .depth
@@ -681,21 +821,36 @@ fn merge_definitions(
     }))
 }
 
-/// `expr` with every current-bar read of a defined symbol replaced by that
-/// definition, or `None` when the result is over a limit or over `budget`,
-/// which it is taken from.
-fn substitute(expr: &HirExpr, definitions: &Definitions, budget: &mut usize) -> Option<Closed> {
+/// `expr` with every read of a variable replaced by its definition, or why
+/// that is not possible. The size of the result is taken from `budget`.
+fn substitute(
+    expr: &HirExpr,
+    definitions: &Definitions,
+    budget: &mut usize,
+) -> Result<Closed, Unhoistable> {
     let (mut nodes, mut depth) = (0, 0);
     let max_nodes = MAX_RISK_OPERAND_NODES.min(*budget);
-    let expr = substitute_definitions(expr, definitions, max_nodes, 1, &mut nodes, &mut depth)?;
+    let mut scope = Vec::new();
+    let expr = substitute_definitions(
+        expr,
+        definitions,
+        max_nodes,
+        1,
+        &mut nodes,
+        &mut depth,
+        &mut scope,
+    )?;
     *budget -= nodes;
-    Some(Closed { expr, nodes, depth })
+    Ok(Closed { expr, nodes, depth })
 }
 
 /// [`substitute`] for the subexpression `expr` at nesting `level` of the
 /// result (the root is level 1). `nodes` and `depth` are the size of the
-/// result so far, which may have `max_nodes`. Every definition is closed, so a substituted one is copied
-/// as it is, and only when the result with it still fits the limits.
+/// result so far, which may have `max_nodes`. `scope` holds the slots that the
+/// [`HirExprKind::EvalSequence`] forms around `expr` fill themselves; reading
+/// one of them needs no definition. Every definition is closed, so a
+/// substituted one is copied as it is, and only when the result with it still
+/// fits the limits.
 fn substitute_definitions(
     expr: &HirExpr,
     definitions: &Definitions,
@@ -703,26 +858,32 @@ fn substitute_definitions(
     level: usize,
     nodes: &mut usize,
     depth: &mut usize,
-) -> Option<HirExpr> {
+    scope: &mut Vec<SymbolId>,
+) -> Result<HirExpr, Unhoistable> {
     let mut grow = |more: usize, reaches: usize| {
         *nodes += more;
         *depth = (*depth).max(reaches);
-        *nodes <= max_nodes && *depth <= MAX_RISK_OPERAND_DEPTH
+        if *nodes <= max_nodes && *depth <= MAX_RISK_OPERAND_DEPTH {
+            Ok(())
+        } else {
+            Err(Unhoistable::Oversized)
+        }
     };
     if let HirExprKind::ReadVar { symbol, offset: 0 } = &expr.kind {
         match definitions.get(symbol) {
             Some(Definition::Closed(closed)) => {
-                return grow(closed.nodes, level + closed.depth - 1).then(|| closed.expr.clone());
+                grow(closed.nodes, level + closed.depth - 1)?;
+                return Ok(closed.expr.clone());
             }
-            Some(Definition::Oversized) => return None,
-            None => {}
+            Some(Definition::Oversized) => return Err(Unhoistable::Oversized),
+            None if scope.contains(symbol) => {}
+            None => return Err(Unhoistable::Unknown),
         }
     }
-    if !grow(1, level) {
-        return None;
-    }
+    grow(1, level)?;
     let mut child = |expr: &HirExpr| {
-        substitute_definitions(expr, definitions, max_nodes, level + 1, nodes, depth).map(Box::new)
+        substitute_definitions(expr, definitions, max_nodes, level + 1, nodes, depth, scope)
+            .map(Box::new)
     };
     let kind = match &expr.kind {
         HirExprKind::Unary { op, operand } => HirExprKind::Unary {
@@ -749,16 +910,54 @@ fn substitute_definitions(
             args: args
                 .iter()
                 .map(|arg| child(arg).map(|arg| *arg))
-                .collect::<Option<_>>()?,
+                .collect::<Result<_, _>>()?,
         },
-        // Other expression forms either have no child expression or produce
-        // series/reference values and therefore cannot pass the risk
-        // command's `simple`-qualifier check. Preserve them defensively, as
-        // one node; an earlier diagnostic prevents an invalid program from
-        // reaching MIR.
-        _ => expr.kind.clone(),
+        HirExprKind::EvalSequence { bindings, result } => {
+            let outer = scope.len();
+            let mut captured = Vec::with_capacity(bindings.len());
+            for (slot, value) in bindings {
+                let value = substitute_definitions(
+                    value,
+                    definitions,
+                    max_nodes,
+                    level + 1,
+                    nodes,
+                    depth,
+                    scope,
+                )?;
+                captured.push((*slot, value));
+                scope.push(SymbolId(slot.0));
+            }
+            let result = substitute_definitions(
+                result,
+                definitions,
+                max_nodes,
+                level + 1,
+                nodes,
+                depth,
+                scope,
+            )?;
+            scope.truncate(outer);
+            HirExprKind::EvalSequence {
+                bindings: captured,
+                result: Box::new(result),
+            }
+        }
+        // Forms that read no variable.
+        HirExprKind::ConstInt(_)
+        | HirExprKind::ConstFloat(_)
+        | HirExprKind::ConstBool(_)
+        | HirExprKind::ConstString(_)
+        | HirExprKind::ConstColor { .. }
+        | HirExprKind::ConstNa
+        | HirExprKind::ReadInput { .. }
+        | HirExprKind::ReadBuiltin { .. }
+        | HirExprKind::ReadVar { offset: 0, .. } => expr.kind.clone(),
+        // Every other form gives a series or a reference, which semantics
+        // does not accept as a risk argument.
+        _ => return Err(Unhoistable::Unknown),
     };
-    Some(HirExpr {
+    Ok(HirExpr {
         kind,
         ty: expr.ty.clone(),
         qualifier: expr.qualifier,
@@ -1556,14 +1755,14 @@ mod alloc_kernel_tests {
 #[cfg(test)]
 mod risk_symbol_tests {
     use super::*;
-    use pinewasm_hir::BinOp;
+
     use pinewasm_span::has_errors;
 
     /// The collection with every symbol followed.
     fn unnarrowed(hir: &HirProgram) -> Vec<HirStmt> {
         let mut hoisted = HoistedRisk {
             directives: Vec::new(),
-            oversized: Vec::new(),
+            refused: Vec::new(),
             budget: MAX_RISK_HOISTED_NODES,
         };
         collect_risk_from_stmts(
@@ -1640,6 +1839,7 @@ mod risk_symbol_tests {
                 BinOp::Sub => Scalar::Float(float(lhs)? - float(rhs)?),
                 BinOp::Mul => Scalar::Float(float(lhs)? * float(rhs)?),
                 BinOp::Gt => Scalar::Bool(float(lhs)? > float(rhs)?),
+                BinOp::Eq => Scalar::Bool(eval(lhs, inputs, vars)? == eval(rhs, inputs, vars)?),
                 BinOp::And => Scalar::Bool(bool(lhs)? && bool(rhs)?),
                 BinOp::Or => Scalar::Bool(bool(lhs)? || bool(rhs)?),
                 _ => return None,
@@ -1750,7 +1950,7 @@ mod risk_symbol_tests {
     fn hoisted_value(source: &str, inputs: &[Scalar]) -> Scalar {
         let hir = must_analyze(source);
         let hoisted = collect_hoisted_risk_directives(&hir);
-        assert!(hoisted.oversized.is_empty(), "{source}");
+        assert!(hoisted.refused.is_empty(), "{source}");
         let values = hoisted_values(&hoisted.directives, inputs);
         assert_eq!(values, ran(&hir, inputs), "{source}");
         assert_eq!(hoisted.directives, unnarrowed(&hir), "{source}");
@@ -2040,5 +2240,6 @@ mod risk_symbol_tests {
     }
 
     mod generated;
+    mod later_writes;
     mod widened_and_merged;
 }

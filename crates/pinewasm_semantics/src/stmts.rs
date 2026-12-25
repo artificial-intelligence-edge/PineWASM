@@ -1996,8 +1996,9 @@ impl<'r> Analyzer<'r> {
         // direct provenance as well so a later `active = enabled` can resolve
         // the variable read back to this input declaration.
         let input_origin = self.input_origin_for_expr(&value_hir);
-        let input_active_origin = self.input_active_expr_from_hir(&value_hir);
-        let request_input_expr_origin = self.request_input_expr_from_hir(&value_hir);
+        let input_active_origin = self.active_origin(&value_hir);
+        let request_input_expr_origin =
+            self.request_input_expr_origin(&value_hir, &input_active_origin);
         let current_feed_symbol = self
             .chart_symbol_origin_for_expr(&value_hir)
             .filter(|series| {
@@ -2188,12 +2189,7 @@ impl<'r> Analyzer<'r> {
             if let Some(origin) = input_origin {
                 self.input_origins.insert(id, origin);
             }
-            if let Some(expression) = input_active_origin {
-                self.input_active_origins.insert(id, expression);
-                if source_closed_active_origin {
-                    self.source_closed_active_origins.insert(id);
-                }
-            }
+            self.record_active_origin(id, input_active_origin, source_closed_active_origin);
             if let Some(expression) = request_input_expr_origin {
                 self.request_input_expr_origins.insert(id, expression);
             }
@@ -3060,20 +3056,58 @@ impl<'r> Analyzer<'r> {
         )
         .then_some(invoked.span());
         let saved_discard = std::mem::replace(&mut self.discarded_call, discarded_call);
+        // Nothing reads the result of a call written as a statement, so the
+        // call may return a tuple. A tuple literal may end a branch of a helper
+        // that is called so.
+        // There the other branches can still give an `na` element its type.
+        let discarded_tail = self.discarded_tails.contains(&expr.span());
+        self.allow_tuple_expr =
+            discarded_call.is_some() || (matches!(expr, ast::Expr::Tuple { .. }) && discarded_tail);
+        let saved_defer = std::mem::replace(&mut self.defer_tuple_na, discarded_tail);
+        self.statement_body_tuple = None;
         let mut expr_hir = self.analyze_expr(expr);
+        self.defer_tuple_na = saved_defer;
         self.discarded_call = saved_discard;
-        // A tuple can only be destructured (`[a, b] = f(...)`). A method,
-        // library function or helper tail that returns one, written as a
-        // statement, is E0225 like a user function used as a value.
-        if matches!(expr_hir.kind, HirExprKind::Tuple { .. }) {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    codes::E0225,
-                    "this call returns a tuple; destructure it with `[...] = ...`",
-                )
-                .with_label(span, "a tuple result cannot stand alone as a statement"),
+        let from_body = self.statement_body_tuple.take();
+        let bare_na = |element: &HirExpr| {
+            element.ty == Type::Unknown && matches!(element.kind, HirExprKind::ConstNa)
+        };
+        let returned = match &expr_hir.kind {
+            HirExprKind::Tuple { elements } if elements.iter().any(|e| e.ty.is_error()) => {
+                Some(DiscardedTuple::Failed)
+            }
+            HirExprKind::Tuple { elements } => Some(DiscardedTuple::Elements(
+                elements
+                    .iter()
+                    .map(|element| (!bare_na(element)).then(|| element.ty.clone()))
+                    .collect(),
+            )),
+            _ if expr_hir.ty.is_error() => Some(DiscardedTuple::Failed),
+            _ => from_body,
+        };
+        match returned {
+            Some(tuple) => self.discarded_tuples.insert(expr.span(), tuple),
+            None => self.discarded_tuples.remove(&expr.span()),
+        };
+        if let HirExprKind::Tuple { elements } = expr_hir.kind {
+            // An element may hold an effect or `ta.*` state, so each one still
+            // runs, in order. The statement itself has no value: a loop body
+            // that ends here must not pass on one of the elements.
+            self.pending_stmts.extend(
+                elements
+                    .into_iter()
+                    .filter(|element| !bare_na(element))
+                    .map(|element| HirStmt::Eval {
+                        span: element.span,
+                        expr: element,
+                    }),
             );
-            expr_hir = self.error_expr(span);
+            expr_hir = HirExpr {
+                kind: HirExprKind::ConstNa,
+                ty: Type::Void,
+                qualifier: Qualifier::Const,
+                span,
+            };
         }
         // PineWASM lets value-returning calls whose primary purpose is their
         // side effect stand alone. The returned array element or drawing id is
@@ -3438,17 +3472,10 @@ impl<'r> Analyzer<'r> {
         // Preserve the existing input-stable/input-free Simple host binding.
         // Source closure is recorded separately, since a host context value
         // can have that same binding shape. Capture still evaluates once.
-        let origin = if qualifier <= Qualifier::Input {
-            self.input_active_expr_from_hir(&subject_hir)
-        } else if qualifier == Qualifier::Simple {
-            self.input_free_active_expr_from_hir(&subject_hir)
-        } else {
-            None
-        };
-        if let Some(origin) = origin {
-            self.input_active_origins.insert(SymbolId(slot.0), origin);
-            if source_closed_active_origin {
-                self.source_closed_active_origins.insert(SymbolId(slot.0));
+        if qualifier <= Qualifier::Simple {
+            let origin = self.active_origin(&subject_hir);
+            if qualifier <= Qualifier::Input || origin.is_input_free() {
+                self.record_active_origin(SymbolId(slot.0), origin, source_closed_active_origin);
             }
         }
         if let Some(constant) = self.const_input_value_from_hir(&subject_hir) {

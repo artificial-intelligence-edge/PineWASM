@@ -22090,6 +22090,50 @@ fn a_host_state_round_trip_keeps_request_resolutions() {
     assert_eq!(state.bytes_reserved, selector.len());
 }
 
+/// A tuple call that stands alone runs again on every tick of a live bar, and
+/// each tick starts from the state that the bar before left.
+#[test]
+fn live_ticks_roll_back_a_tuple_call_that_stands_alone() {
+    let program = compile(
+        "//@version=6\nindicator(\"T\")\nvar a = array.new_float()\nf(x) =>\n    var int n = 0\n    n += 1\n    array.push(a, n)\n    [x, n]\nf(close)\nm(x) => ta.macd(x, 2, 3, 2)\nm(close)\n[_, _, h] = m(close)\nplot(array.size(a) + 0.0)\nplot(array.last(a))\nplot(h)\n",
+    );
+    let data = nine_daily_closes();
+    let mut session =
+        crate::IncrementalSession::new(&program, &data, &RunOptions::default()).expect("session");
+    let time_of = |bar: usize| data.time_at(8) + (bar as i64 - 8) * crate::MS_PER_DAY;
+    let mut last = Vec::new();
+    for (bar, price, closed) in [
+        (9, 200.0, false),
+        (9, 90.0, false),
+        (9, 120.0, true),
+        (10, 130.0, false),
+        (10, 125.0, true),
+    ] {
+        let mut next = tick(bar, price, closed);
+        next.time = time_of(bar);
+        let outcome = session.advance(&[next]);
+        assert!(outcome.errors.is_empty(), "{bar}: {:?}", outcome.errors);
+        let runs = Some((bar + 1) as f64);
+        assert_eq!(floats(&outcome.plots[0].values)[bar], runs, "{bar} {price}");
+        assert_eq!(floats(&outcome.plots[1].values)[bar], runs, "{bar} {price}");
+        last = floats(&outcome.plots[2].values);
+    }
+    // The ticks that were replaced leave no trace in the indicator's state.
+    let mut whole = data.clone();
+    for (bar, price) in [(9, 120.0), (10, 125.0)] {
+        let tick = tick(bar, price, true);
+        whole.open.push(tick.open);
+        whole.high.push(tick.high);
+        whole.low.push(tick.low);
+        whole.close.push(tick.close);
+        whole.volume.push(tick.volume);
+        whole.time.push(time_of(bar));
+    }
+    let outcome = run(&program, &whole, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[2].values), last);
+}
+
 /// A selector first resolved on a live tick is kept, and charged once, while
 /// further ticks roll that bar back.
 #[test]

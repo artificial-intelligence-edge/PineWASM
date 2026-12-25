@@ -7,8 +7,8 @@
 //! lattice is correct).
 
 use pinewasm_compiler::{
-    compile, compile_and_run, CompileOptions, InputActiveDirect, InputDisplay, InputKind,
-    InputValue, InputWidget, MarketData, RunOptions, Value,
+    compile, compile_and_run, CompileOptions, InputActive, InputActiveDirect, InputDisplay,
+    InputKind, InputValue, InputWidget, MarketData, RunOptions, Value,
 };
 use std::collections::HashMap;
 
@@ -523,6 +523,255 @@ fn active_metadata_resolves_assigned_inputs_aliases_and_defaults() {
         "indicator(\"t\")\nn = input.int(1, active=close > open)\nplot(n)\n",
         "E0230",
     );
+}
+
+/// `active` is worked out before the run, without running the function on the
+/// right side of `and` or `or`. When PineWASM cannot describe that function's
+/// value for the host, the input still lists the inputs that decide it, exactly
+/// as the same condition with the function's value stored in a variable does.
+#[test]
+fn input_activity_reads_a_function_on_the_right_of_and_or() {
+    let definitions = "indicator(\"t\")\nf(x) =>\n    y = x * 2\n    y\nshort(x) => x * 2\n\
+        shown = input.bool(false)\nvar int n = 1\n";
+    let program = compile_ok(&format!(
+        "{definitions}both = input.int(1, active=shown and f(3) > 0)\n\
+         either = input.int(1, active=shown or f(3) > 0)\nplot(both + either)\n"
+    ));
+    for (input, default) in [(1, false), (2, true)] {
+        assert_eq!(
+            program.inputs[input].active.default, default,
+            "input {input}"
+        );
+        assert_eq!(program.inputs[input].active.dependencies, vec![0]);
+    }
+    for left in ["shown", "not shown"] {
+        for op in ["and", "or"] {
+            for right in ["f(3) > 0", "f(n) > 0", "short(n) > 0"] {
+                let case = format!("{left} {op} {right}");
+                let direct = compile_ok(&format!(
+                    "{definitions}x = input.int(1, active={case})\nplot(x)\n"
+                ));
+                let stored = compile_ok(&format!(
+                    "{definitions}g = {right}\nx = input.int(1, active={left} {op} g)\nplot(x)\n"
+                ));
+                assert_eq!(direct.inputs[1].active, stored.inputs[1].active, "{case}");
+                assert_eq!(direct.inputs[1].active.dependencies, vec![0], "{case}");
+            }
+        }
+    }
+}
+
+/// The codes and the published `active` metadata of the last input of `body`.
+fn last_active(body: &str) -> (Vec<String>, Option<InputActive>) {
+    let result = compile(
+        &format!("indicator(\"t\")\n{body}"),
+        CompileOptions::default(),
+    );
+    let codes = result
+        .diagnostics
+        .into_iter()
+        .filter_map(|diagnostic| diagnostic.code)
+        .collect();
+    let active = result
+        .program
+        .map(|program| program.inputs.last().expect("an input").active.clone());
+    (codes, active)
+}
+
+/// The value of an `if` is known before the run like that of a ternary, also
+/// with `else if`, and so is one that a block works out in a variable of its
+/// own. `active` gets the right default and an expression for the host.
+#[test]
+fn input_activity_reads_the_value_of_an_if() {
+    let definitions = "shown = input.bool(true)\nother = input.bool(false)\n\
+        pick(x) =>\n    y = if x > 2\n        x\n    else\n        1\n    y\n\
+        ladder(x) =>\n    y = if x > 90\n        90\n    else if x > 2\n        x\n    else\n        1\n    y\n\
+        local(x) =>\n    y = if x > 2\n        z = x + 1\n        z - 1\n    else\n        1\n    y\n\
+        choose(x) =>\n    y = switch\n        x > 2 => x\n        => 1\n    y\n\
+        block(x) =>\n    y = switch\n        x > 2 =>\n            z = x + 1\n            z - 1\n        => 1\n    y\n";
+    for (condition, default, inputs) in [
+        ("HELPER(3) > 3", false, vec![]),
+        ("HELPER(4) > 3", true, vec![]),
+        ("shown and HELPER(3) > 3", false, vec![0]),
+        ("shown and HELPER(4) > 3", true, vec![0]),
+        ("other or HELPER(3) > 3", false, vec![1]),
+        ("shown and HELPER(shown ? 5 : 1) > 3", true, vec![0]),
+    ] {
+        for helper in ["pick", "ladder", "local", "choose", "block"] {
+            let condition = condition.replace("HELPER", helper);
+            let (codes, active) = last_active(&format!(
+                "{definitions}x = input.int(1, active = {condition})\nplot(x)\n"
+            ));
+            assert!(codes.is_empty(), "{condition}: {codes:?}");
+            let active = active.expect("compiles");
+            assert_eq!(active.default, default, "{condition}");
+            assert_eq!(active.dependencies, inputs, "{condition}");
+            assert!(active.expression.is_some(), "{condition}");
+        }
+    }
+    // A missing `else` leaves false.
+    let (codes, active) = last_active(
+        "shown = input.bool(false)\non = if shown\n    true\nx = input.int(1, active = on)\nplot(x)\n",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+    assert!(!active.expect("compiles").default);
+}
+
+/// Only `active` reads the description of an `if`, or of a `switch` whose
+/// blocks have statements. A style still takes the value from the run, and a
+/// request timeframe chosen so stays refused.
+#[test]
+fn the_value_of_an_if_reaches_no_style_or_request() {
+    for choice in [
+        "chosen = if left\n    FIRST\nelse\n    SECOND\n",
+        "chosen = switch\n    left =>\n        first = FIRST\n        first\n    => SECOND\n",
+        "part = if left\n    FIRST\nelse\n    SECOND\nchosen = switch\n    left => part\n    => SECOND\n",
+    ] {
+        let script = |first: &str, second: &str, uses: &str| {
+            let choice = choice.replace("FIRST", first).replace("SECOND", second);
+            format!("left = input.bool(true)\n{choice}{uses}")
+        };
+        let program = compile_ok(&format!(
+            "indicator(\"t\")\n{}",
+            script(
+                "-1",
+                "1",
+                "plot(close, offset = chosen)\nx = input.int(1, active = chosen > 0)\nplot(x)\n"
+            )
+        ));
+        let style = &program.plots[0].style;
+        assert!(style.bound_scalars.is_empty(), "{choice}");
+        assert_eq!(style.runtime_scalars.len(), 1, "{choice}");
+        let active = &program.inputs[1].active;
+        assert!(!active.default && active.expression.is_some(), "{choice}");
+        let (codes, _) = last_active(&script(
+            "\"1W\"",
+            "\"1M\"",
+            "plot(request.security(syminfo.tickerid, chosen, close))\n",
+        ));
+        assert_eq!(codes, ["E0242"], "{choice}");
+    }
+}
+
+/// A block that changes what the choice reads leaves nothing to describe, so
+/// the input stays enabled with a warning.
+#[test]
+fn a_block_that_changes_what_the_choice_reads_is_not_described() {
+    for choice in [
+        "if level > 3\n    level := 1\n    level > 3\nelse\n    true",
+        "if shown\n    level := 1\n    false\nelse\n    level > 3",
+        "switch\n    shown =>\n        level := 1\n        false\n    => level > 3",
+    ] {
+        let (codes, active) = last_active(&format!(
+            "shown = input.bool(false)\nint level = 5\non = {choice}\nx = input.int(1, active = on)\nplot(x)\n"
+        ));
+        assert_eq!(codes, ["W0011"], "{choice}");
+        assert!(active.expect("compiles").expression.is_none(), "{choice}");
+    }
+}
+
+/// A condition that has no description for the host leaves the input enabled,
+/// and a warning says so. The condition and the same one with the function's
+/// value in a variable are treated alike.
+#[test]
+fn an_active_condition_without_a_description_is_reported() {
+    let definitions = "shown = input.bool(true)\npair(x) => [x, x + 1]\n\
+        sum(x) =>\n    [p, q] = pair(x)\n    p + q\n\
+        step(x) =>\n    int y = 1\n    if x > 2\n        y := 5\n    y\n\
+        changes(x) =>\n    y = if x > 0\n        z = x * 2\n        z := z + 1\n        z\n    else\n        9\n    y\n";
+    for right in [
+        "sum(1) > 5",
+        "step(1) > 3",
+        "changes(1) > 3",
+        "math.round(1.26, 1) > 5",
+    ] {
+        for left in ["", "shown and ", "not shown or "] {
+            let direct = last_active(&format!(
+                "{definitions}x = input.int(1, active = {left}{right})\nplot(x)\n"
+            ));
+            let stored = last_active(&format!(
+                "{definitions}g = {right}\nx = input.int(1, active = {left}g)\nplot(x)\n"
+            ));
+            assert_eq!(direct, stored, "{left}{right}");
+            assert_eq!(direct.0, ["W0011"], "{left}{right}");
+            let active = direct.1.expect("compiles");
+            assert!(
+                active.default && active.expression.is_none(),
+                "{left}{right}"
+            );
+            let inputs: &[u32] = if left.is_empty() { &[] } else { &[0] };
+            assert_eq!(active.dependencies, inputs, "{left}{right}");
+        }
+    }
+}
+
+/// Without a description the host keeps the default for good, whatever the
+/// other inputs are set to. So a condition that is false at their defaults
+/// must not disable the input.
+#[test]
+fn an_active_condition_without_a_description_never_disables_the_input() {
+    for condition in [
+        "shown ? a > 3 : false",
+        "shown ? math.round(size, 1) > 2 : false",
+        "shown and a > 3",
+    ] {
+        let (codes, active) = last_active(&format!(
+            "pair() => [5, 1]\nshown = input.bool(false)\nsize = input.float(4.0)\n[a, b] = pair()\n\
+             x = input.int(1, active = {condition})\nplot(x + b)\n"
+        ));
+        assert_eq!(codes, ["W0011"], "{condition}");
+        let active = active.expect("compiles");
+        assert!(active.default && active.expression.is_none(), "{condition}");
+    }
+}
+
+/// A condition over the size that a host accepts is refused, and never
+/// published with a default that nothing worked out.
+#[test]
+fn an_active_condition_too_large_for_the_host_is_refused() {
+    for step in [
+        "PREV and (PREV ? 1 : 2) > 0",
+        "PREV and f(PREV ? 1 : 2) > 0",
+        "not PREV",
+    ] {
+        let script = |steps: usize| {
+            let mut body = String::from(
+                "f(x) =>\n    y = x * 2\n    y\nshown = input.bool(false)\nb0 = shown\n",
+            );
+            for i in 1..=steps {
+                let step = step.replace("PREV", &format!("b{}", i - 1));
+                body.push_str(&format!("b{i} = {step}\n"));
+            }
+            body + &format!("x = input.int(1, active = b{steps})\nplot(x)\n")
+        };
+        let (codes, active) = last_active(&script(4));
+        assert!(codes.is_empty(), "{step}: {codes:?}");
+        let active = active.expect("compiles");
+        assert!(!active.default && active.expression.is_some(), "{step}");
+        // Over the host's limit, and far over what is recorded at all.
+        for steps in [70, 200] {
+            assert_eq!(
+                last_active(&script(steps)),
+                (vec!["E0230".to_string()], None),
+                "{step}"
+            );
+        }
+    }
+    // One that reads the value of an `if` is accepted, with the warning.
+    for (steps, codes) in [(3, vec![]), (8, vec!["W0011"]), (200, vec!["W0011"])] {
+        let mut body = String::from("shown = input.bool(false)\nb0 = shown\n");
+        for i in 1..=steps {
+            body.push_str(&format!(
+                "b{i} = if b{0}\n    b{0}\nelse\n    false\n",
+                i - 1
+            ));
+        }
+        let (found, active) = last_active(&format!(
+            "{body}x = input.int(1, active = b{steps})\nplot(x)\n"
+        ));
+        assert_eq!(found, codes, "{steps}");
+        assert_eq!(active.expect("compiles").default, steps > 3, "{steps}");
+    }
 }
 
 #[test]

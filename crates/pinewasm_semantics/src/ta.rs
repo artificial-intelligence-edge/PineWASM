@@ -1557,6 +1557,46 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// A tuple `ta.*` call where its tuple is passed on: the last expression
+    /// of a function or value branch, or a statement of its own. The call runs
+    /// once and stores each result in a hidden slot; the tuple reads them.
+    pub(crate) fn forward_ta_tuple(&mut self, call: TupleRhs, span: Span) -> HirExpr {
+        let elements = match call {
+            TupleRhs::TaCall {
+                call,
+                elem_ty,
+                arity,
+            } => {
+                let targets: Vec<SymbolId> = (0..arity)
+                    .map(|_| SymbolId(self.allocate_synthetic_slot(elem_ty.clone(), span).0))
+                    .collect();
+                let reads = targets
+                    .iter()
+                    .map(|&symbol| HirExpr {
+                        kind: HirExprKind::ReadVar { symbol, offset: 0 },
+                        ty: elem_ty.clone(),
+                        qualifier: Qualifier::Series,
+                        span,
+                    })
+                    .collect();
+                self.pending_stmts.push(HirStmt::Destructure {
+                    targets,
+                    value: call,
+                    span,
+                });
+                reads
+            }
+            TupleRhs::Elements(elements) => elements,
+            TupleRhs::Error => return self.error_expr(span),
+        };
+        HirExpr {
+            kind: HirExprKind::Tuple { elements },
+            ty: Type::Void,
+            qualifier: Qualifier::Series,
+            span,
+        }
+    }
+
     /// Build one of the overloaded function signatures for `ta.vwap(...)`.
     /// The registry is keyed by name, so the call analyzer intercepts these
     /// overloads instead of trying to store all signatures under one key.

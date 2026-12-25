@@ -1,7 +1,9 @@
 //! A user function whose final expression calls another tuple-returning user
 //! function forwards that tuple: `outer(x) => inner(x)` destructures exactly
 //! like `inner`. The same holds for the final value of a conditional value
-//! block. A tuple-returning call anywhere else stays `E0225`.
+//! block, and for a tuple `ta.*` function in place of `inner`. A
+//! tuple-returning call may also stand alone as a statement. Anywhere a single
+//! value is needed it stays `E0225`.
 
 use pinewasm_compiler::{
     compile, compile_and_run, compile_and_run_with_libraries, CompileOptions, CompileResult,
@@ -364,37 +366,472 @@ fn forwarding_function_used_as_scalar_is_e0225() {
             "{body}\nexpected the error to name `outer`: {errors:?}"
         );
     }
-    // Called as a statement, a helper whose body ends in a call is expanded
-    // for its effects, so the inner call is checked as a statement of its own.
-    let errors = assert_only_e0225("outer(close)\nplot(close)\n");
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(
-        errors[0].1.contains("`inner` returns a tuple"),
-        "expected the error to name `inner`: {errors:?}"
-    );
 }
 
 #[test]
-fn statement_level_if_ending_in_tuple_call_stays_e0225() {
+fn a_tuple_call_may_stand_alone_as_a_statement() {
+    let plain = plots("plot(close)\n");
     for body in [
+        "inner(close)\nplot(close)\n",
+        "outer(close)\nplot(close)\n",
+        "(outer(close))\nplot(close)\n",
         "if c\n    inner(close)\nplot(close)\n",
         "if c\n    outer(close)\nplot(close)\n",
         "if c\n    inner(close)\nelse\n    inner(open)\nplot(close)\n",
         "plot(close)\nif c\n    inner(close)\n",
+        "for i = 0 to 2\n    inner(i)\nplot(close)\n",
+        "int i = 0\nwhile i < 3\n    inner(i)\n    i += 1\nplot(close)\n",
+        "switch\n    c => inner(close)\n    => outer(open)\nplot(close)\n",
         "g(x, bool k) =>\n    if k\n        inner(x)\n    x\nplot(g(close, c))\n",
-    ] {
-        assert_only_e0225(body);
-    }
-    // A statement call of a function whose tail `if` ends in a tuple call or
-    // a tuple literal is rejected either way.
-    let call = assert_only_e0225(
+        "g(x) =>\n    inner(x)\n    x\nplot(g(close))\n",
         "g(x, bool k) =>\n    if k\n        inner(x)\ng(close, c)\nplot(close)\n",
-    );
-    assert!(call[0].1.contains("`inner` returns a tuple"), "{call:?}");
-    let literal = assert_only_e0225(
         "g(x, bool k) =>\n    if k\n        [x, x * 2]\ng(close, c)\nplot(close)\n",
+        "g(x, bool k) =>\n    if k\n        [x, x * 2]\n    else\n        inner(x)\ng(close, c)\nplot(close)\n",
+        "g(x, bool k) =>\n    if k\n        inner(x)\n    else\n        [x, x * 2]\ng(close, c)\nplot(close)\n",
+        "g(x, bool k) =>\n    switch\n        k => [x, x * 2]\n        => inner(x)\ng(close, c)\nplot(close)\n",
+        "h() =>\n    for i = 0 to 1\n        inner(i)\nh()\nplot(close)\n",
+        "ta.macd(close, 3, 5, 2)\nplot(close)\n",
+        "ta.vwap(hlc3, timeframe.change(\"1D\"), 1.0)\nplot(close)\n",
+        "m(x) => ta.macd(x, 3, 5, 2)\nm(close)\nplot(close)\n",
+    ] {
+        assert_eq!(plots(body), plain, "{body}");
+    }
+}
+
+#[test]
+fn a_tuple_call_that_stands_alone_runs_each_element_once() {
+    // `g` counts its own calls. The tuple holds two of them, and each
+    // statement runs where it is reached.
+    let counted = |calls: &str| {
+        let body = format!(
+            "var a = array.new_int()\ng() =>\n    array.push(a, 1)\n    1\nf() => [g(), g()]\n{calls}plot(array.size(a))\n"
+        );
+        float_values(&plots(&body)[0])
+    };
+    let bars = 12;
+    let per_bar = |n: usize| {
+        (1..=bars)
+            .map(|bar| Some((n * bar) as f64))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counted("f()\n"), per_bar(2));
+    assert_eq!(counted("f()\nf()\n"), per_bar(4));
+    assert_eq!(counted("for i = 0 to 2\n    f()\n"), per_bar(6));
+    let mut once = vec![Some(0.0); bars];
+    once[3..].fill(Some(2.0));
+    assert_eq!(counted("if bar_index == 3\n    f()\n"), once);
+}
+
+#[test]
+fn a_library_tuple_call_may_stand_alone() {
+    let libraries = [
+        ("t/Fw/1".to_string(), FUNCTION_LIBRARY.to_string()),
+        ("t/Fm/1".to_string(), METHOD_LIBRARY.to_string()),
+    ];
+    let alone = plots_with_libraries(
+        "import t/Fw/1 as m\nimport t/Fm/1 as fm\nm.fwd(close)\nm.pair(open)\nfloat v = close\nv.mfwd()\nv.mpair()\nplot(close)\n",
+        &libraries,
     );
-    assert!(literal[0].1.contains("`g` returns a tuple"), "{literal:?}");
+    assert_eq!(alone, plots("plot(close)\n"));
+}
+
+/// `ta.*` state moves on once per bar, so a tuple call that stands alone has
+/// the limits of one that is destructured: none in a loop, and a warning where
+/// some bars skip it.
+#[test]
+fn a_tuple_ta_call_that_stands_alone_keeps_the_rules_for_state() {
+    let diagnostics = |body: &str| -> Vec<String> {
+        compile(&format!("{HEADER}{body}"), CompileOptions::default())
+            .diagnostics
+            .into_iter()
+            .filter_map(|diagnostic| diagnostic.code)
+            .collect()
+    };
+    let helper = "m(x) => ta.macd(x, 3, 5, 2)\n";
+    for (block, code) in [("for i = 0 to 1", "E0222"), ("if c", "W0004")] {
+        for call in ["ta.macd(close, 3, 5, 2)", "m(close)"] {
+            let alone = diagnostics(&format!("{helper}{block}\n    {call}\nplot(close)\n"));
+            let destructured = diagnostics(&format!(
+                "{helper}{block}\n    [_, _, _] = {call}\nplot(close)\n"
+            ));
+            assert_eq!(alone, [code], "{block}, {call}");
+            assert_eq!(alone, destructured, "{block}, {call}");
+        }
+    }
+    // No warning of its own: nothing is lost by not reading the tuple.
+    assert!(diagnostics(&format!("{helper}m(close)\nouter(close)\nplot(close)\n")).is_empty());
+}
+
+#[test]
+fn a_loop_that_ends_in_a_tuple_call_has_no_value() {
+    for body in [
+        "h() =>\n    for i = 0 to 1\n        inner(i)\nx = h()\nplot(close)\n",
+        "h() =>\n    for i = 0 to 1\n        y = i\n        inner(y)\nplot(h())\n",
+    ] {
+        let (success, errors) = errors(body);
+        assert!(!success, "{body}");
+        assert!(codes(&errors).contains(&"E0227"), "{body}\n{errors:?}");
+    }
+}
+
+#[test]
+fn a_discarded_tuple_keeps_the_rules_of_a_destructured_one() {
+    // No type for a bare `na`; branches of different sizes.
+    let (_, untyped) = errors("nainner(close)\nplot(close)\n");
+    assert_eq!(codes(&untyped), ["E0220"], "{untyped:?}");
+    assert_only_e0225(
+        "g(x, bool k) =>\n    if k\n        [x, x]\n    else\n        [x, x, x]\ng(close, c)\nplot(close)\n",
+    );
+    assert_only_e0225("[close, open]\nplot(close)\n");
+}
+
+/// The branches of a helper's last `if` or `switch` agree on the tuple that
+/// they return, also when the helper is called as a statement.
+#[test]
+fn the_branches_of_a_discarded_call_return_one_tuple_size() {
+    const SIZES: &str = "conditional branches return tuples of different sizes";
+    const SAME: &str = "conditional branches must all return tuples of the same size";
+    let call = |branches: &str| format!("g(x, bool k) =>\n{branches}g(close, c)\nplot(close)\n");
+    for (branches, message) in [
+        ("    if k\n        inner(x)\n    else\n        ta.macd(x, 3, 5, 2)\n", SIZES),
+        ("    if k\n        outer(x)\n    else\n        ta.macd(x, 3, 5, 2)\n", SIZES),
+        ("    if k\n        outer(x)\n    else\n        x\n", SAME),
+        ("    if k\n        inner(x)\n    else\n        x\n", SAME),
+        ("    if k\n        x\n    else\n        inner(x)\n", SAME),
+        ("    if k\n        inner(x)\n    else\n        y = x\n", SAME),
+        ("    if k\n        inner(x)\n    else\n        log.info(\"none\")\n", SAME),
+        (
+            "    switch\n        k => inner(x)\n        x > 1 => ta.macd(x, 3, 5, 2)\n        => inner(x)\n",
+            SIZES,
+        ),
+        (
+            "    if k\n        inner(x)\n    else if x > 1\n        if x > 2\n            outer(x)\n        else\n            ta.macd(x, 3, 5, 2)\n",
+            SIZES,
+        ),
+    ] {
+        let errors = assert_only_e0225(&call(branches));
+        assert_eq!(errors.len(), 1, "{branches}\n{errors:?}");
+        assert_eq!(errors[0].1, message, "{branches}");
+    }
+    let plain = plots("plot(close)\n");
+    for branches in [
+        "    if k\n        inner(x)\n    else\n        outer(x)\n",
+        "    if k\n        outer(x)\n    else if x > 1\n        inner(x)\n",
+        "    if k\n        inner(x)\n    else\n        for i = 0 to 1\n            inner(i)\n",
+    ] {
+        assert_eq!(plots(&call(branches)), plain, "{branches}");
+    }
+    // What a call returns can depend on the argument types, so each call of
+    // the helper is checked for itself.
+    let by_type = "method both(float x) => [x, x * 2]\nmethod both(string x) => x\n\
+         g(v, bool k) =>\n    if k\n        inner(1.0)\n    else\n        v.both()\n";
+    assert_eq!(
+        plots(&format!("{by_type}g(close, c)\nplot(close)\n")),
+        plain
+    );
+    let errors = assert_only_e0225(&format!("{by_type}g(close, c)\ng(\"a\", c)\nplot(close)\n"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].1, SAME);
+    // Nor is a helper that only calls such a helper reported a second time.
+    let errors = assert_only_e0225(
+        "g(x, bool k) =>\n    if k\n        inner(x)\n    else\n        x\n\
+         h(x, bool k) =>\n    if k\n        g(x, k)\n    else\n        x\n\
+         h(close, c)\nplot(close)\n",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    // A branch that fails for a reason of its own gets no second error.
+    let (_, unknown) = self::errors(&call(
+        "    if k\n        inner(x)\n    else\n        missing(x)\n",
+    ));
+    assert_eq!(codes(&unknown), ["E0202"], "{unknown:?}");
+    // An `if` outside a function has no result to agree on.
+    let outside = "if c\n    inner(close)\nelse\n    ta.macd(close, 3, 5, 2)\nplot(close)\n";
+    assert_eq!(plots(outside), plain);
+}
+
+/// Nothing reads a discarded tuple, but the types of its elements still have to
+/// agree between the branches, by the rule of the destructured form.
+#[test]
+fn the_branches_of_a_discarded_call_return_matching_types() {
+    let helpers = "numbers() => [1, 2]\nmixed() => [1.5, 2]\nstrings() => [\"a\", \"b\"]\n\
+         flags() => [true, 2]\nstrings_again() =>\n    if close > open\n        strings()\n    else\n        strings()\n";
+    for (first, second, agree) in [
+        ("numbers()", "numbers()", true),
+        ("numbers()", "mixed()", true),
+        ("mixed()", "numbers()", true),
+        ("strings()", "strings_again()", true),
+        ("numbers()", "strings()", false),
+        ("strings()", "mixed()", false),
+        ("numbers()", "flags()", false),
+        ("numbers()", "strings_again()", false),
+    ] {
+        for branches in [
+            format!("    if k\n        {first}\n    else\n        {second}\n"),
+            format!("    switch\n        k => {first}\n        => {second}\n"),
+            format!(
+                "    if k\n        {first}\n    else if close > open\n        {first}\n    else\n        {second}\n"
+            ),
+        ] {
+            let g = format!("{helpers}g(bool k) =>\n{branches}");
+            let (_, dropped) = errors(&format!("{g}g(c)\nplot(close)\n"));
+            let (_, read) = errors(&format!("{g}[a, b] = g(c)\nplot(close)\n"));
+            let expected: &[&str] = if agree { &[] } else { &["E0207"] };
+            assert_eq!(codes(&dropped), expected, "{branches}\n{dropped:?}");
+            assert_eq!(codes(&read), expected, "{branches}\n{read:?}");
+        }
+    }
+}
+
+/// An `na` element takes its type from the other branches, also when nothing
+/// reads the tuple. With no branch to take it from, it has no type.
+#[test]
+fn a_missing_element_of_a_discarded_branch_takes_the_type_of_the_others() {
+    let helpers = "missing() => [na, 1]\nboth() => [na, na]\npresent() => [close, 2]\n\
+         words() => [\"a\", 2]\nflags() => [true, 2]\n\
+         nested(bool k) =>\n    if k\n        missing()\n    else\n        both()\n\
+         settled(bool k) =>\n    if k\n        present()\n    else\n        missing()\n\
+         forwards() => missing()\n";
+    for (first, second, expected) in [
+        ("missing()", "present()", vec![]),
+        ("present()", "missing()", vec![]),
+        ("words()", "both()", vec![]),
+        ("settled(k)", "missing()", vec![]),
+        ("settled(k)", "forwards()", vec![]),
+        ("missing()", "missing()", vec!["E0220"]),
+        ("nested(k)", "words()", vec!["E0220"]),
+        ("settled(k)", "words()", vec!["E0207"]),
+        ("missing()", "flags()", vec!["E0207"]),
+    ] {
+        for branches in [
+            format!("    if k\n        {first}\n    else\n        {second}\n"),
+            format!("    switch\n        k => {first}\n        => {second}\n"),
+        ] {
+            let g = format!("{helpers}g(bool k) =>\n{branches}");
+            let (_, dropped) = errors(&format!("{g}g(close > open)\nplot(close)\n"));
+            let (_, read) = errors(&format!("{g}[a, b] = g(close > open)\nplot(close)\n"));
+            // A `switch` that is read can report a second error for the arm.
+            assert_eq!(
+                codes(&read).first(),
+                expected.first(),
+                "read: {branches}\n{read:?}"
+            );
+            assert_eq!(
+                codes(&dropped),
+                expected,
+                "dropped: {branches}\n{dropped:?}"
+            );
+            if expected.is_empty() {
+                assert_same_plots(
+                    &format!("{g}g(close > open)\nplot(close)\n"),
+                    &format!("{g}[a, b] = g(close > open)\nplot(close)\n"),
+                );
+            }
+        }
+    }
+    // Alone, or beside a branch that has no value, nothing gives it a type.
+    for g in [
+        "g(bool k) => missing()\n",
+        "g(bool k) =>\n    if k\n        [na, 1]\n    else\n        for i = 0 to 1\n            present()\n",
+    ] {
+        let (_, dropped) = errors(&format!("{helpers}{g}g(close > open)\nplot(close)\n"));
+        assert_eq!(codes(&dropped), ["E0220"], "{g}\n{dropped:?}");
+    }
+}
+
+/// An element of a tuple is a single value, whatever kind of call supplies it.
+#[test]
+fn a_tuple_element_is_a_single_value() {
+    for element in ["inner(x)", "both(x)", "x.both()", "ta.macd(x, 3, 5, 2)"] {
+        for call in ["f(close)", "[a, b] = f(close)"] {
+            assert_only_e0225(&format!(
+                "method both(float x) => [x, x * 2]\nf(float x) => [{element}, 1.0]\n{call}\nplot(close)\n"
+            ));
+        }
+    }
+    let libraries = [("t/Fw/1".to_string(), FUNCTION_LIBRARY.to_string())];
+    for element in ["m.pair(x)", "m.fwd(x)"] {
+        for call in ["f(close)", "[a, b] = f(close)"] {
+            let source = format!(
+                "{HEADER}import t/Fw/1 as m\nf(float x) => [{element}, 1.0]\n{call}\nplot(close)\n"
+            );
+            let result = compile_and_run_with_libraries(
+                &source,
+                &libraries,
+                &market(),
+                CompileOptions::default(),
+                &RunOptions::default(),
+            );
+            let errors = errors_of(&result.compile.expect("a compile result"));
+            assert_eq!(codes(&errors), ["E0225"], "{source}\n{errors:?}");
+        }
+    }
+}
+
+/// The elements of a tuple run from left to right, also when a later one is a
+/// helper whose body runs ahead of the statement.
+#[test]
+fn tuple_elements_run_from_left_to_right() {
+    for (tuple, kept, values) in [
+        // The 1 is popped, then the 5 is pushed.
+        ("[array.pop(a), g()]", 5.0, [1.0, 2.0]),
+        // The 5 is pushed, then popped.
+        ("[g(), array.pop(a)]", 1.0, [2.0, 5.0]),
+    ] {
+        let script = |call: &str, read: &str| {
+            format!(
+                "a = array.from(1)\ng() =>\n    array.push(a, 5)\n    2\nf() => {tuple}\n{call}\nplot(array.get(a, 0))\n{read}"
+            )
+        };
+        let expect = |plot: &[Value], value: f64| {
+            assert_eq!(float_values(plot), vec![Some(value); 12], "{tuple}");
+        };
+        let read = plots(&script("[x, y] = f()", "plot(x)\nplot(y)\n"));
+        expect(&read[0], kept);
+        expect(&read[1], values[0]);
+        expect(&read[2], values[1]);
+        expect(&plots(&script("f()", ""))[0], kept);
+    }
+}
+
+/// An element may be a call that returns nothing, such as a push. It runs in
+/// its place, also between helpers whose bodies run ahead of the statement and
+/// when nothing reads the tuple. Reading its target is an error.
+#[test]
+fn a_tuple_element_may_be_a_call_without_a_value() {
+    let helpers = "var a = array.new_float()\nadd(x) =>\n    a.push(x)\ncount() =>\n    n = a.size()\n    n\n";
+    for push in ["array.push(a, x)", "a.push(x)", "add(x)"] {
+        let script = |call: &str, read: &str| {
+            format!(
+                "{helpers}f(x) => [count(), {push}, count(), x]\n{call}\nplot(a.size())\n{read}"
+            )
+        };
+        let grows = |step: usize, first: usize| -> Vec<Option<f64>> {
+            (0..12)
+                .map(|bar| Some((bar * step + first) as f64))
+                .collect()
+        };
+        let read = plots(&script(
+            "[before, _, after, value] = f(close)",
+            "plot(before)\nplot(after)\nplot(value)\n",
+        ));
+        assert_eq!(float_values(&read[0]), grows(1, 1), "{push}");
+        assert_eq!(float_values(&read[1]), grows(1, 0), "{push}");
+        assert_eq!(float_values(&read[2]), grows(1, 1), "{push}");
+        let close: Vec<_> = market().close.into_iter().map(Some).collect();
+        assert_eq!(float_values(&read[3]), close, "{push}");
+        let dropped = plots(&script("f(close)\nf(open)", ""));
+        assert_eq!(float_values(&dropped[0]), grows(2, 2), "{push}");
+        // The branches of a conditional tuple.
+        for call in ["g(close, c)", "[_, v] = g(close, c)"] {
+            let branches = format!(
+                "{helpers}g(x, bool k) =>\n    if k\n        [{push}, x]\n    else\n        [{push}, 1]\n{call}\nplot(a.size())\n"
+            );
+            assert_eq!(float_values(&plots(&branches)[0]), grows(1, 1), "{push}");
+            let mixed = branches.replace(
+                &format!("else\n        [{push}, 1]"),
+                "else\n        [1.0, 1]",
+            );
+            let (_, errors) = errors(&mixed);
+            assert_eq!(codes(&errors), ["E0207"], "{mixed}\n{errors:?}");
+        }
+        for (read, code) in [
+            ("plot(p)", "E0205"),
+            ("q = p", "E0212"),
+            ("plot(nz(p))", "E0205"),
+        ] {
+            let (_, errors) = errors(&format!(
+                "{helpers}f(x) => [{push}, x]\n[p, v] = f(close)\n{read}\nplot(v)\n"
+            ));
+            assert_eq!(codes(&errors), [code], "{push}, {read}\n{errors:?}");
+        }
+    }
+    // Only a tuple takes such a call. As an argument it stays an error, also
+    // before a helper whose body runs ahead of the statement.
+    let (_, errors) = errors(&format!(
+        "{helpers}b = array.from(array.push(a, 1.0), count())\nplot(b.size())\n"
+    ));
+    assert_eq!(codes(&errors)[0], "E0234", "{errors:?}");
+    // A `log.*` call is no expression at all.
+    let (_, errors) = self::errors("f(x) => [log.info(\"a\"), x]\nf(close)\nplot(close)\n");
+    assert_eq!(codes(&errors), ["E0212"], "{errors:?}");
+}
+
+/// A tuple literal may end one branch of a helper that is called as a
+/// statement when another branch ends in a loop, like a call that returns one.
+#[test]
+fn a_literal_tail_may_stand_beside_a_loop() {
+    let helpers = "var a = array.new_int()\nadd(x) =>\n    a.push(x)\n    [x, x * 2]\n";
+    for literal in ["[x, x * 2]", "inner(x)"] {
+        for branches in [
+            format!("    if k\n        {literal}\n    else\n        for i = 0 to 2\n            add(i)\n"),
+            format!("    if not k\n        for i = 0 to 2\n            add(i)\n    else\n        {literal}\n"),
+            format!("    switch\n        k => {literal}\n        =>\n            int i = 0\n            while i < 3\n                i += 1\n                add(i)\n"),
+        ] {
+            let g = format!("{helpers}g(x, bool k) =>\n{branches}");
+            let sizes = float_values(&plots(&format!("{g}g(close, c)\nplot(a.size())\n"))[0]);
+            // The loop runs on the eight bars that close below their open.
+            assert_eq!(sizes[11], Some(24.0), "{g}");
+            let (_, read) = errors(&format!("{g}[p, q] = g(close, c)\nplot(p)\n"));
+            assert_eq!(codes(&read), ["E0227"], "{g}\n{read:?}");
+        }
+        // The other branches still have to agree with it.
+        for (other, code) in [
+            ("[x, x, x]", "E0225"),
+            ("[\"a\", x]", "E0207"),
+            ("x", "E0225"),
+        ] {
+            let (_, errors) = errors(&format!(
+                "g(x, bool k) =>\n    if k\n        {literal}\n    else if x > 1\n        {other}\n    else\n        for i = 0 to 1\n            i\ng(close, c)\nplot(close)\n"
+            ));
+            assert_eq!(codes(&errors), [code], "{literal}, {other}\n{errors:?}");
+        }
+    }
+    // Only the last expression of a branch may be a literal.
+    for body in [
+        "    if k\n        [x, x]\n        inner(x)\n    else\n        for i = 0 to 1\n            inner(i)\n",
+        "    if k\n        inner(x)\n    else\n        for i = 0 to 1\n            [i, i]\n",
+    ] {
+        assert_only_e0225(&format!("g(x, bool k) =>\n{body}g(close, c)\nplot(close)\n"));
+    }
+}
+
+/// An element can hold its effect itself, not only in the body of a helper
+/// that runs ahead of it. Each one runs, in order, when nothing reads the tuple.
+#[test]
+fn effects_inside_the_elements_run_in_order() {
+    // Without the first, the value at index 1 is the 2 and not the 3.
+    for call in ["f()", "[_, _] = f()"] {
+        let body = format!(
+            "a = array.from(1, 2, 3, 4)\nf() => [array.shift(a), array.remove(a, 1)]\n{call}\n\
+             plot(array.size(a))\nplot(array.get(a, 0))\nplot(array.get(a, 1))\n"
+        );
+        let plots = plots(&body);
+        for (plot, expected) in plots.iter().zip([2.0, 2.0, 4.0]) {
+            assert_eq!(float_values(plot), vec![Some(expected); 12], "{call}");
+        }
+    }
+}
+
+/// A tuple call inside a helper runs only where the helper does.
+#[test]
+fn a_tuple_statement_runs_where_its_helper_runs() {
+    for (use_site, runs) in [
+        ("b = c and h(true)\n", 4.0),
+        ("b = c or h(true)\n", 8.0),
+        ("b = c ? h(true) : false\n", 4.0),
+        ("b = switch\n    c => h(true)\n    => false\n", 4.0),
+        ("int i = 0\nwhile i < 3 and h(true)\n    i += 1\n", 36.0),
+        ("once\n    t()\n", 1.0),
+    ] {
+        let script = |call: &str| {
+            format!(
+                "var a = array.new_int()\nt() =>\n    array.push(a, 1)\n    [1, 2]\nh(bool x) =>\n    {call}\n    x\n{use_site}plot(array.size(a))\n"
+            )
+        };
+        let alone = assert_same_plots(&script("t()"), &script("[_, _] = t()"));
+        let last = float_values(&alone[0]).pop().flatten();
+        assert_eq!(last, Some(runs), "{use_site}");
+    }
 }
 
 #[test]
@@ -403,7 +840,6 @@ fn tuple_call_outside_tail_position_stays_e0225() {
         "h(x) => x\ng(x) => h(inner(x))\nplot(g(close))\n",
         "g(x) => inner(x) + 1\nplot(g(close))\n",
         "g(x) => [inner(x), x]\n[a, b] = g(close)\nplot(b)\n",
-        "g(x) =>\n    inner(x)\n    x\nplot(g(close))\n",
         "g(x, bool k) => k ? inner(x) : inner(x + 1)\n[a, b] = g(close, c)\nplot(a)\n",
         "g(x) => ([x, x * 2])\n[a, b] = g(close)\nplot(a)\n",
     ] {
@@ -462,25 +898,50 @@ fn scalar_use_of_conditional_tuple_calls_matches_literal_branches() {
 }
 
 #[test]
-fn builtin_tuple_ta_call_as_function_tail_stays_e0225() {
-    for (body, name) in [
-        (
-            "f() => ta.macd(close, 12, 26, 9)\n[a, b, k] = f()\nplot(a)\n",
-            "ta.macd",
-        ),
-        (
-            "f() => ta.bb(close, 20, 2)\n[a, b, k] = f()\nplot(a)\n",
-            "ta.bb",
-        ),
+fn a_function_or_branch_may_end_in_a_tuple_ta_call() {
+    for call in [
+        "ta.macd(close, 3, 5, 2)",
+        "ta.bb(close, 4, 2)",
+        "ta.kc(close, 4, 1.5)",
+        "ta.dmi(3, 2)",
+        "ta.vwap(hlc3, timeframe.change(\"1D\"), 1.0)",
+        "ta.vwap(stdev_mult = 1.0, source = hlc3, anchor = timeframe.change(\"1D\"))",
     ] {
-        let errors = assert_only_e0225(body);
-        assert!(
-            errors
-                .iter()
-                .any(|(_, message)| message.contains(&format!("`{name}` returns a tuple"))),
-            "{body}\n{errors:?}"
+        let read = "plot(p)\nplot(q)\nplot(r)\n";
+        let direct = format!("[p, q, r] = {call}\n{read}");
+        assert_same_plots(&format!("f() => {call}\n[p, q, r] = f()\n{read}"), &direct);
+        assert_same_plots(
+            &format!("f() => ({call})\nv() => f()\n[p, q, r] = v()\n{read}"),
+            &direct,
+        );
+        // Both a tuple call and a literal may supply a branch, and the call
+        // still runs on every bar that takes its branch.
+        assert_same_plots(
+            &format!("f(bool k) =>\n    if k\n        {call}\n    else\n        [0.0, 0.0, 0.0]\n[p, q, r] = f(true)\n{read}"),
+            &direct,
+        );
+        // A second call site, and a statement, keep state of their own.
+        assert_same_plots(
+            &format!("f() => {call}\nf()\n[p, q, r] = f()\nf()\n{call}\n{read}"),
+            &direct,
         );
     }
+    // The one pair, and the overload of `ta.vwap` that is a single value.
+    assert_same_plots(
+        "f() => ta.supertrend(1.5, 3)\nf()\n[p, q] = f()\nplot(p)\nplot(q)\n",
+        "[p, q] = ta.supertrend(1.5, 3)\nplot(p)\nplot(q)\n",
+    );
+    assert_same_plots(
+        "f() => ta.vwap(hlc3, timeframe.change(\"1D\"))\nplot(f())\n",
+        "plot(ta.vwap(hlc3, timeframe.change(\"1D\")))\n",
+    );
+    let errors = assert_only_e0225("f() => ta.macd(close, 3, 5, 2)\nplot(f())\n");
+    assert!(errors[0].1.contains("`f` returns a tuple"), "{errors:?}");
+    let errors = assert_only_e0225("plot(ta.macd(close, 3, 5, 2))\n");
+    assert!(
+        errors[0].1.contains("`ta.macd` returns a tuple"),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -502,7 +963,7 @@ fn request_security_rejects_forwarded_helper_the_direct_form_rejects() {
     for (direct, forwarded, code) in [
         ("[a, b] = ", "vinner", "vouter", "E0244"),
         ("[a, b] = ", "linner", "louter", "E0244"),
-        ("[a, b, k] = ", "minner", "mouter", "E0225"),
+        ("[a, b, k] = ", "minner", "mouter", "E0244"),
     ]
     .map(|(targets, direct, forwarded, code)| {
         let call =

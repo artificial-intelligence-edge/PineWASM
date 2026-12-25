@@ -195,23 +195,74 @@ impl<'r> Analyzer<'r> {
     /// valid in a derived timeframe. This map is kept separately from ordinary
     /// input-active expressions so the request-only call is never advertised
     /// as a general host-active function.
-    pub(crate) fn request_input_expr_from_hir(&self, expr: &HirExpr) -> Option<InputActiveExpr> {
+    ///
+    /// `None` when the value has no such form, or one over
+    /// [`crate::inputs::MAX_DESCRIBED_NODES`], which no selector can hold.
+    fn request_input_expr_from_hir(&self, expr: &HirExpr) -> Option<Rc<DescribedValue>> {
+        let mut size = DescriptionSize::default();
+        let expression = self.build_request_expr(expr, &mut size);
+        match size.describe(expression) {
+            HostDescription::Complete(described) if !described.active_only => Some(described),
+            _ => None,
+        }
+    }
+
+    /// The request form of a value to keep beside its general description, or
+    /// `None` when the general description already says the same.
+    pub(crate) fn request_input_expr_origin(
+        &self,
+        expr: &HirExpr,
+        general: &ActiveOrigin,
+    ) -> Option<Rc<DescribedValue>> {
+        self.request_input_expr_from_hir(expr).filter(|request| {
+            !matches!(&general.description, HostDescription::Complete(described) if described == request)
+        })
+    }
+
+    /// The general description of `expr`, with nothing counted in `size` when
+    /// it has none.
+    fn build_general_request_expr(
+        &self,
+        expr: &HirExpr,
+        size: &mut DescriptionSize,
+    ) -> Option<InputActiveExpr> {
+        let before = *size;
+        let described = self.build_active_expr(expr, size);
+        if described.is_none() {
+            *size = before;
+        }
+        described
+    }
+
+    /// [`Self::request_input_expr_from_hir`] for a part of a value; see
+    /// [`Self::build_active_expr`] for `size`.
+    fn build_request_expr(
+        &self,
+        expr: &HirExpr,
+        size: &mut DescriptionSize,
+    ) -> Option<InputActiveExpr> {
         match &expr.kind {
-            HirExprKind::ReadVar { symbol, offset: 0 } => self
-                .request_input_expr_origins
-                .get(symbol)
-                .cloned()
-                .or_else(|| self.input_active_expr_from_hir(expr)),
+            HirExprKind::ReadVar { symbol, offset: 0 } => {
+                match self.request_input_expr_origins.get(symbol) {
+                    Some(described) if size.add_described(described) => {
+                        Some(described.expression.clone())
+                    }
+                    Some(_) => Some(InputActiveExpr::Na),
+                    None => self.build_active_expr(expr, size),
+                }
+            }
             HirExprKind::CallPure { func, args }
                 if func.name() == "str.tostring" && args.len() == 1 && args[0].ty == Type::Int =>
             {
+                size.add(1);
                 Some(InputActiveExpr::Call {
                     function: "str.tostring".to_owned(),
-                    args: vec![self.request_input_expr_from_hir(&args[0])?],
+                    args: vec![self.build_request_expr(&args[0], size)?],
                 })
             }
             HirExprKind::Binary { op, lhs, rhs } => {
-                self.input_active_expr_from_hir(expr).or_else(|| {
+                self.build_general_request_expr(expr, size).or_else(|| {
+                    size.add(1);
                     let op = match op {
                         BinOp::Add => InputActiveBinaryOp::Add,
                         BinOp::Sub => InputActiveBinaryOp::Sub,
@@ -229,8 +280,8 @@ impl<'r> Analyzer<'r> {
                     };
                     Some(InputActiveExpr::Binary {
                         op,
-                        lhs: Box::new(self.request_input_expr_from_hir(lhs)?),
-                        rhs: Box::new(self.request_input_expr_from_hir(rhs)?),
+                        lhs: Box::new(self.build_request_expr(lhs, size)?),
+                        rhs: Box::new(self.build_request_expr(rhs, size)?),
                     })
                 })
             }
@@ -238,14 +289,15 @@ impl<'r> Analyzer<'r> {
                 cond,
                 then_e,
                 else_e,
-            } => self.input_active_expr_from_hir(expr).or_else(|| {
+            } => self.build_general_request_expr(expr, size).or_else(|| {
+                size.add(1);
                 Some(InputActiveExpr::Ternary {
-                    condition: Box::new(self.request_input_expr_from_hir(cond)?),
-                    when_true: Box::new(self.request_input_expr_from_hir(then_e)?),
-                    when_false: Box::new(self.request_input_expr_from_hir(else_e)?),
+                    condition: Box::new(self.build_request_expr(cond, size)?),
+                    when_true: Box::new(self.build_request_expr(then_e, size)?),
+                    when_false: Box::new(self.build_request_expr(else_e, size)?),
                 })
             }),
-            _ => self.input_active_expr_from_hir(expr),
+            _ => self.build_active_expr(expr, size),
         }
     }
 
@@ -262,18 +314,18 @@ impl<'r> Analyzer<'r> {
         {
             return None;
         }
-        let tree = self.request_input_expr_from_hir(expr)?;
-        if !self.request_symbol_input_expr_supported(&tree)
-            && !self.request_timeframe_string_expr_supported(&tree)
+        let tree = &self.request_input_expr_from_hir(expr)?.expression;
+        if !self.request_symbol_input_expr_supported(tree)
+            && !self.request_timeframe_string_expr_supported(tree)
         {
             return None;
         }
-        Self::encode_request_string_expr(&tree)
+        Self::encode_request_string_expr(tree)
     }
 
     fn encode_request_string_expr(tree: &InputActiveExpr) -> Option<String> {
         let bytes = serde_json::to_vec(tree).ok()?;
-        if bytes.len() > 64 * 1024 {
+        if bytes.len() > MAX_REQUEST_SELECTOR_BYTES {
             return None;
         }
         let mut encoded = String::with_capacity(bytes.len() * 2);

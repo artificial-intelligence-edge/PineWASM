@@ -36,6 +36,9 @@ pub use registry::{
     VWAP_PARAM_NAMES,
 };
 
+use inputs::{
+    ActiveOrigin, DescribedValue, DescriptionSize, HostDescription, MAX_REQUEST_SELECTOR_BYTES,
+};
 use pinewasm_hir::drawing::{CellAttr, DrawDefault, DrawKind};
 use pinewasm_hir::{
     input_active_call_is_supported, BinOp, BoundStyleScalar, BuiltinSeries, CollectionFunc,
@@ -52,6 +55,7 @@ use pinewasm_hir::{
 use pinewasm_span::{codes, Diagnostic, Diagnostics, Span};
 use pinewasm_syntax as ast;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 mod arrow_runtime_colorers;
 mod arrow_static_colors;
 mod automatic_colors;
@@ -216,6 +220,17 @@ struct Analyzer<'r> {
     block_tail: bool,
     /// A direct function call used only for effects by an expression statement.
     discarded_call: Option<Span>,
+    /// What each call written as a statement returned last, by the span of the
+    /// call. A call that returned a single value or nothing has no entry. See
+    /// [`Self::check_discarded_branches`].
+    discarded_tuples: HashMap<Span, DiscardedTuple>,
+    /// The same for the helper whose body was just analyzed as statements: such
+    /// a body hands over no value, so this says what it would have returned.
+    /// The statement that called the helper takes it.
+    statement_body_tuple: Option<DiscardedTuple>,
+    /// The last expressions of the branches of the helper whose body is being
+    /// analyzed as statements. A tuple literal may stand there.
+    discarded_tails: Vec<Span>,
     indicator: Option<IndicatorInfo>,
     /// The `strategy(...)` declaration, when the script declared one.
     /// Mutually exclusive with `indicator` (`E0240`).
@@ -356,10 +371,11 @@ struct Analyzer<'r> {
     /// HIR is a `ReadVar`) back into the input dependency hosts need. Aliases
     /// and a single logical inversion retain provenance; `:=` clears it.
     input_origins: HashMap<SymbolId, InputActiveDirect>,
-    /// Complete host-evaluable scalar input expressions assigned to ordinary
-    /// variables. This lets a later `active = derivedFlag` recover more than
-    /// the direct-input provenance retained by `input_origins`.
-    input_active_origins: HashMap<SymbolId, InputActiveExpr>,
+    /// What is known for the host about the value of ordinary variables,
+    /// parameters and hidden slots. This lets a later `active = derivedFlag`
+    /// recover more than the direct-input provenance retained by
+    /// `input_origins`.
+    input_active_origins: HashMap<SymbolId, ActiveOrigin>,
     /// Compiler-only proof that an active origin depends on source literals,
     /// not merely on a host-evaluable literal representation. Never infer this
     /// fact from a serialized Value or an empty input-dependency list. Symbol
@@ -369,7 +385,8 @@ struct Analyzer<'r> {
     /// Input-stable expressions that are supported only for request context
     /// selectors. This separate map keeps request-specific conversions (such
     /// as `str.tostring(input.int(...))`) out of the general host-active ABI.
-    request_input_expr_origins: HashMap<SymbolId, InputActiveExpr>,
+    /// An entry is written only where it differs from `input_active_origins`.
+    request_input_expr_origins: HashMap<SymbolId, Rc<DescribedValue>>,
     /// Numeric expressions assigned once outside conditional control flow.
     /// Requests re-evaluate these expressions in their own timeframe rather
     /// than reading the chart-context value of an ordinary series alias.
@@ -525,10 +542,11 @@ struct Analyzer<'r> {
     /// restored around each nested expression so it cannot leak to siblings.
     conditional_stateful_context: Option<ConditionalStatefulContext>,
     /// True only while analyzing an expression that is allowed to be a tuple:
-    /// the RHS of a destructuring declaration or the trailing value of a
-    /// user-function body. A tuple expression (`[a, b]`) anywhere else is
-    /// `E0225`. In such a position a call to a tuple-returning user function,
-    /// optionally parenthesized, forwards that function's tuple. Set narrowly
+    /// the RHS of a destructuring declaration, the trailing value of a
+    /// user-function body, or a call written as a statement. A tuple
+    /// expression (`[a, b]`) anywhere else is `E0225`. In such a position a
+    /// call that returns a tuple (a user function or a tuple `ta.*` function),
+    /// optionally parenthesized, forwards that tuple. Set narrowly
     /// (around the tail expression only) and always restored, so a tuple
     /// nested *inside* an operand — `plot([a, b] + 1)` — still fails.
     allow_tuple_expr: bool,
@@ -788,6 +806,16 @@ const OBJECT_FIELD_HISTORY_LABEL: &str =
 /// (the per-kind ceiling). A request outside `1..=500` is `E0219`.
 const DRAWING_COUNT_LIMIT: i64 = 500;
 
+/// What a call written as a statement returned, where the branches of a helper
+/// are compared.
+#[derive(Clone, PartialEq)]
+enum DiscardedTuple {
+    /// A tuple with elements of these types; `None` for a bare `na`.
+    Elements(Vec<Option<Type>>),
+    /// Nothing usable: an error that is already reported.
+    Failed,
+}
+
 /// The resolved right-hand side of a destructuring declaration. Either a
 /// single tuple-returning `ta.*` call (one multi-push `CallTaState`, whose
 /// N results are stored into the targets), or N independent element
@@ -961,6 +989,9 @@ impl<'r> Analyzer<'r> {
             persistent_fill_endpoints: Vec::new(),
             block_tail: false,
             discarded_call: None,
+            discarded_tuples: HashMap::new(),
+            discarded_tails: Vec::new(),
+            statement_body_tuple: None,
             indicator: None,
             strategy: None,
             declared_max_bars_back: None,
@@ -1164,7 +1195,7 @@ impl<'r> Analyzer<'r> {
     /// behavior; Series control remains subject to `branch_depth` as well.
     fn unresolved_request_control(&self, condition: &HirExpr) -> bool {
         condition.qualifier != Qualifier::Const
-            && self.source_closed_active_expr_from_hir(condition).is_none()
+            && !self.source_closed_active_expr_is_proven(condition)
     }
 
     fn analyze_expr_in_conditional_context(

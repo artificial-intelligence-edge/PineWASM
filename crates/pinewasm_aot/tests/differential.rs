@@ -1553,6 +1553,69 @@ fn differential_program(
     outcome
 }
 
+/// `and` and `or` whose right side needs statements of its own, so the
+/// result is kept in a hidden variable. For each choice of the input, the
+/// module gives the interpreter's values: a length and a risk limit chosen
+/// through the operator, and a right side that runs only when it decides.
+#[test]
+fn logical_operators_with_statements_on_the_right_match_the_interpreter() {
+    let function = "f(x) =>\n    y = x * 2\n    y\nuse = input.bool(true)\n";
+    let indicator = format!("//@version=6\nindicator(\"Logical operators\")\n{function}");
+    let pushes = "var pushed = array.new_int()\npush() =>\n    array.push(pushed, 1)\n    true\n";
+    let sources = [
+        format!("{indicator}b = use and f(3) > 0\nplot(ta.ema(close, b ? 2 : 5))\n"),
+        format!("{indicator}b = not use or f(-3) > 0\nplot(ta.ema(close, b ? 2 : 5))\n"),
+        format!("{indicator}{pushes}b = use and push()\nplot(array.size(pushed))\n"),
+        format!("{indicator}{pushes}b = use or push()\nplot(array.size(pushed))\n"),
+        format!(
+            "{indicator}b = (use and close > open) and f(1) > 0 or f(-2) > 0\nplot(b ? 1 : 0)\n"
+        ),
+        format!(
+            "//@version=6\nstrategy(\"Logical risk\", initial_capital=10000)\n{function}\
+             small = use and f(3) > 0\nstrategy.risk.max_position_size(small ? 3.0 : 4.0)\n\
+             if bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=10)\n\
+             plot(strategy.position_size)\n"
+        ),
+        // What the limit reads changes after it, and a long chain decides it.
+        format!(
+            "//@version=6\nstrategy(\"Later writes\", initial_capital=10000)\n{function}\
+             int k = 3\nsmall = use and f(k) > 0{chain}\nstrategy.risk.max_position_size(small ? 3.0 : 4.0)\n\
+             if bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=10)\n\
+             plot(strategy.position_size)\nplot(small ? 3.0 : 4.0)\n\
+             use := close > open\nif close > open\n    k := bar_index\n",
+            chain = " and f(k) > 1".repeat(30),
+        ),
+    ];
+    for source in &sources {
+        let program = compile_csil(source);
+        let module = compile_program_to_wasm(&program).unwrap_or_else(|e| panic!("{source}: {e}"));
+        for selected in [true, false] {
+            let data = synthetic_data(30);
+            let options = RunOptions {
+                inputs: [(0, InputValue::Bool(selected))].into_iter().collect(),
+                ..RunOptions::default()
+            };
+            let expected = run(&program, &data, &options);
+            assert!(
+                expected.errors.is_empty(),
+                "{source}: {:?}",
+                expected.errors
+            );
+            let actual = run_aot(&module, &program, &data, &options);
+            assert_eq!(actual.status, status::OK, "{source}");
+            let context = format!("{source}use = {selected}");
+            assert_outcomes_match(&expected, &actual, data.bars(), &context);
+            assert_strategy_match(&expected, &actual, &context);
+            if source.contains("Later writes") {
+                let limit = Value::Float(if selected { 3.0 } else { 4.0 });
+                for plot in &expected.plots {
+                    assert!(plot.values[1..].iter().all(|v| v == &limit), "{context}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn same_position_table_replacement_uses_interpreter_hosted_aot_and_returns_drawings() {
     let source = r#"//@version=6
@@ -8903,6 +8966,44 @@ fn a_compiled_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
             vec![(2, 1.0), (6, 2.0)],
         ]
     );
+}
+
+/// Tuple calls that stand alone, and helpers that end in a tuple `ta.*` call,
+/// run in a compiled module as in the interpreter.
+#[test]
+fn tuple_calls_without_a_reader_match_the_interpreter() {
+    for (context, body) in [
+        (
+            "each element runs once",
+            "var a = array.new_int()\ng() =>\n    array.push(a, 1)\n    1\nf() => [g(), g()]\nf()\nif close > open\n    f()\nfor i = 0 to 1\n    f()\nplot(array.size(a))\n",
+        ),
+        (
+            "each call site keeps its state",
+            "f(x) =>\n    var float n = 0\n    n += x\n    [x, n]\nf(close)\nf(open)\n[v, n] = f(close)\nplot(v)\nplot(n)\n",
+        ),
+        (
+            "an element without a value runs in its place",
+            "var a = array.new_float()\nadd(x) =>\n    a.push(x)\ncount() =>\n    n = a.size()\n    n\nf(x) => [count(), add(x), a.push(x + 1), count()]\nf(close)\n[m, _, _, n] = f(open)\nif close > open\n    f(close)\nplot(m)\nplot(n)\nplot(a.size())\nplot(a.sum())\n",
+        ),
+        (
+            "a literal tail beside a loop",
+            "var a = array.new_float()\nadd(x) =>\n    a.push(x)\n    [x, x]\nf(x, bool k) =>\n    if k\n        [a.pop(), a.size()]\n    else\n        for i = 0 to 2\n            add(x + i)\na.push(close)\nf(close, close > open)\nplot(a.size())\nplot(a.sum())\n",
+        ),
+        (
+            "an indicator tuple at the end of a helper",
+            "f(x) => ta.macd(x, 3, 5, 2)\nf(close)\n[m, s, h] = f(close)\nta.macd(open, 3, 5, 2)\nplot(m)\nplot(s)\nplot(h)\n",
+        ),
+        (
+            "an indicator tuple in one branch",
+            "f(x, bool k) =>\n    if k\n        ta.bb(x, 4, 2.0)\n    else\n        [x, x, x]\n[m, u, l] = f(close, close > open)\nplot(m)\nplot(u)\nplot(l)\n",
+        ),
+    ] {
+        differential_with(
+            &format!("indicator(\"tuples\")\n{body}"),
+            &synthetic_data(60),
+            context,
+        );
+    }
 }
 
 /// An adjustable `ta.sma` or `ta.change` length reserves the largest legal

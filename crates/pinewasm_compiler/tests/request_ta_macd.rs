@@ -83,11 +83,24 @@ fn other_macd_forms_keep_their_refusals() {
         "E0244",
         "request.security scalar function body cannot be evaluated in the secondary context",
     );
-    // A helper that returns the `ta.macd` tuple.
+    // A helper that returns the `ta.macd` tuple. Its call belongs to the
+    // requested bars, so it must not run on the chart's bars instead.
+    for helper in [
+        "f() => ta.macd(close, 12, 26, 9)\n",
+        "f() =>\n    if close > open\n        ta.macd(close, 12, 26, 9)\n    else\n        [0.0, 0.0, 0.0]\n",
+        "g() => ta.macd(close, 12, 26, 9)\nf() => g()\n",
+    ] {
+        assert_refused(
+            &format!("{helper}[m, s, h] = request.security(syminfo.tickerid, \"240\", f())\nplot(m)\n"),
+            "E0244",
+            "request.security tuple function body cannot be evaluated in the secondary context",
+        );
+    }
+    // A helper that only runs one, as a statement.
     assert_refused(
-        "f() => ta.macd(close, 12, 26, 9)\n[m, s, h] = request.security(syminfo.tickerid, \"240\", f())\nplot(m)\n",
-        "E0225",
-        "`ta.macd` returns a tuple; destructure it with `[a, b, c] = ta.macd(...)`",
+        "f() =>\n    ta.macd(close, 12, 26, 9)\n    close\nx = request.security(syminfo.tickerid, \"240\", f())\nplot(x)\n",
+        "E0244",
+        "request.security scalar function body cannot be evaluated in the secondary context",
     );
     // Other tuple TA calls are not rewritten.
     assert_refused(
