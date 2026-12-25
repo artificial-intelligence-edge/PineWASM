@@ -18,8 +18,9 @@ pinewasm_num = { workspace = true }
 # wasm build of this crate into every artifact with a `CallTa` site, so it
 # needs the same layout planner the engine uses.
 pinewasm_ta = { workspace = true }
-# Fixed exchange offsets, read by the interpreter and the spliced runtime.
-pinewasm_tz = { workspace = true }
+# Fixed exchange offsets, read by the interpreter and the spliced runtime,
+# and the embedded zone rules a module that groups bars carries (`zones.rs`).
+pinewasm_tz = { workspace = true, features = ["bundled"] }
 thiserror = { workspace = true }
 # The one external dependency doing real work: raw wasm byte emission. There
 # is no intermediate WebAssembly IR; this crate owns instruction selection

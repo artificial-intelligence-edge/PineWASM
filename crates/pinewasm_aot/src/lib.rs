@@ -90,6 +90,7 @@ mod slice;
 mod standalone_scan;
 /// Value/validity integer primitives; binary arithmetic is shared with native lowering.
 pub mod tagged_integer;
+mod zones;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -231,14 +232,25 @@ pub mod status {
     /// session leaves unsettled (the interpreter refuses them too).
     pub const SECURITY_SESSION_UNSETTLED: i32 = 16;
     /// Standalone WebAssembly: an executed `request.security` or
-    /// `time(timeframe)` groups bars on an exchange clock that is not a
-    /// fixed offset; the module carries no time zone rules.
+    /// `time(timeframe)` groups bars on an exchange clock that is neither a
+    /// fixed offset nor one of the time zones the module carries
+    /// (`zones.rs`).
     pub const SECURITY_TIMEZONE_UNSUPPORTED: i32 = 17;
     /// Standalone WebAssembly: an executed `request.security` groups a
     /// monthly chart's bars into calendar weeks or months. The interpreter
     /// dates a monthly bar by its open plus a nominal 30 days, which joins
     /// February and March; the module refuses rather than copy that.
     pub const SECURITY_CALENDAR_CHART: i32 = 18;
+    /// Standalone WebAssembly: an executed `request.security` or
+    /// `time(timeframe)` groups bars into intraday buckets of a day session,
+    /// and some bar opens outside the session's hours or days (the interpreter
+    /// refuses it too, naming the bar).
+    pub const SECURITY_BAR_OUTSIDE_SESSION: i32 = 19;
+    /// Standalone WebAssembly: an executed `request.security` or
+    /// `time(timeframe)` groups bars into intraday buckets, and the
+    /// exchange's clock changes during the bars, or inside a day's session
+    /// (the interpreter refuses them too).
+    pub const SECURITY_CLOCK_CHANGE: i32 = 20;
 }
 
 /// Reserved `host.vm` site ids of a module's collection (docs/aot.md §13).

@@ -179,7 +179,7 @@ fn a_continuous_session_starts_days_at_new_york_midnight_across_the_change() {
 }
 
 #[test]
-fn a_day_session_groups_days_weeks_and_months_but_not_intraday_buckets() {
+fn a_day_session_groups_days_weeks_and_months_but_not_several_days() {
     // Five-minute bars of the 09:30 to 16:00 New York session on Friday 15
     // and Monday 18 March 2024 (13:30 UTC opens, both on daylight time).
     let mut times: Vec<i64> = (0..78)
@@ -210,20 +210,15 @@ fn a_day_session_groups_days_weeks_and_months_but_not_intraday_buckets() {
         ),
         [0]
     );
-    for timeframe in ["60", "240", "2D"] {
-        let (kind, message) = error(
-            &format!("indicator(\"T\")\nplot(timeframe.change(\"{timeframe}\") ? 1 : 0)\n"),
-            &data,
-        );
-        assert_eq!(kind, RuntimeErrorKind::Unsupported, "{timeframe}");
-        assert!(message.contains("0930-1600"), "{timeframe}: {message}");
+    // `day_session_buckets.rs` covers the timeframes shorter than a day.
+    for call in [
+        "timeframe.change(\"2D\") ? 1 : 0",
+        "request.security(syminfo.tickerid, \"2D\", close)",
+    ] {
+        let (kind, message) = error(&format!("indicator(\"T\")\nplot({call})\n"), &data);
+        assert_eq!(kind, RuntimeErrorKind::Unsupported, "{call}");
+        assert!(message.contains("0930-1600"), "{call}: {message}");
     }
-    // The same refusal reaches request.security.
-    let (kind, _) = error(
-        "indicator(\"T\")\nplot(request.security(syminfo.tickerid, \"60\", close))\n",
-        &data,
-    );
-    assert_eq!(kind, RuntimeErrorKind::Unsupported);
 }
 
 #[test]
@@ -469,7 +464,7 @@ fn incremental_clock_scan_inspects_only_appended_bars() {
     for bar in 10..30 {
         let outcome = session.advance(&[tick(bar, MAR_9 + bar as i64 * 60_000)]);
         assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-        let scan = session.vm.time_func_memo["60"].clock_scan_ref();
+        let scan = session.vm.time_func_memo["60"].scan_ref();
         // Each append advances the scan by one bar, never rescanning from 0.
         assert_eq!(scan.checked, bar + 1);
         assert!(scan.checked > last);

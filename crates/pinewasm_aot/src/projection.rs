@@ -1479,6 +1479,24 @@ impl StandaloneWasmProjection {
             })
     }
 
+    /// Whether a lane can group bars, by a timeframe other than the chart's own
+    /// period: a fixed one, a calendar one, or an option of its input. Only
+    /// such a module reads the exchange's clock, and carries the zone table
+    /// (`zones.rs`).
+    pub fn groups_bars(&self) -> bool {
+        let own = ServableTimeframe::Fixed(0);
+        self.security_specs
+            .iter()
+            .any(|spec| match &spec.timeframe {
+                SecurityTimeframe::Fixed(seconds) => *seconds != 0,
+                SecurityTimeframe::Calendar(_) => true,
+                SecurityTimeframe::Input { options, .. } => options.iter().any(|&word| {
+                    let option = ServableTimeframe::from_option_word(word);
+                    option != own && option != ServableTimeframe::Unservable
+                }),
+            })
+    }
+
     /// Whether a served site is a [`ChartSite::PeriodHandle`]: the module's
     /// entry point then calls the runtime's `standalone_wasm_fill_period`.
     pub fn reads_period(&self) -> bool {

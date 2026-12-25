@@ -11,7 +11,7 @@
 
 use pinewasm_aot::{
     compile_standalone_wasm_program_with_config, AotError, StandaloneWasmBuildConfig,
-    StandaloneWasmModuleType, StandaloneWasmOptions,
+    StandaloneWasmModuleType, StandaloneWasmOptions, StandaloneWasmSignalSemantics,
 };
 use pinewasm_compiler::{compile, CompileOptions};
 use pinewasm_mir::Value;
@@ -124,6 +124,7 @@ fn evaluate(wasm: &[u8], input: &[u8]) -> Result<Vec<u8>, String> {
     Instance::new(wasm).evaluate(input)
 }
 
+#[derive(Clone, Copy)]
 struct Bar {
     time: i64,
     open: f64,
@@ -1698,7 +1699,11 @@ fn module_error(wasm: &[u8], bars: &[Bar], chart: &str, timezone: &str, session:
 fn an_unsettled_session_is_refused_by_the_module_and_the_interpreter() {
     let hourly = walk(100, JAN_2024 + 13 * HOUR, HOUR);
     let wasm = build(GROUPED_INTRADAY).expect("standalone");
-    for (timezone, session) in [("UTC-4", "0930-1600"), ("UTC-5", ""), ("UTC", "1700-1600")] {
+    for (timezone, session) in [
+        ("UTC-4", "0900-1130,1230-1500"),
+        ("UTC-5", ""),
+        ("UTC", "1700-1600"),
+    ] {
         let interpreter = interpreter_error(GROUPED_INTRADAY, &hourly, "60", timezone, session);
         assert!(
             interpreter.contains("does not group these bars"),
@@ -1720,21 +1725,344 @@ fn an_unsettled_session_is_refused_by_the_module_and_the_interpreter() {
     assert!(module_error(&wasm, &hourly, "60", "UTC", "1700-1600").contains("not settled"));
 }
 
+/// Every intraday site a module serves, on a five-minute chart.
+const DAY_SESSION: &str = concat!(
+    "strategy(\"Day session\", initial_capital = 100000)\n",
+    "c = timeframe.change(\"60\")\n",
+    "plot(c ? 1 : 0, \"hour\")\n",
+    "plot(timeframe.change(\"45\") ? 1 : 0, \"45 minutes\")\n",
+    "plot(time(\"60\"), \"hour open\")\n",
+    "plot(time(\"240\"), \"four-hour open\")\n",
+    "plot(time(\"720\"), \"session open\")\n",
+    "h = request.security(syminfo.tickerid, \"60\", close)\n",
+    "plot(h, \"hour close\")\n",
+    "plot(request.security(syminfo.tickerid, \"60\", high, gaps = barmerge.gaps_on), \"gaps\")\n",
+    "plot(request.security(syminfo.tickerid, \"90\", low, lookahead = barmerge.lookahead_on), \"lookahead\")\n",
+    "plot(request.security(syminfo.tickerid, \"60\", ta.sma(close, 2)), \"average\")\n",
+    "if c and close > open\n",
+    "    strategy.entry(\"L\", strategy.long)\n",
+    "if c and close < h\n",
+    "    strategy.close(\"L\")\n",
+);
+const STOCK: &str = "0930-1600:23456";
+/// Thursday 4 January 2024, 09:30 on a clock five hours behind UTC.
+const THURSDAY_OPEN: i64 = 1_704_378_600_000;
+const MINUTE: i64 = 60_000;
+
+/// Five-minute bars of Thursday, Friday and Monday, with the bars dropped for
+/// which `missing` holds, given the day's number and the minute of the session.
+fn stock_days(missing: impl Fn(i64, i64) -> bool) -> Vec<Bar> {
+    let opens: Vec<i64> = [0, 1, 4]
+        .into_iter()
+        .flat_map(|day| (0..390).step_by(5).map(move |minute| (day, minute)))
+        .filter(|&(day, minute)| !missing(day, minute))
+        .map(|(day, minute)| THURSDAY_OPEN + day * 24 * HOUR + minute * MINUTE)
+        .collect();
+    let mut bars = walk(opens.len(), 0, 1);
+    for (bar, open) in bars.iter_mut().zip(opens) {
+        bar.time = open;
+    }
+    bars
+}
+
 #[test]
-fn an_exchange_whose_clocks_change_is_refused_by_the_module() {
-    // The interpreter follows New York's clock changes; the module carries
-    // no zone rules, so it refuses rather than group on a wrong clock.
-    let hourly = walk(100, JAN_2024 + 13 * HOUR, HOUR);
-    let wasm = build(GROUPED).expect("standalone");
-    let mut data = market_data(&hourly, "60");
-    data.syminfo.timezone = "America/New_York".to_string();
-    data.syminfo.session_hours = "24x7".to_string();
-    let outcome = run(&compile_csil(GROUPED), &data, &RunOptions::default());
+fn a_day_session_groups_intraday_bars_as_the_interpreter_does() {
+    // Each module type links a runtime file of its own.
+    let strategy = build_as(DAY_SESSION, StandaloneWasmModuleType::Strategy).expect("strategy");
+    let indicator = build_as(DAY_SESSION, StandaloneWasmModuleType::Indicator).expect("indicator");
+    for bars in [
+        stock_days(|_, _| false),
+        // The open, the first bar of a later bucket and a whole bucket are
+        // missing, and Monday starts at 11:00.
+        stock_days(|day, minute| match day {
+            0 => minute < 10 || minute == 60 || (120..180).contains(&minute),
+            1 => minute % 35 == 0,
+            _ => minute < 90,
+        }),
+    ] {
+        let matched = |wasm: &[u8]| {
+            assert_matches_interpreter_on(DAY_SESSION, wasm, &bars, "5", "UTC-5", STOCK)
+        };
+        let signals = matched(&strategy);
+        matched(&indicator);
+        assert!(signals > 2, "only {signals} signals");
+    }
+    // A timeframe chosen in an input is grouped by the same rule.
+    let chosen = concat!(
+        "strategy(\"Chosen\")\n",
+        "tf = input.string(\"60\", \"Higher timeframe\", options = [\"60\", \"45\", \"720\"])\n",
+        "plot(request.security(syminfo.tickerid, tf, close), \"close\")\n",
+        "plot(request.security(syminfo.tickerid, tf, ta.sma(high, 2)), \"average\")\n",
+    );
+    let wasm = build_as(chosen, StandaloneWasmModuleType::Indicator).expect("indicator");
+    let bars = stock_days(|day, minute| day == 1 && minute < 10);
+    for (index, text) in ["60", "45", "720"].into_iter().enumerate() {
+        let choice = Choice {
+            param: "higher_timeframe",
+            index,
+            input: 0,
+            text,
+        };
+        assert_matches_interpreter_choosing(chosen, &wasm, &bars, "5", "UTC-5", STOCK, &[choice]);
+    }
+    // The buckets themselves, not only their agreement: the bars of 09:30 to
+    // 10:25 read 09:30, and the last half hour reads 15:30.
+    let bars = stock_days(|_, _| false);
+    let mut data = market_data(&bars, "5");
+    data.syminfo.timezone = "UTC-5".to_string();
+    data.syminfo.session_hours = STOCK.to_string();
+    let outcome = run(&compile_csil(DAY_SESSION), &data, &RunOptions::default());
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let opens = &outcome.plots[2].values;
+    for (bar, minutes) in [(0, 0), (11, 0), (12, 60), (71, 300), (72, 360), (77, 360)] {
+        let expected = (THURSDAY_OPEN + minutes * MINUTE) as f64;
+        assert_eq!(opens[bar], Value::Float(expected), "bar {bar}");
+    }
+}
+
+const OUTSIDE: &str =
+    "Indicator failure: a bar opens outside this market's session, so no requested bucket holds it";
+
+#[test]
+fn a_plain_indicator_groups_a_day_session_by_the_same_rule() {
+    // Without a strategy in the script the module links the runtime file that
+    // has no broker, and reports the changes of the plotted signal.
+    let source = concat!(
+        "indicator(\"Plain\")\n",
+        "h = request.security(syminfo.tickerid, \"60\", close)\n",
+        "plot(timeframe.change(\"45\") ? 0 : close > h ? 1 : -1)\n",
+    );
+    let wasm = compile_standalone_wasm_program_with_config(
+        &compile_csil(source),
+        &StandaloneWasmOptions {
+            signal_plot: Some(0),
+            module_type: StandaloneWasmModuleType::Strategy,
+        },
+        &StandaloneWasmBuildConfig {
+            signal_semantics: StandaloneWasmSignalSemantics::PostureEvents,
+            ..StandaloneWasmBuildConfig::default()
+        },
+    )
+    .expect("standalone");
+    let fields =
+        format!("\"timeframe\":\"5\",\"timezone\":\"UTC-5\",\"session_hours\":\"{STOCK}\",");
+    for bars in [
+        stock_days(|_, _| false),
+        stock_days(|day, minute| minute == 60 || day == 1 && minute < 10),
+    ] {
+        let mut data = market_data(&bars, "5");
+        data.syminfo.timezone = "UTC-5".to_string();
+        data.syminfo.session_hours = STOCK.to_string();
+        let outcome = run(&compile_csil(source), &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let mut expected = Vec::new();
+        let mut before = 0;
+        for (bar, value) in bars.iter().zip(&outcome.plots[0].values) {
+            let signal = cell(value).expect("a signal") as i64;
+            if signal != before {
+                expected.push((bar.time, signal));
+            }
+            before = signal;
+        }
+        assert!(expected.len() > 30, "only {} changes", expected.len());
+        let out = evaluate(&wasm, request(&bars, &fields).as_bytes()).expect("evaluate");
+        let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
+        let signals = out["signals"].as_array().expect("signals").iter();
+        let integer = |value: &serde_json::Value| value.as_i64().expect("an integer");
+        let actual: Vec<_> = signals
+            .map(|s| (integer(&s["time"]), integer(&s["direction"])))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    let mut bars = stock_days(|_, _| false);
+    bars[0].time -= 5 * MINUTE;
+    assert_eq!(module_error(&wasm, &bars, "5", "UTC-5", STOCK), OUTSIDE);
+}
+
+#[test]
+fn a_bar_outside_a_day_session_is_refused_by_the_module_and_the_interpreter() {
+    let modules = [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ]
+    .map(|module_type| build_as(DAY_SESSION, module_type).expect("standalone"));
+    let bars = stock_days(|_, _| false);
+    for (at, time) in [
+        // Before the open, at the close, and on the Saturday in between.
+        (0, THURSDAY_OPEN - 5 * MINUTE),
+        (78, THURSDAY_OPEN + 390 * MINUTE),
+        (156, THURSDAY_OPEN + 48 * HOUR),
+    ] {
+        let mut bars = bars.clone();
+        bars.insert(at, Bar { time, ..bars[at] });
+        let interpreter = interpreter_error(DAY_SESSION, &bars, "5", "UTC-5", STOCK);
+        let named = format!("bar {at} (opening at {time}) is outside session");
+        assert!(interpreter.contains(&named), "{interpreter}");
+        for wasm in &modules {
+            assert_eq!(module_error(wasm, &bars, "5", "UTC-5", STOCK), OUTSIDE);
+        }
+    }
+    // Hourly bars round the clock do not belong to a day session either.
+    let wasm = build(GROUPED_INTRADAY).expect("standalone");
+    let hourly = walk(100, JAN_2024 + 13 * HOUR, HOUR);
+    let interpreter = interpreter_error(GROUPED_INTRADAY, &hourly, "60", "UTC-4", "0930-1600");
+    assert!(interpreter.contains("is outside session"), "{interpreter}");
+    assert_eq!(
+        module_error(&wasm, &hourly, "60", "UTC-4", "0930-1600"),
+        OUTSIDE
+    );
+}
+
+/// [`market_data`] on an exchange's clock and session.
+fn market_data_in(bars: &[Bar], timeframe: &str, timezone: &str, session: &str) -> MarketData {
+    let mut data = market_data(bars, timeframe);
+    data.syminfo.timezone = timezone.to_string();
+    data.syminfo.session_hours = session.to_string();
+    data
+}
+
+const CLOCK_CHANGE: &str = "Indicator failure: the exchange's clock changes during these bars, and where a requested bucket starts across a repeated or skipped hour is not settled in PineWASM yet";
+
+/// 2024-03-05T00:00:00Z, five days before New York's clocks go forward.
+const MAR_5_2024: i64 = 1_709_596_800_000;
+
+#[test]
+fn an_exchange_whose_clocks_change_groups_bars_as_the_interpreter_does() {
+    // Hourly bars around the clock from 5 to 15 March 2024: New York's
+    // clocks go forward on the 10th.
+    let hourly = walk(240, MAR_5_2024, HOUR);
+    // Each module type links a runtime file of its own.
+    let modules = [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ];
+    let grouped = modules.map(|module_type| build_as(GROUPED, module_type).expect("standalone"));
+    for (timezone, session) in [
+        ("America/New_York", "24x7"),
+        ("america/new_york", "24x7"),
+        // Spaces around the name do not count.
+        (" America/New_York ", "24x7"),
+        ("America/New_York", "0930-1600"),
+        ("US/Mountain", "24x7"),
+        // Other names of zones the module carries.
+        ("America/Denver", "24x7"),
+        ("Asia/Ashgabat", "24x7"),
+        ("asia/calcutta", "24x7"),
+        ("Europe/London", "0800-1630"),
+        // A zone that has only ever kept one offset is that fixed offset, so
+        // UTC under its zone name needs no session either.
+        ("Asia/Kolkata", "24x7"),
+        ("Etc/UTC", ""),
+        ("Zulu", ""),
+    ] {
+        for wasm in &grouped {
+            assert_matches_interpreter_on(GROUPED, wasm, &hourly, "60", timezone, session);
+        }
+    }
+    // Intraday buckets around the clock: grouped while the clock holds, and
+    // refused, as the interpreter refuses them, once it changes.
+    let wasm = build(GROUPED_INTRADAY).expect("standalone");
+    let january = walk(120, JAN_2024 + 13 * HOUR, HOUR);
+    assert_matches_interpreter_on(
+        GROUPED_INTRADAY,
+        &wasm,
+        &january,
+        "60",
+        "America/New_York",
+        "24x7",
+    );
+    let interpreter =
+        interpreter_error(GROUPED_INTRADAY, &hourly, "60", "America/New_York", "24x7");
+    assert!(interpreter.contains("changes during them"), "{interpreter}");
     assert_eq!(
         module_error(&wasm, &hourly, "60", "America/New_York", "24x7"),
-        "Indicator failure: standalone WebAssembly groups bars only on a fixed-offset exchange clock, and this request's timezone is not one"
+        CLOCK_CHANGE
     );
+    // A day session that holds the skipped hour: refused on both routes,
+    // from 01:00 on Sunday 10 March.
+    let sunday = walk(12, 1_710_050_400_000, HOUR);
+    let interpreter = interpreter_error(
+        GROUPED_INTRADAY,
+        &sunday,
+        "60",
+        "America/New_York",
+        "0100-2300",
+    );
+    assert!(
+        interpreter.contains("changes inside session"),
+        "{interpreter}"
+    );
+    assert_eq!(
+        module_error(&wasm, &sunday, "60", "America/New_York", "0100-2300"),
+        CLOCK_CHANGE
+    );
+    // On 3 November the clock went back over the hour from 01:00, which came
+    // first at 05:00 UTC: a session of that hour opened twice. Refused on both
+    // routes, and one opening alone is not.
+    let hour = |open: i64| walk(4, open, 15 * MINUTE);
+    let (first, second) = (hour(1_730_610_000_000), hour(1_730_613_600_000));
+    let twice = [first.clone(), second.clone()].concat();
+    let interpreter = interpreter_error(DAY_SESSION, &twice, "15", "America/New_York", "0100-0200");
+    assert!(
+        interpreter.contains("changes inside session"),
+        "{interpreter}"
+    );
+    for module_type in modules {
+        let wasm = build_as(DAY_SESSION, module_type).expect("standalone");
+        for once in [&first, &second] {
+            assert_matches_interpreter_on(
+                DAY_SESSION,
+                &wasm,
+                once,
+                "15",
+                "America/New_York",
+                "0100-0200",
+            );
+        }
+        assert_eq!(
+            module_error(&wasm, &twice, "15", "America/New_York", "0100-0200"),
+            CLOCK_CHANGE
+        );
+    }
+    // A zone of the database the module does not carry is refused.
+    assert!(run(
+        &compile_csil(GROUPED),
+        &market_data_in(&hourly, "60", "Pacific/Pitcairn", "24x7"),
+        &RunOptions::default()
+    )
+    .errors
+    .is_empty());
+    assert_eq!(
+        module_error(&grouped[0], &hourly, "60", "Pacific/Pitcairn", "24x7"),
+        "Indicator failure: standalone WebAssembly groups bars only on a fixed-offset exchange clock or a time zone the module carries, and this request's timezone is neither"
+    );
+}
+
+#[test]
+fn a_day_session_across_a_clock_change_groups_as_the_interpreter_does() {
+    // Five-minute bars of the regular session on Friday 8 March (EST) and
+    // Monday 11 March 2024 (EDT): the session opens at 09:30 on the exchange's
+    // clock on both days, an hour apart in UTC.
+    let opens: Vec<i64> = [1_709_908_200_000_i64, 1_710_163_800_000]
+        .into_iter()
+        .flat_map(|open| {
+            (0..390)
+                .step_by(5)
+                .map(move |minute| open + minute * MINUTE)
+        })
+        .collect();
+    let mut bars = walk(opens.len(), 0, 1);
+    for (bar, open) in bars.iter_mut().zip(opens) {
+        bar.time = open;
+    }
+    let wasm = build_as(DAY_SESSION, StandaloneWasmModuleType::Strategy).expect("strategy");
+    let signals =
+        assert_matches_interpreter_on(DAY_SESSION, &wasm, &bars, "5", "America/New_York", STOCK);
+    assert!(signals > 0, "no signal");
+    // The same bars on the fixed offset of the first day put Monday's open
+    // at 08:30, outside the session: refused on both routes.
+    let interpreter = interpreter_error(DAY_SESSION, &bars, "5", "UTC-5", STOCK);
+    assert!(interpreter.contains("outside session"), "{interpreter}");
 }
 
 #[test]
@@ -1776,9 +2104,23 @@ fn a_request_no_longer_than_the_charts_runs_on_any_session_and_zone() {
         ("UTC-5", "0930-1600"),
         ("America/New_York", "0930-1600"),
         ("America/New_York", "24x7"),
+        // Half an hour off the hour grid, with clock changes: grouped at the
+        // first bar's offset, as in the interpreter.
+        ("Australia/Adelaide", "24x7"),
         ("UTC", "1700-1600"),
     ] {
         traded += assert_matches_interpreter_on(source, &wasm, &hourly, "60", timezone, session);
     }
     assert!(traded > 10, "the fixture must trade: {traded}");
+    // Two bars an hour on an hourly chart share an hour's bucket, on the
+    // exchange's grid at the first bar's offset, half an hour off UTC's.
+    let half_hourly = walk(120, JAN_2024 + 14 * HOUR, HOUR / 2);
+    assert_matches_interpreter_on(
+        source,
+        &wasm,
+        &half_hourly,
+        "60",
+        "Australia/Adelaide",
+        "24x7",
+    );
 }

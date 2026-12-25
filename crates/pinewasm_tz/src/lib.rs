@@ -130,9 +130,9 @@ pub fn resolve(name: &str) -> Option<TimeZone<'static>> {
     })
 }
 
-/// The canonical IANA name and the `TZif` bytes the embedded database holds
-/// for `name`, matched as [`resolve`] matches it. The compiler copies these
-/// bytes into an artifact that needs the zone.
+/// `name` as the embedded database spells it, matched as [`resolve`] matches
+/// it, and its `TZif` bytes. An alias keeps its own name and shares the bytes.
+/// The compiler copies them into an artifact that needs the zone.
 #[cfg(feature = "bundled")]
 pub fn bundled_tzif(name: &str) -> Option<(&'static str, &'static [u8])> {
     jiff_tzdb::get(name.trim())
@@ -637,12 +637,215 @@ pub enum SessionShape {
     /// Trading around the clock, each day from local midnight to midnight
     /// (`24x7`, `0000-0000`).
     Continuous,
-    /// Every period opens and closes within one local day (`0930-1600`,
-    /// `0900-1130,1230-1500`).
-    WithinDay,
+    /// One period that opens and closes within one local day (`0930-1600`).
+    SinglePeriod(DaySession),
+    /// Several periods, each within one local day (`0900-1130,1230-1500`).
+    SeveralPeriods,
     /// A period crosses local midnight, or a 24-hour day starts at another
     /// time (`1700-1600`, `1700-1700`).
     Overnight,
+}
+
+impl SessionShape {
+    /// Whether every period opens and closes within one local day, so that
+    /// each bar belongs to the trading day of its own local date.
+    pub fn within_one_day(self) -> bool {
+        matches!(
+            self,
+            SessionShape::SinglePeriod(_) | SessionShape::SeveralPeriods
+        )
+    }
+}
+
+/// The one trading period of a day session, on the exchange's clock, and the
+/// weekdays it trades.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaySession {
+    /// Minutes after local midnight. The period holds `open_minute` and ends
+    /// before `close_minute`, which is later.
+    open_minute: u16,
+    close_minute: u16,
+    /// Bit 0 is Sunday, bit 6 Saturday.
+    days: u8,
+}
+
+/// An intraday bucket, in epoch milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionBucket {
+    /// Where the bucket starts on the clock, whether or not a bar opens there.
+    pub open_ms: i64,
+    /// Where it ends: one width later, or at the session's close if that comes
+    /// first.
+    pub close_ms: i64,
+}
+
+/// Why a bar is in no intraday bucket of a day session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionMiss {
+    /// The bar opens outside the session's hours or on a day it does not trade.
+    Outside,
+    /// The exchange's clock changes between that day's open and close, and
+    /// where a bucket starts across a repeated or skipped hour is not settled.
+    ClockChange,
+}
+
+impl DaySession {
+    /// The bucket of `width_ms` that holds a bar opening at `time_ms`. Buckets
+    /// start at the session's open, so `0930-1600` has 60-minute buckets at
+    /// 09:30, 10:30, ... and a last one of 30 minutes at 15:30. A width of the
+    /// whole session or more gives one bucket for the day. The zone's offset
+    /// is read on the bar's own date: a clock change on another day, or
+    /// outside the session's hours, does not matter.
+    pub fn bucket(
+        &self,
+        zone: &TimeZone<'_>,
+        time_ms: i64,
+        width_ms: i64,
+    ) -> Result<SessionBucket, SessionMiss> {
+        let offset_at = |instant_ms: i64| zone.offset_at(instant_ms.div_euclid(1000));
+        let offset = offset_at(time_ms);
+        let since_open = self
+            .since_open(offset, time_ms)
+            .ok_or(SessionMiss::Outside)?;
+        let opened = time_ms.saturating_sub(since_open);
+        let closes = opened.saturating_add(self.length_ms());
+        if offset_at(opened) != offset || offset_at(closes.saturating_sub(1)) != offset {
+            return Err(SessionMiss::ClockChange);
+        }
+        let width = width_ms.max(1);
+        let open_ms = time_ms.saturating_sub(since_open % width);
+        Ok(SessionBucket {
+            open_ms,
+            close_ms: open_ms.saturating_add(width).min(closes),
+        })
+    }
+
+    /// Whether a bar opening at `time_ms` opens in the session: on a weekday
+    /// it trades, at its open or later, and before its close.
+    pub fn holds(&self, zone: &TimeZone<'_>, time_ms: i64) -> bool {
+        let offset = zone.offset_at(time_ms.div_euclid(1000));
+        self.since_open(offset, time_ms).is_some()
+    }
+
+    /// How long after the session's open a bar at `time_ms` opens, on a clock
+    /// `offset` seconds east of UTC, or `None` for a bar outside the session.
+    fn since_open(self, offset: i32, time_ms: i64) -> Option<i64> {
+        const DAY_MS: i64 = DAY * 1000;
+        let local = time_ms.saturating_add(i64::from(offset) * 1000);
+        let since_open = local.rem_euclid(DAY_MS) - i64::from(self.open_minute) * 60_000;
+        let inside = (0..self.length_ms()).contains(&since_open);
+        (inside && self.trades_on(local.div_euclid(DAY_MS))).then_some(since_open)
+    }
+
+    /// From the session's open to its close, in milliseconds.
+    fn length_ms(self) -> i64 {
+        i64::from(self.close_minute - self.open_minute) * 60_000
+    }
+
+    /// How many buckets of `width_ms` one trading day has, the short last one
+    /// included.
+    pub fn buckets_per_day(&self, width_ms: i64) -> i64 {
+        self.length_ms().saturating_add(width_ms.max(1) - 1) / width_ms.max(1)
+    }
+
+    /// The local day `time_ms` falls on, in days since 1970-01-01, and which
+    /// of the day's buckets of `width_ms` holds it. Only for a bar that
+    /// [`Self::bucket`] accepts.
+    pub fn position(&self, zone: &TimeZone<'_>, time_ms: i64, width_ms: i64) -> (i64, i64) {
+        let offset = i64::from(zone.offset_at(time_ms.div_euclid(1000)));
+        let local = time_ms.saturating_add(offset * 1000);
+        let since_open = local.rem_euclid(DAY * 1000) - i64::from(self.open_minute) * 60_000;
+        (local.div_euclid(DAY * 1000), since_open / width_ms.max(1))
+    }
+
+    /// Whether the session trades on the weekday of `day`, in days since
+    /// 1970-01-01. The specification does not name holidays.
+    pub fn trades_on(&self, day: i64) -> bool {
+        self.days >> weekday_of(day) & 1 == 1
+    }
+
+    /// The day `steps` trading days after `day` (before it, when negative),
+    /// by [`Self::trades_on`].
+    pub fn trading_day_after(&self, day: i64, steps: i64) -> i64 {
+        // Any seven days in a row hold every weekday once. The last step is
+        // always walked, so that it ends on a day that trades from any `day`.
+        let weekdays = i64::from(self.days.count_ones()).max(1);
+        let weeks = (steps - steps.signum()) / weekdays;
+        let mut day = day.saturating_add(weeks.saturating_mul(7));
+        let mut left = steps - weeks * weekdays;
+        while left != 0 {
+            day = day.saturating_add(left.signum());
+            if self.trades_on(day) {
+                left -= left.signum();
+            }
+        }
+        day
+    }
+
+    /// How many trading days follow `from`, up to and including the later day
+    /// `to`.
+    pub fn trading_days_between(&self, from: i64, to: i64) -> i64 {
+        let days = to.saturating_sub(from);
+        let rest = (0..days % 7)
+            .filter(|back| self.trades_on(to - back))
+            .count() as i64;
+        (days / 7).saturating_mul(i64::from(self.days.count_ones())) + rest
+    }
+
+    /// Whether the clock reads the session's open twice on the local day
+    /// `day`, because it goes back over it.
+    pub fn opens_twice(&self, zone: &TimeZone<'_>, day: i64) -> bool {
+        read_twice(zone, self.open_on(zone, day))
+    }
+
+    /// Whether the clock goes back over the end of the session on the local day
+    /// `day`, so that it reads the session's last moment twice. A bar that opens
+    /// then is still within the session's hours.
+    pub fn closes_twice(&self, zone: &TimeZone<'_>, day: i64) -> bool {
+        read_twice(
+            zone,
+            self.open_on(zone, day).saturating_add(self.length_ms() - 1),
+        )
+    }
+
+    /// The instant the clock reads the session's open on the local day `day`:
+    /// the earlier one, when it reads it twice.
+    fn open_on(self, zone: &TimeZone<'_>, day: i64) -> i64 {
+        let local = day
+            .saturating_mul(DAY)
+            .saturating_add(i64::from(self.open_minute) * 60);
+        zone.utc_from_local(local).saturating_mul(1000)
+    }
+
+    /// The bucket number `index` of `width_ms` on the local day `day`, which
+    /// must be one the session trades. A day on which the session
+    /// [opens twice](Self::opens_twice) has no settled buckets.
+    pub fn bucket_on(
+        &self,
+        zone: &TimeZone<'_>,
+        day: i64,
+        index: i64,
+        width_ms: i64,
+    ) -> Result<SessionBucket, SessionMiss> {
+        if self.opens_twice(zone, day) {
+            return Err(SessionMiss::ClockChange);
+        }
+        let opened = self.open_on(zone, day);
+        self.bucket(
+            zone,
+            opened.saturating_add(index.saturating_mul(width_ms)),
+            width_ms,
+        )
+    }
+}
+
+/// Whether the clock reads the time of `instant_ms` once more within half a
+/// day, because it goes back over it.
+fn read_twice(zone: &TimeZone<'_>, instant_ms: i64) -> bool {
+    let offset_at = |instant_ms: i64| i64::from(zone.offset_at(instant_ms.div_euclid(1000)));
+    let later = offset_at(instant_ms.saturating_add(DAY * 500));
+    let back = offset_at(instant_ms) - later;
+    back > 0 && offset_at(instant_ms.saturating_add(back * 1000)) == later
 }
 
 /// The shape of a session specification, or `None` when it is
@@ -665,19 +868,25 @@ pub fn session_shape(hours: &str) -> Option<SessionShape> {
     if !days.bytes().all(|b| (b'1'..=b'7').contains(&b)) {
         return None;
     }
+    let days = days.bytes().fold(0, |days, b| days | 1 << (b - b'1'));
     let (mut continuous, mut within_day) = (true, true);
-    for period in periods.split(',') {
+    let mut single = None;
+    for (index, period) in periods.split(',').enumerate() {
         let (start, end) = period.split_once('-')?;
         let (start, end) = (session_minute(start)?, session_minute(end)?);
         continuous &= start == 0 && end == 0;
         within_day &= start < end;
+        single = (index == 0).then_some(DaySession {
+            open_minute: start,
+            close_minute: end,
+            days,
+        });
     }
-    Some(if continuous {
-        SessionShape::Continuous
-    } else if within_day {
-        SessionShape::WithinDay
-    } else {
-        SessionShape::Overnight
+    Some(match single {
+        _ if continuous => SessionShape::Continuous,
+        _ if !within_day => SessionShape::Overnight,
+        Some(session) => SessionShape::SinglePeriod(session),
+        None => SessionShape::SeveralPeriods,
     })
 }
 

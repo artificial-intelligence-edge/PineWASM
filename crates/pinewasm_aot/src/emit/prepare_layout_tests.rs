@@ -250,10 +250,15 @@ fn lane_offsets(count: u64, width: i32) -> Vec<i32> {
 /// The lane floor `emit_module` lays out: zero without a linked runtime;
 /// with one, the runtime's reserved block and then, each aligned to eight
 /// bytes, the standalone key table (`keytab_len`, for a standalone
-/// WebAssembly module), the ta declaration table and the broker
-/// configuration. It is computed from the layout, never read back from the
-/// decoded module.
-fn expected_lane_floor(program: &CsilProgram, layout: &Layout, keytab_len: Option<usize>) -> u32 {
+/// WebAssembly module), the ta declaration table, the broker configuration
+/// and the zone table (`zones_len`, for a module that groups bars). It is
+/// computed from the layout, never read back from the decoded module.
+fn expected_lane_floor(
+    program: &CsilProgram,
+    layout: &Layout,
+    keytab_len: Option<usize>,
+    zones_len: usize,
+) -> u32 {
     let Some(rt) = linked_runtime(layout, keytab_len.is_some()) else {
         return 0;
     };
@@ -268,7 +273,11 @@ fn expected_lane_floor(program: &CsilProgram, layout: &Layout, keytab_len: Optio
     } else {
         0
     };
-    rt.reserved_hi() + align8(keytab_len.unwrap_or(0)) + align8(ta_decls) + align8(broker)
+    rt.reserved_hi()
+        + align8(keytab_len.unwrap_or(0))
+        + align8(ta_decls)
+        + align8(broker)
+        + align8(zones_len)
 }
 
 /// Whether `bars` bars fit the declared memory: the exact layout's heap end
@@ -370,7 +379,7 @@ fn expected_and_emitted(program: &CsilProgram) -> Option<(Decoded, Vec<u8>, Layo
     .unwrap_or_else(|error| panic!("a native plan emits: {error}"));
     let layout = &plan.layout;
     let slots = SlotLayout::plan(compiled, layout, SlotLanes::All).expect("slot plan");
-    let lane_floor = expected_lane_floor(compiled, layout, None);
+    let lane_floor = expected_lane_floor(compiled, layout, None, 0);
     let (expected, _, _) = expected_decoded(compiled, layout, &slots, lane_floor, None);
     Some((expected, wasm, plan.layout))
 }
@@ -395,7 +404,12 @@ fn standalone_expected_and_emitted(
         let layout = &preflight.layout;
         let keytab = crate::schema::standalone_wasm_key_table(compiled, &preflight.projection)?;
         let slots = SlotLayout::plan(compiled, layout, SlotLanes::Standalone)?;
-        let lane_floor = expected_lane_floor(compiled, layout, Some(keytab.len()));
+        let zones_len = if preflight.projection.groups_bars() {
+            crate::zones::zone_table().len()
+        } else {
+            0
+        };
+        let lane_floor = expected_lane_floor(compiled, layout, Some(keytab.len()), zones_len);
         let (expected, footprint, relocation) = expected_decoded(
             compiled,
             layout,

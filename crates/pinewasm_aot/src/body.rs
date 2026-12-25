@@ -2393,6 +2393,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 status::SECURITY_SESSION_UNSETTLED,
                 status::SECURITY_TIMEZONE_UNSUPPORTED,
                 status::SECURITY_CALENDAR_CHART,
+                status::SECURITY_BAR_OUTSIDE_SESSION,
+                status::SECURITY_CLOCK_CHANGE,
             ] {
                 self.f
                     .instruction(&I::LocalGet(l.ti3))

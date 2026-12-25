@@ -1908,7 +1908,9 @@ bucket's open time, or that bucket's close for `time_close`. So over a daily fee
 that repeats each weekly bucket's open across its seven days. The `timeframe`,
 `session`, and `timezone` arguments are runtime strings; invalid runtime strings
 return `na`. `bars_back` offsets the chart bar before rebucketing and
-`timeframe_bars_back` offsets the selected higher-timeframe bucket. Session
+`timeframe_bars_back` offsets the selected higher-timeframe bucket
+([Exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)
+says how each counts across days and past the last bar). Session
 strings are evaluated in the requested timezone (fixed offset or IANA; an
 unknown name stops the run) and `time_close`
 clips to the active session boundary when needed (see `docs/runtime.md`). The
@@ -1946,7 +1948,8 @@ builtin-series reads (no new opcode), all **per-run constants** except the
   namespace. `timeframe.change(tf)` (`series bool`) is `true` on the first
   chart bar of each `tf` bucket: exactly when `time(tf)` opens a new one, so
   calendar months, quarters and years start on the first trading day, weeks
-  start on Monday, and fixed widths follow the exchange clock, as
+  start on Monday, and fixed widths follow the exchange clock (from the open of
+  a day session such as `0930-1600`, for a width under a day), as
   `request.security` resamples. A day opens at the exchange's midnight, not
   at a session open the evening before. On
   a timeframe no longer than the chart's, every bar is a change, so a host
@@ -3170,9 +3173,9 @@ The current high-level boundaries are:
   resampling, calendar, metadata-default, and no-intrabar-feed boundaries
   recorded in the matrix. Standalone WebAssembly serves same-symbol requests
   over fixed widths and over calendar weeks and months (`W`, `2W`, `M`, `3M`)
-  on a fixed-offset exchange clock, and answers `timeframe.period ==` or `!=`
-  a string known at build; [`aot.md`](aot.md) lists the cases it still
-  refuses.
+  on a fixed-offset exchange clock or an exchange time zone the module
+  carries, and answers `timeframe.period ==` or `!=` a string known at build;
+  [`aot.md`](aot.md) lists the cases it still refuses.
 - **Builtins and overloads.** `math.*`, `str.*`, `color.*`, `input.*`, and the
   implemented `ta.*` catalog include many overloads beyond the examples in this
   file. Treat omission here as omission from the narrative, never proof that a

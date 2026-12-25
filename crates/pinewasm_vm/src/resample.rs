@@ -24,6 +24,8 @@
 //! instant read in the exchange timezone. This preserves the semantic
 //! distinction between `1W`/`1M` and fixed-width `7D`/`30D`.
 
+use pinewasm_tz::{DaySession, SessionBucket, SessionMiss, SessionShape};
+
 use crate::{
     session::{civil_from_epoch_ms, days_from_civil, timeframe_parts},
     timeframe_in_seconds, MarketData,
@@ -653,9 +655,13 @@ pub(crate) fn resample_fixed_kernel<T: TimeAxis, B, S: BarSource<B>>(
 /// `htf_seconds`.
 ///
 /// Buckets follow the clock in the exchange timezone (`fixed_bucket_id`),
-/// not the feed's first bar. `htf_seconds` must be positive; a feed with zero
-/// bars yields an empty result.
+/// not the feed's first bar; intraday buckets of a day session start at the
+/// session's open (`session_bucket_open`). `htf_seconds` must be positive; a
+/// feed with zero bars yields an empty result.
 pub fn resample(data: &MarketData, htf_seconds: i64) -> Resampled {
+    if let Some(session) = intraday_session(data, htf_seconds) {
+        return resample_day_session(data, session, fixed_step_ms(htf_seconds));
+    }
     // A bucket no longer than the chart's period groups on its own grid, so
     // on an off-grid feed two chart bars can share one; a chart-relative
     // request reads the chart's own bars instead of these buckets. Read
@@ -673,6 +679,98 @@ pub fn resample(data: &MarketData, htf_seconds: i64) -> Resampled {
         resample_fixed_kernel(&LocalAxis(data), &OhlcvSource(data), htf_seconds, 0)
     };
     Resampled { bars, bucket_of }
+}
+
+/// The session whose opens start the buckets of `seconds`: a day session, for
+/// a width under a day and longer than the chart's.
+fn intraday_session(data: &MarketData, seconds: i64) -> Option<DaySession> {
+    let intraday = seconds < 86_400 && seconds > timeframe_in_seconds(&data.timeframe);
+    intraday.then(|| data.day_session()).flatten()
+}
+
+/// Where the bucket of `session` that holds chart bar `bar` opens on the
+/// clock, whether or not a bar opens there. This also identifies the bucket:
+/// no two days share it. A bar that no bucket holds stands alone, under its own
+/// open; a script never sees that, because [`MarketData::bucket_refusal`]
+/// stops it first.
+fn session_bucket_open(data: &MarketData, session: DaySession, width_ms: i64, bar: usize) -> i64 {
+    let time = data.time_at(bar);
+    session
+        .bucket(&data.exchange_zone(), time, width_ms)
+        .map_or(time, |bucket| bucket.open_ms)
+}
+
+/// Where the session's bar number `steps`, counted from 1, after the feed's
+/// last bar opens. The last bar opens at `last`, and bars are `step_ms` long.
+/// They go on from the last one to that day's close, and then from the open of
+/// each following trading day. After a last bar outside the session they start
+/// at the next open. No bar tells which of the days to come are holidays, so
+/// every weekday of the session counts. `None` when that cannot be counted: the
+/// clock changes inside a session that is open or still to come, up to this
+/// bar's, or goes back over the close of one before this bar's.
+pub(crate) fn session_bar_after(
+    zone: &pinewasm_tz::TimeZone<'_>,
+    session: DaySession,
+    step_ms: i64,
+    last: i64,
+    steps: i64,
+) -> Option<i64> {
+    let (mut day, since_open) = session.position(zone, last, 1);
+    // The bar's number on `day`, once that is a day with bars to come.
+    let mut index = steps - 1;
+    if session.holds(zone, last) {
+        let today = session.bucket_on(zone, day, 0, DAY_MS).ok()?;
+        let rest = (today.close_ms - 1).saturating_sub(last) / step_ms;
+        if steps <= rest {
+            return Some(last.saturating_add(steps.saturating_mul(step_ms)));
+        }
+        if session.closes_twice(zone, day) {
+            return None;
+        }
+        index -= rest;
+        day = session.trading_day_after(day, 1);
+    } else if since_open >= 0 || !session.trades_on(day) {
+        day = session.trading_day_after(day, 1);
+    }
+    let per_day = session.buckets_per_day(step_ms);
+    for _ in 0..index / per_day {
+        session.bucket_on(zone, day, 0, DAY_MS).ok()?;
+        if session.closes_twice(zone, day) {
+            return None;
+        }
+        day = session.trading_day_after(day, 1);
+    }
+    let bar = session.bucket_on(zone, day, index % per_day, step_ms);
+    bar.ok().map(|bar| bar.open_ms)
+}
+
+/// The bucket of `width_ms` that comes `steps` after the one that opens at
+/// `open` (before it, when negative), or `None` when that is on another day.
+pub(crate) fn session_bucket_that_day(
+    zone: &pinewasm_tz::TimeZone<'_>,
+    session: DaySession,
+    width_ms: i64,
+    open: i64,
+    steps: i64,
+) -> Option<Result<SessionBucket, SessionMiss>> {
+    let (day, index) = session.position(zone, open, width_ms);
+    let index = index.saturating_add(steps);
+    (0..session.buckets_per_day(width_ms))
+        .contains(&index)
+        .then(|| session.bucket_on(zone, day, index, width_ms))
+}
+
+/// Aggregate into the intraday buckets of a day session. A bucket's time is
+/// where it opens on the clock, also when its first bars are missing.
+fn resample_day_session(data: &MarketData, session: DaySession, width_ms: i64) -> Resampled {
+    let opens: Vec<i64> = (0..data.bars())
+        .map(|bar| session_bucket_open(data, session, width_ms, bar))
+        .collect();
+    let mut resampled = resample_by_bucket(data, |bar| opens[bar]);
+    for (&bucket, &open) in resampled.bucket_of.iter().zip(&opens) {
+        resampled.bars[bucket].time = open;
+    }
+    resampled
 }
 
 /// Aggregate into calendar-aligned month buckets.
@@ -811,6 +909,10 @@ impl MarketData {
     ///   local midnight;
     /// - a single day, a week or a month also groups a session that opens
     ///   and closes within one local day by that day's date;
+    /// - intraday buckets of a session with one period within one local day
+    ///   start at that day's open ([`pinewasm_tz::DaySession::bucket`]), as
+    ///   long as every bar opens inside the session and the clock does not
+    ///   change between a day's open and close;
     /// - a host-supplied `tradingDay` settles days, weeks and months for any
     ///   session;
     /// - a requested feed the host supplies (`requestBars`,
@@ -819,26 +921,27 @@ impl MarketData {
     /// - a timeframe no longer than the chart's is never refused. (A
     ///   chart-relative request reads the chart's own bars and skips this.)
     ///
-    /// Sub-day buckets are also refused when the exchange's clock changes
-    /// during the bars: a repeated or skipped hour has no defined bucket
-    /// rule yet. Anything else is refused rather than guessed.
+    /// Buckets that walk from local midnight are also refused when the
+    /// exchange's clock changes during the bars: a repeated or skipped hour
+    /// has no defined bucket rule yet. Anything else is refused rather than
+    /// guessed.
     pub(crate) fn bucket_refusal(
         &self,
         seconds: i64,
         calendar: CalendarAlignment,
         host_feeds: bool,
     ) -> Option<String> {
-        self.bucket_refusal_with(seconds, calendar, host_feeds, || self.clock_changes())
+        self.bucket_refusal_with(seconds, calendar, host_feeds, &mut FeedScan::default())
     }
 
-    /// [`Self::bucket_refusal`], reading the clock-change check from
-    /// `clock_changes` so an incremental caller can scan only new bars.
+    /// [`Self::bucket_refusal`], remembering in `scan` which bars the checks
+    /// have read, so an incremental caller scans only new bars.
     fn bucket_refusal_with(
         &self,
         seconds: i64,
         calendar: CalendarAlignment,
         host_feeds: bool,
-        clock_changes: impl FnOnce() -> bool,
+        scan: &mut FeedScan,
     ) -> Option<String> {
         let host_feed = |tf: &String| host_timeframe_key(tf) == Some((seconds, calendar));
         if host_feeds
@@ -861,7 +964,25 @@ impl MarketData {
         if own_or_lower {
             return None;
         }
-        if calendar == CalendarAlignment::Fixed && seconds < 86_400 && clock_changes() {
+        let intraday = calendar == CalendarAlignment::Fixed && seconds < 86_400;
+        if let (true, Some(session)) = (intraday, self.day_session()) {
+            let (bar, miss) = self.session_miss(session, scan)?;
+            let timeframe = crate::session::timeframe_from_seconds(seconds);
+            let hours = &self.syminfo.session_hours;
+            let or_own_bars = if host_feeds {
+                ", or supply the requested timeframe's own bars"
+            } else {
+                ""
+            };
+            return Some(match miss {
+                SessionMiss::Outside => format!(
+                    "PineWASM does not group these bars into {timeframe} buckets: bar {bar} (opening at {}) is outside session `{hours}`, so no bucket holds it. Declare the hours these bars trade in syminfo.session_hours{or_own_bars}",
+                    self.time_at(bar)
+                ),
+                SessionMiss::ClockChange => self.session_clock_refusal(&timeframe),
+            });
+        }
+        if intraday && self.clock_changes(scan) {
             return Some(format!(
                 "PineWASM does not group these bars into {} buckets: the exchange's clock (`{}`) changes during them, and where a bucket starts across a repeated or skipped hour is not settled yet",
                 crate::session::timeframe_from_seconds(seconds),
@@ -871,14 +992,14 @@ impl MarketData {
         let shape = crate::session::session_shape(&self.syminfo.session_hours)?;
         let utc = matches!(self.exchange_zone(), pinewasm_tz::TimeZone::Fixed(0));
         let lane = !self.trading_day.is_empty();
-        use pinewasm_tz::SessionShape as S;
+        use SessionShape as S;
         let continuous = matches!(shape, S::Continuous) || (shape == S::Absent && utc);
         let grouped = match calendar {
             CalendarAlignment::Months(_) | CalendarAlignment::Weeks(_) => {
-                continuous || lane || shape == S::WithinDay
+                continuous || lane || shape.within_one_day()
             }
             CalendarAlignment::Fixed if seconds == 86_400 => {
-                continuous || lane || shape == S::WithinDay
+                continuous || lane || shape.within_one_day()
             }
             CalendarAlignment::Fixed => continuous,
         };
@@ -895,6 +1016,11 @@ impl MarketData {
                 "the feed declares no session (syminfo.session_hours) for exchange timezone `{}`",
                 self.syminfo.timezone
             )
+        } else if intraday && shape == S::SeveralPeriods {
+            format!(
+                "session `{}` has several periods, and how a {timeframe} bucket runs across the break is not settled yet",
+                self.syminfo.session_hours
+            )
         } else {
             format!(
                 "where session `{}` starts each {timeframe} bucket is not settled yet",
@@ -906,20 +1032,85 @@ impl MarketData {
         ))
     }
 
-    /// Whether the exchange timezone's offset differs between any two bars.
-    fn clock_changes(&self) -> bool {
-        let zone = self.exchange_zone();
-        if matches!(zone, pinewasm_tz::TimeZone::Fixed(_)) || self.bars() == 0 {
-            return false;
+    /// The exchange's session, when it is one period within one local day:
+    /// its intraday buckets start at the session's open.
+    pub(crate) fn day_session(&self) -> Option<DaySession> {
+        match crate::session::session_shape(&self.syminfo.session_hours)? {
+            SessionShape::SinglePeriod(session) => Some(session),
+            _ => None,
         }
-        let first = crate::session::offset_at_ms(&zone, self.time_at(0));
-        (1..self.bars()).any(|i| crate::session::offset_at_ms(&zone, self.time_at(i)) != first)
+    }
+
+    /// Why a day whose clock changes between the session's open and close has
+    /// no `timeframe` buckets.
+    pub(crate) fn session_clock_refusal(&self, timeframe: &str) -> String {
+        format!(
+            "PineWASM does not group these bars into {timeframe} buckets: the exchange's clock (`{}`) changes inside session `{}`, and where a bucket starts across a repeated or skipped hour is not settled yet",
+            self.syminfo.timezone, self.syminfo.session_hours
+        )
+    }
+
+    /// Whether the feed is a chart that fills `session` with bars of `step_ms`:
+    /// every bar opens inside the session, and the last one where one of the
+    /// session's bars of that length does. Reads only the bars `scan` has not yet
+    /// covered. Valid while bars are only appended.
+    pub(crate) fn fills_session(
+        &self,
+        session: DaySession,
+        step_ms: i64,
+        scan: &mut SessionScan,
+    ) -> bool {
+        let zone = self.exchange_zone();
+        scan.strayed = scan.strayed
+            || (scan.checked..self.bars()).any(|bar| !session.holds(&zone, self.time_at(bar)));
+        scan.checked = self.bars();
+        let opens_a_bar = |last: usize| {
+            let time = self.time_at(last);
+            let bar = session.bucket(&zone, time, step_ms);
+            bar.is_ok_and(|bar| bar.open_ms == time)
+        };
+        !scan.strayed && self.bars().checked_sub(1).is_some_and(opens_a_bar)
+    }
+
+    /// The first bar that no intraday bucket of `session` holds, scanning only
+    /// the bars `scan` has not yet covered. Valid while bars are only
+    /// appended. Whether a bar has a bucket does not depend on the width.
+    fn session_miss(
+        &self,
+        session: DaySession,
+        scan: &mut FeedScan,
+    ) -> Option<(usize, SessionMiss)> {
+        if scan.session_miss.is_none() {
+            let zone = self.exchange_zone();
+            for bar in scan.session_checked..self.bars() {
+                let miss = match session.bucket(&zone, self.time_at(bar), DAY_MS) {
+                    Err(miss) => miss,
+                    // The session opened twice on this day: the clock went
+                    // back and repeated all of it.
+                    Ok(day)
+                        if scan.session_open.is_some_and(|open| {
+                            day.open_ms != open && day.open_ms.saturating_sub(open) < DAY_MS / 2
+                        }) =>
+                    {
+                        SessionMiss::ClockChange
+                    }
+                    Ok(day) => {
+                        scan.session_open = Some(day.open_ms);
+                        continue;
+                    }
+                };
+                scan.session_miss = Some((bar, miss));
+                break;
+            }
+            scan.session_checked = self.bars();
+        }
+        scan.session_miss
     }
 
     /// Whether the offset differs from bar 0's anywhere in the feed, scanning
     /// only the bars `scan` has not yet covered. Valid while bars are only
     /// appended.
-    fn clock_changes_incremental(&self, scan: &mut ClockScan) -> bool {
+    fn clock_changes(&self, scan: &mut FeedScan) -> bool {
         let zone = self.exchange_zone();
         if matches!(zone, pinewasm_tz::TimeZone::Fixed(_)) || self.bars() == 0 {
             return false;
@@ -937,12 +1128,12 @@ impl MarketData {
         scan.changed
     }
 
-    /// [`Self::timeframe_bucket_refusal`] that remembers its clock-change
-    /// scan in `scan`, so each call inspects only the bars appended since.
+    /// [`Self::timeframe_bucket_refusal`] that remembers its scan of the feed
+    /// in `scan`, so each call inspects only the bars appended since.
     pub(crate) fn timeframe_bucket_refusal_incremental(
         &self,
         timeframe: &str,
-        scan: &mut ClockScan,
+        scan: &mut FeedScan,
     ) -> Option<String> {
         let (multiplier, unit) = timeframe_parts(timeframe);
         let count = u32::try_from(multiplier).unwrap_or(u32::MAX);
@@ -951,9 +1142,7 @@ impl MarketData {
             Some('W') => CalendarAlignment::Weeks(count),
             _ => CalendarAlignment::Fixed,
         };
-        self.bucket_refusal_with(timeframe_in_seconds(timeframe), calendar, false, || {
-            self.clock_changes_incremental(scan)
-        })
+        self.bucket_refusal_with(timeframe_in_seconds(timeframe), calendar, false, scan)
     }
 
     /// [`Self::bucket_refusal`] for a timeframe string.
@@ -1000,6 +1189,9 @@ pub fn resample_timeframe(data: &MarketData, timeframe: &str) -> Resampled {
 enum TimeframeBuckets {
     /// Fixed-width buckets on the exchange clock ([`resample`]).
     Fixed { step_ms: i64 },
+    /// Intraday buckets that start at a day session's open
+    /// ([`resample_day_session`]).
+    Session { session: DaySession, width_ms: i64 },
     /// Calendar months ([`resample_calendar_months`]).
     Months { months: i64 },
     /// Calendar weeks ([`resample_calendar_weeks`]).
@@ -1007,16 +1199,24 @@ enum TimeframeBuckets {
 }
 
 impl TimeframeBuckets {
-    /// The grouping [`resample_timeframe`] selects for `timeframe`.
-    fn new(timeframe: &str) -> Self {
+    /// The grouping [`resample_timeframe`] selects for `timeframe` on `data`.
+    fn new(data: &MarketData, timeframe: &str) -> Self {
         let (multiplier, unit) = timeframe_parts(timeframe);
         let count = i64::from(u32::try_from(multiplier).unwrap_or(u32::MAX).max(1));
         match unit {
             Some('M') => Self::Months { months: count },
             Some('W') => Self::Weeks { weeks: count },
-            _ => Self::Fixed {
-                step_ms: fixed_step_ms(timeframe_in_seconds(timeframe)),
-            },
+            _ => {
+                let seconds = timeframe_in_seconds(timeframe);
+                let step_ms = fixed_step_ms(seconds);
+                match intraday_session(data, seconds) {
+                    Some(session) => Self::Session {
+                        session,
+                        width_ms: step_ms,
+                    },
+                    None => Self::Fixed { step_ms },
+                }
+            }
         }
     }
 
@@ -1030,6 +1230,7 @@ impl TimeframeBuckets {
             Self::Fixed { step_ms } => {
                 fixed_bucket_id(data.local_time_at(i), data.local_time_at(0), step_ms, 0)
             }
+            Self::Session { session, width_ms } => session_bucket_open(data, session, width_ms, i),
             Self::Months { months } => calendar_month_bucket_id(data, i, months),
             Self::Weeks { weeks } => calendar_week_bucket_id(data, i, weeks),
         }
@@ -1037,7 +1238,9 @@ impl TimeframeBuckets {
 }
 
 /// The open time of each chart bar's [`resample_timeframe`] bucket: the open
-/// of the first bar grouped into it. This is what `time(timeframe)` reads.
+/// of the first bar grouped into it, or, for the intraday buckets of a day
+/// session, where the bucket opens on the clock. This is what
+/// `time(timeframe)` reads.
 ///
 /// Bars are grouped one at a time, so a feed that grows by realtime appends
 /// extends the opens instead of regrouping every bar: appending never moves
@@ -1051,41 +1254,57 @@ impl TimeframeBuckets {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BucketOpens {
     buckets: TimeframeBuckets,
-    /// How far the clock-change refusal has already scanned the feed.
-    clock_scan: ClockScan,
+    /// How far the refusal's checks have already scanned the feed.
+    scan: FeedScan,
     /// Whether `opens` was grouped while the feed carried a trading-day lane.
     trading_day_lane: bool,
     /// `opens[i]` is the bucket open of chart bar `i`.
     opens: Vec<i64>,
+    /// The local days on which a day session's feed has bars, in order.
+    trading_days: Vec<i64>,
 }
 
-/// Progress of the exchange-clock-change scan over an append-only feed.
+/// Progress of [`MarketData::fills_session`] over an append-only feed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct SessionScan {
+    /// Bars already read, and whether one of them opens outside the session.
+    pub(crate) checked: usize,
+    strayed: bool,
+}
+
+/// Progress of the refusal's checks over an append-only feed.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct ClockScan {
+pub(crate) struct FeedScan {
     /// Bars already compared against bar 0's offset.
     pub(crate) checked: usize,
     first_offset: Option<i64>,
     changed: bool,
+    /// Bars already looked up in a day session's buckets, where the session
+    /// opened on the last one's day, and the first bar that has no bucket.
+    pub(crate) session_checked: usize,
+    session_open: Option<i64>,
+    session_miss: Option<(usize, SessionMiss)>,
 }
 
 impl BucketOpens {
-    /// The clock-change scan state, for [`MarketData::timeframe_bucket_refusal_incremental`].
-    pub(crate) fn clock_scan_mut(&mut self) -> &mut ClockScan {
-        &mut self.clock_scan
+    /// The scan state, for [`MarketData::timeframe_bucket_refusal_incremental`].
+    pub(crate) fn scan_mut(&mut self) -> &mut FeedScan {
+        &mut self.scan
     }
 
     #[cfg(test)]
-    pub(crate) fn clock_scan_ref(&self) -> &ClockScan {
-        &self.clock_scan
+    pub(crate) fn scan_ref(&self) -> &FeedScan {
+        &self.scan
     }
 
     /// Group every bar of `data` into `timeframe` buckets.
     pub(crate) fn new(data: &MarketData, timeframe: &str) -> Self {
         let mut opens = BucketOpens {
-            buckets: TimeframeBuckets::new(timeframe),
-            clock_scan: ClockScan::default(),
+            buckets: TimeframeBuckets::new(data, timeframe),
+            scan: FeedScan::default(),
             trading_day_lane: !data.trading_day.is_empty(),
             opens: Vec::with_capacity(data.bars()),
+            trading_days: Vec::new(),
         };
         opens.group_appended(data);
         opens
@@ -1118,8 +1337,11 @@ impl BucketOpens {
     /// read only bar opens.
     fn regroups(&self, data: &MarketData) -> bool {
         // Calendar buckets, and days, read the lane.
-        let calendar =
-            !matches!(self.buckets, TimeframeBuckets::Fixed { step_ms } if step_ms != DAY_MS);
+        let calendar = match self.buckets {
+            TimeframeBuckets::Fixed { step_ms } => step_ms == DAY_MS,
+            TimeframeBuckets::Session { .. } => false,
+            TimeframeBuckets::Months { .. } | TimeframeBuckets::Weeks { .. } => true,
+        };
         let lane = !data.trading_day.is_empty();
         calendar && lane != self.trading_day_lane
     }
@@ -1134,6 +1356,60 @@ impl BucketOpens {
         self.opens.get(chart_bar).copied()
     }
 
+    /// The bucket `steps` after the one that opens at `open` (before it, when
+    /// negative), for the intraday buckets of a day session; `None` for other
+    /// buckets. `open` is where a bar of the feed, or one after its last, is
+    /// grouped. Every bucket of a trading day counts, whether or not a bar
+    /// trades in it, and the next one after a day's last is the first of the
+    /// next trading day.
+    pub(crate) fn session_bucket_after(
+        &self,
+        data: &MarketData,
+        open: i64,
+        steps: i64,
+    ) -> Option<Result<SessionBucket, SessionMiss>> {
+        let TimeframeBuckets::Session { session, width_ms } = self.buckets else {
+            return None;
+        };
+        let zone = data.exchange_zone();
+        let per_day = session.buckets_per_day(width_ms);
+        let (day, index) = session.position(&zone, open, width_ms);
+        if session.opens_twice(&zone, day) {
+            return Some(Err(SessionMiss::ClockChange));
+        }
+        let target = index.saturating_add(steps);
+        let day = self.trading_day_after(session, day, target.div_euclid(per_day));
+        let bucket = session.bucket_on(&zone, day, target.rem_euclid(per_day), width_ms);
+        // The day trades and the bucket is one of its own, so only a clock that
+        // changes inside the session can put it anywhere else.
+        Some(bucket.map_err(|_| SessionMiss::ClockChange))
+    }
+
+    /// The trading day `steps` after `day`. Between the feed's first and last
+    /// bar a weekday without bars was a holiday. Before and after them nothing
+    /// tells, and every weekday of the session counts.
+    fn trading_day_after(&self, session: DaySession, day: i64, steps: i64) -> i64 {
+        let (Some(&first), Some(&last)) = (self.trading_days.first(), self.trading_days.last())
+        else {
+            return session.trading_day_after(day, steps);
+        };
+        // Places in `trading_days`, which go on past both of its ends.
+        let last_place = self.trading_days.len() as i64 - 1;
+        let place = if day > last {
+            last_place.saturating_add(session.trading_days_between(last, day))
+        } else {
+            self.trading_days.partition_point(|&traded| traded < day) as i64
+        };
+        let place = place.saturating_add(steps);
+        match usize::try_from(place) {
+            Err(_) => session.trading_day_after(first, place),
+            Ok(place) => match self.trading_days.get(place) {
+                Some(&traded) => traded,
+                None => session.trading_day_after(last, place as i64 - last_place),
+            },
+        }
+    }
+
     /// Group the bars of `data` after the ones already grouped. Like
     /// [`bucket_index`], a bar opens a new bucket exactly when its id differs
     /// from the previous bar's. This repeats that rule one bar at a time
@@ -1146,10 +1422,17 @@ impl BucketOpens {
             .map(|bar| self.buckets.bucket_id(data, bar));
         for bar in first..data.bars() {
             let id = self.buckets.bucket_id(data, bar);
-            let open = if previous == Some(id) {
-                self.opens[bar - 1]
-            } else {
-                data.time_at(bar)
+            let open = match self.buckets {
+                _ if previous == Some(id) => self.opens[bar - 1],
+                // The id of a session's bucket is its open.
+                TimeframeBuckets::Session { session, width_ms } => {
+                    let (day, _) = session.position(&data.exchange_zone(), id, width_ms);
+                    if self.trading_days.last() != Some(&day) {
+                        self.trading_days.push(day);
+                    }
+                    id
+                }
+                _ => data.time_at(bar),
             };
             self.opens.push(open);
             previous = Some(id);

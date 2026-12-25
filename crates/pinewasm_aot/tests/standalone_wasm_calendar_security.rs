@@ -372,7 +372,7 @@ const JAN_2024: i64 = 1_704_067_200_000;
 
 const UNSETTLED: &str =
     "Indicator failure: where this market's session starts each requested bucket is not settled in PineWASM yet";
-const TIMEZONE: &str = "Indicator failure: standalone WebAssembly groups bars only on a fixed-offset exchange clock, and this request's timezone is not one";
+const TIMEZONE: &str = "Indicator failure: standalone WebAssembly groups bars only on a fixed-offset exchange clock or a time zone the module carries, and this request's timezone is neither";
 const MONTHLY_CHART: &str = "Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks or months yet";
 const UNAVAILABLE: &str =
     "Indicator failure: this request.security timeframe is not available in standalone WebAssembly";
@@ -812,14 +812,32 @@ fn a_session_or_clock_the_interpreter_refuses_is_refused_by_the_module() {
                 "{tf} {exchange:?}"
             );
         }
-        // A zone whose clock changes: the interpreter follows it, but the
-        // module carries no zone rules, so it refuses.
+        // A zone whose clock changes during the bars (New York, November
+        // 2023): both follow it, dating each bar on the exchange's clock at
+        // its close.
+        for session in ["0930-1600", "24x7"] {
+            let new_york = Exchange {
+                timezone: "America/New_York",
+                session,
+            };
+            assert_matches(&source, &wasm, &bars, "60", new_york, &[]);
+        }
+        // Daily bars opening at midnight New York standard time: from 10 March
+        // each closes on the next date on the exchange's clock, so the bar of
+        // Sunday 10 March closes on Monday and starts a week.
+        let daily = walk(120, 1_706_763_600_000, DAY);
         let new_york = Exchange {
             timezone: "America/New_York",
-            session: "0930-1600",
+            session: "24x7",
         };
-        assert!(interpreter_runs(&source, &bars, "60", new_york));
-        assert_eq!(module_error(&wasm, &bars, "60", new_york, ""), TIMEZONE);
+        assert_matches(&source, &wasm, &daily, "1D", new_york, &[]);
+        // A zone of the database the module does not carry: refused.
+        let pitcairn = Exchange {
+            timezone: "Pacific/Pitcairn",
+            session: "24x7",
+        };
+        assert!(interpreter_runs(&source, &bars, "60", pitcairn));
+        assert_eq!(module_error(&wasm, &bars, "60", pitcairn, ""), TIMEZONE);
     }
 }
 
@@ -923,16 +941,19 @@ fn a_weekly_chart_groups_calendar_requests_as_the_interpreter_does() {
             );
         }
     }
-    // The chart's own calendar still needs a fixed-offset clock in the
-    // module, which dates every bar on it.
+    // The chart's own calendar on a zone whose clock changes: both date
+    // every bar on the exchange's clock at its close.
     let new_york = Exchange {
         timezone: "America/New_York",
         session: "",
     };
-    assert!(interpreter_runs(&own, &feeds[0], "1W", new_york));
-    assert_eq!(
-        module_error(&build(&own).expect("own"), &feeds[0], "1W", new_york, ""),
-        TIMEZONE
+    assert_matches(
+        &own,
+        &build(&own).expect("own"),
+        &feeds[0],
+        "1W",
+        new_york,
+        &[],
     );
 }
 
