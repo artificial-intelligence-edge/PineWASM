@@ -3758,11 +3758,41 @@ fn tampered_slot_ring_is_rejected_before_nested_allocation() {
     // A dynamic read is what makes `max_bars_back` size the ring.
     program.series_slots = vec![program.series_slots[0].clone(); 10_000];
     program.metadata.max_bars_back = 100_000;
-    let options = RunOptions {
-        max_vm_bytes_per_run: 1024 * 1024,
-        ..RunOptions::default()
+    // A ring is never longer than the run, so the feed has to be long too:
+    // over 100,000 bars the ring that `max_bars_back` asks for is 131,072
+    // cells, 4 MiB on its own.
+    let data = data_from_close(&vec![1.0; 100_000]);
+    let defaults = RunOptions::default();
+    let no_ta_values = std::collections::HashMap::new();
+    let program_ring = program.history_ring() as usize;
+    let run_cells = crate::run_cells(data.bars()).expect("bounded run");
+    let planned = crate::planned_slot_rings(&program, &no_ta_values, program_ring, run_cells);
+    let ta_bytes =
+        crate::ta::TaStates::allocation_bytes(&program.ta_states).expect("bounded TA bytes");
+    let preflight = |rings: &[usize]| {
+        crate::vm_preallocation_bytes_for_rings(
+            &program,
+            &data,
+            &defaults,
+            data.bars(),
+            rings,
+            ta_bytes,
+            &no_ta_values,
+        )
+        .expect("bounded state arithmetic")
     };
-    let outcome = run(&program, &data_from_close(&[1.0]), &options);
+    let without_rings = preflight(&vec![0; planned.len()]);
+    let ring_bytes = preflight(&planned) - without_rings;
+    assert!(
+        ring_bytes >= 131_072 * std::mem::size_of::<Value>(),
+        "{ring_bytes}"
+    );
+    // Room for everything but the rings: only their charge refuses the run.
+    let options = RunOptions {
+        max_vm_bytes_per_run: without_rings + ring_bytes / 2,
+        ..defaults
+    };
+    let outcome = run(&program, &data, &options);
     assert_eq!(outcome.bars_executed, 0);
     assert_eq!(
         outcome.errors[0].kind,
@@ -3821,7 +3851,9 @@ fn preflight_charges_each_slot_its_own_ring() {
     // on its own (the same preflight with every ring set to zero, subtracted),
     // so output lanes in the total cannot hide a ring undercharge.
     let no_ta_values = std::collections::HashMap::new();
-    let planned = crate::planned_slot_rings(&program, &no_ta_values, program_ring);
+    let run_cells = crate::run_cells(data.bars()).expect("bounded run");
+    let planned = crate::planned_slot_rings(&program, &no_ta_values, program_ring, run_cells);
+    assert!(planned.iter().all(|ring| *ring <= run_cells));
     assert_eq!(planned.len(), slots);
     let vm = crate::Vm::new(&program, &data, &defaults).expect("admitted initial state");
     let allocated: Vec<usize> = vm.user_slots.iter().map(Vec::len).collect();
@@ -3871,8 +3903,8 @@ fn preflight_charges_each_slot_its_own_ring() {
 
 /// Per-slot charging still refuses a script whose rings really exceed the
 /// limit: here every one of 100 slots feeds its own run-time-length window,
-/// so each slot needs the full 131,072-cell ring: 100 x 131,072 x
-/// `size_of::<Value>()` bytes, more than the 256 MiB default.
+/// so over 5,000 bars each slot needs an 8,192-cell ring: 100 x 8,192 x
+/// `size_of::<Value>()` bytes, more than the 16 MiB this run allows.
 #[test]
 fn preflight_still_refuses_many_deep_slot_rings() {
     let mut source = String::from(
@@ -3886,9 +3918,11 @@ fn preflight_still_refuses_many_deep_slot_rings() {
     }
     source.push_str("plot(acc)\n");
     let program = compile(&source);
-    let program_ring = program.history_ring() as usize;
-    let data = data_from_close(&[1.0, 2.0, 3.0]);
-    let defaults = RunOptions::default();
+    let data = data_from_close(&vec![1.0; 5_000]);
+    let options = RunOptions {
+        max_vm_bytes_per_run: 16 * 1024 * 1024,
+        ..RunOptions::default()
+    };
     let vm_rings = pinewasm_csil::slot_history_depths_with_ta_inputs(
         &program,
         &std::collections::HashMap::new(),
@@ -3898,10 +3932,10 @@ fn preflight_still_refuses_many_deep_slot_rings() {
         .filter(|depth| **depth == pinewasm_csil::MAX_DYNAMIC_WINDOW_DEPTH)
         .count();
     assert!(deep_slots >= deep, "fixture has {deep_slots} deep slots");
-    assert!(
-        deep_slots * program_ring * std::mem::size_of::<Value>() > defaults.max_vm_bytes_per_run
-    );
-    let outcome = run(&program, &data, &defaults);
+    let run_cells = crate::run_cells(data.bars()).expect("bounded run");
+    assert_eq!(run_cells, 8_192);
+    assert!(deep_slots * run_cells * std::mem::size_of::<Value>() > options.max_vm_bytes_per_run);
+    let outcome = run(&program, &data, &options);
     assert_eq!(outcome.bars_executed, 0);
     assert_eq!(
         outcome.errors[0].kind,
@@ -9191,6 +9225,8 @@ fn request_security_memo_is_invalidated_on_a_realtime_appended_bar() {
 mod chart_relative_requests;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
+#[path = "tests/run_sized_buffers.rs"]
+mod run_sized_buffers;
 #[path = "tests/time_htf_realtime.rs"]
 mod time_htf_realtime;
 mod vm_session_group;
@@ -27820,16 +27856,11 @@ fn runtime_wma_ring_rolls_back_with_realtime_ticks() {
     assert_eq!(realtime[0][5], Some((64.0f64 / 6.0).to_bits()));
 }
 
-/// Each run-time `ta.wma` site admits a `MAX_WINDOW_LENGTH` ring and its
+/// Each run-time `ta.wma` site admits a ring as long as the run and its
 /// realtime rollback copy before execution, and needs no slot history.
 #[test]
 fn runtime_wma_ring_is_admitted_before_execution() {
     let program = compile(RUNTIME_WMA_UNDER_CONDITION);
-    let fixed = compile(
-        "//@version=6\nindicator(\"Fixed WMA\")\nn = bar_index >= 0 ? 3 : 2\nfloat a = na\nfloat b = na\n\
-         if close > 5\n    a := ta.wma(close, 3)\n    b := ta.wma(close, 3)\n\
-         plot(a)\nplot(b)\nplot(ta.wma(close, 3) + n * 0)\n",
-    );
     assert_eq!(program.history_depth(), pinewasm_csil::MIN_HISTORY_DEPTH);
     let data = data_from_close(&[1.0, 8.5, 6.0]);
     let defaults = RunOptions::default();
@@ -27841,19 +27872,10 @@ fn runtime_wma_ring_is_admitted_before_execution() {
         program.history_ring() as usize,
     )
     .expect("bounded state arithmetic");
-    let fixed_bytes = crate::vm_preallocation_bytes(
-        &fixed,
-        &data,
-        &defaults,
-        data.bars(),
-        fixed.history_ring() as usize,
-    )
-    .expect("bounded state arithmetic");
-    let ring = pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two() as usize * size_of::<f64>();
-    assert!(
-        exact >= fixed_bytes + 2 * 2 * ring,
-        "{exact} vs {fixed_bytes}"
-    );
+    let vm = crate::Vm::new(&program, &data, &defaults).expect("admitted initial state");
+    let rings = vm.sma.ring_cells();
+    assert_eq!(rings.iter().filter(|cells| **cells == 4).count(), 2);
+    assert_eq!(rings.iter().sum::<usize>(), 2 * 4, "two sites, three bars");
     assert!(run(
         &program,
         &data,

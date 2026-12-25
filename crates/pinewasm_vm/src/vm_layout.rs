@@ -145,7 +145,7 @@ pub(crate) fn alloc_layout<T: Clone>(
 }
 
 /// Append one `fill` cell to every lane (a realtime bar append grows every
-/// plot row; slot rings are fixed-size and are not grown).
+/// plot row; a slot ring already has a cell for the new bar).
 pub(crate) fn append_cells<T: Clone>(lanes: &mut [Vec<T>], fill: T) {
     let mut i = 0;
     while i < lanes.len() {

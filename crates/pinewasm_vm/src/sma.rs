@@ -62,7 +62,14 @@ impl MeanView<f64> for f64 {
     }
 }
 
-fn capacities(program: &CsilProgram, values: &HashMap<TaInputTarget, i64>) -> Vec<usize> {
+/// The observation ring of every slot, 0 for a slot without one. A bar adds
+/// at most one observation, so no ring needs more than `run_cells`, the power
+/// of two that has a cell for every bar of the run.
+fn capacities(
+    program: &CsilProgram,
+    values: &HashMap<TaInputTarget, i64>,
+    run_cells: usize,
+) -> Vec<usize> {
     let mut capacities = vec![0; program.series_slots.len()];
     for instruction in program.functions.iter().flat_map(|function| &function.code) {
         let (slot, length) = match instruction {
@@ -79,7 +86,7 @@ fn capacities(program: &CsilProgram, values: &HashMap<TaInputTarget, i64>) -> Ve
             } => (*slot, MAX_WINDOW_LENGTH),
             _ => continue,
         };
-        let capacity = (length as usize).next_power_of_two();
+        let capacity = (length as usize).next_power_of_two().min(run_cells);
         capacities[slot as usize] = capacities[slot as usize].max(capacity);
     }
     if capacities.iter().all(|capacity| *capacity == 0) {
@@ -89,9 +96,9 @@ fn capacities(program: &CsilProgram, values: &HashMap<TaInputTarget, i64>) -> Ve
 }
 
 impl States {
-    pub(crate) fn new(program: &CsilProgram) -> Self {
+    pub(crate) fn new(program: &CsilProgram, run_cells: usize) -> Self {
         Self(
-            capacities(program, &HashMap::new())
+            capacities(program, &HashMap::new(), run_cells)
                 .into_iter()
                 .map(|capacity| {
                     (capacity != 0).then(|| State {
@@ -106,13 +113,37 @@ impl States {
         )
     }
 
+    /// Make room for a run that outgrew its rings. A ring this lengthens has a
+    /// cell for every bar so far and has not wrapped, so each observation
+    /// keeps its cell.
+    pub(crate) fn grow(&mut self, program: &CsilProgram, run_cells: usize) {
+        let capacities = capacities(program, &HashMap::new(), run_cells);
+        for (state, capacity) in self.0.iter_mut().zip(capacities) {
+            if let Some(state) = state {
+                let () = debug_assert!(
+                    capacity >= state.cells.len(),
+                    "an observation ring never shrinks"
+                );
+                state.cells.resize(capacity, 0.0);
+            }
+        }
+    }
+
+    /// The length of every observation ring, 0 for a slot without one.
+    #[cfg(test)]
+    pub(crate) fn ring_cells(&self) -> Vec<usize> {
+        let cells = |state: &Option<State>| state.as_ref().map_or(0, |state| state.cells.len());
+        self.0.iter().map(cells).collect()
+    }
+
     /// Includes the active state and its realtime rollback copy. All cell
     /// storage is admitted before executing any source instruction.
     pub(crate) fn allocation_bytes(
         program: &CsilProgram,
         values: &HashMap<TaInputTarget, i64>,
+        run_cells: usize,
     ) -> Option<usize> {
-        let capacities = capacities(program, values);
+        let capacities = capacities(program, values, run_cells);
         let bytes = capacities
             .len()
             .checked_mul(std::mem::size_of::<Option<State>>())?;
