@@ -14,6 +14,26 @@ pub fn timeframe_in_seconds(tf: &str) -> i64 {
     timeframe_seconds_trimmed_bytes(tf.trim().as_bytes())
 }
 
+/// The length of a month in Pine's `timeframe.in_seconds`: the same for
+/// every month count and calendar month, so `"3M"` is three of them.
+pub const PINE_MONTH_SECONDS: i64 = 2_628_003;
+
+/// What Pine's `timeframe.in_seconds` returns for `tf`: [`timeframe_in_seconds`],
+/// except that a month is [`PINE_MONTH_SECONDS`]. Requests and bar close times
+/// keep measuring with the 30-day month of [`timeframe_in_seconds`].
+pub fn pine_timeframe_in_seconds(tf: &str) -> i64 {
+    let bytes = tf.trim().as_bytes();
+    match bytes.split_last() {
+        Some((&last, numeral)) if last.eq_ignore_ascii_case(&b'M') => {
+            pinewasm_hir::parse_i64_decimal_bytes(numeral)
+                .unwrap_or(1)
+                .max(1)
+                .saturating_mul(PINE_MONTH_SECONDS)
+        }
+        _ => timeframe_seconds_trimmed_bytes(bytes),
+    }
+}
+
 /// Decode the bytes after the native string caller has trimmed whitespace.
 /// Only a trailing ASCII letter is a unit; all other bytes belong to the
 /// decimal numeral. Numeric parse errors keep the existing multiplier of one.
@@ -68,7 +88,48 @@ pub(crate) fn nominal_timeframe_seconds(mult: i64, unit: Option<char>) -> i64 {
 
 #[cfg(test)]
 mod nominal_timeframe_tests {
-    use super::{nominal_timeframe_seconds, timeframe_in_seconds};
+    use super::{
+        nominal_timeframe_seconds, pine_timeframe_in_seconds, timeframe_in_seconds,
+        PINE_MONTH_SECONDS,
+    };
+
+    /// Pine's length differs from the nominal one only for months.
+    #[test]
+    fn pine_length_differs_only_for_months() {
+        let units = ["", "S", "s", "D", "d", "W", "w", "M", "m", "H", "x"];
+        let counts = [
+            "",
+            "0",
+            "1",
+            "2",
+            "7",
+            "-3",
+            "12",
+            "+5",
+            "x",
+            "9223372036854775807",
+        ];
+        for unit in units {
+            for count in counts {
+                for pad in ["", " "] {
+                    let timeframe = format!("{pad}{count}{unit}{pad}");
+                    let pine = pine_timeframe_in_seconds(&timeframe);
+                    if unit.eq_ignore_ascii_case("m") {
+                        let months = pinewasm_hir::parse_i64_decimal_bytes(count.as_bytes())
+                            .unwrap_or(1)
+                            .max(1);
+                        assert_eq!(
+                            pine,
+                            months.saturating_mul(PINE_MONTH_SECONDS),
+                            "{timeframe:?}"
+                        );
+                    } else {
+                        assert_eq!(pine, timeframe_in_seconds(&timeframe), "{timeframe:?}");
+                    }
+                }
+            }
+        }
+    }
 
     // Test copy of the parsing and multiplier logic, used as a test expectation.
     fn reference_timeframe_in_seconds(tf: &str) -> i64 {
@@ -517,8 +578,49 @@ pub(crate) fn tf_class_of_unit(unit: Option<char>) -> TfClass {
     }
 }
 
-/// Format a length in seconds back into a canonical timeframe string
-/// (`timeframe.from_seconds`). Chooses the largest exact unit: whole days →
+/// What Pine's `timeframe.from_seconds` gives for `seconds`: the shortest
+/// timeframe a chart can use that is at least that long.
+///
+/// - Up to 30 seconds: 1, 5, 10, 15 or 30 seconds (`"5S"`).
+/// - Longer, and under a day: whole minutes (`"1"` for 31 seconds, up to
+///   `"1440"`).
+/// - A day or longer: a whole number of months of [`PINE_MONTH_SECONDS`] as
+///   `"<n>M"`, a whole number of weeks as `"<n>W"`, any other length as whole
+///   days (`"1D"`, `"8D"`), and 365 days or more as `"12M"`. So a length
+///   from `timeframe.in_seconds` of a month count comes back as that count.
+/// - Zero and negative lengths give `"1S"`.
+///
+/// Requests name their timeframes with [`timeframe_from_seconds`] instead,
+/// which keeps the exact length.
+pub fn pine_timeframe_from_seconds(seconds: i64) -> String {
+    const DAY: i64 = 86_400;
+    const WEEK: i64 = 7 * DAY;
+    // Zero and negative lengths fall to the first step, one second.
+    if seconds <= 30 {
+        let step = [1, 5, 10, 15, 30]
+            .into_iter()
+            .find(|&step| seconds <= step)
+            .unwrap_or(30);
+        return format!("{step}S");
+    }
+    if seconds < DAY {
+        return ((seconds + 59) / 60).to_string();
+    }
+    if seconds >= 365 * DAY {
+        return "12M".to_owned();
+    }
+    // Under 365 days, so at most 11 months and 52 weeks.
+    if seconds % PINE_MONTH_SECONDS == 0 {
+        return format!("{}M", seconds / PINE_MONTH_SECONDS);
+    }
+    if seconds % WEEK == 0 {
+        return format!("{}W", seconds / WEEK);
+    }
+    format!("{}D", (seconds + DAY - 1) / DAY)
+}
+
+/// Format a length in seconds back into a canonical timeframe string that
+/// keeps the exact length. Chooses the largest exact unit: whole days →
 /// `"<n>D"`, whole minutes → `"<n>"` (bare minutes), else `"<n>S"`. A
 /// non-positive input yields `"1S"` (the smallest representable timeframe).
 pub fn timeframe_from_seconds(seconds: i64) -> String {

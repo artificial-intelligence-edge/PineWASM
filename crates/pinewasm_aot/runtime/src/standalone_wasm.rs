@@ -2063,7 +2063,7 @@ struct Exchange {
     /// that is not a fixed offset (an IANA zone, whose clocks may change).
     offset: Option<i32>,
     session: pinewasm_tz::SessionShape,
-    /// The chart timeframe: its nominal length (`timeframe.in_seconds()`),
+    /// The chart timeframe: its nominal length (a month is 30 days),
     /// multiplier and unit class.
     chart: ChartTimeframe,
 }

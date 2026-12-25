@@ -24032,6 +24032,58 @@ fn timeframe_predicates_track_the_chart_timeframe() {
     );
 }
 
+/// `timeframe.in_seconds` counts a month as 2,628,003 seconds, the chart's own
+/// month count as well, and `timeframe.from_seconds` gives a month count
+/// back. Requests and bar close times keep their 30-day month.
+#[test]
+fn a_month_in_timeframe_in_seconds() {
+    for (timeframe, seconds) in [
+        ("1M", 2_628_003.0),
+        ("M", 2_628_003.0),
+        ("1m", 2_628_003.0),
+        (" 3M ", 7_884_009.0),
+        ("12M", 31_536_036.0),
+        ("24M", 63_072_072.0),
+        ("0M", 2_628_003.0),
+        ("4000000000000M", i64::MAX as f64),
+        ("30D", 2_592_000.0),
+        ("1W", 604_800.0),
+    ] {
+        assert_eq!(
+            plot_one_bar(&format!(
+                "indicator(\"T\")\nplot(timeframe.in_seconds(\"{timeframe}\"))\n"
+            ))[0],
+            Some(seconds),
+            "{timeframe:?}"
+        );
+    }
+    for (chart, seconds, three) in [
+        ("1M", 2_628_003.0, "3M"),
+        ("3M", 7_884_009.0, "9M"),
+        ("12M", 31_536_036.0, "12M"),
+        ("1D", 86_400.0, "3D"),
+    ] {
+        let mut data = data_from_close(&[1.0]);
+        data.timeframe = chart.to_owned();
+        let outcome = run(
+            &compile(&format!(
+                "indicator(\"T\")\nplot(timeframe.in_seconds())\n\
+                 plot(timeframe.from_seconds(timeframe.in_seconds() * 3) == \"{three}\" ? 1 : 0)\n"
+            )),
+            &data,
+            &RunOptions::default(),
+        );
+        assert!(outcome.errors.is_empty(), "{chart}: {:?}", outcome.errors);
+        assert_eq!(
+            floats(&outcome.plots[0].values),
+            vec![Some(seconds)],
+            "{chart}"
+        );
+        assert_eq!(floats(&outcome.plots[1].values), vec![Some(1.0)], "{chart}");
+    }
+    assert_eq!(crate::timeframe_in_seconds("1M"), 2_592_000);
+}
+
 #[test]
 fn timeframe_in_seconds_and_from_seconds_round_trip() {
     // timeframe.in_seconds("1W") == 604800.
@@ -24047,13 +24099,226 @@ fn timeframe_in_seconds_and_from_seconds_round_trip() {
         plot_one_bar("indicator(\"T\")\nplot(timeframe.in_seconds(\"30S\"))\n")[0],
         Some(30.0)
     );
-    // from_seconds: 604800 -> "7D", 300 -> "5" (bare minutes), 30 -> "30S".
+    // from_seconds gives the shortest chart timeframe at least that long:
+    // a week is "1W", 300 seconds "5" (bare minutes), 30 seconds "30S".
     assert_eq!(
-        str_eq_check("timeframe.from_seconds(604800)", "7D"),
+        str_eq_check("timeframe.from_seconds(604800)", "1W"),
+        Some(1.0)
+    );
+    assert_eq!(
+        str_eq_check("timeframe.from_seconds(timeframe.in_seconds(\"7D\"))", "1W"),
         Some(1.0)
     );
     assert_eq!(str_eq_check("timeframe.from_seconds(300)", "5"), Some(1.0));
     assert_eq!(str_eq_check("timeframe.from_seconds(30)", "30S"), Some(1.0));
+    assert_eq!(str_eq_check("timeframe.from_seconds(31)", "1"), Some(1.0));
+    // An `na` length gives "0D", not `na`.
+    assert_eq!(
+        str_eq_check("timeframe.from_seconds(int(na))", "0D"),
+        Some(1.0)
+    );
+}
+
+/// `timeframe.from_seconds` rounds a length up to a timeframe a chart can use.
+/// The rows cover every step of the rounding and both sides of each boundary.
+#[test]
+fn from_seconds_rounds_up_to_a_chart_timeframe() {
+    for (seconds, timeframe) in [
+        (1, "1S"),
+        (2, "5S"),
+        (3, "5S"),
+        (4, "5S"),
+        (5, "5S"),
+        (6, "10S"),
+        (7, "10S"),
+        (8, "10S"),
+        (9, "10S"),
+        (10, "10S"),
+        (11, "15S"),
+        (12, "15S"),
+        (13, "15S"),
+        (14, "15S"),
+        (15, "15S"),
+        (16, "30S"),
+        (17, "30S"),
+        (18, "30S"),
+        (19, "30S"),
+        (20, "30S"),
+        (21, "30S"),
+        (22, "30S"),
+        (23, "30S"),
+        (24, "30S"),
+        (25, "30S"),
+        (26, "30S"),
+        (27, "30S"),
+        (28, "30S"),
+        (29, "30S"),
+        (30, "30S"),
+        (31, "1"),
+        (32, "1"),
+        (33, "1"),
+        (34, "1"),
+        (35, "1"),
+        (36, "1"),
+        (37, "1"),
+        (38, "1"),
+        (39, "1"),
+        (40, "1"),
+        (41, "1"),
+        (42, "1"),
+        (43, "1"),
+        (44, "1"),
+        (45, "1"),
+        (46, "1"),
+        (47, "1"),
+        (48, "1"),
+        (49, "1"),
+        (50, "1"),
+        (51, "1"),
+        (52, "1"),
+        (53, "1"),
+        (54, "1"),
+        (55, "1"),
+        (56, "1"),
+        (57, "1"),
+        (58, "1"),
+        (59, "1"),
+        (60, "1"),
+        (61, "2"),
+        (62, "2"),
+        (63, "2"),
+        (64, "2"),
+        (65, "2"),
+        (66, "2"),
+        (67, "2"),
+        (68, "2"),
+        (69, "2"),
+        (70, "2"),
+        (71, "2"),
+        (72, "2"),
+        (73, "2"),
+        (74, "2"),
+        (75, "2"),
+        (76, "2"),
+        (77, "2"),
+        (78, "2"),
+        (79, "2"),
+        (80, "2"),
+        (81, "2"),
+        (82, "2"),
+        (83, "2"),
+        (84, "2"),
+        (85, "2"),
+        (86, "2"),
+        (87, "2"),
+        (88, "2"),
+        (89, "2"),
+        (90, "2"),
+        (91, "2"),
+        (92, "2"),
+        (93, "2"),
+        (94, "2"),
+        (95, "2"),
+        (96, "2"),
+        (97, "2"),
+        (98, "2"),
+        (99, "2"),
+        (100, "2"),
+        (101, "2"),
+        (102, "2"),
+        (103, "2"),
+        (104, "2"),
+        (105, "2"),
+        (106, "2"),
+        (107, "2"),
+        (108, "2"),
+        (109, "2"),
+        (110, "2"),
+        (111, "2"),
+        (112, "2"),
+        (113, "2"),
+        (114, "2"),
+        (115, "2"),
+        (116, "2"),
+        (117, "2"),
+        (118, "2"),
+        (119, "2"),
+        (120, "2"),
+        (179, "3"),
+        (180, "3"),
+        (181, "4"),
+        (3599, "60"),
+        (3600, "60"),
+        (3601, "61"),
+        (5400, "90"),
+        (86399, "1440"),
+        (86400, "1D"),
+        (86401, "2D"),
+        (86460, "2D"),
+        (129600, "2D"),
+        (172799, "2D"),
+        (172800, "2D"),
+        (172801, "3D"),
+        (518400, "6D"),
+        (604799, "7D"),
+        (604800, "1W"),
+        (604801, "8D"),
+        (691200, "8D"),
+        (1123200, "13D"),
+        (1123201, "14D"),
+        (1209600, "2W"),
+        (1296000, "15D"),
+        (1814400, "3W"),
+        (2419200, "4W"),
+        (2505600, "29D"),
+        (2592000, "30D"),
+        // An exact count of months of 2,628,003 seconds is that count.
+        (2628002, "31D"),
+        (2628003, "1M"),
+        (2628004, "31D"),
+        (2678400, "31D"),
+        (3232803, "38D"),
+        (5256005, "61D"),
+        (5256006, "2M"),
+        (5256007, "61D"),
+        (7797609, "91D"),
+        (7884009, "3M"),
+        (13140015, "5M"),
+        (18396021, "7M"),
+        (28908033, "11M"),
+        (31536036, "12M"),
+        (34164039, "12M"),
+        (63072072, "12M"),
+        (3024000, "5W"),
+        (3628800, "6W"),
+        (4233600, "7W"),
+        (4838400, "8W"),
+        (5184000, "60D"),
+        (7776000, "90D"),
+        (15552000, "180D"),
+        (25920000, "300D"),
+        (31363200, "363D"),
+        (31449599, "364D"),
+        (31449600, "52W"),
+        (31449601, "365D"),
+        (31535999, "365D"),
+        (31536000, "12M"),
+        (31622400, "12M"),
+        (34560000, "12M"),
+        (63072000, "12M"),
+        (315360000, "12M"),
+        (0, "1S"),
+        (-5, "1S"),
+        (2147483647, "12M"),
+        (i64::MIN, "1S"),
+        (i64::MAX, "12M"),
+    ] {
+        assert_eq!(
+            crate::session::pine_timeframe_from_seconds(seconds),
+            timeframe,
+            "{seconds} s"
+        );
+    }
 }
 
 /// The bars on which `timeframe.change(<timeframe>)` is true, over `data`.
@@ -24086,6 +24351,36 @@ fn spaced_feed(start: i64, step_ms: i64, count: usize, timeframe: &str) -> Marke
 const DAY_MS: i64 = 86_400_000;
 /// 2024-01-25, a Thursday, 00:00 UTC.
 const THU_2024_01_25: i64 = 1_706_140_800_000;
+
+/// A week from `timeframe.from_seconds` is a calendar week, as `"1W"` is, not
+/// seven fixed days.
+#[test]
+fn a_week_from_seconds_changes_with_the_calendar_week() {
+    let data = spaced_feed(THU_2024_01_25, DAY_MS, 30, "1D");
+    let bars = |timeframe: &str| {
+        let source =
+            format!("indicator(\"TC\")\nplot(timeframe.change({timeframe}) ? 1.0 : 0.0)\n");
+        let outcome = run(&compile(&source), &data, &RunOptions::default());
+        assert!(
+            outcome.errors.is_empty(),
+            "{timeframe}: {:?}",
+            outcome.errors
+        );
+        floats(&outcome.plots[0].values)
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| **value == Some(1.0))
+            .map(|(bar, _)| bar)
+            .collect::<Vec<_>>()
+    };
+    let weeks = bars("timeframe.from_seconds(604800)");
+    assert_eq!(weeks, bars("\"1W\""));
+    assert_ne!(
+        weeks,
+        bars("\"7D\""),
+        "the feed must tell weeks from 7-day blocks"
+    );
+}
 
 #[test]
 fn timeframe_change_opens_calendar_months_quarters_and_years() {

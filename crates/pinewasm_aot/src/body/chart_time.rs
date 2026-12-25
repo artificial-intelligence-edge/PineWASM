@@ -197,7 +197,33 @@ impl BodyEmitter<'_, '_> {
                 self.emit_budget_charge_local(pc as u32);
                 // The `timeframe.period` placeholder.
                 self.discard_top();
+                // A monthly chart counts `PINE_MONTH_SECONDS` a month,
+                // saturating as the interpreter does; any other chart its
+                // nominal length.
+                let month = crate::projection::PINE_MONTH_SECONDS;
+                self.timeframe_cell(FLAGS);
+                self.f
+                    .instruction(&I::I64Const(
+                        timeframe_flag(BuiltinSeries::TimeframeIsmonthly).expect("a flag"),
+                    ))
+                    .instruction(&I::I64And)
+                    .instruction(&I::I64Eqz)
+                    .instruction(&I::If(BlockType::Result(ValType::I64)));
                 self.timeframe_cell(SECONDS);
+                self.f.instruction(&I::Else);
+                self.timeframe_cell(MULTIPLIER);
+                self.f
+                    .instruction(&I::LocalTee(l.ti0))
+                    .instruction(&I::I64Const(i64::MAX / month))
+                    .instruction(&I::I64GtS)
+                    .instruction(&I::If(BlockType::Result(ValType::I64)))
+                    .instruction(&I::I64Const(i64::MAX))
+                    .instruction(&I::Else)
+                    .instruction(&I::LocalGet(l.ti0))
+                    .instruction(&I::I64Const(month))
+                    .instruction(&I::I64Mul)
+                    .instruction(&I::End)
+                    .instruction(&I::End);
                 self.pushed(VTy::I64);
             }
             ChartSite::StringSeconds => {

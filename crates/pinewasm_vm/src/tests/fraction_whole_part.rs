@@ -837,9 +837,11 @@ fn table_and_window_coordinates_read_the_whole_part() {
         plot_n7("var t = table.new(position.top_right, 4, 4)\ntable.merge_cells(t, 0, 0, n / 2, 1)\nplot(1)\n"),
         vec![Some(1.0)]
     );
+    // 7 * 61 / 14 is 30.5: its whole part, 30 seconds, is "30S"; 31 seconds
+    // would round up to one minute.
     assert_eq!(
-        plot_n7("plot(timeframe.in_seconds(timeframe.from_seconds(n * 60 / 2)))\n"),
-        vec![Some(210.0)]
+        plot_n7("plot(timeframe.in_seconds(timeframe.from_seconds(n * 61 / 14)))\n"),
+        vec![Some(30.0)]
     );
     assert_eq!(
         plot_n7("a = array.from(1, 3, 5)\nplot(array.binary_search(a, n / 2))\n"),

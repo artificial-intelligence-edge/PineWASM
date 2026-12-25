@@ -563,7 +563,8 @@ comma-separated `HHMM-HHMM[:days]` windows, overnight spans, and fixed-offset
 or IANA timezones (read at the bucket's open; the close is converted back by
 the zone's own rules); `time()` returns `na` outside the active session, while
 `time_close()` clips the close to the active session boundary when a bucket
-extends past it. **Verified:** `time_function_daily_returns_each_bar_enclosing_bucket_open`,
+extends past it. A week or a month closes 7 or 30 days a unit after its open.
+That is a known limit: its last trading day ends at another time. **Verified:** `time_function_daily_returns_each_bar_enclosing_bucket_open`,
 `time_close_function_is_bucket_open_plus_one_day`,
 `time_function_weekly_buckets_share_one_open_time`,
 `time_function_dynamic_timeframe_runs_at_runtime`,
@@ -584,10 +585,17 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   `period`/`main_period` (string, the tf itself), `multiplier` (int, the
   numeric part), and the unit predicates `isdaily`/`isweekly`/`ismonthly`/
   `isdwm`/`isintraday`/`isminutes`/`isseconds` (bool). `isticks` is always
-  false (no tick timeframes). The functions `timeframe.in_seconds(tf)` (reuses
-  `timeframe_in_seconds`) and `timeframe.from_seconds(seconds)` (canonical
-  form: whole days `"<n>D"`, whole minutes `"<n>"`, else `"<n>S"`) are `CALL_PURE`
-  builtins. `timeframe.change(tf)` returns `true` on the first chart bar of
+  false (no tick timeframes). The functions `timeframe.in_seconds(tf)`
+  (`pine_timeframe_in_seconds`: `timeframe_in_seconds`, except that a month is
+  2,628,003 seconds, `PINE_MONTH_SECONDS`, for every month count; requests and
+  close times keep the 30-day month) and `timeframe.from_seconds(seconds)` are
+  `CALL_PURE` builtins. `timeframe.from_seconds` gives the shortest chart timeframe at least
+  `seconds` long: 1, 5, 10, 15 or 30 seconds (`"5S"`), whole minutes under a day
+  (`"1"` for 31 seconds, up to `"1440"`), a whole number of 2,628,003-second
+  months under a year as `"<n>M"`, a whole number of weeks as `"<n>W"`,
+  any other length of a day or more as whole days (`"8D"`), and `"12M"` from 365
+  days; zero and negative lengths give `"1S"` and `na` gives `"0D"` (**verified**
+  by `from_seconds_rounds_up_to_a_chart_timeframe`). `timeframe.change(tf)` returns `true` on the first chart bar of
   each `tf` bucket. The analyzer lowers every call site to ordinary
   statements over `time(tf)`: a hidden `var int` holds the opening time the
   call saw when it last executed, and the call is `true` on its first

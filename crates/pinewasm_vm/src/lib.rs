@@ -332,11 +332,12 @@ use linalg::{
     matrix_predicate, matrix_rank, pinv_full_rank,
 };
 use session::{
-    civil_from_epoch_ms, format_time_string, timeframe_parts, timestamp_at, week_of_year_at,
-    TimeSession,
+    civil_from_epoch_ms, format_time_string, pine_timeframe_from_seconds, timeframe_parts,
+    timestamp_at, week_of_year_at, TimeSession,
 };
 pub use session::{
-    resolve_timezone, timeframe_from_seconds, timeframe_in_seconds, timezone_offset_seconds,
+    pine_timeframe_in_seconds, resolve_timezone, timeframe_from_seconds, timeframe_in_seconds,
+    timezone_offset_seconds, PINE_MONTH_SECONDS,
 };
 
 // ---------------------------------------------------------------------------
@@ -13809,12 +13810,13 @@ impl Vm {
             // timeframe.in_seconds(tf): na argument propagates to na.
             PureFunc::TimeframeInSeconds => match self.pure_str(func, &args[0], pc)? {
                 None => Value::Na,
-                Some(s) => Value::Int(timeframe_in_seconds(s)),
+                Some(s) => Value::Int(pine_timeframe_in_seconds(s)),
             },
-            // timeframe.from_seconds(seconds): na argument propagates to na.
+            // timeframe.from_seconds(seconds): the shortest chart timeframe at
+            // least that long; an `na` length gives "0D".
             PureFunc::TimeframeFromSeconds => match &args[0] {
-                Value::Na | Value::DisplacedTable(_) => Value::Na,
-                Value::Int(n) => Value::String(timeframe_from_seconds(*n)),
+                Value::Na | Value::DisplacedTable(_) => Value::String("0D".to_owned()),
+                Value::Int(n) => Value::String(pine_timeframe_from_seconds(*n)),
                 _ => Value::Na,
             },
             PureFunc::TimeOpen | PureFunc::TimeClose => {
