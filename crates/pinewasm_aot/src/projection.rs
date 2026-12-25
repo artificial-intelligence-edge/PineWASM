@@ -575,11 +575,15 @@ pub fn servable_timeframe_seconds(timeframe: &str) -> i64 {
     }
 }
 
+/// A month in Pine's `timeframe.in_seconds`, as `pinewasm_vm::PINE_MONTH_SECONDS`.
+pub(crate) const PINE_MONTH_SECONDS: i64 = 2_628_003;
+
 /// What `timeframe.in_seconds` returns for a string the module knows when it
-/// is built, read exactly as `pinewasm_vm::timeframe_in_seconds` reads it:
+/// is built, read exactly as `pinewasm_vm::pine_timeframe_in_seconds` reads it:
 /// the trimmed text's last byte is its unit when it is an ASCII letter, and
 /// the rest is a signed decimal count. A bare count is minutes, `S` seconds,
-/// `D` days, `W` weeks, `M` thirty-day months and any other letter one day;
+/// `D` days, `W` weeks, `M` months of `PINE_MONTH_SECONDS` and any other
+/// letter one day;
 /// a count that does not parse is one, and a count below one is one. Text
 /// that trims to nothing is one day.
 pub(crate) fn string_timeframe_seconds(timeframe: &str) -> i64 {
@@ -600,7 +604,7 @@ pub(crate) fn string_timeframe_seconds(timeframe: &str) -> i64 {
         Some(b'S') => count,
         Some(b'D') => count.saturating_mul(86_400),
         Some(b'W') => count.saturating_mul(7).saturating_mul(86_400),
-        Some(b'M') => count.saturating_mul(30).saturating_mul(86_400),
+        Some(b'M') => count.saturating_mul(PINE_MONTH_SECONDS),
         Some(_) => 86_400,
     }
 }
@@ -2778,7 +2782,7 @@ mod held_text_tests {
         for timeframe in timeframes {
             assert_eq!(
                 string_timeframe_seconds(timeframe),
-                pinewasm_vm::timeframe_in_seconds(timeframe),
+                pinewasm_vm::pine_timeframe_in_seconds(timeframe),
                 "{timeframe:?}"
             );
         }
@@ -2804,7 +2808,7 @@ mod held_text_tests {
             }
             assert_eq!(
                 string_timeframe_seconds(&timeframe),
-                pinewasm_vm::timeframe_in_seconds(&timeframe),
+                pinewasm_vm::pine_timeframe_in_seconds(&timeframe),
                 "{timeframe:?}"
             );
         }

@@ -1925,8 +1925,15 @@ builtin-series reads (no new opcode), all **per-run constants** except the
   unit predicates `.isdaily`/`.isweekly`/`.ismonthly`/`.isdwm`/`.isintraday`/
   `.isminutes`/`.isseconds`/`.isticks` (`bool`) all derive from the chart
   timeframe (`MarketData.timeframe`, default `"1D"`). The functions
-  `timeframe.in_seconds(tf)` (`int`; e.g. `"1W"` → 604800) and
+  `timeframe.in_seconds(tf)` (`int`; e.g. `"1W"` → 604800, and a month
+  2,628,003 seconds, so `"3M"` → 7884009) and
   `timeframe.from_seconds(seconds)` (`string`) are pure builtins.
+  `timeframe.from_seconds` rounds up to a timeframe a chart can use: a week is
+  `"1W"`, 90 seconds is `"2"`, 1.5 days is `"2D"`, an exact number of
+  2,628,003-second months under a year is that many months (`"3M"`), a year is
+  `"12M"`, and `na` gives `"0D"` (see [`runtime.md`](runtime.md)).
+  The length by which a request's timeframe is compared with the chart's, and the
+  close times of bars, keep a 30-day month.
 - `syminfo.basecurrency`/`.currency`/`.description`/`.country`/`.industry`/
   `.sector`/`.type`/`.root`/`.prefix`/`.session`/`.timezone`/`.volumetype`/
   `.main_tickerid` (`string`) and `.mintick`/`.pointvalue`/`.mincontract`

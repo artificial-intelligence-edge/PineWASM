@@ -29,8 +29,8 @@ pub(crate) mod flag {
 /// cells, in this order.
 #[derive(Clone, Copy)]
 pub(crate) struct ChartTimeframe {
-    /// `timeframe.in_seconds()`: the nominal length in seconds (`1M` is 30
-    /// days), at least 1.
+    /// The nominal length in seconds, at least 1. `1M` is 30 days, which is
+    /// not what `timeframe.in_seconds()` gives.
     pub seconds: i64,
     /// `timeframe.multiplier`, at least 1.
     pub multiplier: i64,

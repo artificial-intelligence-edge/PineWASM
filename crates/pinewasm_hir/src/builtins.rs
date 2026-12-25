@@ -51,8 +51,8 @@ pub enum BuiltinSeries {
     Hlcc4,
     /// `time` — the bar's open time in UNIX epoch milliseconds, `series int`.
     Time,
-    /// `time_close` — the bar's close time in UNIX epoch milliseconds,
-    /// computed as `time + timeframe.in_seconds * 1000`, `series int`.
+    /// `time_close` — the bar's close time in UNIX epoch milliseconds: `time`
+    /// plus the timeframe's length, a month being 30 days, `series int`.
     TimeClose,
     /// `timenow` — the current time. Deterministic in this VM: it equals the
     /// last bar's close time on every bar (see docs/runtime.md). `series int`.
@@ -1472,8 +1472,8 @@ pub enum PureFunc {
     /// `timeframe.in_seconds(timeframe)` — the length of a timeframe string
     /// in seconds. Returns `int`. An omitted argument reads the chart timeframe.
     TimeframeInSeconds,
-    /// `timeframe.from_seconds(seconds)` — the canonical timeframe string
-    /// for a length in seconds. Returns `string`.
+    /// `timeframe.from_seconds(seconds)` — the shortest chart timeframe at
+    /// least that long (`604800` → `"1W"`). Returns `string`.
     TimeframeFromSeconds,
     /// `time` on a requested timeframe — the opening timestamp of the bar on
     /// that timeframe after applying the

@@ -823,3 +823,43 @@ fn the_period_beside_in_seconds_of_the_period_still_matches() {
         assert_same(&interpreter(&program, &bars, chart, &[]), &out, chart);
     }
 }
+
+/// On a monthly chart `timeframe.in_seconds()` counts 2,628,003 seconds a
+/// month, as the interpreter does; a month string known when the module is
+/// built counts the same.
+#[test]
+fn in_seconds_of_a_monthly_chart_matches_the_interpreter() {
+    let source = concat!(
+        "strategy(\"Months\", initial_capital = 100000)\n",
+        "plot(timeframe.in_seconds(), \"seconds\")\n",
+        "plot(timeframe.in_seconds(\"3M\"), \"three months\")\n",
+        "if timeframe.in_seconds() > 2600000 and close > open\n",
+        "    strategy.entry(\"L\", strategy.long)\n",
+        "if close < open\n",
+        "    strategy.close(\"L\")\n",
+    );
+    let program = compile_csil(source);
+    let wasm = build(source).expect("served");
+    let bars = walk(80);
+    for (chart, seconds) in [
+        ("1M", 2_628_003.0),
+        ("M", 2_628_003.0),
+        ("1m", 2_628_003.0),
+        ("3M", 7_884_009.0),
+        ("12M", 31_536_036.0),
+        ("1000M", 2_628_003_000.0),
+        ("30D", 2_592_000.0),
+    ] {
+        let expected = interpreter(&program, &bars, chart, &[]);
+        assert!(expected.errors.is_empty(), "{chart}: {:?}", expected.errors);
+        assert_eq!(cell(&expected.plots[0].values[0]), Some(seconds), "{chart}");
+        assert_eq!(
+            cell(&expected.plots[1].values[0]),
+            Some(7_884_009.0),
+            "{chart}"
+        );
+        let out = evaluate(&wasm, &json_request(&bars, &metadata(Some(chart), &[])))
+            .unwrap_or_else(|error| panic!("{chart:?}: {error}"));
+        assert_same(&expected, &out, chart);
+    }
+}
