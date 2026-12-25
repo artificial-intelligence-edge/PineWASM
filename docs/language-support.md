@@ -1253,8 +1253,10 @@ variable:
 value-producing expression whose result is discarded produces warning `W0002`.
 Side-effect-first calls whose return value is optional — drawing
 creation and `array.pop`/`array.shift`/`array.remove` — may stand alone without
-the warning. The last expression of an `if`, `switch`, `for` or `while` block is
-that block's value, not a discarded one, and never warns.
+the warning. A call that returns a tuple may stand alone too, without a warning
+(see [Tuples](#tuples)): it runs, and nothing reads its values. The last expression of an `if`, `switch`,
+`for` or `while` block is that block's value, not a discarded one, and never
+warns.
 
 **`if` / `else if` / `else`** — the condition must be `bool` (`E0208`;
 there is no implicit float→bool conversion, so `if close` is an error).
@@ -1787,11 +1789,11 @@ no tuple type. Supported tuple producers include:
   `ta.supertrend`, or the three-argument `ta.vwap` band overload — see
   [the `ta` namespace](#tuple-returning-ta-functions)), or
 - a **user function whose body's last statement is a tuple expression**
-  (`... => [hi, lo]`) or a call to another tuple-returning user function,
-  optionally parenthesized (`outer(x) => inner(x)` forwards `inner`'s
-  tuple), including an `if`/`switch` value tail;
+  (`... => [hi, lo]`) or a call to another tuple-returning user function or
+  `ta.*` function, optionally parenthesized (`outer(x) => inner(x)` forwards
+  `inner`'s tuple), including an `if`/`switch` value tail;
 - an **`if` or `switch` value structure** whose local blocks end in tuple
-  expressions or in calls to tuple-returning user functions;
+  expressions or in such calls;
 - a supported float/boolean tuple from **`request.security`**, including a
   direct `ta.macd(...)` request expression with constant lengths (see
   `runtime.md`).
@@ -1819,10 +1821,24 @@ Rules:
   call used as a scalar value, and a tuple-bodied user function used as a scalar
   value, are likewise `E0225`: they must be destructured. A forwarding function
   used as a scalar (`plot(outer(close))`) names itself in that `E0225`. A
-  tuple-returning call is not forwarded from an argument, operand, tuple
-  element, ternary branch, non-final statement or the final statement of a
-  statement-level `if`, and a tuple-returning `ta.*` call is not forwarded as
-  a function tail; all of these stay `E0225`.
+  tuple-returning call, `ta.*` functions included, is forwarded as the last
+  expression of a function or of a conditional value block, but not from an
+  argument, operand, tuple element or ternary branch; those stay `E0225`.
+- **A tuple may go unread.** A call to a tuple-returning user function, method,
+  library function or `ta.*` function may be a statement of its own. It runs,
+  each element from left to right, and nothing reads its values. The branches
+  of a function's last `if` or `switch` still have to return tuples of one size
+  (`E0225`) with elements of matching types (`E0207`). A branch that ends in a
+  loop is not compared: it has no tuple to return, so such a function can only
+  be called as a statement.
+- **An element without a value.** An element may be a call that returns
+  nothing, such as `array.push` or a setter: `f(x) => [array.push(a, x), x]`.
+  It runs in its place, before the elements to its right. The target it is
+  destructured into has no value, so reading it is an error (`E0205` or
+  `E0212`); name it `_`.
+- **`request.*` tuples are only destructured.** A `request.security` or
+  `request.security_lower_tf` call that returns a tuple is neither forwarded by a
+  function nor a statement of its own (`E0225`).
 - **Limit.** A tuple-returning method, or an imported library function, used
   as a scalar value reports a type error (`E0205`) instead of `E0225`.
 - **Lowering (no runtime tuple).** A tuple `ta.*` call lowers to **one**
@@ -2447,9 +2463,9 @@ the explicit function form.
 
 #### Tuple-returning `ta.*` functions
 
-Six engine-backed call forms return a **tuple** of `series float` values,
-consumed only by a destructuring declaration (`[a, b, ...] = f(...)` — see
-[Tuples](#tuples)). `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi` and the three-argument
+Six engine-backed call forms return a **tuple** of `series float` values for a
+destructuring declaration (`[a, b, ...] = f(...)`; see [Tuples](#tuples) for the
+other places such a call may stand). `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi` and the three-argument
 `ta.vwap(source, anchor, stdev_mult)` overload are 3-tuples;
 `ta.supertrend` is a 2-tuple.
 Each is a normal engine call site (one `CALL_TA`, one `ta_states` entry, its
@@ -3029,12 +3045,12 @@ assignment.
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body, or among the statements that a `while` condition must run for every check (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
 | E0223 | error | `break` or `continue` outside of a loop (including inside an `if` that is not itself inside a loop); it is only valid inside a `for` or `while` body |
 | E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (a pathological call graph inlines to more than 10 000 statements), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
-| E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used as a scalar value or written as a statement instead of being destructured |
+| E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used where a single value is needed |
 | E0226 | error | Type-annotated declaration mismatch: the initializer's type is incompatible with the declared annotation (`int n = 1.5`, `bool b = 1`, `string s = 3`). Only a `float` annotation may take an `int` initializer (coerced); a bare `na` adopts the annotation |
 | E0227 | error | A value-producing `if`/`switch` branch is empty or lacks a value-producing tail; this also applies when its trailing counted loop has no final expression or assignment |
 | E0228 | error | Named-argument binding error at a registry-bound built-in, declaration, scalar request interface, typed matrix constructor, or user-function call: an argument bound twice or an unknown parameter name (with a did-you-mean over the signature). A positional argument after a named one is a parse error; dedicated positional-only interfaces use their own diagnostic codes. |
 | E0229 | error | Color literal/value error. Currently emitted by the lexer for a malformed hex color literal — a `#` followed by anything other than exactly 6 (`#RRGGBB`) or 8 (`#RRGGBBAA`) hex digits. (Reserved for the remaining `color.*` function/value errors as they land.) |
-| E0230 | error | `input.*` declaration error: a non-constant argument (`input.int(close)`), a wrong-typed default (`input.int("x")`), a numeric default outside its declared `minval`/`maxval` or absent from its `options` list, `minval`/`maxval`/`step` combined with `options`, a malformed `options` list, a missing `defval`, too many arguments, or an `input.source` default that does not name a builtin series. (Named-argument binding errors for `input.*` are `E0228`, shared with every other call.) |
+| E0230 | error | `input.*` declaration error: a non-constant argument (`input.int(close)`), a wrong-typed default (`input.int("x")`), a numeric default outside its declared `minval`/`maxval` or absent from its `options` list, `minval`/`maxval`/`step` combined with `options`, a malformed `options` list, a missing `defval`, too many arguments, an `input.source` default that does not name a builtin series, or an `active` condition with more than 256 parts or 64 nested levels once the variables it reads are replaced by their values. (Named-argument binding errors for `input.*` are `E0228`, shared with every other call.) |
 | E0231 | error | Reserved for deferred time-argument errors; never emitted |
 | E0232 | error | Reserved for deferred `request.*` argument errors; never emitted |
 | E0233 | error | A literal history offset exceeds 5000 bars, the most a history buffer holds. A literal offset within that limit needs no declaration: it raises the effective `max_bars_back` ceiling (500, or the declaration's `max_bars_back=N`; the largest top-level `max_bars_back(source, N)` call raises it too) to its own depth. An invalid `max_bars_back` argument itself is `E0219`; a too-deep dynamic offset is the structured runtime error `HistoryBufferLimitExceeded`. See [`runtime.md`](runtime.md). |
@@ -3055,7 +3071,7 @@ assignment.
 | E0248 | error | Numeric builtin argument is statically outside its valid range, such as `math.round` precision outside `[0, 100]`; runtime precision values are clamped |
 | E0249 | error | `//@version=` below 6. PineWASM implements version 6 semantics only, so the script must be migrated first; `pinewasm migrate` rewrites older source (see [migration.md](migration.md)) |
 | E0250 | error | A `for`, `for...in`, or `while` loop used as an expression is preserved by the migrator but is not yet lowered by the compiler |
-| E0251 | error | A `strategy.risk.*` argument is too large to evaluate ahead of the script: with the variables it reads replaced by the expressions that define them, it has more than 4096 expression nodes or 256 nested levels, or the risk arguments of the script have more than 262144 nodes together |
+| E0251 | error | A `strategy.risk.*` argument cannot be evaluated ahead of the script. Either it is too large: with the variables it reads replaced by the expressions that define them, it has more than 4096 expression nodes or 256 nested levels, or the risk arguments of the script have more than 262144 nodes together. Or it has no single value: it stands in a loop and reads a variable that the same loop changes |
 | E0252 | error | The compiler cannot prove that a persistent value or request control is fixed before a metadata or other weak-qualified consumer. A possible later write can reach an earlier read across executions. This is a local compiler limitation, not a claim that the script is invalid; data and per-bar paint keep their runtime meaning. |
 | E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,000 variables declared in one scope. |
 | E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call as a ternary operand |
@@ -3070,6 +3086,7 @@ assignment.
 | W0008 | warning | A stateful call is guarded by the lazily evaluated right-hand side of `and` or `or`, so some bars can skip it and its history can drift. Evaluate the call once before the boolean expression and reference its result. |
 | W0009 | warning | A stateful call appears in a ternary branch. Only the selected arm runs, so the call's history can advance unevenly; evaluate it before the conditional and select its saved result. |
 | W0010 | warning | A compile-time argument of a stateful call, such as a window length or a fixed float parameter like the `ta.alma` offset, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, `math.max`, `math.min`, `nz`, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for `nz` of a calculation with a sign, `+`, `-`, `*` or `%` (`ta.rsi(close, nz(n + 1))`), for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length inside any request (`ta.atr(-n)`). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`) and fixed float parameters (`ta.alma(close, 9, o / 2, 6)` with `o = input.float(1.7)`). A function that can read a length with `math.max`, `math.min` or `nz` when the call runs, such as `ta.sma`, does that instead, outside requests. Reported once for each argument and value, and for a request only when the script has no error. |
+| W0011 | warning | The `active` condition of an input has no description for the host, so the input always stays enabled, also where the condition is false. Examples are a value taken from a destructured tuple, from a variable that an `if` changes, and from a built-in call that hosts do not evaluate (`math.round(x, 1)`) |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
 canonical meaning as the doc comment); emission sites reference the constants,

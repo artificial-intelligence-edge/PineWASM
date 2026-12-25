@@ -3230,7 +3230,6 @@ fn tuple_user_call_in_scalar_position_is_e0225() {
         "plot(inner(close))\n",
         "y = inner(close)\nplot(close)\n",
         "plot(g(inner(close)))\n",
-        "if c\n    inner(close)\nplot(close)\n",
     ] {
         let (_dump, diagnostics) = check(&format!("{header}{body}"));
         assert_eq!(error_codes(&diagnostics), ["E0225"], "{body}");

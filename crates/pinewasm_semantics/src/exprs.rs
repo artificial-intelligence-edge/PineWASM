@@ -70,9 +70,9 @@ impl<'r> Analyzer<'r> {
         // A tuple expression is legal only as the *immediate* expression of a
         // destructuring RHS or a function-body tail. Consume the permission
         // here so it never propagates into sub-expressions: `[a, b] + 1`
-        // analyzes `[a, b]` as an illegal (nested) tuple. A call to a
-        // tuple-returning user function in that position forwards its tuple,
-        // optionally inside parentheses. The call's arguments are analyzed
+        // analyzes `[a, b]` as an illegal (nested) tuple. A call that returns
+        // a tuple (a user function or a tuple `ta.*` function) in that position
+        // forwards it, optionally inside parentheses. The call's arguments are analyzed
         // with the permission already cleared. `defer_tuple_na` is left set,
         // so the callee's own tail literal defers bare `na` elements exactly
         // as an inline literal would; a tuple literal in argument position is
@@ -203,8 +203,11 @@ impl<'r> Analyzer<'r> {
 
     /// Analyze a tuple expression `[e0, e1, ...]`. Legal only when
     /// `allow_tuple` (a destructuring RHS or a function-body tail); anywhere
-    /// else is `E0225`. Elements are analyzed as ordinary scalar expressions
-    /// (a tuple cannot nest inside a tuple element). The node's `ty` is
+    /// else is `E0225`. Elements are analyzed as ordinary scalar expressions,
+    /// and none may be a tuple itself: a method or library call that returns
+    /// one is `E0225` here. An element may be a call that returns nothing
+    /// (`[array.push(a, x), x]`); it runs in its place, and reading the target
+    /// it is destructured into is an error. The node's `ty` is
     /// `Void` — a tuple has no scalar type — and its qualifier is the join of
     /// the elements'.
     pub(crate) fn analyze_tuple_expr(
@@ -242,6 +245,14 @@ impl<'r> Analyzer<'r> {
                 self.analyze_expr(element)
             };
             if hir.ty.is_error() {
+                any_error = true;
+            } else if matches!(hir.kind, HirExprKind::Tuple { .. }) {
+                self.error(
+                    codes::E0225,
+                    "a tuple cannot be an element of another tuple",
+                    element.span(),
+                    "this call returns a tuple; an element is a single value",
+                );
                 any_error = true;
             }
             qualifier = qualifier.join(hir.qualifier);
@@ -1474,6 +1485,12 @@ impl<'r> Analyzer<'r> {
     /// (`na or true = true`, `na and false = false`). The else-branch combine is
     /// itself a pure-operand `Binary`, so its own CSIL guard is a harmless no-op
     /// there (the lhs is known non-decisive on that path).
+    ///
+    /// The slots decide only when each side runs, not how fixed it is: `L` is
+    /// as fixed as the lhs, and `R` as fixed as `lhs op rhs`. A side that
+    /// reads a persistent variable whose later writes can carry over to the
+    /// next bar, such as a `var` counter inside a helper, is a series here,
+    /// whatever its own qualifier says.
     pub(crate) fn short_circuit_logical(
         &mut self,
         op: BinOp,
@@ -1482,14 +1499,24 @@ impl<'r> Analyzer<'r> {
         mut rhs_stmts: Vec<HirStmt>,
         span: Span,
     ) -> HirExpr {
-        let qualifier = lhs_hir
-            .qualifier
-            .join(rhs_hir.qualifier)
-            .join(Qualifier::Series);
+        let fixed_as = |side: &HirExpr| {
+            if self.temporal_dependencies(side) {
+                Qualifier::Series
+            } else {
+                side.qualifier
+            }
+        };
+        let l_qualifier = fixed_as(&lhs_hir);
+        let qualifier = l_qualifier.join(fixed_as(&rhs_hir));
         // `L`: evaluate the lhs exactly once (it may carry per-site `ta.*`
         // state, so it must not be duplicated into both the test and combine).
         let l_slot = self.allocate_synthetic_slot(Type::Bool, span);
         let l_sym = SymbolId(l_slot.0);
+        let r_slot = self.allocate_synthetic_slot(Type::Bool, span);
+        let r_sym = SymbolId(r_slot.0);
+        self.symbols[l_sym.0 as usize].qualifier = l_qualifier;
+        self.symbols[r_sym.0 as usize].qualifier = qualifier;
+        self.keep_run_constant_facts(l_sym, &lhs_hir);
         self.pending_stmts.push(HirStmt::Assign {
             symbol: l_sym,
             value: lhs_hir,
@@ -1502,7 +1529,7 @@ impl<'r> Analyzer<'r> {
                 offset: 0,
             },
             ty: Type::Bool,
-            qualifier: Qualifier::Series,
+            qualifier: l_qualifier,
             span,
         };
         let bool_lit = |value: bool| HirExpr {
@@ -1514,8 +1541,6 @@ impl<'r> Analyzer<'r> {
         // `or` short-circuits to `true` when `L == true`; `and` to `false` when
         // `L == false`.
         let decisive = matches!(op, BinOp::Or);
-        let r_slot = self.allocate_synthetic_slot(Type::Bool, span);
-        let r_sym = SymbolId(r_slot.0);
         let cond = HirExpr {
             kind: HirExprKind::Binary {
                 op: BinOp::Eq,
@@ -1523,7 +1548,7 @@ impl<'r> Analyzer<'r> {
                 rhs: Box::new(bool_lit(decisive)),
             },
             ty: Type::Bool,
-            qualifier: Qualifier::Series,
+            qualifier: l_qualifier,
             span,
         };
         let then_branch = vec![HirStmt::Assign {
@@ -1543,12 +1568,16 @@ impl<'r> Analyzer<'r> {
             qualifier,
             span,
         };
+        self.keep_run_constant_facts(r_sym, &combine);
         rhs_stmts.push(HirStmt::Assign {
             symbol: r_sym,
             value: combine,
             init: false,
             span,
         });
+        // Like every statement an expression hoists, this `if` and the store
+        // of `L` are observed for later changes: a side that a later line
+        // changes makes both slots change too.
         self.pending_stmts.push(HirStmt::If {
             cond,
             then_branch,
@@ -1563,6 +1592,23 @@ impl<'r> Analyzer<'r> {
             ty: Type::Bool,
             qualifier,
             span,
+        }
+    }
+
+    /// Let a hidden slot keep what is known before the run about the value it
+    /// captures, as a variable declared with it would: its constant, the
+    /// inputs and constants it is calculated from, and whether the script's
+    /// own values fix it. Metadata such as `active =`, a request timeframe,
+    /// and a request under an `if` it decides read these instead of the
+    /// statements that store the slot. The inputs it reads are kept even when
+    /// the value cannot be described for the host, so `active =` still lists
+    /// them, as it does for the same expression written in place.
+    fn keep_run_constant_facts(&mut self, slot: SymbolId, value: &HirExpr) {
+        let origin = self.active_origin(value);
+        let source_closed = self.source_closed_active_expr_is_proven(value);
+        self.record_slot_origin(slot, origin, source_closed);
+        if let Some(constant) = self.const_input_value_from_hir(value) {
+            self.const_input_values.insert(slot, constant);
         }
     }
 
@@ -2202,6 +2248,8 @@ impl<'r> Analyzer<'r> {
         self.temporal_binding(slot_symbol, &cond_hir);
         self.temporal_binding(slot_symbol, &then_val);
         self.temporal_binding(slot_symbol, &else_val);
+        let whole = Self::select_expr(cond_hir.clone(), then_val.clone(), else_val.clone());
+        self.record_selected_value(slot_symbol, qualifier, &whole, true);
         let branches = crate::branch_prefixes::finish_branches(
             then_block,
             HirStmt::Assign {
@@ -2429,12 +2477,11 @@ impl<'r> Analyzer<'r> {
         let mut conds: Vec<HirExpr> = Vec::new();
         let mut bodies: Vec<Vec<HirStmt>> = Vec::new();
         let mut tail_else: Vec<HirStmt> = Vec::new();
-        // Host-resolvable form of the whole switch, as `(cond, value)` pairs
-        // plus the default. Any arm with statements of its own, or a part the
-        // input expression language cannot carry, drops it.
-        let mut active_arms = Some(Vec::new());
-        let mut active_default: Option<InputActiveExpr> = None;
-        let mut source_closed_active_origin = true;
+        // The conditions and values of the arms, for the host's description of
+        // the whole switch (see `record_selected_value`).
+        let mut selected: Vec<(HirExpr, HirExpr)> = Vec::new();
+        let mut selected_default: Option<HirExpr> = None;
+        let mut plain = true;
         for arm in arms {
             let value = self.coerce_arm_value(arm.value, arm.is_na, &result_ty, span);
             self.temporal_binding(slot_symbol, &value);
@@ -2442,30 +2489,12 @@ impl<'r> Analyzer<'r> {
                 self.temporal_binding(slot_symbol, condition);
             }
             qualifier = qualifier.join(value.qualifier);
-            if arm.block.is_empty() {
-                source_closed_active_origin &= self.source_closed_active_expr_is_proven(&value);
-                let active_value = self.input_active_expr_from_hir(&value);
-                match (arm.is_default, &arm.cond, active_value) {
-                    (true, _, Some(active_value)) => {
-                        active_default.get_or_insert(active_value);
-                    }
-                    (false, Some(cond), Some(active_value)) => {
-                        source_closed_active_origin &=
-                            self.source_closed_active_expr_is_proven(cond);
-                        let constant = self.source_constant_condition(cond);
-                        let active_cond = self.input_active_expr_from_hir(cond);
-                        match (active_arms.as_mut(), active_cond) {
-                            (Some(pairs), Some(active_cond)) => {
-                                pairs.push((constant, active_cond, active_value));
-                            }
-                            _ => active_arms = None,
-                        }
-                    }
-                    _ => active_arms = None,
+            plain &= arm.block.is_empty();
+            match &arm.cond {
+                Some(cond) if !arm.is_default => selected.push((cond.clone(), value.clone())),
+                _ => {
+                    selected_default.get_or_insert_with(|| value.clone());
                 }
-            } else {
-                active_arms = None;
-                source_closed_active_origin = false;
             }
             let mut block = arm.block;
             block.push(HirStmt::Assign {
@@ -2486,19 +2515,20 @@ impl<'r> Analyzer<'r> {
             }
         }
         // No default arm: bool stores false; other types store missing.
+        let missing = HirExpr {
+            kind: if result_ty == Type::Bool {
+                HirExprKind::ConstBool(false)
+            } else {
+                HirExprKind::ConstNa
+            },
+            ty: result_ty.clone(),
+            qualifier: Qualifier::Const,
+            span,
+        };
         if !has_default {
             tail_else = vec![HirStmt::Assign {
                 symbol: slot_symbol,
-                value: HirExpr {
-                    kind: if result_ty == Type::Bool {
-                        HirExprKind::ConstBool(false)
-                    } else {
-                        HirExprKind::ConstNa
-                    },
-                    ty: result_ty.clone(),
-                    qualifier: Qualifier::Const,
-                    span,
-                },
+                value: missing.clone(),
                 init: false,
                 span,
             }];
@@ -2508,47 +2538,11 @@ impl<'r> Analyzer<'r> {
         self.observe_temporal_pending(std::slice::from_ref(&chain));
         self.pending_stmts.push(chain);
         self.symbols[slot_symbol.0 as usize].qualifier = qualifier;
-        // A switch fixed for the run (`offset = switch alignInput => 0 => -1`)
-        // gets the same host-resolvable origin a ternary has, so style scalars
-        // and `active` arguments that read it bind instead of falling back.
-        // A literal-backed Simple result also carries this input-free tree.
-        // Opaque Simple host context still fails the separate source proof.
-        if qualifier <= Qualifier::Input
-            || (qualifier == Qualifier::Simple && source_closed_active_origin)
-        {
-            if let Some(pairs) = active_arms {
-                let missing = if result_ty == Type::Bool {
-                    InputActiveExpr::Value {
-                        value: InputValue::Bool(false),
-                    }
-                } else {
-                    InputActiveExpr::Na
-                };
-                let tail = if has_default {
-                    active_default
-                } else {
-                    Some(missing)
-                };
-                if let Some(tail) = tail {
-                    let origin = pairs.into_iter().rev().fold(
-                        tail,
-                        |when_false, (constant, condition, when_true)| match constant {
-                            Some(true) => when_true,
-                            Some(false) => when_false,
-                            None => InputActiveExpr::Ternary {
-                                condition: Box::new(condition),
-                                when_true: Box::new(when_true),
-                                when_false: Box::new(when_false),
-                            },
-                        },
-                    );
-                    self.input_active_origins.insert(slot_symbol, origin);
-                    if source_closed_active_origin {
-                        self.source_closed_active_origins.insert(slot_symbol);
-                    }
-                }
-            }
-        }
+        let whole = selected.into_iter().rev().fold(
+            selected_default.unwrap_or(missing),
+            |when_false, (cond, when_true)| Self::select_expr(cond, when_true, when_false),
+        );
+        self.record_selected_value(slot_symbol, qualifier, &whole, !plain);
         HirExpr {
             kind: HirExprKind::ReadVar {
                 symbol: slot_symbol,
@@ -2558,6 +2552,54 @@ impl<'r> Analyzer<'r> {
             qualifier,
             span,
         }
+    }
+
+    /// `cond ? when_true : when_false`, for two values of one type.
+    fn select_expr(cond: HirExpr, when_true: HirExpr, when_false: HirExpr) -> HirExpr {
+        HirExpr {
+            ty: when_true.ty.clone(),
+            qualifier: cond
+                .qualifier
+                .join(when_true.qualifier)
+                .join(when_false.qualifier),
+            span: cond.span,
+            kind: HirExprKind::Ternary {
+                cond: Box::new(cond),
+                then_e: Box::new(when_true),
+                else_e: Box::new(when_false),
+            },
+        }
+    }
+
+    /// Keep what is known for the host about the hidden slot that an `if` or
+    /// `switch` used as a value stores its result in. `whole` is the result
+    /// as nested ternaries. When it is fixed for the run
+    /// (`offset = switch alignInput => 0 => -1`), it gets the same
+    /// host-resolvable origin a ternary has. A variable of a block that
+    /// `whole` reads has its own origin, which any later write clears.
+    ///
+    /// `active` arguments follow the inputs through every such origin. Style
+    /// scalars and request timeframes bind only to the one of a `switch`
+    /// without statements in its blocks (`active_only` is false). A
+    /// literal-backed Simple result of such a `switch` also carries this
+    /// input-free tree, while an opaque Simple host context fails the separate
+    /// source proof.
+    fn record_selected_value(
+        &mut self,
+        slot: SymbolId,
+        qualifier: Qualifier,
+        whole: &HirExpr,
+        active_only: bool,
+    ) {
+        let source_closed = !active_only && self.source_closed_active_expr_is_proven(whole);
+        if qualifier > Qualifier::Input && !(qualifier == Qualifier::Simple && source_closed) {
+            return;
+        }
+        let mut origin = self.active_origin(whole);
+        if let HostDescription::Complete(described) = &mut origin.description {
+            Rc::make_mut(described).active_only |= active_only;
+        }
+        self.record_slot_origin(slot, origin, source_closed);
     }
 
     /// The unmatched path supplies one missing value per tuple component.

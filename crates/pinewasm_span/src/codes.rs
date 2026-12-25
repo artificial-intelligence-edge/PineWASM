@@ -190,11 +190,13 @@ pub const E0249: &str = "E0249";
 /// Loop-result expressions parse for v5-to-v6 migration, but the compiler
 /// does not yet lower a `for`, `for...in`, or `while` value expression.
 pub const E0250: &str = "E0250";
-/// A `strategy.risk.*` argument whose value, with the variables it reads
-/// substituted by their defining expressions, is larger than the compiler
-/// hoists (`pinewasm_mir::MAX_RISK_OPERAND_NODES` nodes or
+/// A `strategy.risk.*` argument that cannot be evaluated ahead of the script.
+/// Its value, with the variables it reads substituted by their defining
+/// expressions, is larger than the compiler hoists
+/// (`pinewasm_mir::MAX_RISK_OPERAND_NODES` nodes or
 /// `pinewasm_mir::MAX_RISK_OPERAND_DEPTH` nested levels, and
-/// `pinewasm_mir::MAX_RISK_HOISTED_NODES` nodes for the whole script).
+/// `pinewasm_mir::MAX_RISK_HOISTED_NODES` nodes for the whole script), or it
+/// has no single value there, because the loop around it changes what it reads.
 pub const E0251: &str = "E0251";
 /// A persistent value may carry a later write, and the compiler cannot prove
 /// that the value is fixed for a metadata or other weak-qualified consumer.
@@ -240,3 +242,6 @@ pub const W0009: &str = "W0009";
 /// from an input, so the call keeps the value the input defaults give and a
 /// selected input does not change it.
 pub const W0010: &str = "W0010";
+/// The `active` argument of an input reads a value that has no description
+/// for the host, so the input always stays enabled.
+pub const W0011: &str = "W0011";

@@ -28,6 +28,125 @@ enum ActiveScalar {
     Enum(String, u32),
 }
 
+/// The most JSON a request selector chosen by inputs may take, in bytes.
+pub(crate) const MAX_REQUEST_SELECTOR_BYTES: usize = 64 * 1024;
+
+/// The most nodes that the recorded description of a value may have.
+///
+/// A description holds a copy of the description of every variable it reads,
+/// so without a limit it can double at each variable of a chain. The limit
+/// keeps what is recorded linear in the number of variables. A request
+/// selector is never over it, because each of its nodes takes at least 24
+/// bytes of its JSON, and a binding or an `active` expression has a far lower
+/// limit of its own ([`pinewasm_hir::MAX_INPUT_ACTIVE_EXPRESSION_NODES`]).
+pub(crate) const MAX_DESCRIBED_NODES: usize = MAX_REQUEST_SELECTOR_BYTES / 24;
+
+/// The bytes of text that count as one more node of a description.
+const DESCRIBED_TEXT_BYTES_PER_NODE: usize = 32;
+
+/// The description of a value for the host, with its number of nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DescribedValue {
+    pub(crate) expression: InputActiveExpr,
+    pub(crate) nodes: usize,
+    /// A part of it is the value of an `if`, or of a `switch` whose blocks have
+    /// statements of their own. Only `active =` reads such a description. A
+    /// style takes the value from the run instead, and a request does not
+    /// accept it.
+    pub(crate) active_only: bool,
+}
+
+/// Whether a value can be described for the host.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum HostDescription {
+    /// Yes, by this expression. Variables that only copy a value share it.
+    Complete(Rc<DescribedValue>),
+    /// Yes, but the expression has more than [`MAX_DESCRIBED_NODES`] nodes and
+    /// is not kept.
+    TooLarge,
+    /// No: a part of it has no form in the host's expression language.
+    Unsupported,
+}
+
+/// What is recorded for the host about the value of a symbol.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ActiveOrigin {
+    pub(crate) description: HostDescription,
+    /// The inputs the value reads, in ascending order. `active =` lists them
+    /// even when the value itself has no description.
+    inputs: Vec<u32>,
+}
+
+impl ActiveOrigin {
+    /// Whether the value can be described and reads no input. Host chart
+    /// values can be literals of the description too, so this is no proof
+    /// that the script alone fixes the value.
+    pub(crate) fn is_input_free(&self) -> bool {
+        self.description != HostDescription::Unsupported && self.inputs.is_empty()
+    }
+}
+
+/// The size of a description while it is built.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct DescriptionSize {
+    nodes: usize,
+    /// The limit was passed. The rest of the value is still visited, to tell
+    /// a value that is only too large from one that cannot be described, but
+    /// no other description is copied into the result, which is dropped.
+    too_large: bool,
+    /// See [`DescribedValue::active_only`].
+    active_only: bool,
+}
+
+impl DescriptionSize {
+    /// Count `nodes` more; whether the description still fits.
+    pub(crate) fn add(&mut self, nodes: usize) -> bool {
+        self.nodes = self.nodes.saturating_add(nodes);
+        self.too_large |= self.nodes > MAX_DESCRIBED_NODES;
+        !self.too_large
+    }
+
+    /// Count a recorded description that is copied in; whether it still fits.
+    pub(crate) fn add_described(&mut self, described: &DescribedValue) -> bool {
+        self.active_only |= described.active_only;
+        self.add(described.nodes)
+    }
+
+    /// The result of building `expression` with this size.
+    pub(crate) fn describe(&self, expression: Option<InputActiveExpr>) -> HostDescription {
+        match expression {
+            None => HostDescription::Unsupported,
+            // `active =` refuses what is too large, but only warns about what
+            // it cannot read, as it does for this value elsewhere.
+            Some(_) if self.too_large && self.active_only => HostDescription::Unsupported,
+            Some(_) if self.too_large => HostDescription::TooLarge,
+            Some(expression) => HostDescription::Complete(Rc::new(DescribedValue {
+                expression,
+                nodes: self.nodes,
+                active_only: self.active_only,
+            })),
+        }
+    }
+}
+
+fn active_expr_nodes(expression: &InputActiveExpr) -> usize {
+    1 + match expression {
+        InputActiveExpr::Value { .. } | InputActiveExpr::Na | InputActiveExpr::Input { .. } => 0,
+        InputActiveExpr::Unary { operand, .. } => active_expr_nodes(operand),
+        InputActiveExpr::Binary { lhs, rhs, .. } => active_expr_nodes(lhs) + active_expr_nodes(rhs),
+        InputActiveExpr::Ternary {
+            condition,
+            when_true,
+            when_false,
+        } => {
+            active_expr_nodes(condition)
+                + active_expr_nodes(when_true)
+                + active_expr_nodes(when_false)
+        }
+        InputActiveExpr::Call { args, .. } => args.iter().map(active_expr_nodes).sum(),
+    }
+}
+
 /// Semantic type of a runtime input read. This stays in the analyzer rather
 /// than on the host-facing [`InputKind`] DTO so facade users do not inherit an
 /// implementation-only HIR type through an otherwise public inherent method.
@@ -631,15 +750,30 @@ impl<'r> Analyzer<'r> {
             return None;
         }
 
-        let expression = self.input_active_expr_from_hir(&hir);
-        let mut dependencies = Vec::new();
-        if let Some(expression) = &expression {
-            Self::collect_active_expr_dependencies(expression, &mut dependencies);
-        } else {
-            self.collect_active_dependencies(&hir, &mut dependencies);
-        }
-        dependencies.sort_unstable();
-        dependencies.dedup();
+        let origin = self.active_origin(&hir);
+        let mut dependencies = origin.inputs;
+        let expression = match origin.description {
+            HostDescription::Complete(described)
+                if fits_binding_protocol_limits(&described.expression) =>
+            {
+                Some(described.expression.clone())
+            }
+            HostDescription::Complete(described) if described.active_only => None,
+            HostDescription::Complete(_) | HostDescription::TooLarge => {
+                self.error(
+                    codes::E0230,
+                    format!("`{callee}` argument `active` is too large for the host"),
+                    arg.span(),
+                    format!(
+                        "with the variables it reads replaced by their values, this has more than {} parts or {} nested levels",
+                        pinewasm_hir::MAX_INPUT_ACTIVE_EXPRESSION_NODES,
+                        pinewasm_hir::MAX_INPUT_ACTIVE_EXPRESSION_DEPTH
+                    ),
+                );
+                return None;
+            }
+            HostDescription::Unsupported => None,
+        };
         let direct = self.input_origin_for_expr(&hir);
         if let Some(direct) = direct {
             if !dependencies.contains(&direct.input) {
@@ -647,17 +781,31 @@ impl<'r> Analyzer<'r> {
                 dependencies.sort_unstable();
             }
         }
+        // Without a description the host cannot follow the inputs, so a value
+        // worked out at their defaults would hold for good. It counts only
+        // when the condition reads no input.
         let default = match expression
             .as_ref()
             .and_then(|expression| self.eval_input_active_expr(expression))
-            .or_else(|| self.eval_active_scalar(&hir))
-        {
+            .or_else(|| {
+                (expression.is_some() || direct.is_some() || dependencies.is_empty())
+                    .then(|| self.eval_active_scalar(&hir))
+                    .flatten()
+            }) {
             Some(ActiveScalar::Bool(value)) => value,
             // A computed `na` bool is false when used as a condition.
             Some(ActiveScalar::Na) => false,
-            // A valid but host-opaque input bool expression remains enabled
-            // until a richer expression evaluator is available.
-            _ => true,
+            // A valid input bool that has no description for the host leaves
+            // the input enabled, whatever its value is.
+            _ => {
+                self.warning(
+                    codes::W0011,
+                    format!("`{callee}` argument `active` cannot be worked out before the run"),
+                    arg.span(),
+                    "PineWASM cannot describe this value to the host, so the input always stays enabled",
+                );
+                true
+            }
         };
         Some(InputActive {
             default,
@@ -667,8 +815,105 @@ impl<'r> Analyzer<'r> {
         })
     }
 
+    /// What is known for the host about the value of `expr` here.
+    pub(crate) fn active_origin(&self, expr: &HirExpr) -> ActiveOrigin {
+        let description = self.describe_for_host(expr);
+        let mut inputs = Vec::new();
+        if let HostDescription::Complete(described) = &description {
+            Self::collect_active_expr_dependencies(&described.expression, &mut inputs);
+        } else {
+            self.collect_active_dependencies(expr, &mut inputs);
+        }
+        inputs.sort_unstable();
+        inputs.dedup();
+        ActiveOrigin {
+            description,
+            inputs,
+        }
+    }
+
+    /// Keep what is known for the host about the value of `symbol`, and
+    /// whether the script's own values fix it. A value that cannot be
+    /// described leaves nothing to keep.
+    pub(crate) fn record_active_origin(
+        &mut self,
+        symbol: SymbolId,
+        origin: ActiveOrigin,
+        source_closed: bool,
+    ) {
+        if origin.description == HostDescription::Unsupported {
+            return;
+        }
+        self.input_active_origins.insert(symbol, origin);
+        if source_closed {
+            self.source_closed_active_origins.insert(symbol);
+        }
+    }
+
+    /// [`Self::record_active_origin`] for a hidden slot that stands for an
+    /// expression. When its value cannot be described, the inputs it reads
+    /// are kept, so `active =` lists them as for the expression itself.
+    pub(crate) fn record_slot_origin(
+        &mut self,
+        slot: SymbolId,
+        origin: ActiveOrigin,
+        source_closed: bool,
+    ) {
+        if origin.description == HostDescription::Unsupported && !origin.inputs.is_empty() {
+            self.input_active_origins.insert(slot, origin);
+        } else {
+            self.record_active_origin(slot, origin, source_closed);
+        }
+    }
+
+    /// The expression that describes `expr` for styles and requests, unless it
+    /// has none, is over [`MAX_DESCRIBED_NODES`] or is for `active =` only.
     pub(crate) fn input_active_expr_from_hir(&self, expr: &HirExpr) -> Option<InputActiveExpr> {
+        match self.describe_for_host(expr) {
+            HostDescription::Complete(described) if !described.active_only => {
+                Some(described.expression.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn describe_for_host(&self, expr: &HirExpr) -> HostDescription {
+        if let HirExprKind::ReadVar { symbol, offset: 0 } = &expr.kind {
+            return self
+                .input_active_origins
+                .get(symbol)
+                .map_or(HostDescription::Unsupported, |origin| {
+                    origin.description.clone()
+                });
+        }
+        let mut size = DescriptionSize::default();
+        let expression = self.build_active_expr(expr, &mut size);
+        size.describe(expression)
+    }
+
+    /// [`Self::describe_for_host`] for a part of a value: the expression, or
+    /// `None` when the part has none. Once `size` is past the limit the
+    /// expression is not the value of `expr`, and the caller drops it.
+    pub(crate) fn build_active_expr(
+        &self,
+        expr: &HirExpr,
+        size: &mut DescriptionSize,
+    ) -> Option<InputActiveExpr> {
         let value = |value| Some(InputActiveExpr::Value { value });
+        if let HirExprKind::ReadVar { symbol, offset: 0 } = &expr.kind {
+            return match &self.input_active_origins.get(symbol)?.description {
+                HostDescription::Complete(described) if size.add_described(described) => {
+                    Some(described.expression.clone())
+                }
+                HostDescription::Complete(_) => Some(InputActiveExpr::Na),
+                HostDescription::TooLarge => {
+                    size.too_large = true;
+                    Some(InputActiveExpr::Na)
+                }
+                HostDescription::Unsupported => None,
+            };
+        }
+        size.add(1);
         match &expr.kind {
             HirExprKind::ConstInt(number) => match &expr.ty {
                 Type::Enum(name) => value(InputValue::Enum {
@@ -684,9 +929,14 @@ impl<'r> Analyzer<'r> {
             // A display set binds as the union of its member names, the form
             // the host binding reads, never as our canonical wire token.
             HirExprKind::ConstString(string) if expr.ty.is_plot_display() => {
-                pinewasm_hir::display_set::binding_expr(pinewasm_hir::display_set::mask(string)?)
+                let set = pinewasm_hir::display_set::binding_expr(
+                    pinewasm_hir::display_set::mask(string)?,
+                )?;
+                size.add(active_expr_nodes(&set) - 1);
+                Some(set)
             }
             HirExprKind::ConstString(string) if string.len() <= MAX_INPUT_ACTIVE_STRING_BYTES => {
+                size.add(string.len() / DESCRIBED_TEXT_BYTES_PER_NODE);
                 value(InputValue::String(string.clone()))
             }
             HirExprKind::ConstColor { r, g, b, t } => value(InputValue::Color {
@@ -697,19 +947,16 @@ impl<'r> Analyzer<'r> {
             }),
             HirExprKind::ConstNa => Some(InputActiveExpr::Na),
             HirExprKind::ReadInput { input } => Some(InputActiveExpr::Input { input: *input }),
-            HirExprKind::ReadVar { symbol, offset: 0 } => {
-                self.input_active_origins.get(symbol).cloned()
-            }
             HirExprKind::Unary { op, operand } => Some(InputActiveExpr::Unary {
                 op: match op {
                     UnOp::Not => InputActiveUnaryOp::Not,
                     UnOp::Neg => InputActiveUnaryOp::Neg,
                 },
-                operand: Box::new(self.input_active_expr_from_hir(operand)?),
+                operand: Box::new(self.build_active_expr(operand, size)?),
             }),
             HirExprKind::IntToFloat(operand) => Some(InputActiveExpr::Unary {
                 op: InputActiveUnaryOp::IntToFloat,
-                operand: Box::new(self.input_active_expr_from_hir(operand)?),
+                operand: Box::new(self.build_active_expr(operand, size)?),
             }),
             HirExprKind::Binary { op, lhs, rhs } => Some(InputActiveExpr::Binary {
                 op: match op {
@@ -727,20 +974,20 @@ impl<'r> Analyzer<'r> {
                     BinOp::And => InputActiveBinaryOp::And,
                     BinOp::Or => InputActiveBinaryOp::Or,
                 },
-                lhs: Box::new(self.input_active_expr_from_hir(lhs)?),
-                rhs: Box::new(self.input_active_expr_from_hir(rhs)?),
+                lhs: Box::new(self.build_active_expr(lhs, size)?),
+                rhs: Box::new(self.build_active_expr(rhs, size)?),
             }),
             HirExprKind::Ternary {
                 cond,
                 then_e,
                 else_e,
             } => match self.source_constant_condition(cond) {
-                Some(true) => self.input_active_expr_from_hir(then_e),
-                Some(false) => self.input_active_expr_from_hir(else_e),
+                Some(true) => self.build_active_expr(then_e, size),
+                Some(false) => self.build_active_expr(else_e, size),
                 _ => Some(InputActiveExpr::Ternary {
-                    condition: Box::new(self.input_active_expr_from_hir(cond)?),
-                    when_true: Box::new(self.input_active_expr_from_hir(then_e)?),
-                    when_false: Box::new(self.input_active_expr_from_hir(else_e)?),
+                    condition: Box::new(self.build_active_expr(cond, size)?),
+                    when_true: Box::new(self.build_active_expr(then_e, size)?),
+                    when_false: Box::new(self.build_active_expr(else_e, size)?),
                 }),
             },
             // A run-time display set operation: apply it to the operands'
@@ -751,11 +998,14 @@ impl<'r> Analyzer<'r> {
                     return None;
                 };
                 let union = *self.display_set_ops.get(&SymbolId(left.0))?;
-                pinewasm_hir::display_set::combine_bindings(
-                    union,
-                    &self.input_active_expr_from_hir(lhs)?,
-                    &self.input_active_expr_from_hir(rhs)?,
-                )
+                let lhs = self.build_active_expr(lhs, size)?;
+                let rhs = self.build_active_expr(rhs, size)?;
+                if size.too_large {
+                    return Some(InputActiveExpr::Na);
+                }
+                let set = pinewasm_hir::display_set::combine_bindings(union, &lhs, &rhs)?;
+                size.add(active_expr_nodes(&set));
+                Some(set)
             }
             HirExprKind::CallPure { func, args }
                 if !func.is_strategy() && input_active_call_is_supported(func.name()) =>
@@ -764,7 +1014,7 @@ impl<'r> Analyzer<'r> {
                     function: func.name().to_string(),
                     args: args
                         .iter()
-                        .map(|arg| self.input_active_expr_from_hir(arg))
+                        .map(|arg| self.build_active_expr(arg, size))
                         .collect::<Option<Vec<_>>>()?,
                 })
             }
@@ -772,33 +1022,12 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Preserve the input-free host expression used for Simple switch capture
-    /// bindings. Host chart values can serialize as Value too, so an empty
-    /// input-dependency list is deliberately not a source-closure proof.
-    pub(crate) fn input_free_active_expr_from_hir(
-        &self,
-        expr: &HirExpr,
-    ) -> Option<InputActiveExpr> {
-        let expression = self.input_active_expr_from_hir(expr)?;
-        let mut dependencies = Vec::new();
-        Self::collect_active_expr_dependencies(&expression, &mut dependencies);
-        dependencies.is_empty().then_some(expression)
-    }
-
-    /// Prove source closure independently of the host binding representation.
-    /// The existing serializer still bounds the supported expression language;
-    /// its output and dependency/default semantics are unchanged.
-    pub(crate) fn source_closed_active_expr_from_hir(
-        &self,
-        expr: &HirExpr,
-    ) -> Option<InputActiveExpr> {
-        let expression = self.input_free_active_expr_from_hir(expr)?;
-        self.source_closed_active_leaves_are_proven(expr)
-            .then_some(expression)
-    }
-
+    /// Prove source closure independently of the host binding representation:
+    /// every leaf is a source literal, and the expression language of the host
+    /// can hold the value, whatever its size.
     pub(crate) fn source_closed_active_expr_is_proven(&self, expr: &HirExpr) -> bool {
-        self.source_closed_active_expr_from_hir(expr).is_some()
+        self.source_closed_active_leaves_are_proven(expr)
+            && self.describe_for_host(expr) != HostDescription::Unsupported
     }
 
     fn source_closed_active_leaves_are_proven(&self, expr: &HirExpr) -> bool {
@@ -1189,6 +1418,9 @@ impl<'r> Analyzer<'r> {
             HirExprKind::ReadVar { symbol, offset: 0 } => {
                 if let Some(origin) = self.input_origins.get(symbol) {
                     out.push(origin.input);
+                }
+                if let Some(origin) = self.input_active_origins.get(symbol) {
+                    out.extend(&origin.inputs);
                 }
             }
             HirExprKind::Unary { operand, .. } | HirExprKind::IntToFloat(operand) => {
@@ -2195,5 +2427,113 @@ impl<'r> Analyzer<'r> {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod description_limit_tests {
+    use super::*;
+
+    fn read(symbol: SymbolId) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::ReadVar { symbol, offset: 0 },
+            ty: Type::Bool,
+            qualifier: Qualifier::Input,
+            span: Span::dummy(),
+        }
+    }
+
+    fn both(lhs: HirExpr, rhs: HirExpr) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::Binary {
+                op: BinOp::And,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            ..read(SymbolId(0))
+        }
+    }
+
+    /// Each variable reads the one before it twice, so its description would
+    /// double. Past the limit only the inputs are kept, and whatever reads
+    /// such a variable is past it too.
+    #[test]
+    fn a_description_past_the_limit_keeps_only_its_inputs() {
+        let mut analyzer = Analyzer::new(
+            BuiltinRegistry::standard_ref(),
+            ImportedLibraries::default(),
+        );
+        let input = HirExpr {
+            kind: HirExprKind::ReadInput { input: 7 },
+            ..read(SymbolId(0))
+        };
+        let origin = analyzer.active_origin(&input);
+        analyzer.record_active_origin(SymbolId(0), origin, false);
+        for step in 1..=20 {
+            let previous = read(SymbolId(step - 1));
+            let origin = analyzer.active_origin(&both(previous.clone(), previous));
+            assert_eq!(origin.inputs, [7], "step {step}");
+            // 2^(step + 1) - 1 nodes.
+            let nodes = (2usize << step) - 1;
+            match &origin.description {
+                HostDescription::Complete(described) => {
+                    assert_eq!(described.nodes, nodes);
+                    assert_eq!(active_expr_nodes(&described.expression), nodes);
+                    assert!(nodes <= MAX_DESCRIBED_NODES);
+                }
+                HostDescription::TooLarge => assert!(nodes > MAX_DESCRIBED_NODES, "step {step}"),
+                HostDescription::Unsupported => panic!("step {step} can be described"),
+            }
+            analyzer.record_active_origin(SymbolId(step), origin, false);
+        }
+        // A variable that only copies another one shares its description.
+        let small = read(SymbolId(3));
+        let (HostDescription::Complete(original), HostDescription::Complete(copy)) = (
+            &analyzer.input_active_origins[&SymbolId(3)].description,
+            analyzer.describe_for_host(&small),
+        ) else {
+            panic!("a small description is kept");
+        };
+        assert!(Rc::ptr_eq(original, &copy));
+        // Too large is not the same as impossible to describe.
+        let large = read(SymbolId(20));
+        let unknown = read(SymbolId(99));
+        assert_eq!(
+            analyzer.describe_for_host(&large),
+            HostDescription::TooLarge
+        );
+        for (lhs, rhs) in [
+            (large.clone(), unknown.clone()),
+            (unknown.clone(), large.clone()),
+        ] {
+            assert_eq!(
+                analyzer.describe_for_host(&both(lhs, rhs)),
+                HostDescription::Unsupported
+            );
+        }
+        assert_eq!(analyzer.active_origin(&both(large, unknown)).inputs, [7]);
+    }
+
+    /// Text counts by its length, so a chain cannot pile up long strings.
+    #[test]
+    fn long_text_counts_toward_the_limit() {
+        let analyzer = Analyzer::new(
+            BuiltinRegistry::standard_ref(),
+            ImportedLibraries::default(),
+        );
+        let text = |bytes: usize| HirExpr {
+            kind: HirExprKind::ConstString("x".repeat(bytes)),
+            ty: Type::String,
+            ..read(SymbolId(0))
+        };
+        assert!(matches!(
+            analyzer.describe_for_host(&text(MAX_INPUT_ACTIVE_STRING_BYTES)),
+            HostDescription::Complete(_)
+        ));
+        let two = both(
+            text(MAX_INPUT_ACTIVE_STRING_BYTES),
+            text(MAX_INPUT_ACTIVE_STRING_BYTES),
+        );
+        assert_eq!(analyzer.describe_for_host(&two), HostDescription::TooLarge);
     }
 }

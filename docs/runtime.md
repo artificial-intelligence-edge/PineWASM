@@ -887,7 +887,11 @@ temps — which the semantics layer would otherwise hoist ahead of the operator:
 such an rhs lowers to a real branch (`if L == true/false …`) so those
 statements run only when the lhs does not short-circuit (**verified** by
 `or_short_circuits_hoisted_rhs_statements_from_an_inlined_udf` and its `and`
-mirror). An `na` lhs still evaluates the rhs so the strong-Kleene combine below
+mirror). The result takes the stronger qualifier of its two operands either
+way, so `simple bool b = use and f(3) > 0` is accepted when both sides are fixed
+for the run (**verified** by
+`a_right_side_with_statements_is_as_fixed_as_the_same_value_in_a_variable`). An
+`na` lhs still evaluates the rhs so the strong-Kleene combine below
 can decide (**verified** by `na_lhs_still_evaluates_rhs_for_kleene_logic`; this
 records the compiler's existing behavior.
 The ternary `?:` is lazy: a ternary with a non-literal arm lowers
@@ -1417,6 +1421,13 @@ the script through indexed accessor functions:
   broker's opened **same-direction** exposure, dropping the excess of an
   oversized entry. The last value registered on a bar holds.
   **Verified:** `strategy_risk_max_position_size_caps_an_oversized_entry`.
+- The arguments of every `strategy.risk.*` call are evaluated at the start of
+  each execution, ahead of the script. They have the value that the script's
+  own variables hold where the call stands, so a later assignment does not
+  change them. A call in a loop that reads a variable which the same loop
+  changes has no such single value and is refused (`E0251`). **Verified:**
+  `a_risk_limit_ignores_what_a_later_line_changes`,
+  `a_risk_limit_that_differs_between_passes_of_a_loop_is_refused`.
 - `strategy.risk.allow_entry_in(value)` (tag 8) restricts the **entry
   direction**: `strategy.direction.long` blocks short entries,
   `strategy.direction.short` blocks long entries, `strategy.direction.all` (the
@@ -2022,8 +2033,8 @@ constants: an input length is `E0244`. On the chart's own symbol the message
 points to the hand-written `ta.ema` form, which accepts input lengths there;
 a request for another symbol cannot take input lengths in either form. Only that direct form
 is rewritten. A chart-level `ta.macd` component read through a request, a
-helper that destructures `ta.macd` (`E0244`), and a helper that returns the
-`ta.macd` tuple (`E0225`) keep their refusals.
+helper that destructures `ta.macd`, and a helper that returns the `ta.macd`
+tuple are still refused (`E0244`).
 
 Other tuple-returning TA calls, components other than float/bool, persistent
 helper state, effectful prefixes, and components outside the supported

@@ -1,7 +1,7 @@
 //! End-to-end coverage for globally applied `strategy.risk.*` rules.
 
 use pinewasm_compiler::{
-    compile_and_run, CompileOptions, InputValue, MarketData, RunOptions, RuntimeErrorKind,
+    compile, compile_and_run, CompileOptions, InputValue, MarketData, RunOptions, RuntimeErrorKind,
     StrategyOutcome,
 };
 use std::collections::HashMap;
@@ -233,6 +233,34 @@ plot(strategy.position_size)
         3.0,
         "the global prelude must evaluate simple input-dependent arguments at run time"
     );
+}
+
+/// Risk limits are read before the script's first bar, from the definitions of
+/// the values they use. Here the limit depends on an input through a function
+/// on the right side of `and`, whose statements those definitions must include.
+#[test]
+fn a_risk_limit_chosen_through_a_function_follows_the_input() {
+    let source = r#"//@version=6
+strategy("Function risk", initial_capital=10000)
+f(x) =>
+    y = x * 2
+    y
+use_small = input.bool(true)
+small = use_small and f(3) > 0
+strategy.risk.max_position_size(small ? 3.0 : 4.0)
+if bar_index == 0
+    strategy.entry("L", strategy.long, qty=10)
+plot(strategy.position_size)
+"#;
+    let bars = [(10.0, 10.0, 10.0, 10.0); 3];
+    for (use_small, size) in [(true, 3.0), (false, 4.0)] {
+        let options = RunOptions {
+            inputs: HashMap::from([(0, InputValue::Bool(use_small))]),
+            ..RunOptions::default()
+        };
+        let outcome = run_strategy_with_options(source, &bars, &options);
+        assert_eq!(outcome.position.size, size, "use_small = {use_small}");
+    }
 }
 
 #[test]
@@ -586,4 +614,253 @@ fn a_risk_argument_too_large_to_hoist_is_a_compile_error() {
         .map(|diagnostic| diagnostic.code.as_deref())
         .collect::<Vec<_>>();
     assert_eq!(codes, [Some("E0251")]);
+}
+
+/// The limit is what the script's own variable holds where the directive
+/// stands. A later line that changes a value the limit was worked out from
+/// does not change the limit, wherever that line is.
+#[test]
+fn a_risk_limit_ignores_what_a_later_line_changes() {
+    let bars = [
+        (10.0, 11.0, 9.0, 10.0),
+        (10.0, 12.0, 9.0, 11.0),
+        (11.0, 12.0, 8.0, 9.0),
+        (9.0, 12.0, 8.0, 10.0),
+    ];
+    let helpers = "f(x) =>\n    y = x * 2\n    y\n\
+        keeps(bool z) =>\n    t = z\n    t\n\
+        changes(x) =>\n    float y = x * 2\n    r = y > 1\n    y := close\n    r\n\
+        loops(x) =>\n    int y = x\n    r = y > 2\n    for i = 0 to 2\n        y := bar_index\n    r\n";
+    for small in [
+        "k > 2",
+        "on",
+        "k > 2 and f(3) > 0",
+        "on and f(3) > 0",
+        "on and keeps(on)",
+        "k > 9 or f(k) > 5",
+        "true and f(k) > 5",
+        "on and changes(3)",
+        "on and loops(k)",
+        "changes(k)",
+        "(on and f(k) > 0) and (k > 2 or f(1) > 9)",
+        "w == 3 and f(w) > 5",
+    ] {
+        for later in [
+            "k := bar_index\non := close > open",
+            "k := 0\non := false",
+            "if close > open\n    k := 0\n    on := false",
+            "if false\n    k := bar_index\n    on := close > open",
+            "for i = 0 to 1\n    k := bar_index\n    on := not on",
+            "while k > 0\n    k -= 1\n    on := false",
+            "switch\n    close > open => k := 0\n    => on := false",
+            "once\n    k := 0\n    on := false",
+        ] {
+            for directive in [
+                "small = LIMIT\nstrategy.risk.max_position_size(small ? 3.0 : 4.0)\n",
+                "strategy.risk.max_position_size(LIMIT ? 3.0 : 4.0)\n",
+                "if close < 0\n    small = LIMIT\n    strategy.risk.max_position_size(small ? 3.0 : 4.0)\n",
+                "for i = 0 to 1\n    small = LIMIT\n    strategy.risk.max_position_size(small ? 3.0 : 4.0)\n",
+            ] {
+                let directive = directive.replace("LIMIT", small);
+                let source = format!(
+                    "//@version=6\nstrategy(\"Later\", initial_capital=100000)\n{helpers}\
+                     bool on = input.bool(true)\nint k = 3\nvarip int w = k\n{directive}\
+                     if bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=10)\n{later}\n"
+                );
+                let size = run_strategy(&source, &bars).position.size;
+                assert_eq!(size, 3.0, "{source}");
+            }
+        }
+    }
+}
+
+/// The same for the other choice of the input, and for a rule that counts.
+#[test]
+fn a_risk_limit_read_before_a_later_change_follows_the_input() {
+    let source = r#"//@version=6
+strategy("Input flag", initial_capital=100000)
+allow(bool z) =>
+    t = z
+    t
+bool strict = input.bool(true)
+small = strict and allow(true)
+strategy.risk.max_position_size(small ? 3.0 : 4.0)
+strategy.risk.max_intraday_filled_orders(small ? 1 : 100)
+if bar_index == 0
+    strategy.entry("L", strategy.long, qty=10)
+strict := close > open
+"#;
+    let bars = [(10.0, 10.0, 10.0, 10.0); 3];
+    // One filled order is the limit, and it closes the position.
+    let limited = run_strategy(source, &bars);
+    assert_eq!(limited.trades.len(), 1);
+    assert_eq!(limited.trades[0].qty, 3.0);
+    let options = RunOptions {
+        inputs: HashMap::from([(0, InputValue::Bool(false))]),
+        ..RunOptions::default()
+    };
+    let free = run_strategy_with_options(source, &bars, &options);
+    assert!(free.trades.is_empty());
+    assert_eq!(free.position.size, 4.0);
+}
+
+fn error_codes(source: &str) -> Vec<String> {
+    compile(source, CompileOptions::default())
+        .diagnostics
+        .into_iter()
+        .filter(pinewasm_compiler::Diagnostic::is_error)
+        .filter_map(|diagnostic| diagnostic.code)
+        .collect()
+}
+
+/// A loop that changes what the limit was worked out from leaves no single
+/// value to take, so the script is refused.
+#[test]
+fn a_risk_limit_that_differs_between_passes_of_a_loop_is_refused() {
+    let script = |body: &str| {
+        format!("//@version=6\nstrategy(\"Passes\")\nint k = 3\nfor i = 0 to 1\n{body}")
+    };
+    for changing in [
+        "    strategy.risk.max_position_size(k)\n    k := 5\n",
+        "    b = k > 4\n    strategy.risk.max_position_size(b ? 3.0 : 4.0)\n    if i == 0\n        k := 5\n",
+    ] {
+        assert_eq!(error_codes(&script(changing)), ["E0251"], "{changing}");
+    }
+    let settled = "    b = k > 4\n    strategy.risk.max_position_size(b ? 3.0 : 4.0)\n";
+    assert_eq!(error_codes(&script(settled)), Vec::<String>::new());
+}
+
+/// A `var` whose initializer needs statements of its own holds the one value
+/// they leave, so it is as good a limit as the same variable without `var`.
+#[test]
+fn a_risk_limit_may_read_a_persistent_variable_set_through_a_function() {
+    let bars = [(10.0, 10.0, 10.0, 10.0); 4];
+    for definition in [
+        "var int k = lim(n)",
+        "varip int k = lim(n)",
+        "var int k = if n > 5\n    5\nelse\n    n",
+        "var int k = switch\n    n > 5 => 5\n    => n",
+        "int k = keeps(n)",
+        "int k = n > 5 ? 5 : keeps(n)",
+        "var bool big = n > 5 and lim(n) > 0\nint k = big ? 5 : n",
+        "var int j = lim(n)\nvar int k = lim(j)",
+        "int k = 0\nfor i = 0 to 1\n    var int j = lim(n)\n    strategy.risk.max_position_size(j)\nk := 9",
+    ] {
+        let limit = if definition.contains("max_position_size") {
+            ""
+        } else {
+            "strategy.risk.max_position_size(k)\n"
+        };
+        let source = format!(
+            "//@version=6\nstrategy(\"Persistent\", initial_capital=100000)\nn = input.int(3)\n\
+             lim(x) => x > 5 ? 5 : x\n\
+             keeps(x) =>\n    var int a = lim(x)\n    a\n\
+             {definition}\n{limit}\
+             if bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=10)\n"
+        );
+        assert_eq!(run_strategy(&source, &bars).position.size, 3.0, "{source}");
+        let options = RunOptions {
+            inputs: HashMap::from([(0, InputValue::Int(8))]),
+            ..RunOptions::default()
+        };
+        let other = run_strategy_with_options(&source, &bars, &options);
+        assert_eq!(other.position.size, 5.0, "{source}");
+    }
+}
+
+/// A long chain of function terms is as good a limit as the same chain with
+/// each term in a variable.
+#[test]
+fn a_risk_limit_may_depend_on_a_long_chain_of_function_terms() {
+    let bars = [(10.0, 10.0, 10.0, 10.0); 3];
+    for (op, last, size) in [
+        ("and", "f(40) > 0", 3.0),
+        ("and", "f(40) > 99", 4.0),
+        ("or", "f(40) > 79", 3.0),
+        ("or", "f(40) > 99", 4.0),
+    ] {
+        let term = |i: usize| {
+            if i == 40 {
+                last.to_string()
+            } else if op == "and" {
+                format!("f({i}) > 0")
+            } else {
+                format!("f({i}) > 99")
+            }
+        };
+        let first = if op == "and" { "on" } else { "not on" };
+        let mut direct = format!("b = {first}");
+        let mut stored = String::new();
+        let mut names = format!("b = {first}");
+        for i in 1..=40 {
+            direct.push_str(&format!(" {op} {}", term(i)));
+            stored.push_str(&format!("g{i} = {}\n", term(i)));
+            names.push_str(&format!(" {op} g{i}"));
+        }
+        for chain in [direct, format!("{stored}{names}")] {
+            let source = format!(
+                "//@version=6\nstrategy(\"Chain\", initial_capital=100000)\nf(x) =>\n    y = x * 2\n    y\n\
+                 on = input.bool(true)\n{chain}\nstrategy.risk.max_position_size(b ? 3.0 : 4.0)\n\
+                 if bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=10)\n"
+            );
+            assert_eq!(run_strategy(&source, &bars).position.size, size, "{source}");
+        }
+    }
+}
+
+/// The limit does not evaluate a right side that the script skips. Here it
+/// would stop the run.
+#[test]
+fn a_risk_limit_does_not_evaluate_a_side_that_the_script_skips() {
+    for term in ["free or faults(1)", "not free and faults(1)"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"Guard\", initial_capital=100000)\nname = input.string(\"abc\")\n\
+             faults(x) =>\n    y = str.substring(name, 5, 6) == \"x\"\n    y\n\
+             free = input.bool(true)\nb = {term}\nstrategy.risk.max_position_size(b ? 3.0 : 4.0)\n\
+             if bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=10)\n"
+        );
+        let errors = |free: bool| {
+            let options = RunOptions {
+                inputs: HashMap::from([(1, InputValue::Bool(free))]),
+                ..RunOptions::default()
+            };
+            let bars = data(&[(10.0, 10.0, 10.0, 10.0); 3]);
+            let run = compile_and_run(&source, &bars, CompileOptions::default(), &options);
+            assert!(run.diagnostics.is_empty(), "{:?}", run.diagnostics);
+            run.runtime_errors
+        };
+        assert!(errors(true).is_empty(), "{term}");
+        let stopped = errors(false);
+        assert_eq!(stopped.len(), 1, "{term}");
+        assert_eq!(stopped[0].kind, RuntimeErrorKind::StringIndexOutOfBounds);
+    }
+}
+
+/// The title of an enum input, read through a variable.
+#[test]
+fn a_risk_argument_may_read_the_title_of_an_enum_variable() {
+    for argument in ["str.tostring(side)", "title"] {
+        let source = format!(
+            "//@version=6\nenum Side\n    long = \"strategy.direction.long\"\n    short = \"strategy.direction.short\"\n\
+             strategy(\"Title\", initial_capital=100000)\nside = input.enum(Side.long)\n\
+             title = str.tostring(side)\nstrategy.risk.allow_entry_in({argument})\n\
+             if bar_index == 0\n    strategy.entry(\"S\", strategy.short)\n"
+        );
+        let bars = [(10.0, 10.0, 10.0, 10.0); 3];
+        assert_eq!(run_strategy(&source, &bars).position.size, 0.0);
+        let short = RunOptions {
+            inputs: HashMap::from([(
+                0,
+                InputValue::Enum {
+                    name: "Side".to_string(),
+                    index: 1,
+                    member: "short".to_string(),
+                    title: None,
+                },
+            )]),
+            ..RunOptions::default()
+        };
+        let outcome = run_strategy_with_options(&source, &bars, &short);
+        assert_eq!(outcome.position.size, -1.0, "{argument}");
+    }
 }

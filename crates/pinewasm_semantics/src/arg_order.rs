@@ -12,7 +12,8 @@
 //! `plot(array.pop(a), color = f())` the body of `f` ran before the earlier
 //! `array.pop`.
 //!
-//! The fix is local to each call (and each eager binary operator). When an
+//! The fix is local to each call (and each eager binary operator and tuple,
+//! whose elements run left to right as well). When an
 //! argument has been analyzed and a sibling that is analyzed after it may
 //! hoist statements, the parts of the argument whose value a hoisted
 //! statement could change, or that change state themselves, are stored into
@@ -37,11 +38,14 @@
 use crate::*;
 
 /// The direct arguments of one call (or the operands of one eager binary
-/// operator) while it is being analyzed.
+/// operator, or the elements of one tuple) while it is being analyzed.
 pub(crate) struct ArgOrderFrame {
     /// [`Analyzer::arg_order_depth`] of a direct argument's analysis.
     child_depth: u32,
     siblings: Vec<Sibling>,
+    /// These are the elements of a tuple, where a call that returns nothing
+    /// may stand.
+    tuple: bool,
 }
 
 struct Sibling {
@@ -109,6 +113,19 @@ impl<'r> Analyzer<'r> {
             .any(|(i, sibling)| i != index && !sibling.done && sibling.may_hoist);
         if !later_may_hoist || value.ty.is_error() {
             return value;
+        }
+        let returns_nothing =
+            value.ty == Type::Void && !matches!(value.kind, HirExprKind::Tuple { .. });
+        if frame.tuple && returns_nothing {
+            // There is no value to store: the element runs now, and nothing
+            // is left to do in its place.
+            self.pending_stmts.push(HirStmt::Eval { expr: value, span });
+            return HirExpr {
+                kind: HirExprKind::ConstNa,
+                ty: Type::Void,
+                qualifier: Qualifier::Const,
+                span,
+            };
         }
         self.capture_order_sensitive(value)
     }
@@ -204,6 +221,7 @@ impl<'r> Analyzer<'r> {
         (siblings.len() > 1 && siblings.iter().any(|s| s.may_hoist)).then_some(ArgOrderFrame {
             child_depth,
             siblings,
+            tuple: false,
         })
     }
 
@@ -227,6 +245,13 @@ impl<'r> Analyzer<'r> {
                 if !matches!(op, ast::BinaryOp::And | ast::BinaryOp::Or) =>
             {
                 self.frame_over([&**lhs, &**rhs].into_iter(), child_depth)
+            }
+            ast::Expr::Tuple { elements, .. } => {
+                self.frame_over(elements.iter(), child_depth)
+                    .map(|frame| ArgOrderFrame {
+                        tuple: true,
+                        ..frame
+                    })
             }
             _ => None,
         }

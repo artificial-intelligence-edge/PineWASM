@@ -327,6 +327,10 @@ impl<'r> Analyzer<'r> {
             return self.analyze_cast_call(&callee.name, args, span);
         }
         if callee.name == "ta.vwap" && !args.is_empty() {
+            if allow_tuple && args.len() == 3 {
+                let call = self.analyze_ta_vwap_tuple_call(args, span);
+                return self.forward_ta_tuple(call, span);
+            }
             return self.analyze_ta_vwap_function_call(args, span);
         }
         // Object construction: `Name.new(...)` / `Name.copy(obj)` where `Name` is a
@@ -400,6 +404,10 @@ impl<'r> Analyzer<'r> {
                             let _ = self.analyze_expr(&arg.value);
                         }
                         self.error_expr(span)
+                    }
+                    BuiltinFunctionKind::Ta(ta) if allow_tuple && ta.is_tuple() => {
+                        let call = self.analyze_ta_tuple_call(func, ta, args, span);
+                        self.forward_ta_tuple(call, span)
                     }
                     BuiltinFunctionKind::Ta(ta) if ta.is_engine() => {
                         self.analyze_ta_engine_call(func, ta, args, span)
@@ -2125,15 +2133,11 @@ impl<'r> Analyzer<'r> {
                     self.const_color_transparencies
                         .insert(temp_id, transparency);
                 }
-                if let Some(origin) = self.input_active_expr_from_hir(&value) {
-                    self.input_active_origins.insert(temp_id, origin);
-                    if source_closed_active_origin {
-                        self.source_closed_active_origins.insert(temp_id);
-                    }
+                let origin = self.active_origin(&value);
+                if let Some(request) = self.request_input_expr_origin(&value, &origin) {
+                    self.request_input_expr_origins.insert(temp_id, request);
                 }
-                if let Some(origin) = self.request_input_expr_from_hir(&value) {
-                    self.request_input_expr_origins.insert(temp_id, origin);
-                }
+                self.record_active_origin(temp_id, origin, source_closed_active_origin);
             }
             // A request may reevaluate a supported numeric or boolean
             // expression in its secondary context. Keep the original rather
@@ -2196,7 +2200,9 @@ impl<'r> Analyzer<'r> {
         // A function body's trailing statement may be a tuple expression
         // (`... => [hi, lo]`); the caller decides whether the tuple is usable
         // (a destructure accepts it, a scalar context rejects it below).
-        let result = if (discard_result && self.block_has_statement_tail(&def.body))
+        let result = if (discard_result
+            && self.block_has_statement_tail(&def.body)
+            && (Self::block_has_loop_tail(&def.body) || !Self::block_has_tuple_tail(&def.body)))
             || matches!(def.body.last(), Some(ast::Stmt::Once(_)))
         {
             // A helper called as a statement may end in a statement that has
@@ -2204,7 +2210,22 @@ impl<'r> Analyzer<'r> {
             // in the function's local scope. Once is always effect-only,
             // including in value contexts, where its Void result will be
             // rejected by the caller.
+            let mut tails = Vec::new();
+            Self::branch_tails(&def.body, &mut tails);
+            let outer = std::mem::replace(&mut self.discarded_tails, tails);
+            // Where this call ends a branch, the other branches can still type
+            // an `na` that it returns.
+            let deferred = std::mem::take(&mut self.defer_tuple_na);
             let block = self.analyze_block(&def.body, Qualifier::Const, false);
+            self.discarded_tails = outer;
+            let mut returned = self.check_discarded_branches(&def.body);
+            if let Some(DiscardedTuple::Elements(types)) = &returned {
+                if !deferred && types.contains(&None) {
+                    self.analyze_na_literal(span, None);
+                    returned = Some(DiscardedTuple::Failed);
+                }
+            }
+            self.statement_body_tuple = returned;
             Some((
                 block,
                 HirExpr {
@@ -2323,6 +2344,152 @@ impl<'r> Analyzer<'r> {
                 .iter()
                 .any(|arm| self.block_has_statement_tail(&arm.body)),
             _ => false,
+        }
+    }
+
+    /// Whether a body can end in a loop, which supplies no tuple.
+    fn block_has_loop_tail(stmts: &[ast::Stmt]) -> bool {
+        match stmts.last() {
+            Some(ast::Stmt::For(_) | ast::Stmt::ForIn(_) | ast::Stmt::While(_)) => true,
+            Some(ast::Stmt::If(branch)) => {
+                Self::block_has_loop_tail(&branch.then_branch)
+                    || branch
+                        .else_branch
+                        .as_deref()
+                        .is_some_and(Self::block_has_loop_tail)
+            }
+            Some(ast::Stmt::Switch(switch)) => switch
+                .arms
+                .iter()
+                .any(|arm| Self::block_has_loop_tail(&arm.body)),
+            _ => false,
+        }
+    }
+
+    /// Whether a body can end in a tuple literal. A helper called as a
+    /// statement analyzes such a body for its value, which compares the
+    /// branches on the way, unless another branch ends in a loop.
+    fn block_has_tuple_tail(stmts: &[ast::Stmt]) -> bool {
+        match stmts.last() {
+            Some(ast::Stmt::Expr {
+                expr: ast::Expr::Tuple { .. },
+                ..
+            }) => true,
+            Some(ast::Stmt::If(branch)) => {
+                Self::block_has_tuple_tail(&branch.then_branch)
+                    || branch
+                        .else_branch
+                        .as_deref()
+                        .is_some_and(Self::block_has_tuple_tail)
+            }
+            Some(ast::Stmt::Switch(switch)) => switch
+                .arms
+                .iter()
+                .any(|arm| Self::block_has_tuple_tail(&arm.body)),
+            _ => false,
+        }
+    }
+
+    /// The branches of a helper's last `if` or `switch` supply its result, so
+    /// they have to agree on it even when the helper is called as a statement.
+    /// Beside a branch that ends in a tuple, each branch that ends in an
+    /// expression or an assignment must end in a tuple of the same size, with
+    /// elements of matching types. The branches of `body` have just been
+    /// analyzed one by one, as statements; this compares what they returned. A
+    /// branch that ends in a loop is left out, and so is a missing `else`.
+    ///
+    /// Returns what the body ends in, or `None` when that is no tuple.
+    fn check_discarded_branches(&mut self, body: &[ast::Stmt]) -> Option<DiscardedTuple> {
+        let mut tails = Vec::new();
+        Self::branch_tails(body, &mut tails);
+        let returned: Vec<_> = tails
+            .iter()
+            .map(|tail| self.discarded_tuples.get(tail).cloned())
+            .collect();
+        if returned.contains(&Some(DiscardedTuple::Failed)) {
+            return Some(DiscardedTuple::Failed);
+        }
+        let mut types = returned.iter().find_map(|tuple| match tuple {
+            Some(DiscardedTuple::Elements(types)) => Some(types.clone()),
+            _ => None,
+        })?;
+        let conditional = tails.len() > 1;
+        for (&tail, tuple) in tails.iter().zip(returned) {
+            let (code, message, label) = match tuple {
+                Some(DiscardedTuple::Elements(elements)) if elements.len() == types.len() => {
+                    if Self::join_element_types(&mut types, elements) {
+                        continue;
+                    }
+                    (
+                        codes::E0207,
+                        "conditional tuple components have mismatched types",
+                        "corresponding components must have compatible types",
+                    )
+                }
+                Some(_) => (
+                    codes::E0225,
+                    "conditional branches return tuples of different sizes",
+                    "every branch must return the same number of values",
+                ),
+                None => (
+                    codes::E0225,
+                    "conditional branches must all return tuples of the same size",
+                    "this branch does not return a tuple",
+                ),
+            };
+            self.error(code, message, tail, label);
+            return Some(DiscardedTuple::Failed);
+        }
+        if conditional && types.contains(&None) {
+            self.error(
+                codes::E0220,
+                "conditional tuple component has no type; every branch is `na`",
+                tails[0],
+                "give at least one branch a typed value",
+            );
+            return Some(DiscardedTuple::Failed);
+        }
+        Some(DiscardedTuple::Elements(types))
+    }
+
+    /// Join the element types of one more branch into `types`, by the rule for
+    /// a tuple that is read: equal types and int with float agree, and an `na`
+    /// takes the type of the other branches, but not `bool`. False when two
+    /// elements do not agree.
+    fn join_element_types(types: &mut [Option<Type>], branch: Vec<Option<Type>>) -> bool {
+        types.iter_mut().zip(branch).all(|(ty, other)| {
+            let joined = match (ty.as_ref(), other) {
+                (Some(ty), Some(other)) => Self::unify_two_types(ty, &other),
+                (Some(Type::Bool), None) | (None, Some(Type::Bool)) => None,
+                (Some(ty), None) => Some(ty.clone()),
+                (None, Some(other)) => Some(other),
+                (None, None) => return true,
+            };
+            *ty = joined;
+            ty.is_some()
+        })
+    }
+
+    /// The last expression or assignment of `stmts`, or of each branch of the
+    /// `if` or `switch` that `stmts` ends in.
+    fn branch_tails(stmts: &[ast::Stmt], tails: &mut Vec<Span>) {
+        match stmts.last() {
+            Some(ast::Stmt::Expr { expr, .. }) => tails.push(expr.span()),
+            Some(ast::Stmt::Assign { span, .. } | ast::Stmt::Reassign { span, .. }) => {
+                tails.push(*span);
+            }
+            Some(ast::Stmt::If(branch)) => {
+                Self::branch_tails(&branch.then_branch, tails);
+                if let Some(otherwise) = &branch.else_branch {
+                    Self::branch_tails(otherwise, tails);
+                }
+            }
+            Some(ast::Stmt::Switch(switch)) => {
+                for arm in &switch.arms {
+                    Self::branch_tails(&arm.body, tails);
+                }
+            }
+            _ => {}
         }
     }
 }
