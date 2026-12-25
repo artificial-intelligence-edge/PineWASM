@@ -1543,8 +1543,10 @@ fn ta_input_lengths_apply_memory_limits_to_the_selected_windows() {
     let source = "indicator(\"memory\")\nn = input.int(100000)\nplot(ta.sma(close, n))\nplot(ta.change(close, n))\nplot(math.sum(close, n))\n";
     let large_default = compile_ok(source);
     let small_default = compile_ok(&source.replace("100000", "2"));
+    // The `math.sum` state holds its 100,000 values (800,000 bytes) whatever the
+    // feed's length. The other two windows cost no more than the short feed.
     let options = RunOptions {
-        max_vm_bytes_per_run: 1024 * 1024,
+        max_vm_bytes_per_run: 512 * 1024,
         ..RunOptions::default()
     };
     let expected = pinewasm_vm::run(&small_default, &data(), &options);

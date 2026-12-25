@@ -144,7 +144,8 @@ general-purpose target:
   and validated window lengths. Literal offsets past the 5000-bar buffer limit
   fail at compile time (`E0233`); excessive dynamic offsets fail at runtime.
   This keeps user-slot memory bounded independently of the number of bars and
-  is shared by the interpreter and AOT tiers (`docs/runtime.md`).
+  is shared by the interpreter and AOT tiers; the interpreter also never gives
+  a ring more cells than the run has bars (`docs/runtime.md`).
 - **Plot effects.** `plot(...)` is an effect, not a value; `PLOT_F64`
   writes the current bar's cell of a declared plot slot. Keeping it as a
   first-class opcode makes output well-defined per bar and trivially

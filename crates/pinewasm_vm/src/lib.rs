@@ -2813,6 +2813,45 @@ fn uses_window_scratch(instr: &CsilInstr) -> bool {
     matches!(instr, CsilInstr::WindowStatisticDynamic { func, .. } if *func != TaFunc::Wma)
 }
 
+/// A cell for every bar of a run of `bars` bars, as a power of two, and at
+/// least the two cells of the smallest slot ring. Nothing before bar 0 is ever
+/// read, so no history buffer needs more.
+fn run_cells(bars: usize) -> Option<usize> {
+    bars.max(2).checked_next_power_of_two()
+}
+
+/// [`run_cells`] for `bars` history bars and the bars the run's realtime ticks
+/// can append. A tick appends a bar only at the next bar number, so no bar is
+/// later than the last tick's, however many ticks each bar has, and there are
+/// no more of them than ticks. A tick with an impossible bar number therefore
+/// reserves nothing for it; the run reports it when it gets there. An
+/// incremental session does not know its ticks; its buffers grow with it
+/// ([`Vm::grow_run_sized_buffers`]).
+fn planned_run_cells(options: &RunOptions, bars: usize) -> Option<usize> {
+    let ticks = options.realtime.iter().flat_map(|sim| &sim.ticks);
+    let (most, last) = ticks.fold((bars, bars), |(most, last), tick| {
+        (
+            most.saturating_add(1),
+            last.max(tick.bar_index.saturating_add(1)),
+        )
+    });
+    run_cells(last.min(most))
+}
+
+/// The capacity of [`Vm::window_scratch`]: the longest window that can be full
+/// within `run_cells` bars, or 0 when no instruction gathers one.
+fn window_scratch_cells(program: &CsilProgram, run_cells: usize) -> usize {
+    let used = program
+        .functions
+        .iter()
+        .any(|function| function.code.iter().any(uses_window_scratch));
+    if used {
+        run_cells.min(MAX_WINDOW_LENGTH as usize)
+    } else {
+        0
+    }
+}
+
 /// Maximum historical offset that can read each user slot. A dynamic numeric
 /// window may enlarge the shared ring, but should not pin unrelated arrays in
 /// old cells. Compute from validated instructions and resolved input lengths.
@@ -2882,8 +2921,8 @@ struct Vm {
     ///
     /// Each ring is sized from that slot's own deepest read
     /// ([`pinewasm_csil::slot_history_depths_with_ta_inputs`], at least
-    /// [`pinewasm_csil::MIN_HISTORY_DEPTH`], never above the program ring;
-    /// [`vm_layout::slot_rings`]). One program-wide depth
+    /// [`pinewasm_csil::MIN_HISTORY_DEPTH`], never above the program ring or
+    /// `run_cells`; [`planned_slot_rings`]). One program-wide depth
     /// for every slot gave a large script thousands of 128-cell rings when one
     /// slot read 100 bars back, and the per-bar preamble then touched one
     /// page per slot (issue #11).
@@ -2894,20 +2933,26 @@ struct Vm {
     /// compile-time constants the ring is sized to cover, and a
     /// runtime-length window (`WindowMeanDynamic`, `WindowExtremumDynamic`,
     /// `WindowStatisticDynamic`) is rejected above [`MAX_WINDOW_LENGTH`], so
-    /// its observer sizes the ring for [`MAX_DYNAMIC_WINDOW_DEPTH`]. Storing
+    /// its observer sizes the ring for [`MAX_DYNAMIC_WINDOW_DEPTH`], which
+    /// `run_cells` then cuts to the run. Storing
     /// full history instead costs 24 bytes per slot per bar, and it
     /// pinned every per-bar heap object those cells referenced.
     ///
-    /// This mirrors what `pinewasm_aot` has always emitted, so the two
-    /// tiers now agree on storage as well as semantics; the AOT differential
-    /// tests compare them bar for bar and would catch a ring-indexing slip
-    /// immediately.
+    /// `pinewasm_aot` emits rings indexed the same way, but plans them without
+    /// knowing the run, so it does not cut them to its bars. The AOT
+    /// differential tests compare the two tiers bar for bar and would catch a
+    /// ring-indexing slip immediately.
     user_slots: Vec<Vec<Value>>,
     /// `ring - 1` of the program-wide ring ([`CsilProgram::history_depth`]),
     /// a power of two: `bar & slot_mask` is a bar's program-wide cell. Every
     /// slot ring is a power of two no larger than it, so reducing that cell
     /// by a slot's own mask names the same bar.
     slot_mask: usize,
+    /// The bars the history buffers have room for, a power of two
+    /// ([`run_cells`]): no slot ring, SMA or WMA observation ring or window
+    /// scratch is longer. One shorter than its reads need therefore has a cell
+    /// for every bar and has not wrapped.
+    run_cells: usize,
     /// Only these per-slot historical cells may be read after a bar boundary.
     /// The global ring can be much deeper because of an unrelated numeric
     /// window; rooting every cell would retain unreachable local collections.
@@ -2943,9 +2988,9 @@ struct Vm {
     /// [`Vm::restore_call_args`], so the buffer is never aliased while the
     /// callee borrows it.
     call_args: Vec<Value>,
-    /// Reused sort buffer for dynamic median/mode windows. It is reserved at
-    /// admission time when such an instruction exists and never grows while
-    /// bars are executing.
+    /// Reused sort buffer for dynamic median/mode/range windows. It is
+    /// reserved at admission time when such an instruction exists, and again
+    /// when a session's buffers grow; it never grows while a bar is executing.
     window_scratch: Vec<f64>,
     bar: usize,
     /// Effective bar count for this run (`min(data.bars(), max_bars)`).
@@ -5150,17 +5195,43 @@ fn vm_preallocation_bytes(
 
 /// The history ring of every user series slot, in cells: each slot's ring is
 /// sized from its own deepest read ([`vm_layout::slot_rings`]), never larger
-/// than `history_ring`, the program ring. The memory preflight charges these
-/// rings and `Vm::new_owned` allocates them, from one plan.
+/// than `history_ring`, the program ring, or than `run_cells`, which has a cell
+/// for every bar of the run. The memory preflight charges these rings and
+/// `Vm::new_owned` allocates them, from one plan.
 fn planned_slot_rings(
     program: &CsilProgram,
     ta_values: &HashMap<TaInputTarget, i64>,
     history_ring: usize,
+    run_cells: usize,
 ) -> Vec<usize> {
-    vm_layout::slot_rings(
+    let mut rings = vm_layout::slot_rings(
         &pinewasm_csil::slot_history_depths_with_ta_inputs(program, ta_values),
         history_ring,
-    )
+    );
+    for ring in &mut rings {
+        *ring = run_cells.min(*ring);
+    }
+    rings
+}
+
+/// Heap payload of the buffers [`Vm::run_cells`] bounds: the slot rings, the
+/// SMA and WMA observation rings with their realtime rollback copy, and the
+/// window scratch.
+fn run_sized_bytes(
+    program: &CsilProgram,
+    ta_values: &HashMap<TaInputTarget, i64>,
+    slot_rings: &[usize],
+    run_cells: usize,
+) -> Option<usize> {
+    let ring_cells = slot_rings
+        .iter()
+        .try_fold(0usize, |sum, ring| sum.checked_add(*ring))?;
+    ring_cells
+        .checked_mul(size_of::<Value>())?
+        .checked_add(window_scratch_cells(program, run_cells).checked_mul(size_of::<f64>())?)?
+        .checked_add(sma::States::allocation_bytes(
+            program, ta_values, run_cells,
+        )?)
 }
 
 #[cfg(test)]
@@ -5178,7 +5249,12 @@ fn vm_preallocation_bytes_with_ta(
         data,
         options,
         bars,
-        &planned_slot_rings(program, ta_values, history_ring),
+        &planned_slot_rings(
+            program,
+            ta_values,
+            history_ring,
+            planned_run_cells(options, bars)?,
+        ),
         ta_bytes,
         ta_values,
     )
@@ -5276,11 +5352,13 @@ fn vm_preallocation_bytes_for_rings(
     // Each slot is charged the ring `Vm::new_owned` allocates for it, from the
     // same plan, so the charge is exactly the allocated ring cells.
     let slots = program.series_slots.len();
-    let ring_cells = slot_rings
-        .iter()
-        .try_fold(0usize, |sum, ring| sum.checked_add(*ring))?;
+    bytes = bytes.checked_add(run_sized_bytes(
+        program,
+        ta_values,
+        slot_rings,
+        planned_run_cells(options, bars)?,
+    )?)?;
     add_product(&mut bytes, slots, size_of::<Vec<Value>>())?;
-    add_product(&mut bytes, ring_cells, size_of::<Value>())?;
     add_product(&mut bytes, slots, size_of::<u32>())?;
     add_product(&mut bytes, slots, size_of::<bool>())?;
     // Dynamic EMA call sites are indexed by series slot. Realtime rollback
@@ -5290,13 +5368,6 @@ fn vm_preallocation_bytes_for_rings(
         slots.checked_mul(2)?,
         size_of::<Option<DynamicEmaState>>(),
     )?;
-    if program
-        .functions
-        .iter()
-        .any(|function| function.code.iter().any(uses_window_scratch))
-    {
-        add_product(&mut bytes, MAX_WINDOW_LENGTH as usize, size_of::<f64>())?;
-    }
     let pivot_sites = program
         .main()
         .code
@@ -5316,7 +5387,6 @@ fn vm_preallocation_bytes_for_rings(
     )?;
 
     bytes = bytes.checked_add(ta_bytes)?;
-    bytes = bytes.checked_add(sma::States::allocation_bytes(program, ta_values)?)?;
     if options.profile {
         let instructions = program.main().code.len();
         add_product(
@@ -5659,20 +5729,23 @@ impl Vm {
             });
         }
         let bars = vm_layout::run_bars(options.max_bars, data.bars());
+        let ring_overflow = || {
+            vm_memory_limit_error(
+                options.max_vm_bytes_per_run,
+                "history-ring size arithmetic overflowed",
+            )
+        };
         let history_ring = vm_layout::ring_cells(program.history_depth_with_ta_inputs(&ta_values))
-            .ok_or_else(|| {
-                vm_memory_limit_error(
-                    options.max_vm_bytes_per_run,
-                    "history-ring size arithmetic overflowed",
-                )
-            })?;
+            .ok_or_else(ring_overflow)?;
+        let run_cells = planned_run_cells(options, bars).ok_or_else(ring_overflow)?;
         // Each slot's ring covers that slot's own deepest read, by the same
         // classifier as the program-wide ring (`history_binding_walk::observer`
         // in `pinewasm_csil`), so the two cannot disagree about which
-        // instruction reads how far back. The plan is one cell count per slot;
+        // instruction reads how far back, or every bar of the run when that is
+        // less. The plan is one cell count per slot;
         // the preflight below charges it and `alloc_layout` allocates it only
         // after admission.
-        let slot_rings = planned_slot_rings(program, &ta_values, history_ring);
+        let slot_rings = planned_slot_rings(program, &ta_values, history_ring, run_cells);
         let ta_bytes = if ta_values.is_empty() {
             ta::TaStates::allocation_bytes(&program.ta_states)
         } else {
@@ -5747,6 +5820,7 @@ impl Vm {
             options: Arc::new(options.clone()),
             user_slots: layout.user_slots,
             slot_mask: layout.slot_mask,
+            run_cells,
             gc_history_depths,
             written: layout.written,
             plots: layout.plots,
@@ -5770,7 +5844,7 @@ impl Vm {
             ta_state: ta::TaStates::new(&program.ta_states),
             invalid_ta_calls,
             dynamic_ema: vec![None; program.series_slots.len()],
-            sma: sma::States::new(program),
+            sma: sma::States::new(program, run_cells),
             // Capacity is a hint from untrusted input: clamp it so a corrupted
             // max_stack cannot request a huge allocation up front (the stack
             // still grows on demand up to max_stack_depth).
@@ -5778,15 +5852,7 @@ impl Vm {
                 (program.main().max_stack as usize).min(options.max_stack_depth),
             ),
             call_args: Vec::new(),
-            window_scratch: if program
-                .functions
-                .iter()
-                .any(|function| function.code.iter().any(uses_window_scratch))
-            {
-                Vec::with_capacity(MAX_WINDOW_LENGTH as usize)
-            } else {
-                Vec::new()
-            },
+            window_scratch: Vec::with_capacity(window_scratch_cells(program, run_cells)),
             bar: 0,
             bars,
             instructions_remaining: options.max_instructions_per_run,
@@ -6559,7 +6625,47 @@ impl Vm {
                 .checked_mul(synthesized_identity_lanes)
                 .and_then(|cells| cells.checked_mul(size_of::<i64>()))?,
         )?;
-        Some(bytes)
+        bytes.checked_add(self.run_sized_growth_bytes()?)
+    }
+
+    /// The slot rings for a run of `run_cells` bars. The program already holds
+    /// the run's TA inputs, so the plan needs no overrides.
+    fn slot_rings_for(&self, run_cells: usize) -> Vec<usize> {
+        planned_slot_rings(
+            &self.program,
+            &HashMap::new(),
+            self.slot_mask + 1,
+            run_cells,
+        )
+    }
+
+    /// The bytes [`Vm::grow_run_sized_buffers`] adds for the next appended bar:
+    /// none while the buffers have room for it.
+    fn run_sized_growth_bytes(&self) -> Option<usize> {
+        if self.bars < self.run_cells {
+            return Some(0);
+        }
+        let bytes = |cells: usize| {
+            let rings = self.slot_rings_for(cells);
+            run_sized_bytes(&self.program, &HashMap::new(), &rings, cells)
+        };
+        bytes(self.run_cells.checked_mul(2)?)?.checked_sub(bytes(self.run_cells)?)
+    }
+
+    /// Double the room of the history buffers. Only the ones with a cell for
+    /// every bar so far get longer. Those have not wrapped, so bar `b` is at
+    /// cell `b` before and after.
+    fn grow_run_sized_buffers(&mut self) {
+        self.run_cells *= 2;
+        let rings = self.slot_rings_for(self.run_cells);
+        for (row, ring) in self.user_slots.iter_mut().zip(rings) {
+            let () = debug_assert!(ring >= row.len(), "a history ring never shrinks");
+            row.resize(ring, Value::Na);
+        }
+        self.sma.grow(&self.program, self.run_cells);
+        self.window_scratch.clear();
+        self.window_scratch
+            .reserve_exact(window_scratch_cells(&self.program, self.run_cells));
     }
 
     /// Project and reserve one script-selected resample cache before its
@@ -16603,6 +16709,9 @@ impl Vm {
         // and output growth is admitted here, after validation and before the
         // first vector changes.
         self.reserve_realtime_append(trading_day.is_some())?;
+        if self.bars >= self.run_cells {
+            self.grow_run_sized_buffers();
+        }
         let materialized_time = self.data.time.is_empty().then(|| {
             let mut times = (0..self.bars)
                 .map(|bar| self.data.time_at(bar))
@@ -16647,9 +16756,8 @@ impl Vm {
             self.data.trading_day.push(appended_trading_day);
         }
         // Grow every per-bar VM vector. Slot history is deliberately absent:
-        // it is a fixed-size ring, so an appended bar reuses a cell rather
-        // than adding one. The bar loop's preamble clears or carries that
-        // cell before anything reads it.
+        // its rings already have a cell for the appended bar. The bar loop's
+        // preamble clears or carries that cell before anything reads it.
 
         vm_layout::append_cells(&mut self.plots, Value::Na);
         for plot in &mut self.plot_colors {
@@ -17333,6 +17441,8 @@ impl Vm {
             gc_elem_threshold: options.max_collection_elements.div_ceil(2).max(1),
             user_slots: std::mem::take(&mut st.user_slots),
             slot_mask: st.slot_mask,
+            // No bar is appended through this Vm, so nothing here ever grows.
+            run_cells: usize::MAX,
             gc_history_depths: std::mem::take(&mut st.gc_history_depths),
             written: std::mem::take(&mut st.written),
             plots: std::mem::take(&mut st.plots),
