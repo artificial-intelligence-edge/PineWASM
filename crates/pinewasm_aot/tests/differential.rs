@@ -15232,6 +15232,89 @@ fn timeframe_change_with_a_runtime_timeframe_matches_the_literal_in_vm_and_wasm(
     }
 }
 
+/// The module checks a length that only a request reads, and the interpreter that
+/// hosts the request works it out. A module without the TA engine has no table for
+/// such a length. Where one with the engine has it, the module has its header and
+/// its inputs, which must stay as the loader wrote them.
+#[test]
+fn a_length_that_only_a_request_reads_leaves_the_modules_memory_alone() {
+    use pinewasm_csil::CsilInstr;
+    let calls = [
+        "ta.rsi(close, N)",
+        "ta.wma(close, N)",
+        "ta.hma(close, N)",
+        "ta.vwma(close, N)",
+        "ta.atr(N)",
+        "ta.rsi(open, N)",
+        "ta.wma(high, N)",
+        "ta.hma(low, N)",
+    ];
+    let inputs: String = (1..30)
+        .map(|input| format!("i{input} = input.int({})\n", 100 + input))
+        .collect();
+    let shown: String = (1..30).map(|input| format!("plot(i{input})\n")).collect();
+    for (symbol, length) in [
+        ("syminfo.tickerid", "n"),
+        ("syminfo.tickerid", "n * 2 - 3"),
+        ("\"X:Y\"", "n * 2 - 3"),
+    ] {
+        for requests in 1..=calls.len() {
+            let requests: String = calls[..requests]
+                .iter()
+                .map(|call| call.replace('N', length))
+                .map(|call| format!("plot(request.security({symbol}, \"1W\", {call}))\n"))
+                .collect();
+            let program = compile_csil(&format!(
+                "//@version=6\nindicator(\"Lengths\")\nn = input.int(5)\n{inputs}{requests}{shown}"
+            ));
+            let aot = compile_program(&program).expect("lowers natively");
+            assert!(!aot.layout.links_ta, "the chart code calls no ta.*");
+            let mut data = synthetic_data(40);
+            for instr in &program.main().code {
+                if let CsilInstr::ReadRequest { selector, .. } = instr {
+                    let lane = (0..40).map(|bar| f64::from(bar) * 0.25).collect();
+                    data.request_data.insert(selector.clone(), lane);
+                }
+            }
+            for n in [5, 4, 9] {
+                let context = format!("{symbol} {length} of {n}: {requests}");
+                let options = RunOptions {
+                    inputs: std::collections::HashMap::from([(0, InputValue::Int(n))]),
+                    ..RunOptions::default()
+                };
+                let expected = run(&program, &data, &options);
+                assert!(
+                    expected.errors.is_empty(),
+                    "{context}: {:?}",
+                    expected.errors
+                );
+                let actual = run_aot(&aot, &program, &data, &options);
+                assert_eq!(actual.status, status::OK, "{context}");
+                assert_outcomes_match(&expected, &actual, data.bars(), &context);
+            }
+        }
+    }
+    // The check itself stays: a length that is out of range stops both before the
+    // first bar.
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Lengths\")\nn = input.int(5)\nplot(request.security(syminfo.tickerid, \"1W\", ta.rsi(close, n - 1)))\n",
+    );
+    let aot = compile_program(&program).expect("lowers natively");
+    let options = RunOptions {
+        inputs: std::collections::HashMap::from([(0, InputValue::Int(1))]),
+        ..RunOptions::default()
+    };
+    let data = synthetic_data(40);
+    let expected = run(&program, &data, &options);
+    assert_eq!(
+        expected.errors[0].kind,
+        pinewasm_vm::RuntimeErrorKind::InvalidTaLength
+    );
+    assert_eq!(expected.errors[0].bar_index, None);
+    let actual = run_aot(&aot, &program, &data, &options);
+    assert_eq!(actual.status, status::INVALID_TA_LENGTH);
+}
+
 #[test]
 fn timeframe_change_with_a_switching_timeframe_matches_in_vm_and_wasm() {
     // The lowering compares bucket opening times. Bar `i` opens at
