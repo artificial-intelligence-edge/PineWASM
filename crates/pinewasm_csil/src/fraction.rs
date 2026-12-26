@@ -49,7 +49,7 @@
 //!   for it, which a float-carrying backend treats like `Other`.
 
 use crate::flow::Flow;
-use crate::{CollectionFunc, CsilInstr, CsilProgram, TaFunc, TaStateDecl};
+use crate::{CollectionFunc, CsilInstr, CsilProgram, Lane, RequestProgram, TaFunc, TaStateDecl};
 use pinewasm_hir::{CollectionAbstract, PureFunc, TickerFunc};
 use pinewasm_span::Span;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -253,6 +253,7 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::ReadInput { .. }
         | CsilInstr::ReadSecurity { .. }
         | CsilInstr::ReadSecurityExpr { .. }
+        | CsilInstr::ReadRequestProgram { .. }
         | CsilInstr::ReadRequest { .. }
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
@@ -463,9 +464,72 @@ fn slot_read(instr: &CsilInstr) -> Option<usize> {
 pub struct Fractional {
     pub nodes: Vec<bool>,
     pub slots: Vec<bool>,
+    /// The instructions whose result is the float form of such an int. Found
+    /// only for a search that follows the TA forms.
+    images: Vec<bool>,
 }
 
-/// Every value a `PineIntDiv` result can reach while staying statically int:
+/// Whether `instr` yields an int that may hold a fraction whatever its operands
+/// hold: an `int / int`, or a requested value that one reaches.
+pub fn yields_fraction(instr: &CsilInstr) -> bool {
+    matches!(
+        instr,
+        CsilInstr::PineIntDiv | CsilInstr::ReadRequestProgram { fraction: true, .. }
+    )
+}
+
+/// Mark the reads in `code` of a request program's int output that may hold a
+/// fraction.
+pub(crate) fn mark_requested_fractions(
+    code: &mut [CsilInstr],
+    programs: &[RequestProgram<CsilProgram>],
+) {
+    let outputs: Vec<Vec<bool>> = programs.iter().map(fractional_outputs).collect();
+    for instr in code {
+        if let CsilInstr::ReadRequestProgram {
+            program,
+            output,
+            fraction,
+            ..
+        } = instr
+        {
+            let outputs = outputs.get(*program as usize);
+            *fraction = outputs.is_some_and(|outputs| outputs.get(*output as usize) == Some(&true));
+        }
+    }
+}
+
+/// For each output of a request program, whether it is an int that may hold a
+/// fraction. An output that the analysis cannot follow may.
+pub(crate) fn fractional_outputs(request: &RequestProgram<CsilProgram>) -> Vec<bool> {
+    let code = &request.program.main().code;
+    let ints = request.outputs.iter().map(|lane| *lane == Lane::I64);
+    if leaves_unchanged(code) {
+        return vec![false; request.outputs.len()];
+    }
+    let flow = Flow::build(&request.program);
+    let found = flow.as_ref().and_then(|flow| {
+        let found = propagate(code, flow, |_| true, Some(&request.program.ta_states))?;
+        Some((flow, found))
+    });
+    let Some((flow, found)) = found else {
+        return ints.collect();
+    };
+    let plots_fraction = |output: usize| {
+        code.iter().zip(&flow.operands).any(|(instr, operands)| {
+            let plots = matches!(instr, CsilInstr::PlotF64 { plot_slot }
+                | CsilInstr::PlotStyledF64 { plot_slot, .. } if *plot_slot as usize == output);
+            let mut values = operands.iter().flatten();
+            plots && values.any(|&value| found.nodes[value] || found.images[value])
+        })
+    };
+    ints.enumerate()
+        .map(|(output, int)| int && plots_fraction(output))
+        .collect()
+}
+
+/// Every value a `PineIntDiv` result or a requested quotient
+/// ([`yields_fraction`]) can reach while staying statically int:
 /// through int arithmetic, the forwarding calls, and series slots.
 ///
 /// `seed` says which quotients start the search (all of them for the front
@@ -553,27 +617,27 @@ fn propagate(
                     .any(|producers| producers.iter().any(|&p| nodes[p] || images[p]))
             };
             let carries = match classify(instr) {
-                Use::Arithmetic => {
-                    (matches!(instr, CsilInstr::PineIntDiv) && seed(pc)) || touched(operands)
-                }
+                Use::Arithmetic => touched(operands),
                 Use::Forward { first } => touched(operands.get(first..)?),
                 _ => false,
-            } || match slot_read(instr) {
-                Some(slot) => *slots.get(slot)?,
-                None => false,
-            } || match (ta_states, instr) {
-                (Some(states), CsilInstr::CallTa { state }) => {
-                    states
-                        .get(*state as usize)
-                        .is_some_and(|decl| ta_result_carries_fraction(decl.func))
-                        && source(operands)
+            } || (yields_fraction(instr) && seed(pc))
+                || match slot_read(instr) {
+                    Some(slot) => *slots.get(slot)?,
+                    None => false,
                 }
-                (Some(_), CsilInstr::WindowStatisticDynamic { slot, func }) => {
-                    ta_result_carries_fraction(*func)
-                        && (*slots.get(*slot as usize)? || *image_slots.get(*slot as usize)?)
-                }
-                _ => false,
-            };
+                || match (ta_states, instr) {
+                    (Some(states), CsilInstr::CallTa { state }) => {
+                        states
+                            .get(*state as usize)
+                            .is_some_and(|decl| ta_result_carries_fraction(decl.func))
+                            && source(operands)
+                    }
+                    (Some(_), CsilInstr::WindowStatisticDynamic { slot, func }) => {
+                        ta_result_carries_fraction(*func)
+                            && (*slots.get(*slot as usize)? || *image_slots.get(*slot as usize)?)
+                    }
+                    _ => false,
+                };
             if carries {
                 nodes[pc] = true;
                 changed = true;
@@ -590,16 +654,20 @@ fn propagate(
             }
         }
         if !changed {
-            return Some(Fractional { nodes, slots });
+            return Some(Fractional {
+                nodes,
+                slots,
+                images,
+            });
         }
     }
 }
 
 /// A sufficient condition for [`truncate_for_integer_consumers`] to leave
-/// `code` exactly as it is: no `PINE_INT_DIV`, so no value can be a
-/// fractional int.
+/// `code` exactly as it is: no `PINE_INT_DIV` and no requested quotient, so no
+/// value can be a fractional int.
 pub fn leaves_unchanged(code: &[CsilInstr]) -> bool {
-    !code.iter().any(|i| matches!(i, CsilInstr::PineIntDiv))
+    !code.iter().any(yields_fraction)
 }
 
 /// What [`truncate_for_integer_consumers`] did.

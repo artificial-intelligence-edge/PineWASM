@@ -2,10 +2,11 @@
 //!
 //! The secondary context has no tuple TA node, so the front end rewrites
 //! `[m, s, h] = request.security(..., ta.macd(...))` into the `ta.ema` trees
-//! that define MACD. These tests pin which forms the rewrite serves, which
-//! keep their refusals, and that the interpreter gives the rewritten form the
-//! same bits as the hand-written `ta.ema` form and as the chart's own
-//! `ta.macd`, `na` holes in the feed included. The standalone module's side is
+//! that define MACD. These tests pin which forms the rewrite serves, that the
+//! other forms run as programs of their own with the same values, and that the
+//! interpreter gives the rewritten form the same bits as the hand-written
+//! `ta.ema` form and as the chart's own `ta.macd`, `na` holes in the feed
+//! included. The standalone module's side is
 //! in `pinewasm_aot/tests/request_ta_macd.rs`.
 
 use pinewasm_compiler::{compile, compile_and_run, CompileOptions, MarketData, RunOptions, Value};
@@ -66,55 +67,45 @@ fn another_symbol_follows_the_hand_written_form() {
     );
 }
 
+/// The other forms run as programs of their own on the chart's symbol: the
+/// requested timeframe's own MACD, on its own bars.
 #[test]
-fn other_macd_forms_keep_their_refusals() {
-    const TUPLE_TA: &str =
-        "`request.security` tuple TA expression cannot be evaluated in the secondary context";
-    const COMPOUND: &str = "`request.security` compound expression uses a construct the secondary higher-timeframe context cannot evaluate";
-    // A chart-level MACD component read through a request.
-    assert_refused(
-        "[m, s, h] = ta.macd(close, 12, 26, 9)\nx = request.security(syminfo.tickerid, \"240\", m)\nplot(x)\n",
-        "E0244",
-        COMPOUND,
-    );
-    // A helper that destructures `ta.macd`.
-    assert_refused(
-        "f() =>\n    [m, s, h] = ta.macd(close, 12, 26, 9)\n    m - s\nx = request.security(syminfo.tickerid, \"240\", f())\nplot(x)\n",
-        "E0244",
-        "request.security scalar function body cannot be evaluated in the secondary context",
-    );
-    // A helper that returns the `ta.macd` tuple. Its call belongs to the
-    // requested bars, so it must not run on the chart's bars instead.
-    for helper in [
-        "f() => ta.macd(close, 12, 26, 9)\n",
-        "f() =>\n    if close > open\n        ta.macd(close, 12, 26, 9)\n    else\n        [0.0, 0.0, 0.0]\n",
-        "g() => ta.macd(close, 12, 26, 9)\nf() => g()\n",
+fn other_macd_forms_run_as_programs() {
+    const DIRECT: &str =
+        "[m, s, h] = request.security(syminfo.tickerid, \"240\", ta.macd(close, 12, 26, 9))\n";
+    for (form, direct) in [
+        // A chart-level MACD component read through a request.
+        (
+            "[m, s, h] = ta.macd(close, 12, 26, 9)\nplot(request.security(syminfo.tickerid, \"240\", m))\n",
+            "plot(m)\n",
+        ),
+        // A helper that destructures `ta.macd`.
+        (
+            "f() =>\n    [m, s, h] = ta.macd(close, 12, 26, 9)\n    m - s\nplot(request.security(syminfo.tickerid, \"240\", f()))\n",
+            "plot(m - s)\n",
+        ),
+        // Helpers that return the `ta.macd` tuple.
+        (
+            "f() => ta.macd(close, 12, 26, 9)\n[m, s, h] = request.security(syminfo.tickerid, \"240\", f())\nplot(h)\n",
+            "plot(h)\n",
+        ),
+        (
+            "g() => ta.macd(close, 12, 26, 9)\nf() => g()\n[m, s, h] = request.security(syminfo.tickerid, \"240\", f())\nplot(s)\n",
+            "plot(s)\n",
+        ),
+        // A helper that only runs one, as a statement.
+        (
+            "f() =>\n    ta.macd(close, 12, 26, 9)\n    close\nplot(request.security(syminfo.tickerid, \"240\", f()))\n",
+            "plot(request.security(syminfo.tickerid, \"240\", close))\n",
+        ),
+        // Lengths from inputs.
+        (
+            "[m, s, h] = request.security(syminfo.tickerid, \"240\", ta.macd(close, input.int(12, \"Fast\"), input.int(26, \"Slow\"), input.int(9, \"Signal\")))\nplot(h)\n",
+            "plot(h)\n",
+        ),
     ] {
-        assert_refused(
-            &format!("{helper}[m, s, h] = request.security(syminfo.tickerid, \"240\", f())\nplot(m)\n"),
-            "E0244",
-            "request.security tuple function body cannot be evaluated in the secondary context",
-        );
+        assert_same_first_plot(form, &format!("{DIRECT}{direct}"));
     }
-    // A helper that only runs one, as a statement.
-    assert_refused(
-        "f() =>\n    ta.macd(close, 12, 26, 9)\n    close\nx = request.security(syminfo.tickerid, \"240\", f())\nplot(x)\n",
-        "E0244",
-        "request.security scalar function body cannot be evaluated in the secondary context",
-    );
-    // Other tuple TA calls are not rewritten.
-    assert_refused(
-        "[a, b, c] = request.security(syminfo.tickerid, \"240\", ta.bb(close, 20, 2))\nplot(a)\n",
-        "E0244",
-        TUPLE_TA,
-    );
-    // A source the secondary context cannot evaluate keeps the compound
-    // refusal.
-    assert_refused(
-        "[m, s, h] = request.security(syminfo.tickerid, \"240\", ta.macd(close > open ? close : open, 12, 26, 9))\nplot(m)\n",
-        "E0244",
-        COMPOUND,
-    );
     // A scalar request cannot hold the tuple.
     assert_refused(
         "x = request.security(syminfo.tickerid, \"240\", ta.macd(close, 12, 26, 9))\nplot(x)\n",
@@ -123,58 +114,28 @@ fn other_macd_forms_keep_their_refusals() {
     );
 }
 
+/// Only a request for another symbol refuses input lengths: the host series is
+/// chosen before the run, in either form.
 #[test]
-fn input_lengths_are_refused_with_the_ema_form_as_the_way_out() {
-    const MESSAGE: &str =
-        "`request.security` `ta.macd` lengths must be constants in the secondary context";
-    for args in [
-        "close, input.int(12, \"Fast\"), 26, 9",
-        "close, 12, input.int(26, \"Slow\"), 9",
-        "close, 12, 26, input.int(9, \"Signal\")",
-    ] {
-        assert_refused(
-            &format!(
-                "[m, s, h] = request.security(syminfo.tickerid, \"240\", ta.macd({args}))\nplot(m)\n"
-            ),
-            "E0244",
-            MESSAGE,
-        );
-    }
-    // The hand-written form the message points to accepts an input length.
-    assert_compiles(concat!(
-        "fast = input.int(12, \"Fast\")\n",
-        "line = request.security(syminfo.tickerid, \"240\", ta.ema(close, fast) - ta.ema(close, 26))\n",
-        "plot(line)\n",
-    ));
-}
-
-/// The label under an input-length refusal names the way out only where it
-/// exists: the hand-written `ta.ema` form takes input lengths on the chart's
-/// own symbol, but a request for another symbol refuses input-selected values
-/// in either form.
-#[test]
-fn the_input_length_hint_depends_on_the_symbol() {
-    let label = |symbol: &str| {
-        let source = format!(
-            "//@version=6\nindicator(\"M\")\n[m, s, h] = request.security({symbol}, \"D\", ta.macd(close, input.int(12, \"F\"), 26, 9))\nplot(m)\n"
-        );
-        compile(&source, CompileOptions::all())
-            .diagnostics
-            .iter()
-            .find(|diagnostic| diagnostic.code.as_deref() == Some("E0244"))
-            .and_then(|diagnostic| diagnostic.labels.first())
-            .map(|label| label.message.clone())
-            .unwrap_or_default()
-    };
-    assert!(
-        label("syminfo.tickerid").contains("accept input lengths"),
-        "{}",
-        label("syminfo.tickerid")
+fn another_symbol_refuses_input_lengths() {
+    let refused = "[m, s, h] = request.security(\"NASDAQ:AAPL\", \"D\", ta.macd(close, input.int(12, \"F\"), 26, 9))\nplot(m)\n";
+    assert_refused(
+        refused,
+        "E0244",
+        "`request.security` `ta.macd` lengths must be constants in the secondary context",
     );
-    let external = label("\"NASDAQ:AAPL\"");
+    let source = format!("//@version=6\nindicator(\"M\")\n{refused}");
+    let result = compile(&source, CompileOptions::all());
+    let label = result
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code.as_deref() == Some("E0244"))
+        .and_then(|diagnostic| diagnostic.labels.first())
+        .map(|label| label.message.clone())
+        .unwrap_or_default();
     assert!(
-        external.contains("another symbol cannot take input lengths"),
-        "{external}"
+        label.contains("another symbol cannot take input lengths"),
+        "{label}"
     );
     // The hand-written form is refused for another symbol too.
     assert!(!errors(concat!(
@@ -183,6 +144,30 @@ fn the_input_length_hint_depends_on_the_symbol() {
         "plot(line)\n",
     ))
     .is_empty());
+}
+
+/// Both bodies compile and their first plots agree, bit for bit, on a feed.
+fn assert_same_first_plot(body: &str, other: &str) {
+    let data = feed(1_200, false);
+    let first = |body: &str| -> Vec<Option<u64>> {
+        assert_compiles(body);
+        let source = format!("//@version=6\nindicator(\"M\")\n{body}");
+        let outcome = compile_and_run(
+            &source,
+            &data,
+            CompileOptions::all(),
+            &RunOptions::default(),
+        );
+        assert!(
+            outcome.runtime_errors.is_empty(),
+            "{body}\n{:?}",
+            outcome.runtime_errors
+        );
+        outcome.plots[0].values.iter().map(bits).collect()
+    };
+    let values = first(body);
+    assert!(values.iter().flatten().count() > 500, "{body} has values");
+    assert_eq!(values, first(other), "{body}\n{other}");
 }
 
 /// A deterministic walk on one-hour bars with `na` closes at about 3% of bars

@@ -4052,7 +4052,7 @@ fn a_rejected_request_does_not_report_the_length_it_would_have_kept() {
     // rejected: no request keeps that length, so nothing is reported for it.
     for (request, code) in [
         (
-            "request.security(syminfo.tickerid, \"60\", ta.ema(close, n + 1) + str.length(syminfo.ticker) * 0)",
+            "request.security(\"MARKET:ACME\", \"60\", ta.ema(close, n + 1) + str.length(syminfo.ticker) * 0)",
             "E0244",
         ),
         (
@@ -4075,8 +4075,110 @@ fn a_rejected_request_does_not_report_the_length_it_would_have_kept() {
     }
 }
 
+/// An expression that becomes a program is analyzed a second time, as code of
+/// the chart. What the first time reported or declared is gone, and nothing of
+/// the second is missing.
 #[test]
-fn a_calculated_ema_length_out_of_range_at_the_defaults_is_e0219_only_in_a_request() {
+fn a_requested_program_is_reported_and_declared_once() {
+    let codes = |body: &str| -> Vec<String> {
+        let source = format!("//@version=6\nindicator(\"Once\")\nn = input.int(10)\n{body}\n");
+        let (_, diagnostics) = check(&source);
+        diagnostics.into_iter().filter_map(|d| d.code).collect()
+    };
+    let request = |what: &str| format!("plot(request.security(syminfo.tickerid, \"60\", {what}))");
+    // The length of `ta.rsi` keeps the default's, here as on the chart.
+    let fixed = "math.abs(ta.rsi(close, n / 2))";
+    assert_eq!(codes(&format!("plot({fixed})")), ["W0010"]);
+    assert_eq!(codes(&request(fixed)), ["W0010"]);
+    // A tree keeps a length that a program reads.
+    let read = "math.abs(ta.sma(close, nz(n + 1)))";
+    assert!(codes(&request(read)).is_empty());
+    assert_eq!(codes(&request("ta.sma(close, nz(n + 1))")), ["W0010"]);
+    // Errors of either analysis: an unknown name, a literal out of range, a
+    // stateful call in a loop and in the condition of one.
+    assert_eq!(codes(&request("nz(clsoe)")), ["E0201"]);
+    assert_eq!(codes(&request("ta.sma(close, 0)")), ["E0219"]);
+    let looped =
+        "f() =>\n    float t = 0\n    for i = 0 to 2\n        t += ta.ema(close, 3)\n    t\n";
+    assert_eq!(codes(&format!("{looped}{}", request("f()"))), ["E0222"]);
+    let tested = "s(float x) => ta.ema(close + x, 3)\nf() =>\n    float t = 0\n    while s(t) < 100 and t < 5\n        t += 1\n    t\n";
+    let on_chart = codes(&format!("{tested}plot(f())"));
+    assert!(on_chart.contains(&"E0222".to_owned()), "{on_chart:?}");
+    assert_eq!(codes(&format!("{tested}{}", request("f()"))), on_chart);
+    // One input, and an expression nested as deep as the chart accepts.
+    let source = format!(
+        "//@version=6\nindicator(\"Once\")\n{}\n",
+        request("math.abs(ta.sma(close, input.int(5)))")
+    );
+    let parsed = pinewasm_parse::parse(&source);
+    let analysis = analyze(&parsed.program);
+    assert!(
+        !has_errors(&analysis.diagnostics),
+        "{:?}",
+        analysis.diagnostics
+    );
+    assert_eq!(analysis.hir.inputs.len(), 1);
+    assert_eq!(analysis.hir.request_programs[0].inputs, [0]);
+}
+
+/// A host's series holds floats. It cannot tell the fraction of an `int / int`.
+#[test]
+fn an_int_that_a_float_does_not_hold_cannot_be_requested_for_another_symbol() {
+    for (what, refused) in [
+        ("9007199254740991", false),
+        ("9007199254740990 + 1", false),
+        ("9007199254740993", true),
+        ("9007199254740991 + 1", true),
+        ("9007199254740993 - 9007199254740990", true),
+        ("-9007199254740992", true),
+        // A remainder is smaller than its right side.
+        ("(9 % 4) * 1125899906842624", false),
+        ("(-9 % -4) * 1125899906842624", false),
+        ("(9007199254740991 % 4) * 1125899906842624", false),
+        ("(9 % 4) * 3377699720527872", true),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Int\")\nplot(na(request.security(\"MARKET:ACME\", \"D\", {what})) ? 1 : 0)\n");
+        let (_, diagnostics) = check(&source);
+        let messages: Vec<_> = diagnostics.iter().map(|error| &error.message).collect();
+        let message =
+            "`request.security` external host data cannot preserve an int of 2^53 or more";
+        assert_eq!(messages.len(), usize::from(refused), "{what}: {messages:?}");
+        assert!(
+            messages.iter().all(|text| *text == message),
+            "{what}: {messages:?}"
+        );
+    }
+}
+
+#[test]
+fn a_quotient_of_ints_cannot_be_requested_for_another_symbol() {
+    let script = |what: &str| {
+        format!("//@version=6\nindicator(\"Int\")\nhalf = 7 / 2\nhalved(int x) =>\n    y = x\n    y /= 2\n    y\nplot(close[nz(request.security(\"MARKET:ACME\", \"D\", {what}))])\n")
+    };
+    for whole in ["3", "halved(8)"] {
+        let (_, diagnostics) = check(&script(whole));
+        assert!(diagnostics.is_empty(), "{whole}: {diagnostics:?}");
+    }
+    for quotient in [
+        "7 / 2",
+        "1 - half",
+        "half[1]",
+        "half[barstate.isrealtime ? 1 : 0]",
+        "halved(7)",
+        "halved(7) * 2 + halved(7)",
+    ] {
+        let (_, diagnostics) = check(&script(quotient));
+        assert_eq!(diagnostics.len(), 1, "{quotient}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].code.as_deref(), Some("E0244"));
+        assert_eq!(
+            diagnostics[0].message,
+            "`request.security` external host data cannot preserve the fraction of an int quotient"
+        );
+    }
+}
+
+#[test]
+fn a_calculated_ema_length_out_of_range_at_the_defaults_is_e0219_only_for_another_symbol() {
     let script = |call: &str| {
         format!(
             "//@version=6\nindicator(\"Out of range\")\nn = input.int(10, \"N\")\nplot({call})\n"
@@ -4090,8 +4192,13 @@ fn a_calculated_ema_length_out_of_range_at_the_defaults_is_e0219_only_in_a_reque
         assert!(dump.contains("TaCallDynamic ta.ema"), "{call}: {dump}");
     }
 
-    // A length written inside a request has no chart call to check it.
+    // A request for the chart's own symbol runs the call the same way.
     let call = "request.security(syminfo.tickerid, \"D\", ta.ema(close, n - 20))";
+    let (_, diagnostics) = check(&script(call));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // For another symbol the host needs the length before the run.
+    let call = "request.security(\"MARKET:ACME\", \"D\", ta.ema(close, n - 20))";
     let (_, diagnostics) = check(&script(call));
     let errors: Vec<_> = diagnostics.iter().filter(|d| d.is_error()).collect();
     assert_eq!(errors.len(), 1, "{diagnostics:?}");
@@ -8519,14 +8626,24 @@ fn security_tuple_checks_arity_and_rejects_unsupported_contexts() {
         ("[a, b] = [1.0, 2.0]", "E0225"),
         ("[a] = request.security(syminfo.tickerid, \"1W\", [open, close])", "E0225"),
         ("plot(request.security(syminfo.tickerid, \"1W\", [open, close]))", "E0225"),
-        ("[a, b] = request.security(syminfo.tickerid, \"1W\", [close, syminfo.mintick])", "E0244"),
-        ("[a, b] = request.security(syminfo.tickerid, \"1W\", [close, 1])", "E0244"),
-        ("[a, b, c] = request.security(syminfo.tickerid, \"1W\", ta.bb(close, 3, 2))", "E0244"),
+        ("[a, b] = request.security(\"MARKET:ACME\", \"1W\", [close, syminfo.mintick])", "E0244"),
+        ("[a, b] = request.security(\"MARKET:ACME\", \"1W\", [close, 1])", "E0244"),
+        ("[a, b, c] = request.security(\"MARKET:ACME\", \"1W\", ta.bb(close, 3, 2))", "E0244"),
+        ("[a, b] = request.security(syminfo.tickerid, \"1W\", [close, syminfo.ticker])", "E0244"),
         ("f() =>\n    label.new(bar_index, close)\n    [open, close]\n[a, b] = request.security(syminfo.tickerid, \"1W\", f())", "E0244"),
-        ("f() =>\n    var avg = ta.sma(close, 3)\n    [open, avg]\n[a, b] = request.security(syminfo.tickerid, \"1W\", f())", "E0244"),
+        ("f() =>\n    varip avg = ta.sma(close, 3)\n    [open, avg]\n[a, b] = request.security(syminfo.tickerid, \"1W\", f())", "E0244"),
     ] {
         let (_, diags) = check(&format!("//@version=6\nindicator(\"S\")\n{body}\n"));
         assert!(error_codes(&diags).contains(&code), "{body}: {diags:?}");
+    }
+    for body in [
+        "[a, b] = request.security(syminfo.tickerid, \"1W\", [close, syminfo.mintick])",
+        "[a, b] = request.security(syminfo.tickerid, \"1W\", [close, 1])",
+        "[a, b, c] = request.security(syminfo.tickerid, \"1W\", ta.bb(close, 3, 2))",
+        "f() =>\n    var avg = ta.sma(close, 3)\n    [open, avg]\n[a, b] = request.security(syminfo.tickerid, \"1W\", f())",
+    ] {
+        let (_, diags) = check(&format!("//@version=6\nindicator(\"S\")\n{body}\n"));
+        assert!(!has_errors(&diags), "{body}: {diags:?}");
     }
 }
 
@@ -8560,25 +8677,25 @@ fn security_external_compound_expression_lowers_to_host_selector() {
 
 #[test]
 fn security_rejects_non_price_float_sources() {
-    // The secondary higher-timeframe context only resamples OHLCV/derived price
-    // series. Non-price `series float` builtins — `dividends.future_*` and
-    // `earnings.future_*`, `bid`/`ask`, and the
-    // host-or-default `syminfo.*` fundamentals — must be REJECTED, not silently
-    // resampled to `na`. `request.security` → E0244; `request.security_lower_tf`
-    // → E0246.
-    for source in [
-        "dividends.future_amount",
-        "earnings.future_revenue",
-        "bid",
-        "syminfo.mintick",
+    // A host supplies `dividends.future_*`, `earnings.future_*` and `bid`/`ask`
+    // for the chart's bars alone, so a request must reject them instead of
+    // reading `na`: `request.security` → E0244; `request.security_lower_tf` →
+    // E0246, which also takes no other non-price source. `syminfo.*` is the same
+    // on every timeframe.
+    for (source, requested) in [
+        ("dividends.future_amount", false),
+        ("earnings.future_revenue", false),
+        ("bid", false),
+        ("syminfo.mintick", true),
     ] {
         let (_, diags) = check(&format!(
             "//@version=6\nindicator(\"S\")\n\
              plot(request.security(syminfo.tickerid, \"1W\", {source}))\n"
         ));
-        assert!(
+        assert_eq!(
             error_codes(&diags).contains(&"E0244"),
-            "{source}: expected E0244, got {diags:?}"
+            !requested,
+            "{source}: {diags:?}"
         );
 
         let (_, diags) = check(&format!(
@@ -8606,7 +8723,7 @@ fn security_rejects_non_price_float_sources() {
 fn security_compound_error_lists_only_supported_ta_functions() {
     let (_, diagnostics) = check(
         "//@version=6\nindicator(\"S\")\n\
-         plot(request.security(syminfo.tickerid, \"1W\", ta.rma(close, 2)))\n",
+         plot(request.security(\"MARKET:ACME\", \"1W\", ta.rma(close, 2)))\n",
     );
     let diagnostic = diagnostics
         .iter()
@@ -8618,10 +8735,9 @@ fn security_compound_error_lists_only_supported_ta_functions() {
         .map(|label| label.message.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(
-        help.contains("`ta.sma`/`ta.ema`/`ta.change`"),
-        "labels: {help}"
-    );
+    for name in ["sma", "ema", "change", "rsi", "atr", "wma", "hma", "vwma"] {
+        assert!(help.contains(&format!("`ta.{name}`")), "labels: {help}");
+    }
     assert!(!help.contains("ta.rma"), "labels: {help}");
 }
 

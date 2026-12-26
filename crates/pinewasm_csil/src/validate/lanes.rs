@@ -190,6 +190,8 @@ pub struct LaneTables {
     pub ta_result: Vec<Tag>,
     /// `READ_INPUT` result tag per input.
     pub inputs: Vec<Tag>,
+    /// `READ_REQUEST_PROGRAM` result tag per output of each request program.
+    pub request_outputs: Vec<Vec<Tag>>,
 }
 
 /// The tag of a `READ_INPUT`: `resolve_input` in the VM yields the
@@ -241,6 +243,11 @@ pub fn lane_tables(program: &CsilProgram) -> LaneTables {
             .inputs
             .iter()
             .map(|input| input_tag(input.kind))
+            .collect(),
+        request_outputs: program
+            .request_programs
+            .iter()
+            .map(|request| request.outputs.iter().map(|lane| Tag::Is(*lane)).collect())
             .collect(),
     }
 }
@@ -500,6 +507,13 @@ pub fn lane_pushes(
         } else {
             Tag::Is(Lane::F64)
         }],
+        CsilInstr::ReadRequestProgram {
+            program, output, ..
+        } => {
+            let outputs = tables.request_outputs.get(*program as usize);
+            let tag = outputs.and_then(|outputs| outputs.get(*output as usize));
+            vec![tag.copied().unwrap_or(Tag::Top(Why::Host))]
+        }
         CsilInstr::BuildFootprint { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. }
@@ -1477,6 +1491,7 @@ mod tests {
             ta_arity: Vec::new(),
             ta_result: Vec::new(),
             inputs: Vec::new(),
+            request_outputs: Vec::new(),
         };
         let env = LaneEnv {
             slots: vec![Tag::Is(Lane::I64), Tag::Top(Why::Undeclared), Tag::Bottom],
@@ -1535,6 +1550,7 @@ mod tests {
             ta_arity: Vec::new(),
             ta_result: Vec::new(),
             inputs: Vec::new(),
+            request_outputs: Vec::new(),
         };
         let env = LaneEnv {
             slots: Vec::new(),

@@ -150,6 +150,25 @@ impl Vm {
                 pc,
                 budget,
             ),
+            CsilInstr::ReadRequestProgram {
+                program,
+                output,
+                fraction: _,
+                htf_seconds,
+                timeframe_expr,
+                calendar_months,
+                gaps_on,
+                lookahead_on,
+            } => self.exec_read_request_program(
+                (*program, *output),
+                *htf_seconds,
+                timeframe_expr.as_deref(),
+                *calendar_months,
+                *gaps_on,
+                *lookahead_on,
+                pc,
+                budget,
+            ),
             CsilInstr::ReadRequest { func: _, selector } => {
                 let value = self.read_request(selector, pc)?;
                 self.push(value, pc)
@@ -1471,6 +1490,32 @@ impl Vm {
             budget,
         )?;
         self.push(value, pc)
+    }
+
+    /// `READ_REQUEST_PROGRAM` of `read`, a request program and its output.
+    #[allow(clippy::too_many_arguments)] // Mirrors the ReadRequestProgram opcode.
+    pub(crate) fn exec_read_request_program(
+        &mut self,
+        read: (u32, u32),
+        htf_seconds: i64,
+        timeframe_expr: Option<&str>,
+        calendar_months: Option<u32>,
+        gaps_on: bool,
+        lookahead_on: bool,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let timeframe =
+            self.security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
+        self.check_security_timeframe(timeframe.0, pc)?;
+        let (program, output) = read;
+        let read = crate::request_program::RequestProgramRead {
+            program,
+            timeframe,
+            gaps_on,
+            lookahead_on,
+        };
+        self.read_request_program(read, output, pc, budget)
     }
 }
 

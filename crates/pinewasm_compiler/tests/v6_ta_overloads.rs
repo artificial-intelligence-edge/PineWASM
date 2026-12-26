@@ -593,17 +593,30 @@ fn runtime_wma_in_a_conditional_warns_once() {
     assert_eq!(diagnostic_codes(&result), ["E0222"]);
 }
 
+/// A request of the chart's own timeframe reads the chart's bars, so a length
+/// that varies by bar gives the chart's values there.
 #[test]
-fn runtime_wma_length_is_rejected_in_request_security() {
+fn runtime_wma_length_varies_by_requested_bar() {
     let result = csil_compile(
-        "n = bar_index % 3 + 2\nplot(request.security(syminfo.tickerid, \"D\", ta.wma(close, n)))",
+        "n = bar_index % 3 + 2\nplot(request.security(syminfo.tickerid, timeframe.period, ta.wma(close, n)))\nplot(ta.wma(close, n))",
     );
-    assert!(!result.success);
-    assert!(
-        diagnostic_codes(&result).contains(&"E0244".to_string()),
-        "{:?}",
-        result.diagnostics
+    assert!(result.success, "{:?}", result.diagnostics);
+    let close: Vec<f64> = (0..20).map(|bar| f64::from(bar * 7 % 11)).collect();
+    let market = MarketData {
+        open: close.clone(),
+        high: close.clone(),
+        low: close.clone(),
+        volume: vec![1.0; close.len()],
+        close,
+        ..MarketData::default()
+    };
+    let outcome = pinewasm_vm::run(
+        result.program.as_ref().expect("a program"),
+        &market,
+        &RunOptions::default(),
     );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.plots[0].values, outcome.plots[1].values);
 }
 
 /// A bar-varying choice between two overridden `input.int`s is a run-time

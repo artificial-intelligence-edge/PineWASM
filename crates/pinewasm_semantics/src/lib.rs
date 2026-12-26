@@ -21,7 +21,9 @@ mod outputs;
 mod persistent_writes;
 mod registry;
 mod request_loop;
+mod request_names;
 mod request_prefix;
+mod request_program;
 mod requests;
 mod stmts;
 mod suggestions;
@@ -126,6 +128,8 @@ fn analyze_into(
         body = prefixed;
     }
     analyzer.finalize_temporal_fixedness(&mut body);
+    let clean = !analyzer.diagnostics.errors_since(before_analysis);
+    let request_programs = analyzer.take_request_programs(&mut body, clean);
     // A script with an error may hold a request that was rejected after its
     // expression lowered, so only a clean analysis says what its requests keep.
     if !analyzer.diagnostics.errors_since(before_analysis) {
@@ -150,6 +154,7 @@ fn analyze_into(
             ta_input_formulas: analyzer.ta_input_formulas,
             inputs: analyzer.inputs,
             object_types: analyzer.object_types,
+            request_programs,
         },
         diagnostics: analyzer.diagnostics.finish(),
     }
@@ -191,6 +196,34 @@ struct RequestDefaultLength {
     value: i64,
     /// Whether the request reads another symbol's host series.
     external: bool,
+}
+
+/// What has been reported once, in order, so that the latest can be taken back.
+#[derive(Default)]
+struct ReportedOnce {
+    order: Vec<(Span, String)>,
+    known: HashSet<(Span, String)>,
+}
+
+impl ReportedOnce {
+    /// Note `entry`. False if it is known already.
+    fn insert(&mut self, entry: (Span, String)) -> bool {
+        let new = self.known.insert(entry.clone());
+        if new {
+            self.order.push(entry);
+        }
+        new
+    }
+
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn truncate(&mut self, len: usize) {
+        for entry in self.order.split_off(len.min(self.order.len())) {
+            self.known.remove(&entry);
+        }
+    }
 }
 
 struct Analyzer<'r> {
@@ -320,12 +353,39 @@ struct Analyzer<'r> {
     /// another symbol is lowered. A host series for another symbol is
     /// selected by a fixed key, so calculated TA lengths keep their defaults.
     request_external_lowering: std::cell::Cell<bool>,
-    /// TA inside a secondary expression retains the request ABI's eager
-    /// bindings, and has no run-time window.
+    /// Whether a requested expression is being analyzed for the secondary
+    /// context or for the host. TA inside it retains the request ABI's eager
+    /// bindings, and has no run-time window. An expression that becomes a
+    /// program is analyzed without this, like the chart's own code.
     in_request_expression: bool,
+    /// Requested expressions that become programs of their own.
+    held_requests: Vec<request_program::HeldRequest>,
+    /// The requested expressions that published versions refuse, or take only in some
+    /// places. The end of a `for` cannot hold one ([`Self::refuse_in_end_bound`]).
+    newer_requests: Vec<Span>,
+    /// The requested expressions that an analysis found to need a program. A library's own
+    /// code is analyzed again with each expression that is the first to use the library.
+    program_sites: HashSet<Site>,
+    /// The variables that the code of a library's own variables declares, for each library
+    /// that is used. It runs ahead of the script ([`Self::is_library_variable`]).
+    library_variables: Vec<std::ops::Range<u32>>,
+    /// What the statements being analyzed change ahead of the expression being
+    /// analyzed ([`Self::note_changes`]).
+    earlier_changes: Vec<HirExpr>,
+    /// How many of them were followed for requested expressions so far
+    /// ([`Self::follow_changes`]).
+    followed_changes: usize,
+    /// Whether the expression of a `request.security()` call is being analyzed.
+    inside_request: bool,
+    /// The variables that were looked up by name, for the requests in loops
+    /// (see `request_names.rs`).
+    names: request_names::NamesFound,
+    /// The loops around what is being analyzed, outermost first. A loop is around the
+    /// condition of a `while` too, which it evaluates before every pass.
+    loops_around: Vec<request_names::LoopAround>,
     /// Arguments that already carry a `W0010`. An inlined helper is analyzed
     /// once per call, and each call would repeat the same warning.
-    input_default_warnings: HashSet<(Span, String)>,
+    input_default_warnings: ReportedOnce,
     /// Input-display verdict (`input_display_bits`) of the initializer of a
     /// const `plot_display` alias. The folded set alone cannot tell
     /// `display.all - display.data_window - display.status_line` (valid for
@@ -417,6 +477,9 @@ struct Analyzer<'r> {
     /// often, so `while_condition` may still reject one there; `None` marks
     /// one that it has reported.
     stateful_sites: HashMap<Span, Option<String>>,
+    /// How many stateful constructs have been analyzed ([`Self::stateful_sites`]), without
+    /// those of a library's own variables. These stand in no loop.
+    stateful_constructs: usize,
     /// Symbols that name a loop counter; assigning to one with `:=` is
     /// `E0217` ("cannot reassign the loop counter"). Loop counters are not
     /// removed when their loop's scope ends — the scope removal already hides
@@ -623,7 +686,13 @@ struct FunctionBoundary {
     /// The definition's span. A global is visible to the function only when
     /// it was declared above this span in the same source.
     definition: Span,
+    /// The call that is inlined.
+    call: Span,
 }
+
+/// The calls that inline a place of the source, outermost first, and then the place itself.
+/// It names the same place each time that the code is analyzed.
+type Site = Vec<Span>;
 
 /// One active library-namespace frame. While it is on
 /// [`Analyzer::lib_ctx`], name/function/import resolution targets `unit` instead
@@ -1021,7 +1090,16 @@ impl<'r> Analyzer<'r> {
             request_default_lengths: std::cell::RefCell::new(Vec::new()),
             request_external_lowering: std::cell::Cell::new(false),
             in_request_expression: false,
-            input_default_warnings: HashSet::new(),
+            held_requests: Vec::new(),
+            newer_requests: Vec::new(),
+            program_sites: HashSet::new(),
+            library_variables: Vec::new(),
+            earlier_changes: Vec::new(),
+            followed_changes: 0,
+            inside_request: false,
+            names: request_names::NamesFound::default(),
+            loops_around: Vec::new(),
+            input_default_warnings: ReportedOnce::default(),
             held_input_display_bits: HashMap::new(),
             default_display_masks: HashMap::new(),
             display_set_ops: HashMap::new(),
@@ -1046,6 +1124,7 @@ impl<'r> Analyzer<'r> {
             initializer_outputs: 0,
             loop_depth: 0,
             stateful_sites: HashMap::new(),
+            stateful_constructs: 0,
             loop_counters: Vec::new(),
             pending_stmts: Vec::new(),
             arg_order_frames: Vec::new(),
@@ -1603,7 +1682,10 @@ impl<'r> Analyzer<'r> {
                 // they were collected above and referenced by constructions and
                 // field accesses.
                 ast::Item::TypeDef(_) => {}
-                ast::Item::Stmt(stmt) => self.analyze_stmt_into(stmt, &mut body),
+                ast::Item::Stmt(stmt) => {
+                    self.analyze_stmt_into(stmt, &mut body);
+                    self.names.end_statement();
+                }
             }
         }
 

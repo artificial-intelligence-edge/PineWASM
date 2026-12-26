@@ -411,6 +411,258 @@ fn validator_rejects_language_and_runtime_abi_skew() {
     assert!(matches!(errors[0], ValidationError::Header(_)));
 }
 
+/// A script whose only request runs as a program with two outputs and an input.
+fn request_program() -> CsilProgram {
+    let program = compile_to_csil(
+        "//@version=6\nindicator(\"Requests\")\nunused = input.int(3)\nn = input.int(4)\nf() =>\n    var float total = 0.0\n    total += close\n    [total + ta.highest(high, n), bar_index / 2]\n[a, b] = request.security(syminfo.tickerid, \"60\", f())\nplot(a)\nplot(b)\nplot(unused)\n",
+    );
+    assert_eq!(program.request_programs.len(), 1);
+    program
+}
+
+#[test]
+fn a_request_program_round_trips_and_needs_its_abi() {
+    let program = request_program();
+    validate(&program).expect("a valid program");
+    assert_eq!(
+        program.header.runtime_abi_version,
+        crate::REQUEST_PROGRAM_ABI_VERSION
+    );
+    let request = &program.request_programs[0];
+    assert_eq!(request.inputs, [1]);
+    assert_eq!(request.outputs, [crate::Lane::F64, crate::Lane::I64]);
+    let json = serde_json::to_string(&program).expect("json");
+    let loaded: CsilProgram = serde_json::from_str(&json).expect("the program again");
+    assert_eq!(loaded, program);
+    // A program without one stays as it was, down to its stored form.
+    let plain = serde_json::to_string(&compile_to_csil(CORE)).expect("json");
+    assert!(!plain.contains("request_programs"), "{plain}");
+}
+
+/// A request program gets no room that a script does not have, and nothing that
+/// would reach past its own plots.
+#[test]
+fn validator_rejects_malformed_request_programs() {
+    use crate::{Lane, TaStateDecl};
+    type Change = fn(&mut CsilProgram);
+    let log = CsilInstr::Log {
+        level: pinewasm_hir::LogLevel::Info,
+        argc: 0,
+    };
+    let cases: [(&str, Change); 26] = [
+        ("requires runtime ABI 5", |p| {
+            p.header.runtime_abi_version = 1;
+        }),
+        ("output 0.2 out of range", |p| {
+            for instr in &mut p.functions[0].code {
+                if let CsilInstr::ReadRequestProgram { output, .. } = instr {
+                    *output = if *output == 0 { 0 } else { 2 };
+                }
+            }
+        }),
+        ("output 1.0 out of range", |p| {
+            for instr in &mut p.functions[0].code {
+                if let CsilInstr::ReadRequestProgram { program, .. } = instr {
+                    *program += 1;
+                }
+            }
+        }),
+        ("needs one or more float, int or bool outputs", |p| {
+            p.request_programs[0].outputs.clear();
+        }),
+        ("needs one or more float, int or bool outputs", |p| {
+            p.request_programs[0].outputs[0] = Lane::Str;
+        }),
+        ("2 plot(s) for 1 output(s)", |p| {
+            p.request_programs[0].outputs.pop();
+        }),
+        ("holds a request program itself", |p| {
+            let inner = p.request_programs[0].clone();
+            p.request_programs[0].program.request_programs.push(inner);
+        }),
+        ("1 input(s) for 2 input id(s)", |p| {
+            p.request_programs[0].inputs.push(0);
+        }),
+        ("input 0 is not input 0 of the script", |p| {
+            p.request_programs[0].inputs[0] = 0;
+        }),
+        ("input 0 is not input 9 of the script", |p| {
+            p.request_programs[0].inputs[0] = 9;
+        }),
+        ("may not contain READ_SECURITY", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::ReadSecurity {
+                selector: None,
+                source: pinewasm_hir::BuiltinSeries::Close,
+                htf_seconds: 3600,
+                timeframe_expr: None,
+                calendar_months: None,
+                gaps_on: false,
+                lookahead_on: false,
+            };
+        }),
+        ("may not contain ALERT", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::Alert;
+        }),
+        ("may not contain READ_BUILTIN STRATEGY.POSITION_SIZE", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::ReadBuiltin {
+                source: pinewasm_hir::BuiltinSeries::StrategyPositionSize,
+                offset: 0,
+            };
+        }),
+        ("may not contain READ_BUILTIN_DYNAMIC BID", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::ReadBuiltinDynamic {
+                source: pinewasm_hir::BuiltinSeries::Bid,
+            };
+        }),
+        // Nothing settles when one of its bars ends.
+        ("may not contain READ_BUILTIN TIME_CLOSE", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::ReadBuiltin {
+                source: pinewasm_hir::BuiltinSeries::TimeClose,
+                offset: 1,
+            };
+        }),
+        (
+            "may not contain READ_BUILTIN_DYNAMIC BARSTATE.ISCONFIRMED",
+            |p| {
+                p.request_programs[0].program.functions[0].code[0] =
+                    CsilInstr::ReadBuiltinDynamic {
+                        source: pinewasm_hir::BuiltinSeries::BarstateIsconfirmed,
+                    };
+            },
+        ),
+        // Nor which of its bars is the first or the last one of a session.
+        ("may not contain READ_BUILTIN SESSION.ISLASTBAR", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::ReadBuiltin {
+                source: pinewasm_hir::BuiltinSeries::SessionIslastbar,
+                offset: 0,
+            };
+        }),
+        ("may not contain CALL_PURE time_close", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::CallPure {
+                func: crate::PureFunc::TimeClose,
+                argc: 5,
+            };
+        }),
+        ("may not contain READ_TIME_TF", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::ReadTimeTf {
+                close: true,
+                tf_seconds: 86_400,
+            };
+        }),
+        ("may not contain CALL_PURE math.random", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::CallPure {
+                func: crate::PureFunc::MathRandom,
+                argc: 0,
+            };
+        }),
+        ("may not contain CALL_PURE strategy.", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::CallPure {
+                func: crate::PureFunc::StrategyConvertToAccount,
+                argc: 1,
+            };
+        }),
+        ("may not contain READ_REQUEST_PROGRAM", |p| {
+            let read = p.functions[0]
+                .code
+                .iter()
+                .find(|instr| matches!(instr, CsilInstr::ReadRequestProgram { .. }));
+            let read = read.expect("a read").clone();
+            p.request_programs[0].program.functions[0].code[0] = read;
+        }),
+        ("request program 0: ", |p| {
+            p.request_programs[0].program.functions[0].max_stack = 0;
+        }),
+        ("request program 0: ", |p| {
+            p.request_programs[0].program.ta_states.push(TaStateDecl {
+                func: pinewasm_hir::TaFunc::Ema,
+                params: vec![],
+            });
+        }),
+        ("declares more than plots", |p| {
+            let strategy = compile_to_csil("//@version=6\nstrategy(\"S\")\nplot(close)\n");
+            p.request_programs[0].program.metadata.strategy = strategy.metadata.strategy;
+        }),
+        (
+            "a read does not say whether its output may hold a fraction",
+            |p| {
+                for instr in &mut p.functions[0].code {
+                    if let CsilInstr::ReadRequestProgram { fraction, .. } = instr {
+                        *fraction = !*fraction;
+                    }
+                }
+            },
+        ),
+    ];
+    for (index, (expected, change)) in cases.into_iter().enumerate() {
+        let mut program = request_program();
+        change(&mut program);
+        let errors = validate(&program).expect_err(expected);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.to_string().contains(expected)),
+            "case {index}: expected {expected:?}, got {errors:?}"
+        );
+    }
+    // An int or bool output whose plot takes anything but such a value.
+    let source = "//@version=6\nindicator(\"Requests\")\nf() =>\n    var float total = 0.0\n    total += close\n    [total, bar_index, close > open]\n[a, b, c] = request.security(syminfo.tickerid, \"60\", f())\nplot(a + b)\nplot(c ? 1 : 0)\n";
+    let program = compile_to_csil(source);
+    validate(&program).expect("the program as compiled");
+    let plot_of = |program: &CsilProgram, output: u32| {
+        let code = &program.request_programs[0].program.functions[0].code;
+        let plot = CsilInstr::PlotF64 { plot_slot: output };
+        code.iter()
+            .position(|instr| *instr == plot)
+            .expect("a plot")
+    };
+    let abs = CsilInstr::CallPure {
+        func: crate::PureFunc::MathAbs,
+        argc: 1,
+    };
+    let close = CsilInstr::ReadBuiltin {
+        source: pinewasm_hir::BuiltinSeries::Close,
+        offset: 0,
+    };
+    let int = plot_of(&program, 1);
+    let bool = plot_of(&program, 2);
+    let number = |value: f64| CsilInstr::PushF64(value.into());
+    for (output, changes) in [
+        // A float in place of the converted int.
+        (1, vec![(int - 2, close.clone()), (int - 1, abs)]),
+        // Another pair than 1 and 0.
+        (2, vec![(bool - 3, number(2.0))]),
+        (2, vec![(bool - 2, number(-0.0))]),
+    ] {
+        let mut program = program.clone();
+        let child = &mut program.request_programs[0].program.functions[0];
+        child.budget_reference = None;
+        for (at, instr) in changes {
+            child.code[at] = instr;
+        }
+        let errors = validate(&program).expect_err("a mistyped output");
+        let expected = format!("output {output} plots a value of another type");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.to_string().contains(&expected)),
+            "expected {expected:?}, got {errors:?}"
+        );
+    }
+    // An instruction that a program may not hold is refused wherever it is.
+    let mut program = request_program();
+    let child = &mut program.request_programs[0].program.functions[0];
+    let last = child.code.len() - 1;
+    child.code.insert(last, log);
+    child.source_map.insert(last, child.source_map[last]);
+    let errors = validate(&program).expect_err("a log");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("may not contain LOG")),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn validator_rejects_out_of_range_series_slot_offset() {
     // A literal `ReadUserSlot` offset is never checked at runtime, and it

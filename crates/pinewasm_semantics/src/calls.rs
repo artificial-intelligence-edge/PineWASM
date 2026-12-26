@@ -867,6 +867,14 @@ impl<'r> Analyzer<'r> {
             std::mem::replace(&mut self.conditional_operand_depth, 0);
         let saved_repeated_operand_depth = std::mem::replace(&mut self.repeated_operand_depth, 0);
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_loops_around = std::mem::take(&mut self.loops_around);
+        let saved_stateful_constructs = self.stateful_constructs;
+        // They are the chart's own code, also where a requested expression or the end of a
+        // loop is the first to use the library. They run before what the script changes.
+        let saved_inside_request = std::mem::replace(&mut self.inside_request, false);
+        let saved_in_request_expression = std::mem::replace(&mut self.in_request_expression, false);
+        let saved_earlier_changes = std::mem::take(&mut self.earlier_changes);
+        let (newer, variables) = (self.newer_requests.len(), self.symbols.len() as u32);
         let saved_assignment_controls = std::mem::take(&mut self.assignment_controls);
         let saved_in_var_initializer = std::mem::replace(&mut self.in_var_initializer, false);
         let saved_defer_tuple_na = std::mem::replace(&mut self.defer_tuple_na, false);
@@ -887,6 +895,14 @@ impl<'r> Analyzer<'r> {
         self.conditional_operand_depth = saved_conditional_operand_depth;
         self.repeated_operand_depth = saved_repeated_operand_depth;
         self.loop_depth = saved_loop_depth;
+        self.loops_around = saved_loops_around;
+        self.stateful_constructs = saved_stateful_constructs;
+        self.inside_request = saved_inside_request;
+        self.in_request_expression = saved_in_request_expression;
+        self.earlier_changes = saved_earlier_changes;
+        self.newer_requests.truncate(newer);
+        self.library_variables
+            .push(variables..self.symbols.len() as u32);
         self.assignment_controls = saved_assignment_controls;
         self.in_var_initializer = saved_in_var_initializer;
         self.defer_tuple_na = saved_defer_tuple_na;
@@ -1930,7 +1946,8 @@ impl<'r> Analyzer<'r> {
                 None
             };
             let caller_scopes =
-                from_default.then(|| self.enter_definition_scope(def.span, lib.clone()));
+                from_default.then(|| self.enter_definition_scope(def.span, span, lib.clone()));
+            let names = self.names_found();
             let mut value = self.analyze_expr_expecting(arg_expr, declared_type.as_ref());
             // Facts read from the source expression must resolve its names in
             // the same scope as its value did.
@@ -2076,6 +2093,8 @@ impl<'r> Analyzer<'r> {
             // slot, so `p[1]` works).
             let temp = self.allocate_synthetic_slot(value.ty.clone(), param.span);
             let temp_id = SymbolId(temp.0);
+            self.note_sources(temp_id, names);
+            self.names.note_parameter(temp_id, &param.name.name);
             self.assignment_declaration_depths
                 .insert(temp_id, self.assignment_controls.len());
             self.arrow_inline_parameters.insert(temp_id);
@@ -2182,7 +2201,7 @@ impl<'r> Analyzer<'r> {
         // its leading statements run for effect (pushed into the pending block
         // ahead of the value). Arguments were already evaluated above, in the
         // caller's scope and namespace.
-        let caller_scopes = self.enter_definition_scope(def.span, lib);
+        let caller_scopes = self.enter_definition_scope(def.span, span, lib);
         // A parameter named `_` is bound but, like a variable, never enters
         // the scope.
         for (name, id) in &bindings {
@@ -2197,6 +2216,7 @@ impl<'r> Analyzer<'r> {
                 persistent_writes::function_potential_reads(&def.body, self.registry),
             );
         }
+        let (held, noted) = (self.held_requests.len(), self.earlier_changes.len());
         // A function body's trailing statement may be a tuple expression
         // (`... => [hi, lo]`); the caller decides whether the tuple is usable
         // (a destructure accepts it, a scalar context rejects it below).
@@ -2248,6 +2268,7 @@ impl<'r> Analyzer<'r> {
         let Some((block, value)) = result else {
             return self.error_expr(span);
         };
+        self.keep_left_behind(held, noted, &block, Some(&value));
         // The body statements run before the enclosing statement, after the
         // argument-temp stores already pushed above.
         self.pending_stmts.extend(block);
@@ -2269,6 +2290,7 @@ impl<'r> Analyzer<'r> {
     fn enter_definition_scope(
         &mut self,
         definition: Span,
+        call: Span,
         lib: Option<(usize, HashMap<String, SymbolId>)>,
     ) -> CallerScopes {
         let saved = lib.map(|(unit, globals)| {
@@ -2280,9 +2302,15 @@ impl<'r> Analyzer<'r> {
         self.function_scope_bases.push(FunctionBoundary {
             base: self.scopes.len(),
             definition,
+            call,
         });
         self.scopes.push(HashMap::new());
         CallerScopes(saved)
+    }
+
+    pub(crate) fn site(&self, place: Span) -> Site {
+        let calls = self.function_scope_bases.iter().map(|inlined| inlined.call);
+        calls.chain([place]).collect()
     }
 
     /// Undo [`Self::enter_definition_scope`], restoring the caller's scopes

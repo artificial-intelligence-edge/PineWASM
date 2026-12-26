@@ -258,6 +258,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         | I::ReadInput { .. }
         | I::ReadSecurity { .. }
         | I::ReadSecurityExpr { .. }
+        | I::ReadRequestProgram { .. }
         | I::ReadRequest { .. }
         | I::BuildFootprint { .. }
         | I::ReadSecurityLowerTf { .. }

@@ -639,8 +639,9 @@ pub enum SessionShape {
     Continuous,
     /// One period that opens and closes within one local day (`0930-1600`).
     SinglePeriod(DaySession),
-    /// Several periods, each within one local day (`0900-1130,1230-1500`).
-    SeveralPeriods,
+    /// Several periods, each within one local day (`0900-1130,1230-1500`). The
+    /// last one ends `day_end` minutes after midnight.
+    SeveralPeriods { day_end: u16 },
     /// A period crosses local midnight, or a 24-hour day starts at another
     /// time (`1700-1600`, `1700-1700`).
     Overnight,
@@ -652,8 +653,20 @@ impl SessionShape {
     pub fn within_one_day(self) -> bool {
         matches!(
             self,
-            SessionShape::SinglePeriod(_) | SessionShape::SeveralPeriods
+            SessionShape::SinglePeriod(_) | SessionShape::SeveralPeriods { .. }
         )
+    }
+
+    /// When the trading day ends, in minutes after local midnight, if every period
+    /// opens and closes within one local day: with the last period of the list. A
+    /// list that starts with the evening before, `2100-2300,0900-1500`, ends at
+    /// 15:00.
+    pub fn day_end(self) -> Option<u16> {
+        match self {
+            SessionShape::SinglePeriod(session) => Some(session.close_minute),
+            SessionShape::SeveralPeriods { day_end } => Some(day_end),
+            _ => None,
+        }
     }
 }
 
@@ -870,12 +883,13 @@ pub fn session_shape(hours: &str) -> Option<SessionShape> {
     }
     let days = days.bytes().fold(0, |days, b| days | 1 << (b - b'1'));
     let (mut continuous, mut within_day) = (true, true);
-    let mut single = None;
+    let (mut single, mut day_end) = (None, 0);
     for (index, period) in periods.split(',').enumerate() {
         let (start, end) = period.split_once('-')?;
         let (start, end) = (session_minute(start)?, session_minute(end)?);
         continuous &= start == 0 && end == 0;
         within_day &= start < end;
+        day_end = end;
         single = (index == 0).then_some(DaySession {
             open_minute: start,
             close_minute: end,
@@ -886,8 +900,26 @@ pub fn session_shape(hours: &str) -> Option<SessionShape> {
         _ if continuous => SessionShape::Continuous,
         _ if !within_day => SessionShape::Overnight,
         Some(session) => SessionShape::SinglePeriod(session),
-        None => SessionShape::SeveralPeriods,
+        None => SessionShape::SeveralPeriods { day_end },
     })
+}
+
+/// The local day that a daily bar stamped `time_ms` covers, in days since
+/// 1970-01-01, where the trading day ends at `day_end` ([`SessionShape::day_end`]).
+/// A stamp of 00:00 UTC is that day's date. Any other stamp is an instant, and the
+/// bar covers the first day that has not ended by then. So the day is the same for
+/// a bar stamped at 00:00 UTC, at local midnight or at the session's open. The
+/// weekday is not checked, because an exchange can trade on a day that its session
+/// leaves out.
+pub fn covered_day(zone: &TimeZone<'_>, day_end: u16, time_ms: i64) -> i64 {
+    const DAY_MS: i64 = DAY * 1000;
+    if time_ms.rem_euclid(DAY_MS) == 0 {
+        return time_ms.div_euclid(DAY_MS);
+    }
+    let offset = i64::from(zone.offset_at(time_ms.div_euclid(1000)));
+    let local = time_ms.saturating_add(offset * 1000);
+    let ended = local.rem_euclid(DAY_MS) >= i64::from(day_end) * 60_000;
+    local.div_euclid(DAY_MS) + i64::from(ended)
 }
 
 /// `HHMM`, four ASCII digits, as minutes after midnight.

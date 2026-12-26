@@ -36,7 +36,9 @@ use pinewasm_hir::{
     InputActiveBinaryOp, InputActiveExpr, InputActiveUnaryOp, InputDecl, InputKind, InputValue,
     LogLevel, PivotSystem, StrategyInfo, TaFunc, TaInputTarget, MAX_INPUT_ACTIVE_STRING_BYTES,
 };
-use pinewasm_mir::heap::{CollectionKind, ElemType, Heap, HeapObj, HeapRestoreError};
+use pinewasm_mir::heap::{
+    CollectionKind, ElemType, Heap, HeapLimitKind, HeapObj, HeapRestoreError,
+};
 use pinewasm_mir::{HandleId, Value};
 use pinewasm_span::Span;
 use pinewasm_tz::{DaySession, SessionMiss};
@@ -268,6 +270,7 @@ mod loop_bound;
 mod math_chain;
 mod numeric_call;
 mod numeric_stack;
+mod request_program;
 mod session;
 mod slot_branch;
 mod slot_pair;
@@ -1300,6 +1303,34 @@ impl MarketData {
         // Only a host-supplied lane can identify the final trading date of an
         // overnight or otherwise non-calendar-day session exactly.
         vm_ops::fallback_trading_day(time, self.exchange_offset_at(time))
+    }
+
+    /// This feed cut to its first `bars` bars, with what a request reads from
+    /// it.
+    fn first_bars(&self, bars: usize) -> MarketData {
+        fn cut<T: Clone>(lane: &[T], bars: usize) -> Vec<T> {
+            lane[..bars.min(lane.len())].to_vec()
+        }
+        MarketData {
+            open: cut(&self.open, bars),
+            high: cut(&self.high, bars),
+            low: cut(&self.low, bars),
+            close: cut(&self.close, bars),
+            volume: cut(&self.volume, bars),
+            time: cut(&self.time, bars),
+            time_close: cut(&self.time_close, bars),
+            trading_day: cut(&self.trading_day, bars),
+            request_time_close: self
+                .request_time_close
+                .iter()
+                .map(|(timeframe, closes)| (timeframe.clone(), cut(closes, bars)))
+                .collect(),
+            request_bars: self.request_bars.clone(),
+            mintick: self.mintick,
+            timeframe: self.timeframe.clone(),
+            syminfo: self.syminfo.clone(),
+            ..MarketData::default()
+        }
     }
 
     /// Trading-day identity for `index`. Hosts can supply the symbol/session
@@ -2903,7 +2934,12 @@ impl GcThresholds {
     ///   garbage, so a longer wait would cost it memory for the rest of the
     ///   run.
     pub(crate) fn after_collecting(heap: &Heap) -> Self {
-        let (elements, objects) = (heap.max_elements(), heap.max_objects());
+        Self::after_collecting_within(heap, heap.max_elements())
+    }
+
+    /// [`Self::after_collecting`], for an element budget of `elements`.
+    fn after_collecting_within(heap: &Heap, elements: usize) -> Self {
+        let objects = heap.max_objects();
         GcThresholds {
             arena: GC_MIN_ARENA.max(heap.arena_len().saturating_mul(2)),
             elements: gc_next_due(
@@ -3262,7 +3298,20 @@ struct Vm {
     /// context over the resampled bars with its own `ta.*` state and mapping
     /// back (see [`Vm::read_security_expr`]). Feed-only and deterministic.
     security_expr_memo: SecurityExprMemo,
-    /// Memory reserved for the two `request.security` memos above.
+    /// The values of the requested expressions that are programs of their own
+    /// (see [`request_program`]), kept like the two memos above.
+    request_program_memo:
+        HashMap<request_program::RequestProgramRead, request_program::RequestProgramSeries>,
+    /// The request programs that have run, shared by their runs.
+    request_programs: HashMap<u32, request_program::SharedProgram>,
+    /// While live ticks can follow: the engine of each request program, kept so
+    /// that a tick runs only the requested bars that changed.
+    request_runs: request_program::KeptRuns,
+    /// Which chart bars have been live, from the first live tick on.
+    live_bars: Option<request_program::LiveBars>,
+    /// When this run is a request program's: what it takes from the chart.
+    requesting_chart: Option<request_program::RequestingChart>,
+    /// Memory reserved for the three `request.security` memos above.
     request_memo: RequestMemoReservation,
     /// The supplied prices of the history bar whose ticks are being replayed,
     /// while the feed holds the ones reached so far (see
@@ -5767,6 +5816,9 @@ fn vm_program_bytes(program: &CsilProgram) -> Option<usize> {
     for formula in &program.ta_input_formulas {
         bytes = bytes.checked_add(std::mem::size_of_val(formula.ops.as_slice()))?;
     }
+    for request in &program.request_programs {
+        bytes = bytes.checked_add(vm_program_bytes(&request.program)?)?;
+    }
     Some(bytes)
 }
 
@@ -6059,6 +6111,11 @@ impl Vm {
             }),
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
+            request_program_memo: HashMap::new(),
+            request_programs: HashMap::new(),
+            request_runs: request_program::KeptRuns::default(),
+            live_bars: None,
+            requesting_chart: None,
             request_memo: RequestMemoReservation::default(),
             replayed_history_bar: None,
             request_timeframes: HashMap::new(),
@@ -6119,26 +6176,7 @@ impl Vm {
             self.bar_is_new = true;
             self.bar_is_confirmed = true;
             self.realtime_active = false;
-            self.alert_fired_sites.clear();
-            // Per-bar slot preamble. Persistent slots carry the previous
-            // bar's value forward; everything else starts the bar as na.
-            //
-            // The na-init is new with ring storage and is not optional: a
-            // full-history vector gave an unwritten cell `Na` for free because
-            // nothing had ever touched it, while a ring cell still holds
-            // whatever bar `bar - ring` left there. Conditional stores mean
-            // plenty of cells go unwritten on any given bar. `pinewasm_aot`
-            // emits exactly this preamble for the same reason.
-            for (slot, def) in program.series_slots.iter().enumerate() {
-                let row = &mut self.user_slots[slot];
-                let mask = vm_layout::ring_mask(row.len());
-                vm_history_step::history_cell_current(row, def.persistent, bar, mask, Value::Na);
-            }
-            // Collect here and nowhere else: the preamble has just dropped the
-            // last reference to every bar-local collection the previous bar
-            // built, and the operand stack is empty between bars, so this is
-            // the point of minimum live set.
-            self.maybe_collect_heap();
+            self.begin_bar(bar);
             // The start of the last history bar, for a realtime tick that
             // re-runs it. Taken here, after the preamble and collection, the
             // same point a realtime bar takes its open-bar snapshot. The broker
@@ -6201,7 +6239,33 @@ impl Vm {
             }
             bars_executed += 1;
         }
+        // As after each tick.
+        self.fit_kept_elements();
         (bars_executed, errors)
+    }
+
+    /// Start `bar`, a bar that has not run yet: its cells, then the heap.
+    fn begin_bar(&mut self, bar: usize) {
+        self.alert_fired_sites.clear();
+        // Per-bar slot preamble. Persistent slots carry the previous
+        // bar's value forward; everything else starts the bar as na.
+        //
+        // The na-init is new with ring storage and is not optional: a
+        // full-history vector gave an unwritten cell `Na` for free because
+        // nothing had ever touched it, while a ring cell still holds
+        // whatever bar `bar - ring` left there. Conditional stores mean
+        // plenty of cells go unwritten on any given bar. `pinewasm_aot`
+        // emits exactly this preamble for the same reason.
+        for (slot, def) in self.program.series_slots.iter().enumerate() {
+            let row = &mut self.user_slots[slot];
+            let mask = vm_layout::ring_mask(row.len());
+            vm_history_step::history_cell_current(row, def.persistent, bar, mask, Value::Na);
+        }
+        // Collect here and nowhere else: the preamble has just dropped the
+        // last reference to every bar-local collection the previous bar
+        // built, and the operand stack is empty between bars, so this is
+        // the point of minimum live set.
+        self.maybe_collect_heap();
     }
 
     /// Resolve compiler-owned fixed style slots from the same engine and
@@ -6611,6 +6675,7 @@ impl Vm {
     /// appending an event. Reservations are cumulative to prevent churn from
     /// bypassing the cap after cells/events are cleared or drained.
     fn reserve_vm_bytes(&mut self, bytes: usize, pc: usize) -> Result<(), RuntimeError> {
+        self.make_room(bytes);
         match vm_memory_reservation::reserve(
             &mut self.bytes_reserved,
             bytes,
@@ -6664,6 +6729,7 @@ impl Vm {
                     "incremental realtime request size arithmetic overflowed",
                 )
             })?;
+        self.make_room(transient);
         let peak = self.bytes_reserved.checked_add(transient).ok_or_else(|| {
             vm_memory_limit_error(
                 self.options.max_vm_bytes_per_run,
@@ -6718,6 +6784,7 @@ impl Vm {
                     "realtime bar size arithmetic overflowed",
                 )
             })?;
+        self.make_room(bytes);
         let persistent = self.bytes_reserved.checked_add(bytes).ok_or_else(|| {
             vm_memory_limit_error(
                 self.options.max_vm_bytes_per_run,
@@ -6871,12 +6938,14 @@ impl Vm {
         Ok(())
     }
 
-    /// Drop every `request.security` memo, because the feed they were built
-    /// from has changed. Their memory stays reserved for the next ones.
+    /// Drop every `request.security` memo, because a tick has changed the feed they
+    /// were built from. Their memory stays reserved for the next ones.
     fn drop_request_memos(&mut self) {
         self.security_memo.clear();
         self.security_expr_memo.clear();
+        self.request_program_memo.clear();
         self.request_memo.used = 0;
+        self.request_runs.forget_first_reads(self.bar);
     }
 
     /// Run `build` on the feed as it was supplied. A strategy replays the ticks
@@ -6892,6 +6961,20 @@ impl Vm {
         let built = build(&self.data);
         complete.swap_into(&mut self.data);
         built
+    }
+
+    /// [`Self::with_complete_feed`], for a request: only the bars that this run
+    /// executes. `max_bars` can leave supplied bars out, and a requested bar
+    /// must not show what they hold.
+    fn with_run_feed<R>(&mut self, build: impl FnOnce(&MarketData) -> R) -> R {
+        let bars = self.bars;
+        self.with_complete_feed(|data| {
+            if data.bars() > bars {
+                build(&data.first_bars(bars))
+            } else {
+                build(data)
+            }
+        })
     }
 
     #[inline(always)]
@@ -7166,7 +7249,8 @@ impl Vm {
             // `timenow` is deterministic here: it equals the last bar's CLOSE
             // time and does not read the wall clock.
             // `last_bar_time` is the last bar's open time.
-            BuiltinSeries::Timenow => Value::Int(self.data.time_close_at(self.bars - 1)),
+            // Inside a request it is the chart's.
+            BuiltinSeries::Timenow => Value::Int(self.timenow()),
             // Calendar series: decompose the bar open time in the exchange
             // (fixed-offset) timezone. `weekofyear` is the ISO 8601 week
             // (1..=53) of the bar's open date; `na` when the date's ISO
@@ -7210,10 +7294,9 @@ impl Vm {
             }
             // ---- timeframe.*: derived from the chart timeframe string,
             // the same value on every bar. ----
-            BuiltinSeries::TimeframePeriod | BuiltinSeries::TimeframeMainPeriod => {
-                // `main_period` == `period` here (no secondary contexts).
-                Value::String(self.data.timeframe.trim().to_string())
-            }
+            BuiltinSeries::TimeframePeriod => Value::String(self.data.timeframe.trim().to_string()),
+            // The chart's timeframe, also inside a request.
+            BuiltinSeries::TimeframeMainPeriod => Value::String(self.main_period()),
             BuiltinSeries::TimeframeMultiplier => {
                 self.read_timeframe(vm_ops::TimeframeSeries::Multiplier)
             }
@@ -7432,6 +7515,23 @@ impl Vm {
                 bars: self.bars,
             },
         )
+    }
+
+    /// `timenow`: the close of the last chart bar. Inside a request it is the
+    /// chart's, as it was when the requested bar ran.
+    fn timenow(&self) -> i64 {
+        match &self.requesting_chart {
+            Some(chart) => chart.timenow,
+            None => self.data.time_close_at(self.bars - 1),
+        }
+    }
+
+    /// `timeframe.main_period`: the chart's timeframe, inside a request too.
+    fn main_period(&self) -> String {
+        match &self.requesting_chart {
+            Some(chart) => chart.main_period.clone(),
+            None => self.data.timeframe.trim().to_string(),
+        }
     }
 
     /// A `timeframe.*` series (`vm_ops::timeframe_series_value`) of the
@@ -7755,7 +7855,14 @@ impl Vm {
         host_feeds: bool,
         pc: usize,
     ) -> Result<(), RuntimeError> {
-        match self.data.bucket_refusal(seconds, calendar, host_feeds) {
+        // A request groups only the bars of this run.
+        let refusal = if host_feeds && self.data.bars() > self.bars {
+            let run = self.data.first_bars(self.bars);
+            run.bucket_refusal(seconds, calendar, host_feeds)
+        } else {
+            self.data.bucket_refusal(seconds, calendar, host_feeds)
+        };
+        match refusal {
             Some(reason) => Err(self.fail(
                 RuntimeErrorKind::Unsupported,
                 format!("`{what}`: {reason}"),
@@ -7841,7 +7948,7 @@ impl Vm {
                 RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
                 pc,
             )?;
-            let series = self.with_complete_feed(|data| {
+            let series = self.with_run_feed(|data| {
                 Self::compute_security_series(
                     data,
                     source,
@@ -7944,7 +8051,7 @@ impl Vm {
                 })?;
             self.reserve_request_memo(per_bar_bytes, history_headers, pc)?;
             let realtime_bar = self.realtime_active.then_some(self.bar);
-            let series = self.with_complete_feed(|data| {
+            let series = self.with_run_feed(|data| {
                 Self::compute_security_expr_series(
                     data,
                     &resolved,
@@ -9404,7 +9511,10 @@ impl Vm {
             .map(|opens| (opens.grouped_bars(), opens.stale_bars(&self.data)));
         match cached {
             None => {
-                if let Some(reason) = self.data.timeframe_bucket_refusal(requested_timeframe) {
+                let refusal = self
+                    .undated_refusal(requested_timeframe)
+                    .or_else(|| self.data.timeframe_bucket_refusal(requested_timeframe));
+                if let Some(reason) = refusal {
                     return Err(self.fail(
                         RuntimeErrorKind::Unsupported,
                         format!("`time(\"{requested_timeframe}\")`: {reason}"),
@@ -10191,7 +10301,12 @@ impl Vm {
 
     /// Map a [`HeapLimitError`] to a structured runtime error.
     fn heap_limit_err(&self, e: pinewasm_mir::HeapLimitError, pc: usize) -> RuntimeError {
-        self.fail(RuntimeErrorKind::CollectionLimitExceeded, e.to_string(), pc)
+        let mut message = e.to_string();
+        if let (Some(chart), HeapLimitKind::Elements) = (&self.requesting_chart, e.kind) {
+            let limit = chart.max_elements;
+            message += &format!(". That is what the script leaves of its limit of {limit}");
+        }
+        self.fail(RuntimeErrorKind::CollectionLimitExceeded, message, pc)
     }
 
     /// Every handle the program can still reach, for [`Heap::collect`].
@@ -10301,8 +10416,14 @@ impl Vm {
             return;
         }
         let roots = self.gc_roots();
+        self.heap.before_collecting();
         self.heap.collect(&roots);
-        self.gc_due = GcThresholds::after_collecting(&self.heap);
+        let limit = self.heap.max_elements();
+        let budget = match self.requesting_chart {
+            Some(_) => request_program::collector_budget(limit, self.heap.live_elements()),
+            None => limit,
+        };
+        self.gc_due = GcThresholds::after_collecting_within(&self.heap, budget);
     }
 
     /// The number of elements an O(n) collection call processes, for metering.
@@ -15343,6 +15464,27 @@ impl Vm {
                     budget,
                 )?;
             }
+            CsilInstr::ReadRequestProgram {
+                program,
+                output,
+                fraction: _,
+                htf_seconds,
+                timeframe_expr,
+                calendar_months,
+                gaps_on,
+                lookahead_on,
+            } => {
+                self.exec_read_request_program(
+                    (*program, *output),
+                    *htf_seconds,
+                    timeframe_expr.as_deref(),
+                    *calendar_months,
+                    *gaps_on,
+                    *lookahead_on,
+                    pc,
+                    budget,
+                )?;
+            }
             CsilInstr::ReadRequest { func: _, selector } => {
                 let value = self.read_request(selector, pc)?;
                 self.push(value, pc)?;
@@ -16631,6 +16773,9 @@ impl Vm {
                     });
                 };
                 let first_tick_on_bar = start != vm_tick::TickStart::Rollback;
+                self.live_bars
+                    .get_or_insert_with(|| request_program::LiveBars::new(bar, self.bars))
+                    .tick(bar, first_tick_on_bar);
 
                 if first_tick_on_bar {
                     let opening_new_bar = start == vm_tick::TickStart::Append;
@@ -16899,6 +17044,8 @@ impl Vm {
                     }
                 }
 
+                // The script may hold more by now than when it read its requests.
+                self.fit_kept_elements();
                 if let Some(trace) = trace.as_mut() {
                     trace.push(PlotTickSample {
                         tick_ordinal: ordinal,
@@ -17046,9 +17193,9 @@ impl Vm {
         // tick brings one. A feed without a lane stays without one while its
         // ticks omit `tradingDay`: `trading_day_at` already derives the
         // appended bar's day from its own time, and keeping the lane absent
-        // keeps calendar buckets on the close date that one run over the
-        // same bars uses. Materializing a lane from the open dates here would
-        // regroup weekly and monthly buckets of history bars.
+        // keeps calendar buckets on the days that one run over the same bars
+        // uses. Materializing a lane from the open dates here would regroup
+        // weekly and monthly buckets of history bars.
         //
         // A tick that does carry a day materializes the lane for the history
         // first, so it can provide an exact symbol-session day even when the
@@ -17065,10 +17212,14 @@ impl Vm {
         if extends_lane {
             self.data.trading_day.push(appended_trading_day);
         }
-        // Grow every per-bar VM vector. Slot history is deliberately absent:
-        // its rings already have a cell for the appended bar. The bar loop's
-        // preamble clears or carries that cell before anything reads it.
+        self.append_outputs();
+        Ok(())
+    }
 
+    /// Grow every per-bar VM vector by one bar. Slot history is deliberately
+    /// absent: its rings already have a cell for the appended bar. The bar
+    /// loop's preamble clears or carries that cell before anything reads it.
+    fn append_outputs(&mut self) {
         vm_layout::append_cells(&mut self.plots, Value::Na);
         for plot in &mut self.plot_colors {
             for channel in plot {
@@ -17086,7 +17237,6 @@ impl Vm {
             }
         }
         self.bars += 1;
-        Ok(())
     }
 }
 
@@ -17358,6 +17508,9 @@ pub(crate) struct AotVmState {
     alert_fired_sites: HashSet<usize>,
     security_memo: SecurityMemo,
     security_expr_memo: SecurityExprMemo,
+    request_program_memo:
+        HashMap<request_program::RequestProgramRead, request_program::RequestProgramSeries>,
+    request_programs: HashMap<u32, request_program::SharedProgram>,
     request_memo: RequestMemoReservation,
     request_timeframes: HashMap<usize, SecurityTimeframe>,
     request_selectors: HashMap<usize, Option<Box<str>>>,
@@ -17572,6 +17725,8 @@ impl AotVmState {
             alert_fired_sites: HashSet::new(),
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
+            request_program_memo: HashMap::new(),
+            request_programs: HashMap::new(),
             request_memo: RequestMemoReservation::default(),
             request_timeframes: HashMap::new(),
             request_selectors: HashMap::new(),
@@ -17795,6 +17950,11 @@ impl Vm {
             fill_recalculation_price: None,
             security_memo: std::mem::take(&mut st.security_memo),
             security_expr_memo: std::mem::take(&mut st.security_expr_memo),
+            request_program_memo: std::mem::take(&mut st.request_program_memo),
+            request_programs: std::mem::take(&mut st.request_programs),
+            request_runs: request_program::KeptRuns::default(),
+            live_bars: None,
+            requesting_chart: None,
             request_memo: st.request_memo,
             replayed_history_bar: None,
             request_timeframes: std::mem::take(&mut st.request_timeframes),
@@ -17846,6 +18006,8 @@ impl Vm {
         st.broker = self.broker.take();
         st.security_memo = std::mem::take(&mut self.security_memo);
         st.security_expr_memo = std::mem::take(&mut self.security_expr_memo);
+        st.request_program_memo = std::mem::take(&mut self.request_program_memo);
+        st.request_programs = std::mem::take(&mut self.request_programs);
         st.request_memo = self.request_memo;
         st.request_timeframes = std::mem::take(&mut self.request_timeframes);
         st.request_selectors = std::mem::take(&mut self.request_selectors);

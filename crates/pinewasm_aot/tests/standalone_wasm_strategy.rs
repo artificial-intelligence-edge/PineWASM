@@ -86,6 +86,21 @@ const SECURITY_EXPRESSION: &str = concat!(
     "plot(close)\n",
 );
 
+/// A request of an int that is made of constants. The secondary context works
+/// it out, so the module carries it, and the script reads an int: a quotient of
+/// two of them is the whole number that the orders ask for.
+const SECURITY_CONSTANT: &str = concat!(
+    "strategy(\"Security Constant\", initial_capital = 10000)\n",
+    "length = 5\n",
+    "wide = request.security(syminfo.tickerid, \"3D\", length)\n",
+    "twice = request.security(syminfo.tickerid, \"3D\", length * 2)\n",
+    "if close > open and wide > 3 and twice / wide == 2\n",
+    "    strategy.entry(\"L\", strategy.long)\n",
+    "if close < open\n",
+    "    strategy.close(\"L\")\n",
+    "plot(wide)\n",
+);
+
 /// Orders decided by a rolling window kept in an array: the module's native
 /// heap, allocating beside its broker.
 const ARRAY_SIGNAL: &str = concat!(
@@ -596,17 +611,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "539c56a4dd5956fb39e9918843a128a9cf6e919088f84f2079d5be1300adf164",
+        "ccd45bcb2186d193573f69a0b1db0aad8657f1f4e3bdfdd7f8fdd38c61c40662",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "6ceaab8669e079d5cc1f18b8d05e094483f553c9ccacd5c965a45f8d2c5fa9b9",
+        "a2d9f309793c6af57879d853907845286f7ce993978d1e385f251fb9000d8a46",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "66d85bc485c7b622908f16ec7f300707835c327b4deca9bc8cc0bc3813e86233",
+        "aca6899986258f4d7dc9bf6e7f73ab4c6d70721d3779c9542a7c60ce2949f69f",
     ),
 ];
 
@@ -680,6 +695,7 @@ fn aot_posture_matches_the_interpreter_position_sign_bar_for_bar() {
         // A same-symbol higher-timeframe request gating the orders.
         ("security-filter", SECURITY_FILTER),
         ("security-expression", SECURITY_EXPRESSION),
+        ("security-constant", SECURITY_CONSTANT),
         // Arrays and objects deciding the orders: the native heap in the
         // broker's arena band.
         ("array-signal", ARRAY_SIGNAL),

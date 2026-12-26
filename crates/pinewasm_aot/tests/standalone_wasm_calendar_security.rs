@@ -3,8 +3,9 @@
 //! A same-symbol request for `W`, `nW`, `M` or `nM` groups the chart's bars
 //! by calendar date, as the `pinewasm_vm` interpreter groups them: a bar is
 //! dated by its nominal close minus one millisecond (the request carries no
-//! `timeClose` or `tradingDay` lane), read on the exchange's fixed-offset
-//! clock; weeks start on Monday, `n` weeks restart at the first Monday of
+//! `timeClose` or `tradingDay` lane), read on the exchange's clock, but a daily bar
+//! is in the month of the day it covers when the session lies within one local
+//! day; weeks start on Monday, `n` weeks restart at the first Monday of
 //! each year, and `n` months follow the absolute month index. Every test here
 //! runs the interpreter over the same bars, timeframe, timezone and session
 //! and compares bar for bar: the plot lanes and, from a strategy module, the
@@ -156,7 +157,7 @@ fn market_data(bars: &[Bar], timeframe: &str, timezone: &str, session: &str) -> 
         data.time.push(bar.time);
     }
     // No `timeClose` and no `tradingDay`: the module's request carries
-    // neither, so the interpreter dates bars by its nominal-close fallback.
+    // neither, so the interpreter dates bars without them.
     data.timeframe = timeframe.to_string();
     data.syminfo.timezone = timezone.to_string();
     data.syminfo.session_hours = session.to_string();
@@ -561,32 +562,78 @@ fn every_week_and_month_count_matches_the_interpreter_from_1960_to_2100() {
     }
 }
 
+/// The month's open and the week's volume, whose values show how each bar is
+/// dated.
+const MONTH_END: &str = concat!(
+    "strategy(\"Month end\")\n",
+    "plot(request.security(syminfo.tickerid, \"M\", open, lookahead = barmerge.lookahead_on), \"month open\")\n",
+    "plot(request.security(syminfo.tickerid, \"W\", volume), \"week volume\")\n",
+);
+/// 2024-10-31T00:00:00Z.
+const OCT_31: i64 = 1_730_332_800_000;
+
+/// Whether the interpreter starts a month at bar 10 of `bars`.
+fn starts_a_month(bars: &[Bar], exchange: Exchange) -> bool {
+    let data = market_data(bars, "1D", exchange.timezone, exchange.session);
+    let outcome = run(&compile_csil(MONTH_END), &data, &RunOptions::default());
+    outcome.plots[0].values[10] == Value::Float(bars[10].open)
+}
+
 #[test]
 fn a_month_end_bar_is_dated_by_its_close_on_the_exchange_clock() {
     // A daily bar opening at 02:00 UTC on 31 October closes at 02:00 on
     // 1 November: November in UTC, but still 31 October in UTC-5.
-    let oct31 = 1_730_332_800_000 + 2 * HOUR;
-    let bars = walk(20, oct31 - 10 * DAY, DAY);
-    let source = concat!(
-        "strategy(\"Month end\")\n",
-        "plot(request.security(syminfo.tickerid, \"M\", open, lookahead = barmerge.lookahead_on), \"month open\")\n",
-        "plot(request.security(syminfo.tickerid, \"W\", volume), \"week volume\")\n",
-    );
-    let wasm = build(source).expect("standalone");
-    for timezone in ["UTC", "UTC-5"] {
+    let bars = walk(20, OCT_31 + 2 * HOUR - 10 * DAY, DAY);
+    let wasm = build(MONTH_END).expect("standalone");
+    for (timezone, november) in [("UTC", true), ("UTC-5", false)] {
         let exchange = Exchange {
             timezone,
+            session: "24x7",
+        };
+        assert_matches(MONTH_END, &wasm, &bars, "1D", exchange, &[]);
+        assert_eq!(starts_a_month(&bars, exchange), november, "{timezone}");
+    }
+}
+
+#[test]
+fn a_daily_bar_belongs_to_the_month_of_the_day_it_covers() {
+    // The bar of 31 October, stamped at 00:00 UTC, at local midnight or at the
+    // session's open, which can be in the evening before. None is in November.
+    let wasm = build(MONTH_END).expect("standalone");
+    for (timezone, session, midnight, open) in [
+        ("UTC-5", "0930-1600", 5 * HOUR, 14 * HOUR + 30 * MINUTE),
+        ("UTC+9", "0900-1130,1230-1500", -9 * HOUR, 0),
+        ("UTC+8", "2100-2300,0900-1500", -8 * HOUR, -11 * HOUR),
+        ("UTC", "0800-1630", 0, 8 * HOUR),
+    ] {
+        let exchange = Exchange { timezone, session };
+        for stamp in [0, midnight, open] {
+            let bars = walk(20, OCT_31 + stamp - 10 * DAY, DAY);
+            assert_matches(MONTH_END, &wasm, &bars, "1D", exchange, &[]);
+            assert!(!starts_a_month(&bars, exchange), "{timezone}: {stamp}");
+            let next = walk(20, OCT_31 + stamp - 9 * DAY, DAY);
+            assert!(starts_a_month(&next, exchange), "{timezone}: {stamp}");
+        }
+    }
+    // A longer bar goes by its nominal close. The week of Monday 25 August 2025
+    // closes on 1 September when it is stamped at the open.
+    let monday = OCT_31 + 298 * DAY;
+    for (stamp, september) in [
+        (0, false),
+        (5 * HOUR, false),
+        (14 * HOUR + 30 * MINUTE, true),
+    ] {
+        let exchange = Exchange {
+            timezone: "UTC-5",
             session: "0930-1600",
         };
-        assert_matches(source, &wasm, &bars, "1D", exchange, &[]);
+        let bars = walk(20, monday + stamp - 70 * DAY, 7 * DAY);
+        assert_matches(MONTH_END, &wasm, &bars, "1W", exchange, &[]);
+        let data = market_data(&bars, "1W", exchange.timezone, exchange.session);
+        let outcome = run(&compile_csil(MONTH_END), &data, &RunOptions::default());
+        let opens = outcome.plots[0].values[10] == Value::Float(bars[10].open);
+        assert_eq!(opens, september, "{stamp}");
     }
-    // The two clocks disagree on the 31 October bar's month.
-    let month = |timezone| {
-        let data = market_data(&bars, "1D", timezone, "0930-1600");
-        let outcome = run(&compile_csil(source), &data, &RunOptions::default());
-        outcome.plots[0].values.clone()
-    };
-    assert_ne!(month("UTC")[10], month("UTC-5")[10]);
 }
 
 #[test]

@@ -1,7 +1,6 @@
 //! Supported requested-context comparisons and their explicit boundaries.
 
-use pinewasm_compiler::{compile, compile_and_run, CompileOptions, MarketData, RunOptions, Value};
-use sha2::{Digest, Sha256};
+use pinewasm_compiler::{compile_and_run, CompileOptions, MarketData, RunOptions, Value};
 
 const BARS: usize = 9;
 const START: i64 = 1_704_067_200_000; // 2024-01-01 00:00 UTC, on a 15-minute boundary.
@@ -185,47 +184,20 @@ fn existing_float_only_requested_integer_precision_boundary_is_not_represented_a
     assert_eq!(plots[2], flags(false, 0));
 }
 
-// Inline test source for the E0244 admission check. Scalar input binding
-// remains unsupported by the requested-expression representation, so the
-// compiler rejects this source. It is kept as an explicit admission-gap marker.
-const SCALAR_INPUT_ADMISSION_GAP_SOURCE: &str = r##"//@version=6
-indicator("Requested comparison and BBW units", overlay=false)
-float eps = input.float(0.00000000005, "epsilon")
-bool main = close * 0.0 + eps == 0.0
-bool same = request.security(syminfo.tickerid, timeframe.period, close * 0.0 + eps == 0.0)
-bool higher = request.security(syminfo.tickerid, "15", close * 0.0 + eps == 0.0)
-float x = 10.0 * (bar_index + 1)
-[basis, upper, lower] = ta.bb(x, 3, 2.0)
-float width = ta.bbw(x, 3, 2.0)
-if bar_index == 9
-    runtime.error("MARKER8 | main=" + str.tostring(main) + ";same=" + str.tostring(same) + ";higher=" + str.tostring(higher) + ";bbw-factor=" + str.tostring(width / ((upper-lower)/basis), "#.##########"))
-plot(width)
-"##;
-
+/// A scalar input in a requested comparison runs in a program of its own, with
+/// the chart's float tolerance: `5e-11` counts as zero everywhere.
 #[test]
-fn scalar_input_requested_comparison_is_rejected_with_e0244() {
-    assert_eq!(
-        Sha256::digest(SCALAR_INPUT_ADMISSION_GAP_SOURCE.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>(),
-        "8446b1e1d2b5b449d3b45ad6e491b69f40a1fcb5a815ccb44b3d98a572831375"
-    );
-    let result = compile(SCALAR_INPUT_ADMISSION_GAP_SOURCE, CompileOptions::default());
-    assert!(!result.success);
-    let errors: Vec<_> = result
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.is_error())
-        .collect();
-    assert_eq!(errors.len(), 2, "{:?}", result.diagnostics);
-    assert!(
-        errors
-            .iter()
-            .all(|diagnostic| diagnostic.code.as_deref() == Some("E0244")),
-        "{:?}",
-        result.diagnostics
-    );
+fn a_scalar_input_in_a_requested_comparison_uses_the_script_tolerance() {
+    let source = |epsilon: &str| {
+        format!(
+            "//@version=6\nindicator(\"Requested comparison\")\nfloat eps = input.float({epsilon}, \"epsilon\")\nplot(close * 0.0 + eps == 0.0 ? 1 : 0)\nplot(request.security(syminfo.tickerid, timeframe.period, close * 0.0 + eps == 0.0) ? 1 : 0)\nplot(request.security(syminfo.tickerid, \"15\", close * 0.0 + eps == 0.0, lookahead = barmerge.lookahead_on) ? 1 : 0)\n"
+        )
+    };
+    for (epsilon, equal) in [("0.00000000005", true), ("0.0000000005", false)] {
+        for (index, plot) in run(&source(epsilon)).iter().enumerate() {
+            assert_eq!(*plot, flags(equal, 0), "plot {index} of {epsilon}");
+        }
+    }
 }
 
 #[test]

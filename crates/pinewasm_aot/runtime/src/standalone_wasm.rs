@@ -1996,14 +1996,23 @@ fn calendar_buckets(
     check_nominal_closes(exchange.chart.seconds, bars, lane_addr)?;
     let zone = exchange.calendar_grouping(calendar)?;
     let chart_seconds = exchange.chart.seconds;
+    // In months, a daily bar has the day of the session that it covers
+    // (`month_day_end` in the interpreter's resampler).
+    let by_day = chart_seconds == 86_400 && matches!(calendar, Calendar::Months(_));
+    let day_end = exchange.session.day_end().filter(|_| by_day);
     for bar in 0..bars {
         let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
-        // The exchange's offset at the bar's nominal close
-        // (`calendar_month_bucket_id`, `calendar_week_bucket_id`).
-        let close = open
-            .saturating_add(chart_seconds.saturating_mul(1000))
-            .saturating_sub(1);
-        let offset = i64::from(zone.offset_at(close.div_euclid(1000)));
+        let (open, offset) = if let Some(day_end) = day_end {
+            let day = pinewasm_tz::covered_day(&zone, day_end, open);
+            (day.saturating_mul(86_400_000), 0)
+        } else {
+            // The exchange's offset at the bar's nominal close
+            // (`calendar_month_bucket_id`, `calendar_week_bucket_id`).
+            let close = open
+                .saturating_add(chart_seconds.saturating_mul(1000))
+                .saturating_sub(1);
+            (open, i64::from(zone.offset_at(close.div_euclid(1000))))
+        };
         store_i64(
             lane_addr(out, bar),
             calendar_bucket_id(open, chart_seconds, offset, calendar),
@@ -3197,7 +3206,7 @@ fn fill_security_lane(
     // Fixed buckets follow the exchange's clock: each bar's open on that
     // clock, for a session whose bucket starts are settled, or walked from
     // the open of a day session that holds every bar. Calendar buckets date
-    // each bar on that clock by its nominal close (`calendar_buckets`).
+    // each bar on that clock (`calendar_buckets`).
     let time_at = |bar: u32| load_f64(lane_addr(LANE_TIME, bar)) as i64;
     let rule = match period {
         Period::Own => Rule::Own,

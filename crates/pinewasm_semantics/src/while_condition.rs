@@ -258,8 +258,11 @@ impl Analyzer<'_> {
                 }
             });
         };
-        let runs_once = |statement: &HirStmt| self.initializes_persistent(statement);
-        nested_exprs_mut(statements, &runs_once, &mut collect);
+        // The state of a requested expression belongs to the requested bars.
+        let skipped = |statement: &HirStmt| {
+            self.initializes_persistent(statement) || self.holds_request(statement)
+        };
+        nested_exprs_mut(statements, &skipped, &mut collect);
         collect(cond);
         spans
     }
@@ -446,6 +449,7 @@ fn expr_is_fixed(expr: &HirExpr, changing: &HashSet<SymbolId>) -> bool {
         | HirExprKind::ReadInput { .. }
         | HirExprKind::ReadSecurity { .. }
         | HirExprKind::ReadSecurityExpr { .. }
+        | HirExprKind::ReadRequestProgram { .. }
         | HirExprKind::ReadRequest { .. }
         | HirExprKind::ReadTimeTf { .. }
         | HirExprKind::Unary { .. }

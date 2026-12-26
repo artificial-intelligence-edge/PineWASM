@@ -1446,7 +1446,7 @@ mod session_shape_tests {
         ));
         assert_eq!(
             session_shape("0900-1130,1230-1500"),
-            Some(S::SeveralPeriods)
+            Some(S::SeveralPeriods { day_end: 900 })
         );
         assert_eq!(session_shape("1700-1600"), Some(S::Overnight));
         assert_eq!(session_shape("1700-1700"), Some(S::Overnight));

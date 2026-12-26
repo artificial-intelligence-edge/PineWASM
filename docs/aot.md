@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `1547882ff8dd7620dd8e342821b7dce752933b5f2faf7b24ade31a045e505e50` |
-| `pinewasm_aot_runtime_broker.wasm` | `b4420ccd6c104b0e5c7dbc84d559994ab5c0b47d9bf238dfd50d2c7354ff4ead` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `144d45acc3435bab6aebf794c17bdeafcaf2f8d428c1e617ea310ea21ef3ed06` |
+| `pinewasm_aot_runtime_broker.wasm` | `4b8daccf40efa9021529515cf08e87ced9e1bf718a2af624f87d1b0cff926232` |
 | `pinewasm_aot_runtime_ta.wasm` | `f743ff2f93248f27dd39ddacc94390139fa9b9c914feb19303daa33de830a5cb` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -838,14 +838,17 @@ A same-symbol request for `W`, `nW`, `M` or `nM` groups bars by calendar
 date, as the interpreter does without a `timeClose` or `tradingDay` lane,
 which a request does not carry: each bar is dated by its nominal close (its
 open plus the chart timeframe's nominal length) minus one millisecond, read on
-the exchange's clock at that instant. A week starts on Monday; `n` weeks are
+the exchange's clock at that instant. In months, a daily bar is dated by the day
+that it covers instead, when the session lies within one local day (see
+[Exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
+A week starts on Monday; `n` weeks are
 blocks counted from the first Monday of the year that holds the week's
 Monday, so they restart each year; `n` months divide the absolute month index
 (`year * 12 + month - 1`) by `n`, so `3M` is calendar quarters and `12M`
 calendar years, while `5M` does not restart each year. Gaps and lookahead work
-as for a fixed width. A daily bar stamped at 14:30 UTC therefore closes on the
-next date, and a month-end bar that does so belongs to the next month, on
-both routes.
+as for a fixed width. Around the clock, a daily bar stamped at 14:30 UTC
+therefore closes on the next date, and a month-end bar that does so belongs to
+the next month, on both routes.
 
 The literal or option must be an optional count without a sign or a leading
 zero, then `W` or `M` in either case, with surrounding spaces allowed: at most
@@ -1106,8 +1109,10 @@ store cannot change which way such a guard goes. Slot stores and every other
 jump are never rewritten, storage is flow-insensitive, heap objects are
 grouped into alias classes (a value that provably cannot be a heap handle,
 such as a number read from an object field every write to which is a number,
-joins none), and `runtime.error`, `math.random` and unknown
-opcodes are always live. An input-bound TA length stays in place. The sliced
+joins none), and `runtime.error`, a request whose
+[program](runtime.md#requested-expressions-that-run-as-programs) holds one,
+`math.random` and unknown opcodes are always live. An input-bound TA length stays
+in place. The sliced
 program is re-validated, and if an indicator's slice does not compile the
 whole program is compiled as before. A strategy's slice is its last attempt
 (see below), so its refusal is the one reported.
@@ -1343,7 +1348,9 @@ month. `request.security_lower_tf` reads a host table and keeps
 `host.vm`, so a module never serves it. The entry is metadata only: the module
 behaves as before, and nothing is refused because of it.
 
-These keep `host.vm` and fail closed: another symbol's feed; a calendar week
+These keep `host.vm` and fail closed: an expression that runs as a
+[program of its own](runtime.md#requested-expressions-that-run-as-programs);
+another symbol's feed; a calendar week
 or month literal in a spelling the module does not read; a timeframe computed
 by an input expression;
 a boolean-valued expression, `barstate.*` in the secondary context, a history
@@ -1368,7 +1375,10 @@ collection calls are the constructors (`array.new_float`/`new_int`/`new_bool`/
 `stdev` and `variance`. The aggregates need an `int` or `float` lane; they skip
 `na` and add in element order, as the interpreter does. The heap is all or
 nothing: one collection call outside this list keeps every heap operation of
-the program on `host.vm`.
+the program on `host.vm`. So does a request whose
+[program](runtime.md#requested-expressions-that-run-as-programs) has collections or
+objects of its own: they count toward the script's element limit, and only the host
+runs the request.
 
 A typed constructor gives its array a lane at once. An `array.from` array's
 lane is the type of its arguments, which only the typed pass knows, so the

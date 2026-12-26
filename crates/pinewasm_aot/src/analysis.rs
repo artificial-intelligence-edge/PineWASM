@@ -3067,14 +3067,24 @@ pub(crate) enum HostedAlloc {
     Unbounded,
 }
 
+/// The instructions of request program `index`.
+pub(crate) fn request_code(program: &CsilProgram, index: u32) -> impl Iterator<Item = &CsilInstr> {
+    let request = program.request_programs.get(index as usize);
+    let functions = request
+        .into_iter()
+        .flat_map(|request| &request.program.functions);
+    functions.flat_map(|function| &function.code)
+}
+
 /// Classify `instr` as a hosted allocation. This is only asked about
 /// instructions that stay on `host.vm` under a native-heap plan, where every
 /// `CallCollection` is native (the gate fails otherwise), so collections,
 /// matrices and maps never reach it.
 ///
 /// The interpreter's allocating instructions are the `Heap::alloc` callers in
-/// `pinewasm_vm`: the object constructors, `*.all`, and the four request and
-/// footprint builders below. A new allocating instruction must be added here.
+/// `pinewasm_vm`: the object constructors, `*.all`, the four request and
+/// footprint builders below, and a request program that has collections or
+/// objects. A new allocating instruction must be added here.
 pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAlloc {
     match instr {
         CsilInstr::NewObject {
@@ -3121,6 +3131,23 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. } => HostedAlloc::Unbounded,
+        // A request program has a heap of its own, with what the host counts as left
+        // of the script's element limit. The host counts only its own heap.
+        CsilInstr::ReadRequestProgram { program: index, .. } => {
+            let allocates = |instr: &CsilInstr| {
+                matches!(
+                    instr,
+                    CsilInstr::CallCollection { .. }
+                        | CsilInstr::NewObject { .. }
+                        | CsilInstr::CopyObject { .. }
+                )
+            };
+            if request_code(program, *index).any(allocates) {
+                HostedAlloc::Unbounded
+            } else {
+                HostedAlloc::None
+            }
+        }
         _ => HostedAlloc::None,
     }
 }
@@ -5839,6 +5866,24 @@ impl<'p> TypeInference<'p> {
                 self.host_site[pc] = true;
                 self.push_result(Some(VTy::F64), pc, stack, &mut results);
             }
+            // The fraction needs the float carry (`fraction.rs`), which a
+            // refusal by the name of the quotient asks for.
+            I::ReadRequestProgram { fraction: true, .. } => {
+                return Err(AotError::UnsupportedOpcode("PineIntDiv".to_string()));
+            }
+            I::ReadRequestProgram {
+                program, output, ..
+            } => {
+                let request = self.program.request_programs.get(*program as usize);
+                let lane = request.and_then(|request| request.outputs.get(*output as usize));
+                let ty = match lane.ok_or_else(|| unsupported(instr))? {
+                    pinewasm_hir::Lane::I64 => VTy::I64,
+                    pinewasm_hir::Lane::Bool => VTy::Bool3,
+                    _ => VTy::F64,
+                };
+                self.host_site[pc] = true;
+                self.push_result(Some(ty), pc, stack, &mut results);
+            }
             I::ReadTimeTf { .. } => {
                 self.host_site[pc] = true;
                 self.push_result(Some(VTy::I64), pc, stack, &mut results);
@@ -6699,6 +6744,27 @@ fn polyline_snapshot_allocation_is_not_a_fixed_field_charge() {
         matches!(instruction, CsilInstr::NewObject { type_id, .. } if program.object_types[*type_id as usize].name == "polyline")
     }).expect("polyline constructor");
     assert_eq!(hosted_alloc(&program, instruction), HostedAlloc::Unbounded);
+}
+
+/// The elements of a request program count toward the script's limit, so the host
+/// has to keep the script's own. A program without any leaves the script its heap.
+#[cfg(test)]
+#[test]
+fn a_request_program_with_collections_keeps_the_heap_on_the_host() {
+    for (requested, alloc) in [
+        ("array.from(close, open).max()", HostedAlloc::Unbounded),
+        ("math.max(close, open)", HostedAlloc::None),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Shared\")\nvar own = array.new_float(5, 1.0)\nown.set(0, close)\nplot(request.security(syminfo.tickerid, \"W\", {requested}) + own.sum())\n");
+        let compiled =
+            pinewasm_compiler::compile(&source, pinewasm_compiler::CompileOptions::default());
+        let program = compiled.program.expect("a program");
+        let mut code = program.main().code.iter();
+        let read = code.find(|instr| matches!(instr, CsilInstr::ReadRequestProgram { .. }));
+        assert_eq!(hosted_alloc(&program, read.expect("a read")), alloc);
+        let analysis = analyze(&program).expect("a linked module");
+        assert_eq!(analysis.heap.is_some(), alloc == HostedAlloc::None);
+    }
 }
 
 #[cfg(test)]

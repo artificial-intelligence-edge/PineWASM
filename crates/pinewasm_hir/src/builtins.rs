@@ -197,8 +197,9 @@ pub enum BuiltinSeries {
     /// `timeframe.multiplier` — the numeric part of the timeframe (e.g. 1 for
     /// "1D", 5 for "5", 30 for "30S"), `int`.
     TimeframeMultiplier,
-    /// `timeframe.main_period` — the chart's main timeframe string. In this
-    /// headless VM (no secondary contexts) this equals `timeframe.period`.
+    /// `timeframe.main_period` — the chart's timeframe string, also in an
+    /// expression that `request.security` evaluates on other bars, where
+    /// `timeframe.period` is the requested one.
     TimeframeMainPeriod,
     /// `timeframe.isdwm` — true when the timeframe is days/weeks/months, `bool`.
     TimeframeIsdwm,
@@ -563,6 +564,51 @@ impl BuiltinSeries {
             BuiltinSeries::EarningsFutureRevenue => "earnings.future_revenue",
             BuiltinSeries::EarningsFutureTime => "earnings.future_time",
         }
+    }
+
+    /// Whether a host supplies this series for the bars of the chart alone, so
+    /// that it has no value on the bars of a request.
+    pub fn chart_bars_only(self) -> bool {
+        matches!(
+            self,
+            BuiltinSeries::Bid
+                | BuiltinSeries::Ask
+                | BuiltinSeries::ChartLeftVisibleBarTime
+                | BuiltinSeries::ChartRightVisibleBarTime
+                | BuiltinSeries::DividendsFutureAmount
+                | BuiltinSeries::DividendsFutureExDate
+                | BuiltinSeries::DividendsFuturePayDate
+                | BuiltinSeries::EarningsFutureEps
+                | BuiltinSeries::EarningsFuturePeriodEndTime
+                | BuiltinSeries::EarningsFutureRevenue
+                | BuiltinSeries::EarningsFutureTime
+        )
+    }
+
+    /// Whether this series depends on when its bar ends. PineWASM does not settle
+    /// that for the bars of a request, so it has no value on them. The trading day
+    /// of a bar is among them: for one longer than a day it is the bar's last.
+    pub fn needs_bar_end(self) -> bool {
+        matches!(
+            self,
+            BuiltinSeries::TimeClose
+                | BuiltinSeries::TimeTradingday
+                | BuiltinSeries::BarstateIsconfirmed
+                | BuiltinSeries::BarstateIslastconfirmedhistory
+        )
+    }
+
+    /// Whether this series marks the first or the last bar of a session. PineWASM
+    /// marks those of the run and not of each session, so a request, whose bars are
+    /// those of many sessions, cannot read it.
+    pub fn marks_session_bar(self) -> bool {
+        matches!(
+            self,
+            BuiltinSeries::SessionIsfirstbar
+                | BuiltinSeries::SessionIsfirstbarRegular
+                | BuiltinSeries::SessionIslastbar
+                | BuiltinSeries::SessionIslastbarRegular
+        )
     }
 
     /// Whether this is a `strategy.*` broker-state getter. These are the

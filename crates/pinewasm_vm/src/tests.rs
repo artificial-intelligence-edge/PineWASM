@@ -5957,6 +5957,33 @@ fn counted_loop_can_supply_an_if_expression_branch() {
     assert_eq!(plots[0], vec![Some(2.0), Some(9.0)]);
 }
 
+/// The statements of a function that the bounds or the step of such a loop call run after
+/// the statements above the loop, and in a branch only when that runs.
+#[test]
+fn a_loop_that_ends_a_block_works_out_its_header_after_the_statements_above_it() {
+    let twice = "twice(int n) =>\n    m = n * 2\n    m\n";
+    for (header, last) in [
+        ("1 to twice(k)", 6.0),
+        ("twice(k) to 9", 9.0),
+        ("0 to 13 by twice(k)", 12.0),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Header\")\n{twice}f(int n) =>\n    k = n + 1\n    for i = {header}\n        i\nplot(f(2))\n");
+        assert_eq!(run_close(&source, &[1.0])[0], [Some(last)], "{header}");
+    }
+    let grow = "grow(array<float> z) =>\n    z.push(1)\n    z.size()\nvar a = array.new<float>()\n";
+    for branch in [
+        "x = if bar_index == 1\n    a.push(5)\n    for i = 1 to grow(a)\n        i\nelse\n    0\n",
+        "x = switch\n    bar_index == 1 =>\n        a.push(5)\n        for i = 1 to grow(a)\n            i\n    => 0\n",
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"Header\")\n{grow}{branch}plot(x)\nplot(a.size())\n"
+        );
+        let plots = run_close(&source, &[1.0, 2.0, 3.0]);
+        assert_eq!(plots[0], [Some(0.0), Some(2.0), Some(0.0)], "{branch}");
+        assert_eq!(plots[1], [Some(0.0), Some(2.0), Some(2.0)], "{branch}");
+    }
+}
+
 #[test]
 fn v5_to_v6_loop_tail_migration_runs() {
     // The loop body reassigns n with := on each iteration and the plotted value is 3.
@@ -9229,6 +9256,8 @@ mod collection_sizes;
 mod day_session_buckets;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
+#[path = "tests/request_runs.rs"]
+mod request_runs;
 #[path = "tests/run_sized_buffers.rs"]
 mod run_sized_buffers;
 #[path = "tests/time_htf_realtime.rs"]
@@ -22408,12 +22437,13 @@ fn security_immutable_sma_alias_reevaluates_in_requested_context() {
     );
     assert_eq!(floats(&outcome.plots[0].values)[13], Some(109.5));
 
-    let reassigned = security_error_codes(
+    // A reassigned alias has the value it has where the request is made.
+    let reassigned = security_expr_plot(
         "//@version=6\nindicator(\"S\")\nbase = ta.sma(close, 2)\nbase := close\nplot(request.security(syminfo.tickerid, \"1W\", base))\n",
     );
-    assert!(
-        reassigned.iter().any(|code| code == "E0244"),
-        "{reassigned:?}"
+    assert_eq!(
+        (reassigned[6], reassigned[13], reassigned[18]),
+        (Some(106.0), Some(113.0), Some(118.0))
     );
 }
 
@@ -22905,11 +22935,21 @@ fn security_compound_arithmetic_over_htf_ohlcv() {
 }
 
 #[test]
-fn security_compound_unsupported_construct_is_e0244() {
-    // An engine-backed smoother that the secondary context cannot yet
-    // evaluate keeps the whole call a clean E0244.
-    let codes = security_error_codes(
+fn security_runs_an_expression_the_tree_cannot_hold_as_a_program() {
+    // `ta.rma` has no node in the tree. Its program runs over the weekly
+    // closes 106, 113 and 118: the first value is their mean over two weeks,
+    // the next one (109.5 + 118) / 2.
+    let values = security_expr_plot(
         "//@version=6\nindicator(\"S\")\nplot(request.security(syminfo.tickerid, \"1W\", ta.rma(close, 2)))\n",
+    );
+    assert_eq!(
+        (values[6], values[13], values[17], values[18]),
+        (None, Some(109.5), Some(109.5), Some(113.75))
+    );
+    // For another symbol the host evaluates the expression, and it has no name
+    // for this one.
+    let codes = security_error_codes(
+        "//@version=6\nindicator(\"S\")\nplot(request.security(\"EXCHANGE:ACME\", \"1W\", ta.rma(close, 2)))\n",
     );
     assert!(codes.iter().any(|c| c == "E0244"), "got {codes:?}");
 }
@@ -27290,8 +27330,11 @@ fn security_nested_helper_does_not_freeze_persistent_or_chart_reactive_arguments
         let codes = security_error_codes(&source);
         assert!(codes.iter().any(|c| c == code), "{source}: {codes:?}");
     }
-    let codes = security_error_codes("//@version=6\nindicator(\"S\")\nvar price = close\nf(src) => request.security(syminfo.tickerid, \"1W\", src)\ng(src) => f(src)\nplot(g(price))\n");
-    assert!(codes.iter().any(|c| c == "E0244"), "{codes:?}");
+    // A persistent source is set up again on the requested bars: it keeps the
+    // first weekly close, not the chart's first close.
+    let values = security_expr_plot("//@version=6\nindicator(\"S\")\nvar price = close\nf(src) => request.security(syminfo.tickerid, \"1W\", src)\ng(src) => f(src)\nplot(g(price))\n");
+    assert_eq!(values[5], None);
+    assert_eq!(values[6..], [Some(106.0); 13]);
 }
 
 #[test]
@@ -27354,14 +27397,15 @@ fn security_helper_history_preserves_input_source_overrides_and_constant_offsets
 }
 
 #[test]
-fn security_helper_history_rejects_unimplemented_mutable_and_variable_offsets() {
-    for body in [
-        "var price = close\nf(s) => request.security(syminfo.tickerid, \"1W\", s[1])\nplot(f(price))",
-        "n = input.int(1)\nf(s, n) => request.security(syminfo.tickerid, \"1W\", s[n + bar_index])\nplot(f(close, n))",
-        "f(s, n) => request.security(syminfo.tickerid, \"1W\", s[n])\nplot(f(close, bar_index % 2))",
+fn security_helper_history_reads_mutable_sources_and_variable_offsets() {
+    // The weekly closes are 106, 113 and 118, confirmed on bars 6, 13 and 18.
+    for (body, weeks) in [
+        ("var price = close\nf(s) => request.security(syminfo.tickerid, \"1W\", s[1])\nplot(f(price))", [None, Some(106.0), Some(106.0)]),
+        ("n = input.int(1)\nf(s, n) => request.security(syminfo.tickerid, \"1W\", s[n + bar_index])\nplot(f(close, n))", [None; 3]),
+        ("f(s, n) => request.security(syminfo.tickerid, \"1W\", s[n])\nplot(f(close, bar_index % 2))", [Some(106.0), Some(106.0), Some(118.0)]),
     ] {
-        let codes = security_error_codes(&format!("//@version=6\nindicator(\"S\")\n{body}\n"));
-        assert!(codes.iter().any(|code| code == "E0244"), "{body}: {codes:?}");
+        let values = security_expr_plot(&format!("//@version=6\nindicator(\"S\")\n{body}\n"));
+        assert_eq!([values[6], values[13], values[18]], weeks, "{body}");
     }
 }
 
