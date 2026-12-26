@@ -2383,10 +2383,20 @@ expanded under the same limits. On the chart's own symbol a larger expression
 runs as a [program](#requested-expressions-that-run-as-programs), which keeps
 its variables. The rules for programs then hold for it, so in the end of a `for`
 it is `E0244`, for example ([Requests in loops](#requests-in-loops)). For
-another symbol, and for one that the run works out, it is always `E0244`
-("expression is too large once its variables are replaced by their values"). The
+another symbol, and for one that the run works out, it is `E0244` ("expression
+is too large once its variables are replaced by their values"). The compiler may
+work out the constants of a helper first, which then count as one value. The
 depth limit keeps the compiler inside its stack, and the step limit bounds the
 work for one tree (`crates/pinewasm_compiler/tests/request_expansion_limits.rs`).
+
+The trees of all `request.security` calls of a script together may hold at most
+1,048,576 nodes once expanded (`MAX_REQUEST_NODES_PER_SCRIPT`), counting every
+tuple component, history offset and length formula. A request for a symbol that
+the run works out counts twice, because it has one tree for the chart's symbol
+and one for another. A request that goes over runs as a program on the chart's
+own symbol, where the rules for programs allow one, and is `E0244` ("expressions
+are too large together") for another symbol and for one that the run works out
+(`crates/pinewasm_compiler/tests/compile_resource_limits.rs`).
 
 `ta.macd` called directly as the expression,
 `[m, s, h] = request.security(sym, tf, ta.macd(source, fast, slow, signal))`,

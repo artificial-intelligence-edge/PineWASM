@@ -1625,9 +1625,7 @@ impl<'r> Analyzer<'r> {
             self.request_input_expr_origins.insert(slot, request);
         }
         self.record_slot_origin(slot, origin, source_closed);
-        if let Some(constant) = self.const_input_value_from_hir(value) {
-            self.const_input_values.insert(slot, constant);
-        }
+        self.keep_const_input_value(slot, value);
     }
 
     /// The ternary conditional `cond ? a : b`. The condition always expects

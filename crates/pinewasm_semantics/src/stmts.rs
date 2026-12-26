@@ -2079,10 +2079,12 @@ impl<'r> Analyzer<'r> {
         // changes it; such aliases are accepted for `group`/`inline`.
         // Reassignment clears this stamp below. Keep `varip` excluded because
         // it may change during intrabar execution.
-        let const_input_value = if !is_varip && !known_carried_scalar {
-            self.const_input_value_from_hir(&value_hir)
+        let (const_input_value, long_const_string) = if !is_varip && !known_carried_scalar {
+            let value = self.const_input_value_from_hir(&value_hir);
+            let too_long = value.is_none() && self.lacks_long_const_string(&value_hir);
+            (value, too_long)
         } else {
-            None
+            (None, false)
         };
         // A held display set loses how it was written, and the inline input
         // rule depends on that (see `input_display_bits`). Keep the inline
@@ -2180,6 +2182,9 @@ impl<'r> Analyzer<'r> {
         }
         if let Some(value) = const_input_value {
             self.const_input_values.insert(id, value);
+        }
+        if long_const_string {
+            self.long_const_strings.insert(id);
         }
         if let Some(mask) = default_display_mask {
             self.default_display_masks.insert(id, mask);
@@ -2552,6 +2557,7 @@ impl<'r> Analyzer<'r> {
         self.ta_int_inputs.remove(&symbol_id);
         self.ta_int_formulas.remove(&symbol_id);
         self.const_input_values.remove(&symbol_id);
+        self.long_const_strings.remove(&symbol_id);
         self.held_input_display_bits.remove(&symbol_id);
         self.default_display_masks.remove(&symbol_id);
         self.const_color_transparencies.remove(&symbol_id);
@@ -3491,9 +3497,7 @@ impl<'r> Analyzer<'r> {
                 self.record_active_origin(SymbolId(slot.0), origin, source_closed_active_origin);
             }
         }
-        if let Some(constant) = self.const_input_value_from_hir(&subject_hir) {
-            self.const_input_values.insert(SymbolId(slot.0), constant);
-        }
+        self.keep_const_input_value(SymbolId(slot.0), &subject_hir);
         self.temporal_binding(SymbolId(slot.0), &subject_hir);
         self.pending_stmts.push(HirStmt::Assign {
             symbol: SymbolId(slot.0),

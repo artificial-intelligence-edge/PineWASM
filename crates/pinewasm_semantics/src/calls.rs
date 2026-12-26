@@ -2145,9 +2145,7 @@ impl<'r> Analyzer<'r> {
                 if self.const_accessor_expr_is_stable(&value) {
                     self.const_accessor_stable_symbols.insert(temp_id);
                 }
-                if let Some(constant) = self.const_input_value_from_hir(&value) {
-                    self.const_input_values.insert(temp_id, constant);
-                }
+                self.keep_const_input_value(temp_id, &value);
                 if let Some(transparency) = self.const_color_transparency(&value) {
                     self.const_color_transparencies
                         .insert(temp_id, transparency);
@@ -3260,6 +3258,14 @@ impl<'r> Analyzer<'r> {
                     span,
                 };
             }
+            // The run would give a transparency that is not rounded.
+            let refused = final_args.first().is_some_and(|color| {
+                self.const_accessor_expr_is_stable(color)
+                    && self.report_long_const_string(color, span)
+            });
+            if refused {
+                return self.error_expr(span);
+            }
         }
         HirExpr {
             kind: HirExprKind::CallPure {
@@ -3403,12 +3409,14 @@ impl<'r> Analyzer<'r> {
                     span,
                 },
                 None => {
-                    self.error(
-                        codes::E0204,
-                        "`timestamp` date string is not a recognized calendar date",
-                        values[0].span(),
-                        "use a date such as \"1 Jan 2025 00:00 UTC\"",
-                    );
+                    if !self.report_long_const_string(&first, values[0].span()) {
+                        self.error(
+                            codes::E0204,
+                            "`timestamp` date string is not a recognized calendar date",
+                            values[0].span(),
+                            "use a date such as \"1 Jan 2025 00:00 UTC\"",
+                        );
+                    }
                     self.error_expr(span)
                 }
             };
