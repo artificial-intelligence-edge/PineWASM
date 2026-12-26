@@ -1759,7 +1759,9 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         // a survivor is a free-form text input the caller did not hold,
         // named by the call that declared it.
         I::ReadInput { input } => input_feature(program, *input).to_string(),
-        I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } => "request.security".to_string(),
+        I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequestProgram { .. } => {
+            "request.security".to_string()
+        }
         I::ReadSecurityLowerTf { .. } => "request.security_lower_tf".to_string(),
         I::ReadRequest { func, .. } => format!("request.{}", func.member()),
         I::ReadTimeTf { .. } => "time with a session or timeframe".to_string(),

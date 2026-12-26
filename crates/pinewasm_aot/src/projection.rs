@@ -784,6 +784,8 @@ pub(crate) enum SecurityRefusal {
     Timeframe,
     /// The shared shape check refused it.
     Shape(HtfShapeError),
+    /// Its expression is a program of its own.
+    Program,
 }
 
 impl SecurityRefusal {
@@ -861,6 +863,9 @@ impl std::fmt::Display for SecurityRefusal {
                  \"3M\"",
             ),
             Self::Shape(error) => write!(f, "{error}"),
+            Self::Program => f.write_str(
+                "its expression runs as a program of its own, which the module does not carry",
+            ),
         }
     }
 }
@@ -947,6 +952,7 @@ impl SecuritySpec {
                     time_open: None,
                 }
             }
+            CsilInstr::ReadRequestProgram { .. } => return Err(SecurityRefusal::Program),
             _ => return Err(SecurityRefusal::NotARequest),
         };
         // A plain read's payload is its header and option table; an

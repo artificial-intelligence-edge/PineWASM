@@ -2488,6 +2488,7 @@ impl<'r> Analyzer<'r> {
     /// Returns true when it reported an error. Outside a loop body it keeps
     /// the name for the conditions of `while` loops (see `while_condition`).
     pub(crate) fn reject_stateful_in_loop(&mut self, what: &str, span: Span) -> bool {
+        self.stateful_constructs += 1;
         if self.loop_depth == 0 {
             self.stateful_sites.insert(span, Some(what.to_string()));
             return false;

@@ -1110,9 +1110,9 @@ fn a_wrapped_extremum_exceeding_the_formula_budget_still_follows_its_input() {
 }
 
 /// Lengths that no formula can express keep their existing route: a run-time
-/// length where the function has one. Where it has none, a calculation that
-/// folds at compile time keeps the value the input defaults give (`W0010`),
-/// and any other form is an error.
+/// length where the function has one, in a request as well. Where it has none, a
+/// calculation that folds at compile time keeps the value the input defaults
+/// give (`W0010`), and any other form is an error.
 #[test]
 fn calculated_lengths_that_do_not_fold_keep_their_existing_route() {
     for (length, rsi_codes) in [
@@ -1133,11 +1133,18 @@ fn calculated_lengths_that_do_not_fold_keep_their_existing_route() {
         if let Some(program) = rsi.program {
             assert!(program.ta_input_formulas.is_empty(), "{length}");
         }
-        let request = compiled(&script(
-            "",
-            &format!("plot(request.security(syminfo.tickerid, \"1D\", ta.sma(close, {length})))"),
-        ));
-        assert_eq!(codes(&request), vec!["E0244"], "{length}");
+        // A request of the chart's own timeframe reads the chart's bars.
+        let both = format!(
+            "plot(request.security(syminfo.tickerid, timeframe.period, ta.sma(close, {length})))\nplot(ta.sma(close, {length}))"
+        );
+        let result = run(&script("", &both), &[(0, 9)]);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert!(
+            result.runtime_errors.is_empty(),
+            "{:?}",
+            result.runtime_errors
+        );
+        assert_eq!(result.plots[0].values, result.plots[1].values, "{length}");
     }
 }
 
@@ -1286,12 +1293,25 @@ fn a_guarded_length_in_a_request_is_always_fixed() {
     }
 }
 
-/// A chart `ta.ema` that the default puts out of range has no length to hand
-/// to a request that reads it through a name, so the request is still refused.
+/// A chart `ta.ema` that the default puts out of range runs in a request that
+/// reads it through a name: the request runs the expression as a program of
+/// its own, which checks the length only where the call runs, as the chart
+/// does.
 #[test]
-fn a_guarded_average_with_a_zero_default_is_refused_in_a_request() {
-    let source = "//@version=6\nindicator(\"shared\")\nn = input.int(0)\ne = n > 0 ? ta.ema(close, nz(n)) : close\nplot(request.security(syminfo.tickerid, \"1D\", e))\n";
-    assert_eq!(codes(&compiled(source)), vec!["E0244"]);
+fn a_guarded_average_with_a_zero_default_runs_in_a_request() {
+    let source = "//@version=6\nindicator(\"shared\")\nn = input.int(0)\ne = n > 0 ? ta.ema(close, nz(n)) : close\nplot(request.security(syminfo.tickerid, timeframe.period, e))\nplot(e)\n";
+    for n in [0, 5] {
+        let result = run(source, &[(0, n)]);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert!(
+            result.runtime_errors.is_empty(),
+            "{:?}",
+            result.runtime_errors
+        );
+        assert_eq!(result.plots[0].values, result.plots[1].values, "n = {n}");
+    }
+    let daily = "//@version=6\nindicator(\"shared\")\nn = input.int(0)\ne = n > 0 ? ta.ema(close, nz(n)) : close\nplot(request.security(syminfo.tickerid, \"1D\", e))\n";
+    assert!(codes(&compiled(daily)).is_empty());
 }
 
 /// The fold is for `ta.*` lengths. A precision written with the same calls
@@ -1769,14 +1789,14 @@ fn a_calculated_length_whose_default_overflows_is_not_folded() {
     let length = "n * 4611686018427387904";
     let rsi = compiled(&script("", &format!("plot(ta.rsi(close, {length}))")));
     assert_eq!(codes(&rsi), vec!["E0219"]);
-    let request = compiled(&script(
-        "",
-        &format!("plot(request.security(syminfo.tickerid, \"1D\", ta.sma(close, {length})))"),
-    ));
-    assert_eq!(codes(&request), vec!["E0244"]);
-    let sma = run(&script("", &format!("plot(ta.sma(close, {length}))")), &[]);
-    assert!(sma.compile.as_ref().unwrap().success);
-    assert!(!sma.runtime_errors.is_empty());
+    for expression in [
+        format!("ta.sma(close, {length})"),
+        format!("request.security(syminfo.tickerid, \"1D\", ta.sma(close, {length}))"),
+    ] {
+        let sma = run(&script("", &format!("plot({expression})")), &[]);
+        assert!(sma.compile.as_ref().unwrap().success);
+        assert!(!sma.runtime_errors.is_empty(), "{expression}");
+    }
 }
 
 #[test]

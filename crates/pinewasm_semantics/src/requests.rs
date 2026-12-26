@@ -5,6 +5,115 @@
 use crate::registry::{request_param_signature, RequestParamKind};
 use crate::*;
 
+/// One value of a requested expression, as the secondary context reads it.
+enum SecExpr {
+    Plain(BuiltinSeries),
+    Compound(HtfExpr),
+}
+
+/// What a requested expression became.
+struct RequestedExpression {
+    /// False after an error.
+    ok: bool,
+    /// The secondary context cannot hold it.
+    needs_program: bool,
+    /// The type of each value.
+    types: Vec<Type>,
+    /// The tree of each value, unless a program works them out.
+    trees: Vec<SecExpr>,
+    /// The number of its program, if it has one.
+    program: Option<u32>,
+}
+
+/// Whether the tree of an int divides. An int divided by an int keeps its
+/// fraction, also in the constant that a function was worked out into.
+fn divides(tree: &HtfExpr) -> bool {
+    match tree {
+        HtfExpr::Const(value) => value.fract() != 0.0,
+        HtfExpr::Binary { op, lhs, rhs, .. } => *op == BinOp::Div || divides(lhs) || divides(rhs),
+        HtfExpr::Neg(inner)
+        | HtfExpr::History { source: inner, .. }
+        | HtfExpr::HistoryRealtime { source: inner, .. } => divides(inner),
+        _ => false,
+    }
+}
+
+/// From here on a float does not hold every int, and a tree works with floats.
+const INEXACT_INTS: f64 = (1_u64 << 53) as f64;
+
+/// The least and the greatest value that the tree of an int can have, besides `na`. `None`
+/// where it may not give the int that a chart has: it divides, or a part of it has a
+/// fraction or can be 2^53 or more in size. All ints of a tree are made of constants, because
+/// its prices and its `ta.*` functions give floats. A constant with a fraction is what a
+/// function that divides was worked out into.
+fn whole_range(tree: &HtfExpr) -> Option<(f64, f64)> {
+    let of_ends = |ends: [f64; 4]| {
+        let least = ends.into_iter().fold(f64::INFINITY, f64::min);
+        (least, ends.into_iter().fold(f64::NEG_INFINITY, f64::max))
+    };
+    let (least, greatest) = match tree {
+        HtfExpr::Const(value) if value.fract() == 0.0 => (*value, *value),
+        HtfExpr::Neg(inner) => {
+            let (least, greatest) = whole_range(inner)?;
+            (-greatest, -least)
+        }
+        HtfExpr::History { source, .. }
+        | HtfExpr::HistoryInput { source, .. }
+        | HtfExpr::HistoryRealtime { source, .. } => whole_range(source)?,
+        // An input chooses one of the two.
+        HtfExpr::EnumSelect {
+            when_equal,
+            otherwise,
+            ..
+        } => {
+            let one = whole_range(when_equal)?;
+            let other = otherwise.as_deref().map_or(Some(one), whole_range)?;
+            of_ends([one.0, one.1, other.0, other.1])
+        }
+        HtfExpr::Binary { op, lhs, rhs, .. } => {
+            let (lhs, rhs) = (whole_range(lhs)?, whole_range(rhs)?);
+            match op {
+                BinOp::Add => (lhs.0 + rhs.0, lhs.1 + rhs.1),
+                BinOp::Sub => (lhs.0 - rhs.1, lhs.1 - rhs.0),
+                BinOp::Mul => of_ends([lhs.0 * rhs.0, lhs.0 * rhs.1, lhs.1 * rhs.0, lhs.1 * rhs.1]),
+                // It has the sign of the left side and is smaller than the right one.
+                BinOp::Rem => {
+                    let most = rhs.0.abs().max(rhs.1.abs()) - 1.0;
+                    (lhs.0.max(-most).min(0.0), lhs.1.min(most).max(0.0))
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    (least > -INEXACT_INTS && greatest < INEXACT_INTS).then_some((least, greatest))
+}
+
+/// The point to go back to before a requested expression is analyzed again.
+///
+/// The second analysis allocates symbols of its own, so what the first one
+/// noted about its symbols is never read again. Only what is listed in order,
+/// or reported once, has to be taken back.
+struct RequestCheckpoint {
+    diagnostics: pinewasm_span::DiagnosticsMark,
+    pending_stmts: usize,
+    ta_states: usize,
+    ta_input_bindings: usize,
+    ta_input_formulas: usize,
+    inputs: usize,
+    held_requests: usize,
+    newer_requests: usize,
+    default_lengths: usize,
+    fixed_uses: usize,
+    history_offsets: usize,
+    input_default_warnings: usize,
+    lib_global_stmts: usize,
+    lib_units: Vec<usize>,
+    expansion_nodes: usize,
+    expansion_aborted: bool,
+    nesting_reported: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RealtimeCondition {
     Always(bool),
@@ -811,182 +920,21 @@ impl<'r> Analyzer<'r> {
         // OHLCV) lowers into an `HtfExpr` tree run by a secondary context.
         // Anything the secondary context cannot yet evaluate is
         // rejected with `E0244`.
-        let pending_start = self.pending_stmts.len();
-        let was_in_request = std::mem::replace(&mut self.in_request_expression, true);
-        let request_expr = if tuple_result {
-            // Literal tuples are valid request expressions, but are not a
-            // general tuple-declaration RHS in Pine.
-            let mut inner = expression_arg;
-            while let ast::Expr::Group { inner: grouped, .. } = inner {
-                inner = grouped;
-            }
-            if let ast::Expr::Tuple { elements, span } = inner {
-                let result = self.analyze_tuple_expr(elements, *span, true);
-                match result.kind {
-                    HirExprKind::Tuple { elements } => TupleRhs::Elements(elements),
-                    _ => TupleRhs::Error,
-                }
-            } else {
-                self.analyze_tuple_rhs(expression_arg, 0)
-            }
-        } else {
-            TupleRhs::Elements(vec![self.analyze_expr(expression_arg)])
+        //
+        // For the chart's own symbol, an expression that the tree cannot hold
+        // becomes a program of its own (`request_program.rs`).
+        let external = external_symbol.is_some();
+        let Some(requested) = self.analyze_requested(expression_arg, span, tuple_result, external)
+        else {
+            return self.error_expr(span);
         };
-        self.in_request_expression = was_in_request;
-        let expr_hirs = match request_expr {
-            TupleRhs::Elements(elements) => elements,
-            TupleRhs::TaCall {
-                call:
-                    HirExpr {
-                        kind:
-                            HirExprKind::CallTaState {
-                                func: TaFunc::Macd,
-                                state,
-                                args,
-                            },
-                        span: call_span,
-                        ..
-                    },
-                ..
-            } => match self.request_macd_elements(state, args, call_span) {
-                Some(elements) => elements,
-                None => {
-                    // Only the chart's own symbol takes input lengths in
-                    // a hand-written `ta.ema` MACD; another symbol's
-                    // expression refuses input-selected values.
-                    let hint = if external_symbol.is_some() {
-                        "write the lengths as literals; a request for another symbol cannot take input lengths"
-                    } else {
-                        "write the lengths as literals, or write the MACD as `ta.ema` calls, which accept input lengths"
-                    };
-                    self.error(
-                        codes::E0244,
-                        "`request.security` `ta.macd` lengths must be constants in the secondary context",
-                        expression_arg.span(),
-                        hint,
-                    );
-                    return self.error_expr(span);
-                }
-            },
-            TupleRhs::TaCall { .. } => {
-                self.error(
-                    codes::E0244,
-                    "`request.security` tuple TA expression cannot be evaluated in the secondary context",
-                    expression_arg.span(),
-                    "tuple-returning TA calls require secondary-context tuple evaluation",
-                );
-                return self.error_expr(span);
-            }
-            TupleRhs::Error => return self.error_expr(span),
-        };
-        if self.pending_stmts.len() > pending_start {
-            // Inlined function locals are origins for the requested-context
-            // trees, not instructions to execute on chart bars. Only discard
-            // a prefix after bounded pure expansion succeeds. Effects,
-            // persistent state and unknown bounds remain unsupported.
-            let prefix = self.pending_stmts[pending_start..].to_vec();
-            let prefix_supported = self.prepare_htf_prefix(&prefix)
-                || (!tuple_result
-                    && expr_hirs.first().is_some_and(|expression| {
-                        self.scalar_request_prefix_can_be_omitted(&prefix, expression)
-                    }));
-            if !prefix_supported {
-                let (message, note) = if tuple_result {
-                    (
-                        "request.security tuple function body cannot be evaluated in the secondary context",
-                        "supported tuple prefixes contain pure numeric calculations and bounded constant loops",
-                    )
-                } else {
-                    (
-                        "request.security scalar function body cannot be evaluated in the secondary context",
-                        "scalar helper prefixes must contain supported requested-context calculations without effects or carried state",
-                    )
-                };
-                self.error(codes::E0244, message, expression_arg.span(), note);
-                return self.error_expr(span);
-            }
-            self.pending_stmts.truncate(pending_start);
-        }
-        enum SecExpr {
-            Plain(BuiltinSeries),
-            Compound(HtfExpr),
-        }
-        let mut sec_exprs = Vec::with_capacity(expr_hirs.len());
-        let mut result_types = Vec::with_capacity(expr_hirs.len());
-        for expr_hir in expr_hirs {
-            let result_ty = expr_hir.ty.clone();
-            if external_symbol.is_some() && result_ty == Type::Bool {
-                self.error(
-                    codes::E0244,
-                    "`request.security` external host data cannot preserve a boolean expression result",
-                    expression_arg.span(),
-                    "use the same-feed symbol so the secondary context evaluates the expression locally",
-                );
-                ok = false;
-            }
-            if tuple_result
-                && !expr_hir.ty.is_error()
-                && !matches!(expr_hir.ty, Type::Float | Type::Bool)
-            {
-                self.error(
-                    codes::E0244,
-                    "`request.security` tuple components must currently be float or bool expressions",
-                    expr_hir.span,
-                    "the secondary context cannot yet preserve this tuple component type",
-                );
-                ok = false;
-            }
-            let mut sec_expr = SecExpr::Plain(BuiltinSeries::Close);
-            if !expr_hir.ty.is_error() {
-                match &expr_hir.kind {
-                    HirExprKind::ReadBuiltin { series, offset: 0 } if series.is_price_source() => {
-                        sec_expr = SecExpr::Plain(*series);
-                    }
-                    _ => {
-                        match self.lower_request_expression(&expr_hir, external_symbol.is_some()) {
-                            Some(tree) => {
-                                let tree = if result_ty == Type::Bool {
-                                    HtfExpr::BoolResult(Box::new(tree))
-                                } else {
-                                    tree
-                                };
-                                if external_symbol.is_some() && tree.uses_input() {
-                                    self.error(
-                                codes::E0244,
-                                "`request.security` external compound expression cannot use input-selected secondary values",
-                                expression_arg.span(),
-                                "the host-backed selector cannot identify an input-selected secondary-context expression",
-                            );
-                                    ok = false;
-                                }
-                                // Alias/helper lowering may recover a plain price
-                                // source. Keep its canonical host lane and merge
-                                // restrictions identical to a direct source read.
-                                sec_expr = match tree {
-                                    HtfExpr::Source(series) => SecExpr::Plain(series),
-                                    compound => SecExpr::Compound(compound),
-                                };
-                            }
-                            None => {
-                                self.error(
-                            codes::E0244,
-                            "`request.security` compound expression uses a construct the \
-                             secondary higher-timeframe context cannot evaluate",
-                            expression_arg.span(),
-                            "supported: `ta.sma`/`ta.ema`/`ta.change` and arithmetic/\
-                             comparison over the resampled OHLCV price series (e.g. `ta.sma(close, 2)`)",
-                        );
-                                ok = false;
-                            }
-                        }
-                    }
-                }
-            } else {
-                ok = false;
-            }
-            sec_exprs.push(sec_expr);
-            result_types.push(result_ty);
-        }
+        ok &= requested.ok;
+        let RequestedExpression {
+            types: result_types,
+            trees: sec_exprs,
+            program,
+            ..
+        } = requested;
 
         // --- gaps / lookahead: optional barmerge.* tokens --------------------
         let gaps_on = match self.security_barmerge_flag(
@@ -1095,7 +1043,23 @@ impl<'r> Analyzer<'r> {
         if !ok {
             return self.error_expr(span);
         }
-        let mut results = Vec::with_capacity(sec_exprs.len());
+        let mut results = Vec::with_capacity(result_types.len());
+        if let Some(program) = program {
+            results.extend((0..).zip(&result_types).map(|(output, ty)| HirExpr {
+                kind: HirExprKind::ReadRequestProgram {
+                    program,
+                    output,
+                    htf_seconds,
+                    timeframe_expr: timeframe_expr.clone(),
+                    calendar_months,
+                    gaps_on,
+                    lookahead_on,
+                },
+                ty: ty.clone(),
+                qualifier: Qualifier::Series,
+                span,
+            }));
+        }
         for (sec_expr, result_ty) in sec_exprs.into_iter().zip(result_types) {
             let selector = match (&external_symbol, &sec_expr, tf_token.as_deref()) {
                 (Some(symbol), SecExpr::Plain(source), Some(tf)) => {
@@ -1168,15 +1132,11 @@ impl<'r> Analyzer<'r> {
                         expr.selector_fragment()
                     )
                 };
-                results.push(HirExpr {
-                    kind: HirExprKind::ReadRequest {
-                        func: RequestFunc::SecurityExpression,
-                        selector,
-                    },
-                    ty: result_ty,
-                    qualifier: Qualifier::Series,
-                    span,
-                });
+                let read = HirExprKind::ReadRequest {
+                    func: RequestFunc::SecurityExpression,
+                    selector,
+                };
+                results.push(Self::requested_value(read, result_ty, span));
                 continue;
             }
 
@@ -1199,12 +1159,7 @@ impl<'r> Analyzer<'r> {
                     lookahead_on,
                 },
             };
-            results.push(HirExpr {
-                kind,
-                ty: result_ty,
-                qualifier: Qualifier::Series,
-                span,
-            });
+            results.push(Self::requested_value(kind, result_ty, span));
         }
         if tuple_result {
             HirExpr {
@@ -1216,6 +1171,25 @@ impl<'r> Analyzer<'r> {
         } else {
             results.pop().expect("scalar security expression")
         }
+    }
+
+    /// The value of type `ty` that `read` gives. A tree and the host work with floats, so
+    /// what they give for an int becomes one again.
+    fn requested_value(read: HirExprKind, ty: Type, span: Span) -> HirExpr {
+        let value = |kind, ty| HirExpr {
+            kind,
+            ty,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        if ty != Type::Int {
+            return value(read, ty);
+        }
+        let cast = HirExprKind::CallPure {
+            func: PureFunc::CastInt,
+            args: vec![value(read, Type::Float)],
+        };
+        value(cast, Type::Int)
     }
 
     /// Lower an already-checked HIR sub-expression into a compact [`HtfExpr`]
@@ -1312,6 +1286,427 @@ impl<'r> Analyzer<'r> {
             ema(signal, line()),
             sub(line(), ema(signal, line())),
         ])
+    }
+
+    /// Analyze the `expression` argument of a `request.security()` call.
+    /// `None` after reporting an error that leaves nothing to check.
+    ///
+    /// An expression becomes a tree where one can hold it. For the chart's own
+    /// symbol any other one becomes a program that runs like the script does on
+    /// a chart, so it is analyzed again as the chart's own code: its lengths
+    /// follow the inputs as they do there, and its operands run left to right.
+    ///
+    /// No expression may depend on something that a loop around the call changes,
+    /// with one exception. Published versions accept a tree of a float or a bool in a loop
+    /// where no stateful construct (`E0222`) stands in the loop's body, and read what it
+    /// depends on as it was before the loop. Those requests stay as they are.
+    fn analyze_requested(
+        &mut self,
+        expression_arg: &ast::Expr,
+        span: Span,
+        tuple_result: bool,
+        external: bool,
+    ) -> Option<RequestedExpression> {
+        let before = self.request_checkpoint();
+        let (names, variables) = (self.names_found(), self.symbols.len());
+        let stateful = self.stateful_constructs;
+        // A request inside another one is refused whatever it holds, so one
+        // analysis of it is enough. Two for each level would double with it.
+        let nested = std::mem::replace(&mut self.inside_request, true);
+        // Neither do two for a request of a library that is first used inside another one.
+        // The second analysis there finds what the first one learned.
+        let site = self.site(expression_arg.span());
+        let known = !external && !nested && self.program_sites.contains(&site);
+        let requested = if known {
+            None
+        } else {
+            self.analyze_requested_as(expression_arg, span, tuple_result, external, nested)
+        };
+        let tree = (requested.as_ref()).is_some_and(|requested| {
+            requested.ok
+                && !requested.needs_program
+                && !self.diagnostics.errors_since(before.diagnostics)
+        });
+        // Published versions take an int only where nothing needs it as one.
+        let int = (requested.iter()).any(|requested| requested.types.contains(&Type::Int));
+        let as_published =
+            tree && !int && (self.loop_depth == 0 || self.stateful_constructs == stateful);
+        let requested = if tree || external || nested {
+            requested
+        } else {
+            self.rewind_request(&before);
+            self.program_sites.insert(site);
+            self.analyze_requested_program(expression_arg, span, tuple_result)
+        };
+        self.inside_request = nested;
+        if nested {
+            return requested;
+        }
+        let refusal = if as_published {
+            None
+        } else {
+            self.changed_by_a_loop(names, variables)
+        };
+        if let Some(refusal) = refusal {
+            // That a value is not fixed, or that the host cannot evaluate it, can come
+            // from the change. Any other error is one of its own.
+            let changed = [codes::E0206, codes::E0219, codes::E0222, codes::E0244];
+            let changed = changed.map(Some);
+            let mut errors = self.diagnostics.kept_since_mut(before.diagnostics).to_vec();
+            errors.retain(|error| error.is_error() && !changed.contains(&error.code.as_deref()));
+            self.rewind_request(&before);
+            self.diagnostics.extend(errors);
+            self.refuse_request_program(expression_arg.span(), &refusal);
+            return None;
+        }
+        if !as_published && requested.as_ref().is_some_and(|requested| requested.ok) {
+            self.newer_requests.push(expression_arg.span());
+        }
+        requested
+    }
+
+    fn request_checkpoint(&self) -> RequestCheckpoint {
+        RequestCheckpoint {
+            diagnostics: self.diagnostics.mark(),
+            pending_stmts: self.pending_stmts.len(),
+            ta_states: self.ta_states.len(),
+            ta_input_bindings: self.ta_input_bindings.len(),
+            ta_input_formulas: self.ta_input_formulas.len(),
+            inputs: self.inputs.len(),
+            held_requests: self.held_requests.len(),
+            newer_requests: self.newer_requests.len(),
+            default_lengths: self.request_default_lengths.borrow().len(),
+            fixed_uses: self.temporal_fixedness.borrow().fixed_uses(),
+            history_offsets: self.max_bars_back_offsets.len(),
+            input_default_warnings: self.input_default_warnings.len(),
+            lib_global_stmts: self.lib_global_stmts.len(),
+            lib_units: self.lib_globals.keys().copied().collect(),
+            expansion_nodes: self.expansion_nodes,
+            expansion_aborted: self.expansion_aborted,
+            nesting_reported: self.nesting_reported,
+        }
+    }
+
+    /// Take back what analyzing an expression since `before` added.
+    fn rewind_request(&mut self, before: &RequestCheckpoint) {
+        self.diagnostics.rollback(before.diagnostics);
+        self.pending_stmts.truncate(before.pending_stmts);
+        self.ta_states.truncate(before.ta_states);
+        self.ta_input_bindings.truncate(before.ta_input_bindings);
+        self.ta_input_formulas.truncate(before.ta_input_formulas);
+        self.inputs.truncate(before.inputs);
+        self.held_requests.truncate(before.held_requests);
+        self.newer_requests.truncate(before.newer_requests);
+        self.request_default_lengths
+            .borrow_mut()
+            .truncate(before.default_lengths);
+        self.temporal_fixedness
+            .borrow_mut()
+            .forget_fixed_uses(before.fixed_uses);
+        self.max_bars_back_offsets.truncate(before.history_offsets);
+        self.input_default_warnings
+            .truncate(before.input_default_warnings);
+        // The globals of a library that the expression was the first to use.
+        self.lib_global_stmts.truncate(before.lib_global_stmts);
+        self.lib_globals
+            .retain(|unit, _| before.lib_units.contains(unit));
+        self.expansion_nodes = before.expansion_nodes;
+        self.expansion_aborted = before.expansion_aborted;
+        self.nesting_reported = before.nesting_reported;
+    }
+
+    /// The value or values of a requested expression.
+    fn requested_values(&mut self, expression_arg: &ast::Expr, tuple_result: bool) -> TupleRhs {
+        // The expression runs on the requested bars, not in a loop around the call.
+        let loop_depth = std::mem::take(&mut self.loop_depth);
+        let values = if tuple_result {
+            // Literal tuples are valid request expressions, but are not a
+            // general tuple-declaration RHS in Pine.
+            let mut inner = expression_arg;
+            while let ast::Expr::Group { inner: grouped, .. } = inner {
+                inner = grouped;
+            }
+            if let ast::Expr::Tuple { elements, span } = inner {
+                let result = self.analyze_tuple_expr(elements, *span, true);
+                match result.kind {
+                    HirExprKind::Tuple { elements } => TupleRhs::Elements(elements),
+                    _ => TupleRhs::Error,
+                }
+            } else {
+                self.analyze_tuple_rhs(expression_arg, 0)
+            }
+        } else {
+            TupleRhs::Elements(vec![self.analyze_expr(expression_arg)])
+        };
+        self.loop_depth = loop_depth;
+        values
+    }
+
+    /// Analyze an expression that becomes a program: the chart's own code, in
+    /// statements that run once for each requested bar.
+    fn analyze_requested_program(
+        &mut self,
+        expression_arg: &ast::Expr,
+        span: Span,
+        tuple_result: bool,
+    ) -> Option<RequestedExpression> {
+        let pending_start = self.pending_stmts.len();
+        let repeated = std::mem::take(&mut self.repeated_operand_depth);
+        let values = self.with_arg_order_captures(|analyzer| {
+            analyzer.requested_values(expression_arg, tuple_result)
+        });
+        self.repeated_operand_depth = repeated;
+        let values = match values {
+            TupleRhs::Elements(values) => values,
+            call @ TupleRhs::TaCall { .. } => match self.forward_ta_tuple(call, span).kind {
+                HirExprKind::Tuple { elements } => elements,
+                _ => return None,
+            },
+            TupleRhs::Error => return None,
+        };
+        if values.iter().any(|value| value.ty.is_error()) {
+            return None;
+        }
+        Some(self.requested_program(pending_start, values, expression_arg.span()))
+    }
+
+    /// The reads of a program that works out `values`.
+    fn requested_program(
+        &mut self,
+        pending_start: usize,
+        values: Vec<HirExpr>,
+        expression: Span,
+    ) -> RequestedExpression {
+        let types: Vec<Type> = values.iter().map(|value| value.ty.clone()).collect();
+        let program = self.hold_request_program(pending_start, values, expression);
+        RequestedExpression {
+            ok: program.is_some(),
+            needs_program: true,
+            types,
+            trees: Vec::new(),
+            program,
+        }
+    }
+
+    /// Analyze an expression for a tree or, for another symbol, for the host. For
+    /// the chart's own symbol the result may say that the expression needs a
+    /// program, which only a nested call gets here.
+    fn analyze_requested_as(
+        &mut self,
+        expression_arg: &ast::Expr,
+        span: Span,
+        tuple_result: bool,
+        external: bool,
+        nested: bool,
+    ) -> Option<RequestedExpression> {
+        let pending_start = self.pending_stmts.len();
+        let mut ok = true;
+        let was_in_request = std::mem::replace(&mut self.in_request_expression, true);
+        let request_expr = self.without_arg_order_captures(|analyzer| {
+            analyzer.requested_values(expression_arg, tuple_result)
+        });
+        self.in_request_expression = was_in_request;
+        let expr_hirs = match request_expr {
+            TupleRhs::Elements(elements) => elements,
+            TupleRhs::TaCall {
+                call,
+                elem_ty,
+                arity,
+            } => {
+                let macd = match &call.kind {
+                    HirExprKind::CallTaState {
+                        func: TaFunc::Macd,
+                        state,
+                        args,
+                    } => Some(self.request_macd_elements(*state, args.clone(), call.span)),
+                    _ => None,
+                };
+                match macd {
+                    Some(Some(elements)) => elements,
+                    _ if !external => {
+                        let call = TupleRhs::TaCall {
+                            call,
+                            elem_ty,
+                            arity,
+                        };
+                        match self.forward_ta_tuple(call, span).kind {
+                            HirExprKind::Tuple { elements } => elements,
+                            _ => return None,
+                        }
+                    }
+                    Some(None) => {
+                        self.error(
+                            codes::E0244,
+                            "`request.security` `ta.macd` lengths must be constants in the secondary context",
+                            expression_arg.span(),
+                            "write the lengths as literals; a request for another symbol cannot take input lengths",
+                        );
+                        return None;
+                    }
+                    None => {
+                        self.error(
+                            codes::E0244,
+                            "`request.security` tuple TA expression cannot be evaluated in the secondary context",
+                            expression_arg.span(),
+                            "tuple-returning TA calls require secondary-context tuple evaluation",
+                        );
+                        return None;
+                    }
+                }
+            }
+            TupleRhs::Error => return None,
+        };
+        let mut as_program = false;
+        if self.pending_stmts.len() > pending_start {
+            // Inlined function locals are origins for the requested-context
+            // trees, not instructions to execute on chart bars. Only discard
+            // a prefix after bounded pure expansion succeeds. Effects,
+            // persistent state and unknown bounds remain unsupported.
+            let prefix = self.pending_stmts[pending_start..].to_vec();
+            let prefix_supported = self.prepare_htf_prefix(&prefix)
+                || (!tuple_result
+                    && expr_hirs.first().is_some_and(|expression| {
+                        self.scalar_request_prefix_can_be_omitted(&prefix, expression)
+                    }));
+            if !prefix_supported && !external {
+                as_program = true;
+            } else if !prefix_supported {
+                let (message, note) = if tuple_result {
+                    (
+                        "request.security tuple function body cannot be evaluated in the secondary context",
+                        "supported tuple prefixes contain pure numeric calculations and bounded constant loops",
+                    )
+                } else {
+                    (
+                        "request.security scalar function body cannot be evaluated in the secondary context",
+                        "scalar helper prefixes must contain supported requested-context calculations without effects or carried state",
+                    )
+                };
+                self.error(codes::E0244, message, expression_arg.span(), note);
+                return None;
+            }
+        }
+        let mut sec_exprs = Vec::with_capacity(expr_hirs.len());
+        let mut result_types = Vec::with_capacity(expr_hirs.len());
+        for expr_hir in &expr_hirs {
+            let result_ty = expr_hir.ty.clone();
+            if external && result_ty == Type::Bool {
+                self.error(
+                    codes::E0244,
+                    "`request.security` external host data cannot preserve a boolean expression result",
+                    expression_arg.span(),
+                    "use the same-feed symbol so the secondary context evaluates the expression locally",
+                );
+                ok = false;
+            }
+            // The trees of a tuple give floats and bools.
+            let other = tuple_result
+                && !expr_hir.ty.is_error()
+                && !matches!(expr_hir.ty, Type::Float | Type::Bool);
+            if other && !external {
+                as_program = true;
+            } else if other {
+                self.error(
+                    codes::E0244,
+                    "`request.security` tuple components must currently be float or bool expressions",
+                    expr_hir.span,
+                    "the secondary context cannot yet preserve this tuple component type",
+                );
+                ok = false;
+            }
+            let mut sec_expr = SecExpr::Plain(BuiltinSeries::Close);
+            if !expr_hir.ty.is_error() {
+                match &expr_hir.kind {
+                    _ if as_program => {}
+                    HirExprKind::ReadBuiltin { series, offset: 0 } if series.is_price_source() => {
+                        sec_expr = SecExpr::Plain(*series);
+                    }
+                    _ => {
+                        match self.lower_request_expression(expr_hir, external) {
+                            Some(tree)
+                                if !external
+                                    && result_ty == Type::Int
+                                    && whole_range(&tree).is_none() =>
+                            {
+                                as_program = true;
+                            }
+                            Some(tree) => {
+                                let tree = if result_ty == Type::Bool {
+                                    HtfExpr::BoolResult(Box::new(tree))
+                                } else {
+                                    tree
+                                };
+                                if external && result_ty == Type::Int && divides(&tree) {
+                                    self.error(
+                                        codes::E0244,
+                                        "`request.security` external host data cannot preserve the fraction of an int quotient",
+                                        expression_arg.span(),
+                                        "divide by a float, such as `7 / 2.0`, to request a float",
+                                    );
+                                    ok = false;
+                                } else if external
+                                    && result_ty == Type::Int
+                                    && !tree.uses_input()
+                                    && whole_range(&tree).is_none()
+                                {
+                                    self.error(
+                                        codes::E0244,
+                                        "`request.security` external host data cannot preserve an int of 2^53 or more",
+                                        expression_arg.span(),
+                                        "a part of this int can be that large, and the host works with floats",
+                                    );
+                                    ok = false;
+                                }
+                                if external && tree.uses_input() {
+                                    self.error(
+                                codes::E0244,
+                                "`request.security` external compound expression cannot use input-selected secondary values",
+                                expression_arg.span(),
+                                "the host-backed selector cannot identify an input-selected secondary-context expression",
+                            );
+                                    ok = false;
+                                }
+                                // Alias/helper lowering may recover a plain price
+                                // source. Keep its canonical host lane and merge
+                                // restrictions identical to a direct source read.
+                                sec_expr = match tree {
+                                    HtfExpr::Source(series) => SecExpr::Plain(series),
+                                    compound => SecExpr::Compound(compound),
+                                };
+                            }
+                            None if !external => as_program = true,
+                            None => {
+                                self.error(
+                            codes::E0244,
+                            "`request.security` compound expression uses a construct the \
+                             secondary higher-timeframe context cannot evaluate",
+                            expression_arg.span(),
+                            "for another symbol the host evaluates the expression, which can hold prices, \
+                             arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, \
+                             `ta.wma`, `ta.hma` or `ta.vwma`",
+                        );
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+            } else {
+                ok = false;
+            }
+            sec_exprs.push(sec_expr);
+            result_types.push(result_ty);
+        }
+        if as_program && ok && nested {
+            return Some(self.requested_program(pending_start, expr_hirs, expression_arg.span()));
+        }
+        self.pending_stmts.truncate(pending_start);
+        Some(RequestedExpression {
+            ok,
+            needs_program: as_program,
+            types: result_types,
+            trees: sec_exprs,
+            program: None,
+        })
     }
 
     /// Lower the expression of a `request.security()` call. For another
@@ -2755,5 +3150,56 @@ impl<'r> Analyzer<'r> {
             qualifier: Qualifier::Series,
             span,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The range of an int tree covers every choice of its inputs.
+    #[test]
+    fn the_range_of_an_int_covers_its_choices_and_stays_below_2_53() {
+        let int = |value: f64| Box::new(HtfExpr::Const(value));
+        let either = |one: f64, other: f64| {
+            Box::new(HtfExpr::EnumSelect {
+                input: 0,
+                index: 0,
+                when_equal: int(one),
+                otherwise: Some(int(other)),
+            })
+        };
+        let of = |op, lhs, rhs| {
+            whole_range(&HtfExpr::Binary {
+                op,
+                int_result: true,
+                lhs,
+                rhs,
+            })
+        };
+        for (op, range) in [
+            (BinOp::Add, Some((-6.0, 8.0))),
+            (BinOp::Sub, Some((-5.0, 9.0))),
+            (BinOp::Mul, Some((-20.0, 15.0))),
+            // The remainder is smaller than the larger of the right sides.
+            (BinOp::Rem, Some((-2.0, 3.0))),
+            (BinOp::Div, None),
+        ] {
+            assert_eq!(
+                of(op, either(-2.0, 5.0), either(3.0, -4.0)),
+                range,
+                "{op:?}"
+            );
+        }
+        let negated = HtfExpr::Neg(either(-2.0, 5.0));
+        assert_eq!(whole_range(&negated), Some((-5.0, 2.0)));
+        let most = INEXACT_INTS - 1.0;
+        assert_eq!(of(BinOp::Add, int(most), int(0.0)), Some((most, most)));
+        assert_eq!(of(BinOp::Add, int(most), int(1.0)), None);
+        assert_eq!(of(BinOp::Sub, int(-most), int(1.0)), None);
+        // A part that is too large, or has a fraction, counts whatever becomes of it.
+        assert_eq!(of(BinOp::Rem, int(INEXACT_INTS), int(2.0)), None);
+        assert_eq!(of(BinOp::Mul, int(3.5), int(2.0)), None);
+        assert_eq!(whole_range(&HtfExpr::Source(BuiltinSeries::Close)), None);
     }
 }

@@ -596,66 +596,142 @@ fn a_selection_above_the_maximum_still_stops_before_the_run() {
     assert_eq!(result.runtime_errors[0].bar_index, None);
 }
 
-/// A request reads a chart call at its declared length. With an illegal
-/// default there is no such length, and the request must not take the legal
-/// one that the chart call only starts its state with.
+/// Inside a requested expression, for the chart's own symbol: written in the
+/// request's function, read through a name, and forwarded through a helper.
+#[test]
+fn every_guarded_length_skips_and_follows_in_a_request() {
+    for site in sites() {
+        for form in FORMS {
+            for spelling in ["inside", "through a name", "through a helper"] {
+                let label = format!("{} requested {spelling}", site.name);
+                assert_skips_and_follows(&label, form, |length, default| {
+                    let request = |what: &str| {
+                        format!(
+                            "plot(request.security(syminfo.tickerid, timeframe.period, {what}))\n"
+                        )
+                    };
+                    let guard = form.guard;
+                    let body = match spelling {
+                        "inside" => format!(
+                            "f() =>\n    float x = close\n    if {guard}\n{}    x\n{}",
+                            site.assign(length, "        "),
+                            request("f()")
+                        ),
+                        "through a name" => format!(
+                            "float x = close\nif {guard}\n{}{}",
+                            site.assign(length, "    "),
+                            request("x")
+                        ),
+                        _ => format!(
+                            "f(simple int l, simple bool on) =>\n    float x = close\n    if on\n{}    x\n{}",
+                            site.assign("l", "        "),
+                            request(&format!("f({length}, {guard})"))
+                        ),
+                    };
+                    (format!("{}{body}", header(default)), Vec::new())
+                });
+            }
+        }
+    }
+}
+
+/// Calls whose length the input defaults put out of range, with a selection
+/// that gives length 9.
+const ILLEGAL_DEFAULTS: &[(i64, &str, i64)] = &[
+    (0, "ta.atr(LEN)", 9),
+    (0, "ta.atr(-LEN)", -9),
+    (0, "ta.atr(LEN * 3)", 3),
+    (0, "ta.sma(close, LEN)", 9),
+    (0, "ta.sma(close, LEN * 3)", 3),
+    (0, "ta.change(close, LEN)", 9),
+    (0, "ta.change(close, LEN * 3)", 3),
+    (0, "ta.rsi(close, LEN)", 9),
+    (0, "ta.rsi(close, LEN * 3)", 3),
+    (0, "ta.wma(close, LEN * 3)", 3),
+    (0, "ta.vwma(close, LEN)", 9),
+    (0, "ta.hma(close, LEN)", 9),
+    (0, "ta.ema(close, LEN)", 9),
+    (0, "ta.ema(close, LEN * 3)", 3),
+    // The input's own default equals the placeholder here.
+    (1, "ta.rsi(close, LEN - 1)", 10),
+    (1, "ta.sma(close, LEN - 1)", 10),
+    (1, "ta.atr(LEN - 1)", 10),
+];
+
+/// The call of `ILLEGAL_DEFAULTS` with length 9.
+fn nine(call: &str) -> String {
+    ["-LEN", "LEN * 3", "LEN - 1", "LEN"]
+        .iter()
+        .fold(call.to_owned(), |call, length| call.replace(length, "9"))
+}
+
+/// A request never takes the legal length that a chart call with an illegal
+/// default only starts its state with. For the chart's own symbol the requested
+/// call checks the run's own length when it runs, as the chart's does. For
+/// another symbol the host needs a length before the run, so there is none.
 #[test]
 fn a_request_never_reads_a_placeholder_length() {
-    for (default, call) in [
-        (0, "ta.atr(LEN)"),
-        (0, "ta.atr(-LEN)"),
-        (0, "ta.atr(LEN * 2)"),
-        (0, "ta.sma(close, LEN)"),
-        (0, "ta.sma(close, LEN * 2)"),
-        (0, "ta.change(close, LEN)"),
-        (0, "ta.change(close, LEN * 2)"),
-        (0, "ta.rsi(close, LEN)"),
-        (0, "ta.rsi(close, LEN * 2)"),
-        (0, "ta.wma(close, LEN * 2)"),
-        (0, "ta.vwma(close, LEN)"),
-        (0, "ta.hma(close, LEN)"),
-        (0, "ta.ema(close, LEN)"),
-        (0, "ta.ema(close, LEN * 2)"),
-        // The input's own default equals the placeholder here.
-        (1, "ta.rsi(close, LEN - 1)"),
-        (1, "ta.sma(close, LEN - 1)"),
-        (1, "ta.atr(LEN - 1)"),
-    ] {
+    for &(default, call, selected) in ILLEGAL_DEFAULTS {
         for symbol in ["syminfo.tickerid", "\"MARKET:ACME\""] {
-            for (prelude, read) in [
-                (format!("s = {}\n", call.replace("LEN", "n")), "s"),
-                (format!("s = {}\nt = s\n", call.replace("LEN", "n")), "t"),
+            // The last ones do not run the call on the chart.
+            for (prelude, read, on_chart) in [
+                (format!("s = {}\n", call.replace("LEN", "n")), "s", true),
+                (
+                    format!("s = {}\nt = s\n", call.replace("LEN", "n")),
+                    "t",
+                    true,
+                ),
                 (
                     format!(
                         "f(simple int l) =>\n    {}\ns = f(n)\n",
                         call.replace("LEN", "l")
                     ),
                     "s",
+                    true,
                 ),
+                (
+                    format!("f() =>\n    {}\n", call.replace("LEN", "n")),
+                    "f()",
+                    false,
+                ),
+                (String::new(), &*call.replace("LEN", "n"), false),
             ] {
                 let source = format!(
                     "{}{prelude}plot(request.security({symbol}, \"1D\", {read}))\n",
                     header(default)
                 );
-                assert_eq!(codes(&source, &Vec::new()), ["E0244"], "{source}");
+                if symbol != "syminfo.tickerid" {
+                    let code = if on_chart { "E0244" } else { "E0219" };
+                    assert_eq!(codes(&source, &Vec::new()), [code], "{source}");
+                    continue;
+                }
+                let stopped = run(&source, &[]);
+                assert!(
+                    stopped.compile.as_ref().is_some_and(|c| c.success),
+                    "{source}"
+                );
+                let error = stopped.runtime_errors.first().expect("an illegal length");
+                assert_eq!(error.kind, RuntimeErrorKind::InvalidTaLength, "{source}");
+                assert_eq!(error.bar_index, Some(0), "{source}");
+                assert_eq!(
+                    error
+                        .message
+                        .starts_with("`request.security` on timeframe `1D`, bar 0: "),
+                    !on_chart,
+                    "{error:?}\n{source}"
+                );
+                let twin = format!(
+                    "{}plot(request.security(syminfo.tickerid, \"1D\", {}))\n",
+                    header(default),
+                    nine(call)
+                );
+                assert_eq!(
+                    plots(&source, &run(&source, &[(0, selected)])),
+                    plots(&twin, &run(&twin, &[])),
+                    "{source}"
+                );
             }
         }
-    }
-}
-
-/// A length written inside the request itself has no chart call to defer to.
-#[test]
-fn a_length_written_inside_a_request_keeps_its_compile_error() {
-    for call in [
-        "ta.sma(close, n)",
-        "ta.rsi(close, n * 2)",
-        "ta.ema(close, n * 2)",
-    ] {
-        let source = format!(
-            "{}plot(request.security(syminfo.tickerid, \"1D\", {call}))\n",
-            header(0)
-        );
-        assert_eq!(codes(&source, &Vec::new()), ["E0219"], "{source}");
     }
 }
 

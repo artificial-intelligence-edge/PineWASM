@@ -602,6 +602,14 @@ pub struct Heap {
     /// prefix; every unrestricted mutable borrow invalidates it. Not persisted.
     #[serde(skip)]
     prefix_revisions: BTreeMap<HandleId, u64>,
+    /// The most that `live_elements` was before it last fell
+    /// ([`Heap::most_elements`]). Not persisted.
+    #[serde(skip)]
+    most_elements: usize,
+    /// The elements and the objects that [`Heap::free_ahead`] has freed and that
+    /// the counts still have. Not persisted.
+    #[serde(skip)]
+    freed_ahead: (usize, usize),
 }
 
 /// Planned mutation of reachable heap values that alias a deleted drawing.
@@ -643,6 +651,8 @@ impl Heap {
             max_elements,
             max_objects: DEFAULT_MAX_LIVE_OBJECTS,
             prefix_revisions: BTreeMap::new(),
+            most_elements: 0,
+            freed_ahead: (0, 0),
         }
     }
 
@@ -670,6 +680,23 @@ impl Heap {
 
     pub fn live_elements(&self) -> usize {
         self.live_elements
+    }
+
+    /// The most elements that the heap has counted at one time. A lower element
+    /// cap than this would have stopped the run.
+    pub fn most_elements(&self) -> usize {
+        self.most_elements.max(self.live_elements)
+    }
+
+    /// Set the element cap, for a run that may hold more or fewer from now on.
+    pub fn set_max_elements(&mut self, max_elements: usize) {
+        self.max_elements = max_elements;
+    }
+
+    /// The elements that the heap stores: the live ones without those that
+    /// [`Heap::free_ahead`] has freed.
+    pub fn stored_elements(&self) -> usize {
+        self.live_elements.saturating_sub(self.freed_ahead.0)
     }
 
     /// Live object count: arena slots currently holding an object. This is what
@@ -968,6 +995,28 @@ impl Heap {
         freed
     }
 
+    /// Free every object unreachable from `roots` ahead of the next collection.
+    /// The counts keep its elements and the object itself until then
+    /// ([`Heap::before_collecting`]). So the caller collects next, and a limit is
+    /// reached, exactly when they would have been without this call. `roots` must be
+    /// complete, as for [`Heap::collect`].
+    pub fn free_ahead(&mut self, roots: &[HandleId]) {
+        let (elements, objects) = (self.live_elements, self.collected);
+        self.collect(roots);
+        self.freed_ahead.0 += elements - self.live_elements;
+        self.freed_ahead.1 += self.collected - objects;
+        (self.live_elements, self.collected) = (elements, objects);
+    }
+
+    /// Prepare for a [`Heap::collect`] that is due: note how many elements there
+    /// are, and count what [`Heap::free_ahead`] has freed no longer.
+    pub fn before_collecting(&mut self) {
+        self.most_elements = self.most_elements();
+        let (elements, objects) = std::mem::take(&mut self.freed_ahead);
+        self.live_elements = self.live_elements.saturating_sub(elements);
+        self.collected += objects;
+    }
+
     /// Fails when [`Heap::alloc`] could not take a new collection of `size`
     /// elements: too large for its kind, or over the run-wide budget. Charges
     /// nothing, so a caller can ask before it builds the collection.
@@ -1024,6 +1073,7 @@ impl Heap {
     /// Return `removed` elements to the budget (after a `pop`/`remove`/`clear`).
     /// Saturates at zero so an accounting slip can never underflow.
     pub fn release(&mut self, removed: usize) {
+        self.most_elements = self.most_elements();
         self.live_elements = self.live_elements.saturating_sub(removed);
     }
 }
@@ -1610,6 +1660,58 @@ mod tests {
         // A freed slot reads as absent rather than as some other object.
         assert!(heap.get(drop1).is_none());
         assert!(heap.get(drop2).is_none());
+    }
+
+    /// A heap whose garbage is freed early has the counts of one whose garbage waits, so
+    /// it is collected, and runs into its limits, at the same time.
+    #[test]
+    fn what_is_freed_ahead_counts_until_the_next_collection() {
+        let run = |early: bool| {
+            let mut heap = Heap::with_limit(20);
+            let mut seen = Vec::new();
+            let mut see = |heap: &Heap| {
+                let counts = (heap.live_elements(), heap.len(), heap.arena_len());
+                seen.push((counts, heap.most_elements()));
+            };
+            let array = |size: usize| float_array(vec![Value::Na; size]);
+            let keep = heap.alloc(array(3)).unwrap();
+            let garbage = heap.alloc(array(6)).unwrap();
+            see(&heap);
+            for _ in 0..usize::from(early) * 2 {
+                heap.free_ahead(&[keep]);
+                assert!(heap.get(garbage).is_none());
+                assert_eq!(heap.stored_elements(), 3);
+            }
+            see(&heap);
+            let other = heap.alloc(array(9)).unwrap();
+            let full = heap.alloc(array(3)).unwrap_err();
+            heap.release(1);
+            see(&heap);
+            if early {
+                heap.free_ahead(&[keep, other]);
+                assert_eq!(heap.stored_elements(), 11);
+            }
+            heap.before_collecting();
+            heap.collect(&[keep, other]);
+            see(&heap);
+            assert_eq!(heap.stored_elements(), heap.live_elements());
+            (seen, full)
+        };
+        let (seen, full) = run(true);
+        assert_eq!((seen.clone(), full.clone()), run(false));
+        assert_eq!((full.limit, full.attempted), (20, 3));
+        assert_eq!(seen[1], ((9, 2, 2), 9));
+        assert_eq!(seen[2..], [((17, 3, 3), 18), ((11, 2, 3), 18)]);
+    }
+
+    #[test]
+    fn a_heap_takes_another_element_limit() {
+        let mut heap = Heap::with_limit(5);
+        let array = heap.alloc(float_array(vec![Value::Na; 4])).unwrap();
+        assert!(heap.reserve_growth(array, 2).is_err());
+        heap.set_max_elements(6);
+        assert!(heap.reserve_growth(array, 2).is_ok());
+        assert_eq!(heap.reserve_growth(array, 1).unwrap_err().limit, 6);
     }
 
     #[test]

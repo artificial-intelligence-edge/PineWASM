@@ -21,7 +21,8 @@
 //! from local midnight every day, longer ones from the first bar's local
 //! midnight (`fixed_bucket_id`). Week and month units are calendar-aligned using the chart bar's trading
 //! date: the host-supplied 00:00 UTC identity read as-is, or the nominal close
-//! instant read in the exchange timezone. This preserves the semantic
+//! instant read in the exchange timezone. In months, a daily bar has the day of
+//! the session that it covers instead (`month_day_end`). This preserves the semantic
 //! distinction between `1W`/`1M` and fixed-width `7D`/`30D`.
 
 use pinewasm_tz::{DaySession, SessionBucket, SessionMiss, SessionShape};
@@ -785,19 +786,40 @@ fn resample_day_session(data: &MarketData, session: DaySession, width_ms: i64) -
 /// Without a lane the nominal chart-bar close is used. That value IS an
 /// instant, so it is read in the exchange timezone; subtracting one
 /// millisecond keeps a bar that closes exactly at midnight in the calendar day
-/// it completed.
+/// it completed. A daily bar closes 24 hours after its stamp, which can be the
+/// next day, so it has the day of the session that it covers instead
+/// (`month_day_end`), and the last day of a month stays in it.
 pub fn resample_calendar_months(data: &MarketData, months: u32) -> Resampled {
-    let months = i64::from(months.max(1));
-    resample_by_bucket(data, |i| calendar_month_bucket_id(data, i, months))
+    let (months, day_end) = (i64::from(months.max(1)), month_day_end(data));
+    resample_by_bucket(data, |i| calendar_month_bucket_id(day_end, data, i, months))
+}
+
+/// The minute at which the trading day of a daily chart ends, for a session
+/// within one local day ([`SessionShape::day_end`]). `None` for every other chart
+/// and session, whose bars are dated by their nominal close.
+fn month_day_end(data: &MarketData) -> Option<u16> {
+    if timeframe_in_seconds(&data.timeframe) != 86_400 {
+        return None;
+    }
+    crate::session::session_shape(&data.syminfo.session_hours)?.day_end()
 }
 
 /// The bucket id [`resample_calendar_months`] gives chart bar `i`, for
-/// `months >= 1`, on the exchange's clock at the bar's close. It reads only
+/// `months >= 1` and `day_end` from [`month_day_end`]. Beside that it reads only
 /// bar `i`, so [`BucketOpens`] can group one appended bar at a time.
-pub(crate) fn calendar_month_bucket_id(data: &MarketData, i: usize, months: i64) -> i64 {
-    let (calendar_time, offset) = match data.trading_day.get(i).copied() {
-        Some(trading_day) => (trading_day, 0),
-        None => {
+pub(crate) fn calendar_month_bucket_id(
+    day_end: Option<u16>,
+    data: &MarketData,
+    i: usize,
+    months: i64,
+) -> i64 {
+    let (calendar_time, offset) = match (data.trading_day.get(i).copied(), day_end) {
+        (Some(trading_day), _) => (trading_day, 0),
+        (None, Some(day_end)) => {
+            let day = pinewasm_tz::covered_day(&data.exchange_zone(), day_end, data.time_at(i));
+            (day.saturating_mul(DAY_MS), 0)
+        }
+        (None, None) => {
             let close = data.time_close_at(i).saturating_sub(1);
             (close, data.exchange_offset_at(close))
         }
@@ -1016,7 +1038,7 @@ impl MarketData {
                 "the feed declares no session (syminfo.session_hours) for exchange timezone `{}`",
                 self.syminfo.timezone
             )
-        } else if intraday && shape == S::SeveralPeriods {
+        } else if intraday && matches!(shape, S::SeveralPeriods { .. }) {
             format!(
                 "session `{}` has several periods, and how a {timeframe} bucket runs across the break is not settled yet",
                 self.syminfo.session_hours
@@ -1193,7 +1215,7 @@ enum TimeframeBuckets {
     /// ([`resample_day_session`]).
     Session { session: DaySession, width_ms: i64 },
     /// Calendar months ([`resample_calendar_months`]).
-    Months { months: i64 },
+    Months { months: i64, day_end: Option<u16> },
     /// Calendar weeks ([`resample_calendar_weeks`]).
     Weeks { weeks: i64 },
 }
@@ -1204,7 +1226,10 @@ impl TimeframeBuckets {
         let (multiplier, unit) = timeframe_parts(timeframe);
         let count = i64::from(u32::try_from(multiplier).unwrap_or(u32::MAX).max(1));
         match unit {
-            Some('M') => Self::Months { months: count },
+            Some('M') => Self::Months {
+                months: count,
+                day_end: month_day_end(data),
+            },
             Some('W') => Self::Weeks { weeks: count },
             _ => {
                 let seconds = timeframe_in_seconds(timeframe);
@@ -1231,7 +1256,7 @@ impl TimeframeBuckets {
                 fixed_bucket_id(data.local_time_at(i), data.local_time_at(0), step_ms, 0)
             }
             Self::Session { session, width_ms } => session_bucket_open(data, session, width_ms, i),
-            Self::Months { months } => calendar_month_bucket_id(data, i, months),
+            Self::Months { months, day_end } => calendar_month_bucket_id(day_end, data, i, months),
             Self::Weeks { weeks } => calendar_week_bucket_id(data, i, weeks),
         }
     }
@@ -1502,6 +1527,27 @@ pub(crate) fn resample_aligned_security(
         }
         CalendarAlignment::Fixed => resample(data, seconds),
     }
+}
+
+/// The closing times that the host supplies for the bars of a requested
+/// timeframe, which `buckets` holds. Empty when it supplies none.
+pub(crate) fn supplied_closes(
+    data: &MarketData,
+    seconds: i64,
+    calendar: CalendarAlignment,
+    buckets: &Resampled,
+) -> Vec<i64> {
+    let requested = |tf: &String| host_timeframe_key(tf) == Some((seconds, calendar));
+    if let Some((_, feed)) = data.request_bars.iter().find(|(tf, _)| requested(tf)) {
+        return feed.time_close[..buckets.bars.len()].to_vec();
+    }
+    let mut lanes = data.request_time_close.iter();
+    lanes
+        .find(|(tf, _)| requested(tf))
+        .map_or(Vec::new(), |(_, closes)| {
+            let bars = buckets.bars.iter();
+            bars.map(|bar| closes[bar.last_chart_bar]).collect()
+        })
 }
 
 /// The chart's own bars as requested bars: each chart bar is its own bucket,

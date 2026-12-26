@@ -1573,6 +1573,7 @@ impl<'r> Analyzer<'r> {
     /// analysis cannot leak pending statements across boundaries.
     pub(crate) fn analyze_stmt_into(&mut self, stmt: &ast::Stmt, out: &mut Vec<HirStmt>) {
         let saved = std::mem::take(&mut self.pending_stmts);
+        let (held, noted) = (self.held_requests.len(), self.earlier_changes.len());
         // This statement's pending statements run just before it, so call
         // arguments may be captured in order again (see `arg_order.rs`).
         let produced = self.with_arg_order_captures(|this| this.analyze_stmt(stmt));
@@ -1582,11 +1583,13 @@ impl<'r> Analyzer<'r> {
             self.observe_temporal_pending(std::slice::from_ref(statement));
         }
         // Drain the desugared control flow first, then the statement itself.
+        let start = out.len();
         out.append(&mut self.pending_stmts);
         if let Some(s) = produced {
             out.push(s);
         }
         self.pending_stmts = saved;
+        self.keep_left_behind(held, noted, &out[start..], None);
     }
 
     pub(crate) fn analyze_stmt(&mut self, stmt: &ast::Stmt) -> Option<HirStmt> {
@@ -1715,6 +1718,7 @@ impl<'r> Analyzer<'r> {
         // type, so `l := line.new(...)` type-checks and a wrong-type value is a
         // clear `E0226`/`E0218` mismatch.
         let annotated_ty = annotation.map(|a| self.resolve_annotation(a));
+        let names = self.names_found();
         // A declaration nested in a `var` initializer (a helper's local)
         // still runs only when that initializer does.
         let outer_var_initializer = self.in_var_initializer;
@@ -1738,12 +1742,12 @@ impl<'r> Analyzer<'r> {
         // so the output and every statement the initializer hoists run on
         // every bar.
         if (is_var || is_varip)
-            && self.pending_stmts.len() > hoisted_start
+            && self.has_chart_code(&self.pending_stmts[hoisted_start..])
             && self.initializer_outputs == outputs_before
         {
             self.guard_hoisted_initializer(hoisted_start, is_varip, span);
         }
-        self.finish_assign(
+        let declared = self.finish_assign(
             name,
             value,
             value_hir,
@@ -1752,7 +1756,11 @@ impl<'r> Analyzer<'r> {
             is_varip,
             annotation,
             span,
-        )
+        );
+        if let Some(HirStmt::Assign { symbol, .. }) = &declared {
+            self.note_sources(*symbol, names);
+        }
+        declared
     }
 
     /// Run the statements a `var`/`varip` initializer hoisted only when the
@@ -2297,6 +2305,7 @@ impl<'r> Analyzer<'r> {
                 }
             }
         }
+        let names = self.names_found();
         // When the target resolves to a variable, its declared type is the
         // expected type — `x := na` adopts it.
         let expected = self
@@ -2555,6 +2564,7 @@ impl<'r> Analyzer<'r> {
         self.current_feed_symbols.remove(&symbol_id);
         self.current_chart_timeframes.remove(&symbol_id);
         self.invalidate_plot_handle(symbol_id);
+        self.note_sources(symbol_id, names);
 
         self.temporal_reassignment(symbol_id, &value_hir);
         self.rendering_inline.attach(
@@ -2590,6 +2600,7 @@ impl<'r> Analyzer<'r> {
         value: &ast::Expr,
         span: Span,
     ) -> Option<HirStmt> {
+        let names = self.names_found();
         // Resolve the RHS to a tuple. A direct call to a tuple `ta.*` function
         // becomes a multi-push CallTaState; a user-function call is expanded
         // and must yield a `Tuple`; anything else is an arity error (E0225).
@@ -2604,7 +2615,7 @@ impl<'r> Analyzer<'r> {
                 // arity mismatch.
                 let target_ids: Vec<SymbolId> = targets
                     .iter()
-                    .map(|t| self.declare_target(t, elem_ty.clone(), Qualifier::Series))
+                    .map(|t| self.declare_target(t, elem_ty.clone(), Qualifier::Series, names))
                     .collect();
                 if !self.check_tuple_arity(targets, arity, value.span()) {
                     return None;
@@ -2628,7 +2639,7 @@ impl<'r> Analyzer<'r> {
                             .map_or((Type::Error, Qualifier::Series), |e| {
                                 (e.ty.clone(), e.qualifier)
                             });
-                        self.declare_target(t, ty, qualifier)
+                        self.declare_target(t, ty, qualifier, names)
                     })
                     .collect();
                 if !self.check_tuple_arity(targets, elements.len() as u32, value.span()) {
@@ -2659,7 +2670,7 @@ impl<'r> Analyzer<'r> {
                 // The RHS failed; still declare the targets as error
                 // placeholders so later references do not cascade.
                 for t in targets {
-                    let _ = self.declare_target(t, Type::Error, Qualifier::Series);
+                    let _ = self.declare_target(t, Type::Error, Qualifier::Series, names);
                 }
                 None
             }
@@ -2878,6 +2889,7 @@ impl<'r> Analyzer<'r> {
         name: &ast::Ident,
         ty: Type,
         qualifier: Qualifier,
+        names: usize,
     ) -> SymbolId {
         self.note_builtin_shadowing(name);
         if let Some(existing) = self
@@ -2922,6 +2934,7 @@ impl<'r> Analyzer<'r> {
         }
         self.assignment_declaration_depths
             .insert(id, self.assignment_controls.len());
+        self.note_sources(id, names);
         id
     }
 
@@ -3695,11 +3708,15 @@ impl<'r> Analyzer<'r> {
         // enclosing scope (the counter is not yet in scope).
         // The loop bounds are re-evaluated as the loop runs, while their
         // pending statements run once before it: keep them inline.
+        let names = self.names_found();
+        let around = self.loop_around(for_stmt.span, &for_stmt.end, &for_stmt.body);
         let (start, end, step) = self.without_arg_order_captures(|this| {
             let start = this.analyze_expr(&for_stmt.start);
+            let noted = this.newer_requests.len();
             this.repeated_operand_depth += 1;
             let end = this.analyze_expr(&for_stmt.end);
             this.repeated_operand_depth -= 1;
+            this.refuse_in_end_bound(noted, for_stmt.end.span());
             let step = for_stmt.step.as_ref().map(|s| this.analyze_expr(s));
             (start, end, step)
         });
@@ -3815,12 +3832,15 @@ impl<'r> Analyzer<'r> {
                 .insert(for_stmt.counter.name.clone(), counter_id);
         }
         self.loop_counters.push(counter_id);
+        self.note_sources(counter_id, names);
 
         self.loop_depth += 1;
         self.branch_depth += 1;
+        self.loops_around.push(around.with_counter(counter_id));
         // The body's last expression is the loop's value whether or not
         // anything reads it, so it is a block tail in statement position too.
         let mut body = self.analyze_block_no_scope(&for_stmt.body);
+        self.end_loop_around(&body);
         self.branch_depth -= 1;
         self.loop_depth -= 1;
         self.scopes.pop();
@@ -3912,6 +3932,7 @@ impl<'r> Analyzer<'r> {
     /// Any other iterable is `E0235`.
     pub(crate) fn analyze_for_in(&mut self, for_in: &ast::ForInStmt) -> Option<HirStmt> {
         let span = for_in.span;
+        let names = self.names_found();
         // Analyze the iterable to check it is a collection. (This
         // borrow-checks the element type used for the binding.)
         let iterable = self.analyze_expr(&for_in.iterable);
@@ -3983,6 +4004,7 @@ impl<'r> Analyzer<'r> {
             .last_mut()
             .expect("a statement is analyzed inside a scope")
             .insert(iter_name.clone(), iter_symbol);
+        self.note_sources(iter_symbol, names);
         self.pending_stmts.push(HirStmt::Assign {
             symbol: iter_symbol,
             value: iterable.clone(),
@@ -4465,7 +4487,9 @@ impl<'r> Analyzer<'r> {
         self.scopes.push(HashMap::new());
         self.loop_depth += 1;
         self.branch_depth += 1;
-        let body = self.analyze_block_no_scope(&while_stmt.body);
+        let around = self.loop_around(span, &while_stmt.cond, &while_stmt.body);
+        self.loops_around.push(around);
+        let mut body = self.analyze_block_no_scope(&while_stmt.body);
         self.branch_depth -= 1;
         self.loop_depth -= 1;
         self.scopes.pop();
@@ -4473,6 +4497,7 @@ impl<'r> Analyzer<'r> {
         self.repeated_operand_depth += 1;
         let mut cond = self.analyze_expr(&while_stmt.cond);
         self.repeated_operand_depth -= 1;
+        self.end_loop_around(&body);
         let hoisted = std::mem::replace(&mut self.pending_stmts, saved_pending);
         if !cond.ty.is_error() && cond.ty != Type::Bool {
             self.error(
@@ -4485,10 +4510,14 @@ impl<'r> Analyzer<'r> {
                 "expected a boolean expression",
             );
         }
-        let placed = if hoisted.is_empty() || cond.ty.is_error() {
+        let placed = if cond.ty.is_error() {
             ConditionStatements::default()
-        } else {
+        } else if self.has_chart_code(&hoisted) {
             self.place_condition_statements(hoisted, &mut cond, &body)
+        } else {
+            // A requested expression stays in the loop that tests its value.
+            body.splice(0..0, hoisted);
+            ConditionStatements::default()
         };
         // The diagnostics stay in source order all the same.
         self.diagnostics

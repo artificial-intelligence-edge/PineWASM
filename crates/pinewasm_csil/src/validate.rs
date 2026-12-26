@@ -15,7 +15,7 @@
     clippy::cast_sign_loss
 )]
 
-use crate::{CsilInstr, CsilProgram, PureFunc, StackEffectError, StackEffectRule};
+use crate::{CsilInstr, CsilProgram, Lane, PureFunc, StackEffectError, StackEffectRule};
 use pinewasm_hir::{
     input_active_call_argc_bounds, CollectionAbstract, InputActiveExpr, InputKind, InputValue,
     TaOperand, TaParamRule, TaResult, MAX_INPUT_ACTIVE_CALL_ARGUMENTS,
@@ -649,6 +649,7 @@ impl<C: budget_observer::Checks> program_driver::Stages<ValidationError> for Pro
     fn inputs(&self, errors: &mut Vec<ValidationError>) {
         validate_inputs(self.program, errors);
         validate_rendering_bindings(self.program, errors);
+        validate_request_programs(self.program, errors);
     }
     fn ta_users(&self, errors: &mut Vec<ValidationError>) {
         ta_user_state::check(self.program, errors);
@@ -1102,6 +1103,192 @@ fn validate_rendering_ownership(program: &CsilProgram, errors: &mut Vec<Validati
             }
         }
     }
+}
+
+/// A request program passes the validation of every program. On top of that it
+/// may hold no request program, read no request, and have no effect but its
+/// plots, and its inputs must be inputs of `program`.
+fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
+    for (index, request) in program.request_programs.iter().enumerate() {
+        let before = errors.len();
+        let child = &request.program;
+        let mut bad = |detail: String| {
+            errors.push(ValidationError::Header(format!(
+                "request program {index}: {detail}"
+            )));
+        };
+        let carried = |lane: &Lane| matches!(lane, Lane::F64 | Lane::I64 | Lane::Bool);
+        if request.outputs.is_empty() || !request.outputs.iter().all(carried) {
+            bad("needs one or more float, int or bool outputs".into());
+        }
+        if child.plots.len() != request.outputs.len() {
+            let (plots, outputs) = (child.plots.len(), request.outputs.len());
+            bad(format!("{plots} plot(s) for {outputs} output(s)"));
+        }
+        if !child.request_programs.is_empty() {
+            bad("holds a request program itself".into());
+        }
+        if child.metadata.strategy.is_some() || !child.visuals.is_empty() || !child.fills.is_empty()
+        {
+            bad("declares more than plots".into());
+        }
+        if request.inputs.len() != child.inputs.len() {
+            let (own, ids) = (child.inputs.len(), request.inputs.len());
+            bad(format!("{own} input(s) for {ids} input id(s)"));
+        }
+        for (own, &id) in child.inputs.iter().zip(&request.inputs) {
+            let same = program.inputs.get(id as usize).is_some_and(|input| {
+                input.kind == own.kind
+                    && input.defval == own.defval
+                    && input.constraints == own.constraints
+            });
+            if !same {
+                bad(format!("input {} is not input {id} of the script", own.id));
+            }
+        }
+        let mut code = child.functions.iter().flat_map(|function| &function.code);
+        if let Some(instr) = code.find(|instr| !request_program_allows(instr)) {
+            bad(format!(
+                "may not contain {}",
+                crate::text::render_instr(instr)
+            ));
+        }
+        if errors.len() > before {
+            continue;
+        }
+        if let Err(own) = validate_program(child) {
+            errors.extend(
+                own.into_iter().map(|error| {
+                    ValidationError::Header(format!("request program {index}: {error}"))
+                }),
+            );
+            continue;
+        }
+        if let Some(output) = mistyped_output(request) {
+            errors.push(ValidationError::Header(format!(
+                "request program {index}: output {output} plots a value of another type"
+            )));
+            continue;
+        }
+        // A read that hides a fraction would lose it in a compiled module.
+        let fractional = crate::fraction::fractional_outputs(request);
+        let mut code = program.functions.iter().flat_map(|function| &function.code);
+        if code.any(|instr| {
+            matches!(instr, CsilInstr::ReadRequestProgram { program, output, fraction, .. }
+                if *program as usize == index
+                    && fractional.get(*output as usize).is_some_and(|own| own != fraction))
+        }) {
+            errors.push(ValidationError::Header(format!(
+                "request program {index}: a read does not say whether its output may hold a fraction"
+            )));
+        }
+    }
+}
+
+/// The first int or bool output of a request program whose plot may take
+/// anything but such a value. An output travels as the float that its plot
+/// takes, so the plot of an int follows the conversion of one, and the plot of
+/// a bool the choice of 1 or 0, in one straight line of code.
+fn mistyped_output(request: &crate::RequestProgram<CsilProgram>) -> Option<usize> {
+    let is = |instr: Option<&CsilInstr>, number: f64| matches!(instr, Some(CsilInstr::PushF64(value)) if value.get().to_bits() == number.to_bits());
+    for function in &request.program.functions {
+        let code = &function.code;
+        let mut entered = vec![false; code.len()];
+        for instr in code {
+            for &target in branch_targets(instr) {
+                if let Some(entry) = entered.get_mut(target as usize) {
+                    *entry = true;
+                }
+            }
+        }
+        for (pc, instr) in code.iter().enumerate() {
+            let (CsilInstr::PlotF64 { plot_slot } | CsilInstr::PlotStyledF64 { plot_slot, .. }) =
+                *instr
+            else {
+                continue;
+            };
+            let output = plot_slot as usize;
+            let before = |back: usize| pc.checked_sub(back).and_then(|at| code.get(at));
+            let (length, typed) = match request.outputs.get(output) {
+                Some(Lane::I64) => (1, matches!(before(1), Some(CsilInstr::IntToF64))),
+                Some(Lane::Bool) => (
+                    3,
+                    matches!(before(1), Some(CsilInstr::Select))
+                        && is(before(2), 0.0)
+                        && is(before(3), 1.0),
+                ),
+                _ => continue,
+            };
+            // A jump into the line would bring its own value.
+            if !typed || entered[pc + 1 - length..=pc].contains(&true) {
+                return Some(output);
+            }
+        }
+    }
+    None
+}
+
+/// Where control can go from `instr` other than to the next instruction.
+fn branch_targets(instr: &CsilInstr) -> &[u32] {
+    match instr {
+        CsilInstr::Jump { target }
+        | CsilInstr::JumpIfFalse { target }
+        | CsilInstr::JumpIfExact { target, .. }
+        | CsilInstr::JumpIfSlotWritten { target, .. } => std::slice::from_ref(target),
+        _ => &[],
+    }
+}
+
+/// Whether a request program may contain `instr`: anything that only computes
+/// on its own bars, and plots. It may not read the broker of a strategy, a
+/// series that only the chart's bars have, when a bar ends or which bar of its
+/// session it is, which are not settled for its own, or random numbers, which
+/// would differ each time the program runs again.
+fn request_program_allows(instr: &CsilInstr) -> bool {
+    let reads_elsewhere = match instr {
+        CsilInstr::ReadBuiltin { source, .. } | CsilInstr::ReadBuiltinDynamic { source } => {
+            source.is_strategy()
+                || source.chart_bars_only()
+                || source.needs_bar_end()
+                || source.marks_session_bar()
+        }
+        CsilInstr::CallPure { func, .. } => {
+            func.is_strategy() || matches!(func, PureFunc::MathRandom | PureFunc::TimeClose)
+        }
+        CsilInstr::ReadTimeTf { close, .. } => *close,
+        _ => false,
+    };
+    !reads_elsewhere
+        && !matches!(
+            instr,
+            CsilInstr::ReadSecurity { .. }
+                | CsilInstr::ReadSecurityExpr { .. }
+                | CsilInstr::ReadRequestProgram { .. }
+                | CsilInstr::ReadRequest { .. }
+                | CsilInstr::BuildFootprint { .. }
+                | CsilInstr::ReadSecurityLowerTf { .. }
+                | CsilInstr::ReadPivotLevels { .. }
+                | CsilInstr::CallPivotPointLevels { .. }
+                | CsilInstr::FootprintRowByPrice
+                | CsilInstr::VisualColor { .. }
+                | CsilInstr::FillColor { .. }
+                | CsilInstr::RegisterDrawing { .. }
+                | CsilInstr::ReadDrawingsAll { .. }
+                | CsilInstr::DeleteDrawing { .. }
+                | CsilInstr::SetCell { .. }
+                | CsilInstr::ClearCells
+                | CsilInstr::MergeCells
+                | CsilInstr::Log { .. }
+                | CsilInstr::Alert
+                | CsilInstr::AlertCondition
+                | CsilInstr::Order { .. }
+        )
+}
+
+/// Whether `output` is an output of request program `index` of `program`.
+fn request_output_in_range(program: &CsilProgram, index: u32, output: u32) -> bool {
+    let request = program.request_programs.get(index as usize);
+    request.is_some_and(|request| (output as usize) < request.outputs.len())
 }
 
 // Production-called free stages keep bounded captures independent of the
@@ -2138,6 +2325,8 @@ pub(crate) trait TypedTables {
     fn ta_result_ty(&self, state: u32) -> AbstractTy;
     /// `READ_INPUT input` result type.
     fn input_ty(&self, input: u32) -> AbstractTy;
+    /// `READ_REQUEST_PROGRAM program.output` result type.
+    fn request_output_ty(&self, program: u32, output: u32) -> AbstractTy;
 }
 
 /// [`TypedTables`] over a program. Requires the structural pass (in-range
@@ -2209,6 +2398,13 @@ impl TypedTables for ProgramTables<'_> {
             InputKind::Bool => AbstractTy::Bool,
             InputKind::String => AbstractTy::Str,
             InputKind::Color => AbstractTy::Color,
+        }
+    }
+    fn request_output_ty(&self, program: u32, output: u32) -> AbstractTy {
+        match self.program.request_programs[program as usize].outputs[output as usize] {
+            Lane::I64 => AbstractTy::Int,
+            Lane::Bool => AbstractTy::Bool,
+            _ => AbstractTy::F64,
         }
     }
 }
@@ -2450,6 +2646,9 @@ fn typed_pushes<T: TypedTables>(
         CsilInstr::ReadSecurity { .. } | CsilInstr::ReadRequest { .. } => vec![F64],
         CsilInstr::ReadSecurityExpr { expr, .. } if expr.result_is_bool() => vec![Bool],
         CsilInstr::ReadSecurityExpr { .. } => vec![F64],
+        CsilInstr::ReadRequestProgram {
+            program, output, ..
+        } => vec![tables.request_output_ty(*program, *output)],
         // `request.footprint(...)`, `request.security_lower_tf(...)` and
         // `ta.pivot_point_levels(...)` build and push a handle (a Ref).
         CsilInstr::BuildFootprint { .. }
@@ -3652,7 +3851,12 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
     };
     let inline = crate::ta_inputs::secondary_formulas(program);
     let abi = program.header.runtime_abi_version;
-    match crate::ta_inputs::extended_ta_abi(program, &inline) {
+    let required = if program.request_programs.is_empty() {
+        crate::ta_inputs::extended_ta_abi(program, &inline)
+    } else {
+        Some(crate::REQUEST_PROGRAM_ABI_VERSION)
+    };
+    match required {
         Some(required) if abi != required => {
             bad(errors, format!("requires runtime ABI {required}"));
         }
@@ -3667,6 +3871,9 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
                 errors,
                 "runtime ABI 4 requires a call-validated length".into(),
             );
+        }
+        None if abi == crate::REQUEST_PROGRAM_ABI_VERSION => {
+            bad(errors, "runtime ABI 5 requires a request program".into());
         }
         _ => {}
     }
@@ -3937,6 +4144,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::INDEXED_SCAN_ABI_VERSION,
             crate::TA_INPUT_FORMULA_ABI_VERSION,
             crate::TA_LENGTH_CALL_ABI_VERSION,
+            crate::REQUEST_PROGRAM_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
         {

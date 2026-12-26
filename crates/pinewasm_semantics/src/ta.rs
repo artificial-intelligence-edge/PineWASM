@@ -213,8 +213,8 @@ impl<'r> Analyzer<'r> {
     /// length inside `min..=max`, no later `:=` changes a persistent name the
     /// length reads, a formula follows every other selection, and no selection
     /// turns off a call behind a condition by a length below `min`
-    /// (`n > 0 ? ta.sma(close, nz(n)) : close`). A request has no run-time
-    /// window to keep.
+    /// (`n > 0 ? ta.sma(close, nz(n)) : close`). The secondary context of a
+    /// request, and the host, have no run-time window to keep.
     fn keeps_runtime_length(&self, length: &ast::Expr, (min, max): (i64, i64)) -> bool {
         let Some((value, uses_input_default)) = self.ast_known_int(length) else {
             return false;
@@ -257,7 +257,8 @@ impl<'r> Analyzer<'r> {
     /// differ on bars that skip the call, and those of a statistic over `na`
     /// cells. So a length known only through a `math.max`, `math.min` or `nz`
     /// call, which had no compile-time value before those were read, keeps the
-    /// run-time window and its values. No request evaluates these functions.
+    /// run-time window and its values. The secondary context of a request does not
+    /// evaluate these functions.
     fn takes_runtime_window(&self, length: &ast::Expr) -> bool {
         self.ast_ta_input(length).is_none()
             && (self.ast_const_int(length).is_none() || self.ast_folds_through_call(length))
@@ -324,8 +325,8 @@ impl<'r> Analyzer<'r> {
     /// a value below `min`. The guard itself is not examined: it may read
     /// another input, or stand outside the function that holds the call. A
     /// selection above `max` is still rejected before the run where the
-    /// inputs exclude every value below `min`. A length written inside a
-    /// request has no chart call to check it.
+    /// inputs exclude every value below `min`. A length that a request's
+    /// secondary context or the host evaluates has no chart call to check it.
     fn call_checked(
         &self,
         ops: &[pinewasm_hir::TaFormulaOp],
@@ -906,8 +907,9 @@ impl<'r> Analyzer<'r> {
             // Direct inputs bind to the engine. Calculated lengths depending
             // on input defaults use the simple-int EMA path when eligible; it
             // checks the length when the call runs. Keep fixed analysis for
-            // series reads and, inside a request, for out-of-range calculated
-            // defaults so it can issue the corresponding diagnostic.
+            // series reads and, for a request's secondary context or the host,
+            // for out-of-range calculated defaults so it can issue the
+            // corresponding diagnostic.
             let fixed = match self.ast_known_int(length) {
                 Some((value, uses_input_default)) => {
                     self.ast_reads_series_name(length)

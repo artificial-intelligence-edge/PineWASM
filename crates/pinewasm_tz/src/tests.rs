@@ -341,11 +341,11 @@ fn a_session_with_one_period_keeps_its_hours_and_days() {
     assert!(session_shape("0930-1600").is_some_and(SessionShape::within_one_day));
     assert_eq!(
         session_shape("0900-1130,1230-1500"),
-        Some(SessionShape::SeveralPeriods)
+        Some(SessionShape::SeveralPeriods { day_end: 900 })
     );
     assert_eq!(
         session_shape("0930-1600,0930-1600"),
-        Some(SessionShape::SeveralPeriods)
+        Some(SessionShape::SeveralPeriods { day_end: 960 })
     );
     for hours in [
         "24x7",
@@ -628,4 +628,60 @@ fn a_clock_that_goes_back_over_the_close_reads_it_twice() {
     let thursday = days_from_civil(2024, 10, 31);
     assert!(day_session("0000-2359").closes_twice(&zone, thursday));
     assert!(!day_session("0000-2300").closes_twice(&zone, thursday));
+}
+
+#[test]
+fn a_trading_day_ends_with_the_last_period_of_its_session() {
+    for (hours, end) in [
+        (" 0930-1600:23456 ", Some(960)),
+        ("0930-1600 ", Some(960)),
+        ("0900-1130,1230-1500:23456", Some(900)),
+        // The evening before opens the trading day.
+        ("2100-2300,0900-1130,1330-1500:23456", Some(900)),
+        ("", None),
+        ("24x7", None),
+        ("0000-0000", None),
+        ("1700-1600", None),
+        ("0900-1130,2200-0200", None),
+        ("0900-1130,", None),
+        ("0900-1130:8", None),
+    ] {
+        let shape = session_shape(hours);
+        assert_eq!(shape.and_then(SessionShape::day_end), end, "{hours:?}");
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn a_daily_bar_covers_the_same_day_however_it_is_stamped() {
+    const DAY_MS: i64 = 86_400_000;
+    // The open can be in the evening before.
+    for (zone, hours, open) in [
+        ("America/New_York", "0930-1600:23456", 570),
+        // Ends at 20:00, which is past midnight in UTC.
+        ("America/New_York", "0400-2000:23456", 240),
+        ("Europe/London", "0800-1630:23456", 480),
+        ("Asia/Kolkata", "0915-1530:23456", 555),
+        ("Asia/Tokyo", "0900-1130,1230-1500:23456", 540),
+        ("Asia/Shanghai", "2100-2300,0900-1130,1330-1500:23456", -180),
+        ("Pacific/Auckland", "1000-1645:23456", 600),
+        ("UTC-11", "0930-1600", 570),
+    ] {
+        let zone = resolve(zone).expect(zone);
+        let end = session_shape(hours).and_then(SessionShape::day_end);
+        let end = end.expect(hours);
+        let at = |day: i64, minute: i64| zone.utc_from_local(day * 86_400 + minute * 60) * 1000;
+        // A year and a half, with every clock change in it.
+        for day in 20_400..20_950 {
+            let last = at(day, i64::from(end) - 1);
+            for stamp in [day * DAY_MS, at(day, 0), at(day, open), last] {
+                assert_eq!(covered_day(&zone, end, stamp), day, "{hours}: {stamp}");
+            }
+            // Once the day has ended, a bar can only be the next one's.
+            let ended = at(day, i64::from(end));
+            if ended.rem_euclid(DAY_MS) != 0 {
+                assert_eq!(covered_day(&zone, end, ended), day + 1, "{hours}");
+            }
+        }
+    }
 }

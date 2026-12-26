@@ -953,26 +953,33 @@ fn request_security_accepts_forwarded_pure_tuple_helper() {
 }
 
 #[test]
-fn request_security_rejects_forwarded_helper_the_direct_form_rejects() {
+fn request_security_treats_a_forwarded_helper_like_the_direct_form() {
     let helpers = "vinner(x) =>\n    var float acc = 0.0\n    acc += x\n    [acc, x]\n\
                    vouter(x) => vinner(x)\n\
                    linner(x) =>\n    label.new(bar_index, x)\n    [x, x]\n\
                    louter(x) => linner(x)\n\
                    minner(x) => ta.macd(x, 12, 26, 9)\n\
                    mouter(x) => minner(x)\n";
-    for (direct, forwarded, code) in [
-        ("[a, b] = ", "vinner", "vouter", "E0244"),
-        ("[a, b] = ", "linner", "louter", "E0244"),
-        ("[a, b, k] = ", "minner", "mouter", "E0244"),
-    ]
-    .map(|(targets, direct, forwarded, code)| {
-        let call =
-            |name: &str| format!("{helpers}{targets}request.security(syminfo.tickerid, \"60\", {name}(close))\nplot(a)\n");
-        (call(direct), call(forwarded), code)
-    }) {
+    let call = |targets: &str, name: &str| {
+        format!("{helpers}{targets}request.security(syminfo.tickerid, \"60\", {name}(close))\nplot(a)\nplot(b)\n")
+    };
+    for (targets, direct, forwarded) in [
+        ("[a, b] = ", "vinner", "vouter"),
+        ("[a, b, k] = ", "minner", "mouter"),
+    ] {
+        assert_same_plots(&call(targets, forwarded), &call(targets, direct));
+    }
+    for (direct, forwarded, code) in
+        [("[a, b] = ", "linner", "louter", "E0244")].map(|(targets, direct, forwarded, code)| {
+            (call(targets, direct), call(targets, forwarded), code)
+        })
+    {
         let (direct_success, direct_errors) = errors(&direct);
         let (forwarded_success, forwarded_errors) = errors(&forwarded);
-        assert!(!direct_success && !forwarded_success, "{direct}\n{forwarded}");
+        assert!(
+            !direct_success && !forwarded_success,
+            "{direct}\n{forwarded}"
+        );
         assert_eq!(
             codes(&direct_errors),
             codes(&forwarded_errors),

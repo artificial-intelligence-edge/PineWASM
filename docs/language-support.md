@@ -953,10 +953,8 @@ sign = switch          // subjectless: arms are bool conditions
   higher-timeframe numeric expression trees use the same float tolerance.
   The [requested-comparison tests](../crates/pinewasm_compiler/tests/requested_float_comparison_policy.rs)
   separately cover all six operators, missing operands and publication clocks.
-  This does not widen expression admission: scalar `input.float` operands in
-  a request source still produce `E0244`. The requested-expression
-  representation remains `f64`, so it does not preserve every large-integer
-  comparison that is exact in the main program.
+  The requested-expression tree holds `f64` values, so it does not preserve every
+  large-integer comparison that is exact in the main program.
 - **Crossing and sign built-ins have separate numeric rules.** The
   `ta.cross`, `ta.crossover`, `ta.crossunder` and `math.sign` built-ins use
   raw float results at `-5e-11` and `5e-11`, while script comparisons use the
@@ -1292,8 +1290,11 @@ loops; the compiler currently reports `E0250` because it does not lower them.
 - **A counted loop at the end of a value block** (including a user function)
   returns its final expression or assignment from the latest iteration that
   reaches it. If no iteration reaches that line, the result is `na`. A
-  `continue` skips the line; a `break` retains the previous result. Focused
-  local regression tests and
+  `continue` skips the line; a `break` retains the previous result. The start, the
+  end and the step of the loop are worked out after the statements above it, and in
+  a branch only when the branch runs
+  ([`a_loop_that_ends_a_block_works_out_its_header_after_the_statements_above_it`](../crates/pinewasm_vm/src/tests.rs)).
+  Focused local regression tests and
   [`loop_tailed_function_returns_last_evaluated_value_or_na`](../crates/pinewasm_vm/src/tests.rs)
   cover this form. Direct loop-result declarations and `while` result
   evaluation remain unsupported by the compiler; loop-body tails that are
@@ -1355,7 +1356,10 @@ stateful `ta.*` function **or** materializing compound history
 (`(expr)[n]`, a `ta.obv`-family bare name) inside a loop body is a compile
 error (**`E0222`**). The SMA storage supports repeated same-bar replacement, but the compiler still rejects the source-level SMA loop
 form. Other stateful loop combinations are not covered by tests. The same
-constructs are accepted at global scope or inside an `if` branch. See
+constructs are accepted at global scope or inside an `if` branch, and in the
+expression of a `request.security` call, which runs on the requested bars and
+not in the loop. That expression cannot depend on what the loop changes
+([Requests in loops](runtime.md#requests-in-loops)). See
 [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules).
 
 A `while` condition is tested before every iteration, so a stateful call in it
@@ -1794,9 +1798,9 @@ no tuple type. Supported tuple producers include:
   `inner`'s tuple), including an `if`/`switch` value tail;
 - an **`if` or `switch` value structure** whose local blocks end in tuple
   expressions or in such calls;
-- a supported float/boolean tuple from **`request.security`**, including a
-  direct `ta.macd(...)` request expression with constant lengths (see
-  `runtime.md`).
+- a tuple from **`request.security`**, of floats, ints and bools on the chart's own
+  symbol and of floats for another one, including a direct `ta.macd(...)` request
+  expression (see `runtime.md`).
 
 Rules:
 
@@ -1926,7 +1930,8 @@ builtin-series reads (no new opcode), all **per-run constants** except the
 - `timeframe.period`/`.main_period` (`string`), `.multiplier` (`int`), and the
   unit predicates `.isdaily`/`.isweekly`/`.ismonthly`/`.isdwm`/`.isintraday`/
   `.isminutes`/`.isseconds`/`.isticks` (`bool`) all derive from the chart
-  timeframe (`MarketData.timeframe`, default `"1D"`). The functions
+  timeframe (`MarketData.timeframe`, default `"1D"`). Inside `request.security`
+  all but `.main_period` derive from the requested timeframe. The functions
   `timeframe.in_seconds(tf)` (`int`; e.g. `"1W"` → 604800, and a month
   2,628,003 seconds, so `"3M"` → 7884009) and
   `timeframe.from_seconds(seconds)` (`string`) are pure builtins.
@@ -1943,7 +1948,8 @@ builtin-series reads (no new opcode), all **per-run constants** except the
   `SymInfo` table (see `docs/browser.md`).
 - `session.isfirstbar`/`.isfirstbar_regular`/`.islastbar`/`.islastbar_regular`/
   `.ismarket`/`.ispremarket`/`.ispostmarket` (`series bool`) model one
-  continuous regular session, plus `time_tradingday` (`int`). The
+  continuous regular session, plus `time_tradingday` (`int`). The first four and
+  `time_tradingday` are `E0244` in a `request.security` expression. The
   `session.regular`/`session.extended` `const string` tokens complete the
   namespace. `timeframe.change(tf)` (`series bool`) is `true` on the first
   chart bar of each `tf` bucket: exactly when `time(tf)` opens a new one, so
@@ -2212,16 +2218,19 @@ Shared rules:
   with checked integer arithmetic. A selection that overflows, divides by
   zero or puts the length out of range rejects the run, or stops it at the
   call where the length is checked there. The same holds
-  inside `request.security()` on the chart's own symbol. A few places still
+  inside `request.security()` on the chart's own symbol. There, an expression
+  that runs as a
+  [program](runtime.md#requested-expressions-that-run-as-programs) reads every
+  length as the chart does. A few places still
   keep the length that the inputs' defaults give, and each one warns
   `W0010`: a request for another symbol (its host series is chosen by a
   fixed key before the run); a calculation of more than 32 operations or
   with a constant above 2^53 - 1; a calculated `ta.ema` length that
   reads a `series` name, such as a `series int` helper parameter; and a
-  negated input as a requested `ta.atr` length (`ta.atr(-n)`). A function
-  with a fixed length also keeps the defaults' value, with `W0010`, for a
-  calculation that divides, rounds or casts (`ta.rsi(close, n / 2)`,
-  `ta.wma(close, math.round(math.sqrt(n)))`; see
+  negated input as a requested `ta.atr` length (`ta.atr(-n)`), outside a
+  program. A function with a fixed length also keeps the defaults' value, with
+  `W0010`, for a calculation that divides, rounds or casts
+  (`ta.rsi(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`; see
   [Calculated fixed arguments](#calculated-fixed-arguments)), while a
   run-time-length function such as `ta.sma` reads it on each bar. Pass the
   input directly to keep such a length adjustable. `ta.change` retains its
@@ -2264,20 +2273,24 @@ Shared rules:
   `len = input.int(20, minval=1)`, a selection above 100000 rejects a run of
   `len <= 100 ? ta.sma(close, len) : close` although no bar makes the call.
 
-  A request reads a chart call at the length the defaults give. When the
-  defaults give an illegal one, `request.security(symbol, "1D", s)` with
-  `s = ta.sma(close, len)` is `E0244`, and a call written inside the request,
-  `request.security(symbol, "1D", ta.sma(close, len))`, is `E0219`.
+  A request for the chart's own symbol follows the same rule: written inside the
+  request, read through a name or in a helper, the length is checked when the
+  requested call runs. A request for another symbol needs the length before the
+  run. When the defaults give an illegal one there,
+  `request.security("MARKET:ACME", "1D", s)` with `s = ta.sma(close, len)` is
+  `E0244`, and a call written inside the request,
+  `request.security("MARKET:ACME", "1D", ta.sma(close, len))`, is `E0219`.
 - **Lengths with `math.max`, `math.min` and `nz`.** An int length written
   with these calls (`math.max(n, 2)`, `math.min(n, 50)`, `nz(n)`), in the call
   itself or through a name or a helper parameter, follows the selected inputs
   as well. An int input always has a value, so `nz(n)` is `n`.
 
   Most functions, such as `ta.rsi` and `ta.atr`, carry the calculation like any
-  other, and so does a request for the chart's own symbol. `ta.highest`,
-  `ta.lowest`, `ta.median`, `ta.mode`, `ta.range` and `ta.ema` read the length
-  each time the call runs. `ta.sma`, `ta.vwma` and `ta.wma` carry the
-  calculation, but read the length when the call runs if one of these is true:
+  other, and so does a request for the chart's own symbol that does not run as a
+  program. `ta.highest`, `ta.lowest`, `ta.median`, `ta.mode`, `ta.range` and
+  `ta.ema` read the length each time the call runs. `ta.sma`, `ta.vwma` and
+  `ta.wma` carry the calculation, but read the length when the call runs if one
+  of these is true:
 
   - the calculation cannot be carried;
   - the inputs' defaults put the length out of range;
@@ -3074,7 +3087,7 @@ assignment.
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
 | E0242 | error | A request in a local scope or unresolved if/switch control when `indicator`, `strategy` or `library` sets `dynamic_requests=false`, or a `request.security(...)` restriction: a non-constant symbol/timeframe, an out-of-range timeframe, a bad `barmerge.*` flag, or `gaps`/`lookahead` requested `_on` together with an external (host-backed) symbol — see the [`request.security` runtime contract](runtime.md#requestsecurity-and-secondary-contexts) |
 | E0243 | error | Library/import/export error: an unresolved `import` (path absent from the provided source map), an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, or a library source that fails to parse/oversized |
-| E0244 | error | A `request.security(...)` compound sub-expression uses a construct the secondary higher-timeframe context cannot evaluate. The supported tree includes constants, resampled OHLCV/derived sources, direct input-selected sources, fixed history reads (including history of supported compounds), unary negation, arithmetic/comparison, and `ta.sma`/`ta.ema`/`ta.hma`/`ta.vwma`/`ta.change` with supported literal or direct input-selected lengths on the same feed, including unchanged numeric expression aliases. `[m, s, h] = request.security(sym, tf, ta.macd(...))` with constant lengths is rewritten into `ta.ema` trees; `ta.macd` with an input length, other tuple-returning `ta.*` calls, and `ta.macd` reached through a helper or a chart-level component stay `E0244` (a helper that returns the tuple is `E0225`); see the [`request.security` runtime contract](runtime.md#requestsecurity-and-secondary-contexts). |
+| E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. On the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a read of when a requested bar closes, which PineWASM does not settle (`time_close`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, another request, `ta.pivot_point_levels`, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, and it cannot depend on what a loop around the call changes either. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on ([Requests in loops](runtime.md#requests-in-loops)). See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
 | E0245 | error | Order-flow footprint accessor error (`footprint.*` / `volume_row.*`): wrong arity, a receiver that is not the expected footprint/volume-row object, or named arguments where the interface is positional |
 | E0246 | error | Restriction on a chart-feed-only `request.*` interface. `request.footprint` is positional; `request.security_lower_tf` accepts its seven canonical positional/named parameters but requires the chart's own symbol, a constant timeframe, and a plain price-source expression. |
 | E0247 | error | `ta.pivot_point_levels` pivot-system argument error: the type argument is not a constant string literal, or names an unsupported pivot system |
@@ -3095,7 +3108,7 @@ assignment.
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |
 | W0008 | warning | A stateful call is guarded by the lazily evaluated right-hand side of `and` or `or`, so some bars can skip it and its history can drift. Evaluate the call once before the boolean expression and reference its result. |
 | W0009 | warning | A stateful call appears in a ternary branch. Only the selected arm runs, so the call's history can advance unevenly; evaluate it before the conditional and select its saved result. |
-| W0010 | warning | A compile-time argument of a stateful call, such as a window length or a fixed float parameter like the `ta.alma` offset, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, `math.max`, `math.min`, `nz`, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for `nz` of a calculation with a sign, `+`, `-`, `*` or `%` (`ta.rsi(close, nz(n + 1))`), for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length inside any request (`ta.atr(-n)`). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`) and fixed float parameters (`ta.alma(close, 9, o / 2, 6)` with `o = input.float(1.7)`). A function that can read a length with `math.max`, `math.min` or `nz` when the call runs, such as `ta.sma`, does that instead, outside requests. Reported once for each argument and value, and for a request only when the script has no error. |
+| W0010 | warning | A compile-time argument of a stateful call, such as a window length or a fixed float parameter like the `ta.alma` offset, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, `math.max`, `math.min`, `nz`, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for `nz` of a calculation with a sign, `+`, `-`, `*` or `%` (`ta.rsi(close, nz(n + 1))`), for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length (`ta.atr(-n)`) inside a request that does not run as a [program](runtime.md#requested-expressions-that-run-as-programs). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`) and fixed float parameters (`ta.alma(close, 9, o / 2, 6)` with `o = input.float(1.7)`). A function that can read a length with `math.max`, `math.min` or `nz` when the call runs, such as `ta.sma`, does that instead, on the chart and in a request that runs as a program. Reported once for each argument and value, and for a request only when the script has no error. |
 | W0011 | warning | The `active` condition of an input has no description for the host, so the input always stays enabled, also where the condition is false. Examples are a value taken from a destructured tuple, from a variable that an `if` changes, and from a built-in call that hosts do not evaluate (`math.round(x, 1)`) |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
@@ -3166,7 +3179,8 @@ The current high-level boundaries are:
   are implemented. Headless rendering metadata and overload differences
   remain per-row qualifications in the matrix and [`runtime.md`](runtime.md).
 - **Requests and chart context.** `request.security` supports same-feed
-  resampling and the documented compound/history tree; external requests,
+  resampling and takes any expression for a float, an int or a bool on the chart's
+  own symbol, but for the ones that `E0244` names; external requests,
   `request.security_lower_tf`, and `request.seed` are host-data interfaces with
   explicit `na`/empty defaults. Time/session functions, calendar values,
   `syminfo.*`, and `timeframe.*` are substantially implemented, with exact
@@ -3265,14 +3279,14 @@ status.
     `math.sum`, without recompiling. Fixed-length-only forms reject general
     integer expressions and series lengths with `E0219`; documented dynamic
     forms such as `ta.sma` and `ta.wma` accept runtime integer lengths with their stated
-    native/hosted limits. Direct input-backed lengths inside same-feed
-    `request.security` compounds work for `ta.sma`, `ta.ema`, `ta.hma`, `ta.vwma`, and `ta.change`;
-    external-symbol input-backed compounds remain `E0244`. Literal and supported
+    native/hosted limits. Input-backed lengths inside `request.security` on the
+    chart's own symbol work for every `ta.*` function; for another symbol they
+    are `E0244` or keep the default (`W0010`). Literal and supported
     input-selected request timeframes, plus unchanged numeric source expressions,
     retain their provenance through nested helper parameters; persistent selector
     arguments are not frozen. Fixed history on unchanged numeric aliases and
     helper parameters applies to the reconstructed requested-context expression,
-    including input-selected sources. Integer-input history offsets bind to each run's selection in direct reads and forwarded helper parameters; arithmetic and numeric casts over input offsets bind per run, while chart-varying offsets remain unsupported. See
+    including input-selected sources. Integer-input history offsets bind to each run's selection in direct reads and forwarded helper parameters; arithmetic and numeric casts over input offsets bind per run. An offset that varies with the bars, such as `close[bar_index % 3]`, runs as a [program](runtime.md#requested-expressions-that-run-as-programs) on the chart's own symbol and stays `E0244` for another one. See
     [`security_input_history_binds_selected_offset_in_direct_and_nested_helpers`](../crates/pinewasm_vm/src/tests.rs),
     [`input_history_round_trips_and_rejects_malformed_bindings`](../crates/pinewasm_csil/src/tests.rs),
     [`security_helper_history_uses_requested_price_and_sma_history`](../crates/pinewasm_vm/src/tests.rs),
@@ -3316,7 +3330,9 @@ status.
     `while` body would advance it several times per bar, so PineWASM rejects
     it outright rather than producing an ill-defined result. The same applies
     to a stateful call among the statements that a `while` condition must run
-    for every check. Pinned by
+    for every check. It does not apply to the expression of a `request.security`
+    call, which runs once for each requested bar
+    ([Requests in loops](runtime.md#requests-in-loops)). Pinned by
     [`stateful_ta_in_a_loop_body_is_e0222`](../crates/pinewasm_semantics/src/tests.rs),
     [`compound_history_in_a_loop_body_is_e0222`](../crates/pinewasm_semantics/src/tests.rs)
     and

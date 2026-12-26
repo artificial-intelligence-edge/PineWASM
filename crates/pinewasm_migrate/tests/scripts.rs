@@ -176,10 +176,9 @@ scripts! {
     regression_channel: Compile::Yes,
     rsi_divergence: Compile::Yes,
     seasonality_table: Compile::Yes,
-    // The weekly request's expression becomes a user function (its `and`
-    // operand is hoisted into the requested context), which PineWASM's
-    // secondary request context cannot evaluate yet.
-    sector_rotation: Compile::No("a request expression calls a user function", "E0244"),
+    // The weekly request is for another symbol, whose expression the host
+    // evaluates: it cannot keep the bool result of the hoisted `and`.
+    sector_rotation: Compile::No("a request for another symbol keeps no bool result", "E0244"),
     squeeze_bands: Compile::Yes,
     toolkit_library: Compile::Yes,
     trend_dashboard: Compile::Yes,

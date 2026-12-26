@@ -51,7 +51,7 @@
 
 use pinewasm_csil::flow::{effect, Flow, Producers};
 use pinewasm_csil::fraction::{classify, Use};
-use pinewasm_csil::{CsilInstr, CsilProgram};
+use pinewasm_csil::{CsilInstr, CsilProgram, Lane};
 use pinewasm_hir::PureFunc;
 use std::collections::BTreeSet;
 
@@ -97,6 +97,11 @@ fn fused(code: &[CsilInstr], pc: usize) -> bool {
         || crate::analysis::quotient_rounding(code, pc).is_some()
 }
 
+/// Whether `instr` reads a requested int that may hold a fraction.
+fn requested(instr: &CsilInstr) -> bool {
+    matches!(instr, CsilInstr::ReadRequestProgram { fraction: true, .. })
+}
+
 fn slot_of(instr: &CsilInstr) -> Option<usize> {
     match instr {
         CsilInstr::ReadUserSlot { slot, .. } | CsilInstr::ReadUserSlotDynamic { slot } => {
@@ -117,11 +122,9 @@ pub(crate) fn carry(program: &CsilProgram, budget_free: &BTreeSet<usize>) -> Opt
     if code.is_empty() || code.len() != program.main().source_map.len() {
         return None;
     }
-    if !code
-        .iter()
-        .enumerate()
-        .any(|(pc, instr)| matches!(instr, CsilInstr::PineIntDiv) && !fused(code, pc))
-    {
+    if !code.iter().enumerate().any(|(pc, instr)| {
+        (matches!(instr, CsilInstr::PineIntDiv) && !fused(code, pc)) || requested(instr)
+    }) {
         return None;
     }
     let flow = Flow::build(program)?;
@@ -168,6 +171,10 @@ pub(crate) fn carry(program: &CsilProgram, budget_free: &BTreeSet<usize>) -> Opt
                 // A consumer that reads the whole part: lowering gave it an
                 // `int(...)`, so a carried value reaching it is unexpected.
                 Use::Other | Use::Stored => {
+                    if requested(instr) && !carried[pc] {
+                        carried[pc] = true;
+                        changed = true;
+                    }
                     if touched(operands, &carried, &widened) {
                         return None;
                     }
@@ -356,6 +363,20 @@ pub(crate) fn carry(program: &CsilProgram, budget_free: &BTreeSet<usize>) -> Opt
     }
 
     let mut rewritten = program.clone();
+    // A requested quotient is now read as the float that its program plots.
+    for instr in &mut new_code {
+        if let CsilInstr::ReadRequestProgram {
+            program,
+            output,
+            fraction: fraction @ true,
+            ..
+        } = instr
+        {
+            let request = rewritten.request_programs.get_mut(*program as usize)?;
+            *request.outputs.get_mut(*output as usize)? = Lane::F64;
+            *fraction = false;
+        }
+    }
     let main = rewritten.functions.first_mut()?;
     main.code = new_code;
     main.source_map = new_map;

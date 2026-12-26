@@ -8,7 +8,10 @@
 //! the discipline is ever violated (which would indicate a compiler bug,
 //! not a user error).
 
-use crate::{CsilFunction, CsilHeader, CsilInstr, CsilPlot, CsilProgram, F64Bits, ProgramMetadata};
+use crate::{
+    CsilFunction, CsilHeader, CsilInstr, CsilPlot, CsilProgram, F64Bits, ProgramMetadata,
+    RequestProgram,
+};
 use pinewasm_hir::PlotColorRole;
 use pinewasm_hir::{BinOp, UnOp};
 use pinewasm_mir::{MirBlock, MirBody, MirInstr, Terminator, Value, ValueId};
@@ -341,6 +344,16 @@ fn lower_mir_with_outcome(
         unreachable!("fixup points at non-jump instruction {other:?}")
     }
 
+    let mut request_programs = Vec::with_capacity(mir.metadata.request_programs.len());
+    for request in &mir.metadata.request_programs {
+        request_programs.push(RequestProgram {
+            program: lower_mir(&request.program)?,
+            inputs: request.inputs.clone(),
+            outputs: request.outputs.clone(),
+        });
+    }
+    crate::fraction::mark_requested_fractions(&mut ctx.code, &request_programs);
+
     // An int that may hold a fraction (Pine Script® `int / int`) reaches an
     // integer-only consumer as its whole part; see `fraction.rs`. This runs
     // before the budget reference is taken, so the reference and the
@@ -368,6 +381,8 @@ fn lower_mir_with_outcome(
     );
 
     let mut program = assemble_program(mir, ctx);
+    program.request_programs = request_programs;
+    program.header.runtime_abi_version = required_runtime_abi(&program);
     if program.main().code != reference.code && crate::budget_reference_within_limit(&reference) {
         let mut reference = reference;
         reference.version =
@@ -772,6 +787,7 @@ fn assemble_program(mir: &MirBody, ctx: LowerCtx) -> CsilProgram {
         ta_input_formulas: mir.metadata.ta_input_formulas.clone(),
         inputs: mir.metadata.inputs.clone(),
         object_types: mir.metadata.object_types.clone(),
+        request_programs: Vec::new(),
         plots: crate::plot_table::plot_table(&CsilPlots, &mir.metadata.plots),
         visuals: mir
             .metadata
@@ -823,7 +839,8 @@ fn finish_ta_input_tables(program: &mut CsilProgram) {
     program.header.runtime_abi_version = required_runtime_abi(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 4 for call-validated lengths, 3 for a calculated TA
+/// The lowest runtime ABI an assembled program needs: 5 for a request program,
+/// 4 for call-validated lengths, 3 for a calculated TA
 /// parameter (a formula row or a secondary-context `TaFormula`), 2 for an
 /// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
 /// includes everything the lower ones allow.
@@ -834,6 +851,9 @@ pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
             .iter()
             .flat_map(|function| function.code.iter())
     };
+    if !program.request_programs.is_empty() {
+        return crate::REQUEST_PROGRAM_ABI_VERSION;
+    }
     let inline = crate::ta_inputs::secondary_formulas(program);
     if let Some(abi) = crate::ta_inputs::extended_ta_abi(program, &inline) {
         abi
@@ -1598,6 +1618,7 @@ impl LowerCtx {
             | MirInstr::ReadInput { dst, .. }
             | MirInstr::ReadSecurity { dst, .. }
             | MirInstr::ReadSecurityExpr { dst, .. }
+            | MirInstr::ReadRequestProgram { dst, .. }
             | MirInstr::ReadRequest { dst, .. }
             | MirInstr::BuildFootprint { dst, .. }
             | MirInstr::ReadSecurityLowerTf { dst, .. }
@@ -1861,6 +1882,33 @@ impl LowerCtx {
                 self.emit(
                     CsilInstr::ReadSecurityExpr {
                         expr: expr.clone(),
+                        htf_seconds: *htf_seconds,
+                        timeframe_expr: timeframe_expr.clone(),
+                        calendar_months: *calendar_months,
+                        gaps_on: *gaps_on,
+                        lookahead_on: *lookahead_on,
+                    },
+                    span,
+                );
+                self.push_value(*dst);
+            }
+            MirInstr::ReadRequestProgram {
+                dst,
+                program,
+                output,
+                htf_seconds,
+                timeframe_expr,
+                calendar_months,
+                gaps_on,
+                lookahead_on,
+                ..
+            } => {
+                self.emit(
+                    CsilInstr::ReadRequestProgram {
+                        program: *program,
+                        output: *output,
+                        // Set once the programs are lowered.
+                        fraction: false,
                         htf_seconds: *htf_seconds,
                         timeframe_expr: timeframe_expr.clone(),
                         calendar_months: *calendar_months,

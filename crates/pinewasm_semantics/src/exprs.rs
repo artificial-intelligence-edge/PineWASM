@@ -28,6 +28,12 @@ impl<'r> Analyzer<'r> {
         // An argument followed by one that hoists statements is captured
         // here, before the rendering metadata frame closes over it.
         let value = self.arg_order_leave(expr.span(), order, value);
+        if matches!(
+            expr,
+            ast::Expr::Call { .. } | ast::Expr::MethodCall { .. } | ast::Expr::Ternary { .. }
+        ) {
+            self.note_changes(&value);
+        }
         self.observe_temporal_pending(
             &self.pending_stmts[pending_start.min(self.pending_stmts.len())..],
         );
@@ -684,6 +690,14 @@ impl<'r> Analyzer<'r> {
     /// inlines the body comes after it; the name then falls through to a
     /// built-in or is unknown (`E0201`).
     pub(crate) fn lookup_variable(&self, name: &str) -> Option<SymbolId> {
+        let found = self.find_variable(name)?;
+        self.names.note(found);
+        Some(found)
+    }
+
+    /// [`Self::lookup_variable`], for a name that no value is being worked out
+    /// from.
+    pub(crate) fn find_variable(&self, name: &str) -> Option<SymbolId> {
         let boundary = self.function_scope_bases.last().copied();
         let base = boundary.map_or(0, |boundary| boundary.base);
         debug_assert!(
@@ -1415,7 +1429,7 @@ impl<'r> Analyzer<'r> {
                 // real control flow to short-circuit them (Pine evaluates the
                 // rhs lazily). The pure-rhs case stays a plain `Binary`, which
                 // the CSIL `JUMP_IF_EXACT_*` guard short-circuits at lowering time.
-                if logical && !rhs_lazy_stmts.is_empty() {
+                if logical && self.has_chart_code(&rhs_lazy_stmts) {
                     return self.short_circuit_logical(
                         hir_op,
                         lhs_hir,
@@ -1424,6 +1438,7 @@ impl<'r> Analyzer<'r> {
                         span,
                     );
                 }
+                self.pending_stmts.extend(rhs_lazy_stmts);
                 if mixed {
                     lhs_hir = Self::coerce_int_to_float(lhs_hir);
                     rhs_hir = Self::coerce_int_to_float(rhs_hir);
@@ -1803,7 +1818,7 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         };
 
-        if !then_stmts.is_empty() || !else_stmts.is_empty() {
+        if self.has_chart_code(&then_stmts) || self.has_chart_code(&else_stmts) {
             return self.finish_if_expr(
                 cond_hir,
                 then_stmts,
@@ -1813,6 +1828,8 @@ impl<'r> Analyzer<'r> {
                 span,
             );
         }
+        self.pending_stmts.extend(then_stmts);
+        self.pending_stmts.extend(else_stmts);
 
         let qualifier = cond_hir
             .qualifier
@@ -1840,6 +1857,7 @@ impl<'r> Analyzer<'r> {
         series_condition: bool,
     ) -> (HirExpr, Vec<HirStmt>) {
         let saved = std::mem::take(&mut self.pending_stmts);
+        let earlier = self.earlier_changes.len();
         self.ternary_operand_depth += 1;
         let value = self.analyze_expr_in_conditional_context(
             expr,
@@ -1848,6 +1866,8 @@ impl<'r> Analyzer<'r> {
             series_condition,
         );
         self.ternary_operand_depth -= 1;
+        // The other arm does not run after this one.
+        self.earlier_changes.truncate(earlier);
         let statements = std::mem::replace(&mut self.pending_stmts, saved);
         (value, statements)
     }
@@ -1892,7 +1912,11 @@ impl<'r> Analyzer<'r> {
             for stmt in leading {
                 self.analyze_stmt_into(stmt, &mut block);
             }
+            // What the bounds and the step hoist runs after the statements above the loop.
+            let saved = std::mem::take(&mut self.pending_stmts);
             let loop_result = self.analyze_for_inner(for_stmt, true);
+            block.append(&mut self.pending_stmts);
+            self.pending_stmts = saved;
             self.scopes.pop();
             if let Some((loop_stmt, Some(value))) = loop_result {
                 let HirExprKind::ReadVar { symbol, .. } = &value.kind else {
@@ -3059,7 +3083,9 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         self.arrow_history_spans.insert(span);
+        let (held, noted) = (self.held_requests.len(), self.earlier_changes.len());
         let offset_hir = self.analyze_expr(offset);
+        let in_offset = held..self.held_requests.len();
         if offset_hir.ty.is_error() {
             // The offset itself failed to analyze; a diagnostic was already
             // emitted. Do not also cascade `E0210`.
@@ -3086,7 +3112,12 @@ impl<'r> Analyzer<'r> {
         // identifier may reuse the variable/builtin slot. A computed target
         // must capture its value here even if lowering folds it to a ReadVar
         // (e.g. unary `+`), before a later write can change that variable.
+        // It is evaluated before the offset, which was analyzed first.
+        let offset_changes = self.earlier_changes.split_off(noted);
+        let start = self.pending_stmts.len();
         let base = self.analyze_expr(target_expr);
+        self.run_before(in_offset, start, &base);
+        self.earlier_changes.extend(offset_changes);
         if base.ty.is_error() {
             return self.error_expr(span);
         }

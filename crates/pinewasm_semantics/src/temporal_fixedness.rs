@@ -38,6 +38,15 @@ struct FixedUse {
 }
 
 impl TemporalFixedness {
+    /// How many fixed uses are noted, to go back to.
+    pub(super) fn fixed_uses(&self) -> usize {
+        self.uses.len()
+    }
+
+    pub(super) fn forget_fixed_uses(&mut self, before: usize) {
+        self.uses.truncate(before);
+    }
+
     fn dependencies(&self, expr: &HirExpr) -> Roots {
         if self.roots.is_empty() {
             return Roots::new();
@@ -769,6 +778,7 @@ impl Analyzer<'_> {
                     expr.kind,
                     HirExprKind::ReadSecurity { .. }
                         | HirExprKind::ReadSecurityExpr { .. }
+                        | HirExprKind::ReadRequestProgram { .. }
                         | HirExprKind::ReadRequest { .. }
                         | HirExprKind::ReadSecurityLowerTf { .. }
                         | HirExprKind::BuildFootprint { .. }
@@ -1407,6 +1417,7 @@ pub(super) fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
         | HirExprKind::ReadInput { .. }
         | HirExprKind::ReadSecurity { .. }
         | HirExprKind::ReadSecurityExpr { .. }
+        | HirExprKind::ReadRequestProgram { .. }
         | HirExprKind::ReadRequest { .. }
         | HirExprKind::BuildFootprint { .. }
         | HirExprKind::ReadSecurityLowerTf { .. }
@@ -1538,6 +1549,7 @@ pub(super) fn expr_children_mut(expr: &mut HirExpr, visitor: &mut dyn FnMut(&mut
         | HirExprKind::ReadInput { .. }
         | HirExprKind::ReadSecurity { .. }
         | HirExprKind::ReadSecurityExpr { .. }
+        | HirExprKind::ReadRequestProgram { .. }
         | HirExprKind::ReadRequest { .. }
         | HirExprKind::BuildFootprint { .. }
         | HirExprKind::ReadSecurityLowerTf { .. }

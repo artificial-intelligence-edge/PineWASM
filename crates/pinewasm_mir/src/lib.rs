@@ -54,8 +54,8 @@ pub use value::{HandleId, Value};
 use pinewasm_hir::{
     default_max_bars_back, BinOp, BuiltinSeries, CellAttr, CollectionFunc, DrawKind, DrawingCaps,
     FillInfo, FillSlot, HtfExpr, InputDecl, LogLevel, ObjectTypeDecl, OrderKind, PivotSystem,
-    PlotColorRole, PlotInfo, PlotSlot, PureFunc, RequestFunc, SeriesSlot, StrategyInfo, TaFunc,
-    TaStateDecl, UnOp, VisualInfo, VisualSlot,
+    PlotColorRole, PlotInfo, PlotSlot, PureFunc, RequestFunc, RequestProgram, SeriesSlot,
+    StrategyInfo, TaFunc, TaStateDecl, UnOp, VisualInfo, VisualSlot,
 };
 use pinewasm_span::Span;
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,21 @@ pub enum MirInstr {
     ReadSecurityExpr {
         dst: ValueId,
         expr: HtfExpr,
+        htf_seconds: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeframe_expr: Option<String>,
+        calendar_months: Option<u32>,
+        gaps_on: bool,
+        lookahead_on: bool,
+        span: Span,
+    },
+    /// `request.security(sym, tf, expr)` over an `expr` that is a program of its
+    /// own ([`MirMetadata::request_programs`]): its output number `output`.
+    /// Lowers 1:1 to `pinewasm_csil::CsilInstr::ReadRequestProgram`.
+    ReadRequestProgram {
+        dst: ValueId,
+        program: u32,
+        output: u32,
         htf_seconds: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeframe_expr: Option<String>,
@@ -519,6 +534,7 @@ impl MirInstr {
             | MirInstr::ReadInput { span, .. }
             | MirInstr::ReadSecurity { span, .. }
             | MirInstr::ReadSecurityExpr { span, .. }
+            | MirInstr::ReadRequestProgram { span, .. }
             | MirInstr::ReadRequest { span, .. }
             | MirInstr::BuildFootprint { span, .. }
             | MirInstr::ReadSecurityLowerTf { span, .. }
@@ -672,6 +688,10 @@ pub struct MirMetadata {
     /// `CopyObject`'s `type_id` operand). The VM reads the field count to size a
     /// fresh heap object.
     pub object_types: Vec<ObjectTypeDecl>,
+    /// Requested expressions that run as programs of their own, indexed by
+    /// `ReadRequestProgram`'s `program` operand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_programs: Vec<RequestProgram<MirBody>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -853,6 +873,23 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                     let _ = writeln!(
                         out,
                         "  v{} = read_security_expr [{htf_seconds}s] gaps={} lookahead={}",
+                        dst.0,
+                        if *gaps_on { "on" } else { "off" },
+                        if *lookahead_on { "on" } else { "off" },
+                    );
+                }
+                MirInstr::ReadRequestProgram {
+                    dst,
+                    program,
+                    output,
+                    htf_seconds,
+                    gaps_on,
+                    lookahead_on,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  v{} = read_request_program {program}.{output} [{htf_seconds}s] gaps={} lookahead={}",
                         dst.0,
                         if *gaps_on { "on" } else { "off" },
                         if *lookahead_on { "on" } else { "off" },

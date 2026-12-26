@@ -1,7 +1,7 @@
 //! Production structural instruction issues, in guard/check order.
 //! `instruction_issues` is formatting-free; diagnostic rendering is separate
 //! and must not be included in a future extraction's kernel roots.
-use super::{structure_kernel, MAX_WINDOW_LENGTH};
+use super::{request_output_in_range, structure_kernel, MAX_WINDOW_LENGTH};
 use crate::{CsilInstr, CsilProgram, PureFunc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +73,10 @@ pub(crate) enum StructureIssue {
         plot1: u32,
         plot2: u32,
     },
+    RequestOutput {
+        program: u32,
+        output: u32,
+    },
     ObjectType {
         type_id: u32,
     },
@@ -111,6 +115,7 @@ impl StructureIssue {
             Self::PivotArity { argc } => format!("CALL_PIVOT_POINT_LEVELS argc {argc}, expected 3"),
             Self::TaState { state } => format!("ta state {state} out of range"),
             Self::Input { input } => format!("input {input} out of range"),
+            Self::RequestOutput { program, output } => format!("request program output {program}.{output} out of range"),
             Self::PlotSlot { plot_slot } => format!("plot slot {plot_slot} out of range"),
             Self::PlotColors { plot_slot, declared, color_count } => format!(
                         "plot slot {plot_slot} declares {declared} color channel(s), instruction has {color_count}"
@@ -320,6 +325,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
             ) && program.header.runtime_abi_version != crate::INDEXED_SCAN_ABI_VERSION
                 && program.header.runtime_abi_version != crate::TA_INPUT_FORMULA_ABI_VERSION
                 && program.header.runtime_abi_version != crate::TA_LENGTH_CALL_ABI_VERSION
+                && program.header.runtime_abi_version != crate::REQUEST_PROGRAM_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
@@ -341,6 +347,16 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
         }
         CsilInstr::ReadInput { input } if *input as usize >= program.inputs.len() => {
             issues.push(StructureIssue::Input { input: *input });
+        }
+        CsilInstr::ReadRequestProgram {
+            program: index,
+            output,
+            ..
+        } if !request_output_in_range(program, *index, *output) => {
+            issues.push(StructureIssue::RequestOutput {
+                program: *index,
+                output: *output,
+            });
         }
         CsilInstr::PlotF64 { plot_slot }
             if !structure_kernel::index_in_range(*plot_slot, program.plots.len()) =>
@@ -688,6 +704,9 @@ mod tests {
             StructureIssue::PivotArity { argc } => format!("CALL_PIVOT_POINT_LEVELS argc {argc}, expected 3"),
             StructureIssue::TaState { state } => format!("ta state {state} out of range"),
             StructureIssue::Input { input } => format!("input {input} out of range"),
+            StructureIssue::RequestOutput { program, output } => {
+                format!("request program output {program}.{output} out of range")
+            }
             StructureIssue::PlotSlot { plot_slot } => format!("plot slot {plot_slot} out of range"),
             StructureIssue::PlotColors { plot_slot, declared, color_count } => format!(
                         "plot slot {plot_slot} declares {declared} color channel(s), instruction has {color_count}"

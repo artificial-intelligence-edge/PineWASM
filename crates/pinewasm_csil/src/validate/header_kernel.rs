@@ -46,7 +46,8 @@ pub(crate) fn check_header(facts: HeaderFacts<'_>, expected_magic: &[u8]) -> Hea
             && facts.runtime_abi_version != TA_INPUT_ABI_VERSION
             && facts.runtime_abi_version != crate::INDEXED_SCAN_ABI_VERSION
             && facts.runtime_abi_version != crate::TA_INPUT_FORMULA_ABI_VERSION
-            && facts.runtime_abi_version != crate::TA_LENGTH_CALL_ABI_VERSION,
+            && facts.runtime_abi_version != crate::TA_LENGTH_CALL_ABI_VERSION
+            && facts.runtime_abi_version != crate::REQUEST_PROGRAM_ABI_VERSION,
     }
 }
 

@@ -110,8 +110,14 @@ fn find(calls: &[(u32, TaInputBinding)], id: u32) -> Option<&TaInputBinding> {
     Some(&calls[index].1)
 }
 
-/// What an illegal parameter reports, before the run or at its call.
+/// What an illegal parameter reports, before the run or at its call. It names the
+/// inputs by the numbers that their declarations have, which in a request program are
+/// those of the script.
 pub(crate) fn invalid_length_message(program: &CsilProgram, binding: &TaInputBinding) -> String {
+    let declared = |input: u32| {
+        let declaration = program.inputs.get(input as usize);
+        declaration.map_or(input, |declaration| declaration.id)
+    };
     let formula_inputs = program
         .ta_input_formula(binding.target)
         .map(pinewasm_hir::ta_formula_inputs);
@@ -120,17 +126,17 @@ pub(crate) fn invalid_length_message(program: &CsilProgram, binding: &TaInputBin
             "calculated length from inputs {{{}}} is outside the legal TA parameter range {min}..={max} or overflows",
             inputs
                 .iter()
-                .map(u32::to_string)
+                .map(|&input| declared(input).to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
         (Some((min, max)), None) => format!(
             "input {} is outside the legal TA parameter range {min}..={max}",
-            binding.input
+            declared(binding.input)
         ),
         (None, _) => format!(
             "input {} violates the TA float parameter rule",
-            binding.input
+            declared(binding.input)
         ),
     }
 }

@@ -2873,6 +2873,37 @@ fn a_runtime_error_outside_the_signal_is_never_erased() {
             "slice={signal_slice}: got {error:?}"
         );
     }
+    // A request that only a display plot reads can hold the call as well. Without it
+    // the request is display code like any other.
+    for (stops, erased) in [("runtime.error(\"stop here\")", false), ("r := open", true)] {
+        let source = format!("indicator(\"ERROR\")\nf() =>\n    float r = close\n    if bar_index == 2\n        {stops}\n    r\nplot(request.security(syminfo.tickerid, \"1W\", f()), \"Price\")\nplot(close > open ? 1 : -1, \"Signal\")\n");
+        let module = compile_standalone_wasm_sliced(&source, 1, true);
+        assert_eq!(module.is_ok(), erased, "{stops}");
+    }
+}
+
+/// What a request program gives is a float, an int or a bool, never a reference. So an
+/// array of such values that only display code reads does not hang together with the
+/// object that the signal reads, and does not refuse the module.
+#[test]
+fn a_display_array_of_requested_values_does_not_refuse_the_module() {
+    let source = |value: &str| {
+        format!("indicator(\"SHOWN\")\ntype Settings\n    float level\nlevels = array.from(1.5, 2.5)\nvar settings = Settings.new(levels.get(0))\nvalue = {value}\nplot(na(value) ? settings.level : value, \"Value\")\nvar shown = array.new_float()\nshown.push(value)\nplot(shown.size(), \"Shown\")\nplot(close > open * settings.level / 1.5 ? 1 : -1, \"Signal\")\n")
+    };
+    let request = |what: &str| format!("request.security(syminfo.tickerid, \"1W\", {what})");
+    let bars = walk(120);
+    let plain = compile_standalone_wasm_sliced(&source("close"), 2, true).expect("a price");
+    let expected = posture_of(&plain, &bars);
+    assert!(expected.len() > 5);
+    for value in [
+        request("math.max(close, open)"),
+        request("bar_index"),
+        format!("{} ? 1.0 : 0.0", request("close > open and high > low")),
+    ] {
+        let module = compile_standalone_wasm_sliced(&source(&value), 2, true)
+            .unwrap_or_else(|error| panic!("{value}: {error}"));
+        assert_same_signals(&posture_of(&module, &bars), &expected, &value);
+    }
 }
 
 #[test]
@@ -4087,6 +4118,21 @@ fn a_request_the_module_cannot_serve_names_the_failed_condition() {
         error
             .to_string()
             .ends_with("host.vm; request.security: it reads another symbol"),
+        "{error}"
+    );
+
+    // An expression that runs as a program of its own needs the interpreter.
+    let error = compile_standalone_wasm_sliced(
+        "indicator(\"PROGRAM\")\nx = request.security(syminfo.tickerid, \"240\", close > open ? high : low)\nplot(close > x ? 1 : -1, \"Signal\")\n",
+        0,
+        true,
+    )
+    .expect_err("a request program");
+    assert!(
+        error.to_string().ends_with(
+            "host.vm; request.security: its expression runs as a program of its own, which the \
+             module does not carry"
+        ),
         "{error}"
     );
 

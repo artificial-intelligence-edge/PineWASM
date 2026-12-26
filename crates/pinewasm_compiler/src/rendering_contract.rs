@@ -685,7 +685,7 @@ pub fn rendering_contract() -> serde_json::Value {
                 ("CompileResult", json(["timings"])),
                 (
                     "CsilProgram",
-                    json(["ta_input_bindings", "ta_input_formulas"]),
+                    json(["request_programs", "ta_input_bindings", "ta_input_formulas"]),
                 ),
                 ("TaInputBinding", json(["validate_on_call"])),
                 (
@@ -722,6 +722,10 @@ pub fn rendering_contract() -> serde_json::Value {
                 (
                     "taLengthCalls",
                     json(pinewasm_csil::TA_LENGTH_CALL_ABI_VERSION),
+                ),
+                (
+                    "requestPrograms",
+                    json(pinewasm_csil::REQUEST_PROGRAM_ABI_VERSION),
                 ),
             ]),
         ),
@@ -1244,6 +1248,7 @@ mod tests {
                 "metadata",
                 "object_types",
                 "plots",
+                "request_programs",
                 "series_slots",
                 "ta_input_bindings",
                 "ta_input_formulas",
@@ -1279,7 +1284,7 @@ mod tests {
             contract["optionalDtoFields"],
             serde_json::json!({
                 "CompileResult": ["timings"],
-                "CsilProgram": ["ta_input_bindings", "ta_input_formulas"],
+                "CsilProgram": ["request_programs", "ta_input_bindings", "ta_input_formulas"],
                 "TaInputBinding": ["validate_on_call"],
                 "VmProfile": ["combinedDispatchCount", "combinedDispatchByPc"]
             })
@@ -1300,7 +1305,8 @@ mod tests {
                 "taInputBindings": pinewasm_csil::TA_INPUT_ABI_VERSION,
                 "distanceScans": pinewasm_csil::INDEXED_SCAN_ABI_VERSION,
                 "taInputFormulas": pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION,
-                "taLengthCalls": pinewasm_csil::TA_LENGTH_CALL_ABI_VERSION
+                "taLengthCalls": pinewasm_csil::TA_LENGTH_CALL_ABI_VERSION,
+                "requestPrograms": pinewasm_csil::REQUEST_PROGRAM_ABI_VERSION
             })
         );
         assert_eq!(
@@ -1345,7 +1351,7 @@ mod tests {
         }
         let program = serialized["program"].as_object().unwrap();
         for field in fields("CsilProgram") {
-            if field == "ta_input_bindings" || field == "ta_input_formulas" {
+            if ["request_programs", "ta_input_bindings", "ta_input_formulas"].contains(&field) {
                 assert!(program.get(field).is_none());
             } else {
                 assert!(program.get(field).is_some(), "missing program.{field}");

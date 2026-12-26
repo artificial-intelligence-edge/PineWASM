@@ -2,8 +2,7 @@
 //! accept.
 
 use pinewasm_compiler::{
-    compile, compile_and_run_with_libraries, compile_with_libraries, CompileOptions, MarketData,
-    RunOptions, Value,
+    compile, compile_and_run_with_libraries, CompileOptions, MarketData, RunOptions, Value,
 };
 
 // Rational-quadratic example follows jdehorty/KernelFunctions/2, published under
@@ -235,28 +234,48 @@ fn forming_daily_prices_cannot_change_the_confirmed_tuple() {
     }
 }
 
+/// Bodies that the bounded expansion does not take run as programs of their own.
+/// On the chart's own timeframe they give what the same call gives there.
 #[test]
-fn unsupported_or_unbounded_helper_bodies_are_rejected() {
+fn bodies_outside_the_bounded_expansion_run_as_programs() {
     for body in [
         "    var float x = 0.0\n    x += close\n    [x,x>0]",
-        "    log.info(\"effect\")\n    [close,close>open]",
         "    x = 0.0\n    for i=0 to 300\n        x += close\n    [x,x>0]",
-        "    x = 0.0\n    for i=0 to int(close)\n        x += close\n    [x,x>0]",
+        "    x = 0.0\n    for i=0 to int(close) % 7\n        x += close\n    [x,x>0]",
         "    x = close\n    for i=0 to 100\n        x := x+x\n    [x,x>0]",
-        "    x = close\n    for i=0 to 3\n        x += x[1]\n    [x,x>0]",
+        "    x = close\n    for i=0 to 3\n        x += nz(x[1])\n    [x,x>0]",
     ] {
-        let source = format!("//@version=6\nindicator(\"Rejected\")\nf()=>\n{body}\n[a,b]=request.security(syminfo.tickerid,\"1D\",f())\nplot(a)\n");
-        let result = compile(&source, CompileOptions::default());
-        assert!(!result.success, "unexpected admission: {source}");
+        let source = format!("//@version=6\nindicator(\"Programs\")\nf()=>\n{body}\n[a,b]=request.security(syminfo.tickerid,timeframe.period,f())\n[c,d]=f()\nplot(a)\nplot(b?1:0)\nplot(c)\nplot(d?1:0)\n");
+        let result = pinewasm_compiler::compile_and_run(
+            &source,
+            &data(),
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
         assert!(
-            result
-                .diagnostics
-                .iter()
-                .any(|d| d.code.as_deref() == Some("E0244")),
-            "{:?}",
+            result.compile.as_ref().unwrap().success,
+            "{source}\n{:?}",
             result.diagnostics
         );
+        assert!(
+            result.runtime_errors.is_empty(),
+            "{source}\n{:?}",
+            result.runtime_errors
+        );
+        assert_eq!(result.plots[0].values, result.plots[2].values, "{source}");
+        assert_eq!(result.plots[1].values, result.plots[3].values, "{source}");
     }
+    let effect = "//@version=6\nindicator(\"Rejected\")\nf()=>\n    log.info(\"effect\")\n    [close,close>open]\n[a,b]=request.security(syminfo.tickerid,\"1D\",f())\nplot(a)\n";
+    let result = compile(effect, CompileOptions::default());
+    assert!(!result.success, "unexpected admission: {effect}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("E0244") && d.message.contains("`log.info`")),
+        "{:?}",
+        result.diagnostics
+    );
 }
 
 #[test]
@@ -308,7 +327,7 @@ plot(requested)
 }
 
 #[test]
-fn unsupported_scalar_helper_reports_scalar_context() {
+fn an_effect_in_a_scalar_helper_is_named() {
     let source = r#"//@version=6
 indicator("Scalar helper effect")
 f() =>
@@ -326,13 +345,17 @@ plot(requested)
         .diagnostics
         .iter()
         .find(|diagnostic| diagnostic.code.as_deref() == Some("E0244"))
-        .expect("scalar helper prefix should report E0244");
-    assert!(diagnostic.message.contains("scalar"));
-    assert!(!diagnostic.message.contains("tuple function"));
+        .expect("an effect should report E0244");
+    assert!(
+        diagnostic.message.ends_with("it uses `log.info`"),
+        "{diagnostic:?}"
+    );
 }
 
+/// A library's `var` global is set up on the requested bars, like the script's
+/// own code before the call.
 #[test]
-fn library_var_global_is_rejected_in_an_htf_helper() {
+fn a_library_var_global_is_rebuilt_on_the_requested_bars() {
     let library = r#"//@version=6
 library("State")
 var float carried = close
@@ -341,27 +364,37 @@ export read() => carried
     let source = r#"//@version=6
 import test/State/1 as lib
 indicator("Library state in HTF")
-requested = request.security(syminfo.tickerid, "1D", lib.read())
-plot(requested)
+plot(request.security(syminfo.tickerid, "1D", lib.read()))
+plot(lib.read())
 "#;
-    let result = compile_with_libraries(
+    let data = data();
+    let result = compile_and_run_with_libraries(
         source,
         &[("test/State/1".to_string(), library.to_string())],
+        &data,
         CompileOptions::default(),
+        &RunOptions::default(),
     );
     assert!(
-        !result.success,
-        "library top-level var was reconstructed as a fresh HTF value"
+        result.compile.as_ref().unwrap().success,
+        "{:?}",
+        result.diagnostics
     );
-    let diagnostic = result
-        .diagnostics
-        .iter()
-        .find(|diagnostic| diagnostic.code.as_deref() == Some("E0244"))
-        .expect("persistent HTF state should report E0244");
     assert!(
-        diagnostic.message.contains("secondary"),
-        "unsupported library state should have an explicit HTF diagnostic: {diagnostic:?}"
+        result.runtime_errors.is_empty(),
+        "{:?}",
+        result.runtime_errors
     );
+    // Six four-hour bars make a day: the first day closes on bar 5.
+    for (bar, value) in result.plots[0].values.iter().enumerate() {
+        let expected = if bar < 5 {
+            Value::Na
+        } else {
+            Value::Float(data.close[5])
+        };
+        assert_eq!(*value, expected, "bar {bar}");
+        assert_eq!(result.plots[1].values[bar], Value::Float(data.close[0]));
+    }
 }
 
 #[test]
@@ -762,19 +795,35 @@ fn assert_request_matches_chart(body: &str, expected: f64) {
     );
 }
 
-fn assert_request_refused(body: &str) {
-    let source = format!(
-        "//@version=6\nindicator(\"Loop\")\nf() =>\n    v = 0.0 * close\n{body}\n    [v, v > 0]\n[x, y] = request.security(syminfo.tickerid, timeframe.period, f())\nplot(x)\n"
-    );
-    let result = compile(&source, CompileOptions::default());
-    assert!(!result.success, "unexpected admission: {source}");
-    assert!(
-        result
-            .diagnostics
-            .iter()
-            .any(|d| d.code.as_deref() == Some("E0244")),
-        "{source}\n{:?}",
-        result.diagnostics
+/// The request and the same call on the chart stop with the same error.
+fn assert_request_fails_as_the_chart(body: &str) {
+    let message = |call: &str| {
+        let source = format!(
+            "//@version=6\nindicator(\"Loop\")\nf() =>\n    v = 0.0 * close\n{body}\n    [v, v > 0]\n[x, y] = {call}\nplot(x)\n"
+        );
+        let result = pinewasm_compiler::compile_and_run(
+            &source,
+            &data(),
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert!(
+            result.compile.as_ref().unwrap().success,
+            "{source}\n{:?}",
+            result.diagnostics
+        );
+        let [error] = &result.runtime_errors[..] else {
+            panic!("{source}\n{:?}", result.runtime_errors);
+        };
+        (error.kind, error.message.clone())
+    };
+    let (kind, own) = message("f()");
+    let (requested_kind, requested) =
+        message("request.security(syminfo.tickerid, timeframe.period, f())");
+    assert_eq!(requested_kind, kind);
+    assert_eq!(
+        requested,
+        format!("`request.security` on timeframe `240`, bar 0: {own}")
     );
 }
 
@@ -810,14 +859,16 @@ fn loops_without_a_step_or_counting_up_are_unchanged_in_a_request() {
 }
 
 #[test]
-fn nonpositive_loop_steps_are_refused_in_a_request() {
+fn nonpositive_loop_steps_stop_a_request_as_they_stop_the_chart() {
     for header in [
         "for i = 0 to 3 by 0",
         "for i = 1 to 0 by -1",
         "for i = 0 to 3 by -1",
         "for i = 3 to 0 by -2",
     ] {
-        assert_request_refused(&format!("    {header}\n        v := v * 10.0 + (i + 5)"));
+        assert_request_fails_as_the_chart(&format!(
+            "    {header}\n        v := v * 10.0 + (i + 5)"
+        ));
     }
 }
 
@@ -836,11 +887,11 @@ fn a_request_loop_still_rereads_its_end_bound_before_every_visit() {
 }
 
 #[test]
-fn request_loop_limits_are_unchanged() {
-    // A counter that would step past the int range is refused, even after
-    // the last visit.
-    assert_request_refused(
+fn loops_past_the_limits_of_the_expansion_run_as_programs() {
+    // A counter that cannot step past the int range stays at its last visit.
+    assert_request_matches_chart(
         "    for i = 9223372036854775807 to 9223372036854775807\n        v := close * 0.0 + 1.0",
+        1.0,
     );
     // The value is one more than the last counter visited.
     for (header, last) in [("for i = 0 to 255", 256.0), ("for i = 255 to 0 by 1", 1.0)] {
@@ -849,16 +900,17 @@ fn request_loop_limits_are_unchanged() {
             last,
         );
     }
-    for header in ["for i = 0 to 256", "for i = 256 to 0 by 1"] {
-        assert_request_refused(&format!("    {header}\n        v := close * 0.0 + i + 1"));
+    for (header, last) in [("for i = 0 to 256", 257.0), ("for i = 256 to 0 by 1", 1.0)] {
+        assert_request_matches_chart(
+            &format!("    {header}\n        v := close * 0.0 + i + 1"),
+            last,
+        );
     }
 }
 
 #[test]
-fn a_var_inside_a_descending_request_loop_is_now_refused() {
-    // Intended change: the loop body used to be skipped, so the declaration
-    // was never seen and the helper compiled to a wrong value.
-    assert_request_refused(
-        "    for i = 1 to 0 by 1\n        var float s = 0.0\n        s += close\n        v := s",
-    );
+fn a_var_inside_a_descending_request_loop_adds_up_as_on_the_chart() {
+    // Two visits a bar, each adding the bar's 1.0.
+    let body = "    for i = 1 to 0 by 1\n        var float s = 0.0\n        s += close * 0.0 + 1.0\n        v := s - 2.0 * bar_index";
+    assert_request_matches_chart(body, 2.0);
 }

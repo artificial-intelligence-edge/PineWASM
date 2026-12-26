@@ -320,11 +320,8 @@ const libraryVarResult = compileAndRunWithLibraries(
   [['test/State/1', stateLibrary]],
   marketData,
 );
-assert.equal(libraryVarResult.compile.success, false);
-assert.ok(
-  libraryVarResult.diagnostics.some(diagnostic => diagnostic.code === 'E0244'),
-  JSON.stringify(libraryVarResult.diagnostics),
-);
+assert.equal(libraryVarResult.compile.success, true, JSON.stringify(libraryVarResult.diagnostics));
+assert.deepEqual(libraryVarResult.runtimeErrors, []);
 
 assert.equal(version().sourceRevision, expectedRevision);
 console.log(`Passed ${fixtures.length} native/Wasm parity fixtures, exact capability/identity, input boundary checks, compile/runtime smoke, and imported HTF helper/tuple parity.`);

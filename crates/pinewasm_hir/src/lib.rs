@@ -3158,6 +3158,22 @@ pub enum HirExprKind {
         gaps_on: bool,
         lookahead_on: bool,
     },
+    /// `request.security(sym, tf, expr)` for an `expression` that runs as a
+    /// program of its own ([`HirProgram::request_programs`]) on the bars of the
+    /// requested timeframe. Reads its output number `output`; the other fields
+    /// carry the same meaning as [`HirExprKind::ReadSecurity`].
+    ReadRequestProgram {
+        program: u32,
+        output: u32,
+        htf_seconds: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeframe_expr: Option<String>,
+        /// Calendar-month multiplier for `M` timeframes.
+        #[serde(default)]
+        calendar_months: Option<u32>,
+        gaps_on: bool,
+        lookahead_on: bool,
+    },
     /// A `request.*` external-data interface read. `func` is the
     /// interface variant and `selector` is a stable, run-deterministic string
     /// key built from the (constant) request arguments (e.g.
@@ -3712,6 +3728,31 @@ pub struct HirProgram {
     /// [`HirExprKind::NewObject`] / [`HirExprKind::CopyObject`]; the VM reads
     /// the field count to size a fresh heap object.
     pub object_types: Vec<ObjectTypeDecl>,
+    /// Requested expressions that run as programs of their own, indexed by
+    /// [`HirExprKind::ReadRequestProgram`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_programs: Vec<RequestProgram<HirProgram>>,
+}
+
+/// The expression of a `request.security` call as a program of its own. It runs
+/// once per requested timeframe, on that timeframe's bars instead of the
+/// chart's, with its own variables, history and indicator state, and hands back
+/// one value per bar for each output.
+///
+/// `P` is the program in the representation that carries it: [`HirProgram`], or
+/// the MIR or CSIL program it lowers to. A request program holds no request
+/// program and has no effect but its plots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestProgram<P> {
+    /// One plot per output, in order, as a float: a bool as 1 or 0.
+    pub program: P,
+    /// For each input of `program`, the input of the script that it stands for:
+    /// a value chosen for the one is the value of the other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<u32>,
+    /// The type a reader gets back for each output: [`Lane::F64`],
+    /// [`Lane::I64`] or [`Lane::Bool`].
+    pub outputs: Vec<Lane>,
 }
 
 /// The runtime layout of one user-defined type: its name (for
@@ -4269,6 +4310,21 @@ fn dump_expr_kind(
             let _ = writeln!(
                 out,
                 "ReadSecurityExpr [{htf_seconds}s] gaps={} lookahead={} : {ty}",
+                if *gaps_on { "on" } else { "off" },
+                if *lookahead_on { "on" } else { "off" },
+            );
+        }
+        HirExprKind::ReadRequestProgram {
+            program,
+            output,
+            htf_seconds,
+            gaps_on,
+            lookahead_on,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "ReadRequestProgram {program}.{output} [{htf_seconds}s] gaps={} lookahead={} : {ty}",
                 if *gaps_on { "on" } else { "off" },
                 if *lookahead_on { "on" } else { "off" },
             );

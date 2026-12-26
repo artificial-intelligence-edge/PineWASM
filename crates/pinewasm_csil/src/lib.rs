@@ -55,8 +55,8 @@ pub use pinewasm_hir::{
     ExternalSourceRef, InputActive, InputActiveBinaryOp, InputActiveDirect, InputActiveExpr,
     InputActiveUnaryOp, InputConstraints, InputDecl, InputDisplay, InputKind, InputValue,
     InputWidget, Lane, LogLevel, ObjectTypeDecl, OrderKind, PivotSystem, PlotColorRole,
-    PlotDisplay, PlotLineStyle, PlotStyleKind, PureFunc, RequestFunc, StrategyInfo, TaFunc,
-    TaStateDecl, TickerFunc, TradeAccessor,
+    PlotDisplay, PlotLineStyle, PlotStyleKind, PureFunc, RequestFunc, RequestProgram, StrategyInfo,
+    TaFunc, TaStateDecl, TickerFunc, TradeAccessor,
 };
 use pinewasm_span::Span;
 use serde::{Deserialize, Serialize};
@@ -102,6 +102,10 @@ pub const INDEXED_SCAN_ABI_VERSION: u32 = 2;
 pub const TA_INPUT_FORMULA_ABI_VERSION: u32 = 3;
 /// Int TA parameters validated at the call site require this ABI.
 pub const TA_LENGTH_CALL_ABI_VERSION: u32 = 4;
+/// Requested expressions that run as programs of their own
+/// ([`CsilProgram::request_programs`]) require this ABI. It includes everything
+/// the lower versions allow.
+pub const REQUEST_PROGRAM_ABI_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
@@ -327,6 +331,9 @@ fn instruction_bytes(instr: &CsilInstr, bytes: usize) -> Option<usize> {
         CsilInstr::ReadRequest { selector, .. }
         | CsilInstr::BuildFootprint { selector }
         | CsilInstr::ReadSecurityLowerTf { selector } => selector.capacity(),
+        CsilInstr::ReadRequestProgram { timeframe_expr, .. } => {
+            timeframe_expr.as_ref().map_or(0, String::capacity)
+        }
         CsilInstr::SetCell { attrs } => attrs
             .capacity()
             .checked_mul(std::mem::size_of::<CellAttr>())?,
@@ -453,6 +460,10 @@ pub struct CsilProgram {
     /// a fresh heap object. Defaults to empty when the field is absent.
     #[serde(default)]
     pub object_types: Vec<ObjectTypeDecl>,
+    /// Requested expressions that run as programs of their own, indexed by the
+    /// `program` operand of `READ_REQUEST_PROGRAM`. Requires runtime ABI 5.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_programs: Vec<RequestProgram<CsilProgram>>,
     /// `functions[0]` is `main`, executed once per bar. User functions are
     /// inlined per call site today; the vector keeps the durable format open
     /// to additional compiled functions without changing its shape.
@@ -738,6 +749,28 @@ pub enum CsilInstr {
     /// root, otherwise **float**. An HTF gap or `na` sub-result reads `na`.
     ReadSecurityExpr {
         expr: HtfExpr,
+        #[serde(deserialize_with = "pinewasm_hir::deserialize_i64_number_or_string")]
+        htf_seconds: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeframe_expr: Option<String>,
+        #[serde(default)]
+        calendar_months: Option<u32>,
+        gaps_on: bool,
+        lookahead_on: bool,
+    },
+    /// Push the `request.security` value for an `expression` that is a program
+    /// of its own: entry `program` of [`CsilProgram::request_programs`] runs
+    /// over the chart feed resampled to `htf_seconds`, and its plot number
+    /// `output` maps back onto this chart bar honoring `gaps_on`/`lookahead_on`.
+    /// Pushes the output's declared type, or `na` where no bucket has a value.
+    /// Metering: 1 unit, plus what the run itself cost when it is first read.
+    ReadRequestProgram {
+        program: u32,
+        output: u32,
+        /// The output is an int that may hold a fraction: an uneven `int / int`
+        /// reaches it. See [`fraction`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fraction: bool,
         #[serde(deserialize_with = "pinewasm_hir::deserialize_i64_number_or_string")]
         htf_seconds: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1192,6 +1225,7 @@ impl CsilInstr {
             | CsilInstr::ReadInput { .. }
             | CsilInstr::ReadSecurity { .. }
             | CsilInstr::ReadSecurityExpr { .. }
+            | CsilInstr::ReadRequestProgram { .. }
             | CsilInstr::ReadRequest { .. }
             | CsilInstr::BuildFootprint { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }

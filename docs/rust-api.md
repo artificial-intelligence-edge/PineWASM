@@ -416,6 +416,7 @@ field Program::inputs
 field Program::metadata
 field Program::object_types
 field Program::plots
+field Program::request_programs
 field Program::series_slots
 field Program::ta_input_bindings
 field Program::ta_input_formulas
@@ -694,6 +695,7 @@ field VmProfile::span_end
 field VmProfile::span_source
 field VmProfile::span_start
 field VmProfile::units
+method BuiltinSeries::chart_bars_only
 method BuiltinSeries::current_read_qualifier
 method BuiltinSeries::is_bool
 method BuiltinSeries::is_input
@@ -703,7 +705,9 @@ method BuiltinSeries::is_price_source
 method BuiltinSeries::is_simple
 method BuiltinSeries::is_strategy
 method BuiltinSeries::is_string
+method BuiltinSeries::marks_session_bar
 method BuiltinSeries::name
+method BuiltinSeries::needs_bar_end
 method BuiltinSeries::value_type
 method CompileOptions::all
 method Diagnostic::error

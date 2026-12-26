@@ -684,6 +684,134 @@ fn primary_non_finite_samples_reach_the_linked_host_without_rerouting() {
     );
 }
 
+/// Requested expressions that run as programs of their own: the module asks its
+/// host for each, so both engines give the same values and spend the same.
+#[test]
+fn request_programs_match_the_interpreter() {
+    let functions = "//@version=6\nindicator(\"Programs\")\nn = input.int(3)\nf(x) =>\n    var float total = 0.0\n    var a = array.new_float(0)\n    if close > open\n        a.push(x)\n    total += x\n    total + a.size()\ng() =>\n    var int rises = 0\n    if close > open\n        rises += 1\n    [rises, rises / 2, close > open]\nr(x, tf) => request.security(syminfo.tickerid, tf, x)\n";
+    let sources = [
+        format!("{functions}plot(request.security(syminfo.tickerid, \"W\", f(high)))\nplot(request.security(syminfo.tickerid, \"W\", f(high), barmerge.gaps_on))\nplot(request.security(syminfo.tickerid, \"2W\", f(low), lookahead = barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, timeframe.period, f(close)[1]))\nplot(f(close))\n"),
+        format!("{functions}[rises, half, up] = request.security(syminfo.tickerid, \"W\", g())\nplot(rises)\nplot(half)\nplot(up ? 1 : 0)\nplot(half * 2 + rises)\nplot(nz(close[nz(half)]))\nplot(up and half > 1 ? half : rises)\n"),
+        format!("{functions}plot(request.security(syminfo.tickerid, \"W\", ta.highest(high, n)))\nplot(request.security(syminfo.tickerid, \"W\", math.round(close * 10) / 10))\nplot(request.security(syminfo.tickerid, \"M\", nz(ta.stdev(close, 2))))\nif close > open\n    label.new(bar_index, request.security(syminfo.tickerid, \"W\", math.max(close, open)), str.tostring(request.security(syminfo.tickerid, \"W\", math.max(close, open))))\n"),
+        // The bar state and the calendar of a request, what a condition
+        // changes, a guarded length and a constant.
+        format!("{functions}var kept = array.from(1.0, 2.0, 3.0)\nstate() =>\n    var int history = 0\n    history += barstate.ishistory ? 1 : 0\n    history * 1000 + (barstate.isrealtime ? 100 : 0) + (barstate.islast ? 10 : 0) + (barstate.isnew ? 1 : 0)\nfloat size = na\nif kept.pop() > 0\n    kept.push(1)\n    size := request.security(syminfo.tickerid, \"W\", kept.size() + kept.sum())\nplot(size)\nplot(request.security(syminfo.tickerid, \"W\", state(), lookahead = barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"W\", timenow - time(\"M\"), lookahead = barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"W\", n > 2 ? ta.sma(close, n * 2 - 1) : close))\nplot(request.security(syminfo.tickerid, \"W\", 7))\n"),
+    ];
+    // Text tells a whole int from a float, so a possible fraction written as
+    // text stays on the interpreter, like any other `int / int`.
+    let text = "label.new(bar_index, close, str.tostring(request.security(syminfo.tickerid, \"W\", bar_index / 2)))\n";
+    let error = compile_chart_wasm_program(&compile_csil(&format!("{functions}{text}")))
+        .expect_err("a quotient as text");
+    assert_eq!(error.to_string(), "unsupported opcode for AOT: PineIntDiv");
+    let mut chosen = RunOptions::default();
+    chosen.inputs.insert(0, pinewasm_hir::InputValue::Int(2));
+    for source in &sources {
+        for options in [&RunOptions::default(), &chosen] {
+            assert_source_matches(source, options, &[1, 2, 40, 133]);
+        }
+    }
+}
+
+/// An error of a request program, and every limit it spends, stop a linked
+/// module on the same bar and with the same report as the interpreter, or hand
+/// the run back to it.
+#[test]
+fn request_program_failures_match_the_interpreter() {
+    let source = |bar: &str| {
+        format!("//@version=6\nindicator(\"Failures\")\nf() =>\n    var a = array.new_float(0)\n    a.push(close)\n    if bar_index == {bar}\n        runtime.error(\"three\")\n    a.size()\nfloat x = 0\nif bar_index >= 5\n    x := request.security(syminfo.tickerid, \"W\", f())\nplot(x)\n")
+    };
+    let data = synthetic_data(60);
+    let check = |program: &CsilProgram, module: &AotModule, options: &RunOptions| {
+        let reference = run(program, &data, options);
+        let chart = run_chart(module, program, &data, options);
+        agreement(&reference, &chart).unwrap_or_else(|why| panic!("{options:?}: {why}"))
+    };
+    let program = compile_csil(&source("3"));
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    assert_eq!(
+        check(&program, &module, &RunOptions::default()),
+        Agreement::Stopped
+    );
+    // The error names the script's input by its own number, and one about an int that
+    // travels as a float stops the module on the bar that reads it.
+    let mut chosen = RunOptions::default();
+    chosen.inputs.insert(1, pinewasm_hir::InputValue::Int(0));
+    for (requested, message) in [
+        (
+            "nz(ta.sma(close, slow))",
+            "input 1 is outside the legal TA parameter range",
+        ),
+        (
+            "nz(ta.wma(close, slow * 2))",
+            "calculated length from inputs {1} is outside",
+        ),
+        (
+            "bar_index > 2 ? ta.ema(close, slow) : close",
+            "input 1 is outside the legal TA parameter range",
+        ),
+        (
+            "9007199254740990 + bar_index",
+            "cannot give an int of 2^53 or more",
+        ),
+    ] {
+        let program = compile_csil(&format!("//@version=6\nindicator(\"Failures\")\nfast = input.int(3)\nslow = input.int(5)\nplot(ta.sma(close, fast))\nplot(request.security(syminfo.tickerid, \"W\", {requested}))\n"));
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        assert_eq!(check(&program, &module, &chosen), Agreement::Stopped);
+        let error = &run(&program, &data, &chosen).errors[0];
+        assert!(error.message.contains(message), "{}", error.message);
+    }
+    let program = compile_csil(&source("-1"));
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    assert_eq!(
+        check(&program, &module, &RunOptions::default()),
+        Agreement::Finished
+    );
+    let mut finished = 0;
+    let limits = |set: &dyn Fn(&mut RunOptions, u64)| {
+        let mut stopped = 0;
+        for limit in (1..400).chain((400..4_000).step_by(45)) {
+            let mut options = RunOptions::default();
+            set(&mut options, limit);
+            match check(&program, &module, &options) {
+                Agreement::Finished => finished += 1,
+                Agreement::Stopped | Agreement::HandedBack => stopped += 1,
+            }
+        }
+        assert!(stopped > 5, "{stopped}");
+    };
+    let mut limits = limits;
+    limits(&|options, limit| options.max_instructions_per_bar = limit);
+    limits(&|options, limit| options.max_collection_elements = limit as usize);
+    assert!(finished > 100, "{finished}");
+    // The collections of the script and of the request count toward one limit, also
+    // where the module could keep the script's own.
+    let shared = compile_csil("//@version=6\nindicator(\"Shared\")\nf() =>\n    a = array.new_float(50, close)\n    a.sum()\nvar own = array.new_float(80, 1.0)\nown.set(0, close)\nplot(request.security(syminfo.tickerid, \"W\", f()))\nplot(own.sum())\n");
+    let linked = compile_chart_wasm_program(&shared).expect("compiles");
+    let mut stopped = 0;
+    for limit in 40..400 {
+        let options = RunOptions {
+            max_collection_elements: limit,
+            ..RunOptions::default()
+        };
+        stopped += usize::from(check(&shared, &linked, &options) != Agreement::Finished);
+    }
+    assert!((90..360).contains(&stopped), "{stopped}");
+    // Once less is left of the run's budget than of the bar's, the module hands
+    // the run back at its first host site, whether or not the interpreter
+    // would finish (docs/aot.md §6). The request is that site.
+    let options = RunOptions {
+        max_instructions_per_run: 4_000,
+        ..RunOptions::default()
+    };
+    assert!(options.max_instructions_per_bar > options.max_instructions_per_run);
+    assert!(run(&program, &data, &options).errors.is_empty());
+    let chart = run_chart(&module, &program, &data, &options);
+    assert_eq!(
+        (chart.status, chart.err_bar),
+        (status::RUN_BUDGET_REROUTE, 5)
+    );
+}
+
 #[test]
 fn this_compiler_links_the_chart_runtime() {
     assert!(chart_runtime_linked());

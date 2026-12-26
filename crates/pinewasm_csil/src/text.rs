@@ -111,7 +111,7 @@ pub fn dump_csil(program: &CsilProgram) -> String {
     out
 }
 
-fn render_instr(instr: &CsilInstr) -> String {
+pub(crate) fn render_instr(instr: &CsilInstr) -> String {
     match instr {
         CsilInstr::PushNa => "PUSH_NA".into(),
         CsilInstr::PushBool(b) => format!("PUSH_BOOL {b}"),
@@ -168,6 +168,21 @@ fn render_instr(instr: &CsilInstr) -> String {
             htf_expr_text(expr),
             if *gaps_on { "on" } else { "off" },
             if *lookahead_on { "on" } else { "off" },
+        ),
+        CsilInstr::ReadRequestProgram {
+            program,
+            output,
+            fraction,
+            htf_seconds,
+            calendar_months,
+            gaps_on,
+            lookahead_on,
+            ..
+        } => format!(
+            "READ_REQUEST_PROGRAM {program}.{output} {htf_seconds} months={calendar_months:?} gaps={} lookahead={}{}",
+            if *gaps_on { "on" } else { "off" },
+            if *lookahead_on { "on" } else { "off" },
+            if *fraction { " fraction" } else { "" },
         ),
         CsilInstr::ReadRequest { func, selector } => {
             format!("READ_REQUEST {} {selector}", func.member())

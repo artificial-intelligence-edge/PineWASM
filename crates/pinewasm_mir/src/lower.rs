@@ -9,8 +9,8 @@
 
 use crate::{BlockId, MirBody, MirInstr, MirMetadata, SlotDef, Terminator, Value, ValueId};
 use pinewasm_hir::{
-    BinOp, HirExpr, HirExprKind, HirProgram, HirStmt, OrderKind, PlotColorRole, PureFunc, SymbolId,
-    TaFunc, Type, UnOp,
+    BinOp, HirExpr, HirExprKind, HirProgram, HirStmt, OrderKind, PlotColorRole, PureFunc,
+    RequestProgram, SymbolId, TaFunc, Type, UnOp,
 };
 use pinewasm_span::{codes, Diagnostic, Diagnostics, Span};
 use std::collections::{HashMap, HashSet};
@@ -135,6 +135,13 @@ pub fn lower_with_diagnostics(hir: &HirProgram) -> (MirBody, Vec<Diagnostic>) {
         .map(|(kind, span, reason)| refused_risk_operand(*kind, *span, *reason))
         .collect::<Diagnostics>()
         .finish();
+    // A request program has no `strategy.risk.*` call, so lowering it raises
+    // no diagnostic.
+    let request_programs = hir.request_programs.iter().map(|request| RequestProgram {
+        program: lower(&request.program),
+        inputs: request.inputs.clone(),
+        outputs: request.outputs.clone(),
+    });
 
     let body = MirBody {
         blocks,
@@ -174,6 +181,7 @@ pub fn lower_with_diagnostics(hir: &HirProgram) -> (MirBody, Vec<Diagnostic>) {
             ta_input_formulas: hir.ta_input_formulas.clone(),
             inputs: hir.inputs.clone(),
             object_types: hir.object_types.clone(),
+            request_programs: request_programs.collect(),
         },
     };
     (body, diagnostics)
@@ -1060,6 +1068,26 @@ fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
         } => (
             CallKind::ReadSecurityExpr {
                 expr: htf_expr.clone(),
+                htf_seconds: *htf_seconds,
+                timeframe_expr: timeframe_expr.clone(),
+                calendar_months: *calendar_months,
+                gaps_on: *gaps_on,
+                lookahead_on: *lookahead_on,
+            },
+            0,
+        ),
+        HirExprKind::ReadRequestProgram {
+            program,
+            output,
+            htf_seconds,
+            timeframe_expr,
+            calendar_months,
+            gaps_on,
+            lookahead_on,
+        } => (
+            CallKind::ReadRequestProgram {
+                program: *program,
+                output: *output,
                 htf_seconds: *htf_seconds,
                 timeframe_expr: timeframe_expr.clone(),
                 calendar_months: *calendar_months,

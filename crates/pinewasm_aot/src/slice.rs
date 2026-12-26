@@ -45,7 +45,8 @@
 //!   does not tie the two together;
 //! * instructions with an effect the output can observe indirectly
 //!   (`runtime.error`, `math.random`, strategy orders) are always live, as
-//!   is any opcode this pass does not know.
+//!   are a request whose program holds a `runtime.error` and any opcode this
+//!   pass does not know.
 //!
 //! Erasing display code changes two things a caller can notice: a runtime
 //! error raised only by erased code no longer stops the run (a display loop
@@ -257,9 +258,13 @@ fn slot_read(instr: &CsilInstr) -> Option<usize> {
 
 /// Nodes that may be erased when nothing live depends on them. Any opcode
 /// missing from this list is treated as always live.
-fn erasable(instr: &CsilInstr) -> bool {
+fn erasable(program: &CsilProgram, instr: &CsilInstr) -> bool {
     match instr {
         CsilInstr::CallPure { func, .. } => !matches!(func, PureFunc::MathRandom),
+        CsilInstr::ReadRequestProgram { program: index, .. } => {
+            let mut code = crate::analysis::request_code(program, *index);
+            code.all(|instr| !matches!(instr, CsilInstr::RuntimeError))
+        }
         CsilInstr::PushNa
         | CsilInstr::PushBool(_)
         | CsilInstr::PushI64(_)
@@ -937,6 +942,7 @@ fn handle_free_nodes(program: &CsilProgram, flow: &Flow) -> Option<Vec<bool>> {
                     | CsilInstr::ReadInput { .. }
                     | CsilInstr::ReadSecurity { .. }
                     | CsilInstr::ReadSecurityExpr { .. }
+                    | CsilInstr::ReadRequestProgram { .. }
                     | CsilInstr::WindowMean { .. }
                     | CsilInstr::IntAdd
                     | CsilInstr::IntSub
@@ -1180,7 +1186,7 @@ fn liveness(
                 designated = true;
                 work.push(pc);
             }
-            _ if is_node(instr) && !erasable(instr) => work.push(pc),
+            _ if is_node(instr) && !erasable(program, instr) => work.push(pc),
             _ => {}
         }
     }
