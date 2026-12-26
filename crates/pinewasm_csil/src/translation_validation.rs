@@ -441,6 +441,8 @@ pub fn instr_exact_eq(a: &CsilInstr, b: &CsilInstr) -> bool {
         (
             CsilInstr::ReadSecurityExpr {
                 expr: expr_a,
+                selector: selector_a,
+                symbol_input: symbol_a,
                 htf_seconds: seconds_a,
                 timeframe_expr: timeframe_a,
                 calendar_months: months_a,
@@ -449,6 +451,8 @@ pub fn instr_exact_eq(a: &CsilInstr, b: &CsilInstr) -> bool {
             },
             CsilInstr::ReadSecurityExpr {
                 expr: expr_b,
+                selector: selector_b,
+                symbol_input: symbol_b,
                 htf_seconds: seconds_b,
                 timeframe_expr: timeframe_b,
                 calendar_months: months_b,
@@ -457,6 +461,8 @@ pub fn instr_exact_eq(a: &CsilInstr, b: &CsilInstr) -> bool {
             },
         ) => {
             htf_exact_eq(expr_a, expr_b)
+                && selector_a == selector_b
+                && symbol_a == symbol_b
                 && seconds_a == seconds_b
                 && timeframe_a == timeframe_b
                 && months_a == months_b

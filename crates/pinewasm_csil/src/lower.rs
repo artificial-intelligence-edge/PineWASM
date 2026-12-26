@@ -839,7 +839,18 @@ fn finish_ta_input_tables(program: &mut CsilProgram) {
     program.header.runtime_abi_version = required_runtime_abi(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 5 for a request program,
+/// Fit the tables of `program` to its code after a pass has erased some of it, as
+/// the lowering fits those of a new program: drop the rows of the TA parameters that
+/// need a reader and have none any more, and declare the lowest runtime ABI that is
+/// left. The validator refuses such a row, and a higher ABI than the rest needs.
+pub fn refit_erased_program(program: &mut CsilProgram) {
+    crate::ta_inputs::drop_unread_window_targets(program);
+    finish_ta_input_tables(program);
+}
+
+/// The lowest runtime ABI an assembled program needs: 6 for a request whose
+/// symbol the run works out, or whose timeframe older runtimes cannot, 5 for a
+/// request program,
 /// 4 for call-validated lengths, 3 for a calculated TA
 /// parameter (a formula row or a secondary-context `TaFormula`), 2 for an
 /// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
@@ -851,6 +862,11 @@ pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
             .iter()
             .flat_map(|function| function.code.iter())
     };
+    if crate::request_selectors::needs_selector_abi(program)
+        || crate::request_selectors::works_out_a_symbol(program)
+    {
+        return crate::REQUEST_SELECTOR_ABI_VERSION;
+    }
     if !program.request_programs.is_empty() {
         return crate::REQUEST_PROGRAM_ABI_VERSION;
     }
@@ -1847,6 +1863,7 @@ impl LowerCtx {
             MirInstr::ReadSecurity {
                 dst,
                 selector,
+                symbol_input,
                 source,
                 htf_seconds,
                 timeframe_expr,
@@ -1858,6 +1875,7 @@ impl LowerCtx {
                 self.emit(
                     CsilInstr::ReadSecurity {
                         selector: selector.clone(),
+                        symbol_input: *symbol_input,
                         source: *source,
                         htf_seconds: *htf_seconds,
                         timeframe_expr: timeframe_expr.clone(),
@@ -1872,6 +1890,8 @@ impl LowerCtx {
             MirInstr::ReadSecurityExpr {
                 dst,
                 expr,
+                selector,
+                symbol_input,
                 htf_seconds,
                 timeframe_expr,
                 calendar_months,
@@ -1882,6 +1902,8 @@ impl LowerCtx {
                 self.emit(
                     CsilInstr::ReadSecurityExpr {
                         expr: expr.clone(),
+                        selector: selector.clone(),
+                        symbol_input: *symbol_input,
                         htf_seconds: *htf_seconds,
                         timeframe_expr: timeframe_expr.clone(),
                         calendar_months: *calendar_months,
@@ -3619,14 +3641,16 @@ mod pair_erasure_tests {
         let other_nan = f64::from_bits(f64::NAN.to_bits() ^ 1);
         assert!(!instr_exact_eq(&push(f64::NAN), &push(other_nan)));
         let expr = |x: f64| CsilInstr::ReadSecurityExpr {
-            expr: HtfExpr::Binary {
+            expr: Box::new(HtfExpr::Binary {
                 op: pinewasm_hir::BinOp::Add,
                 int_result: false,
                 lhs: Box::new(HtfExpr::Const(x)),
                 rhs: Box::new(HtfExpr::Neg(Box::new(HtfExpr::Source(
                     pinewasm_hir::BuiltinSeries::Close,
                 )))),
-            },
+            }),
+            selector: None,
+            symbol_input: None,
             htf_seconds: 86_400,
             timeframe_expr: None,
             calendar_months: None,
@@ -3657,7 +3681,9 @@ mod pair_erasure_tests {
             }
         };
         let read = |expr: HtfExpr| CsilInstr::ReadSecurityExpr {
-            expr,
+            expr: Box::new(expr),
+            selector: None,
+            symbol_input: None,
             htf_seconds: 86_400,
             timeframe_expr: None,
             calendar_months: None,

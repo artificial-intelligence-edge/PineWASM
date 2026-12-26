@@ -15232,6 +15232,42 @@ fn timeframe_change_with_a_runtime_timeframe_matches_the_literal_in_vm_and_wasm(
     }
 }
 
+/// A request whose symbol or timeframe is worked out in the run stays a host site
+/// of the module. Both engines give the values of the request that it stands for.
+#[test]
+fn a_worked_out_request_matches_the_literal_in_vm_and_wasm() {
+    let mut data = hourly_timeframe_feed();
+    data.syminfo.prefix = "NASDAQ".into();
+    data.syminfo.ticker = "AAPL".into();
+    data.syminfo.tickerid = "NASDAQ:AAPL".into();
+    let source = |symbol: &str, timeframe: &str| {
+        format!(
+            "//@version=6\nindicator(\"t\")\ns = input.symbol(\"\")\nplot(request.security({symbol}, {timeframe}, close))\nplot(request.security({symbol}, {timeframe}, ta.sma(close, 2), barmerge.gaps_on))\nplot(request.security({symbol}, {timeframe}, 7 % 4))\n"
+        )
+    };
+    let values = |symbol: &str, timeframe: &str| -> Vec<Vec<Value>> {
+        let program = compile_csil(&source(symbol, timeframe));
+        let outcome = differential_program(&program, &data, &format!("{symbol} {timeframe}"));
+        let plots = outcome.plots.into_iter();
+        plots.map(|plot| plot.values).collect()
+    };
+    let expected = values("syminfo.tickerid", "\"240\"");
+    for (symbol, timeframe) in [
+        (
+            "syminfo.tickerid",
+            "timeframe.from_seconds(timeframe.in_seconds() * 4)",
+        ),
+        (
+            "syminfo.tickerid",
+            "timeframe.isintraday ? \"240\" : \"1W\"",
+        ),
+        ("syminfo.prefix + \":\" + syminfo.ticker", "\"240\""),
+        ("s", "str.tostring(timeframe.multiplier * 4)"),
+    ] {
+        assert_eq!(values(symbol, timeframe), expected, "{symbol} {timeframe}");
+    }
+}
+
 /// The module checks a length that only a request reads, and the interpreter that
 /// hosts the request works it out. A module without the TA engine has no table for
 /// such a length. Where one with the engine has it, the module has its header and
@@ -15256,6 +15292,8 @@ fn a_length_that_only_a_request_reads_leaves_the_modules_memory_alone() {
     for (symbol, length) in [
         ("syminfo.tickerid", "n"),
         ("syminfo.tickerid", "n * 2 - 3"),
+        ("input.symbol(\"\")", "n * 2 - 3"),
+        ("input.symbol(\"X:Y\")", "n * 2 - 3"),
         ("\"X:Y\"", "n * 2 - 3"),
     ] {
         for requests in 1..=calls.len() {
@@ -15271,7 +15309,15 @@ fn a_length_that_only_a_request_reads_leaves_the_modules_memory_alone() {
             assert!(!aot.layout.links_ta, "the chart code calls no ta.*");
             let mut data = synthetic_data(40);
             for instr in &program.main().code {
-                if let CsilInstr::ReadRequest { selector, .. } = instr {
+                let (CsilInstr::ReadRequest { selector, .. }
+                | CsilInstr::ReadSecurityExpr {
+                    selector: Some(selector),
+                    ..
+                }) = instr
+                else {
+                    continue;
+                };
+                if selector.contains("X:Y") {
                     let lane = (0..40).map(|bar| f64::from(bar) * 0.25).collect();
                     data.request_data.insert(selector.clone(), lane);
                 }

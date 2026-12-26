@@ -94,6 +94,9 @@ pub(crate) struct StandaloneWasmProjection {
     /// Signal-slice placeholders that carry no instruction-budget charge
     /// (see `slice::Sliced::budget_free`).
     pub budget_free: BTreeSet<usize>,
+    /// Lengths of erased display code that the run still checks before its
+    /// first bar (see `slice::Sliced::erased_lengths`).
+    pub erased_lengths: Vec<crate::slice::ErasedLength>,
     /// Fraction-carry instructions the emitter checks for exactness (see
     /// `fraction::Carried::exact_guard`).
     pub exact_guard: BTreeSet<usize>,
@@ -771,7 +774,9 @@ fn pushed_literal(
 /// refusal message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SecurityRefusal {
-    /// The instruction is not a `request.security` read.
+    /// The instruction is not a `request.security` read that a module could
+    /// serve in another form: it is something else, or the host evaluates its
+    /// expression for another symbol.
     NotARequest,
     /// It reads another symbol's feed.
     OtherSymbol,
@@ -896,6 +901,7 @@ impl SecuritySpec {
         let spec = match instr {
             CsilInstr::ReadSecurity {
                 selector,
+                symbol_input: _,
                 source,
                 htf_seconds,
                 timeframe_expr,
@@ -924,7 +930,12 @@ impl SecuritySpec {
                 }
             }
             CsilInstr::ReadSecurityExpr {
+                selector: Some(_), ..
+            } => return Err(SecurityRefusal::NotARequest),
+            CsilInstr::ReadSecurityExpr {
                 expr,
+                selector: None,
+                symbol_input: _,
                 htf_seconds,
                 timeframe_expr,
                 calendar_months,

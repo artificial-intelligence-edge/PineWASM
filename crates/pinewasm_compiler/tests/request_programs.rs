@@ -1787,8 +1787,10 @@ fn a_program_spends_the_limits_of_the_script() {
     };
     let made = "str.length(str.tostring(bar_index))".to_owned();
     let requested = request(&made);
+    // The script makes its first text before the request is read, so the program
+    // has to start from what the script has used and to give its own count back.
     assert_eq!(
-        strings(&[requested.clone(), made.clone()]),
+        strings(&[made.clone(), requested.clone()]),
         strings(&[requested]) + strings(&[made])
     );
     let endless = script(

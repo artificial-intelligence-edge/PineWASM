@@ -201,6 +201,26 @@ pub(crate) fn drop_unused_formula_targets(program: &mut CsilProgram) {
     drop_unused_formula_targets_with(program, ta_target_is_used);
 }
 
+/// Drop the rows of the window lengths that nothing in `program` reads. Such a
+/// length lives in the instruction or the request that reads it, so its row goes
+/// when a pass erases them; every new program has the reader. A direct binding of
+/// a `ta_states` parameter needs no reader and stays.
+pub(crate) fn drop_unread_window_targets(program: &mut CsilProgram) {
+    let unread: Vec<TaInputTarget> = program
+        .ta_input_bindings
+        .iter()
+        .map(|binding| binding.target)
+        .filter(|target| !matches!(target, TaInputTarget::State { .. }))
+        .filter(|target| !ta_target_is_used(program, *target))
+        .collect();
+    program
+        .ta_input_formulas
+        .retain(|formula| !unread.contains(&formula.target));
+    program
+        .ta_input_bindings
+        .retain(|binding| !unread.contains(&binding.target));
+}
+
 /// [`drop_unused_formula_targets`] with an injectable use scan, so a test
 /// can show that the post-drop check catches a scan that misses a use.
 pub(crate) fn drop_unused_formula_targets_with(

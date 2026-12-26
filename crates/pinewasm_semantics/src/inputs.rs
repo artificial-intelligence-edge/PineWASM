@@ -54,6 +54,9 @@ pub(crate) struct DescribedValue {
     /// style takes the value from the run instead, and a request does not
     /// accept it.
     pub(crate) active_only: bool,
+    /// A part of it is a `?:` with statements in an arm. Only a request reads
+    /// such a description (see [`Analyzer::keep_choice_for_requests`]).
+    pub(crate) arm_statements: bool,
 }
 
 /// Whether a value can be described for the host.
@@ -95,7 +98,9 @@ pub(crate) struct DescriptionSize {
     /// no other description is copied into the result, which is dropped.
     too_large: bool,
     /// See [`DescribedValue::active_only`].
-    active_only: bool,
+    pub(crate) active_only: bool,
+    /// See [`DescribedValue::arm_statements`].
+    arm_statements: bool,
 }
 
 impl DescriptionSize {
@@ -109,6 +114,7 @@ impl DescriptionSize {
     /// Count a recorded description that is copied in; whether it still fits.
     pub(crate) fn add_described(&mut self, described: &DescribedValue) -> bool {
         self.active_only |= described.active_only;
+        self.arm_statements |= described.arm_statements;
         self.add(described.nodes)
     }
 
@@ -124,6 +130,7 @@ impl DescriptionSize {
                 expression,
                 nodes: self.nodes,
                 active_only: self.active_only,
+                arm_statements: self.arm_statements,
             })),
         }
     }

@@ -80,6 +80,7 @@ pub(crate) enum CallKind {
     /// The remaining kinds read external data and take no argument.
     ReadSecurity {
         selector: Option<String>,
+        symbol_input: Option<u32>,
         source: BuiltinSeries,
         htf_seconds: i64,
         timeframe_expr: Option<String>,
@@ -88,7 +89,9 @@ pub(crate) enum CallKind {
         lookahead_on: bool,
     },
     ReadSecurityExpr {
-        expr: HtfExpr,
+        expr: Box<HtfExpr>,
+        selector: Option<String>,
+        symbol_input: Option<u32>,
         htf_seconds: i64,
         timeframe_expr: Option<String>,
         calendar_months: Option<u32>,
@@ -499,6 +502,7 @@ fn call_instr(kind: CallKind, dst: ValueId, args: Vec<ValueId>, span: Span) -> M
         CallKind::CallPivotPointLevels => MirInstr::CallPivotPointLevels { dst, args, span },
         CallKind::ReadSecurity {
             selector,
+            symbol_input,
             source,
             htf_seconds,
             timeframe_expr,
@@ -508,6 +512,7 @@ fn call_instr(kind: CallKind, dst: ValueId, args: Vec<ValueId>, span: Span) -> M
         } => MirInstr::ReadSecurity {
             dst,
             selector,
+            symbol_input,
             source,
             htf_seconds,
             timeframe_expr,
@@ -518,6 +523,8 @@ fn call_instr(kind: CallKind, dst: ValueId, args: Vec<ValueId>, span: Span) -> M
         },
         CallKind::ReadSecurityExpr {
             expr,
+            selector,
+            symbol_input,
             htf_seconds,
             timeframe_expr,
             calendar_months,
@@ -526,6 +533,8 @@ fn call_instr(kind: CallKind, dst: ValueId, args: Vec<ValueId>, span: Span) -> M
         } => MirInstr::ReadSecurityExpr {
             dst,
             expr,
+            selector,
+            symbol_input,
             htf_seconds,
             timeframe_expr,
             calendar_months,

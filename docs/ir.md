@@ -350,7 +350,7 @@ Every `CsilProgram` begins with a `CsilHeader`:
 | `magic`                       | `"CSIL"` | identifies a CSIL program                           |
 | `csil_version` (`il_version`) | `2`      | bytecode format version                             |
 | `language_version`            | `6`      | source-language semantics implemented (the implemented subset of the Pine v6 language) |
-| `runtime_abi_version`         | `0` to `5` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, and request programs `5`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
+| `runtime_abi_version`         | `0` to `6` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, and requests whose symbol the run works out, or whose timeframe it works out in a way that older runtimes do not know, `6` ([below](#symbols-and-timeframes-that-are-worked-out-in-the-run)). Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
 
 The stable CSIL v2 JSON representation keeps the `il_version` key so existing
 serialized programs remain readable. Rust APIs and PineWASM-facing terminology
@@ -827,7 +827,7 @@ An `CsilProgram` contains:
   `strategy` section. No opcode accompanies the declaration — it is pure
   metadata, so `csil_version` and `runtime_abi_version` are both unchanged.
 
-The **`request.security`** call site uses the single
+The **`request.security`** call site uses the
 `READ_SECURITY { selector, source, htf_seconds, gaps_on, lookahead_on }` opcode.
 It backs the secondary-context feature (docs/runtime.md): the analyzer
 restricts `expression` to a plain builtin price series and bakes the requested
@@ -836,7 +836,9 @@ instruction. For `selector=None`, the VM resamples the chart feed once per site
 (memoized), evaluates `source` over each HTF bar, and back-maps the per-bucket
 result onto the chart bars. For `selector=Some("security/<symbol>/<timeframe>/<source>")`,
 the instruction reads the optional host table `MarketData::request_data`
-directly and defaults to `na`.
+directly and defaults to `na`. A selector whose symbol the run works out reads
+the chart feed when that symbol is the chart's
+([below](#symbols-and-timeframes-that-are-worked-out-in-the-run)).
 
 Compound higher-timeframe expressions use `READ_SECURITY_EXPR { expr, htf_seconds, gaps_on,
 lookahead_on }` for a COMPOUND `expression` (e.g. `ta.sma(close, 2)` or
@@ -854,10 +856,13 @@ as exact `0.0`/`1.0` values.
 input references; the VM binds their run-selected values before costing and
 evaluating the same-feed tree. `HtfExpr::TaFormula` carries a length
 calculated from int inputs; its `ops` must equal the `ta_input_formulas` row
-of its `binding_target`, or, for a run-time `ta.ema` length with no binding
-target, are checked in place. A request for another symbol never carries
+of its `binding_target`. Without a binding target they are checked in place: for
+a run-time `ta.ema` length, and for every calculated length of a request whose
+symbol the run works out. The program has no row that would check such a length
+before the first bar or reserve memory for it, because a run that reads another
+symbol does not use it. The host selector of another symbol never holds
 `TaInput` or `TaFormula`: a direct input there is `E0244`, and a calculated
-length keeps the value the defaults give in its host selector, with `W0010`. The VM runs that
+length keeps the value the defaults give, with `W0010`. The VM runs that
 tree over the resampled bars as a mini per-context "bar-loop": one pass in bucket
 order, advancing each `ta` slot's source history so the secondary context's state
 is independent of `main`'s. `HtfExpr::History` gives each history site its own
@@ -867,7 +872,9 @@ the resample layer was built for, expressed as a self-contained tree the VM
 interprets rather than a second bytecode function. On the chart's own symbol,
 constructs outside the documented tree subset use `READ_REQUEST_PROGRAM`; for
 another symbol they stay `E0244`, and the trees
-lower to a canonical `READ_REQUEST SecurityExpression` host selector.
+lower to a canonical `READ_REQUEST SecurityExpression` host selector. For a
+symbol that the run works out, the same selector is a field of
+`READ_SECURITY_EXPR`.
 An `HtfExpr::Binary`
 carries an `int_result` flag: the secondary context evaluates on `f64`, but an
 integer-typed `%` keeps integer semantics; `/` is statically int for two int
@@ -877,6 +884,59 @@ validator bounds every `HtfExpr::Ta.ta_slot` to the tree's `ta`-node count (the
 analyzer assigns slots densely as `0..N`), so a malformed serialized program
 cannot drive the per-context history vector out of range (no overflow, OOB, or
 oversized allocation).
+
+#### Symbols and timeframes that are worked out in the run
+
+A symbol or a timeframe can be a string that is fixed for the run but not known
+when the script compiles ([what it means](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run)).
+The reads carry it as follows:
+
+- `selector` holds the host's name for the request. In place of a string that the
+  run works out it holds a tree: a prefix, then the lower-case hex of the JSON of
+  an `InputActiveExpr`. The prefix `@input_expr+` marks a tree that every runtime
+  works out alike: string, int and bool constants and inputs, without `na` and with
+  at most 64 nodes below each other under the root, with the ternary, `add` of
+  strings, `str.tostring` of an int with `add`, `sub`, `mul`, `rem` and `neg`, and
+  `eq` and `ne` of strings and bools that are built from constants and inputs with
+  the ternary, `eq` and `ne` alone. `@run_expr+` marks any other, also a comparison
+  of a joined string or of a `str.tostring`.
+  `@basecurrency+` and the hex of a text stand for `syminfo.basecurrency`
+  followed by that text. `security_chart/<symbol>/<rest>` leaves the chart's own
+  timeframe out, and `security_input/<id>/<symbol>/<rest>` names the string input
+  that is the timeframe. The forms with an expression begin with
+  `security_expression`, `security_expression_chart` and
+  `security_expression_input`. A `READ_SECURITY` has such a selector when a merge
+  mode is on, because the name of a price has no place for the modes.
+- `symbol_input`, when present, is the id of the string input that is the symbol.
+  `selector` then names the input's default.
+- `timeframe_expr` holds the tree of the timeframe, with the same prefixes.
+
+A tree holds string, int and bool constants, `na`, string, int, time and bool
+inputs, the operators `not`, `neg`, `add`, `sub`, `mul`, `rem`, `eq`, `ne`, `lt`,
+`le`, `gt`, `ge`, `and`, `or`, the ternary, and calls: a chart property by its
+name without arguments, `timeframe.in_seconds` and `timeframe.from_seconds` with
+one argument, `str.tostring` with one, and `math.max` and `math.min`. The
+compiler and the VM share that list and the limit of 127 nested JSON objects and
+arrays (`pinewasm_hir::request_tree`), so nothing compiles that cannot run.
+
+`READ_SECURITY_EXPR` has a `selector` only for a symbol that is worked out. It
+runs on the chart's bars when that is the chart's, and reads the host's series
+otherwise. `READ_REQUEST_PROGRAM` has none: the host evaluates every expression
+that can be requested for another symbol, and the tree holds it as well. The
+validator refuses a `symbol_input` without a selector or one that is not a string
+input, and a selector on a read of a bool, which a host's series cannot hold
+(`validator_rejects_malformed_request_symbols`).
+
+A program declares runtime ABI 6 when the run works out the symbol of a request,
+or when a timeframe has a `@run_expr+` tree. An older runtime would ignore the new
+fields, not know the names in the tree or not follow it as deep, take an `na` in it
+for a string that it cannot work out, or read `na` for the chart's own symbol, so it
+must refuse the program. Programs from older compilers stay valid with the
+version that they declare. Their `READ_SECURITY` reads the chart feed when its
+symbol is worked out to be the chart's own. Their `READ_REQUEST` for an expression
+on such a symbol holds nothing to run on the chart's bars, and reads `na` as
+before.
+`renderingContract().programRuntimeAbi.requestSelectors` publishes the version.
 
 The scalar request interfaces use the single `READ_REQUEST { func, selector }` opcode for
 the scalar `request.*` external-data interfaces
@@ -917,8 +977,8 @@ Semantics are as implemented by `pinewasm_vm`.
 | `READ_USER_SLOT_DYNAMIC slot` | slot | 1→1 | Pop an `int` bar offset and push the user `slot` value at `bar − offset` — the runtime-offset form of `READ_USER_SLOT`. A finite fractional runtime offset truncates toward zero. Out-of-range (negative after truncation / before bar 0 / unwritten), unrepresentable, or `na`/non-numeric offsets push `na`, except a non-negative offset greater than `ProgramMetadata.max_bars_back` raises `HistoryBufferLimitExceeded`. Compound history with a dynamic offset (`(close − open)[n]`) lowers to `STORE_USER_SLOT_CURRENT` into the site's hidden slot followed by `READ_USER_SLOT_DYNAMIC`. |
 | `STORE_USER_SLOT_CURRENT slot` | slot | 1→0 | Pop a value into the current bar's cell of `slot`, and set the slot's written flag (persisted across bars; carry-forward never sets it). |
 | `READ_INPUT input` | input id | 0→1 | Push the value of `inputs[input]`, resolved from the host override map (`RunOptions.inputs`, keyed by id) or the declared default. The pushed abstract type is fixed by the declaration's kind (`Int`/`F64`/`Bool`/`Str`/`Color`, `F64` for `input.source`, `Int` for `input.time` and `input.enum`, `F64` for `input.price`); the validator reads it from the `inputs` table. An out-of-range `input` is rejected by the validator and is `InvalidProgram` at runtime. For `input.source` the value is the selected builtin series' current-bar sample. **Metering:** costs a push (no window scan). |
-| `READ_SECURITY selector source htf_seconds gaps_on lookahead_on` | optional host selector, builtin series, HTF length (s), two mode flags | 0→1 | Push the `request.security` value for the current bar. With no selector, read builtin series `source` over the chart feed resampled to `htf_seconds`, mapped back onto this chart bar honoring `gaps_on`/`lookahead_on`; `gaps_on` yields `na` between HTF closes and `lookahead_on` reads the still-forming bucket (repaints). With a selector, read `MarketData::request_data[selector]` for the current bar (`security/<symbol>/<timeframe>/<source>`), using `na` for missing/non-finite/out-of-range host samples. Always a float. Only a float-producing `source` reaches here (the analyzer rejects the rest). The VM memoizes same-feed back-mapped series per `(source, htf_seconds, gaps_on, lookahead_on)` site, so same-feed resampling runs once per run. **Metering:** costs 1 unit. |
-| `READ_SECURITY_EXPR expr htf_seconds gaps_on lookahead_on` | `HtfExpr` tree, HTF length (s), two mode flags | 0→1 | Evaluate the checked compound tree once per resampled bucket in a secondary context with independent TA and history slots, then map the results back to chart bars. Supports direct and stateful-expression history through `HtfExpr::History`; always pushes float-or-`na`. **Metering:** costs 1 unit after the per-run memo is built. |
+| `READ_SECURITY selector source htf_seconds gaps_on lookahead_on` | optional host selector, builtin series, HTF length (s), two mode flags | 0→1 | Push the `request.security` value for the current bar. With no selector, read builtin series `source` over the chart feed resampled to `htf_seconds`, mapped back onto this chart bar honoring `gaps_on`/`lookahead_on`; `gaps_on` yields `na` between HTF closes and `lookahead_on` reads the still-forming bucket (repaints). With a selector, read `MarketData::request_data[selector]` for the current bar (`security/<symbol>/<timeframe>/<source>`), using `na` for missing/non-finite/out-of-range host samples; a symbol that is worked out to be the chart's reads the chart feed. Always a float. Only a float-producing `source` reaches here (the analyzer rejects the rest). The VM memoizes same-feed back-mapped series per `(source, htf_seconds, gaps_on, lookahead_on)` site, so same-feed resampling runs once per run. **Metering:** costs 1 unit. |
+| `READ_SECURITY_EXPR selector expr htf_seconds gaps_on lookahead_on` | optional host selector, `HtfExpr` tree, HTF length (s), two mode flags | 0→1 | Evaluate the checked compound tree once per resampled bucket in a secondary context with independent TA and history slots, then map the results back to chart bars. Supports direct and stateful-expression history through `HtfExpr::History`; pushes float-or-`na`, or a bool for a `BoolResult` root. A selector is present when the run works the symbol out: another symbol than the chart's reads the host's series. **Metering:** costs 1 unit after the per-run memo is built. |
 | `READ_REQUEST_PROGRAM program.output htf_seconds gaps_on lookahead_on` | request program and its output, HTF length (s), two mode flags | 0→1 | Push the output's value for the current chart bar. The first read runs `request_programs[program]` over the resampled bars, with its own variables and state, and keeps every output for the run. After a live tick, the next read runs only the resampled bars that changed. The results map back to chart bars as for `READ_SECURITY`. The pushed type is the output's. An int output that an uneven `int / int` can reach carries the `fraction` mark, which the validator recomputes, and pushes the fraction. An int whose absolute value is 2^53 or more stops the run (`Unsupported`), because the program's float does not hold every int from there on. **Metering:** costs 1 unit after that first read, which costs what the program spent plus the mapping. |
 | `READ_REQUEST func selector` | `request.*` interface tag, selector string | 0→1 | Push the current bar's value from `MarketData::request_data` for scalar external-data calls, `request.seed`, or an external-symbol compound security expression. Selectors are canonical keys; corporate-action and financial requests may encode `syminfo.ticker`/`tickerid` for resolution against the current chart symbol per run. Missing, short, or non-finite host data yields `na`. The deprecated `request.quandl` tag is an accepted stub that always yields `na`. **Metering:** costs 1 unit. |
 | `BUILD_FOOTPRINT selector` | selector string | 0→1 | Build and push the current bar's order-flow `footprint` object (the `footprint` namespace; backs `request.footprint()`). The VM materializes the object from the optional per-run host table `MarketData::footprint_data`, keyed by `selector` (a compile-time key `footprint/…` folded from the call's constant string arguments): it allocates a `volume_row` heap object per host row, the trailing `rows` array (`array<volume_row>`), then the `footprint` object (seven scalar order-flow fields + `rows`), and pushes its handle (`Ref`). A miss (the default), or a `null`/absent bar entry, yields an object whose scalar fields are all `na`, whose imbalance flags are `false`, and whose `rows` array is empty. No second data feed is involved; this value-tested host interface is deliberately narrower than the full feed API. The scalar accessors (`footprint.*`/`volume_row.*`) are plain `GET_FIELD` reads over the object, so an `na` receiver raises `NaFieldAccess` (never a panic). Allocating past `RunOptions.max_collection_elements` raises `CollectionLimitExceeded`. **Metering:** costs 1 unit. |

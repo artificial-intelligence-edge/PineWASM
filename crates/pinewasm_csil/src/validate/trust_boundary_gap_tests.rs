@@ -352,10 +352,13 @@ fn sma_binding_corruptions_report_exact_messages() {
                         match row {
                             CsilInstr::WindowMean { length, .. } => *length = 4,
                             CsilInstr::ReadUserSlot { offset, .. } => *offset = 4,
-                            CsilInstr::ReadSecurityExpr {
-                                expr: pinewasm_hir::HtfExpr::TaInput { default_length, .. },
-                                ..
-                            } => *default_length = 4,
+                            CsilInstr::ReadSecurityExpr { expr, .. } => {
+                                if let pinewasm_hir::HtfExpr::TaInput { default_length, .. } =
+                                    &mut **expr
+                                {
+                                    *default_length = 4;
+                                }
+                            }
                             _ => {}
                         }
                     }

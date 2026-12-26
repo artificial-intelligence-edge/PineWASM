@@ -117,11 +117,14 @@ pub enum MirInstr {
     /// `request.security(sym, tf, expr)` over a plain builtin `source` series.
     /// `selector=None` reads `source` from the chart feed resampled to
     /// `htf_seconds`, back-mapped per chart bar under `gaps_on`/`lookahead_on`;
-    /// `selector=Some(...)` reads a host-provided external-symbol series.
+    /// `selector=Some(...)` reads a host-provided external-symbol series, unless
+    /// its symbol is worked out in the run and turns out to be the chart's.
     /// Lowers 1:1 to `pinewasm_csil::CsilInstr::ReadSecurity`.
     ReadSecurity {
         dst: ValueId,
         selector: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol_input: Option<u32>,
         source: BuiltinSeries,
         htf_seconds: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,11 +136,18 @@ pub enum MirInstr {
     },
     /// `request.security(sym, tf, expr)` over a COMPOUND `expr`. The
     /// secondary context evaluates the `HtfExpr` tree over the resampled HTF
-    /// bars, back-mapped per chart bar under `gaps_on`/`lookahead_on`. Lowers
-    /// 1:1 to `pinewasm_csil::CsilInstr::ReadSecurityExpr`.
+    /// bars, back-mapped per chart bar under `gaps_on`/`lookahead_on`. A
+    /// `selector` names the host's series of a symbol that is worked out in the
+    /// run, for when it is not the chart's. Lowers 1:1 to
+    /// `pinewasm_csil::CsilInstr::ReadSecurityExpr`.
     ReadSecurityExpr {
         dst: ValueId,
-        expr: HtfExpr,
+        /// Boxed, so that this rare instruction does not set the size of every other.
+        expr: Box<HtfExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol_input: Option<u32>,
         htf_seconds: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeframe_expr: Option<String>,
@@ -523,6 +533,10 @@ pub enum MirInstr {
     Discard { value: ValueId, span: Span },
 }
 
+// Every instruction takes the room of the largest one. What few hold goes in a box.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<MirInstr>() <= 104);
+
 impl MirInstr {
     pub fn span(&self) -> Span {
         match self {
@@ -865,6 +879,7 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                 }
                 MirInstr::ReadSecurityExpr {
                     dst,
+                    selector,
                     htf_seconds,
                     gaps_on,
                     lookahead_on,
@@ -872,8 +887,12 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                 } => {
                     let _ = writeln!(
                         out,
-                        "  v{} = read_security_expr [{htf_seconds}s] gaps={} lookahead={}",
+                        "  v{} = read_security_expr {}[{htf_seconds}s] gaps={} lookahead={}",
                         dst.0,
+                        selector
+                            .as_ref()
+                            .map(|s| format!("{s} "))
+                            .unwrap_or_default(),
                         if *gaps_on { "on" } else { "off" },
                         if *lookahead_on { "on" } else { "off" },
                     );

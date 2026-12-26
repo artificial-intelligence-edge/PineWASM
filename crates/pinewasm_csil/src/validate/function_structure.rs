@@ -73,6 +73,9 @@ pub(crate) enum StructureIssue {
         plot1: u32,
         plot2: u32,
     },
+    RequestSymbol {
+        problem: &'static str,
+    },
     RequestOutput {
         program: u32,
         output: u32,
@@ -115,6 +118,7 @@ impl StructureIssue {
             Self::PivotArity { argc } => format!("CALL_PIVOT_POINT_LEVELS argc {argc}, expected 3"),
             Self::TaState { state } => format!("ta state {state} out of range"),
             Self::Input { input } => format!("input {input} out of range"),
+            Self::RequestSymbol { problem } => format!("a request {problem}"),
             Self::RequestOutput { program, output } => format!("request program output {program}.{output} out of range"),
             Self::PlotSlot { plot_slot } => format!("plot slot {plot_slot} out of range"),
             Self::PlotColors { plot_slot, declared, color_count } => format!(
@@ -326,6 +330,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 && program.header.runtime_abi_version != crate::TA_INPUT_FORMULA_ABI_VERSION
                 && program.header.runtime_abi_version != crate::TA_LENGTH_CALL_ABI_VERSION
                 && program.header.runtime_abi_version != crate::REQUEST_PROGRAM_ABI_VERSION
+                && program.header.runtime_abi_version != crate::REQUEST_SELECTOR_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
@@ -357,6 +362,11 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 program: *index,
                 output: *output,
             });
+        }
+        CsilInstr::ReadSecurity { .. } | CsilInstr::ReadSecurityExpr { .. } => {
+            if let Some(problem) = crate::request_selectors::symbol_problem(program, instr) {
+                issues.push(StructureIssue::RequestSymbol { problem });
+            }
         }
         CsilInstr::PlotF64 { plot_slot }
             if !structure_kernel::index_in_range(*plot_slot, program.plots.len()) =>
@@ -704,6 +714,7 @@ mod tests {
             StructureIssue::PivotArity { argc } => format!("CALL_PIVOT_POINT_LEVELS argc {argc}, expected 3"),
             StructureIssue::TaState { state } => format!("ta state {state} out of range"),
             StructureIssue::Input { input } => format!("input {input} out of range"),
+            StructureIssue::RequestSymbol { problem } => format!("a request {problem}"),
             StructureIssue::RequestOutput { program, output } => {
                 format!("request program output {program}.{output} out of range")
             }
@@ -1510,6 +1521,7 @@ mod tests {
             CsilInstr::ReadInput { input: 0 },
             CsilInstr::ReadSecurity {
                 selector: None,
+                symbol_input: None,
                 source: crate::BuiltinSeries::Close,
                 htf_seconds: 0,
                 timeframe_expr: None,
@@ -1518,7 +1530,9 @@ mod tests {
                 lookahead_on: false,
             },
             CsilInstr::ReadSecurityExpr {
-                expr: crate::HtfExpr::Source(crate::BuiltinSeries::Close),
+                expr: Box::new(crate::HtfExpr::Source(crate::BuiltinSeries::Close)),
+                selector: None,
+                symbol_input: None,
                 htf_seconds: 0,
                 timeframe_expr: None,
                 calendar_months: None,

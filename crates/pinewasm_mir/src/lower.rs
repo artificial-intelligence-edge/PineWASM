@@ -1040,6 +1040,7 @@ fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
     let (kind, arity) = match &expr.kind {
         HirExprKind::ReadSecurity {
             selector,
+            symbol_input,
             source,
             htf_seconds,
             timeframe_expr,
@@ -1049,6 +1050,7 @@ fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
         } => (
             CallKind::ReadSecurity {
                 selector: selector.clone(),
+                symbol_input: *symbol_input,
                 source: *source,
                 htf_seconds: *htf_seconds,
                 timeframe_expr: timeframe_expr.clone(),
@@ -1060,6 +1062,8 @@ fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
         ),
         HirExprKind::ReadSecurityExpr {
             expr: htf_expr,
+            selector,
+            symbol_input,
             htf_seconds,
             timeframe_expr,
             calendar_months,
@@ -1068,6 +1072,8 @@ fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
         } => (
             CallKind::ReadSecurityExpr {
                 expr: htf_expr.clone(),
+                selector: selector.clone(),
+                symbol_input: *symbol_input,
                 htf_seconds: *htf_seconds,
                 timeframe_expr: timeframe_expr.clone(),
                 calendar_months: *calendar_months,

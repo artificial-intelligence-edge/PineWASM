@@ -3963,6 +3963,18 @@ fn a_request_keeps_a_calculated_ema_length_and_warns_w0010_once() {
     );
     assert_diagnostic_source(source, warnings[0], "n + 1", 4, 19);
 
+    // The run works the symbol out: on the chart's own the length follows the
+    // input, so the warning speaks of another symbol only.
+    let source = "//@version=6\nindicator(\"Request length\")\nn = input.int(10, \"N\")\nplot(request.security(input.symbol(\"\"), \"D\", ta.ema(close, n + 1)))\n";
+    let (_, diagnostics) = check(source);
+    assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+    let warnings = w0010_warnings(&diagnostics);
+    assert_eq!(warnings.len(), 1, "{diagnostics:?}");
+    assert_eq!(
+        warnings[0].message,
+        "`ta.ema` argument `length` is calculated from an input, so for another symbol than the chart's it keeps the value the input defaults give (11)"
+    );
+
     // On the chart's own symbol the request follows the input, and without
     // a request the call has nothing to report.
     for source in [
@@ -3983,6 +3995,8 @@ fn a_request_w0010_says_why_the_length_keeps_its_default() {
     for (symbol, reason) in [
         ("\"MARKET:ACME\"", "a request for another symbol"),
         ("syminfo.tickerid", "this request cannot recalculate"),
+        // A symbol that can be the chart's or another: neither recalculates it.
+        ("input.symbol(\"\")", "this request cannot recalculate"),
     ] {
         let source = format!(
             "//@version=6\nindicator(\"Request length\")\nn = input.int(10, \"N\")\nplot(request.security({symbol}, \"D\", ta.ema(close, {long})))\n"
@@ -7142,6 +7156,9 @@ fn migrated_v5_timeframe_period_helper_resolves_only_exact_chart_equivalence() {
         "exact timeframe helper diagnostics: {:?}",
         accepted.diagnostics
     );
+    let worked_out =
+        |result: &crate::AnalysisResult| format!("{:?}", result.hir.body).contains("@run_expr+");
+    assert!(!worked_out(&accepted));
 
     for altered in [
         helper.replace("multiplier != 1", "multiplier != 2"),
@@ -7150,10 +7167,10 @@ fn migrated_v5_timeframe_period_helper_resolves_only_exact_chart_equivalence() {
         let result = analyze_src(&format!(
             "indicator(\"S\")\n{altered}plot(request.security(syminfo.tickerid, __v6_timeframePeriodV5(), close))\n"
         ));
+        assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);
         assert!(
-            error_codes(&result.diagnostics).contains(&"E0242"),
-            "non-equivalent helper must not be treated as the chart timeframe: {:?}",
-            result.diagnostics
+            worked_out(&result),
+            "non-equivalent helper must not be treated as the chart timeframe: {altered}"
         );
     }
 }

@@ -3091,6 +3091,616 @@ fn an_input_bound_length_in_display_code_does_not_switch_the_slice_off() {
     );
 }
 
+/// Display code around the value `q`: a plot, a label, and a table cell whose text
+/// needs a host.
+const DISPLAYS: [&str; 3] = [
+    "plot(q, \"Q\")\n",
+    "label.new(bar_index, q)\n",
+    "var panel = table.new(position.top_right, 1, 1)\nif barstate.islast\n    table.cell(panel, 0, 0, str.tostring(q))\n",
+];
+const DISPLAY_INPUTS: &str = "bench = input.symbol(\"NASDAQ:QQQ\", \"Benchmark\")\nown = input.symbol(\"\", \"Own\")\non = input.bool(true, \"On\")\nn = input.int(3, \"N\")\n";
+const CROSSING: &str =
+    "fast = ta.ema(close, 3)\nplot(close > fast ? 1 : close < fast ? -1 : 0, \"Signal\")\n";
+
+/// A request that a module refuses is display code like any other while the signal does
+/// not read it. The module has the interpreter's signals. Where the signal reads the
+/// request, the refusal names that one alone, whatever the display code reads.
+#[test]
+fn a_request_that_only_display_code_reads_does_not_refuse_the_module() {
+    let bars = spaced_walk(200, 3_600_000, false);
+    let other = "; request.security: it reads another symbol";
+    let timeframe =
+        "; request.security: its timeframe is chosen by an expression rather than one input";
+    let program = "; request.security: its expression runs as a program of its own, which the \
+                   module does not carry";
+    for (request, reason) in [
+        ("bench, \"240\", close", other),
+        ("bench, \"240\", ta.sma(close, 5)", ""),
+        ("bench, \"240\", ta.sma(close, n + 1)", ""),
+        ("own, \"240\", close", other),
+        ("on ? bench : own, \"240\", close", other),
+        ("syminfo.prefix + \":\" + syminfo.ticker, \"240\", close", other),
+        (
+            "syminfo.tickerid, timeframe.isintraday ? \"240\" : \"W\", close",
+            timeframe,
+        ),
+        (
+            "syminfo.tickerid, timeframe.from_seconds(timeframe.in_seconds() * 4), ta.rsi(close, n * 2)",
+            timeframe,
+        ),
+        (
+            "syminfo.tickerid, timeframe.isintraday ? \"240\" : \"W\", ta.highest(high, n + 1)",
+            program,
+        ),
+    ] {
+        let q = format!("q = request.security({request})\n");
+        for display in DISPLAYS {
+            let source = format!("indicator(\"SHOWN\")\n{DISPLAY_INPUTS}{CROSSING}{q}{display}");
+            let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+                .unwrap_or_else(|error| panic!("{error}\n{source}"));
+            audit_standalone_wasm(&wasm).expect("importless");
+            let expected = vm_posture(&source, 0, &bars, "60");
+            assert!(expected.len() > 20, "the fixture must actually trade");
+            assert_same_signals(&posture_of(&wasm, &bars), &expected, &source);
+        }
+        // Another request of its kind and a calculated length stay in the display code.
+        let source = format!(
+            "indicator(\"READ\")\n{DISPLAY_INPUTS}{q}plot(close > q ? 1 : -1, \"Signal\")\n\
+             shown = request.security(bench, timeframe.isintraday ? \"D\" : \"W\", ta.rsi(close, n * 2))\n{}",
+            DISPLAYS[2].replace("(q)", "(shown + ta.rsi(close, n * 3))")
+        );
+        let error = compile_standalone_wasm_sliced(&source, 0, true).expect_err(request);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "standalone WebAssembly export requires a standalone-eligible program: program \
+                 would import host.vm{reason}"
+            ),
+            "{request}"
+        );
+        let features = host_features_of(&source, 0);
+        assert_eq!(features.len(), 1, "{request}: {features:?}");
+        assert!(features[0].starts_with("request.security"), "{features:?}");
+    }
+}
+
+/// A call that reads its length on each bar, or that gives pivot levels, is display code
+/// like any other while the signal does not read it. The request that it reads goes with
+/// it, and so does the one that decides whether it runs.
+#[test]
+fn a_length_that_is_read_at_run_time_does_not_keep_display_code() {
+    let bars = spaced_walk(200, 3_600_000, false);
+    let bare = format!("indicator(\"SHOWN\")\n{DISPLAY_INPUTS}{CROSSING}");
+    let signals = vm_posture(&bare, 0, &bars, "60");
+    assert!(signals.len() > 20, "the fixture must actually trade");
+    for value in [
+        "ta.sma(r, bar_index % 3 + 1)",
+        "ta.wma(r, bar_index % 3 + 1)",
+        "ta.highest(r, bar_index % 3 + 1)",
+        "ta.lowest(r, bar_index % 3 + 1)",
+        "ta.median(r, bar_index % 3 + 1)",
+        "ta.mode(r, bar_index % 3 + 1)",
+        "ta.range(r, bar_index % 3 + 1)",
+        "ta.ema(r, n + 1)",
+        "close > r ? ta.ema(close, n + 1) : close",
+        "close > r ? ta.sma(close, bar_index % 3 + 1) : close",
+        "r + levels.get(0)",
+    ] {
+        let shown = format!(
+            "r = request.security(bench, \"240\", close)\n\
+             levels = ta.pivot_point_levels(\"Traditional\", timeframe.change(\"1D\"))\n\
+             q = {value}\n"
+        );
+        for display in DISPLAYS {
+            // A second drawing of the request beside the one of the call.
+            let source = format!("{bare}{shown}{display}label.new(bar_index, r)\n");
+            let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+                .unwrap_or_else(|error| panic!("{error}\n{source}"));
+            audit_standalone_wasm(&wasm).expect("importless");
+            assert_same_signals(&vm_posture(&source, 0, &bars, "60"), &signals, &source);
+            assert_same_signals(&posture_of(&wasm, &bars), &signals, &source);
+        }
+    }
+    // An illegal length stops the interpreter on the bar that reads it. The module leaves
+    // it out as it does any other error of display code. A signal that reads the call
+    // keeps it.
+    for (call, reason) in [
+        ("ta.sma(close, bar_index % 3)", "ta.sma length 0 is outside"),
+        ("ta.wma(close, bar_index % 3)", "dynamic TA length must be"),
+        (
+            "ta.lowest(low, bar_index % 3)",
+            "ta.highest/lowest length 0",
+        ),
+        ("ta.ema(close, n - 3)", "ta.ema length must be"),
+    ] {
+        let source = format!("{bare}q = {call}\n{}", DISPLAYS[0]);
+        let errors = vm_plot(&source, 0, &bars, "60", &[]).expect_err(call);
+        assert!(errors[0].message.contains(reason), "{call}: {errors:?}");
+        assert_eq!(errors[0].bar_index, Some(0), "{call}");
+        let wasm = compile_standalone_wasm_sliced(&source, 0, true).expect(call);
+        assert_same_signals(&posture_of(&wasm, &bars), &signals, call);
+        let read = |call: &str| {
+            let source = format!(
+                "indicator(\"READ\")\nn = input.int(3, \"N\")\nq = {call}\nplot(q > nz(q[1]) ? 1 : -1, \"Signal\")\nlabel.new(bar_index, q)\n"
+            );
+            let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+                .unwrap_or_else(|error| panic!("{call}: {error}"));
+            (source, wasm)
+        };
+        let (_, wasm) = read(call);
+        assert_eq!(
+            StandaloneWasm::new(&wasm)
+                .evaluate(&wire_v1(&bars))
+                .expect_err(call),
+            "Indicator failure: TA input length out of range"
+        );
+        let (source, wasm) = read(&call.replace("% 3", "% 3 + 2").replace("n - 3", "n + 1"));
+        let expected = vm_posture(&source, 0, &bars, "60");
+        assert!(expected.len() > 20, "{call}");
+        assert_same_signals(&posture_of(&wasm, &bars), &expected, call);
+    }
+}
+
+/// What gives a number is never a reference. So an array of such numbers that only
+/// display code reads does not hang together with the object that the signal reads.
+#[test]
+fn a_display_array_of_numbers_does_not_keep_what_it_reads() {
+    let bars = spaced_walk(200, 3_600_000, false);
+    for value in [
+        "ta.sma(r, bar_index % 3 + 1)",
+        "ta.wma(r, bar_index % 3 + 1)",
+        "ta.highest(r, bar_index % 3 + 1)",
+        "ta.median(r, bar_index % 3 + 1)",
+        "ta.ema(r, n + 1)",
+        "request.financial(\"NASDAQ:QQQ\", \"EPS\", \"FQ\")",
+        "request.security(\"NASDAQ:QQQ\", \"240\", ta.sma(close, 3))",
+    ] {
+        let source = format!("indicator(\"NUMBERS\")\n{DISPLAY_INPUTS}type Settings\n    float level\nstart = array.from(1.5, 2.5)\nvar settings = Settings.new(start.get(0))\nplot(close > open * settings.level / 1.5 ? 1 : -1, \"Signal\")\nr = request.security(bench, \"240\", close)\nq = {value}\nplot(na(q) ? settings.level : q, \"Q\")\nvar shown = array.new_float()\nshown.push(q)\nplot(shown.size(), \"Shown\")\n");
+        let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+            .unwrap_or_else(|error| panic!("{error}\n{source}"));
+        audit_standalone_wasm(&wasm).expect("importless");
+        let expected = vm_posture(&source, 0, &bars, "60");
+        assert!(expected.len() > 20, "the fixture must actually trade");
+        assert_same_signals(&posture_of(&wasm, &bars), &expected, value);
+    }
+}
+
+/// An array for a signal to read.
+const LEVELS: &str = "var levels = array.new_float()\nlevels.push(close)\nif levels.size() > 5\n    levels.shift()\n";
+
+/// The display code that still refuses a module, each beside a form of it that does not.
+#[test]
+fn display_code_that_a_module_cannot_leave_out() {
+    let refusal = |display: &str| {
+        let source = format!(
+            "indicator(\"STAYS\")\n{LEVELS}plot(close > levels.get(0) ? 1 : -1, \"Signal\")\n{display}"
+        );
+        compile_standalone_wasm_sliced(&source, 0, true)
+            .err()
+            .map(|error| error.to_string())
+    };
+    let host = "program would import host.vm";
+    let table = "table position replacement requires interpreter";
+    for (stays, reason, goes) in [
+        // A module cannot stop with an error of the script or draw a random number.
+        (
+            "if bar_index == 2\n    runtime.error(\"stop here\")\n",
+            host,
+            "if bar_index == 2\n    log.error(\"stop here\")\n",
+        ),
+        ("plot(math.random())\n", host, "plot(math.round(close))\n"),
+        // The compiler adds an error for a step below or at zero, and one for a map that
+        // changes while the loop walks it.
+        (
+            "for i = 0 to 9 by int(open)\n    log.info(\"step\")\n",
+            host,
+            "for i = 0 to 9 by 3\n    log.info(\"step\")\n",
+        ),
+        (
+            "m = map.new<int, float>()\nm.put(1, close)\nfor [k, v] in m\n    log.info(str.tostring(v))\n",
+            host,
+            "m = map.new<int, float>()\nm.put(1, close)\nfor v in m.values()\n    log.info(str.tostring(v))\n",
+        ),
+        // What comes straight out of a collection that the signal reads, also a number.
+        (
+            "label.new(bar_index, levels.get(0))\n",
+            host,
+            "label.new(bar_index, levels.get(0) + 0)\n",
+        ),
+        (
+            "label.new(bar_index, levels.avg())\n",
+            host,
+            "label.new(bar_index, levels.avg() + 0)\n",
+        ),
+        // It also counts where it only decides a choice between constants or is an index.
+        (
+            "label.new(bar_index, high, levels.includes(close) ? \"a\" : \"b\")\n",
+            host,
+            "label.new(bar_index, high, levels.includes(close) == true ? \"a\" : \"b\")\n",
+        ),
+        (
+            "own = array.new_float(9, 0.0)\nlabel.new(bar_index, own.get(levels.size()))\n",
+            host,
+            "own = array.new_float(9, 0.0)\nlabel.new(bar_index, own.get(levels.size() + 0))\n",
+        ),
+        // What goes into an array that stays also stays.
+        (
+            "own = array.new_float(9, 0.0)\nheld = array.from(levels.get(0))\nheld.set(0, own.median() + 0)\n",
+            host,
+            "own = array.new_float(9, 0.0)\nheld = array.from(levels.get(0) + 0)\nheld.set(0, own.median() + 0)\n",
+        ),
+        // A call on that collection that a module cannot run.
+        (
+            "plot(levels.median() + 0)\n",
+            host,
+            "var own = array.new_float()\nown.push(levels.get(0) + 0)\nplot(own.median())\n",
+        ),
+        (
+            "plot(levels.copy().size())\n",
+            host,
+            "plot(levels.size())\n",
+        ),
+        // Rules for the whole script.
+        (
+            "var a = table.new(position.top_left, 1, 1)\nvar b = table.copy(a)\n",
+            table,
+            "var a = table.new(position.top_left, 1, 1)\nvar b = a\n",
+        ),
+        (
+            "x = input.string(\"a\", options = [\"a\", \"b\", \"b\"])\n",
+            "string input 0 has duplicate option \"b\"",
+            "x = input.string(\"a\", options = [\"a\", \"b\"])\n",
+        ),
+        (
+            "var a = table.new(position.top_left, 1, 1)\nvar b = table.new(position.top_right, 1, 1)\n",
+            table,
+            "var a = table.new(position.top_left, 1, 1)\n",
+        ),
+        (
+            "a = table.new(position.top_left, 1, 1)\n",
+            table,
+            "var a = table.new(position.top_left, 1, 1)\n",
+        ),
+        (
+            "var a = table.new(position.top_left, 1, 1)\ntable.delete(a)\n",
+            "table.delete alias invalidation requires interpreter",
+            "var a = table.new(position.top_left, 1, 1)\ntable.clear(a, 0, 0)\n",
+        ),
+        (
+            "plot(input.source(hl2))\n",
+            "not a raw builtin series",
+            "plot(input.source(high))\n",
+        ),
+        (
+            "plot(close, color = input.color(color.new(color.red, 70.5)))\n",
+            "fractional color transparency",
+            "plot(close, color = input.color(color.new(color.red, 70)))\n",
+        ),
+    ] {
+        let said = refusal(stays).unwrap_or_else(|| panic!("{stays} builds"));
+        assert!(said.contains(reason), "{stays}: {said}");
+        assert_eq!(refusal(goes), None, "{goes}");
+    }
+    // The calls on that collection that do not change it go with the display code.
+    for call in [
+        "get(0)",
+        "first()",
+        "last()",
+        "size()",
+        "includes(close) ? 1 : 0",
+        "indexof(close)",
+        "lastindexof(close)",
+        "sum()",
+        "avg()",
+        "min()",
+        "max()",
+    ] {
+        assert_eq!(refusal(&format!("plot(levels.{call})\n")), None, "{call}");
+    }
+    let titled =
+        |length: usize| refusal(&format!("x = input.int(3, \"{}\")\n", "x".repeat(length)));
+    assert_eq!(titled(255), None);
+    let said = titled(256).expect("too long a name");
+    assert!(
+        said.contains("input 0 derives a wire key longer than 255 bytes"),
+        "{said}"
+    );
+    let inputs = |count: usize| {
+        let inputs: String = (0..count)
+            .map(|id| format!("x{id} = input.int(3)\n"))
+            .collect();
+        refusal(&inputs)
+    };
+    assert_eq!(inputs(500), None);
+    let said = inputs(501).expect("too many inputs");
+    assert!(said.contains("501 inputs exceeds the 500"), "{said}");
+    // Each window whose length is an input keeps the room for the longest legal one.
+    let windows = |count: usize| {
+        let calls = "x += ta.sma(close, n)\n".repeat(count);
+        refusal(&format!(
+            "n = input.int(3, \"N\")\nfloat x = 0\n{calls}plot(x)\n"
+        ))
+    };
+    assert_eq!(windows(127), None);
+    let said = windows(128).expect("too much memory");
+    assert!(said.contains("exceeds the standalone WebAssembly memory maximum"));
+}
+
+/// A display array or object is not left out when it holds a value taken straight out of an
+/// array which the signal reads, when it is stored in an object which the signal reads, or
+/// when a choice gives either. An error in what changes it, or in what that change needs,
+/// stops the module where it stops the interpreter. One in what only reads it does not, and
+/// neither does one in an array that is not tied to what the signal reads.
+#[test]
+fn a_display_array_that_is_tied_to_the_signal_keeps_its_errors() {
+    let bars = spaced_walk(200, 3_600_000, false);
+    let signal = format!(
+        "indicator(\"TIED\")\ntype Shown\n    float top\n    float low = 0.0\ntype State\n    float top\n    array<float> marks\n{LEVELS}var state = State.new(close, array.new_float(2, 0.0))\nstate.top := math.max(state.top, close[1])\nplot(close > levels.get(0) or close > state.top ? 1 : -1, \"Signal\")\nvar other = array.new_float(2, 0.0)\nlate = bar_index == 50\n"
+    );
+    let signals = vm_posture(&signal, 0, &bars, "60");
+    assert!(signals.len() > 20, "the fixture must actually trade");
+    let set = |value: &str| {
+        format!("shown = array.from({value}, close)\nshown.set(late ? 7 : 0, close)\nplot(shown.get(1))\n")
+    };
+    let object = |value: &str| {
+        format!("shown = late ? na : Shown.new({value})\nshown.low := low\nplot(shown.low)\n")
+    };
+    let changed = "other.set(late ? 7 : 0, close)\n";
+    for (display, reason, stops) in [
+        // It holds a value taken straight out of there.
+        (set("levels.get(0)"), "`array.set` index 7", true),
+        (set("levels.avg()"), "`array.set` index 7", true),
+        (set("levels.get(0) + 0"), "`array.set` index 7", false),
+        (
+            "shown = array.from(levels.get(0), close)\nplot(shown.get(late ? 7 : 1))\n".to_owned(),
+            "`array.get` index 7",
+            false,
+        ),
+        (object("levels.get(0)"), "a field of an na object", true),
+        (
+            object("levels.get(0) + 0"),
+            "a field of an na object",
+            false,
+        ),
+        // It is stored there.
+        (
+            "state.marks.set(late ? 7 : 0, close)\n".to_owned(),
+            "`array.set` index 7",
+            true,
+        ),
+        (changed.to_owned(), "`array.set` index 7", false),
+        // A choice gives a value from either, which can be a number.
+        (
+            format!("either = close > open ? levels : other\nplot(either.size())\n{changed}"),
+            "`array.set` index 7",
+            true,
+        ),
+        (
+            format!("plot(close > open ? levels.size() : other.size())\n{changed}"),
+            "`array.set` index 7",
+            true,
+        ),
+        (
+            format!("plot(close > open ? levels.size() + 0 : other.size())\n{changed}"),
+            "`array.set` index 7",
+            false,
+        ),
+        // What the change needs: the value that it stores and the condition before it.
+        (
+            "state.marks.set(0, other.get(late ? 7 : 0))\n".to_owned(),
+            "`array.get` index 7",
+            true,
+        ),
+        (
+            "if other.get(late ? 7 : 0) >= 0\n    state.marks.set(0, close)\n".to_owned(),
+            "`array.get` index 7",
+            true,
+        ),
+        (
+            "plot(other.get(late ? 7 : 0))\n".to_owned(),
+            "`array.get` index 7",
+            false,
+        ),
+    ] {
+        let source = format!("{signal}{display}");
+        let errors = vm_plot(&source, 0, &bars, "60", &[]).expect_err(&display);
+        assert!(errors[0].message.contains(reason), "{display}: {errors:?}");
+        assert_eq!(errors[0].bar_index, Some(50), "{display}");
+        let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+            .unwrap_or_else(|error| panic!("{error}\n{source}"));
+        let result = StandaloneWasm::new(&wasm).evaluate(&wire_v1(&bars));
+        if stops {
+            let error = result.expect_err(&display);
+            assert_eq!(error, "Indicator failure: native heap error", "{display}");
+        } else {
+            let out = result.unwrap_or_else(|error| panic!("{error}\n{source}"));
+            assert_same_signals(&posture_signals(&out), &signals, &display);
+        }
+    }
+    // The loop around such a change stays with it and can spend the instruction budget.
+    let endless = |marks: &str| {
+        let source = format!("{signal}while late\n    {marks}.push(close)\n    {marks}.pop()\n");
+        let wasm = compile_standalone_wasm_sliced(&source, 0, true).expect(marks);
+        StandaloneWasm::new(&wasm).evaluate(&wire_v1(&bars))
+    };
+    assert_eq!(
+        endless("state.marks").expect_err("the loop stays"),
+        "Indicator failure: per-bar instruction budget exceeded"
+    );
+    let out = endless("other").expect("the loop goes");
+    assert_same_signals(&posture_signals(&out), &signals, "an endless display loop");
+}
+
+/// A module leaves a request for a fixed width below the chart's timeframe to the host
+/// (`request_timeframes`). It gives values for one where the interpreter stops, also when it
+/// holds the whole script.
+#[test]
+fn a_whole_module_runs_a_request_below_the_chart_timeframe() {
+    let bars = spaced_walk(80, 3_600_000, false);
+    let signal = format!("indicator(\"BELOW\")\n{CROSSING}");
+    let signals = vm_posture(&signal, 0, &bars, "60");
+    assert!(signals.len() > 10, "the fixture must actually trade");
+    for requested in ["close", "ta.sma(close, 3)"] {
+        let source =
+            format!("{signal}plot(request.security(syminfo.tickerid, \"15\", {requested}))\n");
+        let errors = vm_plot(&source, 0, &bars, "60", &[]).expect_err(requested);
+        assert_eq!(
+            (errors[0].kind, errors[0].bar_index),
+            (
+                pinewasm_vm::RuntimeErrorKind::SecurityTimeframeBelowChart,
+                Some(0)
+            ),
+            "{requested}"
+        );
+        let whole = compile_standalone_wasm_sliced(&source, 0, false).expect(requested);
+        assert_eq!(request_timeframes(&whole)["smallest_overall"], 900);
+        let out = StandaloneWasm::new(&whole)
+            .evaluate(&wire("\"timeframe\":\"60\",", &bars))
+            .expect(requested);
+        assert_same_signals(&posture_signals(&out), &signals, requested);
+    }
+}
+
+/// A length that only display code reads does not refuse the module. The run checks it
+/// before the first bar where the interpreter does, so an illegal one stops both. A check
+/// that waits for a call or a request goes with it.
+#[test]
+fn a_length_that_only_display_code_reads_is_checked_as_the_interpreter_does() {
+    let bars = spaced_walk(80, 3_600_000, false);
+    let own =
+        |expression: &str| format!("request.security(syminfo.tickerid, \"240\", {expression})");
+    let bare = format!("indicator(\"CHECKED\")\n{DISPLAY_INPUTS}{CROSSING}");
+    let bare = compile_standalone_wasm_sliced(&bare, 0, true).expect("bare");
+    let signals = posture_of(&bare, &bars);
+    assert!(signals.len() > 10, "the fixture must actually trade");
+    let mut cases: Vec<(String, i64, bool)> = Vec::new();
+    for (length, illegal) in [
+        ("n", 0),
+        ("n", 100_001),
+        ("-n", 3),
+        ("n * 2", 50_001),
+        ("n - 1", 1),
+        ("60 % n + 2", 0),
+        ("n * n * n * n * n", 1_000_000),
+        ("math.min(n, 9)", -4),
+    ] {
+        for call in ["ta.rsi(close, @)", "ta.sma(close, @)", "ta.atr(@)"] {
+            cases.push((call.replace('@', length), illegal, true));
+        }
+        for call in [
+            "ta.rsi(close, @)",
+            "ta.sma(close, @)",
+            "ta.change(close, @)",
+        ] {
+            // A request keeps the default of a negated input.
+            if length != "-n" {
+                cases.push((own(&call.replace('@', length)), illegal, true));
+            }
+        }
+    }
+    // These wait: for the request, for a call behind its guard, and for a request that
+    // runs as a program.
+    cases.extend([
+        (own("ta.ema(close, n * 2)"), 0, false),
+        ("n > 0 ? ta.rsi(close, n) : close".into(), 0, false),
+        (
+            "bar_index > 5 ? ta.rsi(close, n * 2) : close".into(),
+            0,
+            false,
+        ),
+        (own("n > 0 ? ta.rsi(close, n) : close"), 0, false),
+        (own("ta.highest(high, n)"), 0, false),
+    ]);
+    for (value, illegal, checked) in cases {
+        // A negated length needs a default that is legal.
+        let negated = value.contains("-n");
+        let default = if negated {
+            "input.int(-3"
+        } else {
+            "input.int(3"
+        };
+        let inputs = DISPLAY_INPUTS.replace("input.int(3", default);
+        for display in [DISPLAYS[0], DISPLAYS[2]] {
+            let source =
+                format!("indicator(\"CHECKED\")\n{inputs}{CROSSING}q = {value}\n{display}");
+            let what = format!("n = {illegal}\n{source}");
+            let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+                .unwrap_or_else(|error| panic!("{error}\n{source}"));
+            let mut module = StandaloneWasm::new(&wasm);
+            let legal = if negated { -4 } else { 4 };
+            let mut evaluate = |n: i64| {
+                module
+                    .evaluate(&wire(&params(&[("n", n)]), &bars))
+                    .map(|out| posture_signals(&out))
+            };
+            assert_same_signals(&evaluate(legal).expect(&what), &signals, &what);
+            vm_plot(&source, 0, &bars, "60", &[(3, legal)]).expect("a legal length");
+            if checked {
+                assert_eq!(
+                    evaluate(illegal).expect_err(&what),
+                    "Indicator failure: TA input length out of range"
+                );
+                let errors = vm_plot(&source, 0, &bars, "60", &[(3, illegal)]).expect_err(&what);
+                assert_eq!(
+                    (errors[0].kind, errors[0].bar_index),
+                    (pinewasm_vm::RuntimeErrorKind::InvalidTaLength, None),
+                    "{what}"
+                );
+                // The same instance still evaluates a legal length.
+                assert_same_signals(&evaluate(legal).expect(&what), &signals, &what);
+            } else {
+                assert_same_signals(&evaluate(illegal).expect(&what), &signals, &what);
+            }
+        }
+    }
+}
+
+/// A `ta.sma` or `ta.change` call of display code stays with the check of its length in a
+/// branch that the signal needs, unless the call reads the length on each bar. Any other
+/// call goes with its check, and all of them go with a branch that only they need.
+#[test]
+fn a_branch_of_the_signal_keeps_the_length_check_of_a_display_average() {
+    let bars = spaced_walk(80, 3_600_000, false);
+    for (call, stays) in [
+        ("ta.sma(close, n)", true),
+        ("ta.sma(close, n * 2)", true),
+        ("ta.change(close, n)", true),
+        ("ta.change(close, n * 2)", true),
+        ("ta.sma(close, math.max(n, -5))", false),
+        ("ta.ema(close, n * 2)", false),
+        ("ta.rsi(close, n)", false),
+        ("ta.rsi(close, n * 2)", false),
+    ] {
+        for (branches, stops) in [
+            ("if close > fast\n    side := 1.0\n    shown := @\n", stays),
+            (
+                "if close > fast\n    side := 1.0\nif close > fast\n    shown := @\n",
+                false,
+            ),
+        ] {
+            let branches = branches.replace('@', call);
+            let source = format!(
+                "indicator(\"BRANCH\")\n{DISPLAY_INPUTS}fast = ta.ema(close, 3)\nfloat side = 0.0\nfloat shown = na\n{branches}plot(side > 0 ? 1 : -1, \"Signal\")\nplot(shown)\n"
+            );
+            let signals = vm_posture(&source, 0, &bars, "60");
+            assert!(signals.len() > 10, "the fixture must actually trade");
+            let errors = vm_plot(&source, 0, &bars, "60", &[(3, 0)]).expect_err(call);
+            assert!(errors[0].bar_index.is_some(), "{call}: {errors:?}");
+            let wasm = compile_standalone_wasm_sliced(&source, 0, true).expect(call);
+            let result = StandaloneWasm::new(&wasm).evaluate(&wire(&params(&[("n", 0)]), &bars));
+            if stops {
+                assert_eq!(
+                    result.expect_err(&source),
+                    "Indicator failure: TA input length out of range"
+                );
+            } else {
+                let out = result.unwrap_or_else(|error| panic!("{error}\n{source}"));
+                assert_same_signals(&posture_signals(&out), &signals, &source);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_branch_that_only_decides_display_code_is_skipped() {
     // A statistics table rolled once a month: the roll is decided by
@@ -4120,6 +4730,74 @@ fn a_request_the_module_cannot_serve_names_the_failed_condition() {
             .ends_with("host.vm; request.security: it reads another symbol"),
         "{error}"
     );
+
+    // So does a symbol that the run works out, although it can be the chart's,
+    // and a timeframe that it works out from the chart's properties.
+    let importing = "standalone WebAssembly export requires a standalone-eligible program: \
+                     program would import host.vm";
+    let other = "; request.security: it reads another symbol";
+    let timeframe =
+        "; request.security: its timeframe is chosen by an expression rather than one input";
+    let program = "; request.security: its expression runs as a program of its own, which the \
+                   module does not carry";
+    // The host evaluates an expression for another symbol, and the refusal names that
+    // feature however the script gives the symbol.
+    let (price, expression) = ("request.security", "request.security_expression");
+    for (request, feature, reason) in [
+        ("\"NASDAQ:AAPL\", \"240\", close", price, other),
+        ("input.symbol(\"\"), \"240\", close", price, other),
+        (
+            "syminfo.prefix + \":\" + syminfo.ticker, \"240\", close",
+            price,
+            other,
+        ),
+        ("\"NASDAQ:AAPL\", \"240\", close[1]", expression, ""),
+        ("input.symbol(\"\"), \"240\", close[1]", expression, ""),
+        ("\"NASDAQ:AAPL\", \"240\", 7 % 4", expression, ""),
+        ("input.symbol(\"\"), \"240\", 7 % 4", expression, ""),
+        (
+            "syminfo.prefix + \":\" + syminfo.ticker, \"240\", close[1]",
+            expression,
+            "",
+        ),
+        (
+            "syminfo.tickerid, timeframe.isintraday ? \"240\" : \"W\", close",
+            price,
+            timeframe,
+        ),
+        (
+            "syminfo.tickerid, timeframe.isintraday ? \"240\" : \"W\", close[1]",
+            price,
+            timeframe,
+        ),
+        (
+            "syminfo.tickerid, timeframe.from_seconds(timeframe.in_seconds() * 4), close",
+            price,
+            timeframe,
+        ),
+        (
+            "syminfo.tickerid, timeframe.isintraday ? \"240\" : \"W\", bar_index",
+            price,
+            program,
+        ),
+    ] {
+        let source = format!("indicator(\"WORKED OUT\")\nx = request.security({request})\nplot(close > x ? 1 : -1, \"Signal\")\n");
+        let error = compile_standalone_wasm_sliced(&source, 0, true).expect_err(request);
+        assert_eq!(
+            error.to_string(),
+            format!("{importing}{reason}"),
+            "{request}"
+        );
+        assert_eq!(error.class(), pinewasm_aot::RefusalClass::Capability);
+        assert_eq!(host_features_of(&source, 0), [feature], "{request}");
+        let source = format!("strategy(\"WORKED OUT\")\nx = request.security({request})\nif close > x\n    strategy.entry(\"L\", strategy.long)\nplot(close > x ? 1 : -1, \"Signal\")\n");
+        let error = compile_standalone_wasm_sliced(&source, 0, true).expect_err(request);
+        assert_eq!(
+            error.to_string(),
+            format!("strategy feature unsupported for standalone WebAssembly: {feature}{reason}"),
+            "{request}"
+        );
+    }
 
     // An expression that runs as a program of its own needs the interpreter.
     let error = compile_standalone_wasm_sliced(

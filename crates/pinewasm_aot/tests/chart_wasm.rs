@@ -908,6 +908,101 @@ fn input_driven_requests_match_the_interpreter_on_each_run() {
     }
 }
 
+/// One linked module, whose runs work the symbol and the timeframe of its
+/// requests out: the chart's own symbol, which reads the chart's bars, another
+/// one, which reads the host's series, and strings that stop the run.
+#[test]
+fn worked_out_requests_match_the_interpreter_on_each_run() {
+    let requests = |symbol: &str| {
+        format!(
+            "//@version=6\nindicator(\"Worked out\")\ns = input.symbol(\"NASDAQ:AAPL\")\nn = input.int(7)\ntf = timeframe.from_seconds(timeframe.in_seconds() * (n + 0 % n))\nplot(request.security({symbol}, tf, close))\nplot(request.security({symbol}, tf, ta.sma(close, 2) - open, barmerge.gaps_on))\nplot(request.security({symbol}, timeframe.isdaily ? \"M\" : tf, close[1], lookahead = barmerge.lookahead_on))\nplot(request.security({symbol}, tf, 7 % 4))\nplot(request.security({symbol}, tf, close, barmerge.gaps_on))\nplot(request.security({symbol}, tf, close / open))\n[a, b] = request.security({symbol}, tf, [high, low - close])\nplot(a)\nplot(b)\nplot(request.security(syminfo.tickerid, tf, bar_index))\nplot(request.security(syminfo.prefix + \":\" + syminfo.ticker, timeframe.period, open))\n"
+        )
+    };
+    let mut data = synthetic_data(133);
+    data.syminfo.prefix = "NASDAQ".into();
+    data.syminfo.ticker = "AAPL".into();
+    data.syminfo.tickerid = "NASDAQ:AAPL".into();
+    let lane: Vec<f64> = (0..133).map(|bar| f64::from(bar) * 0.75).collect();
+    for name in ["security/X:Y/1W/close", "security/X:Y/3D/close"] {
+        data.request_data.insert(name.into(), lane.clone());
+    }
+    let program = compile_csil(&requests("s"));
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let direct = compile_csil(&requests("syminfo.tickerid"));
+    let text = |text: &str| InputValue::String(text.into());
+    for (symbol, n, agreement) in [
+        ("NASDAQ:AAPL", 7, Agreement::Finished),
+        ("AAPL", 7, Agreement::Finished),
+        ("", 3, Agreement::Finished),
+        ("X:Y", 7, Agreement::Finished),
+        ("X:Y", 3, Agreement::Finished),
+        ("Y:Z", 3, Agreement::Finished),
+        // A remainder by zero, and a month above it.
+        ("NASDAQ:AAPL", 0, Agreement::Stopped),
+        ("X:Y", 0, Agreement::Stopped),
+    ] {
+        let mut options = RunOptions::default();
+        options.inputs.insert(0, text(symbol));
+        options.inputs.insert(1, InputValue::Int(n));
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        let context = format!("{symbol:?} {n}");
+        assert_eq!(assert_agrees(&reference, &chart, &context), agreement);
+        let values = |outcome: &RunOutcome| -> Vec<Vec<Value>> {
+            let plots = outcome.plots.iter();
+            plots.map(|plot| plot.values.clone()).collect()
+        };
+        if agreement == Agreement::Stopped {
+            assert_eq!(
+                reference.errors[0].message,
+                "`request.security` timeframe cannot be worked out: an int in it overflows, or is divided by zero"
+            );
+        } else if symbol.contains('Y') {
+            let host: Vec<Value> = match symbol {
+                "X:Y" => lane.iter().copied().map(Value::Float).collect(),
+                _ => vec![Value::Na; 133],
+            };
+            assert_eq!(values(&reference)[0], host, "{context}");
+        } else {
+            assert_eq!(
+                values(&reference),
+                values(&run(&direct, &data, &options)),
+                "{context}"
+            );
+        }
+    }
+    // A timeframe below the chart's stops both only when the chart is read.
+    let below = compile_csil("//@version=6\nindicator(\"Below\")\ns = input.symbol(\"\")\nplot(bar_index > 4 ? request.security(s, timeframe.isdaily ? \"60\" : \"D\", close - open) : 0)\n");
+    let module = compile_chart_wasm_program(&below).expect("compiles");
+    for (symbol, agreement) in [("", Agreement::Stopped), ("X:Y", Agreement::Finished)] {
+        let mut options = RunOptions::default();
+        options.inputs.insert(0, text(symbol));
+        let reference = run(&below, &data, &options);
+        let chart = run_chart(&module, &below, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, symbol), agreement);
+        let bar = reference.errors.first().map(|error| error.bar_index);
+        assert_eq!(bar, symbol.is_empty().then_some(Some(5)));
+    }
+    // So does a length out of its range that the script calculates from an input.
+    let length = compile_csil("//@version=6\nindicator(\"Length\")\ns = input.symbol(\"\")\nn = input.int(10)\nplot(bar_index > 4 ? request.security(s, \"W\", ta.sma(close, n - 5)) : 0)\nplot(ta.rsi(close, 5))\n");
+    let module = compile_chart_wasm_program(&length).expect("compiles");
+    for (symbol, n, bar) in [
+        ("", 10, None),
+        ("", 7, None),
+        ("", 5, Some(5)),
+        ("X:Y", 5, None),
+    ] {
+        let mut options = RunOptions::default();
+        options.inputs.insert(0, text(symbol));
+        options.inputs.insert(1, InputValue::Int(n));
+        let reference = run(&length, &data, &options);
+        let chart = run_chart(&module, &length, &data, &options);
+        assert_agrees(&reference, &chart, symbol);
+        let error = reference.errors.first();
+        assert_eq!(error.map(|error| error.bar_index), bar.map(Some));
+    }
+}
+
 #[test]
 fn table_delete_aliases_refuse_native_and_run_through_run_program() {
     let source = r#"//@version=6

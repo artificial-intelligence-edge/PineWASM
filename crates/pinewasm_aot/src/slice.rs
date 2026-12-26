@@ -48,14 +48,22 @@
 //!   are a request whose program holds a `runtime.error` and any opcode this
 //!   pass does not know.
 //!
+//! What only erased code read goes with it: a request, the table row of a
+//! length, and the runtime ABI that they needed
+//! ([`pinewasm_csil::refit_erased_program`]).
+//!
 //! Erasing display code changes two things a caller can notice: a runtime
 //! error raised only by erased code no longer stops the run (a display loop
 //! that never ends included), and an erased instruction never costs more
 //! budget than it did (its first placeholder is charged one unit, the rest
-//! are free; see [`Sliced::budget_free`]).
+//! are free; see [`Sliced::budget_free`]). A length that is checked before the
+//! first bar is no such error: it is an input that the run refuses, whoever reads
+//! it (see [`Sliced::erased_lengths`]).
 
 use pinewasm_csil::{CsilInstr, CsilProgram, StackEffectRule};
-use pinewasm_hir::{CollectionFunc, DrawKind, OrderKind, PureFunc, TaInputTarget};
+use pinewasm_hir::{
+    CollectionFunc, DrawKind, OrderKind, PureFunc, TaFormulaOp, TaInputBinding, TaInputTarget,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Producers = BTreeSet<usize>;
@@ -95,6 +103,20 @@ pub(crate) struct Sliced {
     /// becomes several placeholders; charging each would make display code
     /// cost more erased than it did running.
     pub budget_free: BTreeSet<usize>,
+    /// The lengths that only erased code read and that a run checks before its
+    /// first bar. The program has no row for them, and the module still checks
+    /// them there, as the interpreter does.
+    pub erased_lengths: Vec<ErasedLength>,
+}
+
+/// An integer `ta.*` parameter whose row left the program with its last reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ErasedLength {
+    pub binding: TaInputBinding,
+    /// Postfix operations, when it is calculated from inputs.
+    pub formula: Option<Vec<TaFormulaOp>>,
+    /// The least and the greatest legal value.
+    pub bounds: (i64, i64),
 }
 
 /// The program with every instruction that cannot reach `anchor` erased, or
@@ -183,17 +205,31 @@ pub(crate) fn project_to_signal(program: &CsilProgram, anchor: Anchor) -> Option
     // before instruction-deleting passes; the sliced code is no longer an
     // optimization of it, and the standalone tier never reads it.
     main.budget_reference = None;
+    pinewasm_csil::refit_erased_program(&mut projected);
     pinewasm_csil::validate(&projected).ok()?;
+    let kept = &projected.ta_input_bindings;
+    let erased_lengths = program
+        .ta_input_bindings
+        .iter()
+        .filter(|binding| !binding.validate_on_call && !kept.contains(binding))
+        .map(|binding| {
+            Some(ErasedLength {
+                binding: *binding,
+                formula: program.ta_input_formula(binding.target).map(<[_]>::to_vec),
+                bounds: program.ta_input_bounds(binding)?,
+            })
+        })
+        .collect::<Option<_>>()?;
     Some(Sliced {
         program: projected,
         budget_free,
+        erased_lengths,
     })
 }
 
-/// An input-bound TA length lives in the instruction itself, and the
-/// validator requires each binding's target to appear exactly once. Such an
-/// instruction stays in place even when dead; it is cheap, native, and its
-/// operands may still be placeholders.
+/// Whether `instr` holds an input-bound TA length itself, as a `ta.sma` or
+/// `ta.change` of the chart does. Such an instruction stays in place even when
+/// dead; it is cheap, native, and its operands may still be placeholders.
 fn carries_input_binding(program: &CsilProgram, instr: &CsilInstr) -> bool {
     let target = match instr {
         CsilInstr::WindowMean { slot, .. } => TaInputTarget::Sma { slot: *slot },
@@ -282,9 +318,14 @@ fn erasable(program: &CsilProgram, instr: &CsilInstr) -> bool {
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. }
+        | CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::ReadTimeTf { .. }
         | CsilInstr::FootprintRowByPrice
         | CsilInstr::WindowMean { .. }
+        | CsilInstr::WindowMeanDynamic { .. }
+        | CsilInstr::WindowExtremumDynamic { .. }
+        | CsilInstr::WindowStatisticDynamic { .. }
+        | CsilInstr::EmaSimpleDynamic { .. }
         | CsilInstr::CallCollection { .. }
         | CsilInstr::CallTa { .. }
         | CsilInstr::IntAdd
@@ -910,9 +951,9 @@ impl Classes {
 /// object or drawing): the greatest solution of the rules below, so a value
 /// is handle-free only when every value it can be is.
 ///
-/// * constants, builtin and input reads, requests, arithmetic, comparisons
-///   and string concatenation are scalars (a string is immutable, so sharing
-///   one is not aliasing);
+/// * constants, builtin and input reads, requests, windows and averages,
+///   arithmetic, comparisons and string concatenation are scalars (a string is
+///   immutable, so sharing one is not aliasing);
 /// * a pure or TA call, and `Select`, is handle-free when all its operands
 ///   are, which covers a function that returns its argument;
 /// * a slot read is handle-free when every value stored to the slot is;
@@ -940,10 +981,15 @@ fn handle_free_nodes(program: &CsilProgram, flow: &Flow) -> Option<Vec<bool>> {
                     | CsilInstr::ReadBuiltin { .. }
                     | CsilInstr::ReadBuiltinDynamic { .. }
                     | CsilInstr::ReadInput { .. }
+                    | CsilInstr::ReadRequest { .. }
                     | CsilInstr::ReadSecurity { .. }
                     | CsilInstr::ReadSecurityExpr { .. }
                     | CsilInstr::ReadRequestProgram { .. }
                     | CsilInstr::WindowMean { .. }
+                    | CsilInstr::WindowMeanDynamic { .. }
+                    | CsilInstr::WindowExtremumDynamic { .. }
+                    | CsilInstr::WindowStatisticDynamic { .. }
+                    | CsilInstr::EmaSimpleDynamic { .. }
                     | CsilInstr::IntAdd
                     | CsilInstr::IntSub
                     | CsilInstr::IntMul

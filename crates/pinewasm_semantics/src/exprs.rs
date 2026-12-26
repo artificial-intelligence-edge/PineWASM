@@ -1621,6 +1621,9 @@ impl<'r> Analyzer<'r> {
     fn keep_run_constant_facts(&mut self, slot: SymbolId, value: &HirExpr) {
         let origin = self.active_origin(value);
         let source_closed = self.source_closed_active_expr_is_proven(value);
+        if let Some(request) = self.request_input_expr_origin(value, &origin) {
+            self.request_input_expr_origins.insert(slot, request);
+        }
         self.record_slot_origin(slot, origin, source_closed);
         if let Some(constant) = self.const_input_value_from_hir(value) {
             self.const_input_values.insert(slot, constant);
@@ -1819,7 +1822,8 @@ impl<'r> Analyzer<'r> {
         };
 
         if self.has_chart_code(&then_stmts) || self.has_chart_code(&else_stmts) {
-            return self.finish_if_expr(
+            let request = self.describe_choice_for_requests(&cond_hir, &then_hir, &else_hir);
+            let chosen = self.finish_if_expr(
                 cond_hir,
                 then_stmts,
                 then_hir,
@@ -1827,6 +1831,8 @@ impl<'r> Analyzer<'r> {
                 Some(else_hir),
                 span,
             );
+            self.keep_choice_for_requests(&chosen, request);
+            return chosen;
         }
         self.pending_stmts.extend(then_stmts);
         self.pending_stmts.extend(else_stmts);
@@ -2579,7 +2585,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// `cond ? when_true : when_false`, for two values of one type.
-    fn select_expr(cond: HirExpr, when_true: HirExpr, when_false: HirExpr) -> HirExpr {
+    pub(crate) fn select_expr(cond: HirExpr, when_true: HirExpr, when_false: HirExpr) -> HirExpr {
         HirExpr {
             ty: when_true.ty.clone(),
             qualifier: cond

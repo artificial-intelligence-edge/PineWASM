@@ -138,6 +138,7 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         CsilInstr::ReadInput { input } => format!("READ_INPUT {input}"),
         CsilInstr::ReadSecurity {
             selector,
+            symbol_input,
             source,
             htf_seconds,
             calendar_months,
@@ -145,12 +146,9 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
             lookahead_on,
             ..
         } => {
-            let prefix = selector
-                .as_ref()
-                .map(|s| format!("{s} "))
-                .unwrap_or_default();
             format!(
-                "READ_SECURITY {prefix}{} {htf_seconds} months={calendar_months:?} gaps={} lookahead={}",
+                "READ_SECURITY {}{} {htf_seconds} months={calendar_months:?} gaps={} lookahead={}",
+                symbol_text(selector.as_ref(), *symbol_input),
                 source.name().to_uppercase(),
                 if *gaps_on { "on" } else { "off" },
                 if *lookahead_on { "on" } else { "off" },
@@ -158,13 +156,16 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         }
         CsilInstr::ReadSecurityExpr {
             expr,
+            selector,
+            symbol_input,
             htf_seconds,
             calendar_months,
             gaps_on,
             lookahead_on,
             ..
         } => format!(
-            "READ_SECURITY_EXPR {} {htf_seconds} months={calendar_months:?} gaps={} lookahead={}",
+            "READ_SECURITY_EXPR {}{} {htf_seconds} months={calendar_months:?} gaps={} lookahead={}",
+            symbol_text(selector.as_ref(), *symbol_input),
             htf_expr_text(expr),
             if *gaps_on { "on" } else { "off" },
             if *lookahead_on { "on" } else { "off" },
@@ -293,6 +294,15 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         CsilInstr::Order { kind } => format!("ORDER strategy.{}", kind.member()),
         CsilInstr::Return => "RETURN".into(),
     }
+}
+
+/// The symbol operand of a request, with a space after it.
+fn symbol_text(selector: Option<&String>, symbol_input: Option<u32>) -> String {
+    let mut text = selector.map(|s| format!("{s} ")).unwrap_or_default();
+    if let Some(input) = symbol_input {
+        let _ = write!(text, "symbol=input{input} ");
+    }
+    text
 }
 
 /// Render a compound `request.security` [`HtfExpr`] tree in a compact,

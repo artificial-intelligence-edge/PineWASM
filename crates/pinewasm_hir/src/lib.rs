@@ -49,6 +49,19 @@ where
     }
 }
 
+/// Read a vector and give back the room that it grew by. The limits of a stored
+/// program count what its vectors reserve, so one that is read back may reserve
+/// no more than the one that was written.
+pub fn deserialize_exact_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let mut items = Vec::deserialize(deserializer)?;
+    items.shrink_to_fit();
+    Ok(items)
+}
+
 pub mod builtins;
 // Re-exported at the crate root so `pinewasm_hir::PureFunc` paths resolve.
 pub use builtins::*;
@@ -63,6 +76,9 @@ pub mod footprint;
 
 // The standalone module's request evaluator: which `HtfExpr` it carries.
 pub mod htf_shape;
+
+// Request symbols and timeframes that are worked out when the script runs.
+pub mod request_tree;
 
 // ---------------------------------------------------------------------------
 // Types and qualifiers
@@ -2284,7 +2300,9 @@ pub fn input_active_call_is_supported(function: &str) -> bool {
     input_active_call_argc_bounds(function).is_some()
 }
 
-/// Side-effect-free expression tree for the `active` input parameter.
+/// Side-effect-free expression tree for the `active` input parameter. The symbol
+/// and the timeframe of a request may be such a tree too, with the calls of
+/// [`request_tree::RequestCall`].
 ///
 /// It lets Settings hosts recompute enabled state from draft overrides
 /// immediately, including arithmetic, comparisons, logical expressions,
@@ -2795,12 +2813,14 @@ pub enum HtfExpr {
     /// integer inputs (`n * 2`, `a + b`). The VM evaluates the formula with
     /// the selected inputs before computing or costing the secondary context.
     /// `binding_target` names the chart-level binding whose
-    /// [`TaInputFormula`] row holds the same operations; a run-time `ta.ema`
-    /// length has no such row and carries `None`.
+    /// [`TaInputFormula`] row holds the same operations. A run-time `ta.ema`
+    /// length has no such row and carries `None`, and so does every length in
+    /// a request whose symbol the run works out.
     TaFormula {
         func: TaFunc,
         ta_slot: u32,
         binding_target: Option<TaInputTarget>,
+        #[serde(deserialize_with = "deserialize_exact_vec")]
         ops: Vec<TaFormulaOp>,
         default_length: u32,
         source: Box<HtfExpr>,
@@ -3125,13 +3145,17 @@ pub enum HirExprKind {
     /// modes. `selector=None` evaluates over the chart feed resampled to the
     /// higher timeframe and mapped back per chart bar (see
     /// `pinewasm_vm::resample`). `selector=Some(...)` is a host-provided
-    /// external-symbol series read from `MarketData::request_data`. Always a
+    /// external-symbol series read from `MarketData::request_data`, unless its
+    /// symbol is worked out in the run and turns out to be the chart's. Always a
     /// `series float` (an HTF gap / not-yet-available bucket reads `na`).
     ReadSecurity {
         selector: Option<String>,
+        /// The string input that is the symbol. `selector` names its default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol_input: Option<u32>,
         source: BuiltinSeries,
         htf_seconds: i64,
-        /// Hex-encoded input-stable string expression selected once per run.
+        /// The tree that the timeframe is worked out from ([`request_tree`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeframe_expr: Option<String>,
         /// Calendar-month multiplier for `M` timeframes. `None` preserves the
@@ -3147,8 +3171,19 @@ pub enum HirExprKind {
     /// the compact sub-program tree; `htf_seconds`/`gaps_on`/`lookahead_on`
     /// carry the same meaning as [`HirExprKind::ReadSecurity`]. Always a
     /// `series float`.
+    ///
+    /// With a `selector`, the symbol is worked out in the run. It names the
+    /// host's series for another symbol, and `expr` runs when the symbol is the
+    /// chart's. A request for a symbol that is known to be another one is a
+    /// [`HirExprKind::ReadRequest`].
     ReadSecurityExpr {
-        expr: HtfExpr,
+        /// Boxed, so that this rare node does not set the size of every other.
+        expr: Box<HtfExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        /// The string input that is the symbol. `selector` names its default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol_input: Option<u32>,
         htf_seconds: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeframe_expr: Option<String>,
@@ -3161,7 +3196,7 @@ pub enum HirExprKind {
     /// `request.security(sym, tf, expr)` for an `expression` that runs as a
     /// program of its own ([`HirProgram::request_programs`]) on the bars of the
     /// requested timeframe. Reads its output number `output`; the other fields
-    /// carry the same meaning as [`HirExprKind::ReadSecurity`].
+    /// carry the same meaning as [`HirExprKind::ReadSecurityExpr`].
     ReadRequestProgram {
         program: u32,
         output: u32,
@@ -3496,6 +3531,10 @@ pub enum HirExprKind {
         end_row: Box<HirExpr>,
     },
 }
+
+// Every expression takes the room of the largest one. What few hold goes in a box.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<HirExpr>() <= 136);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HirStmt {
@@ -4302,6 +4341,7 @@ fn dump_expr_kind(
             );
         }
         HirExprKind::ReadSecurityExpr {
+            selector,
             htf_seconds,
             gaps_on,
             lookahead_on,
@@ -4309,7 +4349,11 @@ fn dump_expr_kind(
         } => {
             let _ = writeln!(
                 out,
-                "ReadSecurityExpr [{htf_seconds}s] gaps={} lookahead={} : {ty}",
+                "ReadSecurityExpr {}[{htf_seconds}s] gaps={} lookahead={} : {ty}",
+                selector
+                    .as_ref()
+                    .map(|s| format!("{s} "))
+                    .unwrap_or_default(),
                 if *gaps_on { "on" } else { "off" },
                 if *lookahead_on { "on" } else { "off" },
             );

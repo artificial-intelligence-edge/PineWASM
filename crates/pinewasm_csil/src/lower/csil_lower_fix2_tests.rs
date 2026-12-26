@@ -220,6 +220,7 @@ impl Gen {
             7 => MirInstr::ReadSecurity {
                 dst: self.fresh(),
                 selector: self.rng.chance(1, 2).then(|| "sym".to_string()),
+                symbol_input: None,
                 source: BuiltinSeries::Close,
                 htf_seconds: 3600,
                 timeframe_expr: None,
@@ -230,7 +231,9 @@ impl Gen {
             },
             8 => MirInstr::ReadSecurityExpr {
                 dst: self.fresh(),
-                expr: HtfExpr::Const(2.5),
+                expr: Box::new(HtfExpr::Const(2.5)),
+                selector: None,
+                symbol_input: None,
                 htf_seconds: 60,
                 timeframe_expr: None,
                 calendar_months: Some(1),
