@@ -133,7 +133,7 @@ mod tests {
         for f in &p.functions {
             for i in &f.code {
                 if let CsilInstr::ReadSecurityExpr { expr, .. } = i {
-                    s.events.push(Event::Secondary(expr.clone()));
+                    s.events.push(Event::Secondary((**expr).clone()));
                 }
             }
         }
@@ -179,7 +179,9 @@ mod tests {
             },
             CsilInstr::CallTa { state: u32::MAX },
             CsilInstr::ReadSecurityExpr {
-                expr: HtfExpr::BoolResult(Box::new(HtfExpr::Const(4.5))),
+                expr: Box::new(HtfExpr::BoolResult(Box::new(HtfExpr::Const(4.5)))),
+                selector: None,
+                symbol_input: None,
                 htf_seconds: -1,
                 timeframe_expr: None,
                 calendar_months: None,
@@ -208,7 +210,9 @@ mod tests {
             CsilInstr::CallTa { state: 0 },
             CsilInstr::CallTa { state: u32::MAX },
             CsilInstr::ReadSecurityExpr {
-                expr: HtfExpr::Const(-0.0),
+                expr: Box::new(HtfExpr::Const(-0.0)),
+                selector: None,
+                symbol_input: None,
                 htf_seconds: 60,
                 timeframe_expr: Some("dynamic".into()),
                 calendar_months: Some(1),

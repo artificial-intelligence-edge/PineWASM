@@ -9258,6 +9258,8 @@ mod day_session_buckets;
 mod exchange_timezones;
 #[path = "tests/request_runs.rs"]
 mod request_runs;
+#[path = "tests/request_selectors.rs"]
+mod request_selectors;
 #[path = "tests/run_sized_buffers.rs"]
 mod run_sized_buffers;
 #[path = "tests/time_htf_realtime.rs"]
@@ -27530,13 +27532,11 @@ fn security_input_history_binding_work_obeys_instruction_budget() {
     let mut expanded = original.clone();
     let mut changed = false;
     for instr in &mut expanded.functions[0].code {
-        if let pinewasm_csil::CsilInstr::ReadSecurityExpr {
-            expr: HtfExpr::HistoryInput { offset, .. },
-            ..
-        } = instr
-        {
-            *offset = tree(9);
-            changed = true;
+        if let pinewasm_csil::CsilInstr::ReadSecurityExpr { expr, .. } = instr {
+            if let HtfExpr::HistoryInput { offset, .. } = &mut **expr {
+                *offset = tree(9);
+                changed = true;
+            }
         }
     }
     assert!(changed);

@@ -400,10 +400,15 @@ impl<'r> Analyzer<'r> {
         sites.sort_by_key(|site| (site.span.source, site.span.start, site.span.end, site.value));
         sites.dedup();
         for site in sites {
+            let place = if site.follows_on_chart {
+                "for another symbol than the chart's"
+            } else {
+                "inside this `request.*()` call"
+            };
             self.warning(
                 codes::W0010,
                 format!(
-                    "`{}` argument `{}` is calculated from an input, so inside this `request.*()` call it keeps the value the input defaults give ({})",
+                    "`{}` argument `{}` is calculated from an input, so {place} it keeps the value the input defaults give ({})",
                     site.func, site.param, site.value
                 ),
                 site.span,

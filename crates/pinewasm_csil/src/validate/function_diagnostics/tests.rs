@@ -132,7 +132,9 @@ fn htf_diagnostic_precedes_fatal_typed_error() {
         &mut p,
         vec![
             ReadSecurityExpr {
-                expr: pinewasm_hir::HtfExpr::InputSource { input: u32::MAX },
+                expr: Box::new(pinewasm_hir::HtfExpr::InputSource { input: u32::MAX }),
+                selector: None,
+                symbol_input: None,
                 htf_seconds: 60,
                 timeframe_expr: None,
                 calendar_months: None,
@@ -273,7 +275,9 @@ fn visited_htf_policy_failure_and_panic_are_not_swallowed() {
         &mut p,
         vec![
             ReadSecurityExpr {
-                expr: pinewasm_hir::HtfExpr::InputSource { input: u32::MAX },
+                expr: Box::new(pinewasm_hir::HtfExpr::InputSource { input: u32::MAX }),
+                selector: None,
+                symbol_input: None,
                 htf_seconds: 60,
                 timeframe_expr: None,
                 calendar_months: None,

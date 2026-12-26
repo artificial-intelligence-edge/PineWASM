@@ -1111,27 +1111,77 @@ grouped into alias classes (a value that provably cannot be a heap handle,
 such as a number read from an object field every write to which is a number,
 joins none), and `runtime.error`, a request whose
 [program](runtime.md#requested-expressions-that-run-as-programs) holds one,
-`math.random` and unknown opcodes are always live. An input-bound TA length stays
-in place. The sliced
-program is re-validated, and if an indicator's slice does not compile the
-whole program is compiled as before. A strategy's slice is its last attempt
-(see below), so its refusal is the one reported.
+`math.random` and unknown opcodes are always live. A `ta.sma` or `ta.change` call
+of the chart whose length follows inputs stays in place, with the check of that length,
+unless the call reads the length on each bar. What else only erased code read goes with
+it: a request, also one that the module cannot serve, the table row of a length, and the
+runtime ABI that they needed. The sliced program is re-validated, and if an indicator's
+slice does not compile the whole program is compiled as before. A strategy's slice is its
+last attempt (see below), so its refusal is the one reported.
+
+Display code can still refuse the script in these cases
+(`display_code_that_a_module_cannot_leave_out`):
+
+- `runtime.error`, `math.random`, and a request whose program holds a
+  `runtime.error`. They always stay, and a module can run none of them. That includes
+  the errors that the compiler adds: for a step in `for ... by` that is not a positive
+  literal, and for a map that changes while a `for ... in` walks it.
+- A drawing, an object or a collection that is in one alias class with a collection or
+  an object that the output reads. It is stored there, it takes a value straight out of
+  there, or a choice gives a value from either. What a call on the collection returns
+  counts as taken out of it, also when it is a number, an index into another array, or
+  what decides a choice between two constants. Examples beside a signal that reads
+  `levels` are `label.new(bar_index, levels.get(0))`, `label.new(bar_index, levels.avg())`
+  and `label.new(bar_index, high, levels.includes(close) ? "a" : "b")`. The class then
+  stays, with everything that goes into it, such as a request that another label shows.
+  What a calculation or a comparison gives, as in `levels.avg() + 0` or
+  `levels.includes(close) == true`, joins no class.
+- A call that a module cannot run, on a collection of such a class. Examples are
+  `levels.median()` and `levels.copy()`;
+  [section 13](#13-native-heap-and-run-selection) lists the calls that a module can run.
+  The slice leaves out `get`, `first`, `last`, `size`, `includes`, `indexof`,
+  `lastindexof`, `sum`, `avg`, `min` and `max`, and takes every other call for a change of
+  the collection. So `levels.median() + 0` refuses the module as well. An array that
+  display code fills for itself avoids that.
+- `table.copy`, `table.delete`, a second `table.new`, a `table.new` that is not the
+  initializer of a `var`, an `input.source` whose default is `hl2`, `hlc3`, `ohlc4` or
+  `hlcc4`, an `input.color` whose default has a fraction in its transparency, a text
+  input that lists the same option twice, an input whose title gives a parameter name of
+  more than 255 characters, and more than 500 inputs. These rules hold for the whole
+  script, sliced or not.
+- Many windows whose lengths are inputs, such as 128 calls of `ta.sma(close, length)`.
+  Each keeps the room for its longest legal length, also when only display code reads
+  it, and together they exceed the memory of a module.
 
 The slice trades the projection's failure equivalence for acceptance, which
-is why it is opt-in. With it off (the Rust default) the artifact reproduces
-every failure of the interpreter run but one, the cumulative-budget stop
-described under the run budget below, and writes every plot lane. With it on,
-the designated plot is unchanged wherever the interpreter run succeeds, but a
-runtime error raised only by erased code no longer stops the run (a display
+is why it is opt-in. With it off (the Rust default) the artifact writes every
+plot lane and reproduces the failures of the interpreter run, apart from the
+cumulative-budget stop described under the run budget below and the differences
+listed for same-symbol requests below, such as the error of a request below the
+chart timeframe (`a_whole_module_runs_a_request_below_the_chart_timeframe`). With
+it on, the designated plot is unchanged wherever the interpreter run succeeds, but
+a runtime error raised only by erased code no longer stops the run (a display
 loop that never ends included), an erased collection no longer counts against
-the heap budget, an erased instruction never costs more instruction budget
-than it did, and plot lanes other than the designated one are not written.
+the heap budget, an erased instruction costs at most one unit of the instruction
+budget and never more than it did, and plot lanes other than the designated one
+are not written.
+A length that the interpreter checks before the first bar is still checked there,
+whoever reads it: one out of range stops the run with status 12. A check that
+waits for its call or its request goes with it, such as that of a length which the
+call reads on each bar. What changes an array or object of a class that the output
+reads is not erased, and neither is what that change needs: the value that it stores,
+the condition before it and the loop around it. Their errors stop the run, a spent
+instruction budget included
+(`a_display_array_that_is_tied_to_the_signal_keeps_its_errors`). An example is
+`shown.set(7, close)` after `shown = array.from(levels.get(0), close)`. With
+`levels.get(0) + 0` there the array is erased, and its error with it.
 `compileStandaloneWasmProgram` turns it on unless the host passes
 `signal_slice: false`. Indicator-type modules are never sliced.
 
 A `strategy()` source reports what its broker did and, on request, the value
 of every plot, so its slice is anchored to its orders and its plot values
-instead of one plot, and every plot lane is still written. Order comments
+instead of one plot, and every plot lane is still written. A strategy with neither an
+order nor a plot is always compiled whole. Order comments
 (`comment` and its per-fill variants) remain live because trade results expose
 them. Alert messages reach no output and are erased with the rest. A comment
 that needs unsupported dynamic string operations now refuses the standalone
@@ -1182,6 +1232,10 @@ the call, here and in a strategy's `StrategyFeatureUnsupported` alike.
 over a fixed-width timeframe or calendar weeks or months (`W`, `2W`, `M`,
 `3M`; see "Calendar weeks and months" below): a plain price series (`open`, `high`, `low`,
 `close`, `volume`, `hl2`, `hlc3`, `ohlc4`, `hlcc4`) or a compound expression.
+A symbol or a timeframe that the run
+[works out](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), such
+as `input.symbol("")` or `timeframe.isintraday ? "D" : "W"`, can be the chart's own,
+but the module does not serve such a request.
 Each request is a key-table entry of kind 4; after the bars are loaded the
 runtime resamples them into one extra lane per request with the interpreter's
 same-feed model: buckets on the exchange's clock and session (see "The
@@ -1253,7 +1307,7 @@ A binding with `validate_on_call`, direct or calculated, is checked where its
 call runs: a reached chart call stops with status 12. A request can share that
 call's binding, and a signal slice can remove the chart call when only the
 request uses its value; the request then stops with status 14. The slice never
-removes a `ta.sma` or `ta.change` call that follows inputs, so those stop with
+removes a `ta.sma` or `ta.change` call with such a binding, so those stop with
 status 12. An `input.source` inside the
 expression reads its declared default, as everywhere in standalone
 WebAssembly. A destructured
@@ -1281,7 +1335,7 @@ of a strategy's `StrategyFeatureUnsupported` gains one
 example `; request.security: the expression has 17 ta.* calls; the module
 carries at most 16`. The reasons also cover a plain series read from another
 symbol, a calendar week or month literal in a spelling the module does not
-read, a timeframe chosen by an expression, and a timeframe no option of which
+read, a timeframe worked out by an expression, and a timeframe no option of which
 the module can serve. The error's kind, class, site and feature are unchanged.
 A true/false request result is still refused earlier, as a type conflict.
 

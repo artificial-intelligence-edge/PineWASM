@@ -20,6 +20,7 @@ mod plot_table;
 mod proof_branch_view;
 mod proof_literal;
 mod proof_scalar_view;
+mod request_selectors;
 mod ta_inputs;
 mod text;
 mod translation_validation;
@@ -27,8 +28,8 @@ mod validate;
 
 pub use history::{MAX_DYNAMIC_WINDOW_DEPTH, MIN_HISTORY_DEPTH};
 pub use lower::{
-    lower_mir, lower_mir_validated, lower_mir_with_pass_record, CoalescingCapture, LowerError,
-    LoweredWithPassRecord, PassSnapshot,
+    lower_mir, lower_mir_validated, lower_mir_with_pass_record, refit_erased_program,
+    CoalescingCapture, LowerError, LoweredWithPassRecord, PassSnapshot,
 };
 pub use proof_branch_view::{
     ProofBoundBranchView, ProofBranchInstr, ProofBranchView, ProofBranchViewError,
@@ -106,6 +107,14 @@ pub const TA_LENGTH_CALL_ABI_VERSION: u32 = 4;
 /// ([`CsilProgram::request_programs`]) require this ABI. It includes everything
 /// the lower versions allow.
 pub const REQUEST_PROGRAM_ABI_VERSION: u32 = 5;
+/// A request whose symbol the run works out requires this ABI, and so does one
+/// with a tree that begins with [`pinewasm_hir::request_tree::RUN_TREE_PREFIX`].
+/// It includes everything the lower versions allow. Readers without it reject
+/// such programs instead of reading `na` for the chart's own symbol. A program
+/// from an older compiler with a price of such a symbol
+/// ([`CsilInstr::ReadSecurity`] without a `symbol_input`) declares a lower
+/// version and stays valid.
+pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
@@ -186,7 +195,9 @@ pub struct BudgetReference {
     /// [`BUDGET_REFERENCE_VERSION`] (those three, then flow-sensitive aliases
     /// and jump threading). Validation replays exactly that pipeline.
     pub version: u32,
+    #[serde(deserialize_with = "pinewasm_hir::deserialize_exact_vec")]
     pub code: Vec<CsilInstr>,
+    #[serde(deserialize_with = "pinewasm_hir::deserialize_exact_vec")]
     pub source_map: Vec<Span>,
     pub max_stack: u32,
 }
@@ -339,9 +350,13 @@ fn instruction_bytes(instr: &CsilInstr, bytes: usize) -> Option<usize> {
             .checked_mul(std::mem::size_of::<CellAttr>())?,
         CsilInstr::ReadSecurityExpr {
             expr,
+            selector,
             timeframe_expr,
             ..
-        } => htf_boxes(expr)?.checked_add(timeframe_expr.as_ref().map_or(0, String::capacity))?,
+        } => htf_boxes(expr)?
+            .checked_add(std::mem::size_of::<HtfExpr>())?
+            .checked_add(selector.as_ref().map_or(0, String::capacity))?
+            .checked_add(timeframe_expr.as_ref().map_or(0, String::capacity))?,
         _ => 0,
     };
     bytes.checked_add(extra)
@@ -716,7 +731,10 @@ pub enum CsilInstr {
     /// RESAMPLED to `htf_seconds`, mapped back onto this chart bar honoring
     /// `gaps`/`lookahead` (see `pinewasm_vm::resample` and docs/runtime.md,
     /// "secondary contexts"). With `selector=Some(...)`, read the host-provided
-    /// external-symbol series from `MarketData::request_data`.
+    /// external-symbol series from `MarketData::request_data`. A selector whose
+    /// symbol is worked out in the run reads the chart feed when that symbol is
+    /// the chart's (docs/runtime.md, "Symbols and timeframes that are worked out
+    /// in the run").
     /// `htf_seconds` is positive literal seconds, zero for the chart period,
     /// or `-(input_id + 1)` for a run-constant string input. `gaps_on` yields `na`
     /// between HTF closes; `lookahead_on` reads the forming bucket (repaints).
@@ -726,6 +744,9 @@ pub enum CsilInstr {
     /// Metering: costs 1 unit (the VM memoizes the resampled series per run).
     ReadSecurity {
         selector: Option<String>,
+        /// The string input that is the symbol; `selector` names its default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol_input: Option<u32>,
         source: BuiltinSeries,
         #[serde(deserialize_with = "pinewasm_hir::deserialize_i64_number_or_string")]
         htf_seconds: i64,
@@ -747,8 +768,17 @@ pub enum CsilInstr {
     /// Metering: costs 1 unit (the VM memoizes the whole back-mapped series per
     /// site per run). Pushes **bool** when the tree has an `HtfExpr::BoolResult`
     /// root, otherwise **float**. An HTF gap or `na` sub-result reads `na`.
+    ///
+    /// A `selector` names the host's series for a symbol that is worked out in
+    /// the run. The tree then runs when that symbol is the chart's.
     ReadSecurityExpr {
-        expr: HtfExpr,
+        /// Boxed, so that this rare instruction does not set the size of every other.
+        expr: Box<HtfExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        /// The string input that is the symbol; `selector` names its default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol_input: Option<u32>,
         #[serde(deserialize_with = "pinewasm_hir::deserialize_i64_number_or_string")]
         htf_seconds: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1114,6 +1144,7 @@ pub enum CsilInstr {
     /// is a structured runtime error. Metering: `attrs.len()` units (min 1).
     /// See docs/ir.md (table cells).
     SetCell {
+        #[serde(deserialize_with = "pinewasm_hir::deserialize_exact_vec")]
         attrs: Vec<CellAttr>,
     },
     /// Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table
@@ -1158,6 +1189,14 @@ pub enum CsilInstr {
     /// End of the per-bar program.
     Return,
 }
+
+// Each instruction of a program takes the room of the largest one, and the limits on
+// stored programs and on a run's memory count it. What few instructions hold goes in
+// a box.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<CsilInstr>() <= 96);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<CsilInstr>() <= 64);
 
 /// A context-free stack rule for one CSIL instruction.
 ///

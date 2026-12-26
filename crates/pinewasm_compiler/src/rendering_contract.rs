@@ -727,6 +727,10 @@ pub fn rendering_contract() -> serde_json::Value {
                     "requestPrograms",
                     json(pinewasm_csil::REQUEST_PROGRAM_ABI_VERSION),
                 ),
+                (
+                    "requestSelectors",
+                    json(pinewasm_csil::REQUEST_SELECTOR_ABI_VERSION),
+                ),
             ]),
         ),
         (
@@ -1306,7 +1310,8 @@ mod tests {
                 "distanceScans": pinewasm_csil::INDEXED_SCAN_ABI_VERSION,
                 "taInputFormulas": pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION,
                 "taLengthCalls": pinewasm_csil::TA_LENGTH_CALL_ABI_VERSION,
-                "requestPrograms": pinewasm_csil::REQUEST_PROGRAM_ABI_VERSION
+                "requestPrograms": pinewasm_csil::REQUEST_PROGRAM_ABI_VERSION,
+                "requestSelectors": pinewasm_csil::REQUEST_SELECTOR_ABI_VERSION
             })
         );
         assert_eq!(

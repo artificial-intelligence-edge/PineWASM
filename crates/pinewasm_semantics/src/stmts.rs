@@ -3710,13 +3710,21 @@ impl<'r> Analyzer<'r> {
         // pending statements run once before it: keep them inline.
         let names = self.names_found();
         let around = self.loop_around(for_stmt.span, &for_stmt.end, &for_stmt.body);
+        // What a request in the loop is worked out from is checked below. The start and
+        // the step are not in the loop, but a request in them is noted only inside another
+        // loop, and that one changes whatever this one does.
+        let looped = self.looped_arguments.len();
+        let symbols = self.symbols.len();
+        let hoisted = self.pending_stmts.len();
         let (start, end, step) = self.without_arg_order_captures(|this| {
             let start = this.analyze_expr(&for_stmt.start);
             let noted = this.newer_requests.len();
+            let worked_out = this.looped_arguments.len();
             this.repeated_operand_depth += 1;
             let end = this.analyze_expr(&for_stmt.end);
             this.repeated_operand_depth -= 1;
             this.refuse_in_end_bound(noted, for_stmt.end.span());
+            this.looped_arguments.truncate(worked_out);
             let step = for_stmt.step.as_ref().map(|s| this.analyze_expr(s));
             (start, end, step)
         });
@@ -3844,6 +3852,9 @@ impl<'r> Analyzer<'r> {
         self.branch_depth -= 1;
         self.loop_depth -= 1;
         self.scopes.pop();
+        let bounds = self.pending_stmts.split_off(hoisted);
+        self.refuse_looped_arguments(looped, symbols, &[&body, &bounds]);
+        self.pending_stmts.extend(bounds);
 
         let result = if return_value {
             let tail = match body.last() {
@@ -4480,6 +4491,8 @@ impl<'r> Analyzer<'r> {
     pub(crate) fn analyze_while(&mut self, while_stmt: &ast::WhileStmt) -> Option<HirStmt> {
         let span = while_stmt.span;
         let saved_pending = std::mem::take(&mut self.pending_stmts);
+        let looped = self.looped_arguments.len();
+        let symbols = self.symbols.len();
         let reported = self.diagnostics.mark();
         // The condition is tested again after the body, so it is analyzed
         // after it: a value from before the loop is then no longer taken for a
@@ -4499,6 +4512,7 @@ impl<'r> Analyzer<'r> {
         self.repeated_operand_depth -= 1;
         self.end_loop_around(&body);
         let hoisted = std::mem::replace(&mut self.pending_stmts, saved_pending);
+        self.refuse_looped_arguments(looped, symbols, &[&body, &hoisted]);
         if !cond.ty.is_error() && cond.ty != Type::Bool {
             self.error(
                 codes::E0208,

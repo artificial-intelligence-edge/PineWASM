@@ -174,8 +174,10 @@ carry timestamps only; the VM derives requested values from OHLCV.
 `requestBars` maps timeframe keys to complete OHLCV/time feeds for same-symbol
 requested bars, preserving higher-timeframe history omitted by sparse chart
 bars. These feeds require aligned, ordered arrays spanning the chart history.
-A chart-relative request (`""`, `timeframe.period`, or a timeframe input that
-selects `""`) reads the chart's own bars and ignores both lanes.
+A chart-relative request (`""`, `timeframe.period`, a timeframe input that
+selects `""`, or a
+[worked-out timeframe](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run)
+that is the chart's own) reads the chart's own bars and ignores both lanes.
 An incremental append with authoritative clocks requires rebuilding a complete
 history snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
@@ -309,6 +311,72 @@ const crossScript: RunOptions = {
   externalSources: new Map([[4, { source, values: [null, 1, -1] }]]),
 };
 ```
+
+## Series for symbols that are worked out in the run
+
+`MarketData.requestData` holds the series that `request.security` reads for other
+symbols, one number for each chart bar, by the name of the request. A host finds
+the names in the program, whose instructions are plain data in
+`program.functions[0].code`, although the TypeScript type declares only its inputs.
+Each instruction that can read such a series is an object with the key
+`ReadSecurity`, `ReadSecurityExpr` or `ReadRequest`, and has a `selector`. When the
+script writes the symbol and the timeframe out, the selector is the name:
+
+- `security/<symbol>/<timeframe>/<source>` for a price;
+- `security_expression/<symbol>/<timeframe>/<gaps>/<lookahead>/<expression>` for an
+  expression, which the host evaluates on that symbol and maps to the chart's bars
+  with these merge modes. A price of a worked-out symbol with a mode on is an
+  expression too, such as `s5:close`.
+
+The symbol and the timeframe can also be
+[worked out in the run](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run)
+from inputs and the chart's properties. The selector then holds what they are
+worked out from, and the name is known only with the inputs and the chart of the
+run. A host puts the two strings in their places:
+
+1. **The symbol.** An instruction with a `symbol_input` reads the string that the
+   run selects for that input; the selector shows the input's default. Otherwise
+   the symbol in the selector is one of these:
+   - `@input_expr+` or `@run_expr+` and the lower-case hex of UTF-8 JSON: an
+     `InputActiveExpression` to evaluate. A call without arguments is a property of
+     the chart by its Pine name, such as `syminfo.prefix`. The other calls are
+     `str.tostring`, `math.max`, `math.min`, `timeframe.in_seconds` and
+     `timeframe.from_seconds`;
+   - `@basecurrency+` and the hex of a text: `syminfo.basecurrency` and that text;
+   - anything else: the symbol itself.
+2. **The timeframe.** `security_chart/<symbol>/...` and
+   `security_expression_chart/<symbol>/...` have none: it is `MarketData.timeframe`.
+   `security_input/<id>/<symbol>/...` and
+   `security_expression_input/<id>/<symbol>/...` name the input that selects it.
+   Otherwise it follows the symbol, as itself or as a tree. A timeframe that is `na`
+   or `""` is `MarketData.timeframe`. Any other is the string as it is, also when it
+   is another spelling of the chart's own timeframe.
+3. **The name.** The two forms above, without `_chart` or `_input`, with the rest of
+   the selector unchanged.
+
+For the script line
+
+```pine
+request.security("BINANCE:" + syminfo.basecurrency + "USDT", timeframe.period, close)
+```
+
+on a one-hour chart of `COINBASE:BTCUSD`, that name is
+`security/BINANCE:BTCUSDT/60/close`.
+
+A symbol that turns out to be `na`, `""`, `syminfo.tickerid`,
+`syminfo.prefix + ":" + syminfo.ticker` or `syminfo.ticker` reads the chart's own
+bars and needs no series. A series that the host does not supply is `na` on every
+bar, and the run does not report it.
+
+Supply only the series that the requests of this run ask for, and build
+`requestData` again when an input or the chart changes. A series that is left over
+from an earlier run is read without an error in two cases:
+
+- under the name of the chart's own symbol, it is read before the chart's bars;
+- under the default of a symbol input, it is read when the series of the selected
+  symbol is missing, also when that symbol is the chart's own, unless another
+  request of the script asks for it. This is for hosts that take the selector of a
+  symbol input as the name.
 
 ## Libraries
 
@@ -452,10 +520,25 @@ max_collection_elements?, signal_slice?, held_text_inputs? })` targets the stric
 `signal_plot` accepts a JavaScript `number` or `bigint`, matching its Rust
 `usize` boundary. Each optional property also accepts explicit `null`, with the
 same effect as omitting it. `signal_slice` defaults to `true`: only what can
-reach the designated plot is compiled, so display code cannot refuse the
-script or fail the run (see the signal slice in
-[aot.md](aot.md#12-standalone-webassembly-interfaces)); pass `false` for an
-artifact that reproduces every failure of the interpreter run.
+reach the designated plot is compiled. Display code then refuses the script only
+in the cases that [aot.md](aot.md#12-standalone-webassembly-interfaces) lists for
+the signal slice, such as `runtime.error`, `math.random` and a second `table.new`.
+Most of its errors no longer stop the run. These still can:
+
+- a `ta.*` length that follows inputs and is out of range;
+- an error in a change of an array or object that the signal reads, or that is tied to
+  one in a way that the list in aot.md describes, and an error in what such a change
+  needs;
+- the instruction budget, where display code stands in a loop that the signal or such a
+  change needs.
+
+A `strategy()` source is compiled whole when it can be, and `false` compiles every source
+whole. A whole module reproduces the failures of the interpreter run, those of display
+code included, except where aot.md documents a difference: in the run budget and in
+[same-symbol requests](aot.md#12-standalone-webassembly-interfaces). For example, a
+request for minutes below the chart's timeframe stops the interpreter run with an error,
+while the module returns values.
+
 `held_text_inputs` is a `Map<number, string>` keyed by input declaration id,
 like `RunOptions.inputs`. As there, the decoder reads any iterable of
 `[id, text]` pairs (an array of pairs or a generator, for example), but `Map`
@@ -485,8 +568,9 @@ limit is refused with kind `StandaloneWasmInvalidOptions` and site
 Concatenation, `str.*` calls, ordering comparisons and `time()` session or
 timeframe arguments that read a held value are still refused, and a held
 calendar-week or calendar-month timeframe still refuses the
-`request.security` that reads it. A hold changes nothing the compiler fixed
-from the input's default, such as a `request.security` symbol. Unknown option
+`request.security` that reads it. A `request.security` whose symbol is an
+input is refused, whether the input is held or not, unless the signal slice can
+leave it out because only display code reads it. Unknown option
 names are ignored, so if a refusal still names `input.string with no options
 list` after holding, check that the property is spelled `held_text_inputs`.
 Success returns `{ wasm, moduleType, signalPlot,

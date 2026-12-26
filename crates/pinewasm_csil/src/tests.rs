@@ -492,6 +492,7 @@ fn validator_rejects_malformed_request_programs() {
         ("may not contain READ_SECURITY", |p| {
             p.request_programs[0].program.functions[0].code[0] = CsilInstr::ReadSecurity {
                 selector: None,
+                symbol_input: None,
                 source: pinewasm_hir::BuiltinSeries::Close,
                 htf_seconds: 3600,
                 timeframe_expr: None,
@@ -660,6 +661,218 @@ fn validator_rejects_malformed_request_programs() {
             .iter()
             .any(|error| error.to_string().contains("may not contain LOG")),
         "{errors:?}"
+    );
+}
+
+/// The limits on the copy of the unoptimized code count what its vectors reserve.
+/// Growing one leaves spare room. A program that is read back must take no more than
+/// the compiler counted, or it could be refused.
+#[test]
+fn the_unoptimized_copy_takes_the_same_room_after_a_round_trip() {
+    let program = compile_to_csil(
+        "//@version=6\nindicator(\"Copy\")\nn = input.int(3)\nunused = close\nkept = unused\nplot(kept)\nvar t = table.new(position.top_right, 1, 1)\ntable.cell(t, 0, 0, \"a\")\nplot(request.security(syminfo.tickerid, \"1W\", ta.sma(close, n + 2)))\n",
+    );
+    let bytes = |program: &CsilProgram| {
+        let copy = program.functions[0].budget_reference.as_ref();
+        let copy = copy.expect("an optimized program keeps the copy");
+        // The instructions, their spans, and the two operands that are vectors.
+        let holds = |has: fn(&CsilInstr) -> bool| assert!(copy.code.iter().any(has));
+        holds(|instr| matches!(instr, CsilInstr::SetCell { attrs } if !attrs.is_empty()));
+        holds(|instr| match instr {
+            CsilInstr::ReadSecurityExpr { expr, .. } => {
+                matches!(&**expr, pinewasm_hir::HtfExpr::TaFormula { .. })
+            }
+            _ => false,
+        });
+        crate::budget_reference_allocated_bytes(copy).expect("a size")
+    };
+    let restored = CsilProgram::from_json(&program.to_json()).expect("JSON");
+    assert_eq!(restored, program);
+    assert_eq!(bytes(&restored), bytes(&program));
+}
+
+/// A request for a symbol input, of each kind of read: a price and an expression.
+fn requests_for_a_symbol_input() -> [CsilProgram; 2] {
+    ["close", "close[1]"].map(|expression| {
+        compile_to_csil(&format!(
+            "//@version=6\nindicator(\"Symbol\")\nn = input.int(3)\ns = input.symbol(\"X:Y\")\nplot(request.security(s, \"1D\", {expression}))\nplot(n)\n"
+        ))
+    })
+}
+
+/// The symbol of the first request of `program`: the host's selector and the
+/// input that the symbol is.
+fn request_symbol(program: &mut CsilProgram) -> (&mut Option<String>, &mut Option<u32>) {
+    let mut code = program.functions[0].code.iter_mut();
+    let symbol = code.find_map(|instr| match instr {
+        CsilInstr::ReadSecurity {
+            selector,
+            symbol_input,
+            ..
+        }
+        | CsilInstr::ReadSecurityExpr {
+            selector,
+            symbol_input,
+            ..
+        } => Some((selector, symbol_input)),
+        _ => None,
+    });
+    symbol.expect("a request")
+}
+
+/// Whether `validate` reports `expected` for `program`.
+fn is_refused_with(program: &CsilProgram, expected: &str) -> bool {
+    let errors = validate(program).err().unwrap_or_default();
+    errors
+        .iter()
+        .any(|error| error.to_string().contains(expected))
+}
+
+/// An older runtime would read the symbol or the timeframe of such a request
+/// wrongly, so it must refuse the program.
+#[test]
+fn a_request_that_is_worked_out_round_trips_and_needs_its_abi() {
+    let trees = [
+        "syminfo.tickerid, timeframe.isdaily ? \"1W\" : \"1D\", close",
+        "syminfo.tickerid, timeframe.isdaily ? \"1W\" : \"1D\", close[1]",
+        "syminfo.tickerid, timeframe.isdaily ? \"1W\" : \"1D\", bar_index",
+        "\"X:Y\", timeframe.isdaily ? \"1W\" : \"1D\", close[1]",
+        "\"X:\" + syminfo.root, \"1D\", close",
+    ];
+    let trees = trees.map(|request| {
+        compile_to_csil(&format!(
+            "//@version=6\nindicator(\"Trees\")\nplot(request.security({request}))\n"
+        ))
+    });
+    // Older runtimes know what these are built from. They read `na` as no string at
+    // all, and stop after 64 levels: a choice has one for each `?:`, and the last
+    // comparison and its sides have two more.
+    let choices = |choices: usize| -> String {
+        (0..choices)
+            .map(|choice| format!("t == \"{choice}\" ? \"{}D\" : ", choice + 2))
+            .collect()
+    };
+    let timeframes = |timeframe: &str| {
+        ["\"X:Y\"", "syminfo.tickerid"].map(|symbol| {
+            compile_to_csil(&format!(
+                "//@version=6\nindicator(\"Choices\")\nt = input.string(\"z\")\nplot(request.security({symbol}, {timeframe}, close[1]))\n"
+            ))
+        })
+    };
+    let missing = timeframes("t == \"a\" ? na : \"1D\"");
+    let deep = timeframes(&format!("{}\"1W\"", choices(64)));
+    let programs = requests_for_a_symbol_input().into_iter().chain(trees);
+    for mut program in programs.chain(missing).chain(deep) {
+        validate(&program).expect("a valid program");
+        let abi = crate::REQUEST_SELECTOR_ABI_VERSION;
+        assert_eq!(program.header.runtime_abi_version, abi);
+        let json = serde_json::to_string(&program).expect("json");
+        assert_eq!(
+            serde_json::from_str::<CsilProgram>(&json).expect("program"),
+            program
+        );
+        for abi in 0..abi {
+            program.header.runtime_abi_version = abi;
+            assert!(
+                is_refused_with(&program, "requires runtime ABI 6"),
+                "ABI {abi}: {program:?}"
+            );
+        }
+    }
+    // A program without such a request may not claim the ABI. A timeframe that is
+    // worked out from inputs alone does not need it.
+    let timeframe = "//@version=6\nindicator(\"Choice\")\nu = input.bool(true)\nplot(request.security(\"X:Y\", u ? \"1D\" : \"1W\", close))\n";
+    let plain = [CORE, timeframe].map(compile_to_csil);
+    let followed = timeframes(&format!("{}\"1W\"", choices(63)));
+    for mut plain in plain.into_iter().chain(followed) {
+        assert!(plain.header.runtime_abi_version < crate::REQUEST_SELECTOR_ABI_VERSION);
+        plain.header.runtime_abi_version = crate::REQUEST_SELECTOR_ABI_VERSION;
+        assert!(is_refused_with(
+            &plain,
+            "runtime ABI 6 requires a request that is worked out in the run"
+        ));
+    }
+}
+
+/// An older compiler wrote a price of a worked-out symbol without the ABI, and
+/// such a program stays valid. One compiled now declares it.
+#[test]
+fn a_price_of_a_worked_out_symbol_is_valid_with_and_without_the_abi() {
+    for (symbol, timeframe) in [
+        ("u ? \"X:Y\" : \"A:B\"", "\"1D\""),
+        ("u ? \"X:Y\" : \"A:B\"", "timeframe.period"),
+        ("u ? \"X:Y\" : \"A:B\"", "input.timeframe(\"1D\")"),
+        ("syminfo.basecurrency + \"USD\"", "\"1D\""),
+    ] {
+        let mut program = compile_to_csil(&format!(
+            "//@version=6\nindicator(\"Choice\")\nu = input.bool(true)\nplot(request.security({symbol}, {timeframe}, close))\n"
+        ));
+        let abi = program.header.runtime_abi_version;
+        assert_eq!(
+            abi,
+            crate::REQUEST_SELECTOR_ABI_VERSION,
+            "{symbol} {timeframe}"
+        );
+        validate(&program).expect("a program that is compiled now");
+        program.header.runtime_abi_version = 0;
+        validate(&program).expect("a program from an older compiler");
+    }
+}
+
+#[test]
+fn validator_rejects_malformed_request_symbols() {
+    for program in requests_for_a_symbol_input() {
+        let changed = |change: &dyn Fn(&mut Option<String>, &mut Option<u32>)| {
+            let mut program = program.clone();
+            program.functions[0].budget_reference = None;
+            let (selector, input) = request_symbol(&mut program);
+            assert!(selector.is_some());
+            assert_eq!(*input, Some(1));
+            change(selector, input);
+            program
+        };
+        validate(&changed(&|_, _| {})).expect("a valid program");
+        assert!(is_refused_with(
+            &changed(&|selector, _| *selector = None),
+            "a request names a symbol input without a selector"
+        ));
+        for other in [0, 9] {
+            assert!(is_refused_with(
+                &changed(&|_, input| *input = Some(other)),
+                "a request names a symbol input that is not a string input"
+            ));
+        }
+    }
+    // A host's series holds numbers.
+    let mut program = compile_to_csil(
+        "//@version=6\nindicator(\"Bool\")\nplot(request.security(syminfo.tickerid, \"1D\", close > open) ? 1 : 0)\n",
+    );
+    validate(&program).expect("a valid program");
+    program.functions[0].budget_reference = None;
+    *request_symbol(&mut program).0 = Some("security_expression/X:Y/1D/x".into());
+    program.header.runtime_abi_version = crate::REQUEST_SELECTOR_ABI_VERSION;
+    assert!(is_refused_with(
+        &program,
+        "a request reads a value that a host's series cannot hold"
+    ));
+}
+
+#[test]
+fn a_request_names_its_symbol_in_the_listing() {
+    let [price, expression] = requests_for_a_symbol_input().map(|program| {
+        let code = &program.functions[0].code;
+        let mut lines = code.iter().map(crate::text::render_instr);
+        lines
+            .find(|line| line.contains("security"))
+            .expect("a request")
+    });
+    assert_eq!(
+        price,
+        "READ_SECURITY security/X:Y/1D/close symbol=input1 CLOSE 86400 months=None gaps=off lookahead=off"
+    );
+    assert_eq!(
+        expression,
+        "READ_SECURITY_EXPR security_expression/X:Y/1D/gaps_off/lookahead_off/h1(s5:close) symbol=input1 (history 1 CLOSE) 86400 months=None gaps=off lookahead=off"
     );
 }
 
@@ -881,13 +1094,11 @@ fn validator_rejects_out_of_range_realtime_history_slot() {
 
     let mut mutated = false;
     for instr in &mut program.functions[0].code {
-        if let CsilInstr::ReadSecurityExpr {
-            expr: pinewasm_hir::HtfExpr::HistoryRealtime { history_slot, .. },
-            ..
-        } = instr
-        {
-            *history_slot = u32::MAX;
-            mutated = true;
+        if let CsilInstr::ReadSecurityExpr { expr, .. } = instr {
+            if let pinewasm_hir::HtfExpr::HistoryRealtime { history_slot, .. } = &mut **expr {
+                *history_slot = u32::MAX;
+                mutated = true;
+            }
         }
     }
     assert!(mutated, "expected the dynamic security history node");
@@ -2684,15 +2895,14 @@ fn input_history_round_trips_and_rejects_malformed_bindings() {
         let mut corrupt = program.clone();
         let mut found = false;
         for instr in &mut corrupt.functions[0].code {
-            if let CsilInstr::ReadSecurityExpr {
-                expr:
-                    HtfExpr::HistoryInput {
-                        history_slot,
-                        offset,
-                        ..
-                    },
+            let CsilInstr::ReadSecurityExpr { expr, .. } = instr else {
+                continue;
+            };
+            if let HtfExpr::HistoryInput {
+                history_slot,
+                offset,
                 ..
-            } = instr
+            } = &mut **expr
             {
                 match mutation {
                     0 => *history_slot = u32::MAX,

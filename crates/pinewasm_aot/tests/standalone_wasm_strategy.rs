@@ -1291,6 +1291,172 @@ fn display_code_around_orders_is_erased_and_plots_are_kept() {
     );
 }
 
+/// A strategy that shows a request which the module refuses, or a length that is
+/// calculated from inputs, in a table or a label has its orders and plots all the same.
+/// One whose orders read the request stays refused, for that request alone.
+#[test]
+fn display_requests_and_lengths_around_orders_are_erased() {
+    const INPUTS: &str = "bench = input.symbol(\"NASDAQ:QQQ\", \"Benchmark\")\nown = input.symbol(\"\", \"Own\")\nn = input.int(3, \"N\")\n";
+    let bars = synthetic_bars();
+    let data = market_data(&bars);
+    let mut input: serde_json::Value = serde_json::from_str(&wire(&bars)).unwrap();
+    input["include_results"] = true.into();
+    let shows = [
+        "var panel = table.new(position.top_right, 1, 1)\nif barstate.islast\n    table.cell(panel, 0, 0, str.tostring(q))\n",
+        "if q > close\n    label.new(bar_index, high, str.tostring(q))\n",
+    ];
+    let other = "request.security; request.security: it reads another symbol";
+    let timeframe = "request.security; request.security: its timeframe is chosen by an \
+                     expression rather than one input";
+    let program = "request.security; request.security: its expression runs as a program of \
+                   its own, which the module does not carry";
+    let worked_out = "timeframe.isdaily ? \"W\" : \"D\"";
+    for (value, refusal) in [
+        ("request.security(bench, \"W\", close)".into(), Some(other)),
+        ("request.security(own, \"W\", close)".into(), Some(other)),
+        (
+            "request.security(bench, \"W\", ta.sma(close, 5))".into(),
+            Some("request.security_expression"),
+        ),
+        (
+            format!("request.security(syminfo.tickerid, {worked_out}, close)"),
+            Some(timeframe),
+        ),
+        (
+            format!("request.security(syminfo.tickerid, {worked_out}, ta.highest(high, n * 2))"),
+            Some(program),
+        ),
+        (
+            "request.security(syminfo.tickerid, \"W\", ta.sma(close, n))".into(),
+            None,
+        ),
+        (
+            "request.security(syminfo.tickerid, \"W\", ta.rsi(close, n * 2))".into(),
+            None,
+        ),
+        ("ta.rsi(close, n * 2)".into(), None),
+        ("ta.highest(high, n + 1)".into(), None),
+        // A length that the call reads when it runs.
+        (
+            "ta.ema(request.security(bench, \"W\", close), n + 1)".into(),
+            Some(other),
+        ),
+        (
+            "ta.highest(request.security(bench, \"W\", close), bar_index % 3 + 1)".into(),
+            Some(other),
+        ),
+        ("ta.median(close, bar_index % 3 + 1)".into(), None),
+    ] {
+        for show in shows {
+            let source = format!("{CROSSOVER}{INPUTS}q = {value}\n{show}");
+            let expected = run(&compile_csil(&source), &data, &RunOptions::default());
+            assert!(
+                expected.errors.is_empty(),
+                "{source}: {:?}",
+                expected.errors
+            );
+            let out = StandaloneWasm::new(&compile_strategy_sliced(&source))
+                .evaluate(&input.to_string())
+                .unwrap_or_else(|error| panic!("{error}\n{source}"));
+            assert_full_strategy_results(&serde_json::from_slice(&out).unwrap(), &expected);
+        }
+        let Some(refusal) = refusal else { continue };
+        let source = format!(
+            "{CROSSOVER}{INPUTS}q = {value}\nif close > q\n    strategy.entry(\"Q\", strategy.long)\n\
+             shown = request.security(bench, \"D\", ta.rsi(close, n * 2)) + ta.rsi(close, n * 3)\n{}",
+            shows[0].replace("(q)", "(shown)")
+        );
+        let error = compile_standalone_wasm_program_with_config(
+            &compile_csil(&source),
+            &strategy_options(),
+            &sliced(),
+        )
+        .expect_err(&value);
+        assert_eq!(
+            error.to_string(),
+            format!("strategy feature unsupported for standalone WebAssembly: {refusal}"),
+            "{value}"
+        );
+    }
+    // Without an order or a plot there is no output to keep, and no slice.
+    let idle = |plot: &str| {
+        let source = format!("strategy(\"IDLE\")\n{INPUTS}label.new(bar_index, request.security(bench, \"W\", close))\n{plot}");
+        compile_standalone_wasm_program_with_config(
+            &compile_csil(&source),
+            &strategy_options(),
+            &sliced(),
+        )
+    };
+    assert!(idle("").is_err());
+    assert!(idle("plot(close)\n").is_ok());
+}
+
+/// A strategy that uses no array and no object is compiled whole when it can be, so an
+/// error of its display code stops it, but for that of a request below the chart's
+/// timeframe. One that uses them is built from what its orders and plots need, also beside a
+/// length that is calculated from inputs. Such an error does not stop it.
+#[test]
+fn an_error_of_display_code_stops_only_a_strategy_that_is_compiled_whole() {
+    let bars = synthetic_bars();
+    let data = market_data(&bars);
+    let mut input: serde_json::Value = serde_json::from_str(&wire(&bars)).unwrap();
+    input["include_results"] = true.into();
+    for (uses, stops) in [
+        ("", true),
+        ("label.new(bar_index, high)\n", true),
+        (
+            "var shown = array.new_float(1, 0.0)\nbgcolor(shown.get(0) > 1 ? color.red : na)\n",
+            false,
+        ),
+        (
+            "type Shown\n    float top\nvar shown = Shown.new(0.0)\nshown.top := high\nbgcolor(shown.top > 1 ? color.red : na)\n",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "{CROSSOVER}n = input.int(3, \"N\")\nbgcolor(ta.rsi(close, n * 2) > 50 ? color.red : na)\n{uses}"
+        );
+        let expected = run(&compile_csil(&source), &data, &RunOptions::default());
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        let source =
+            format!("{source}bgcolor(close[bar_index > 50 ? n * 5000 : 0] > 1 ? color.red : na)\n");
+        let stopped = run(&compile_csil(&source), &data, &RunOptions::default());
+        assert_eq!(stopped.errors[0].bar_index, Some(51), "{source}");
+        let result = StandaloneWasm::new(&compile_strategy_sliced(&source))
+            .evaluate(&input.to_string());
+        if stops {
+            assert_eq!(
+                result.expect_err(&source),
+                "Indicator failure: history buffer limit exceeded (max_bars_back)"
+            );
+        } else {
+            let out = result.unwrap_or_else(|error| panic!("{error}\n{source}"));
+            assert_full_strategy_results(&serde_json::from_slice(&out).unwrap(), &expected);
+        }
+    }
+    // The bars are daily.
+    let source = format!("{CROSSOVER}bgcolor(request.security(syminfo.tickerid, \"240\", close) > 1 ? color.red : na)\n");
+    let stopped = run(&compile_csil(&source), &data, &RunOptions::default());
+    assert_eq!(
+        stopped.errors[0].kind,
+        pinewasm_vm::RuntimeErrorKind::SecurityTimeframeBelowChart
+    );
+    let whole = compile_strategy_standalone_wasm(&source);
+    assert!(compile_strategy_sliced(&source) == whole, "compiled whole");
+    for (field, value) in [
+        ("timeframe", "1D"),
+        ("timezone", "UTC"),
+        ("session_hours", ""),
+    ] {
+        input[field] = value.into();
+    }
+    let out = StandaloneWasm::new(&whole)
+        .evaluate(&input.to_string())
+        .expect("the module gives values for the request");
+    let expected = run(&compile_csil(CROSSOVER), &data, &RunOptions::default());
+    assert_full_strategy_results(&serde_json::from_slice(&out).unwrap(), &expected);
+}
+
 #[test]
 fn a_resident_heap_strategy_reclaims_its_memory_every_evaluation() {
     // A strategy's heap allocates from the arena band its broker uses, and

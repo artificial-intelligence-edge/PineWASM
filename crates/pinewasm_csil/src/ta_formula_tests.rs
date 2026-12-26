@@ -190,6 +190,143 @@ fn the_drop_keeps_every_row_with_a_correct_scan() {
     assert_eq!(program, before);
 }
 
+/// `program` with every instruction that `erased` names replaced by placeholders, as
+/// a pass that erases code leaves it.
+fn erased(mut program: CsilProgram, erased: impl Fn(&CsilInstr) -> bool) -> CsilProgram {
+    let states = program.ta_states.clone();
+    let main = &mut program.functions[0];
+    let (mut code, mut spans, mut moved) = (Vec::new(), Vec::new(), Vec::new());
+    for (instr, span) in main.code.iter().zip(&main.source_map) {
+        moved.push(code.len() as u32);
+        if erased(instr) {
+            let effect = instr.resolve_stack_effect(&states).expect("a known effect");
+            code.extend((0..effect.pops).map(|_| CsilInstr::Pop));
+            code.extend((0..effect.pushes).map(|_| CsilInstr::PushNa));
+        } else {
+            code.push(instr.clone());
+        }
+        spans.resize(code.len(), *span);
+    }
+    for instr in &mut code {
+        if let CsilInstr::Jump { target }
+        | CsilInstr::JumpIfFalse { target }
+        | CsilInstr::JumpIfExact { target, .. }
+        | CsilInstr::JumpIfSlotWritten { target, .. } = instr
+        {
+            *target = moved[*target as usize];
+        }
+    }
+    main.code = code;
+    main.source_map = spans;
+    main.budget_reference = None;
+    program
+}
+
+/// What only erased code read or needed leaves no trace in the tables and in the ABI,
+/// so the rest is a valid program. An input that sets a parameter of a TA state needs
+/// no reader.
+#[test]
+fn a_program_is_refitted_to_the_code_that_is_left() {
+    let request = |instr: &CsilInstr| {
+        matches!(
+            instr,
+            CsilInstr::ReadSecurity { .. }
+                | CsilInstr::ReadSecurityExpr { .. }
+                | CsilInstr::ReadRequestProgram { .. }
+        )
+    };
+    let call = |instr: &CsilInstr| ta_target_read(instr).is_some();
+    let both = |instr: &CsilInstr| request(instr) || call(instr);
+    let own = |expression: &str| {
+        format!("plot(request.security(syminfo.tickerid, \"1D\", {expression}))")
+    };
+    let inputs = crate::TA_INPUT_ABI_VERSION;
+    let formulas = crate::TA_INPUT_FORMULA_ABI_VERSION;
+    let on_call = crate::TA_LENGTH_CALL_ABI_VERSION;
+    let programs = crate::REQUEST_PROGRAM_ABI_VERSION;
+    let selectors = crate::REQUEST_SELECTOR_ABI_VERSION;
+    type Erased<'a> = &'a dyn Fn(&CsilInstr) -> bool;
+    let cases: &[(String, Erased, u32, u32, usize)] = &[
+        // The code, what is erased, the ABI before and after, and the rows that are left.
+        (own("ta.sma(close, n)"), &request, inputs, 0, 0),
+        (own("ta.change(close, n)"), &request, inputs, 0, 0),
+        (own("ta.sma(close, n + 1)"), &request, formulas, 0, 0),
+        (own("ta.rsi(close, n * 2)"), &request, formulas, 0, 0),
+        (own("ta.ema(close, n + 1)"), &request, formulas, 0, 0),
+        (own("ta.rsi(close, n)"), &request, inputs, inputs, 1),
+        ("plot(ta.sma(close, n))".into(), &call, inputs, 0, 0),
+        ("plot(ta.change(close, n * 2))".into(), &call, formulas, 0, 0),
+        ("plot(ta.rsi(close, n * 2))".into(), &call, formulas, 0, 0),
+        ("plot(ta.rsi(close, n))".into(), &call, inputs, inputs, 1),
+        ("plot(ta.wma(close, b))".into(), &call, on_call, on_call, 1),
+        (
+            "x = close\nif b > 0\n    x := ta.wma(close, b * 2)\nplot(x)".into(),
+            &call,
+            on_call,
+            0,
+            0,
+        ),
+        // The chart's own code still reads the length.
+        (
+            format!("x = ta.sma(close, n + 1)\nplot(x)\n{}", own("x")),
+            &request,
+            formulas,
+            formulas,
+            1,
+        ),
+        // A request that is worked out in the run, beside other lengths.
+        (
+            "plot(request.security(syminfo.prefix, \"1D\", close))".into(),
+            &request,
+            selectors,
+            0,
+            0,
+        ),
+        (
+            "plot(ta.sma(close, n))\nplot(request.security(syminfo.tickerid, timeframe.isdaily ? \"1W\" : \"1D\", ta.rsi(close, n * 2)))".into(),
+            &request,
+            selectors,
+            inputs,
+            1,
+        ),
+        (
+            "plot(ta.sma(close, n))\nplot(request.security(syminfo.prefix, \"1D\", ta.sma(close, 3)))".into(),
+            &both,
+            selectors,
+            0,
+            0,
+        ),
+        // The programs of requests stay in the program.
+        (
+            "plot(request.security(syminfo.tickerid, timeframe.isdaily ? \"1W\" : \"1D\", ta.highest(close, n)))".into(),
+            &request,
+            selectors,
+            programs,
+            0,
+        ),
+    ];
+    for (body, erase, before, after, rows) in cases {
+        let program = compile(body);
+        assert_eq!(program.header.runtime_abi_version, *before, "{body}");
+        let mut left = erased(program, erase);
+        if before != after {
+            assert!(validate(&left).is_err(), "{body}: nothing to refit");
+        }
+        crate::refit_erased_program(&mut left);
+        validate(&left).unwrap_or_else(|errors| panic!("{body}: {errors:?}"));
+        assert_eq!(left.header.runtime_abi_version, *after, "{body}");
+        assert_eq!(left.ta_input_bindings.len(), *rows, "{body}");
+        assert!(left.ta_input_formulas.len() <= *rows, "{body}");
+    }
+    // Nothing is erased, nothing changes.
+    for (body, ..) in cases {
+        let program = compile(body);
+        let mut same = program.clone();
+        crate::refit_erased_program(&mut same);
+        assert_eq!(same, program, "{body}");
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "removed a row whose target is still read")]

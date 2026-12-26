@@ -32,9 +32,8 @@ use pinewasm_csil::{
     TickerFunc, TradeAccessor, MAX_DYNAMIC_WINDOW_DEPTH, MAX_WINDOW_LENGTH,
 };
 use pinewasm_hir::{
-    BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr,
-    InputActiveBinaryOp, InputActiveExpr, InputActiveUnaryOp, InputDecl, InputKind, InputValue,
-    LogLevel, PivotSystem, StrategyInfo, TaFunc, TaInputTarget, MAX_INPUT_ACTIVE_STRING_BYTES,
+    BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr, InputActiveExpr,
+    InputDecl, InputKind, InputValue, LogLevel, PivotSystem, StrategyInfo, TaFunc, TaInputTarget,
 };
 use pinewasm_mir::heap::{
     CollectionKind, ElemType, Heap, HeapLimitKind, HeapObj, HeapRestoreError,
@@ -243,9 +242,10 @@ fn chart_calendar_alignment(timeframe: &str) -> resample::CalendarAlignment {
     }
 }
 
+/// What the three `request.security` reads have in common.
 struct SecurityReadSpec<'a> {
     selector: Option<&'a str>,
-    source: BuiltinSeries,
+    symbol_input: Option<u32>,
     htf_seconds: i64,
     timeframe_expr: Option<&'a str>,
     calendar_months: Option<u32>,
@@ -271,6 +271,7 @@ mod math_chain;
 mod numeric_call;
 mod numeric_stack;
 mod request_program;
+mod request_selector;
 mod session;
 mod slot_branch;
 mod slot_pair;
@@ -3321,9 +3322,9 @@ struct Vm {
     /// instruction offset. Inputs and the chart's timeframe are fixed for a
     /// run, so realtime ticks keep the entries.
     request_timeframes: HashMap<usize, SecurityTimeframe>,
-    /// The host selector each `request.*` read resolved to, kept the same way.
-    /// `None` names no host series, so the request reads `na`.
-    request_selectors: HashMap<usize, Option<Box<str>>>,
+    /// Where each `request.*` read with a selector takes its values, kept the same
+    /// way.
+    request_feeds: request_selector::RequestFeeds,
     /// Memoized prior-completed anchor-bucket HLC for `ta.pivot_point_levels`,
     /// keyed by `anchor_seconds`. Each entry is one `(high, low, close)`
     /// per chart bar — the most recently COMPLETED anchor bucket at that bar
@@ -6119,7 +6120,7 @@ impl Vm {
             request_memo: RequestMemoReservation::default(),
             replayed_history_bar: None,
             request_timeframes: HashMap::new(),
-            request_selectors: HashMap::new(),
+            request_feeds: request_selector::RequestFeeds::default(),
             pivot_hlc_memo: HashMap::new(),
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
@@ -7325,19 +7326,7 @@ impl Vm {
             }
             // ---- syminfo.*: host-or-default symbol metadata. ----
             BuiltinSeries::SyminfoTicker => Value::String(self.data.syminfo.ticker.clone()),
-            BuiltinSeries::SyminfoTickerid => {
-                let syminfo = &self.data.syminfo;
-                let tickerid = if !syminfo.tickerid.is_empty() {
-                    syminfo.tickerid.clone()
-                } else if !syminfo.main_tickerid.is_empty() {
-                    syminfo.main_tickerid.clone()
-                } else if !syminfo.prefix.is_empty() && !syminfo.ticker.is_empty() {
-                    format!("{}:{}", syminfo.prefix, syminfo.ticker)
-                } else {
-                    syminfo.ticker.clone()
-                };
-                Value::String(tickerid)
-            }
+            BuiltinSeries::SyminfoTickerid => Value::String(self.chart_tickerid()),
             BuiltinSeries::SyminfoBasecurrency => {
                 Value::String(self.data.syminfo.basecurrency.clone())
             }
@@ -7721,8 +7710,9 @@ impl Vm {
     /// kept for the run.
     ///
     /// The returned flag is `true` for a chart-relative request: operand 0
-    /// (`""` or `timeframe.period` written in the call), or an input or input
-    /// expression whose selected timeframe is exactly `""`. Such a request
+    /// (`""` or `timeframe.period` written in the call), an input that selects
+    /// exactly `""`, or a worked-out timeframe that is `na`, exactly `""`, or
+    /// built from the chart's properties and the chart's own. Such a request
     /// reads the chart's own bars, one bucket per bar, instead of grouping
     /// on the chart period's grid. A blank `" "` is not chart-relative.
     fn security_timeframe(
@@ -7748,101 +7738,6 @@ impl Vm {
         let resolved = self.resolve_security_timeframe(htf_seconds, timeframe_expr, pc)?;
         self.request_timeframes.insert(pc, resolved);
         Ok(resolved)
-    }
-
-    /// Resolve a timeframe operand that is not a literal from the run's inputs
-    /// and chart timeframe (see [`Vm::security_timeframe`]).
-    fn resolve_security_timeframe(
-        &self,
-        htf_seconds: i64,
-        timeframe_expr: Option<&str>,
-        pc: usize,
-    ) -> Result<SecurityTimeframe, RuntimeError> {
-        #[cfg(test)]
-        request_resolutions::record();
-        let selected_expression = if let Some(encoded) = timeframe_expr {
-            let encoded = encoded.strip_prefix("@input_expr+").ok_or_else(|| {
-                self.fail(
-                    RuntimeErrorKind::InvalidProgram,
-                    "invalid request timeframe expression".into(),
-                    pc,
-                )
-            })?;
-            if encoded.len() > 128 * 1024 || encoded.len() % 2 != 0 {
-                return Err(self.fail(
-                    RuntimeErrorKind::InvalidProgram,
-                    "request timeframe expression is out of range".into(),
-                    pc,
-                ));
-            }
-            let bytes = encoded
-                .as_bytes()
-                .chunks_exact(2)
-                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    self.fail(
-                        RuntimeErrorKind::InvalidProgram,
-                        "invalid request timeframe encoding".into(),
-                        pc,
-                    )
-                })?;
-            let expression = serde_json::from_slice::<InputActiveExpr>(&bytes).map_err(|_| {
-                self.fail(
-                    RuntimeErrorKind::InvalidProgram,
-                    "invalid request timeframe expression".into(),
-                    pc,
-                )
-            })?;
-            let Some(InputValue::String(timeframe)) =
-                self.request_input_symbol_value(&expression, 0)
-            else {
-                return Err(self.fail(
-                    RuntimeErrorKind::InvalidProgram,
-                    "request timeframe did not resolve to a string".into(),
-                    pc,
-                ));
-            };
-            Some(timeframe)
-        } else {
-            None
-        };
-        let selected = if let Some(ref selected) = selected_expression {
-            selected.as_str()
-        } else if htf_seconds == 0 {
-            ""
-        } else {
-            let input = u32::try_from(-i128::from(htf_seconds) - 1).map_err(|_| {
-                self.fail(
-                    RuntimeErrorKind::InvalidProgram,
-                    "request.security timeframe input id is out of range".into(),
-                    pc,
-                )
-            })?;
-            self.security_input_selection(input).ok_or_else(|| {
-                self.fail(
-                    RuntimeErrorKind::InvalidProgram,
-                    format!("request.security timeframe input {input} is unavailable"),
-                    pc,
-                )
-            })?
-        };
-        let chart_relative = selected.is_empty();
-        let timeframe = if chart_relative {
-            self.data.timeframe.as_str()
-        } else {
-            selected
-        };
-        let seconds = timeframe_in_seconds(timeframe);
-        const MAX_TF_SECONDS: i64 = 100 * 366 * 86_400;
-        if seconds > MAX_TF_SECONDS {
-            return Err(self.fail(
-                RuntimeErrorKind::Unsupported,
-                format!("request.security timeframe `{timeframe}` is out of range"),
-                pc,
-            ));
-        }
-        Ok((seconds, chart_calendar_alignment(timeframe), chart_relative))
     }
 
     /// Stop the run when the feed's bars cannot be grouped into `seconds`
@@ -7872,16 +7767,7 @@ impl Vm {
         }
     }
 
-    fn security_input_timeframe(&self, input: u32) -> Option<&str> {
-        let selected = self.security_input_selection(input)?;
-        Some(if selected.is_empty() {
-            self.data.timeframe.as_str()
-        } else {
-            selected
-        })
-    }
-
-    /// The timeframe string input `input` selects this run (the host's value,
+    /// The string that string input `input` selects this run (the host's value,
     /// else the declared default), as written: `""` stays empty.
     fn security_input_selection(&self, input: u32) -> Option<&str> {
         let decl = self.program.inputs.get(input as usize)?;
@@ -7912,7 +7798,6 @@ impl Vm {
     #[allow(clippy::too_many_arguments)]
     fn read_security(
         &mut self,
-        selector: Option<&str>,
         source: BuiltinSeries,
         htf_seconds: i64,
         calendar: resample::CalendarAlignment,
@@ -7922,9 +7807,6 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<Value, RuntimeError> {
-        if let Some(selector) = selector {
-            return self.read_request(selector, pc);
-        }
         let key = (
             source,
             htf_seconds,
@@ -8839,264 +8721,6 @@ impl Vm {
         } else {
             None
         }
-    }
-
-    /// The value an input-driven request symbol or timeframe selects this run,
-    /// or `None` when the expression has none.
-    fn request_input_symbol_value(
-        &self,
-        expression: &InputActiveExpr,
-        depth: usize,
-    ) -> Option<InputValue> {
-        if depth > 64 {
-            return None;
-        }
-        match expression {
-            InputActiveExpr::Value { value } => Some(value.clone()),
-            InputActiveExpr::Na => None,
-            InputActiveExpr::Input { input } => {
-                let decl = self.program.inputs.get(*input as usize)?;
-                let selected = self.options.inputs.get(input).unwrap_or(&decl.defval);
-                matches!(
-                    (decl.kind, selected),
-                    (InputKind::String, InputValue::String(_))
-                        | (InputKind::Bool, InputValue::Bool(_))
-                        | (InputKind::Int, InputValue::Int(_))
-                )
-                .then(|| selected.clone())
-            }
-            InputActiveExpr::Unary {
-                op: InputActiveUnaryOp::Neg,
-                operand,
-            } => match self.request_input_symbol_value(operand, depth + 1)? {
-                InputValue::Int(value) => value.checked_neg().map(InputValue::Int),
-                _ => None,
-            },
-            InputActiveExpr::Binary { op, lhs, rhs }
-                if matches!(
-                    op,
-                    InputActiveBinaryOp::Eq
-                        | InputActiveBinaryOp::Ne
-                        | InputActiveBinaryOp::Add
-                        | InputActiveBinaryOp::Sub
-                        | InputActiveBinaryOp::Mul
-                        | InputActiveBinaryOp::Rem
-                ) =>
-            {
-                let lhs = self.request_input_symbol_value(lhs, depth + 1)?;
-                let rhs = self.request_input_symbol_value(rhs, depth + 1)?;
-                match (op, lhs, rhs) {
-                    (InputActiveBinaryOp::Eq, lhs, rhs) => Some(InputValue::Bool(lhs == rhs)),
-                    (InputActiveBinaryOp::Ne, lhs, rhs) => Some(InputValue::Bool(lhs != rhs)),
-                    (
-                        InputActiveBinaryOp::Add,
-                        InputValue::String(lhs),
-                        InputValue::String(rhs),
-                    ) => {
-                        let len = lhs.len().checked_add(rhs.len())?;
-                        (len <= MAX_INPUT_ACTIVE_STRING_BYTES)
-                            .then(|| InputValue::String(lhs + &rhs))
-                    }
-                    (InputActiveBinaryOp::Add, InputValue::Int(lhs), InputValue::Int(rhs)) => {
-                        lhs.checked_add(rhs).map(InputValue::Int)
-                    }
-                    (InputActiveBinaryOp::Sub, InputValue::Int(lhs), InputValue::Int(rhs)) => {
-                        lhs.checked_sub(rhs).map(InputValue::Int)
-                    }
-                    (InputActiveBinaryOp::Mul, InputValue::Int(lhs), InputValue::Int(rhs)) => {
-                        lhs.checked_mul(rhs).map(InputValue::Int)
-                    }
-                    (InputActiveBinaryOp::Rem, InputValue::Int(lhs), InputValue::Int(rhs)) => {
-                        lhs.checked_rem(rhs).map(InputValue::Int)
-                    }
-                    _ => None,
-                }
-            }
-            InputActiveExpr::Ternary {
-                condition,
-                when_true,
-                when_false,
-            } => {
-                let choice = self.request_input_symbol_value(condition, depth + 1);
-                let branch = if matches!(choice, Some(InputValue::Bool(true))) {
-                    when_true
-                } else {
-                    when_false
-                };
-                self.request_input_symbol_value(branch, depth + 1)
-            }
-            InputActiveExpr::Call { function, args }
-                if function == "str.tostring" && args.len() == 1 =>
-            {
-                match self.request_input_symbol_value(&args[0], depth + 1)? {
-                    InputValue::Int(value) => Some(InputValue::String(value.to_string())),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// Read the current bar's value for a scalar `request.*` interface.
-    /// Looks the selector of the call at `pc` up in the optional host table
-    /// `MarketData::request_data`: a hit yields `Value::from_f64` of the
-    /// per-bar sample (non-finite → `na`), a miss (or a sample past the end of
-    /// a short host series) yields `na`. No second data feed is involved — the
-    /// interface makes the `request.*` language surface complete and testable
-    /// while data sourcing stays a host concern.
-    ///
-    /// The selector is resolved when the call first runs and kept for the run.
-    /// Its bytes count against the VM memory limit once.
-    fn read_request(&mut self, selector: &str, pc: usize) -> Result<Value, RuntimeError> {
-        if !self.request_selectors.contains_key(&pc) {
-            let resolved = self.resolve_request_selector(selector);
-            self.reserve_vm_bytes(resolved.as_deref().map_or(0, str::len), pc)?;
-            self.request_selectors
-                .insert(pc, resolved.map(String::into_boxed_str));
-        }
-        Ok(self
-            .request_selectors
-            .get(&pc)
-            .and_then(Option::as_deref)
-            .and_then(|selector| self.data.request_data.get(selector))
-            .and_then(|series| series.get(self.bar).copied())
-            .map_or(Value::Na, Value::from_f64))
-    }
-
-    /// Fill in the parts of a host selector that are known only at run time:
-    /// the chart's symbol, timeframe and base currency, and the strings its
-    /// inputs select. `None` when an input expression selects no string.
-    fn resolve_request_selector(&self, selector: &str) -> Option<String> {
-        #[cfg(test)]
-        request_resolutions::record();
-        let chart_selector = selector
-            .split_once('/')
-            .and_then(|(head, rest)| {
-                let (member, symbol) = if let Some(member) = head.strip_suffix("_chart_tickerid") {
-                    let info = &self.data.syminfo;
-                    let symbol = if !info.tickerid.is_empty() {
-                        info.tickerid.clone()
-                    } else if !info.main_tickerid.is_empty() {
-                        info.main_tickerid.clone()
-                    } else if !info.prefix.is_empty() && !info.ticker.is_empty() {
-                        format!("{}:{}", info.prefix, info.ticker)
-                    } else {
-                        info.ticker.clone()
-                    };
-                    (member, symbol)
-                } else {
-                    let member = head.strip_suffix("_chart_ticker")?;
-                    (member, self.data.syminfo.ticker.clone())
-                };
-                Some(format!("{member}/{symbol}/{rest}"))
-            })
-            .or_else(|| {
-                selector
-                    .strip_prefix("security_chart/")
-                    .and_then(|rest| {
-                        let (symbol, source) = rest.rsplit_once('/')?;
-                        Some(format!(
-                            "security/{symbol}/{}/{}",
-                            self.data.timeframe, source
-                        ))
-                    })
-                    .or_else(|| {
-                        selector
-                            .strip_prefix("security_expression_chart/")
-                            .and_then(|rest| {
-                                // The encoded expression contains no slashes. Split
-                                // from the right so host symbol IDs may contain them.
-                                let mut parts = rest.rsplitn(4, '/');
-                                let expression = parts.next()?;
-                                let lookahead = parts.next()?;
-                                let gaps = parts.next()?;
-                                let symbol = parts.next()?;
-                                Some(format!(
-                            "security_expression/{symbol}/{}/{gaps}/{lookahead}/{expression}",
-                            self.data.timeframe,
-                        ))
-                            })
-                    })
-                    .or_else(|| {
-                        selector.strip_prefix("security_input/").and_then(|rest| {
-                            let (input, rest) = rest.split_once('/')?;
-                            let input = input.parse::<u32>().ok()?;
-                            let (symbol, source) = rest.rsplit_once('/')?;
-                            let tf = self.security_input_timeframe(input)?;
-                            Some(format!("security/{symbol}/{tf}/{source}"))
-                        })
-                    })
-                    .or_else(|| {
-                        selector
-                            .strip_prefix("security_expression_input/")
-                            .and_then(|rest| {
-                                let (input, rest) = rest.split_once('/')?;
-                                let input = input.parse::<u32>().ok()?;
-                                let mut parts = rest.rsplitn(4, '/');
-                                let expression = parts.next()?;
-                                let lookahead = parts.next()?;
-                                let gaps = parts.next()?;
-                                let symbol = parts.next()?;
-                                let tf = self.security_input_timeframe(input)?;
-                                Some(format!(
-                            "security_expression/{symbol}/{tf}/{gaps}/{lookahead}/{expression}"
-                        ))
-                            })
-                    })
-            });
-        let selector = chart_selector.as_deref().unwrap_or(selector);
-        let basecurrency_selector =
-            selector
-                .split_once("/@basecurrency+")
-                .and_then(|(prefix, tail)| {
-                    let (encoded, rest) = tail.split_once('/')?;
-                    if encoded.len() % 2 != 0 {
-                        return None;
-                    }
-                    let suffix = encoded
-                        .as_bytes()
-                        .chunks_exact(2)
-                        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-                        .collect::<Option<Vec<_>>>()?;
-                    let suffix = String::from_utf8(suffix).ok()?;
-                    Some(format!(
-                        "{prefix}/{}{suffix}/{rest}",
-                        self.data.syminfo.basecurrency
-                    ))
-                });
-        let selector = basecurrency_selector.as_deref().unwrap_or(selector);
-        let mut resolved = selector.to_owned();
-        // Symbol and timeframe may both be input-stable expressions. Resolve
-        // their two independent markers before asking the host for a series.
-        for _ in 0..2 {
-            let Some((prefix, tail)) = resolved.split_once("/@input_expr+") else {
-                break;
-            };
-            let (encoded, rest) = tail.split_once('/')?;
-            if encoded.len() > 128 * 1024 || encoded.len() % 2 != 0 {
-                return None;
-            }
-            let bytes = encoded
-                .as_bytes()
-                .chunks_exact(2)
-                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-                .collect::<Option<Vec<_>>>()?;
-            let expression = serde_json::from_slice::<InputActiveExpr>(&bytes).ok()?;
-            let Some(InputValue::String(selected)) =
-                self.request_input_symbol_value(&expression, 0)
-            else {
-                return None;
-            };
-            let selected = if selected.is_empty()
-                && (prefix.starts_with("security/") || prefix.starts_with("security_expression/"))
-            {
-                self.data.timeframe.as_str()
-            } else {
-                selected.as_str()
-            };
-            resolved = format!("{prefix}/{selected}/{rest}");
-        }
-        Some(resolved)
     }
 
     /// Build the current bar's `array<float>` of intrabar values
@@ -15424,6 +15048,7 @@ impl Vm {
             }
             CsilInstr::ReadSecurity {
                 selector,
+                symbol_input,
                 source,
                 htf_seconds,
                 timeframe_expr,
@@ -15432,9 +15057,10 @@ impl Vm {
                 lookahead_on,
             } => {
                 self.exec_read_security(
+                    *source,
                     SecurityReadSpec {
                         selector: selector.as_deref(),
-                        source: *source,
+                        symbol_input: *symbol_input,
                         htf_seconds: *htf_seconds,
                         timeframe_expr: timeframe_expr.as_deref(),
                         calendar_months: *calendar_months,
@@ -15447,6 +15073,8 @@ impl Vm {
             }
             CsilInstr::ReadSecurityExpr {
                 expr,
+                selector,
+                symbol_input,
                 htf_seconds,
                 timeframe_expr,
                 calendar_months,
@@ -15455,11 +15083,15 @@ impl Vm {
             } => {
                 self.exec_read_security_expr(
                     expr,
-                    *htf_seconds,
-                    timeframe_expr.as_deref(),
-                    *calendar_months,
-                    *gaps_on,
-                    *lookahead_on,
+                    SecurityReadSpec {
+                        selector: selector.as_deref(),
+                        symbol_input: *symbol_input,
+                        htf_seconds: *htf_seconds,
+                        timeframe_expr: timeframe_expr.as_deref(),
+                        calendar_months: *calendar_months,
+                        gaps_on: *gaps_on,
+                        lookahead_on: *lookahead_on,
+                    },
                     pc,
                     budget,
                 )?;
@@ -15486,8 +15118,7 @@ impl Vm {
                 )?;
             }
             CsilInstr::ReadRequest { func: _, selector } => {
-                let value = self.read_request(selector, pc)?;
-                self.push(value, pc)?;
+                self.exec_read_request(selector, pc)?;
             }
             CsilInstr::BuildFootprint { selector } => {
                 let value = self.build_footprint(selector, pc)?;
@@ -17513,7 +17144,7 @@ pub(crate) struct AotVmState {
     request_programs: HashMap<u32, request_program::SharedProgram>,
     request_memo: RequestMemoReservation,
     request_timeframes: HashMap<usize, SecurityTimeframe>,
-    request_selectors: HashMap<usize, Option<Box<str>>>,
+    request_feeds: request_selector::RequestFeeds,
     pivot_hlc_memo: HashMap<i64, PivotHlcSeries>,
     pivot_states: HashMap<usize, PivotPointState>,
     time_func_memo: HashMap<String, resample::BucketOpens>,
@@ -17729,7 +17360,7 @@ impl AotVmState {
             request_programs: HashMap::new(),
             request_memo: RequestMemoReservation::default(),
             request_timeframes: HashMap::new(),
-            request_selectors: HashMap::new(),
+            request_feeds: request_selector::RequestFeeds::default(),
             pivot_hlc_memo: HashMap::new(),
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
@@ -17958,7 +17589,7 @@ impl Vm {
             request_memo: st.request_memo,
             replayed_history_bar: None,
             request_timeframes: std::mem::take(&mut st.request_timeframes),
-            request_selectors: std::mem::take(&mut st.request_selectors),
+            request_feeds: std::mem::take(&mut st.request_feeds),
             pivot_hlc_memo: std::mem::take(&mut st.pivot_hlc_memo),
             pivot_states: std::mem::take(&mut st.pivot_states),
             time_func_memo: std::mem::take(&mut st.time_func_memo),
@@ -18010,7 +17641,7 @@ impl Vm {
         st.request_programs = std::mem::take(&mut self.request_programs);
         st.request_memo = self.request_memo;
         st.request_timeframes = std::mem::take(&mut self.request_timeframes);
-        st.request_selectors = std::mem::take(&mut self.request_selectors);
+        st.request_feeds = std::mem::take(&mut self.request_feeds);
         st.pivot_hlc_memo = std::mem::take(&mut self.pivot_hlc_memo);
         st.pivot_states = std::mem::take(&mut self.pivot_states);
         st.time_func_memo = std::mem::take(&mut self.time_func_memo);

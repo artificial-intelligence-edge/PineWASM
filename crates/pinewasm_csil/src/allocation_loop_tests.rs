@@ -74,6 +74,9 @@ fn original(code: &Vec<CsilInstr>) -> Option<usize> {
                 .as_ref()
                 .map_or(0, String::capacity)
                 .checked_add(timeframe_expr.as_ref().map_or(0, String::capacity))?,
+            CsilInstr::ReadRequestProgram { timeframe_expr, .. } => {
+                timeframe_expr.as_ref().map_or(0, String::capacity)
+            }
             CsilInstr::ReadRequest { selector, .. }
             | CsilInstr::BuildFootprint { selector }
             | CsilInstr::ReadSecurityLowerTf { selector } => selector.capacity(),
@@ -82,11 +85,15 @@ fn original(code: &Vec<CsilInstr>) -> Option<usize> {
                 .checked_mul(std::mem::size_of::<CellAttr>())?,
             CsilInstr::ReadSecurityExpr {
                 expr,
+                selector,
                 timeframe_expr,
                 ..
-            } => {
-                htf_boxes(expr)?.checked_add(timeframe_expr.as_ref().map_or(0, String::capacity))?
-            }
+            } => [selector, timeframe_expr]
+                .into_iter()
+                .flatten()
+                .map(String::capacity)
+                .chain([std::mem::size_of::<HtfExpr>()])
+                .try_fold(htf_boxes(expr)?, usize::checked_add)?,
             _ => 0,
         };
         bytes = bytes.checked_add(extra)?;
@@ -111,6 +118,7 @@ fn allocation_loop_capacity_and_payload_differential() {
     let extra_cases = [
         CsilInstr::ReadSecurity {
             selector: None,
+            symbol_input: None,
             source: BuiltinSeries::Close,
             htf_seconds: 60,
             timeframe_expr: None,
@@ -120,9 +128,30 @@ fn allocation_loop_capacity_and_payload_differential() {
         },
         CsilInstr::ReadSecurity {
             selector: Some(String::with_capacity(31)),
+            symbol_input: None,
             source: BuiltinSeries::Close,
             htf_seconds: 60,
             timeframe_expr: Some(String::with_capacity(43)),
+            calendar_months: None,
+            gaps_on: false,
+            lookahead_on: false,
+        },
+        CsilInstr::ReadSecurityExpr {
+            expr: Box::new(HtfExpr::Const(1.0)),
+            selector: Some(String::with_capacity(53)),
+            symbol_input: Some(0),
+            htf_seconds: 60,
+            timeframe_expr: Some(String::with_capacity(29)),
+            calendar_months: None,
+            gaps_on: false,
+            lookahead_on: false,
+        },
+        CsilInstr::ReadRequestProgram {
+            program: 0,
+            output: 0,
+            fraction: false,
+            htf_seconds: 60,
+            timeframe_expr: Some(String::with_capacity(17)),
             calendar_months: None,
             gaps_on: false,
             lookahead_on: false,
@@ -143,6 +172,7 @@ fn allocation_loop_capacity_and_payload_differential() {
         instruction_bytes(
             &CsilInstr::ReadSecurity {
                 selector: Some(selector),
+                symbol_input: None,
                 source: BuiltinSeries::Close,
                 htf_seconds: 60,
                 timeframe_expr: Some(timeframe),
@@ -242,7 +272,9 @@ fn allocation_loop_nested_htf_differential() {
         }
         assert_eq!(htf_boxes(&expr), original_walk(&expr));
         let code = vec![CsilInstr::ReadSecurityExpr {
-            expr: expr.clone(),
+            expr: Box::new(expr),
+            selector: Some(String::with_capacity(37)),
+            symbol_input: None,
             htf_seconds: 60,
             timeframe_expr: Some(String::with_capacity(23)),
             calendar_months: None,
@@ -306,7 +338,9 @@ fn allocation_loop_all_htf_variants_differential() {
         for reserve in [0, 17, 101] {
             let mut code = Vec::with_capacity(reserve);
             code.push(CsilInstr::ReadSecurityExpr {
-                expr: expr.clone(),
+                expr: Box::new(expr.clone()),
+                selector: None,
+                symbol_input: None,
                 htf_seconds: 60,
                 timeframe_expr: Some(String::with_capacity(29)),
                 calendar_months: None,
@@ -328,11 +362,13 @@ fn allocation_loop_all_htf_variants_differential() {
     ];
     for offset in offsets {
         let code = vec![CsilInstr::ReadSecurityExpr {
-            expr: HtfExpr::HistoryInput {
+            expr: Box::new(HtfExpr::HistoryInput {
                 history_slot: 0,
                 offset,
                 source: leaf(),
-            },
+            }),
+            selector: None,
+            symbol_input: None,
             htf_seconds: 60,
             timeframe_expr: None,
             calendar_months: None,

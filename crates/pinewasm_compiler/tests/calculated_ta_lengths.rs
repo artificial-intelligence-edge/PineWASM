@@ -432,8 +432,7 @@ fn runtime_error(result: &RunResult) -> String {
     error.message.clone()
 }
 
-const EXTERNAL_PRELUDE: &str =
-    "t = input.timeframe(\"1D\")\ns = input.symbol(\"MARKET:ACME\")\nk = input.int(-14)\n";
+const EXTERNAL_PRELUDE: &str = "t = input.timeframe(\"1D\")\nk = input.int(-14)\n";
 
 #[test]
 fn external_symbol_calculated_lengths_keep_the_default_and_warn() {
@@ -468,12 +467,6 @@ fn external_symbol_calculated_lengths_keep_the_default_and_warn() {
             "request.security(\"MARKET:ACME\", \"1D\", ta.change(close, +n))",
             &["W0010"],
             Some(format!("{SEL}t9:ta.change:10(s5:close)")),
-            0,
-        ),
-        (
-            "request.security(s, \"1D\", ta.sma(close, n + 1))",
-            &["W0010"],
-            Some(format!("{SEL}t6:ta.sma:11(s5:close)")),
             0,
         ),
         (
@@ -573,6 +566,36 @@ fn external_symbol_calculated_lengths_keep_the_default_and_warn() {
             None => assert!(!result.success, "{request}"),
         }
     }
+}
+
+/// The symbol that an input selects can be the chart's or another one. The host's
+/// series of another one keeps the default, with `W0010`. On the chart's bars the
+/// length follows the selected input.
+#[test]
+fn a_request_for_a_symbol_input_follows_on_the_charts_bars() {
+    let source = |symbol: &str| {
+        script(
+            "s = input.symbol(\"\")\n",
+            &format!("plot(request.security({symbol}, \"1D\", ta.sma(close, n + 1)))"),
+        )
+    };
+    let result = compiled(&source("s"));
+    assert!(result.success, "{:?}", result.diagnostics);
+    assert_eq!(codes(&result), vec!["W0010"]);
+    assert_eq!(
+        selectors(&result),
+        vec!["security_expression//1D/gaps_off/lookahead_off/t6:ta.sma:11(s5:close)"]
+    );
+    let program = result.program.as_ref().unwrap();
+    assert_eq!(inline_formulas(program).len(), 1);
+    assert_eq!(abi(program), 6);
+    let selected = |selected: &[(u32, i64)]| {
+        let own = plots(&run(&source("s"), selected));
+        assert_eq!(own, plots(&run(&source("syminfo.tickerid"), selected)));
+        assert!(has_values(&own[0]));
+        own
+    };
+    assert_ne!(selected(&[]), selected(&[(0, 3)]));
 }
 
 #[test]

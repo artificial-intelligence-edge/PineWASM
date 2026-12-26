@@ -114,6 +114,7 @@ impl Vm {
             CsilInstr::RuntimeError => self.exec_runtime_error(pc),
             CsilInstr::ReadSecurity {
                 selector,
+                symbol_input,
                 source,
                 htf_seconds,
                 timeframe_expr,
@@ -121,9 +122,10 @@ impl Vm {
                 gaps_on,
                 lookahead_on,
             } => self.exec_read_security(
+                *source,
                 SecurityReadSpec {
                     selector: selector.as_deref(),
-                    source: *source,
+                    symbol_input: *symbol_input,
                     htf_seconds: *htf_seconds,
                     timeframe_expr: timeframe_expr.as_deref(),
                     calendar_months: *calendar_months,
@@ -135,6 +137,8 @@ impl Vm {
             ),
             CsilInstr::ReadSecurityExpr {
                 expr,
+                selector,
+                symbol_input,
                 htf_seconds,
                 timeframe_expr,
                 calendar_months,
@@ -142,11 +146,15 @@ impl Vm {
                 lookahead_on,
             } => self.exec_read_security_expr(
                 expr,
-                *htf_seconds,
-                timeframe_expr.as_deref(),
-                *calendar_months,
-                *gaps_on,
-                *lookahead_on,
+                SecurityReadSpec {
+                    selector: selector.as_deref(),
+                    symbol_input: *symbol_input,
+                    htf_seconds: *htf_seconds,
+                    timeframe_expr: timeframe_expr.as_deref(),
+                    calendar_months: *calendar_months,
+                    gaps_on: *gaps_on,
+                    lookahead_on: *lookahead_on,
+                },
                 pc,
                 budget,
             ),
@@ -169,10 +177,7 @@ impl Vm {
                 pc,
                 budget,
             ),
-            CsilInstr::ReadRequest { func: _, selector } => {
-                let value = self.read_request(selector, pc)?;
-                self.push(value, pc)
-            }
+            CsilInstr::ReadRequest { func: _, selector } => self.exec_read_request(selector, pc),
             CsilInstr::BuildFootprint { selector } => {
                 let value = self.build_footprint(selector, pc)?;
                 self.push(value, pc)
@@ -1436,6 +1441,7 @@ impl Vm {
     #[inline]
     pub(crate) fn exec_read_security(
         &mut self,
+        source: BuiltinSeries,
         spec: SecurityReadSpec<'_>,
         pc: usize,
         budget: &mut u64,
@@ -1446,12 +1452,14 @@ impl Vm {
             spec.calendar_months,
             pc,
         )?;
-        if spec.selector.is_none() {
-            self.check_security_timeframe(htf_seconds, pc)?;
+        if let Some(selector) = spec.selector {
+            if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
+                return self.push(value, pc);
+            }
         }
+        self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security(
-            spec.selector,
-            spec.source,
+            source,
             htf_seconds,
             calendar,
             chart_relative,
@@ -1464,32 +1472,49 @@ impl Vm {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)] // Mirrors the ReadSecurityExpr opcode.
     pub(crate) fn exec_read_security_expr(
         &mut self,
         expr: &HtfExpr,
-        htf_seconds: i64,
-        timeframe_expr: Option<&str>,
-        calendar_months: Option<u32>,
-        gaps_on: bool,
-        lookahead_on: bool,
+        spec: SecurityReadSpec<'_>,
         pc: usize,
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
-        let (htf_seconds, calendar, chart_relative) =
-            self.security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
+        let (htf_seconds, calendar, chart_relative) = self.security_timeframe(
+            spec.htf_seconds,
+            spec.timeframe_expr,
+            spec.calendar_months,
+            pc,
+        )?;
+        if let Some(selector) = spec.selector {
+            if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
+                return self.push(value, pc);
+            }
+        }
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security_expr(
             expr,
             htf_seconds,
             calendar,
             chart_relative,
-            gaps_on,
-            lookahead_on,
+            spec.gaps_on,
+            spec.lookahead_on,
             pc,
             budget,
         )?;
         self.push(value, pc)
+    }
+
+    /// `READ_REQUEST`. A program from before runtime ABI 6 names a compound
+    /// expression for a symbol that the run works out this way. It holds nothing
+    /// to run on the chart's bars, so it reads `na` when the symbol is the chart's.
+    #[inline]
+    pub(crate) fn exec_read_request(
+        &mut self,
+        selector: &str,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let value = self.read_host_series(selector, None, pc)?;
+        self.push(value.unwrap_or(Value::Na), pc)
     }
 
     /// `READ_REQUEST_PROGRAM` of `read`, a request program and its output.

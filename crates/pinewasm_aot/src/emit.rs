@@ -3104,11 +3104,7 @@ fn emit_run(
             f.instruction(&I::I64Const(placeholder))
                 .instruction(&I::LocalSet(locals.ti0));
         } else {
-            f.instruction(&I::I32Const(0))
-                .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
-                .instruction(&I::I32Store(mem_u32(header::OFF_ERR_CODE)))
-                .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
-                .instruction(&I::Return);
+            emit_invalid_ta_length_return(&mut f);
         }
         f.instruction(&I::End);
         // The engine reads the parameter from its declaration table. A module
@@ -3122,6 +3118,15 @@ fn emit_run(
                 .instruction(&I::LocalGet(locals.ti0))
                 .instruction(&I::I64Store(mem_u64(offset)));
         }
+    }
+
+    // The lengths of erased display code are checked as the others are.
+    for length in projection.map_or(&[][..], |projection| &projection.erased_lengths) {
+        let (binding, formula) = (&length.binding, length.formula.as_deref());
+        emit_ta_int_checked(&mut f, program, binding, formula, length.bounds, &locals);
+        f.instruction(&I::If(BlockType::Empty));
+        emit_invalid_ta_length_return(&mut f);
+        f.instruction(&I::End);
     }
 
     // Like the TA engine, observation state starts fresh on every run,
@@ -4301,6 +4306,15 @@ pub(crate) fn emit_ta_binding_value(
     }
 }
 
+/// Return from `run` with the status of an illegal TA length.
+fn emit_invalid_ta_length_return(f: &mut Function) {
+    f.instruction(&I::I32Const(0))
+        .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
+        .instruction(&I::I32Store(mem_u32(header::OFF_ERR_CODE)))
+        .instruction(&I::I32Const(status::INVALID_TA_LENGTH))
+        .instruction(&I::Return);
+}
+
 /// Leave a bound int parameter's selected value in `ti0` and push whether it
 /// is illegal: outside its bounds, or a formula that overflows or divides by
 /// zero. No step can trap. Uses every int scratch local.
@@ -4311,6 +4325,20 @@ pub(crate) fn emit_ta_int_binding_checked(
     locals: &Locals,
 ) {
     let formula = program.ta_input_formula(binding.target);
+    let bounds = program.ta_input_bounds(binding).expect("validated binding");
+    emit_ta_int_checked(f, program, binding, formula, bounds, locals);
+}
+
+/// [`emit_ta_int_binding_checked`] for a parameter whose formula and bounds are
+/// given, so that `program` needs no row for it.
+fn emit_ta_int_checked(
+    f: &mut Function,
+    program: &CsilProgram,
+    binding: &pinewasm_hir::TaInputBinding,
+    formula: Option<&[pinewasm_hir::TaFormulaOp]>,
+    (min, max): (i64, i64),
+    locals: &Locals,
+) {
     match formula {
         Some(ops) => emit_ta_formula_checked(
             f,
@@ -4327,7 +4355,6 @@ pub(crate) fn emit_ta_int_binding_checked(
         None => emit_ta_input_value(f, program, binding, None),
     }
     f.instruction(&I::LocalSet(locals.ti0));
-    let (min, max) = program.ta_input_bounds(binding).expect("validated binding");
     emit_ta_integer_out_of_range(f, locals.ti0, min, max);
     if formula.is_some() {
         f.instruction(&I::LocalGet(locals.t32c))

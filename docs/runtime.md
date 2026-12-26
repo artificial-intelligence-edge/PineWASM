@@ -183,7 +183,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   artifact reserves capacity for the builtin's legal maximum (usually 100000)
   for input-backed windows. This can use more memory than the VM's exact
   allocation; existing artifact memory limits still apply. An eagerly
-  rejected parameter returns status 12 before the first bar.
+  rejected parameter returns status 12 before the first bar, also when only
+  display code that the signal slice leaves out reads it.
 
   Integer parameters whose binding has `validate_on_call` (CSIL runtime
   ABI 4; [the IR reference](ir.md) lists when the compiler sets it) are
@@ -206,9 +207,9 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   (`EMA_SIMPLE_DYNAMIC`): the call evaluates it when it executes, checks
   1..=100000, and keeps one seed-then-recurse smoother for its call site, with
   no source history. The VM and standalone WebAssembly modules run it natively
-  and agree bit for bit; a standalone module reports a length outside the
-  range with the same status 12, from the bar where the call ran, and starts
-  the next request with fresh smoothers. A chart-tier WebAssembly module uses
+  and agree bit for bit; a standalone module that runs the call reports a length
+  outside the range with the same status 12, from the bar where the call ran, and
+  starts the next request with fresh smoothers. A chart-tier WebAssembly module uses
   the VM fallback for it.
 - **`ta.*` call-site state: one hidden slot per call site.** Every
   syntactic `ta.change(...)`/`ta.sma(...)` call site owns its own hidden,
@@ -425,8 +426,10 @@ arrays, ordered oldest first and spanning the full chart history. When present,
 it supplies actual requested-bar values and history, including periods omitted
 from a sparse chart feed; an equivalent `requestTimeClose` lane must agree with
 its close times. These feeds are validated and included in VM memory accounting.
-A chart-relative request (`""`, `timeframe.period`, or a timeframe input that
-selects `""`) reads the chart's own bars and does not read either lane.
+A chart-relative request (`""`, `timeframe.period`, a timeframe input that
+selects `""`, or a
+[worked-out timeframe](#symbols-and-timeframes-that-are-worked-out-in-the-run)
+that is the chart's own) reads the chart's own bars and does not read either lane.
 Realtime append requires rebuilding the complete snapshot. — **verified**:
 `security_uses_complete_host_htf_bars_when_chart_history_is_sparse`.
 - `syminfo` — the symbol-metadata table; the defaults given here are PineWASM's own host defaults. Strings `ticker`, `currency`,
@@ -524,7 +527,7 @@ only where the session leaves no doubt:
 
 | Buckets | Grouped when | Otherwise |
 | --- | --- | --- |
-| A chart-relative `request.security` (`""`, `timeframe.period`, or a timeframe input that selects `""`) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
+| A chart-relative `request.security` (`""`, `timeframe.period`, a timeframe input that selects `""`, or a [worked-out timeframe](#symbols-and-timeframes-that-are-worked-out-in-the-run) that is the chart's own) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
 | Any other fixed timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket | — |
 | The chart's own calendar (`W` on a `1W` chart, `3M` on a `3M` chart) | always: each bar is grouped by its nominal close date, so bars that open in different weeks or months can merge. A calendar request on any other chart, a `7D` or `30D` one included, follows the rows below | — |
 | Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused, unless the next row applies |
@@ -1694,6 +1697,11 @@ Reference execution runs only after a candidate budget failure. The 16 MiB
 reference admission cap counts reserved instruction/span vectors, nested
 opcode strings and cell attributes, boxed secondary-expression nodes, and
 JSON-encoded content. It is an accounting bound, not a process memory limit.
+Reading a program from JSON leaves no spare room in these vectors, so the cap
+admits every reference that the compiler retained
+(`the_unoptimized_copy_takes_the_same_room_after_a_round_trip`). Instructions are
+larger on a 64-bit host than in WebAssembly, so a 64-bit host can still refuse a
+reference that was retained in WebAssembly.
 Strict CSIL decoders
 must admit the optional `budget_reference` field before they can ingest newly
 optimized artifacts. Programs with no deletion keep the same JSON shape.
@@ -1994,25 +2002,20 @@ bars honoring `gaps` and `lookahead`. For any other literal symbol, a plain
 OHLCV/derived `expression` folds to the host selector
 `security/<symbol>/<timeframe>/<source>` and reads `MarketData::request_data`
 directly, defaulting to `na` when the host does not provide the series.
-An unchanged `syminfo.basecurrency` alias followed by a literal suffix also
-uses that external host table: the VM builds the symbol from the chart's base
-currency for each run (for example, `EUR` plus `USD` reads `EURUSD`). A
-reassigned or persistent alias is not treated as a fixed chart symbol.
 The timeframe may also be `timeframe.period`, an empty string, or an unchanged
 ordinary alias. Those forms use `MarketData::timeframe` at run time, including
 in external-symbol host selectors. On the chart's own feed they read the
 chart's own bars, one requested bar per chart bar. Direct string inputs, including
 `input.timeframe()`, use the selected host override on each run; an empty
 selection is chart-relative and reads the chart's own bars. A const-qualified nonempty string alias
-retains its literal selector. Input-stable ternaries can also choose a
-timeframe from string or boolean inputs. The VM resolves the chosen timeframe
+retains its literal selector. Both arguments may also be strings that the run works
+out from inputs and the chart's own properties; the
+[section on them](#symbols-and-timeframes-that-are-worked-out-in-the-run) has the
+rules. The VM resolves a symbol and a timeframe
 once per run for each compiled read (a tuple request has one read per element),
-when that read first runs, including for compound same-feed expressions and
-external host selectors; it never freezes the default input choice at compile
-time. A host selector is resolved the same way, and each resolved selector
-counts against the VM memory limit once.
-Reassigned, persistent, and bar-varying timeframe selectors remain outside
-the supported subset.
+when that read first runs; it never freezes the default input choice at compile
+time. Each resolved host selector counts against the VM memory limit once.
+A string that can change from bar to bar is `E0242`.
 
 **Implementation.** The call site is wired end-to-end and value-asserted. The
 analyzer (`analyze_security_call`) validates the argument surface and emits the
@@ -2054,8 +2057,8 @@ selector.
 - **HTF aggregation of derived series.** `hl2` (and the other derived averages)
   use the bucket's aggregated high/low/close, not a single chart bar
   (`security_hl2_weekly_aggregates_high_low_across_the_bucket`).
-- **Validation.** The symbol must be a constant or input string, a recognized
-  chart-derived base-currency suffix, or a chart-feed alias. The chart-feed aliases
+- **Validation.** The symbol must be a chart-feed alias, a constant, or a string
+  that the run works out. The chart-feed aliases
   (`syminfo.ticker`/`syminfo.tickerid`; `security_ticker_alias_is_accepted`) use
   same-feed resampling. Any other literal symbol is a host-backed external
   selector (`security_external_symbol_reads_host_request_data`); a missing host
@@ -2065,8 +2068,8 @@ selector.
   constants are registered (`fa1_barmerge_constants_are_const_string`). `gaps`
   and `lookahead` are honored only for same-feed requests. A host-backed
   external read has no HTF bucketing on our side for them to affect, so
-  requesting either as `_on` together with an external symbol is rejected
-  (`E0242`, `security_external_gaps_on_is_e0242`,
+  requesting either as `_on` for a plain price of an external literal symbol is
+  rejected (`E0242`, `security_external_gaps_on_is_e0242`,
   `security_external_lookahead_on_is_e0242`) rather than silently ignored;
   their `_off` defaults may still be passed explicitly
   (`security_external_explicit_off_flags_are_accepted`).
@@ -2079,7 +2082,8 @@ selector.
   `ta.atr` (a negated input, `ta.atr(-n)`, keeps the default, with `W0010`). A
   request for another symbol reads a host series chosen by a fixed selector,
   so a calculated length there keeps the value the defaults give and the
-  compiler reports `W0010`. Cross-script plot selections cannot be resampled and return an
+  compiler reports `W0010`. A symbol that the run works out can be either: the
+  length follows the inputs when it is the chart's own. Cross-script plot selections cannot be resampled and return an
   explicit runtime `Unsupported` error.
 - **Trailing parameters.** `ignore_invalid_symbol` is type-checked as a
   boolean; a missing host series already evaluates to `na`. Because this
@@ -2095,7 +2099,7 @@ selector.
   does not synthesize or fetch external data; the host must provide the
   `security/<symbol>/<timeframe>/<source>` series.
 - **Same-feed timeframe ordering is runtime data.** The analyzer validates a
-  sane constant string or a direct string input. The VM checks
+  sane constant string. The VM checks
   same-feed requests against the actual `MarketData::timeframe` and
   raises `SecurityTimeframeBelowChart` if the request would aggregate down.
 - **Calendar units differ from fixed widths.** `W` and `M` use calendar
@@ -2114,6 +2118,170 @@ selector.
   Calendar alignment is checked; publication timing is otherwise unverified.
 - **`lookahead_on` repaints**; it is deterministic here but
   still leaks the forming bucket's close backward.
+
+### Symbols and timeframes that are worked out in the run
+
+The symbol and the timeframe of `request.security` may be strings that are fixed
+for the run, but not known when the script compiles:
+
+```pine
+request.security(syminfo.tickerid, timeframe.from_seconds(timeframe.in_seconds() * 4), close)
+request.security("BINANCE:" + syminfo.basecurrency + "USDT", timeframe.period, close)
+request.security(input.symbol(""), timeframe.isintraday ? "1D" : "1W", close)
+```
+
+**What they are built from.** Both arguments, and every part of them, take the
+same expressions (`a_symbol_and_a_timeframe_share_one_grammar`):
+
+- string, int and bool literals, and `na`;
+- inputs that give a string, an int or a bool, `input.time` included;
+- the `timeframe.*` and `syminfo.*` strings, ints and bools that are the same on
+  every bar (`the_request_properties_are_the_ones_fixed_for_the_run` lists them).
+  Floats, such as `syminfo.mintick`, and what analysts publish, such as
+  `syminfo.recommendations_buy`, stay out;
+- `+` of strings; `+`, `-`, `*`, `%` and signs of ints; `==`, `!=`, `<`, `<=`,
+  `>`, `>=`; `and`, `or`, `not`; `?:`;
+- `str.tostring` of an int, `math.max` and `math.min` of ints,
+  `timeframe.in_seconds` with or without an argument, and
+  `timeframe.from_seconds`.
+
+A variable stands for its value when it is declared with `=` and not changed
+before the request, and so do parameters and functions that return such a value, in
+an arm of `?:` as well (`a_function_stands_for_its_value_in_an_arm_of_a_choice`).
+A `switch` is followed when each arm is a single value and it holds only
+constants and inputs, with operators, `math.max` and `math.min`
+(`a_switch_is_followed_when_it_holds_only_constants_and_inputs`). An `if` value is
+not. Write any other choice with `?:`. Everything else is `E0242`: a value that can
+change from bar to bar, or another function. An expression that nests more than
+127 levels deep in the compiled program, or takes more than 64 KiB there, is
+`E0242` as well.
+
+**What they give.** The VM works the string out when the request first runs, with
+the operators and functions that the script's own code runs, and keeps it for the
+run (`a_request_works_out_the_string_that_the_script_has` compares random ones
+with the script). There are three outcomes:
+
+- a string;
+- `na`, which stands for the chart's own timeframe, with every symbol, and for the
+  chart's own symbol;
+- none, when an int overflows, when `%` divides by zero, when the text is longer
+  than 64 KiB, or when a stored program holds something that this runtime does not
+  know. The script has `na` for such an int. The request does not read another
+  timeframe or symbol for it: the run stops with `InvalidProgram` on the bar that
+  reads the request (`a_string_that_cannot_be_worked_out_stops_the_run`,
+  `a_malformed_tree_stops_the_run`).
+
+**The timeframe.** A worked-out timeframe reads what the literal with the same
+text reads (`a_worked_out_timeframe_reads_what_the_literal_reads`), with one
+difference on the chart's own symbol. `na`, `""`, and a timeframe that uses a
+property of the chart and names the chart's own, such as
+`timeframe.from_seconds(timeframe.in_seconds())` or a choice that gives
+`timeframe.period`, read the chart's own bars, as `timeframe.period` does. A
+timeframe names the chart's own when it has the same length and the same calendar
+unit, as `"1D"` has on a chart `D`. A literal, an input and a choice among them
+that name the chart's period still group the bars on that timeframe's grid
+(`a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars`).
+
+**The chart's own symbol.** A worked-out symbol is the chart's when it is `na`,
+`""`, or exactly `syminfo.tickerid`, `syminfo.prefix + ":" + syminfo.ticker` or
+`syminfo.ticker`. The request is then the one for `syminfo.tickerid`: it has
+the same values, live ticks and errors, and costs the same instructions and
+memory (`a_symbol_that_turns_out_to_be_the_charts_reads_the_chart`,
+`a_request_for_the_charts_symbol_costs_the_same_however_it_is_named`), with two
+exceptions. The copy that an optimized script keeps of its own instructions is
+larger, by the text of the symbol. And a length that is calculated from inputs is
+checked when the request first reads the chart's bars, and reserves no memory for
+the whole run, because another symbol may not need the length. For
+`syminfo.tickerid` both happen before the first bar, except for the length of
+`ta.ema` and for an expression that runs as a
+[program](#requested-expressions-that-run-as-programs), which wait for the request
+there as well. The names are compared as they are. On the chart
+`NASDAQ:AAPL`, `nasdaq:aapl` and `BATS:AAPL` are other symbols. A name that the
+script writes out, or builds from constants alone, is always the host's, also
+when it is the chart's own; write `syminfo.tickerid` for the chart
+(`only_the_charts_exact_names_read_the_chart`).
+
+**Which series is read.** The request takes the first of these that there is:
+
+1. the host's series for the worked-out symbol, also when that is the chart's own
+   (`a_series_that_the_host_supplies_is_read_before_the_charts_bars`);
+2. when the symbol is an input itself, the host's series for the default of that
+   input. The program names no other symbol, so a host that does not follow the
+   input supplies this one, whatever the run selects
+   (`a_symbol_input_reads_the_symbol_that_the_run_chooses`). A series that another
+   request of the script asks for in the same run is there for that request, and is
+   not read here (`a_default_does_not_stand_in_when_a_request_asks_for_its_series`).
+   To tell, the VM works out the names that all requests ask for, once for the run,
+   and counts them against its memory limit;
+3. the chart's bars, when the symbol is the chart's own;
+4. none: `na`.
+
+The key of a series in `MarketData::request_data` is
+`security/<symbol>/<timeframe>/<source>` for a price and
+`security_expression/<symbol>/<timeframe>/<gaps>/<lookahead>/<expression>` for
+an expression. A price with `gaps` or `lookahead` on has the name of an
+expression, such as `gaps_on/lookahead_off/s5:close`, so that the host learns
+the modes (`every_form_of_a_request_asks_for_the_same_name`). `<symbol>` and
+`<timeframe>` are the worked-out strings as they are
+(`a_host_series_has_the_timeframe_that_the_string_gives`). Where the timeframe is
+`na` or `""`, or `timeframe.period` in the call itself, `<timeframe>` is
+`MarketData::timeframe`. The program does not hold these strings, but what they are
+worked out from.
+[How a host learns the names](browser.md#series-for-symbols-that-are-worked-out-in-the-run)
+is in the browser guide.
+
+**The expression.** The symbol can be another one than the chart's, so the
+expression must be one that a host can evaluate as well. Any other is `E0244`.
+On the chart's own bars a calculated length follows the inputs, and one outside
+its range stops the run. In a host's series it keeps the value that the inputs'
+defaults give, whatever the run selects, and the compiler warns with `W0010`
+(`a_calculated_length_counts_only_when_the_chart_is_read`).
+
+**Loops.** A request keeps its symbol and timeframe for the run, so it reads
+the same series on every pass of a loop. These have the value from before the
+loop, as on TradingView, also when the loop changes a variable of them
+(`a_loop_keeps_the_value_that_an_older_form_had_before_it`):
+
+- a literal or `na`, or what the compiler works out from literals with operators and
+  `?:`; an input; `timeframe.period` as the timeframe; and as the symbol the chart's own,
+  `syminfo.tickerid` or `syminfo.ticker`, and `syminfo.basecurrency` plus a literal in the
+  call;
+- a string built from string literals and inputs with `?:` or a `switch`, `+`, and
+  `str.tostring` of ints with `+`, `-`, `*`, `%` and signs, and a choice with `?:` or a
+  `switch` among string literals, inputs and `na`. What decides these choices is built
+  from string and bool literals, inputs and `na` with `?:`, `==` and `!=` alone.
+  `input.time` does not count as an input here.
+
+For every other string, a loop around the request that changes a variable of it is
+`E0242`, also when the request is in a function that the loop calls
+(`a_loop_may_not_change_what_a_new_form_reads`). Such a string uses a property of the
+chart or an `input.time`, compares or chooses ints, compares a joined string or a
+`str.tostring`, can be `na` and has a `+` or a `str.tostring`, uses `and`, `or` or `not`,
+calls `math.max`, `math.min`, `timeframe.in_seconds` or `timeframe.from_seconds`, or has an
+arm of `?:` that calls a function with a parameter or a local variable. A choice that
+literals alone decide can count as the arm that it takes.
+
+The loop may change what decides whether the request runs, such as `best` in
+`if na(best)` around it. That does not count as a variable of the string
+(`a_loop_that_does_not_change_the_string_is_accepted`).
+
+The end of a `for` holds no request with such a string (`E0242`,
+`the_end_of_a_for_holds_no_new_form`), for the reason that [Requests in
+loops](#requests-in-loops) gives. The request has the same value on every pass, so make
+it ahead of the loop, and use its result in the end:
+
+```pine
+hours = timeframe.from_seconds(timeframe.in_seconds() * 12)
+float level = request.security(syminfo.tickerid, hours, close)
+int passes = 0
+for i = 0 to (level > open ? 2 : 1)
+    passes += 1
+```
+
+Published versions also refuse `gaps` and `lookahead` for a price whose symbol the run works
+out, whatever its strings are, and for a tuple with such a price. So no loop around such a
+request may change what its expression depends on, and the end of a `for` does not hold one.
+Both are `E0244`, with the same two tests.
 
 ### Compound sub-expressions
 
@@ -2147,7 +2315,9 @@ offsets, including unchanged aliases and forwarded helper parameters, use
 run's secondary context. They preserve the dynamic-history buffer ceiling;
 negative selections read `na`, following the current VM chart-history contract.
 Input arithmetic and numeric casts bind per run and preserve fractional
-division until index consumption; the tree holds no chart-varying offset
+division until index consumption. Of the offsets that vary with the bars, the tree
+holds only a choice between two constants by `barstate.isrealtime`, as in
+`close[barstate.isrealtime ? 1 : 0]`
 (`security_input_history_binds_selected_offset_in_direct_and_nested_helpers`,
 `input_history_round_trips_and_rejects_malformed_bindings`)
 (`security_compound_history_offset_reads_prior_htf_bar`,
@@ -2206,7 +2376,9 @@ constant lengths is rewritten. On the chart's own symbol the other forms run as
 [programs](#requested-expressions-that-run-as-programs): input lengths, a
 chart-level `ta.macd` component read through a request, and a helper that
 destructures or returns the tuple. A request for another symbol cannot take
-input lengths (`E0244`).
+input lengths (`E0244`). For either symbol, a length that divides, rounds or casts
+an input is rewritten like a constant and keeps the value that the input's default
+gives, with `W0010`.
 
 **Assumptions.** Boundary alignment, `1M`=30d, and `lookahead_on` repaint
 carry over unchanged from the plain-series path above. Each moving average warms up
@@ -2219,6 +2391,7 @@ cannot hold runs as a program of its own (next section). For another symbol the
 host evaluates the expression, which it finds by a selector that names the tree:
 constructs outside the subset and an input-selected source or history offset are
 `E0244`, and a length from an input is `E0244` or keeps its default (`W0010`).
+The same holds for a symbol that the run works out, because it can be another one.
 
 ### Requested expressions that run as programs
 
@@ -2489,9 +2662,12 @@ for i = 1 to 3
 - **The end of a `for`.** It holds only requests that published versions accept there: those
   of a float or a bool that the [tree](#compound-sub-expressions) holds. Any other request is
   refused (`E0244`), written in the end or in a function that the end calls: one that runs as
-  a program, one of an int, and one that stands in a second loop and holds what a loop
+  a program, one of an int, one that stands in a second loop and holds what a loop
   cannot (`E0222`), such as a `ta.*` call or the history of a calculation
-  (`the_end_of_a_for_holds_no_newer_request`). The loop works its end out again before every
+  (`the_end_of_a_for_holds_no_newer_request`), and one of a price with `gaps` or `lookahead`
+  whose symbol the run works out. So is one with [a symbol or a timeframe that
+  only the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) (`E0242`),
+  unless published versions accept that string. The loop works its end out again before every
   pass, but part of the end is what it was before the loop: what a function stores and runs,
   and a constant that the loop changes. So the loop could run too few or too many passes. A
   request has the same value on every pass. Make it ahead of the loop, and use its result in
@@ -2513,11 +2689,14 @@ for i = 1 to 3
   Requests for another symbol are no different
   (`older_requests_keep_the_values_from_before_the_loop`). A request of an int is not one of
   them, because published versions take it only where nothing needs it as an int
-  (`a_loop_cannot_change_an_int_that_it_requests`).
+  (`a_loop_cannot_change_an_int_that_it_requests`). Neither is one with a symbol or a
+  timeframe that published versions refuse, or one of a price with `gaps` or `lookahead`
+  whose symbol the run works out (`a_loop_may_not_change_what_a_new_form_reads`).
 - **The timeframe and the symbol.** In the body of a loop and in the end of a `for`, one that
   the loop changes below the call has its value from before the loop on every pass, whatever
-  the expression is (`older_requests_keep_the_values_from_before_the_loop`). In the condition
-  of a `while` it is refused (`E0242`).
+  the expression is (`older_requests_keep_the_values_from_before_the_loop`). [Some that only
+  the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) are refused instead
+  (`E0242`), and so is each in the condition of a `while`.
 - **TradingView.** Its error CE10052 refuses loop variables and mutable variables from the
   loop's own scope in a requested expression. What it does with a variable from outside
   the loop that the loop changes has not been measured. A timeframe that the loop changes

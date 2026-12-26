@@ -3674,7 +3674,8 @@ fn validate_htf_expr(
                 );
             }
             let target_matches = match binding_target {
-                None => *func == pinewasm_hir::TaFunc::Ema,
+                // The length belongs to the request alone.
+                None => true,
                 Some(target) => matches!(
                     (func, target),
                     (
@@ -3851,12 +3852,16 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
     };
     let inline = crate::ta_inputs::secondary_formulas(program);
     let abi = program.header.runtime_abi_version;
-    let required = if program.request_programs.is_empty() {
+    let required = if crate::request_selectors::needs_selector_abi(program) {
+        Some(crate::REQUEST_SELECTOR_ABI_VERSION)
+    } else if program.request_programs.is_empty() {
         crate::ta_inputs::extended_ta_abi(program, &inline)
     } else {
         Some(crate::REQUEST_PROGRAM_ABI_VERSION)
     };
     match required {
+        _ if abi == crate::REQUEST_SELECTOR_ABI_VERSION
+            && crate::request_selectors::works_out_a_symbol(program) => {}
         Some(required) if abi != required => {
             bad(errors, format!("requires runtime ABI {required}"));
         }
@@ -3874,6 +3879,12 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
         }
         None if abi == crate::REQUEST_PROGRAM_ABI_VERSION => {
             bad(errors, "runtime ABI 5 requires a request program".into());
+        }
+        None if abi == crate::REQUEST_SELECTOR_ABI_VERSION => {
+            bad(
+                errors,
+                "runtime ABI 6 requires a request that is worked out in the run".into(),
+            );
         }
         _ => {}
     }
@@ -4145,6 +4156,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::TA_INPUT_FORMULA_ABI_VERSION,
             crate::TA_LENGTH_CALL_ABI_VERSION,
             crate::REQUEST_PROGRAM_ABI_VERSION,
+            crate::REQUEST_SELECTOR_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
         {

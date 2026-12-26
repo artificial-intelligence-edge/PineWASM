@@ -24,6 +24,7 @@ mod request_loop;
 mod request_names;
 mod request_prefix;
 mod request_program;
+mod request_selector;
 mod requests;
 mod stmts;
 mod suggestions;
@@ -38,9 +39,7 @@ pub use registry::{
     VWAP_PARAM_NAMES,
 };
 
-use inputs::{
-    ActiveOrigin, DescribedValue, DescriptionSize, HostDescription, MAX_REQUEST_SELECTOR_BYTES,
-};
+use inputs::{ActiveOrigin, DescriptionSize, HostDescription, MAX_REQUEST_SELECTOR_BYTES};
 use pinewasm_hir::drawing::{CellAttr, DrawDefault, DrawKind};
 use pinewasm_hir::{
     input_active_call_is_supported, BinOp, BoundStyleScalar, BuiltinSeries, CollectionFunc,
@@ -196,6 +195,24 @@ struct RequestDefaultLength {
     value: i64,
     /// Whether the request reads another symbol's host series.
     external: bool,
+    /// Whether it follows the inputs when the run works the symbol out to be the
+    /// chart's.
+    follows_on_chart: bool,
+}
+
+/// What the expression of a `request.security()` call is being lowered for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RequestLowering {
+    /// The VM, for the chart's own symbol, or to see whether it can be lowered.
+    #[default]
+    Chart,
+    /// The host, for another symbol. Its series is selected by a fixed key, so
+    /// calculated TA lengths keep their defaults.
+    Host,
+    /// The VM, for the runs that work the symbol out to be the chart's. A
+    /// calculated TA length then belongs to the request alone. A binding of the
+    /// program would check it and reserve memory for it in the other runs as well.
+    OwnForm,
 }
 
 /// What has been reported once, in order, so that the latest can be taken back.
@@ -349,10 +366,8 @@ struct Analyzer<'r> {
     /// the input defaults give. Lowering can visit one site more than once,
     /// so each is reported once (`W0010`) when analysis ends.
     request_default_lengths: std::cell::RefCell<Vec<RequestDefaultLength>>,
-    /// Set only while the expression of a `request.security()` call for
-    /// another symbol is lowered. A host series for another symbol is
-    /// selected by a fixed key, so calculated TA lengths keep their defaults.
-    request_external_lowering: std::cell::Cell<bool>,
+    /// Set while the expression of a `request.security()` call is lowered.
+    request_lowering: std::cell::Cell<RequestLowering>,
     /// Whether a requested expression is being analyzed for the secondary
     /// context or for the host. TA inside it retains the request ABI's eager
     /// bindings, and has no run-time window. An expression that becomes a
@@ -360,9 +375,9 @@ struct Analyzer<'r> {
     in_request_expression: bool,
     /// Requested expressions that become programs of their own.
     held_requests: Vec<request_program::HeldRequest>,
-    /// The requested expressions that published versions refuse, or take only in some
-    /// places. The end of a `for` cannot hold one ([`Self::refuse_in_end_bound`]).
-    newer_requests: Vec<Span>,
+    /// What published versions refuse of a request, or take only in some places. The end of
+    /// a `for` cannot hold such a request ([`Self::refuse_in_end_bound`]).
+    newer_requests: Vec<request_program::Newer>,
     /// The requested expressions that an analysis found to need a program. A library's own
     /// code is analyzed again with each expression that is the first to use the library.
     program_sites: HashSet<Site>,
@@ -446,7 +461,11 @@ struct Analyzer<'r> {
     /// selectors. This separate map keeps request-specific conversions (such
     /// as `str.tostring(input.int(...))`) out of the general host-active ABI.
     /// An entry is written only where it differs from `input_active_origins`.
-    request_input_expr_origins: HashMap<SymbolId, Rc<DescribedValue>>,
+    request_input_expr_origins: HashMap<SymbolId, HostDescription>,
+    /// The request symbols and timeframes that the run works out, of the loops
+    /// that are being analyzed. Each loop checks them when its body is known
+    /// ([`Self::refuse_looped_arguments`]).
+    looped_arguments: Vec<request_selector::LoopedArgument>,
     /// Numeric expressions assigned once outside conditional control flow.
     /// Requests re-evaluate these expressions in their own timeframe rather
     /// than reading the chart-context value of an ordinary series alias.
@@ -1088,7 +1107,7 @@ impl<'r> Analyzer<'r> {
             input_default_ema_lengths: HashMap::new(),
             input_formula_ema_lengths: HashMap::new(),
             request_default_lengths: std::cell::RefCell::new(Vec::new()),
-            request_external_lowering: std::cell::Cell::new(false),
+            request_lowering: std::cell::Cell::default(),
             in_request_expression: false,
             held_requests: Vec::new(),
             newer_requests: Vec::new(),
@@ -1117,6 +1136,7 @@ impl<'r> Analyzer<'r> {
             input_active_origins: HashMap::new(),
             source_closed_active_origins: HashSet::new(),
             request_input_expr_origins: HashMap::new(),
+            looped_arguments: Vec::new(),
             htf_expr_origins: HashMap::new(),
             current_feed_symbols: HashMap::new(),
             current_chart_timeframes: HashSet::new(),

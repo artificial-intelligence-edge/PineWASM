@@ -3,19 +3,36 @@
 //! `request.*` reads, pivot-point levels, and `time`/`time_close` calls.
 
 use crate::registry::{request_param_signature, RequestParamKind};
+use crate::request_program::{Newer, Refusal, MERGED};
+use crate::request_selector::RequestSymbol;
 use crate::*;
+
+/// Who evaluates a requested expression.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Evaluator {
+    /// The VM, on the chart's bars: the symbol is the chart's.
+    Chart,
+    /// The host: it is another symbol.
+    Host,
+    /// The run works the symbol out, so either of them can. The expression must be
+    /// one that both evaluate.
+    Either,
+}
 
 /// One value of a requested expression, as the secondary context reads it.
 enum SecExpr {
     Plain(BuiltinSeries),
     Compound(HtfExpr),
+    /// For [`Evaluator::Either`]: as the host evaluates it, and as the VM does.
+    Either(HtfExpr, HtfExpr),
 }
 
 /// What a requested expression became.
 struct RequestedExpression {
     /// False after an error.
     ok: bool,
-    /// The secondary context cannot hold it.
+    /// On the chart's bars it runs as a program: the secondary context cannot
+    /// hold it.
     needs_program: bool,
     /// The type of each value.
     types: Vec<Type>,
@@ -23,6 +40,9 @@ struct RequestedExpression {
     trees: Vec<SecExpr>,
     /// The number of its program, if it has one.
     program: Option<u32>,
+    /// What a loop around the call changes in it, where published versions accept the
+    /// expression all the same.
+    changed: Option<Refusal>,
 }
 
 /// Whether the tree of an int divides. An int divided by an int keeps its
@@ -103,6 +123,7 @@ struct RequestCheckpoint {
     inputs: usize,
     held_requests: usize,
     newer_requests: usize,
+    looped_arguments: usize,
     default_lengths: usize,
     fixed_uses: usize,
     history_offsets: usize,
@@ -195,11 +216,12 @@ fn scalar_prefix_expr_is_pure(expr: &HirExpr) -> bool {
 }
 
 impl<'r> Analyzer<'r> {
-    /// Only input-stable selectors are safe to resolve once for a run. Keep
-    /// this grammar narrow: a string/bool input, literals, equality, and
-    /// ternary selection. Other host-reactive input expressions remain valid
-    /// Pine but are not silently frozen to their default value here.
-    fn request_symbol_input_expr_supported(&self, expr: &InputActiveExpr) -> bool {
+    /// Whether `expr` is a choice among literals and string or bool inputs, by
+    /// equality and ternaries. This and
+    /// [`Self::request_timeframe_string_expr_supported`] are the trees over
+    /// inputs that keep their value from before a loop. What else a request
+    /// accepts is in [`pinewasm_hir::request_tree::request_tree_is_supported`].
+    pub(crate) fn request_symbol_input_expr_supported(&self, expr: &InputActiveExpr) -> bool {
         match expr {
             InputActiveExpr::Value { value } => {
                 matches!(value, InputValue::String(_) | InputValue::Bool(_))
@@ -264,7 +286,7 @@ impl<'r> Analyzer<'r> {
     /// inputs become strings only through the default, unformatted
     /// `str.tostring(int)` overload; floats and formatting patterns stay out
     /// because their textual form is not stable enough to key a request selector.
-    fn request_timeframe_string_expr_supported(&self, expr: &InputActiveExpr) -> bool {
+    pub(crate) fn request_timeframe_string_expr_supported(&self, expr: &InputActiveExpr) -> bool {
         match expr {
             InputActiveExpr::Value {
                 value: InputValue::String(_),
@@ -299,51 +321,51 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Reuse the bounded `InputActiveExpr` wire representation for request
-    /// selectors, adding only the typed integer-to-string conversion that is
-    /// valid in a derived timeframe. This map is kept separately from ordinary
-    /// input-active expressions so the request-only call is never advertised
-    /// as a general host-active function.
-    ///
-    /// `None` when the value has no such form, or one over
-    /// [`crate::inputs::MAX_DESCRIBED_NODES`], which no selector can hold.
-    fn request_input_expr_from_hir(&self, expr: &HirExpr) -> Option<Rc<DescribedValue>> {
+    /// Describe `expr` for a request selector: the bounded `InputActiveExpr`
+    /// wire representation, with the calls of
+    /// [`pinewasm_hir::request_tree::RequestCall`]. These descriptions are kept
+    /// separately from ordinary input-active expressions, so a request-only call
+    /// is never advertised as a general host-active function.
+    pub(crate) fn describe_request_expr(&self, expr: &HirExpr) -> HostDescription {
         let mut size = DescriptionSize::default();
         let expression = self.build_request_expr(expr, &mut size);
-        match size.describe(expression) {
-            HostDescription::Complete(described) if !described.active_only => Some(described),
-            _ => None,
-        }
+        size.describe(expression)
     }
 
     /// The request form of a value to keep beside its general description, or
-    /// `None` when the general description already says the same.
+    /// `None` when it has none or the general description already says the same.
     pub(crate) fn request_input_expr_origin(
         &self,
         expr: &HirExpr,
         general: &ActiveOrigin,
-    ) -> Option<Rc<DescribedValue>> {
-        self.request_input_expr_from_hir(expr).filter(|request| {
-            !matches!(&general.description, HostDescription::Complete(described) if described == request)
-        })
+    ) -> Option<HostDescription> {
+        let request = self.describe_request_expr(expr);
+        let kept = match &request {
+            HostDescription::Complete(described) => !described.active_only,
+            HostDescription::TooLarge => true,
+            HostDescription::Unsupported => false,
+        };
+        (kept && request != general.description).then_some(request)
     }
 
     /// The general description of `expr`, with nothing counted in `size` when
-    /// it has none.
+    /// it has none, or one that a request does not accept.
     fn build_general_request_expr(
         &self,
         expr: &HirExpr,
         size: &mut DescriptionSize,
     ) -> Option<InputActiveExpr> {
         let before = *size;
-        let described = self.build_active_expr(expr, size);
+        let described = self
+            .build_active_expr(expr, size)
+            .filter(|_| size.active_only == before.active_only);
         if described.is_none() {
             *size = before;
         }
         described
     }
 
-    /// [`Self::request_input_expr_from_hir`] for a part of a value; see
+    /// [`Self::describe_request_expr`] for a part of a value; see
     /// [`Self::build_active_expr`] for `size`.
     fn build_request_expr(
         &self,
@@ -353,20 +375,55 @@ impl<'r> Analyzer<'r> {
         match &expr.kind {
             HirExprKind::ReadVar { symbol, offset: 0 } => {
                 match self.request_input_expr_origins.get(symbol) {
-                    Some(described) if size.add_described(described) => {
+                    Some(HostDescription::Complete(described)) if size.add_described(described) => {
                         Some(described.expression.clone())
                     }
-                    Some(_) => Some(InputActiveExpr::Na),
+                    // The rest is only visited, as in `build_active_expr`.
+                    Some(HostDescription::Complete(_)) => Some(InputActiveExpr::Na),
+                    Some(HostDescription::TooLarge | HostDescription::Unsupported) => {
+                        size.add(usize::MAX);
+                        Some(InputActiveExpr::Na)
+                    }
                     None => self.build_active_expr(expr, size),
                 }
             }
-            HirExprKind::CallPure { func, args }
-                if func.name() == "str.tostring" && args.len() == 1 && args[0].ty == Type::Int =>
+            // The chart's own properties are fixed for the run.
+            HirExprKind::ReadBuiltin { series, offset: 0 }
+                if pinewasm_hir::request_tree::is_request_property(*series) =>
             {
                 size.add(1);
                 Some(InputActiveExpr::Call {
-                    function: "str.tostring".to_owned(),
-                    args: vec![self.build_request_expr(&args[0], size)?],
+                    function: series.name().to_owned(),
+                    args: Vec::new(),
+                })
+            }
+            HirExprKind::CallPure { func, args }
+                if match func {
+                    PureFunc::TimeframeInSeconds | PureFunc::TimeframeFromSeconds => true,
+                    PureFunc::StrTostring => args.len() == 1 && args[0].ty == Type::Int,
+                    PureFunc::MathMax | PureFunc::MathMin => expr.ty == Type::Int,
+                    _ => false,
+                } =>
+            {
+                size.add(1);
+                Some(InputActiveExpr::Call {
+                    function: func.name().to_owned(),
+                    args: args
+                        .iter()
+                        .map(|arg| self.build_request_expr(arg, size))
+                        .collect::<Option<Vec<_>>>()?,
+                })
+            }
+            HirExprKind::Unary { op, operand } => {
+                self.build_general_request_expr(expr, size).or_else(|| {
+                    size.add(1);
+                    Some(InputActiveExpr::Unary {
+                        op: match op {
+                            UnOp::Not => InputActiveUnaryOp::Not,
+                            UnOp::Neg => InputActiveUnaryOp::Neg,
+                        },
+                        operand: Box::new(self.build_request_expr(operand, size)?),
+                    })
                 })
             }
             HirExprKind::Binary { op, lhs, rhs } => {
@@ -408,41 +465,6 @@ impl<'r> Analyzer<'r> {
             }),
             _ => self.build_active_expr(expr, size),
         }
-    }
-
-    fn input_stable_request_string_for_expr(&self, expr: &HirExpr) -> Option<String> {
-        // String overloads can promote input-only expressions to simple.
-        // The recovered expression tree below still must contain only the
-        // bounded, supported input operations; qualifier alone is not proof.
-        if expr.ty != Type::String || expr.qualifier == Qualifier::Series {
-            return None;
-        }
-        if matches!(&expr.kind, HirExprKind::ReadVar { symbol, .. }
-            if self.symbols[symbol.0 as usize].persistent
-                || self.symbols[symbol.0 as usize].varip)
-        {
-            return None;
-        }
-        let tree = &self.request_input_expr_from_hir(expr)?.expression;
-        if !self.request_symbol_input_expr_supported(tree)
-            && !self.request_timeframe_string_expr_supported(tree)
-        {
-            return None;
-        }
-        Self::encode_request_string_expr(tree)
-    }
-
-    fn encode_request_string_expr(tree: &InputActiveExpr) -> Option<String> {
-        let bytes = serde_json::to_vec(tree).ok()?;
-        if bytes.len() > MAX_REQUEST_SELECTOR_BYTES {
-            return None;
-        }
-        let mut encoded = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            use std::fmt::Write;
-            write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
-        }
-        Some(format!("@input_expr+{encoded}"))
     }
 
     /// An empty or chart-symbol string resolves to the chart's own feed
@@ -503,7 +525,7 @@ impl<'r> Analyzer<'r> {
     /// Encode a chart-base-currency suffix so the host selector can resolve
     /// it from the current chart metadata on each run. Hex encoding keeps any
     /// literal suffix out of the slash-delimited selector grammar.
-    fn chart_basecurrency_suffix_for_expr(&self, expr: &HirExpr) -> Option<String> {
+    pub(crate) fn chart_basecurrency_suffix_for_expr(&self, expr: &HirExpr) -> Option<String> {
         let HirExprKind::Binary {
             op: BinOp::Add,
             lhs,
@@ -625,11 +647,14 @@ impl<'r> Analyzer<'r> {
     /// and docs/runtime.md), or as a host-provided external-symbol series. The
     /// analyzer therefore enforces:
     ///  - `symbol` must be `syminfo.ticker`/`syminfo.tickerid`, a constant
-    ///    string, or an input string. The `syminfo` builtins use the chart's
-    ///    own feed; any other resolved string folds into a host selector under
-    ///    `MarketData::request_data`;
-    ///  - `timeframe` must be a known constant string, `timeframe.period`, or
-    ///    a direct string input (including unchanged ordinary aliases);
+    ///    string, or a string that the run works out from inputs and the chart's
+    ///    properties (`request_selector.rs`). The `syminfo` builtins use the
+    ///    chart's own feed; any other string folds into a host selector under
+    ///    `MarketData::request_data`, and a worked-out one can turn out to be
+    ///    the chart's own symbol;
+    ///  - `timeframe` must be a known constant string, `timeframe.period`, a
+    ///    direct string input (including unchanged ordinary aliases), or a
+    ///    string that the run works out in the same way;
     ///    constants and selected inputs have a sane range
     ///    (rejecting an absurd/overflowing numeral). The actual chart
     ///    timeframe is a runtime property this analyzer cannot see, so the
@@ -657,7 +682,7 @@ impl<'r> Analyzer<'r> {
         expression: &HirExpr,
     ) -> bool {
         // Admission checks run outside the request's own lowering.
-        let () = debug_assert!(!self.request_external_lowering.get());
+        let () = debug_assert_eq!(self.request_lowering.get(), RequestLowering::Chart);
         if self.lower_htf_expr(expression, &mut 0, &mut 0).is_none() {
             return false;
         }
@@ -700,6 +725,7 @@ impl<'r> Analyzer<'r> {
         // `gaps`/`lookahead` can be supplied by name independently (a named
         // `lookahead=` must NOT force `gaps` to be present), unlike the dense
         // `bind_positional` helper (which E0204s an interior gap).
+        let newer = self.newer_requests.len();
         let (bound, overflow) =
             match self.bind_call_args("request.security", &SECURITY_PARAM_NAMES, args) {
                 Some(a) => a,
@@ -740,39 +766,27 @@ impl<'r> Analyzer<'r> {
         );
         let mut ok = !symbol_hir.ty.is_error();
         let mut external_symbol: Option<String> = None;
-        let current_feed = self.current_feed_symbol_for_expr(&symbol_hir).is_some();
-        if ok && !current_feed {
-            let symbol_value = match &symbol_hir.kind {
-                HirExprKind::ConstString(value) => Some(value.clone()),
-                _ => self
-                    .const_input_value_from_hir(&symbol_hir)
-                    .and_then(|value| match value {
-                        InputValue::String(value) => Some(value),
-                        _ => None,
-                    })
-                    .or_else(|| {
-                        let origin = self.input_origin_for_expr(&symbol_hir)?;
-                        match &self.inputs.get(origin.input as usize)?.defval {
-                            InputValue::String(value) => Some(value.clone()),
-                            _ => None,
-                        }
-                    })
-                    .or_else(|| {
-                        self.chart_basecurrency_suffix_for_expr(&symbol_hir)
-                            .map(|suffix| format!("@basecurrency+{suffix}"))
-                    })
-                    .or_else(|| self.input_stable_request_string_for_expr(&symbol_hir)),
-            };
-            match symbol_value {
-                Some(s) => {
-                    external_symbol = Some(s);
+        let mut symbol_input = None;
+        let mut evaluator = Evaluator::Chart;
+        if ok {
+            match self.request_symbol(&symbol_hir, symbol_arg.span()) {
+                Ok(RequestSymbol::Chart) => {}
+                Ok(RequestSymbol::Named(name)) => {
+                    external_symbol = Some(name);
+                    evaluator = Evaluator::Host;
                 }
-                None => {
-                    self.error(
-                        codes::E0242,
-                        "`request.security` symbol must be a const or input string",
+                Ok(RequestSymbol::WorkedOut { text, input }) => {
+                    external_symbol = Some(text);
+                    symbol_input = input;
+                    evaluator = Evaluator::Either;
+                }
+                Err(why) => {
+                    self.refuse_request_string(
+                        "symbol",
+                        &why,
                         symbol_arg.span(),
-                        "use `syminfo.tickerid`, `input.symbol(...)`, or a literal host-data symbol",
+                        "use `syminfo.tickerid`, `input.symbol(...)`, a symbol such as \
+                         \"NASDAQ:AAPL\", or `\"BINANCE:\" + syminfo.basecurrency + \"USDT\"`",
                     );
                     ok = false;
                 }
@@ -856,10 +870,12 @@ impl<'r> Analyzer<'r> {
                                 // timeframe-expression lane: nominal seconds alone cannot
                                 // distinguish calendar weeks from fixed-width 7D blocks.
                                 if unit.eq_ignore_ascii_case("W") {
-                                    timeframe_expr =
-                                        Self::encode_request_string_expr(&InputActiveExpr::Value {
+                                    timeframe_expr = Self::encode_request_string_expr(
+                                        pinewasm_hir::request_tree::INPUT_TREE_PREFIX,
+                                        &InputActiveExpr::Value {
                                             value: InputValue::String(tf.clone()),
-                                        });
+                                        },
+                                    );
                                     if timeframe_expr.is_none() {
                                         self.error(
                                             codes::E0242,
@@ -894,20 +910,23 @@ impl<'r> Analyzer<'r> {
                         );
                         ok = false;
                     }
-                    _ => {
-                        if let Some(encoded) = self.input_stable_request_string_for_expr(&tf_hir) {
+                    _ => match self.worked_out_string("timeframe", &tf_hir, timeframe_arg.span()) {
+                        Ok(encoded) => {
                             tf_token = Some(encoded.clone());
                             timeframe_expr = Some(encoded);
-                        } else {
-                            self.error(
-                                codes::E0242,
-                                "`request.security` timeframe must be a constant string, input string, or `timeframe.period`",
+                        }
+                        Err(why) => {
+                            self.refuse_request_string(
+                                "timeframe",
+                                &why,
                                 timeframe_arg.span(),
-                                "pass a timeframe like \"1D\", `input.timeframe(...)`, or `timeframe.period`",
+                                "pass a timeframe such as \"1D\", `input.timeframe(...)`, \
+                                 `timeframe.period`, or \
+                                 `timeframe.from_seconds(timeframe.in_seconds() * 4)`",
                             );
                             ok = false;
                         }
-                    }
+                    },
                 }
             }
         } else {
@@ -923,9 +942,22 @@ impl<'r> Analyzer<'r> {
         //
         // For the chart's own symbol, an expression that the tree cannot hold
         // becomes a program of its own (`request_program.rs`).
-        let external = external_symbol.is_some();
-        let Some(requested) = self.analyze_requested(expression_arg, span, tuple_result, external)
-        else {
+        let before = self.diagnostics.mark();
+        let older = self.newer_requests.len() == newer;
+        let requested =
+            self.analyze_requested(expression_arg, span, tuple_result, evaluator, older);
+        if evaluator == Evaluator::Either {
+            for diagnostic in self.diagnostics.kept_since_mut(before) {
+                if diagnostic.code.as_deref() == Some(codes::E0244) {
+                    diagnostic.notes.push(
+                        "the run works the symbol out, so it can be another one than the chart's; \
+                         write `syminfo.tickerid` to request the chart's own"
+                            .into(),
+                    );
+                }
+            }
+        }
+        let Some(requested) = requested else {
             return self.error_expr(span);
         };
         ok &= requested.ok;
@@ -933,6 +965,7 @@ impl<'r> Analyzer<'r> {
             types: result_types,
             trees: sec_exprs,
             program,
+            changed,
             ..
         } = requested;
 
@@ -1043,6 +1076,22 @@ impl<'r> Analyzer<'r> {
         if !ok {
             return self.error_expr(span);
         }
+        // Published versions refuse merge modes for a price of a symbol that the run works
+        // out, also where they accept its string. So no loop may change that price.
+        let modes = gaps_on || lookahead_on;
+        let price = |value: &SecExpr| matches!(value, SecExpr::Plain(_));
+        if modes && evaluator == Evaluator::Either && sec_exprs.iter().any(price) {
+            if let Some(refusal) = changed {
+                let before = self.diagnostics.mark();
+                self.refuse_request_program(expression_arg.span(), &refusal);
+                for error in self.diagnostics.kept_since_mut(before) {
+                    error.notes.push(MERGED.into());
+                }
+                return self.error_expr(span);
+            }
+            self.newer_requests
+                .push(Newer::Merged(expression_arg.span()));
+        }
         let mut results = Vec::with_capacity(result_types.len());
         if let Some(program) = program {
             results.extend((0..).zip(&result_types).map(|(output, ty)| HirExpr {
@@ -1060,81 +1109,78 @@ impl<'r> Analyzer<'r> {
                 span,
             }));
         }
+        // The host's name for a series: how the script gives the symbol and the
+        // timeframe, and what is requested.
+        let name = |kind: &str, symbol: &str, timeframe: &str, tail: &str| {
+            if chart_tf {
+                format!("{kind}_chart/{symbol}/{tail}")
+            } else if let Some(input) = tf_input {
+                format!("{kind}_input/{input}/{symbol}/{tail}")
+            } else {
+                format!("{kind}/{symbol}/{timeframe}/{tail}")
+            }
+        };
+        // The name of an expression holds the merge modes, which the host applies.
+        let expression_name = |symbol: &str, timeframe: &str, expr: &HtfExpr| {
+            let gaps = if gaps_on { "gaps_on" } else { "gaps_off" };
+            let lookahead = if lookahead_on {
+                "lookahead_on"
+            } else {
+                "lookahead_off"
+            };
+            let tail = format!("{gaps}/{lookahead}/{}", expr.selector_fragment());
+            name("security_expression", symbol, timeframe, &tail)
+        };
         for (sec_expr, result_ty) in sec_exprs.into_iter().zip(result_types) {
             let selector = match (&external_symbol, &sec_expr, tf_token.as_deref()) {
                 (Some(symbol), SecExpr::Plain(source), Some(tf)) => {
-                    // A host-backed external read returns the host's series
-                    // verbatim per chart bar. There is no local HTF bucketing to
-                    // honor `gaps` (na between HTF closes) or `lookahead` (repaint
-                    // the forming bucket), so reject instead of silently no-oping.
-                    if gaps_on || lookahead_on {
+                    // The name of a price has no merge modes: the host's series of
+                    // another symbol is read as it is, for each chart bar. A symbol
+                    // that the run works out can be the chart's, so there the price
+                    // takes the name that it has as an expression.
+                    if modes && evaluator == Evaluator::Host {
                         let flag_span = if gaps_on { bound[3] } else { bound[4] }
                             .map_or(span, pinewasm_syntax::Expr::span);
                         self.error(
-                        codes::E0242,
-                        "`request.security` `gaps`/`lookahead` are not supported for an external host-backed symbol",
-                        flag_span,
-                        "host-backed external reads return the host's series verbatim per chart bar; omit `gaps`/`lookahead` (or pass their `_off` defaults), or use `syminfo.tickerid` for same-feed resampling",
-                    );
+                            codes::E0242,
+                            "`request.security` `gaps`/`lookahead` are not supported for an external host-backed symbol",
+                            flag_span,
+                            "host-backed external reads return the host's series verbatim per chart bar; omit `gaps`/`lookahead` (or pass their `_off` defaults), or use `syminfo.tickerid` for same-feed resampling",
+                        );
                         return self.error_expr(span);
                     }
-                    Some(if chart_tf {
-                        format!("security_chart/{symbol}/{}", source.name())
-                    } else if let Some(input) = tf_input {
-                        format!("security_input/{input}/{symbol}/{}", source.name())
+                    Some(if modes {
+                        expression_name(symbol, tf, &HtfExpr::Source(*source))
                     } else {
-                        format!("security/{symbol}/{tf}/{}", source.name())
+                        name("security", symbol, tf, source.name())
                     })
                 }
-                (Some(_), SecExpr::Compound(_), _) => None,
                 _ => None,
             };
 
-            if let (Some(symbol), SecExpr::Compound(expr), Some(timeframe)) =
-                (&external_symbol, &sec_expr, tf_token.as_deref())
+            if let (
+                Some(symbol),
+                SecExpr::Compound(expr) | SecExpr::Either(expr, _),
+                Some(timeframe),
+            ) = (&external_symbol, &sec_expr, tf_token.as_deref())
             {
-                let selector = if chart_tf {
-                    format!(
-                        "security_expression_chart/{}/{}/{}/{}",
-                        symbol,
-                        if gaps_on { "gaps_on" } else { "gaps_off" },
-                        if lookahead_on {
-                            "lookahead_on"
-                        } else {
-                            "lookahead_off"
-                        },
-                        expr.selector_fragment()
-                    )
-                } else if let Some(input) = tf_input {
-                    format!(
-                        "security_expression_input/{}/{}/{}/{}/{}",
-                        input,
-                        symbol,
-                        if gaps_on { "gaps_on" } else { "gaps_off" },
-                        if lookahead_on {
-                            "lookahead_on"
-                        } else {
-                            "lookahead_off"
-                        },
-                        expr.selector_fragment()
-                    )
-                } else {
-                    format!(
-                        "security_expression/{}/{}/{}/{}/{}",
-                        symbol,
-                        timeframe,
-                        if gaps_on { "gaps_on" } else { "gaps_off" },
-                        if lookahead_on {
-                            "lookahead_on"
-                        } else {
-                            "lookahead_off"
-                        },
-                        expr.selector_fragment()
-                    )
-                };
-                let read = HirExprKind::ReadRequest {
-                    func: RequestFunc::SecurityExpression,
-                    selector,
+                let selector = expression_name(symbol, timeframe, expr);
+                let read = match sec_expr {
+                    // The VM runs the expression when the symbol is the chart's.
+                    SecExpr::Either(_, own) => HirExprKind::ReadSecurityExpr {
+                        expr: Box::new(own),
+                        selector: Some(selector),
+                        symbol_input,
+                        htf_seconds,
+                        timeframe_expr: timeframe_expr.clone(),
+                        calendar_months,
+                        gaps_on,
+                        lookahead_on,
+                    },
+                    _ => HirExprKind::ReadRequest {
+                        func: RequestFunc::SecurityExpression,
+                        selector,
+                    },
                 };
                 results.push(Self::requested_value(read, result_ty, span));
                 continue;
@@ -1143,6 +1189,7 @@ impl<'r> Analyzer<'r> {
             let kind = match sec_expr {
                 SecExpr::Plain(source) => HirExprKind::ReadSecurity {
                     selector,
+                    symbol_input,
                     source,
                     htf_seconds,
                     timeframe_expr: timeframe_expr.clone(),
@@ -1150,14 +1197,18 @@ impl<'r> Analyzer<'r> {
                     gaps_on,
                     lookahead_on,
                 },
-                SecExpr::Compound(expr) => HirExprKind::ReadSecurityExpr {
-                    expr,
-                    htf_seconds,
-                    timeframe_expr: timeframe_expr.clone(),
-                    calendar_months,
-                    gaps_on,
-                    lookahead_on,
-                },
+                SecExpr::Compound(expr) | SecExpr::Either(_, expr) => {
+                    HirExprKind::ReadSecurityExpr {
+                        expr: Box::new(expr),
+                        selector: None,
+                        symbol_input: None,
+                        htf_seconds,
+                        timeframe_expr: timeframe_expr.clone(),
+                        calendar_months,
+                        gaps_on,
+                        lookahead_on,
+                    }
+                }
             };
             results.push(Self::requested_value(kind, result_ty, span));
         }
@@ -1299,13 +1350,15 @@ impl<'r> Analyzer<'r> {
     /// No expression may depend on something that a loop around the call changes,
     /// with one exception. Published versions accept a tree of a float or a bool in a loop
     /// where no stateful construct (`E0222`) stands in the loop's body, and read what it
-    /// depends on as it was before the loop. Those requests stay as they are.
+    /// depends on as it was before the loop. Those requests stay as they are, if published
+    /// versions take the symbol and the timeframe too (`older`), and the merge modes.
     fn analyze_requested(
         &mut self,
         expression_arg: &ast::Expr,
         span: Span,
         tuple_result: bool,
-        external: bool,
+        evaluator: Evaluator,
+        older: bool,
     ) -> Option<RequestedExpression> {
         let before = self.request_checkpoint();
         let (names, variables) = (self.names_found(), self.symbols.len());
@@ -1315,12 +1368,13 @@ impl<'r> Analyzer<'r> {
         let nested = std::mem::replace(&mut self.inside_request, true);
         // Neither do two for a request of a library that is first used inside another one.
         // The second analysis there finds what the first one learned.
+        let external = evaluator != Evaluator::Chart;
         let site = self.site(expression_arg.span());
         let known = !external && !nested && self.program_sites.contains(&site);
         let requested = if known {
             None
         } else {
-            self.analyze_requested_as(expression_arg, span, tuple_result, external, nested)
+            self.analyze_requested_as(expression_arg, span, tuple_result, evaluator, nested)
         };
         let tree = (requested.as_ref()).is_some_and(|requested| {
             requested.ok
@@ -1330,7 +1384,7 @@ impl<'r> Analyzer<'r> {
         // Published versions take an int only where nothing needs it as one.
         let int = (requested.iter()).any(|requested| requested.types.contains(&Type::Int));
         let as_published =
-            tree && !int && (self.loop_depth == 0 || self.stateful_constructs == stateful);
+            older && tree && !int && (self.loop_depth == 0 || self.stateful_constructs == stateful);
         let requested = if tree || external || nested {
             requested
         } else {
@@ -1342,12 +1396,8 @@ impl<'r> Analyzer<'r> {
         if nested {
             return requested;
         }
-        let refusal = if as_published {
-            None
-        } else {
-            self.changed_by_a_loop(names, variables)
-        };
-        if let Some(refusal) = refusal {
+        let changed = self.changed_by_a_loop(names, variables);
+        if let Some(refusal) = changed.as_ref().filter(|_| !as_published) {
             // That a value is not fixed, or that the host cannot evaluate it, can come
             // from the change. Any other error is one of its own.
             let changed = [codes::E0206, codes::E0219, codes::E0222, codes::E0244];
@@ -1356,13 +1406,16 @@ impl<'r> Analyzer<'r> {
             errors.retain(|error| error.is_error() && !changed.contains(&error.code.as_deref()));
             self.rewind_request(&before);
             self.diagnostics.extend(errors);
-            self.refuse_request_program(expression_arg.span(), &refusal);
+            self.refuse_request_program(expression_arg.span(), refusal);
             return None;
         }
-        if !as_published && requested.as_ref().is_some_and(|requested| requested.ok) {
-            self.newer_requests.push(expression_arg.span());
+        let mut requested = requested?;
+        if !as_published && requested.ok {
+            self.newer_requests
+                .push(Newer::Expression(expression_arg.span()));
         }
-        requested
+        requested.changed = changed;
+        Some(requested)
     }
 
     fn request_checkpoint(&self) -> RequestCheckpoint {
@@ -1375,6 +1428,7 @@ impl<'r> Analyzer<'r> {
             inputs: self.inputs.len(),
             held_requests: self.held_requests.len(),
             newer_requests: self.newer_requests.len(),
+            looped_arguments: self.looped_arguments.len(),
             default_lengths: self.request_default_lengths.borrow().len(),
             fixed_uses: self.temporal_fixedness.borrow().fixed_uses(),
             history_offsets: self.max_bars_back_offsets.len(),
@@ -1397,6 +1451,7 @@ impl<'r> Analyzer<'r> {
         self.inputs.truncate(before.inputs);
         self.held_requests.truncate(before.held_requests);
         self.newer_requests.truncate(before.newer_requests);
+        self.looped_arguments.truncate(before.looped_arguments);
         self.request_default_lengths
             .borrow_mut()
             .truncate(before.default_lengths);
@@ -1485,6 +1540,7 @@ impl<'r> Analyzer<'r> {
             types,
             trees: Vec::new(),
             program,
+            changed: None,
         }
     }
 
@@ -1496,9 +1552,10 @@ impl<'r> Analyzer<'r> {
         expression_arg: &ast::Expr,
         span: Span,
         tuple_result: bool,
-        external: bool,
+        evaluator: Evaluator,
         nested: bool,
     ) -> Option<RequestedExpression> {
+        let external = evaluator != Evaluator::Chart;
         let pending_start = self.pending_stmts.len();
         let mut ok = true;
         let was_in_request = std::mem::replace(&mut self.in_request_expression, true);
@@ -1622,14 +1679,24 @@ impl<'r> Analyzer<'r> {
                         sec_expr = SecExpr::Plain(*series);
                     }
                     _ => {
-                        match self.lower_request_expression(expr_hir, external) {
-                            Some(tree)
-                                if !external
-                                    && result_ty == Type::Int
-                                    && whole_range(&tree).is_none() =>
-                            {
-                                as_program = true;
-                            }
+                        let noted = self.request_default_lengths.borrow().len();
+                        let lowering = if external {
+                            RequestLowering::Host
+                        } else {
+                            RequestLowering::Chart
+                        };
+                        let mut lowered = self.lower_request_expression(expr_hir, lowering);
+                        // On the chart's bars the tree of an int has to give the int that a
+                        // chart has.
+                        let exact =
+                            |tree: &HtfExpr| result_ty != Type::Int || whole_range(tree).is_some();
+                        let mut own = None;
+                        if evaluator == Evaluator::Either && !other && lowered.is_some() {
+                            own = self.lower_own_form(expr_hir, noted);
+                            lowered = lowered.filter(|_| own.is_some());
+                        }
+                        match lowered {
+                            Some(tree) if !external && !exact(&tree) => as_program = true,
                             Some(tree) => {
                                 let tree = if result_ty == Type::Bool {
                                     HtfExpr::BoolResult(Box::new(tree))
@@ -1647,7 +1714,7 @@ impl<'r> Analyzer<'r> {
                                 } else if external
                                     && result_ty == Type::Int
                                     && !tree.uses_input()
-                                    && whole_range(&tree).is_none()
+                                    && !(exact(&tree) && own.as_ref().is_none_or(exact))
                                 {
                                     self.error(
                                         codes::E0244,
@@ -1671,7 +1738,10 @@ impl<'r> Analyzer<'r> {
                                 // restrictions identical to a direct source read.
                                 sec_expr = match tree {
                                     HtfExpr::Source(series) => SecExpr::Plain(series),
-                                    compound => SecExpr::Compound(compound),
+                                    compound => match own {
+                                        Some(own) => SecExpr::Either(compound, own),
+                                        None => SecExpr::Compound(compound),
+                                    },
                                 };
                             }
                             None if !external => as_program = true,
@@ -1706,18 +1776,44 @@ impl<'r> Analyzer<'r> {
             types: result_types,
             trees: sec_exprs,
             program: None,
+            changed: None,
         })
     }
 
-    /// Lower the expression of a `request.security()` call. For another
-    /// symbol, calculated TA lengths keep their defaults: the host series is
-    /// selected by a fixed key before the run.
-    fn lower_request_expression(&self, expr: &HirExpr, external: bool) -> Option<HtfExpr> {
-        let () = debug_assert!(!self.request_external_lowering.get());
-        self.request_external_lowering.set(external);
+    /// Lower the expression of a `request.security()` call.
+    fn lower_request_expression(
+        &self,
+        expr: &HirExpr,
+        lowering: RequestLowering,
+    ) -> Option<HtfExpr> {
+        let () = debug_assert_eq!(self.request_lowering.get(), RequestLowering::Chart);
+        self.request_lowering.set(lowering);
         let lowered = self.lower_htf_expr(expr, &mut 0, &mut 0);
-        self.request_external_lowering.set(false);
+        self.request_lowering.set(RequestLowering::Chart);
         lowered
+    }
+
+    /// The form that the VM evaluates, of an expression whose host form noted the
+    /// lengths from `noted` on. On the chart's bars a calculated length follows the
+    /// inputs. One that does not is noted for the whole request, not for another
+    /// symbol alone.
+    fn lower_own_form(&self, expr: &HirExpr, noted: usize) -> Option<HtfExpr> {
+        let host = self.request_default_lengths.borrow().len();
+        let own = self.lower_request_expression(expr, RequestLowering::OwnForm);
+        let mut lengths = self.request_default_lengths.borrow_mut();
+        let kept = lengths.split_off(host);
+        for length in &mut lengths[noted..] {
+            let own = crate::RequestDefaultLength {
+                external: false,
+                ..*length
+            };
+            if kept.contains(&own) {
+                *length = own;
+            } else {
+                length.follows_on_chart = true;
+            }
+        }
+        own
     }
 
     /// Record a TA argument that this request keeps at its default.
@@ -1739,7 +1835,8 @@ impl<'r> Analyzer<'r> {
                 func,
                 param,
                 value,
-                external: self.request_external_lowering.get(),
+                external: self.request_lowering.get() == RequestLowering::Host,
+                follows_on_chart: false,
             });
     }
 
@@ -1770,9 +1867,10 @@ impl<'r> Analyzer<'r> {
 
     /// The secondary-context node of a TA site with a run-constant length.
     /// A calculated length lowers to [`HtfExpr::TaFormula`] for the chart's
-    /// own feed and keeps its default for another symbol; a direct input
-    /// lowers to [`HtfExpr::TaInput`] (`direct_input_external` keeps the
-    /// default instead, for sites that compiled that way before).
+    /// own feed, bound to the program's row unless the symbol is worked out
+    /// ([`RequestLowering::OwnForm`]), and keeps its default for another symbol;
+    /// a direct input lowers to [`HtfExpr::TaInput`] (`direct_input_external`
+    /// keeps the default instead, for sites that compiled that way before).
     #[allow(clippy::too_many_arguments)]
     fn lower_htf_ta_site(
         &self,
@@ -1783,7 +1881,7 @@ impl<'r> Analyzer<'r> {
         source: HtfExpr,
         direct_input_external: bool,
     ) -> HtfExpr {
-        let external = self.request_external_lowering.get();
+        let lowering = self.request_lowering.get();
         let Some(binding) = binding else {
             return HtfExpr::Ta {
                 func,
@@ -1793,7 +1891,7 @@ impl<'r> Analyzer<'r> {
             };
         };
         let formula = self.ta_input_formula(binding.target);
-        if external && (formula.is_some() || direct_input_external) {
+        if lowering == RequestLowering::Host && (formula.is_some() || direct_input_external) {
             self.record_request_default_length(
                 Some(binding.target),
                 Span::dummy(),
@@ -1810,7 +1908,7 @@ impl<'r> Analyzer<'r> {
             Some(ops) => HtfExpr::TaFormula {
                 func,
                 ta_slot,
-                binding_target: Some(binding.target),
+                binding_target: (lowering == RequestLowering::Chart).then_some(binding.target),
                 ops: ops.to_vec(),
                 default_length: length,
                 source: Box::new(source),
@@ -2100,7 +2198,7 @@ impl<'r> Analyzer<'r> {
                 let formula = self
                     .input_formula_ema_lengths
                     .get(slot)
-                    .filter(|_| !self.request_external_lowering.get());
+                    .filter(|_| self.request_lowering.get() != RequestLowering::Host);
                 if let Some(ops) = formula {
                     return Some(HtfExpr::TaFormula {
                         func: TaFunc::Ema,

@@ -96,7 +96,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pinewasm_csil::{CsilInstr, CsilProgram, CSIL_VERSION, MAX_WINDOW_LENGTH};
 use pinewasm_hir::{
-    BuiltinSeries, DrawKind, InputKind, InputValue, InputWidget, MAX_INPUT_ACTIVE_STRING_BYTES,
+    BuiltinSeries, DrawKind, InputKind, InputValue, InputWidget, RequestFunc,
+    MAX_INPUT_ACTIVE_STRING_BYTES,
 };
 use thiserror::Error;
 
@@ -1451,10 +1452,13 @@ pub struct StandaloneWasmBuildConfig {
     pub max_collection_elements: u64,
     /// Compile only the part of a plot-designated program that can reach
     /// the designated plot (see `slice.rs`). Off by default: the artifact
-    /// then reproduces every failure of the interpreter run and writes every
-    /// plot lane. On, display code that cannot reach the signal is erased,
-    /// so it can no longer refuse the script, fail the run, or cost budget;
-    /// the designated plot is unchanged wherever the interpreter run succeeds.
+    /// then writes every plot lane and reproduces the failures of the
+    /// interpreter run, but for the differences that docs/aot.md names. On,
+    /// display code that cannot reach the signal is erased, and most of its
+    /// errors go with it. docs/aot.md lists what stays and can refuse the
+    /// script or stop the run, such as a change of an array that holds a
+    /// value of one the signal reads, or a TA length out of range. The
+    /// designated plot is unchanged wherever the interpreter run succeeds.
     pub signal_slice: bool,
     /// Free-form text inputs (`input.string`, `input.timeframe` and
     /// `input.session` without `options=`, `input.symbol`,
@@ -1759,6 +1763,11 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         // a survivor is a free-form text input the caller did not hold,
         // named by the call that declared it.
         I::ReadInput { input } => input_feature(program, *input).to_string(),
+        // The host evaluates an expression for another symbol, whether the script
+        // names the symbol (`ReadRequest`) or the run works it out.
+        I::ReadSecurityExpr {
+            selector: Some(_), ..
+        } => format!("request.{}", RequestFunc::SecurityExpression.member()),
         I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequestProgram { .. } => {
             "request.security".to_string()
         }
@@ -2271,6 +2280,7 @@ fn standalone_wasm_attempts<T>(
         attempt(Candidate {
             program,
             budget_free: &BTreeSet::new(),
+            erased_lengths: &[],
             strategy_heap,
             preflighted: literal.is_none(),
         })
@@ -2283,6 +2293,7 @@ fn standalone_wasm_attempts<T>(
         attempt(Candidate {
             program: &sliced.program,
             budget_free: &sliced.budget_free,
+            erased_lengths: &sliced.erased_lengths,
             strategy_heap,
             preflighted: false,
         })
@@ -2395,6 +2406,7 @@ fn standalone_wasm_preflight(
     let Candidate {
         program,
         budget_free,
+        erased_lengths,
         strategy_heap,
         preflighted,
     } = *candidate;
@@ -2404,6 +2416,7 @@ fn standalone_wasm_preflight(
         config,
         &Attempt {
             budget_free,
+            erased_lengths,
             exact_guard: &BTreeSet::new(),
             strategy_heap,
             preflighted,
@@ -2428,6 +2441,7 @@ fn standalone_wasm_preflight(
         config,
         &Attempt {
             budget_free: &carried.budget_free,
+            erased_lengths,
             exact_guard: &carried.exact_guard,
             strategy_heap,
             preflighted: false,
@@ -2452,6 +2466,9 @@ struct Candidate<'a> {
     /// Slice placeholders the instruction budget does not charge; empty for
     /// the supplied program.
     budget_free: &'a BTreeSet<usize>,
+    /// Lengths that the slice erased and the run still checks; empty for the
+    /// supplied program.
+    erased_lengths: &'a [slice::ErasedLength],
     /// Offer a `strategy()` program the native heap.
     strategy_heap: bool,
     /// Whether `program` is the supplied one, which
@@ -2464,6 +2481,8 @@ struct Candidate<'a> {
 struct Attempt<'a> {
     /// Slice placeholders the instruction budget does not charge.
     budget_free: &'a BTreeSet<usize>,
+    /// Lengths that the slice erased and the run still checks.
+    erased_lengths: &'a [slice::ErasedLength],
     /// The fraction carry's exactness-checked instructions (empty for a
     /// program compiled as written).
     exact_guard: &'a BTreeSet<usize>,
@@ -2500,6 +2519,7 @@ fn standalone_wasm_preflight_as_written(
         projection::StandaloneWasmProjection::prepare_with_held(program, &config.held_text_inputs)?;
     // `prepare` rewrites string handles in place, so pcs still line up.
     projection.budget_free.clone_from(attempt.budget_free);
+    projection.erased_lengths = attempt.erased_lengths.to_vec();
     projection.exact_guard.clone_from(attempt.exact_guard);
     // The standalone runtime rejects MIN int/time `params`, so unbounded
     // integer inputs are admitted here (never in the host-loaded tiers).

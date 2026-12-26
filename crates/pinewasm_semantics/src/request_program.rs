@@ -80,6 +80,17 @@ pub(crate) struct HeldRequest {
     left_behind: Option<Vec<HirExpr>>,
 }
 
+/// What is newer about a request than what published versions take everywhere.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Newer {
+    /// Its expression.
+    Expression(Span),
+    /// A merge mode for a price, which is its expression.
+    Merged(Span),
+    /// Its symbol or timeframe, which the run works out: the name of the argument.
+    WorkedOut(&'static str, Span),
+}
+
 /// Why an expression cannot be requested.
 pub(crate) struct Refusal {
     /// What it does, to complete "it ...".
@@ -88,6 +99,10 @@ pub(crate) struct Refusal {
     span: Span,
     label: &'static str,
 }
+
+/// Why a loop refuses a price with a merge mode where it takes the price without one.
+pub(crate) const MERGED: &str = "the reason is `gaps` or `lookahead`, which published versions \
+    do not take for a price of a symbol that the run works out";
 
 /// How a refusal tells of something that a chart changes only once.
 const ONCE: &str = "changes once, in a `once` block or the initializer of a `var` around the call";
@@ -176,22 +191,31 @@ impl Analyzer<'_> {
     /// stand ahead of the loop. An end whose requests published versions accept keeps
     /// running as it did.
     pub(crate) fn refuse_in_end_bound(&mut self, noted: usize, end: Span) {
-        let Some(&expression) = self.newer_requests.get(noted) else {
+        let Some(&newer) = self.newer_requests.get(noted) else {
             return;
         };
         // One error is enough where this end is part of another one.
         self.newer_requests.truncate(noted);
-        self.diagnostics.push(
+        let expression = |span| {
             Diagnostic::error(
                 codes::E0244,
                 "`request.security` cannot evaluate this expression in the end of a `for`",
             )
-            .with_label(expression, "requested here")
-            .with_label(
-                end,
-                "work the request out in a variable ahead of this loop, and use the variable here",
-            ),
-        );
+            .with_label(span, "requested here")
+        };
+        let error = match newer {
+            Newer::Expression(span) => expression(span),
+            Newer::Merged(span) => expression(span).with_note(MERGED),
+            Newer::WorkedOut(name, span) => Diagnostic::error(
+                codes::E0242,
+                format!("`request.security` cannot work out its {name} in the end of a `for`"),
+            )
+            .with_label(span, "worked out here"),
+        };
+        self.diagnostics.push(error.with_label(
+            end,
+            "work the request out in a variable ahead of this loop, and use the variable here",
+        ));
     }
 
     /// Note the collections and objects that `value` changes, for the requested

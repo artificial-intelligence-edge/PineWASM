@@ -1,8 +1,10 @@
 //! Chart-relative `request.security` calls read the chart's own bars.
 //!
 //! A request is chart-relative when its timeframe is `""` or
-//! `timeframe.period` written in the call, or a timeframe input or input
-//! expression whose selected value is exactly `""`. Each chart bar is then
+//! `timeframe.period` written in the call, a timeframe input or input
+//! expression whose selected value is exactly `""` or `na`, or a string that is
+//! worked out from the chart's properties and names the chart's own timeframe.
+//! Each chart bar is then
 //! its own requested bar, on every chart timeframe and feed. A literal equal
 //! to the chart period still groups on that period's grid, so the two must
 //! not share a cached series, and a host's requested lanes for the chart's
@@ -65,6 +67,17 @@ const CHART_RELATIVE: &[(&str, &str)] = &[
         "useChart = input.bool(true, \"Chart\")\ntf = useChart ? \"\" : \"60\"\n",
         "tf",
     ),
+    (
+        "useChart = input.bool(true, \"Chart\")\n",
+        "useChart ? na : \"60\"",
+    ),
+    (
+        "useChart = input.bool(true, \"Chart\")\n",
+        "useChart ? timeframe.period : \"60\"",
+    ),
+    ("", "timeframe.multiplier > 0 ? timeframe.period : \"60\""),
+    ("", "timeframe.multiplier > 0 ? na : \"60\""),
+    ("", "timeframe.from_seconds(timeframe.in_seconds())"),
 ];
 
 fn own_bars(data: &MarketData) -> Vec<Option<f64>> {
