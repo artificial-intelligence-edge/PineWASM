@@ -302,3 +302,22 @@ fn checked_files_force_full_ci_validation() {
         );
     }
 }
+
+#[test]
+fn each_packed_consumer_selects_the_wasm_lane() {
+    let root = crate::command::repo_root().unwrap();
+    let inventory: Inventory =
+        toml::from_str(&fs::read_to_string(root.join(".github/ci/components.toml")).unwrap())
+            .unwrap();
+    for path in [
+        "examples/js/npm-surface.mjs",
+        "examples/ts/strict-consumer.mts",
+    ] {
+        let plan = select(&root, &graph(), &inventory, &[path.to_owned()]).unwrap();
+        assert!(
+            plan.wasm,
+            "{path} would skip its checks: {:?}",
+            plan.reasons
+        );
+    }
+}

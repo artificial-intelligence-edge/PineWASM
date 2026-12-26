@@ -46,6 +46,7 @@ const PUBLIC_PATTERNS: &[&str] = &[
     r"^docs/README\.md$",
     r"^docs/(aot|aot-runtime-safety|architecture|artifact-distribution|benchmarks|browser|fuzzing|ir|language-server|language-support|libraries|licensing|migration|pine-v6-coverage|platform-support|provenance|releasing|runtime|rust-api|trademarks|versioning)\.md$",
     r"^docs/spec/(LICENSE|README\.md|csaw-module-abi\.md)$",
+    r"^examples/README\.md$",
     r"^tests/README\.md$",
     r"^tests/(compile-fail|compile-pass|regression)/[A-Za-z0-9_.-]+\.pine$",
     r"^crates/pinewasm_migrate/tests/scripts/(README\.md|[a-z0-9_]+\.(v5\.pine|v6\.pine|findings))$",
@@ -63,8 +64,13 @@ const DENY_PATTERNS: &[&str] = &[
     r"(^|/)\.mcp\.json$",
     r"(^|/)\.vscode(/|$)",
     r"\.(env|pem|key|p12)$",
-    // No JavaScript or TypeScript sources are maintained in this repository.
-    r"(?i)\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$",
+];
+
+// The two consumers that CI runs against the packed Wasm package are the
+// only exceptions to the JavaScript and TypeScript source restriction.
+const CONSUMER_EXAMPLES: &[&str] = &[
+    "examples/js/npm-surface.mjs",
+    "examples/ts/strict-consumer.mts",
 ];
 
 // Exact paths of data fixtures that the allowlist patterns above do not cover.
@@ -207,6 +213,7 @@ struct Matchers {
     public: Vec<Regex>,
     allowed: Vec<Regex>,
     denied: Vec<Regex>,
+    script_source: Regex,
     extra_denied: Vec<Regex>,
     markers: Vec<(Regex, String)>,
     pine_markers: Vec<String>,
@@ -238,6 +245,7 @@ impl Matchers {
             public: compile(PUBLIC_PATTERNS, false)?,
             allowed: compile(&extra.allow, false)?,
             denied: compile(DENY_PATTERNS, true)?,
+            script_source: compile_one(r"\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$", true)?,
             extra_denied: compile(&extra.deny, true)?,
             markers,
             pine_markers: extra
@@ -250,6 +258,7 @@ impl Matchers {
 
     fn public(&self, value: &str) -> bool {
         DATA_FILE_EXCEPTIONS.contains(&value)
+            || CONSUMER_EXAMPLES.contains(&value)
             || self
                 .public
                 .iter()
@@ -260,6 +269,7 @@ impl Matchers {
     fn denied(&self, value: &str) -> bool {
         (!DATA_FILE_EXCEPTIONS.contains(&value)
             && self.denied.iter().any(|pattern| pattern.is_match(value)))
+            || (self.script_source.is_match(value) && !CONSUMER_EXAMPLES.contains(&value))
             || self
                 .extra_denied
                 .iter()
@@ -465,6 +475,9 @@ fn matcher_self_test(matchers: &Matchers) -> TaskResult {
         "docs/fuzzing.md",
         "docs/platform-support.md",
         "docs/rust-api.md",
+        "examples/README.md",
+        "examples/js/npm-surface.mjs",
+        "examples/ts/strict-consumer.mts",
         "tests/README.md",
         "tests/regression/numeric-runtime.pine",
         "THIRD_PARTY_LICENSES.txt",
@@ -503,6 +516,10 @@ fn matcher_self_test(matchers: &Matchers) -> TaskResult {
         "docs/example.mts",
         "docs/example.jsx",
         "docs/example.tsx",
+        "examples/js/npm-surface.MJS",
+        "examples/js/npm-surface-copy.mjs",
+        "examples/ts/strict-consumer.ts",
+        "examples/ts/strict-consumer-copy.mts",
         "crates/pinewasm_vm/src/helper.ts",
     ] {
         if !matchers.denied(path) {
@@ -623,6 +640,7 @@ fn extra_rules_self_test() -> TaskResult {
     let rules = r"# Synthetic rules for the self-test.
 
 deny ^synthetic/[a-z]+\.txt$
+deny ^examples/js/npm-surface\.mjs$
 marker SECRET-TOKEN-[0-9]+
 pine-marker Synthetic-Origin
 allow ^synthetic/allowed\.json$
@@ -637,6 +655,9 @@ allow ^synthetic/allowed\.json$
 
     if !matchers.denied("synthetic/notes.txt") || matchers.denied("synthetic/notes.json") {
         return Err("extra deny rule did not apply as a path rule".into());
+    }
+    if !matchers.denied("examples/js/npm-surface.mjs") {
+        return Err("the consumer example ignored an extra deny rule".into());
     }
     if !matchers.public("synthetic/allowed.json") || matchers.public("synthetic/other.json") {
         return Err("extra allow rule did not extend the allowlist exactly".into());
