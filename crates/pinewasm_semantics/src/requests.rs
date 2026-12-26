@@ -3,6 +3,7 @@
 //! `request.*` reads, pivot-point levels, and `time`/`time_close` calls.
 
 use crate::registry::{request_param_signature, RequestParamKind};
+use crate::request_prefix::ReplacedOrigins;
 use crate::*;
 
 /// One value of a requested expression, as the secondary context reads it.
@@ -112,6 +113,8 @@ struct RequestCheckpoint {
     expansion_nodes: usize,
     expansion_aborted: bool,
     nesting_reported: bool,
+    request_nodes: usize,
+    request_nodes_reported: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -816,12 +819,14 @@ impl<'r> Analyzer<'r> {
                     external_symbol = Some(s);
                 }
                 None => {
-                    self.error(
-                        codes::E0242,
-                        "`request.security` symbol must be a const or input string",
-                        symbol_arg.span(),
-                        "use `syminfo.tickerid`, `input.symbol(...)`, or a literal host-data symbol",
-                    );
+                    if !self.report_long_const_string(&symbol_hir, symbol_arg.span()) {
+                        self.error(
+                            codes::E0242,
+                            "`request.security` symbol must be a const or input string",
+                            symbol_arg.span(),
+                            "use `syminfo.tickerid`, `input.symbol(...)`, or a literal host-data symbol",
+                        );
+                    }
                     ok = false;
                 }
             }
@@ -946,6 +951,8 @@ impl<'r> Analyzer<'r> {
                         if let Some(encoded) = self.input_stable_request_string_for_expr(&tf_hir) {
                             tf_token = Some(encoded.clone());
                             timeframe_expr = Some(encoded);
+                        } else if self.report_long_const_string(&tf_hir, timeframe_arg.span()) {
+                            ok = false;
                         } else {
                             self.error(
                                 codes::E0242,
@@ -1434,6 +1441,8 @@ impl<'r> Analyzer<'r> {
             expansion_nodes: self.expansion_nodes,
             expansion_aborted: self.expansion_aborted,
             nesting_reported: self.nesting_reported,
+            request_nodes: self.request_nodes,
+            request_nodes_reported: self.request_nodes_reported,
         }
     }
 
@@ -1463,6 +1472,8 @@ impl<'r> Analyzer<'r> {
         self.expansion_nodes = before.expansion_nodes;
         self.expansion_aborted = before.expansion_aborted;
         self.nesting_reported = before.nesting_reported;
+        self.request_nodes = before.request_nodes;
+        self.request_nodes_reported = before.request_nodes_reported;
     }
 
     /// The value or values of a requested expression.
@@ -1606,7 +1617,11 @@ impl<'r> Analyzer<'r> {
             }
             TupleRhs::Error => return None,
         };
+        if external && self.request_nodes_reported {
+            return None;
+        }
         let mut as_program = false;
+        let mut replaced_origins = ReplacedOrigins::default();
         if self.pending_stmts.len() > pending_start {
             // Inlined function locals are origins for the requested-context
             // trees, not instructions to execute on chart bars. Only discard
@@ -1614,11 +1629,18 @@ impl<'r> Analyzer<'r> {
             // persistent state and unknown bounds remain unsupported.
             let prefix = self.pending_stmts[pending_start..].to_vec();
             self.request_expansion.exceeded.set(false);
-            let prefix_supported = self.prepare_htf_prefix(&prefix)
-                || (!tuple_result
-                    && expr_hirs.first().is_some_and(|expression| {
-                        self.scalar_request_prefix_can_be_omitted(&prefix, expression)
-                    }));
+            let prefix_supported = match self.prepare_htf_prefix(&prefix) {
+                Some(replaced) => {
+                    replaced_origins = replaced;
+                    true
+                }
+                None => {
+                    !tuple_result
+                        && expr_hirs.first().is_some_and(|expression| {
+                            self.scalar_request_prefix_can_be_omitted(&prefix, expression)
+                        })
+                }
+            };
             if !prefix_supported && !external {
                 as_program = true;
             } else if !prefix_supported {
@@ -1639,6 +1661,7 @@ impl<'r> Analyzer<'r> {
                 return None;
             }
         }
+        let mut nodes = self.request_nodes;
         let mut sec_exprs = Vec::with_capacity(expr_hirs.len());
         let mut result_types = Vec::with_capacity(expr_hirs.len());
         for expr_hir in &expr_hirs {
@@ -1676,7 +1699,26 @@ impl<'r> Analyzer<'r> {
                     }
                     _ => {
                         self.request_expansion.exceeded.set(false);
-                        match self.lower_request_expression(expr_hir, external) {
+                        let lowered = self.lower_request_expression(expr_hir, external);
+                        let size = lowered.as_ref().map_or(0, HtfExpr::node_count);
+                        nodes = nodes.saturating_add(size);
+                        match lowered {
+                            Some(_) if nodes > MAX_REQUEST_NODES_PER_SCRIPT && !external => {
+                                as_program = true;
+                            }
+                            Some(_) if nodes > MAX_REQUEST_NODES_PER_SCRIPT => {
+                                self.restore_htf_origins(replaced_origins);
+                                self.request_nodes_reported = true;
+                                self.error(
+                                    codes::E0244,
+                                    format!(
+                                        "the script's `request.security` expressions are too large together: more than {MAX_REQUEST_NODES_PER_SCRIPT} nodes once expanded"
+                                    ),
+                                    expression_arg.span(),
+                                    "request fewer results, or shorten the loops in the helpers they call",
+                                );
+                                return None;
+                            }
                             Some(tree)
                                 if !external
                                     && result_ty == Type::Int
@@ -1752,6 +1794,10 @@ impl<'r> Analyzer<'r> {
             }
             sec_exprs.push(sec_expr);
             result_types.push(result_ty);
+        }
+        self.restore_htf_origins(replaced_origins);
+        if !as_program {
+            self.request_nodes = nodes;
         }
         if as_program && ok && nested {
             return Some(self.requested_program(pending_start, expr_hirs, expression_arg.span()));
@@ -2681,7 +2727,9 @@ impl<'r> Analyzer<'r> {
                         timeframe_arg.span(),
                         "expected string",
                     );
-                } else if !tf_hir.ty.is_error() {
+                } else if !tf_hir.ty.is_error()
+                    && !self.report_long_const_string(&tf_hir, timeframe_arg.span())
+                {
                     self.error(
                         codes::E0246,
                         format!("`request.{member}` timeframe must be a constant string literal"),

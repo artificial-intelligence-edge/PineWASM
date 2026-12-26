@@ -2519,6 +2519,22 @@ pub enum HtfHistoryOffset {
 }
 
 impl HtfHistoryOffset {
+    /// The number of nodes in the tree.
+    pub fn node_count(&self) -> usize {
+        let mut count = 0;
+        let mut pending = vec![self];
+        while let Some(offset) = pending.pop() {
+            count += 1;
+            match offset {
+                Self::Int(_) | Self::Float(_) => {}
+                Self::InputInt { .. } | Self::InputFloat { .. } => {}
+                Self::Neg(x) | Self::CastInt(x) | Self::CastFloat(x) => pending.push(x),
+                Self::Binary { lhs, rhs, .. } => pending.extend([&**lhs, &**rhs]),
+            }
+        }
+        count
+    }
+
     /// Whether the index depends on a selected input rather than constants.
     pub fn uses_input(&self) -> bool {
         match self {
@@ -2812,6 +2828,47 @@ impl HtfExpr {
     /// numeric value. Only the root wrapper affects the result type.
     pub fn result_is_bool(&self) -> bool {
         matches!(self, HtfExpr::BoolResult(_))
+    }
+
+    /// The number of nodes in the tree, with those of its history offsets and
+    /// length formulas.
+    pub fn node_count(&self) -> usize {
+        let mut count = 0;
+        let mut pending = vec![self];
+        while let Some(expr) = pending.pop() {
+            count += 1;
+            match expr {
+                HtfExpr::Const(_)
+                | HtfExpr::Source(_)
+                | HtfExpr::InputSource { .. }
+                | HtfExpr::BarstateIslast
+                | HtfExpr::BarstateIsRealtime => {}
+                HtfExpr::BoolResult(source)
+                | HtfExpr::Neg(source)
+                | HtfExpr::History { source, .. }
+                | HtfExpr::HistoryRealtime { source, .. }
+                | HtfExpr::Ta { source, .. }
+                | HtfExpr::TaInput { source, .. } => pending.push(source),
+                HtfExpr::HistoryInput { offset, source, .. } => {
+                    count += offset.node_count();
+                    pending.push(source);
+                }
+                HtfExpr::TaFormula { ops, source, .. } => {
+                    count += ops.len();
+                    pending.push(source);
+                }
+                HtfExpr::Binary { lhs, rhs, .. } => pending.extend([&**lhs, &**rhs]),
+                HtfExpr::EnumSelect {
+                    when_equal,
+                    otherwise,
+                    ..
+                } => {
+                    pending.push(when_equal);
+                    pending.extend(otherwise.as_deref());
+                }
+            }
+        }
+        count
     }
 
     /// The number of independent `ta.*` state slots the secondary context needs

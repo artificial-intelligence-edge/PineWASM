@@ -2206,6 +2206,13 @@ are replaced by their values"). The depth limit keeps the compiler inside its
 stack, and the step limit bounds the work for one tree
 (`crates/pinewasm_compiler/tests/request_expansion_limits.rs`).
 
+The trees of all `request.security` calls of a script together may hold at most
+1,048,576 nodes once expanded (`MAX_REQUEST_NODES_PER_SCRIPT`), counting every
+tuple component, history offset and length formula. A request that goes over
+runs as a program on the chart's own symbol, where the rules for programs allow
+one, and is `E0244` ("expressions are too large together") for another symbol
+(`crates/pinewasm_compiler/tests/compile_resource_limits.rs`).
+
 `ta.macd` called directly as the expression,
 `[m, s, h] = request.security(sym, tf, ta.macd(source, fast, slow, signal))`,
 is rewritten by the front end into the `ta.ema` trees that define it: the line

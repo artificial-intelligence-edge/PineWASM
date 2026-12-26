@@ -333,6 +333,13 @@ struct Analyzer<'r> {
     /// arguments must be able to see through aliases without weakening the
     /// qualifier requirement to input/simple/series.
     const_input_values: HashMap<SymbolId, InputValue>,
+    /// Symbols that have no value in `const_input_values` only because
+    /// constant strings are too long to join (`lacks_long_const_string`), so
+    /// that a use that needs the value can say why it is missing.
+    long_const_strings: HashSet<SymbolId>,
+    /// The constant argument evaluated last was refused for a long constant
+    /// string, so its caller has nothing to add.
+    long_const_string_reported: bool,
     /// Symbols whose cached integer value depends on an input's default.
     ints_from_input_defaults: HashSet<SymbolId>,
     /// Symbols whose cached integer value came through a `math.max`,
@@ -357,6 +364,11 @@ struct Analyzer<'r> {
     /// spent ([`MAX_REQUEST_EXPANSION_DEPTH`],
     /// [`MAX_REQUEST_EXPANSION_NODES`]).
     request_expansion: requests::RequestExpansion,
+    /// Nodes in the trees of the `request.security` calls so far
+    /// ([`MAX_REQUEST_NODES_PER_SCRIPT`]).
+    request_nodes: usize,
+    /// A request for another symbol went over that limit and said so.
+    request_nodes_reported: bool,
     /// Whether a requested expression is being analyzed for the secondary
     /// context or for the host. TA inside it retains the request ABI's eager
     /// bindings, and has no run-time window. An expression that becomes a
@@ -868,6 +880,17 @@ const MAX_REQUEST_EXPANSION_DEPTH: u32 = 200;
 /// lowers. A larger one is treated like one that nests too deeply.
 const MAX_REQUEST_EXPANSION_NODES: u32 = 65_536;
 
+/// How many expression nodes the trees of all `request.security` calls of a
+/// script may hold together once their helpers and variables are expanded.
+///
+/// Limits on one expression leave the number of expressions open: a helper
+/// loop that expands to 8,000 nodes is a line of source, and so is each request
+/// or tuple element that uses it, so a script of a few kilobytes reached
+/// gigabytes. The limit is far above what a script needs: 127 results of
+/// 2,500 nodes each hold about 320,000. A request over it runs as a program on
+/// the chart's own symbol, and is a structured `E0244` for another one.
+const MAX_REQUEST_NODES_PER_SCRIPT: usize = 1 << 20;
+
 /// The default history ceiling: how far back a history offset computed at run
 /// time may reach in a script that asks for nothing more. A script raises it,
 /// up to [`MAX_BARS_BACK_LIMIT`], with `indicator(max_bars_back=N)`, a
@@ -1112,6 +1135,8 @@ impl<'r> Analyzer<'r> {
             input_color_property_transparencies: HashMap::new(),
             const_input_property_transparencies: HashMap::new(),
             const_input_values: HashMap::new(),
+            long_const_strings: HashSet::new(),
+            long_const_string_reported: false,
             ints_from_input_defaults: HashSet::new(),
             ints_folded_through_calls: HashSet::new(),
             input_default_ema_lengths: HashMap::new(),
@@ -1119,6 +1144,8 @@ impl<'r> Analyzer<'r> {
             request_default_lengths: std::cell::RefCell::new(Vec::new()),
             request_external_lowering: std::cell::Cell::new(false),
             request_expansion: requests::RequestExpansion::default(),
+            request_nodes: 0,
+            request_nodes_reported: false,
             in_request_expression: false,
             held_requests: Vec::new(),
             newer_requests: Vec::new(),
