@@ -2190,6 +2190,22 @@ input length overrides, component order, history, and missing external lanes
 `security_literal_tuple_preserves_component_order_and_history`,
 `security_tuple_external_components_use_distinct_host_lanes`).
 
+The tree has no variables, so each read of one is replaced by the variable's
+value. The tree of an expression, or of one component of a tuple, may be at most
+200 levels deep (`MAX_REQUEST_EXPANSION_DEPTH`) and take at most 65,536 steps to
+expand (`MAX_REQUEST_EXPANSION_NODES`), whether its variables are declared in
+the script or in a helper. A read and an operator each count one level, so a
+chain such as `v1 = v0[1] + close`, `v2 = v1[1] + close`, ... holds up to 99
+links. A variable read twice is expanded twice. Each statement of a helper is
+expanded under the same limits. On the chart's own symbol a larger expression
+runs as a [program](#requested-expressions-that-run-as-programs), which keeps
+its variables. The rules for programs then hold for it, so in the end of a `for`
+it is `E0244`, for example ([Requests in loops](#requests-in-loops)). For
+another symbol it is always `E0244` ("expression is too large once its variables
+are replaced by their values"). The depth limit keeps the compiler inside its
+stack, and the step limit bounds the work for one tree
+(`crates/pinewasm_compiler/tests/request_expansion_limits.rs`).
+
 `ta.macd` called directly as the expression,
 `[m, s, h] = request.security(sym, tf, ta.macd(source, fast, slow, signal))`,
 is rewritten by the front end into the `ta.ema` trees that define it: the line
