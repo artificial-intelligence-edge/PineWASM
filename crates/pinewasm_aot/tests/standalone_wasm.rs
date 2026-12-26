@@ -6365,7 +6365,7 @@ fn request_ta_engine_lengths_follow_their_inputs() {
 fn a_window_as_long_as_the_buckets_yields_exactly_its_last_value() {
     // A request on the chart's own timeframe over contiguous bars has one
     // bucket per bar, so the number of buckets is the number of bars.
-    let bars = spaced_walk(40, 3_600_000, false);
+    let bars = spaced_walk(39, 3_600_000, false);
     let identity = concat!(
         "indicator(\"S\")\n",
         "h = request.security(syminfo.tickerid, \"60\", close)\n",
@@ -6378,8 +6378,8 @@ fn a_window_as_long_as_the_buckets_yields_exactly_its_last_value() {
     let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
     assert_same_values(&got, &closes, "one bucket per bar");
 
-    // `ta.hma(n)` smooths its difference over a window of `round(sqrt(n))`
-    // buckets, so its first value needs `n + round(sqrt(n)) - 1` of them.
+    // `ta.hma(n)` smooths its difference over a window of `floor(sqrt(n))`
+    // buckets, so its first value needs `n + floor(sqrt(n)) - 1` of them.
     for (function, at_fill) in [("ta.wma", 1), ("ta.hma", 0), ("ta.vwma", 1)] {
         let source = format!(
             concat!(
@@ -6395,10 +6395,11 @@ fn a_window_as_long_as_the_buckets_yields_exactly_its_last_value() {
         // The whole feed, then a prefix as long as the window.
         for (fill, fraction) in [(bars.len(), None), (25, Some(25.0 / bars.len() as f64))] {
             let fill_i = fill as i64;
-            let first_hma = |n: i64| n + (n as f64).sqrt().round() as i64 - 1;
+            let first_hma = |n: i64| n + (n as f64).sqrt().floor() as i64 - 1;
             let mut cases = vec![(fill_i, at_fill), (fill_i + 1, 0)];
             if function == "ta.hma" {
-                // The longest length whose first value lands on the last bucket.
+                // The longest length whose first value lands on the last bucket:
+                // 35 and 22, whose roots would both round up.
                 let n = (2..=fill_i)
                     .rev()
                     .find(|n| first_hma(*n) <= fill_i)

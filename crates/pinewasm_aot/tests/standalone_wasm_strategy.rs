@@ -611,17 +611,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "ccd45bcb2186d193573f69a0b1db0aad8657f1f4e3bdfdd7f8fdd38c61c40662",
+        "5c7ebb5149fa121d3d0b7c0df86f430244894960ca9a6b2ff4fe6fbba61be109",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "a2d9f309793c6af57879d853907845286f7ce993978d1e385f251fb9000d8a46",
+        "1aad1d3b8518d6691f301ba365b2e11ebee3f97f1783d2161fed22293c84792e",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "aca6899986258f4d7dc9bf6e7f73ab4c6d70721d3779c9542a7c60ce2949f69f",
+        "7b8c0a86d4922c448b0c688a52041d04e84eb692933eb659e050419c8956a023",
     ),
 ];
 
@@ -662,7 +662,7 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "2bd7a88cad522b8dd9faa51df9f3f5e4ebc76f47b569e17dd279e5e7e14645f1".to_owned(),
+        "425dacf3b69e4f1dec2234482997ec036bd3f992aba24fe56c43ca8b9c92ce6f".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -947,7 +947,14 @@ fn strategy_length_guard_skips_zero_and_unguarded_wma_errors() {
 fn strategy_length_guard_applies_to_ema_rma_and_hma() {
     let bars = length_probe_bars();
     let entry = vec![(bars[5].time, 1, bars[5].close)];
-    for (func, length, value) in [("ema", 3, 11.25), ("rma", 3, 101.0 / 9.0), ("hma", 2, 15.0)] {
+    for (func, length, value) in [
+        ("ema", 3, 11.25),
+        ("rma", 3, 101.0 / 9.0),
+        ("hma", 2, 15.0),
+        // The root of 3 is 1.73, so the last average is one bar long and the
+        // value is 2 * 13 - (10 + 2 * 7 + 3 * 13) / 6.
+        ("hma", 3, 15.5),
+    ] {
         let source = format!(
             "strategy('Guarded average')\n\
              len = input.int(0, 'Length', minval=0)\n\

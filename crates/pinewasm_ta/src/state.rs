@@ -1117,7 +1117,8 @@ pub enum State {
     /// extracted `ta.vwma` arm (`vwma_arm_generic`) runs over these windows.
     VwmaIndependent { weighted: Ring, volumes: Ring },
     /// `ta.hma`: the source window plus the intermediate
-    /// `2*wma(len/2) - wma(len)` series feeding the outer `wma(sqrt(len))`.
+    /// `2*wma(len/2) - wma(len)` series feeding the outer
+    /// `wma(floor(sqrt(len)))`.
     Hma { src: Ring, inter: Ring },
     /// `ta.ema` / `ta.rma` / `ta.atr`.
     Smooth { s: Smoother },
@@ -1235,16 +1236,16 @@ fn param_clamped(decl: &Decl, i: usize, default: i64) -> u32 {
     decl.param(i).unwrap_or(default).clamp(0, MAX_LENGTH) as u32
 }
 
-/// `round(sqrt(len))`, the outer `ta.hma` window (at least 1).
+/// `floor(sqrt(len))`, the outer `ta.hma` window (at least 1).
 ///
 /// Computed in integers so [`Layout::plan`] (which reaches this through
 /// [`cells_for`]) stays free of `f64` for Aeneas extraction. It is the same
-/// value the float form `libm::round(libm::sqrt(len as f64))` gives for
-/// every `u32`: `lo = floor(sqrt(len))` by bisection (`lo <= 65535`, so no
-/// product overflows `u64`), and since `len` is an integer, `sqrt(len)` is
-/// never exactly `lo + 1/2`, so it rounds up iff `len > lo * lo + lo`. The
-/// float square root is correctly rounded and stays at least `1e-6` away
-/// from any half-integer below `2^16`, so it cannot round differently.
+/// value the float form `libm::floor(libm::sqrt(len as f64))` gives for
+/// every `u32`: bisection keeps `lo * lo <= len < hi * hi` until `lo` and
+/// `hi` are neighbours (`hi <= 65536`, so no product overflows `u64`). The
+/// float square root is correctly rounded. It is exact for a perfect square,
+/// and the root of any other `len` stays at least `1e-6` below the next
+/// integer, so it cannot round up to that integer.
 pub(crate) fn hma_outer(len: u32) -> u32 {
     let n = u64::from(len);
     let mut lo = 0u64;
@@ -1257,11 +1258,10 @@ pub(crate) fn hma_outer(len: u32) -> u32 {
             hi = mid;
         }
     }
-    let r = if n > lo * lo + lo { lo + 1 } else { lo };
-    if r == 0 {
+    if lo == 0 {
         1
     } else {
-        r as u32
+        lo as u32
     }
 }
 
@@ -2049,7 +2049,7 @@ mod tests {
 
     /// Float form of [`super::hma_outer`], used as the expected value.
     fn reference_hma_outer(len: u32) -> u32 {
-        let r = libm::round(libm::sqrt(f64::from(len))) as u32;
+        let r = libm::floor(libm::sqrt(f64::from(len))) as u32;
         if r == 0 {
             1
         } else {
@@ -2064,8 +2064,9 @@ mod tests {
         for len in 0..=1u32 << 20 {
             assert_eq!(super::hma_outer(len), reference_hma_outer(len), "len={len}");
         }
-        // Every rounding boundary in the whole u32 domain: around each
-        // perfect square and each `r*r + r` / `r*r + r + 1` switch point.
+        // Every step in the whole u32 domain, around each perfect square, and
+        // each `r*r + r` / `r*r + r + 1`, where the nearest integer to the
+        // root changes and its floor does not.
         for r in 0u64..=65_536 {
             for n in [
                 (r * r).saturating_sub(1),
@@ -2080,6 +2081,30 @@ mod tests {
             }
         }
         assert_eq!(super::hma_outer(u32::MAX), reference_hma_outer(u32::MAX));
+        for (len, outer) in [
+            (2, 1),
+            (3, 1),
+            (4, 2),
+            (8, 2),
+            (9, 3),
+            (14, 3),
+            (15, 3),
+            (16, 4),
+        ] {
+            assert_eq!(super::hma_outer(len), outer, "len={len}");
+        }
+    }
+
+    /// `TaFunc::engine_cost` works the outer window out in floats, apart from
+    /// the layout. It charges for the cells of the two windows that the layout
+    /// reserves, and for the half window, which reads the first one again.
+    #[test]
+    fn hma_cost_counts_the_outer_window_that_the_layout_reserves() {
+        for len in 2..=super::MAX_LENGTH {
+            let decl = super::Decl::new(super::TaFunc::Hma, &[len]).unwrap();
+            let windows = u64::from(super::cells_for(&decl)) + len as u64 / 2;
+            assert_eq!(super::TaFunc::Hma.engine_cost(&[len]), windows, "len={len}");
+        }
     }
 
     /// `fmax_det`/`fmin_det` against the `f64::max`/`f64::min` they

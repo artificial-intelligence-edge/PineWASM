@@ -189,14 +189,14 @@ fn the_region_plan_covers_every_ring() {
         Decl::new(TaFunc::MathSum, &[50]).unwrap(),
         Decl::new(TaFunc::Vwma, &[20]).unwrap(),
         Decl::new(TaFunc::Median, &[33]).unwrap(),
-        Decl::new(TaFunc::Hma, &[16]).unwrap(),
+        Decl::new(TaFunc::Hma, &[14]).unwrap(),
         Decl::new(TaFunc::PivotHigh, &[3, 4]).unwrap(),
     ];
     let layout = Layout::plan(&decls);
     assert_eq!(layout.states, decls.len() as u32);
-    // sum (0) + vwma pairs (40) + median (33) + hma (16 + round(sqrt 16) = 4)
-    // + pivot (3 + 4 + 1) = 151; the scratch is the widest sorted window.
-    assert_eq!(layout.cells, 50 + 40 + 33 + 20 + 8);
+    // sum (50) + vwma pairs (40) + median (33) + hma (14 + floor(sqrt 14) = 3)
+    // + pivot (3 + 4 + 1) = 148; the scratch is the widest sorted window.
+    assert_eq!(layout.cells, 50 + 40 + 33 + 17 + 8);
     assert_eq!(layout.scratch, 33);
     let (states, cells, scratch) = layout.offsets();
     assert_eq!(states, decls.len() as u32 * Decl::SIZE as u32);
