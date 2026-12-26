@@ -3,6 +3,7 @@
 //! `request.*` reads, pivot-point levels, and `time`/`time_close` calls.
 
 use crate::registry::{request_param_signature, RequestParamKind};
+use crate::request_prefix::ReplacedOrigins;
 use crate::*;
 
 /// One value of a requested expression, as the secondary context reads it.
@@ -112,6 +113,8 @@ struct RequestCheckpoint {
     expansion_nodes: usize,
     expansion_aborted: bool,
     nesting_reported: bool,
+    request_nodes: usize,
+    request_nodes_reported: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +194,54 @@ fn scalar_prefix_expr_is_pure(expr: &HirExpr) -> bool {
         }
         HirExprKind::CallPure { args, .. } => args.iter().all(scalar_prefix_expr_is_pure),
         _ => false,
+    }
+}
+
+/// What the running expansion of a `request.security` expression has spent.
+///
+/// The walkers that follow a variable to its value
+/// ([`Analyzer::lower_htf_expr`], [`Analyzer::lower_htf_offset_expr`] and
+/// [`Analyzer::htf_realtime_condition`]) call each other, so they share one
+/// budget. The outermost walk starts a new one.
+#[derive(Default)]
+pub(crate) struct RequestExpansion {
+    depth: std::cell::Cell<u32>,
+    /// Zero once either limit is reached, so no other branch of the same
+    /// expansion starts work that goes to waste.
+    remaining: std::cell::Cell<u32>,
+    /// A limit was reached since the request cleared this flag. Only the
+    /// wording of the refusal depends on it, and a helper body that is tried
+    /// in more than one way can set it on a way that was not the last.
+    exceeded: std::cell::Cell<bool>,
+}
+
+/// The refusal for another symbol when an expansion reaches
+/// [`MAX_REQUEST_EXPANSION_DEPTH`] or [`MAX_REQUEST_EXPANSION_NODES`]: the
+/// message, then the note. For the chart's own symbol a program takes over.
+const REQUEST_EXPANSION_REFUSAL: (&str, &str) = (
+    "`request.security` expression is too large once its variables are replaced by their values",
+    "a variable costs one level and one step each time it is read, up to 200 levels and \
+     65536 steps: shorten the chain of variables, or read each variable fewer times",
+);
+
+impl RequestExpansion {
+    /// Run `walk` one level deeper, or refuse when a limit is reached.
+    fn level<T>(&self, walk: impl FnOnce() -> Option<T>) -> Option<T> {
+        let depth = self.depth.get();
+        if depth == 0 {
+            self.remaining.set(MAX_REQUEST_EXPANSION_NODES);
+        }
+        let remaining = self.remaining.get();
+        if depth >= MAX_REQUEST_EXPANSION_DEPTH || remaining == 0 {
+            self.remaining.set(0);
+            self.exceeded.set(true);
+            return None;
+        }
+        self.remaining.set(remaining - 1);
+        self.depth.set(depth + 1);
+        let result = walk();
+        self.depth.set(depth);
+        result
     }
 }
 
@@ -768,12 +819,14 @@ impl<'r> Analyzer<'r> {
                     external_symbol = Some(s);
                 }
                 None => {
-                    self.error(
-                        codes::E0242,
-                        "`request.security` symbol must be a const or input string",
-                        symbol_arg.span(),
-                        "use `syminfo.tickerid`, `input.symbol(...)`, or a literal host-data symbol",
-                    );
+                    if !self.report_long_const_string(&symbol_hir, symbol_arg.span()) {
+                        self.error(
+                            codes::E0242,
+                            "`request.security` symbol must be a const or input string",
+                            symbol_arg.span(),
+                            "use `syminfo.tickerid`, `input.symbol(...)`, or a literal host-data symbol",
+                        );
+                    }
                     ok = false;
                 }
             }
@@ -898,6 +951,8 @@ impl<'r> Analyzer<'r> {
                         if let Some(encoded) = self.input_stable_request_string_for_expr(&tf_hir) {
                             tf_token = Some(encoded.clone());
                             timeframe_expr = Some(encoded);
+                        } else if self.report_long_const_string(&tf_hir, timeframe_arg.span()) {
+                            ok = false;
                         } else {
                             self.error(
                                 codes::E0242,
@@ -1210,7 +1265,9 @@ impl<'r> Analyzer<'r> {
         next_history_slot: &mut u32,
     ) -> Option<HtfExpr> {
         let recorded = self.request_default_lengths.borrow().len();
-        let lowered = self.lower_htf_node(expr, next_ta_slot, next_history_slot);
+        let lowered = self
+            .request_expansion
+            .level(|| self.lower_htf_node(expr, next_ta_slot, next_history_slot));
         if lowered.is_none() {
             self.request_default_lengths.borrow_mut().truncate(recorded);
         }
@@ -1384,6 +1441,8 @@ impl<'r> Analyzer<'r> {
             expansion_nodes: self.expansion_nodes,
             expansion_aborted: self.expansion_aborted,
             nesting_reported: self.nesting_reported,
+            request_nodes: self.request_nodes,
+            request_nodes_reported: self.request_nodes_reported,
         }
     }
 
@@ -1413,6 +1472,8 @@ impl<'r> Analyzer<'r> {
         self.expansion_nodes = before.expansion_nodes;
         self.expansion_aborted = before.expansion_aborted;
         self.nesting_reported = before.nesting_reported;
+        self.request_nodes = before.request_nodes;
+        self.request_nodes_reported = before.request_nodes_reported;
     }
 
     /// The value or values of a requested expression.
@@ -1556,22 +1617,36 @@ impl<'r> Analyzer<'r> {
             }
             TupleRhs::Error => return None,
         };
+        if external && self.request_nodes_reported {
+            return None;
+        }
         let mut as_program = false;
+        let mut replaced_origins = ReplacedOrigins::default();
         if self.pending_stmts.len() > pending_start {
             // Inlined function locals are origins for the requested-context
             // trees, not instructions to execute on chart bars. Only discard
             // a prefix after bounded pure expansion succeeds. Effects,
             // persistent state and unknown bounds remain unsupported.
             let prefix = self.pending_stmts[pending_start..].to_vec();
-            let prefix_supported = self.prepare_htf_prefix(&prefix)
-                || (!tuple_result
-                    && expr_hirs.first().is_some_and(|expression| {
-                        self.scalar_request_prefix_can_be_omitted(&prefix, expression)
-                    }));
+            self.request_expansion.exceeded.set(false);
+            let prefix_supported = match self.prepare_htf_prefix(&prefix) {
+                Some(replaced) => {
+                    replaced_origins = replaced;
+                    true
+                }
+                None => {
+                    !tuple_result
+                        && expr_hirs.first().is_some_and(|expression| {
+                            self.scalar_request_prefix_can_be_omitted(&prefix, expression)
+                        })
+                }
+            };
             if !prefix_supported && !external {
                 as_program = true;
             } else if !prefix_supported {
-                let (message, note) = if tuple_result {
+                let (message, note) = if self.request_expansion.exceeded.get() {
+                    REQUEST_EXPANSION_REFUSAL
+                } else if tuple_result {
                     (
                         "request.security tuple function body cannot be evaluated in the secondary context",
                         "supported tuple prefixes contain pure numeric calculations and bounded constant loops",
@@ -1586,6 +1661,7 @@ impl<'r> Analyzer<'r> {
                 return None;
             }
         }
+        let mut nodes = self.request_nodes;
         let mut sec_exprs = Vec::with_capacity(expr_hirs.len());
         let mut result_types = Vec::with_capacity(expr_hirs.len());
         for expr_hir in &expr_hirs {
@@ -1622,7 +1698,27 @@ impl<'r> Analyzer<'r> {
                         sec_expr = SecExpr::Plain(*series);
                     }
                     _ => {
-                        match self.lower_request_expression(expr_hir, external) {
+                        self.request_expansion.exceeded.set(false);
+                        let lowered = self.lower_request_expression(expr_hir, external);
+                        let size = lowered.as_ref().map_or(0, HtfExpr::node_count);
+                        nodes = nodes.saturating_add(size);
+                        match lowered {
+                            Some(_) if nodes > MAX_REQUEST_NODES_PER_SCRIPT && !external => {
+                                as_program = true;
+                            }
+                            Some(_) if nodes > MAX_REQUEST_NODES_PER_SCRIPT => {
+                                self.restore_htf_origins(replaced_origins);
+                                self.request_nodes_reported = true;
+                                self.error(
+                                    codes::E0244,
+                                    format!(
+                                        "the script's `request.security` expressions are too large together: more than {MAX_REQUEST_NODES_PER_SCRIPT} nodes once expanded"
+                                    ),
+                                    expression_arg.span(),
+                                    "request fewer results, or shorten the loops in the helpers they call",
+                                );
+                                return None;
+                            }
                             Some(tree)
                                 if !external
                                     && result_ty == Type::Int
@@ -1676,15 +1772,18 @@ impl<'r> Analyzer<'r> {
                             }
                             None if !external => as_program = true,
                             None => {
-                                self.error(
-                            codes::E0244,
-                            "`request.security` compound expression uses a construct the \
-                             secondary higher-timeframe context cannot evaluate",
-                            expression_arg.span(),
-                            "for another symbol the host evaluates the expression, which can hold prices, \
-                             arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, \
-                             `ta.wma`, `ta.hma` or `ta.vwma`",
-                        );
+                                let (message, note) = if self.request_expansion.exceeded.get() {
+                                    REQUEST_EXPANSION_REFUSAL
+                                } else {
+                                    (
+                                        "`request.security` compound expression uses a construct the \
+                                         secondary higher-timeframe context cannot evaluate",
+                                        "for another symbol the host evaluates the expression, which can hold prices, \
+                                         arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, \
+                                         `ta.wma`, `ta.hma` or `ta.vwma`",
+                                    )
+                                };
+                                self.error(codes::E0244, message, expression_arg.span(), note);
                                 ok = false;
                             }
                         }
@@ -1695,6 +1794,10 @@ impl<'r> Analyzer<'r> {
             }
             sec_exprs.push(sec_expr);
             result_types.push(result_ty);
+        }
+        self.restore_htf_origins(replaced_origins);
+        if !as_program {
+            self.request_nodes = nodes;
         }
         if as_program && ok && nested {
             return Some(self.requested_program(pending_start, expr_hirs, expression_arg.span()));
@@ -1884,54 +1987,8 @@ impl<'r> Analyzer<'r> {
             HirExprKind::IntToFloat(inner) => {
                 self.lower_htf_expr(inner, next_ta_slot, next_history_slot)
             }
-            HirExprKind::ReadBuiltin {
-                series: series @ (BuiltinSeries::BarstateIslast | BuiltinSeries::BarstateIsrealtime),
-                offset,
-            } => {
-                let source = match series {
-                    BuiltinSeries::BarstateIslast => HtfExpr::BarstateIslast,
-                    BuiltinSeries::BarstateIsrealtime => HtfExpr::BarstateIsRealtime,
-                    _ => unreachable!(),
-                };
-                if *offset == 0 {
-                    Some(source)
-                } else {
-                    let history_slot = *next_history_slot;
-                    *next_history_slot += 1;
-                    Some(HtfExpr::History {
-                        history_slot,
-                        offset: *offset,
-                        source: Box::new(source),
-                    })
-                }
-            }
-            HirExprKind::ReadBuiltinDynamic {
-                series: series @ (BuiltinSeries::BarstateIslast | BuiltinSeries::BarstateIsrealtime),
-                offset,
-            } => {
-                let source = match series {
-                    BuiltinSeries::BarstateIslast => HtfExpr::BarstateIslast,
-                    BuiltinSeries::BarstateIsrealtime => HtfExpr::BarstateIsRealtime,
-                    _ => unreachable!(),
-                };
-                self.lower_htf_history_offset(source, offset, next_history_slot)
-            }
-            HirExprKind::ReadBuiltin { series, offset } if series.is_price_source() => {
-                let source = HtfExpr::Source(*series);
-                if *offset == 0 {
-                    Some(source)
-                } else {
-                    let history_slot = *next_history_slot;
-                    *next_history_slot += 1;
-                    Some(HtfExpr::History {
-                        history_slot,
-                        offset: *offset,
-                        source: Box::new(source),
-                    })
-                }
-            }
-            HirExprKind::ReadBuiltinDynamic { series, offset } if series.is_price_source() => {
-                self.lower_htf_history_offset(HtfExpr::Source(*series), offset, next_history_slot)
+            HirExprKind::ReadBuiltin { .. } | HirExprKind::ReadBuiltinDynamic { .. } => {
+                self.lower_htf_builtin(expr, next_history_slot)
             }
             HirExprKind::MaterializeHistory {
                 expr: inner,
@@ -1994,6 +2051,78 @@ impl<'r> Analyzer<'r> {
                     rhs: Box::new(rhs),
                 })
             }
+            _ => self.lower_htf_ta(expr, next_ta_slot, next_history_slot),
+        }
+    }
+
+    /// The built-in series of [`Self::lower_htf_node`]: a price source or a
+    /// supported `barstate.*` flag, with its history. Out of line, like
+    /// [`Self::lower_htf_ta`], to keep the frame that recurses per level small.
+    #[inline(never)]
+    fn lower_htf_builtin(&self, expr: &HirExpr, next_history_slot: &mut u32) -> Option<HtfExpr> {
+        match &expr.kind {
+            HirExprKind::ReadBuiltin {
+                series: series @ (BuiltinSeries::BarstateIslast | BuiltinSeries::BarstateIsrealtime),
+                offset,
+            } => {
+                let source = match series {
+                    BuiltinSeries::BarstateIslast => HtfExpr::BarstateIslast,
+                    BuiltinSeries::BarstateIsrealtime => HtfExpr::BarstateIsRealtime,
+                    _ => unreachable!(),
+                };
+                if *offset == 0 {
+                    Some(source)
+                } else {
+                    let history_slot = *next_history_slot;
+                    *next_history_slot += 1;
+                    Some(HtfExpr::History {
+                        history_slot,
+                        offset: *offset,
+                        source: Box::new(source),
+                    })
+                }
+            }
+            HirExprKind::ReadBuiltinDynamic {
+                series: series @ (BuiltinSeries::BarstateIslast | BuiltinSeries::BarstateIsrealtime),
+                offset,
+            } => {
+                let source = match series {
+                    BuiltinSeries::BarstateIslast => HtfExpr::BarstateIslast,
+                    BuiltinSeries::BarstateIsrealtime => HtfExpr::BarstateIsRealtime,
+                    _ => unreachable!(),
+                };
+                self.lower_htf_history_offset(source, offset, next_history_slot)
+            }
+            HirExprKind::ReadBuiltin { series, offset } if series.is_price_source() => {
+                let source = HtfExpr::Source(*series);
+                if *offset == 0 {
+                    Some(source)
+                } else {
+                    let history_slot = *next_history_slot;
+                    *next_history_slot += 1;
+                    Some(HtfExpr::History {
+                        history_slot,
+                        offset: *offset,
+                        source: Box::new(source),
+                    })
+                }
+            }
+            HirExprKind::ReadBuiltinDynamic { series, offset } if series.is_price_source() => {
+                self.lower_htf_history_offset(HtfExpr::Source(*series), offset, next_history_slot)
+            }
+            _ => None,
+        }
+    }
+
+    /// The `ta.*` calls of [`Self::lower_htf_node`].
+    #[inline(never)]
+    fn lower_htf_ta(
+        &self,
+        expr: &HirExpr,
+        next_ta_slot: &mut u32,
+        next_history_slot: &mut u32,
+    ) -> Option<HtfExpr> {
+        match &expr.kind {
             // Slot-based ta.* (ta.sma/ta.change): the source lowers, the site
             // takes its own secondary-context state slot.
             HirExprKind::TaCall {
@@ -2213,7 +2342,7 @@ impl<'r> Analyzer<'r> {
         } = &offset.kind
         {
             if let (Some(condition), Some(true_offset), Some(false_offset)) = (
-                self.htf_realtime_condition(cond, 0),
+                self.htf_realtime_condition(cond),
                 Self::htf_constant_history_offset(then_e),
                 Self::htf_constant_history_offset(else_e),
             ) {
@@ -2291,10 +2420,12 @@ impl<'r> Analyzer<'r> {
     /// realtime conditions. Function parameters are traced through their
     /// call-site HIR origins, so `not flag and barstate.isrealtime` specializes
     /// correctly when `flag` is a literal.
-    fn htf_realtime_condition(&self, expr: &HirExpr, depth: usize) -> Option<RealtimeCondition> {
-        if depth > 64 {
-            return None;
-        }
+    fn htf_realtime_condition(&self, expr: &HirExpr) -> Option<RealtimeCondition> {
+        self.request_expansion
+            .level(|| self.htf_realtime_condition_node(expr))
+    }
+
+    fn htf_realtime_condition_node(&self, expr: &HirExpr) -> Option<RealtimeCondition> {
         match &expr.kind {
             HirExprKind::ConstBool(value) => Some(RealtimeCondition::Always(*value)),
             HirExprKind::ReadBuiltin {
@@ -2317,36 +2448,36 @@ impl<'r> Analyzer<'r> {
                         );
                         Some(RealtimeCondition::Always(*value))
                     }
-                    _ => self.htf_realtime_condition(self.htf_expr_origins.get(symbol)?, depth + 1),
+                    _ => self.htf_realtime_condition(self.htf_expr_origins.get(symbol)?),
                 }
             }
             HirExprKind::Unary {
                 op: UnOp::Not,
                 operand,
-            } => Some(self.htf_realtime_condition(operand, depth + 1)?.negate()),
+            } => Some(self.htf_realtime_condition(operand)?.negate()),
             HirExprKind::Binary {
                 op: BinOp::And,
                 lhs,
                 rhs,
             } => Some(
-                self.htf_realtime_condition(lhs, depth + 1)?
-                    .and(self.htf_realtime_condition(rhs, depth + 1)?),
+                self.htf_realtime_condition(lhs)?
+                    .and(self.htf_realtime_condition(rhs)?),
             ),
             HirExprKind::Binary {
                 op: BinOp::Or,
                 lhs,
                 rhs,
             } => Some(
-                self.htf_realtime_condition(lhs, depth + 1)?
-                    .or(self.htf_realtime_condition(rhs, depth + 1)?),
+                self.htf_realtime_condition(lhs)?
+                    .or(self.htf_realtime_condition(rhs)?),
             ),
             HirExprKind::Ternary {
                 cond,
                 then_e,
                 else_e,
-            } => match self.htf_realtime_condition(cond, depth + 1)? {
-                RealtimeCondition::Always(true) => self.htf_realtime_condition(then_e, depth + 1),
-                RealtimeCondition::Always(false) => self.htf_realtime_condition(else_e, depth + 1),
+            } => match self.htf_realtime_condition(cond)? {
+                RealtimeCondition::Always(true) => self.htf_realtime_condition(then_e),
+                RealtimeCondition::Always(false) => self.htf_realtime_condition(else_e),
                 _ => None,
             },
             _ => None,
@@ -2354,6 +2485,11 @@ impl<'r> Analyzer<'r> {
     }
 
     fn lower_htf_offset_expr(&self, expr: &HirExpr) -> Option<pinewasm_hir::HtfHistoryOffset> {
+        self.request_expansion
+            .level(|| self.lower_htf_offset_node(expr))
+    }
+
+    fn lower_htf_offset_node(&self, expr: &HirExpr) -> Option<pinewasm_hir::HtfHistoryOffset> {
         use pinewasm_hir::HtfHistoryOffset as O;
         if let Some(origin) = self.input_origin_for_expr(expr) {
             if origin.inverted {
@@ -2591,7 +2727,9 @@ impl<'r> Analyzer<'r> {
                         timeframe_arg.span(),
                         "expected string",
                     );
-                } else if !tf_hir.ty.is_error() {
+                } else if !tf_hir.ty.is_error()
+                    && !self.report_long_const_string(&tf_hir, timeframe_arg.span())
+                {
                     self.error(
                         codes::E0246,
                         format!("`request.{member}` timeframe must be a constant string literal"),

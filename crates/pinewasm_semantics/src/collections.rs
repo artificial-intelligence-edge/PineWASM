@@ -643,6 +643,9 @@ impl<'r> Analyzer<'r> {
                             return self.error_expr(span);
                         }
                         let value = self.const_input_value_from_hir(&field);
+                        if self.report_long_const_string(&field, arg.value.span()) {
+                            return self.error_expr(span);
+                        }
                         match (&field.ty, value) {
                             (Type::Int, Some(InputValue::Int(index))) => {
                                 match usize::try_from(index) {

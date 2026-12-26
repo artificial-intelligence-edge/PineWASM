@@ -325,16 +325,47 @@ fn conditional_result(stmt: &HirStmt, depth: usize) -> Option<(SymbolId, HirExpr
     }
 }
 
+/// What `htf_expr_origins` held for each symbol a request's prefix gave an
+/// expanded value. An expansion can be thousands of nodes and only its own
+/// request reads it, so the analyzer keeps neither a copy of the whole map
+/// nor the expansions of earlier requests.
+#[must_use = "the expanded origins stay in the map until they are restored"]
+#[derive(Default)]
+pub(crate) struct ReplacedOrigins(Vec<(SymbolId, Option<HirExpr>)>);
+
 impl Analyzer<'_> {
-    fn prepare_htf_conditional_prefix(&mut self, body: &[HirStmt]) -> bool {
+    fn replace_htf_origin(
+        &mut self,
+        replaced: &mut ReplacedOrigins,
+        symbol: SymbolId,
+        value: HirExpr,
+    ) {
+        let previous = self.htf_expr_origins.insert(symbol, value);
+        replaced.0.push((symbol, previous));
+    }
+
+    /// Put back what [`Self::prepare_htf_prefix`] replaced. The prefix
+    /// assigns only symbols made while inlining this request's argument, and
+    /// only lowering reads the map, so nothing needs the expansions once the
+    /// request's expressions are lowered.
+    pub(crate) fn restore_htf_origins(&mut self, replaced: ReplacedOrigins) {
+        for (symbol, previous) in replaced.0.into_iter().rev() {
+            match previous {
+                Some(value) => self.htf_expr_origins.insert(symbol, value),
+                None => self.htf_expr_origins.remove(&symbol),
+            };
+        }
+    }
+
+    fn prepare_htf_conditional_prefix(&mut self, body: &[HirStmt]) -> Option<ReplacedOrigins> {
         // Admission checks run outside the request's own lowering.
         let () = debug_assert!(!self.request_external_lowering.get());
         // Preserve the existing immutable and bounded-loop paths. Only this
         // path reconstructs secondary-context conditional result slots.
         if !body.iter().any(|stmt| matches!(stmt, HirStmt::If { .. })) {
-            return false;
+            return None;
         }
-        let original = self.htf_expr_origins.clone();
+        let mut replaced = ReplacedOrigins::default();
         let mut seen = HashSet::new();
         let supported = body.iter().all(|stmt| {
             let Some((symbol, value)) = conditional_result(stmt, 0) else {
@@ -354,18 +385,21 @@ impl Analyzer<'_> {
                 return matches!(value.ty, Type::Enum(_) | Type::Int)
                     && self.selected_input_for_expr(&value).is_some();
             }
-            self.htf_expr_origins.insert(symbol, value);
+            self.replace_htf_origin(&mut replaced, symbol, value);
             true
         });
         if !supported {
-            self.htf_expr_origins = original;
+            self.restore_htf_origins(replaced);
+            return None;
         }
-        supported
+        Some(replaced)
     }
 
     /// Publish origins only after the whole prefix passes admission. Failure
     /// must not leave partially expanded meanings on symbols used elsewhere.
-    pub(crate) fn prepare_htf_prefix(&mut self, body: &[HirStmt]) -> bool {
+    /// `None` when the prefix is not supported; otherwise the caller lowers
+    /// the request and then calls [`Self::restore_htf_origins`].
+    pub(crate) fn prepare_htf_prefix(&mut self, body: &[HirStmt]) -> Option<ReplacedOrigins> {
         // Admission checks run outside the request's own lowering.
         let () = debug_assert!(!self.request_external_lowering.get());
         // Retain all previously supported immutable helpers, including TA
@@ -376,10 +410,10 @@ impl Analyzer<'_> {
                     && !self.symbols[symbol.0 as usize].varip
                     && self.lower_htf_expr(value, &mut 0, &mut 0).is_some())
         }) {
-            return true;
+            return Some(ReplacedOrigins::default());
         }
-        if self.prepare_htf_conditional_prefix(body) {
-            return true;
+        if let Some(replaced) = self.prepare_htf_conditional_prefix(body) {
+            return Some(replaced);
         }
         let mut mutable = HashSet::new();
         let mut writes = HashMap::<SymbolId, usize>::new();
@@ -408,13 +442,11 @@ impl Analyzer<'_> {
             remaining: MAX_EXPANSION,
             mutable,
         };
-        if expansion.statements(self, body).is_none() {
-            return false;
-        }
-        let original = self.htf_expr_origins.clone();
+        expansion.statements(self, body)?;
+        let mut replaced = ReplacedOrigins::default();
         for (symbol, value) in &expansion.values {
             if matches!(value.ty, Type::Int | Type::Float | Type::Bool) {
-                self.htf_expr_origins.insert(*symbol, value.clone());
+                self.replace_htf_origin(&mut replaced, *symbol, value.clone());
             }
         }
         let supported = expansion.values.values().all(|value| {
@@ -427,8 +459,44 @@ impl Analyzer<'_> {
             ) || self.lower_htf_expr(value, &mut 0, &mut 0).is_some()
         });
         if !supported {
-            self.htf_expr_origins = original;
+            self.restore_htf_origins(replaced);
+            return None;
         }
-        supported
+        Some(replaced)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Analyzer, BuiltinRegistry, ImportedLibraries};
+
+    /// `requests` calls that each expand a helper loop to 1,023 nodes.
+    fn script(requests: usize) -> String {
+        let mut source = String::from(
+            "//@version=6\nindicator(\"t\")\nf() =>\n    x = close\n    for i = 1 to 9\n        x := x + x\n    x\n",
+        );
+        // Not assigned to a variable, which would keep its own value.
+        for _ in 0..requests {
+            source.push_str("plot(request.security(syminfo.tickerid, \"D\", f()))\n");
+        }
+        source
+    }
+
+    /// An expansion left in the map is copied and kept by every later
+    /// request, which made the time and memory of a script quadratic.
+    #[test]
+    fn a_request_leaves_no_expansion_behind() {
+        let parsed = pinewasm_parse::parse(&script(3));
+        let mut analyzer = Analyzer::new(
+            BuiltinRegistry::standard_ref(),
+            ImportedLibraries::default(),
+        );
+        analyzer.analyze_program(&parsed.program);
+        assert!(analyzer.diagnostics.finish().is_empty());
+        assert_eq!(analyzer.request_nodes, 3 * 1_023);
+        for (symbol, origin) in &analyzer.htf_expr_origins {
+            let size = format!("{origin:?}").len();
+            assert!(size < 2_000, "symbol {symbol:?} keeps {size} bytes");
+        }
     }
 }

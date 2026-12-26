@@ -3,6 +3,17 @@
 
 use crate::*;
 
+/// Whether two constant strings are left to the run to join. Every name for a
+/// folded string keeps a copy of it, and `b = a + a` doubles the length with
+/// each line. The program still joins them, under the run's own string budget.
+fn joins_too_long(lhs: &InputValue, rhs: &InputValue) -> bool {
+    matches!(
+        (lhs, rhs),
+        (InputValue::String(lhs), InputValue::String(rhs))
+            if lhs.len().saturating_add(rhs.len()) > MAX_INPUT_ACTIVE_STRING_BYTES
+    )
+}
+
 /// The number a folded int or float holds.
 fn numeric(value: &InputValue) -> Option<f64> {
     match value {
@@ -230,12 +241,14 @@ impl<'r> Analyzer<'r> {
             Some(InputValue::Enum { .. } | InputValue::ExternalSource(_)) | None => None,
         };
         let Some(target) = target else {
-            self.error(
-                codes::E0230,
-                "`input` could not infer the input type from its `defval`",
-                defval_arg.span(),
-                "use a const int/float/bool/string/color expression, one of the eight price source series, or a namespaced form like input.enum(...)",
-            );
+            if !self.long_const_string_reported {
+                self.error(
+                    codes::E0230,
+                    "`input` could not infer the input type from its `defval`",
+                    defval_arg.span(),
+                    "use a const int/float/bool/string/color expression, one of the eight price source series, or a namespaced form like input.enum(...)",
+                );
+            }
             return self.error_expr(span);
         };
         let kind = match target {
@@ -1748,6 +1761,7 @@ impl<'r> Analyzer<'r> {
         &mut self,
         expr: &ast::Expr,
     ) -> (Option<InputValue>, Type, Qualifier) {
+        self.long_const_string_reported = false;
         self.const_input_property_transparencies
             .remove(&expr.span());
         let saved_pending = std::mem::take(&mut self.pending_stmts);
@@ -1774,7 +1788,92 @@ impl<'r> Analyzer<'r> {
                     .insert(expr.span(), t);
             }
         }
-        (self.const_input_value_from_hir(&hir), hir.ty, hir.qualifier)
+        let value = self.const_input_value_from_hir(&hir);
+        if value.is_none() && self.report_long_const_string(&hir, expr.span()) {
+            self.long_const_string_reported = true;
+            return (None, Type::Error, hir.qualifier);
+        }
+        (value, hir.ty, hir.qualifier)
+    }
+
+    /// Remember the compile-time value of `value` for later reads of
+    /// `symbol`, or that only a long constant string keeps it from having one.
+    pub(crate) fn keep_const_input_value(&mut self, symbol: SymbolId, value: &HirExpr) {
+        if let Some(constant) = self.const_input_value_from_hir(value) {
+            self.const_input_values.insert(symbol, constant);
+        } else if self.lacks_long_const_string(value) {
+            self.long_const_strings.insert(symbol);
+        }
+    }
+
+    /// Whether `expr` has no compile-time value only because constant strings
+    /// are too long to join ([`joins_too_long`]), in it or in a variable that
+    /// it reads. With shorter strings it would have one.
+    pub(crate) fn lacks_long_const_string(&self, expr: &HirExpr) -> bool {
+        if expr.qualifier != Qualifier::Const {
+            return false;
+        }
+        let value = |expr| self.const_input_value_from_hir(expr);
+        match &expr.kind {
+            HirExprKind::ReadVar { symbol, offset: 0 } => self.long_const_strings.contains(symbol),
+            HirExprKind::IntToFloat(operand) | HirExprKind::Unary { operand, .. } => {
+                self.lacks_long_const_string(operand)
+            }
+            HirExprKind::Binary { op, lhs, rhs } => match (value(lhs), value(rhs)) {
+                (Some(lhs), Some(rhs)) => *op == BinOp::Add && joins_too_long(&lhs, &rhs),
+                (lhs_value, rhs_value) => {
+                    (lhs_value.is_some() || self.lacks_long_const_string(lhs))
+                        && (rhs_value.is_some() || self.lacks_long_const_string(rhs))
+                }
+            },
+            HirExprKind::Ternary {
+                cond,
+                then_e,
+                else_e,
+            } => match value(cond) {
+                Some(InputValue::Bool(true)) => self.lacks_long_const_string(then_e),
+                Some(InputValue::Bool(false)) => self.lacks_long_const_string(else_e),
+                Some(_) => false,
+                // Either branch could be the one.
+                None => {
+                    self.lacks_long_const_string(cond)
+                        && [then_e, else_e].into_iter().any(|branch| {
+                            value(branch).is_some() || self.lacks_long_const_string(branch)
+                        })
+                }
+            },
+            HirExprKind::CallPure { func, args } => {
+                // `color.t` of a constant color was refused where it is called.
+                let mut lacks_one = false;
+                Self::folds_pure_call(*func)
+                    && *func != PureFunc::ColorTFloat
+                    && args.iter().all(|arg| {
+                        value(arg).is_some() || {
+                            lacks_one = self.lacks_long_const_string(arg);
+                            lacks_one
+                        }
+                    })
+                    && lacks_one
+            }
+            _ => false,
+        }
+    }
+
+    /// Report a value that is needed at compile time and lacks a long constant
+    /// string. Returns whether it reported.
+    pub(crate) fn report_long_const_string(&mut self, expr: &HirExpr, span: Span) -> bool {
+        let long = self.lacks_long_const_string(expr);
+        if long {
+            self.error(
+                codes::E0205,
+                format!(
+                    "constant string is longer than the {MAX_INPUT_ACTIVE_STRING_BYTES} bytes the compiler can join"
+                ),
+                span,
+                "this value must be known at compile time; use a shorter string",
+            );
+        }
+        long
     }
 
     /// Fold a const-qualified HIR expression to the manifest value domain.
@@ -1865,6 +1964,7 @@ impl<'r> Analyzer<'r> {
         rhs: InputValue,
     ) -> Option<InputValue> {
         match op {
+            BinOp::Add if joins_too_long(&lhs, &rhs) => None,
             BinOp::Add => match (&lhs, &rhs) {
                 (InputValue::Int(lhs), InputValue::Int(rhs)) => {
                     lhs.checked_add(*rhs).map(InputValue::Int)
@@ -1949,6 +2049,9 @@ impl<'r> Analyzer<'r> {
     /// Kept out of that function for the same reason as `fold_const_binary`.
     #[inline(never)]
     fn fold_const_pure_call(func: PureFunc, values: &[InputValue]) -> Option<InputValue> {
+        if !Self::folds_pure_call(func) {
+            return None;
+        }
         match func {
             PureFunc::MathAbs => match values.first()? {
                 InputValue::Int(value) => value.checked_abs().map(InputValue::Int),
@@ -2069,10 +2172,34 @@ impl<'r> Analyzer<'r> {
                 value @ InputValue::Color { .. } => Some(value.clone()),
                 _ => None,
             },
-            // Other pure functions remain ordinary runtime calls. They
-            // are not part of any required input-argument surface.
             _ => None,
         }
+    }
+
+    /// Whether [`Self::fold_const_pure_call`] folds calls of `func`. Other pure
+    /// functions remain ordinary runtime calls. They are not part of any
+    /// required input-argument surface.
+    fn folds_pure_call(func: PureFunc) -> bool {
+        matches!(
+            func,
+            PureFunc::MathAbs
+                | PureFunc::MathMax
+                | PureFunc::MathSqrt
+                | PureFunc::MathSin
+                | PureFunc::ColorNew
+                | PureFunc::ColorRgb
+                | PureFunc::ColorFromGradient
+                | PureFunc::ColorRFloat
+                | PureFunc::ColorGFloat
+                | PureFunc::ColorBFloat
+                | PureFunc::ColorTFloat
+                | PureFunc::Timestamp
+                | PureFunc::TimestampTz
+                | PureFunc::CastInt
+                | PureFunc::CastFloat
+                | PureFunc::CastBool
+                | PureFunc::CastColor
+        )
     }
 
     fn const_timestamp(values: &[InputValue], timezone_offset_seconds: i64) -> Option<InputValue> {
@@ -2334,6 +2461,7 @@ impl<'r> Analyzer<'r> {
         let expr = Self::ungroup_expr(arg);
         match self.eval_const_input_expr(arg) {
             Some(InputValue::String(value)) => Some(value),
+            None if self.long_const_string_reported => None,
             _ => {
                 self.input_type_error(callee, field, "a const string expression", expr);
                 None
@@ -2352,6 +2480,7 @@ impl<'r> Analyzer<'r> {
         let expr = Self::ungroup_expr(arg);
         match self.eval_const_input_expr(arg) {
             Some(InputValue::Bool(value)) => Some(value),
+            None if self.long_const_string_reported => None,
             _ => {
                 self.input_type_error(callee, field, "a const bool expression", expr);
                 None
