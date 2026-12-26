@@ -47,7 +47,7 @@ pub enum TaFunc {
     /// `sma(source * volume, length) / sma(volume, length)`.
     Vwma,
     /// `ta.hma(source, length)` — Hull MA:
-    /// `wma(2*wma(source, length/2) - wma(source, length), round(sqrt(length)))`.
+    /// `wma(2*wma(source, length/2) - wma(source, length), floor(sqrt(length)))`.
     Hma,
     /// `ta.swma(source)` — symmetric 4-bar weighted MA (weights 1/6, 2/6, 2/6, 1/6).
     Swma,
@@ -862,7 +862,7 @@ impl TaFunc {
             TaFunc::PivotHigh | TaFunc::PivotLow => TaCost::Pivots,
             // Fixed 4-bar window.
             TaFunc::Swma => TaCost::Fixed(4),
-            // Three wma rescans: length + length/2 + round(sqrt(length)).
+            // Three wma rescans: length + length/2 + floor(sqrt(length)).
             TaFunc::Hma => TaCost::Hma,
             // O(1) state or O(1) work per executed instruction.
             _ => TaCost::Fixed(1),
@@ -877,7 +877,7 @@ impl TaFunc {
             TaCost::Pivots => length(0) + length(1) + 1,
             TaCost::Hma => {
                 let n = length(0);
-                n + n / 2 + libm::round(libm::sqrt(n as f64)) as u64
+                n + n / 2 + libm::floor(libm::sqrt(n as f64)) as u64
             }
         }
     }

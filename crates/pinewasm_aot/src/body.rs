@@ -1644,6 +1644,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                             .instruction(&I::I64Add);
                     }
                     TaCost::Hma => {
+                        // `n + n / 2 + floor(sqrt(n))`: the truncation drops
+                        // the fraction of the root.
                         self.emit_ta_cost_length(*state, 0, first);
                         self.f
                             .instruction(&I::LocalTee(self.ctx.locals.ti0))
@@ -1654,8 +1656,6 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                             .instruction(&I::LocalGet(self.ctx.locals.ti0))
                             .instruction(&I::F64ConvertI64U)
                             .instruction(&I::F64Sqrt)
-                            .instruction(&I::F64Const(0.5.into()))
-                            .instruction(&I::F64Add)
                             .instruction(&I::I64TruncF64U)
                             .instruction(&I::I64Add);
                     }

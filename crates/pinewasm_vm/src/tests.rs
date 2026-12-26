@@ -4199,7 +4199,7 @@ fn ta_hma_constant_identity_and_linear_extrapolation() {
         ]
     );
 
-    // Linear input: replicate wma(2*wma(len/2) - wma(len), round(sqrt(len)))
+    // Linear input: replicate wma(2*wma(len/2) - wma(len), floor(sqrt(len)))
     // with the engine's exact operation order. For close = 1..6 and
     // length 4 the hull MA extrapolates the line (values 5 then 6).
     let close = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
@@ -4212,6 +4212,88 @@ fn ta_hma_constant_identity_and_linear_extrapolation() {
     );
     assert!((expected(4) - 5.0).abs() < 1e-12);
     assert!((expected(5) - 6.0).abs() < 1e-12);
+}
+
+/// `ta.hma` drops the fraction of `length / 2` and of `sqrt(length)`: a length
+/// of 15 averages over 15, 7 and then 3 bars.
+#[test]
+fn ta_hma_rounds_the_half_length_and_the_root_down() {
+    // On a line that rises by 1 a bar, a weighted average over n bars trails
+    // the line by (n - 1) / 3. Twice the half-length average minus the
+    // full-length one is then ahead of the line by 1/3 for an even length and
+    // by 2/3 for an odd one, and the last average, over `last` bars, takes
+    // (last - 1) / 3 off again. The first value is on bar length + last - 2,
+    // which fixes `last`, and the distance from the line then fixes the half
+    // length.
+    let close: Vec<f64> = (0..1_040).map(f64::from).collect();
+    for (length, last) in [
+        (2, 1),
+        (3, 1),
+        (4, 2),
+        (7, 2),
+        (8, 2),
+        (9, 3),
+        (13, 3),
+        (14, 3),
+        (15, 3),
+        (16, 4),
+        (24, 4),
+        (25, 5),
+        (35, 5),
+        (36, 6),
+        (60, 7),
+        (99, 9),
+        (100, 10),
+        (1000, 31),
+    ] {
+        let source = format!("indicator(\"H\")\nplot(ta.hma(close, {length}))\n");
+        let plots = run_close(&source, &close);
+        let ahead = f64::from(2 + length % 2 - last) / 3.0;
+        for (bar, value) in (0..).zip(&plots[0]) {
+            if bar < length + last - 2 {
+                assert_eq!(*value, None, "length {length}, bar {bar}");
+            } else {
+                let value = value.expect("a value once the windows are full");
+                assert!(
+                    (value - (f64::from(bar) + ahead)).abs() < 1e-9,
+                    "length {length}, bar {bar}: {value}"
+                );
+            }
+        }
+    }
+}
+
+/// `ta.hma` equals the three averages written out, bit for bit, on the chart
+/// and on requested bars, also after a week without closes.
+#[test]
+fn ta_hma_equals_its_averages_written_out() {
+    let mut close: Vec<f64> = (0..600)
+        .map(|i| 100.0 + (f64::from(i) * 0.17).sin() * 8.0 + f64::from(i) * 0.04)
+        .collect();
+    close[100..107].fill(f64::NAN);
+    for (length, half, last) in [
+        (2, 1, 1),
+        (3, 1, 1),
+        (8, 4, 2),
+        (14, 7, 3),
+        (15, 7, 3),
+        (24, 12, 4),
+        (60, 30, 7),
+    ] {
+        let hma = format!("ta.hma(close, {length})");
+        let written =
+            format!("ta.wma(2 * ta.wma(close, {half}) - ta.wma(close, {length}), {last})");
+        let source = format!(
+            "//@version=6\nindicator(\"H\")\nplot({hma})\nplot({written})\n\
+             plot(request.security(syminfo.tickerid, \"1W\", {hma}))\n\
+             plot(request.security(syminfo.tickerid, \"1W\", {written}))\n"
+        );
+        let plots = run_close(&source, &close);
+        for (context, pair) in ["chart", "weekly request"].iter().zip(plots.chunks(2)) {
+            assert_eq!(pair[0], pair[1], "length {length}, {context}");
+            assert!(pair[0].last().unwrap().is_some(), "{length}, {context}");
+        }
+    }
 }
 
 #[test]

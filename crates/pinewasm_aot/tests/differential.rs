@@ -9265,6 +9265,33 @@ fn a_compiled_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
     );
 }
 
+/// A compiled module rounds the last window of `ta.hma` down, as the
+/// interpreter does: 3 bars for a length of 14, whose root is 3.74.
+#[test]
+fn a_compiled_hull_average_rounds_its_last_window_down() {
+    let mut data = synthetic_data(24);
+    data.close = (0..24).map(f64::from).collect();
+    let source = "indicator(\"hull\")\nplot(ta.hma(close, 14))\n";
+    let module = compile_program_to_wasm(&compile_csil(source)).expect("a module");
+    assert_eq!(module.layout.execution_mode, ExecutionMode::Native);
+    // The helper compares the module with the interpreter bit for bit.
+    let outcome = differential_with_outcome(source, &data, "hull");
+    // The closes rise by 1 a bar. Twice their average over 7 bars minus the one
+    // over 14 is ahead of them by 1/3, and the average over 3 bars takes 2/3 off.
+    for (bar, value) in outcome.plots[0].values.iter().enumerate() {
+        match value {
+            Value::Float(x) if !x.is_nan() => {
+                assert!(bar >= 15, "bar {bar}: {x}");
+                assert!(
+                    (x - (bar as f64 - 1.0 / 3.0)).abs() < 1e-9,
+                    "bar {bar}: {x}"
+                );
+            }
+            _ => assert!(bar < 15, "bar {bar} has no value"),
+        }
+    }
+}
+
 /// Tuple calls that stand alone, and helpers that end in a tuple `ta.*` call,
 /// run in a compiled module as in the interpreter.
 #[test]
@@ -9799,6 +9826,50 @@ fn runtime_ta_lengths_meter_resolved_windows() {
                 assert_eq!(actual.status, status::BUDGET_EXCEEDED);
                 assert_eq!(Some(actual.err_pc), error.instruction_offset);
             }
+        }
+    }
+}
+
+/// `ta.hma` is charged for the bars of its three averages, to the unit, by the
+/// interpreter and by a module that works the charge out from an input. Most
+/// of these lengths have a root that rounds up to the next integer, so a charge
+/// that did so would be one unit too high.
+#[test]
+fn hma_is_charged_for_its_three_windows_in_both_engines() {
+    let program = compile_csil("indicator(\"meter\")\nn = input.int(9)\nplot(ta.hma(close, n))\n");
+    let module = guarded_native(&program, "ta.hma by input");
+    let data = synthetic_data(2);
+    let mut rest = None;
+    for (length, last) in [
+        (2, 1),
+        (3, 1),
+        (8, 2),
+        (9, 3),
+        (14, 3),
+        (15, 3),
+        (24, 4),
+        (60, 7),
+        (99, 9),
+        (1000, 31),
+    ] {
+        let windows = length + length / 2 + last;
+        let options = |budget: u64| RunOptions {
+            inputs: std::collections::HashMap::from([(0, InputValue::Int(length as i64))]),
+            max_instructions_per_bar: budget,
+            ..RunOptions::default()
+        };
+        let least = (windows..windows + 50)
+            .find(|&budget| run(&program, &data, &options(budget)).errors.is_empty())
+            .expect("the interpreter runs on the windows and a few instructions");
+        // What the script costs besides the windows does not depend on the length.
+        assert_eq!(
+            *rest.get_or_insert(least - windows),
+            least - windows,
+            "{length}"
+        );
+        for (budget, expected) in [(least, status::OK), (least - 1, status::BUDGET_EXCEEDED)] {
+            let actual = run_aot(&module, &program, &data, &options(budget));
+            assert_eq!(actual.status, expected, "length {length}, budget {budget}");
         }
     }
 }
