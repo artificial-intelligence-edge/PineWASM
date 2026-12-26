@@ -1301,10 +1301,19 @@ The defaults in this table are PineWASM's own choices.
 | `pyramiding`              | `0`         | honored (concurrent-entry cap)                                                                                         |
 | `process_orders_on_close` | `false`     | honored (same-bar-close fills)                                                                                         |
 | `calc_on_every_tick`      | `false`     | metadata — the tick-vs-close behavior maps onto the `RunOptions.realtime` tick model (see the indicator section above) |
-| `calc_on_order_fills`     | `false`     | metadata only                                                                                                          |
+| `calc_on_order_fills`     | `false`     | reruns the strategy after a tick fills one or more orders (interpreter only)                                            |
 | `currency`                | `"NONE"`    | metadata only                                                                                                          |
 | `margin_long`             | `0.0`       | metadata only                                                                                                          |
 | `margin_short`            | `0.0`       | metadata only                                                                                                          |
+
+With `calc_on_order_fills = true`, multiple fills on one tick trigger a
+single extra calculation. The broker keeps the fills. The script rolls back
+to its bar-open state, except for `varip`. On historical bars this extra
+calculation sees the whole bar's prices. Orders it creates can fill only
+from that point in the price path onward. An immediate close can trigger
+another calculation at the same price. The regular close calculation still
+runs even if the closing tick triggered a recalculation. Standalone strategy
+modules refuse this setting.
 
 The enum-like string parameters (`default_qty_type`, `commission_type`) are
 validated against the assumed token sets above; an out-of-set token is
