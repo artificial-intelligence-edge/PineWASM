@@ -595,14 +595,16 @@ fn runtime_window_averages_are_eligible() {
         let verdict = compare(&program(call), &options, &config);
         assert_eq!(verdict, Verdict::BothAccept, "{call}");
     }
-    for call in [
-        "ta.median(close, n)",
-        "ta.mode(close, n)",
-        "ta.range(close, n)",
+    for (call, opcode) in [
+        ("ta.median(close, n)", "WindowStatisticDynamic"),
+        ("ta.mode(close, n)", "WindowStatisticDynamic"),
+        ("ta.range(close, n)", "WindowStatisticDynamic"),
+        ("ta.pivothigh(close, n, 1)", "WindowPivotDynamic"),
+        ("ta.pivotlow(close, 1, n)", "WindowPivotDynamic"),
     ] {
         let refusal = refusal(&program(call), &options, &config);
         assert!(
-            format!("{refusal:?}").contains("WindowStatisticDynamic"),
+            format!("{refusal:?}").contains(opcode),
             "{call}: {refusal:?}"
         );
     }

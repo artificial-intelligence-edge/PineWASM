@@ -216,6 +216,10 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         CsilInstr::WindowStatisticDynamic { slot, func } => {
             format!("WINDOW_{}_DYNAMIC {slot}", func.name().to_ascii_uppercase())
         }
+        CsilInstr::WindowPivotDynamic { slot, high } => {
+            let name = if *high { "HIGH" } else { "LOW" };
+            format!("WINDOW_PIVOT{name}_DYNAMIC {slot}")
+        }
         CsilInstr::EmaSimpleDynamic { slot } => format!("EMA_SIMPLE_DYNAMIC {slot}"),
         CsilInstr::CallPure { func, argc } => format!("CALL_PURE {} {argc}", func.name()),
         CsilInstr::CallCollection { func, argc } => {

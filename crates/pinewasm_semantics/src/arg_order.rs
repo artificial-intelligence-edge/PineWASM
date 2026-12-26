@@ -551,6 +551,12 @@ fn order_insensitive(expr: &HirExpr) -> bool {
         HirExprKind::TaCallDynamic { source, length, .. } => {
             order_insensitive(source) && order_insensitive(length)
         }
+        HirExprKind::TaPivotDynamic {
+            source,
+            left,
+            right,
+            ..
+        } => order_insensitive(source) && order_insensitive(left) && order_insensitive(right),
         HirExprKind::CallTaState { args, .. } => args.iter().all(order_insensitive),
         _ => false,
     }

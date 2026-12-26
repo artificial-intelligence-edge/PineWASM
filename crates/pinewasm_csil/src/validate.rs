@@ -2557,6 +2557,7 @@ fn typed_reqs<T: TypedTables>(tables: &T, instr: &CsilInstr) -> Vec<Req> {
         | CsilInstr::WindowMeanDynamic { .. }
         | CsilInstr::WindowExtremumDynamic { .. } => vec![Req::Numeric],
         CsilInstr::WindowStatisticDynamic { .. } => vec![Req::Exact(Int)],
+        CsilInstr::WindowPivotDynamic { .. } => vec![Req::Exact(Int), Req::Exact(Int)],
         CsilInstr::EmaSimpleDynamic { .. } => vec![Req::Exact(Int), Req::Exact(F64)],
         CsilInstr::IntNeg | CsilInstr::IntToF64 => vec![Req::Exact(Int)],
         CsilInstr::BoolAnd | CsilInstr::BoolOr => vec![Req::Exact(Bool), Req::Exact(Bool)],
@@ -2682,6 +2683,7 @@ fn typed_pushes<T: TypedTables>(
         | CsilInstr::WindowMean { .. }
         | CsilInstr::WindowMeanDynamic { .. }
         | CsilInstr::WindowExtremumDynamic { .. }
+        | CsilInstr::WindowPivotDynamic { .. }
         | CsilInstr::EmaSimpleDynamic { .. } => vec![F64],
         CsilInstr::WindowStatisticDynamic { func, .. } => vec![match func.engine_result() {
             pinewasm_hir::TaResult::Int => Int,

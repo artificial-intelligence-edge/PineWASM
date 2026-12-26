@@ -492,7 +492,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         match &program.main().code[pc] {
             CsilInstr::WindowMeanDynamic { .. }
             | CsilInstr::WindowExtremumDynamic { .. }
-            | CsilInstr::WindowStatisticDynamic { .. } => true,
+            | CsilInstr::WindowStatisticDynamic { .. }
+            | CsilInstr::WindowPivotDynamic { .. } => true,
             CsilInstr::WindowMean { .. } | CsilInstr::CallTa { .. } => {
                 !program.ta_input_bindings.is_empty()
             }
@@ -2748,7 +2749,9 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             } => {
                 self.emit_window_weighted_mean_dynamic(pc, *slot);
             }
-            Csil::WindowStatisticDynamic { .. } => return Err(self.unsup(instr)),
+            Csil::WindowStatisticDynamic { .. } | Csil::WindowPivotDynamic { .. } => {
+                return Err(self.unsup(instr))
+            }
             Csil::EmaSimpleDynamic { slot } => {
                 // The analysis admits this only for the standalone tier.
                 if self.ctx.projection.is_none() {

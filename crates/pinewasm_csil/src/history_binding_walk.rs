@@ -95,15 +95,16 @@ pub(crate) fn observer<L: Lookup>(instr: &CsilInstr, values: &L) -> Option<histo
                 _ => None,
             },
         }),
-        // A run-time `ta.wma` keeps its window in its own per-site ring and
-        // reads only the current cell of its slot; nothing reads that slot's
-        // history, on the native tiers either, so a history ring for it
-        // would only cost memory. `WindowMeanDynamic`
+        // A run-time `ta.wma` or pivot keeps its window in its own per-site
+        // ring and reads only the current cell of its slot; nothing reads
+        // that slot's history, on the native tiers either, so a history ring
+        // for it would only cost memory. `WindowMeanDynamic`
         // keeps the observer although it also has a ring.
         CsilInstr::WindowStatisticDynamic {
             func: pinewasm_hir::TaFunc::Wma,
             ..
-        } => None,
+        }
+        | CsilInstr::WindowPivotDynamic { .. } => None,
         CsilInstr::WindowMeanDynamic { .. }
         | CsilInstr::WindowExtremumDynamic { .. }
         | CsilInstr::WindowStatisticDynamic { .. } => Some(history::DepthObserver::DynamicWindow),
@@ -154,7 +155,8 @@ pub(crate) fn history_read_slot(instr: &CsilInstr) -> Option<u32> {
         | CsilInstr::WindowMean { slot, .. }
         | CsilInstr::WindowMeanDynamic { slot }
         | CsilInstr::WindowExtremumDynamic { slot, .. }
-        | CsilInstr::WindowStatisticDynamic { slot, .. } => Some(*slot),
+        | CsilInstr::WindowStatisticDynamic { slot, .. }
+        | CsilInstr::WindowPivotDynamic { slot, .. } => Some(*slot),
         _ => None,
     }
 }
@@ -309,7 +311,8 @@ mod tests {
                     }
                     CsilInstr::WindowStatisticDynamic {
                         func: TaFunc::Wma, ..
-                    } => {}
+                    }
+                    | CsilInstr::WindowPivotDynamic { .. } => {}
                     CsilInstr::WindowMeanDynamic { .. }
                     | CsilInstr::WindowExtremumDynamic { .. }
                     | CsilInstr::WindowStatisticDynamic { .. } => {
@@ -469,6 +472,17 @@ mod tests {
                 TaInputTarget::Sma { .. } => 6,
                 _ => 3,
             })
+        }
+    }
+
+    #[test]
+    fn runtime_pivot_window_observes_no_slot_history() {
+        let values = HashMap::new();
+        for high in [false, true] {
+            assert_eq!(
+                observer(&CsilInstr::WindowPivotDynamic { slot: 0, high }, &values),
+                None
+            );
         }
     }
 
@@ -636,7 +650,8 @@ mod tests {
             )),
             I::WindowStatisticDynamic {
                 func: TaFunc::Wma, ..
-            } => None,
+            }
+            | I::WindowPivotDynamic { .. } => None,
             I::WindowMeanDynamic { slot }
             | I::WindowExtremumDynamic { slot, .. }
             | I::WindowStatisticDynamic { slot, .. } => {

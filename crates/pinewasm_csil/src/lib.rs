@@ -924,6 +924,14 @@ pub enum CsilInstr {
         slot: u32,
         func: TaFunc,
     },
+    /// Pop a run-time `rightbars`, then a `leftbars` (both ints), and push the
+    /// pivot high (`high`) or low over a per-site ring of the values stored in
+    /// user series slot `slot` on the executions of the instruction, as the
+    /// fixed pivot state keeps them. Reads only the current cell of the slot.
+    WindowPivotDynamic {
+        slot: u32,
+        high: bool,
+    },
     /// Pop a simple integer length and float source, then advance one
     /// call-site EMA state. The state slot does not retain source history.
     EmaSimpleDynamic {
@@ -1274,7 +1282,9 @@ impl CsilInstr {
             CsilInstr::WindowMeanDynamic { .. }
             | CsilInstr::WindowExtremumDynamic { .. }
             | CsilInstr::WindowStatisticDynamic { .. } => Fixed { pops: 1, pushes: 1 },
-            CsilInstr::EmaSimpleDynamic { .. } => Fixed { pops: 2, pushes: 1 },
+            CsilInstr::EmaSimpleDynamic { .. } | CsilInstr::WindowPivotDynamic { .. } => {
+                Fixed { pops: 2, pushes: 1 }
+            }
             CsilInstr::Dup => Fixed { pops: 1, pushes: 2 },
             CsilInstr::Pop
             | CsilInstr::StoreUserSlotCurrent { .. }

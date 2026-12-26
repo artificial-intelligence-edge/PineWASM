@@ -122,12 +122,13 @@ struct RequestCheckpoint {
     ta_input_formulas: usize,
     inputs: usize,
     held_requests: usize,
-    newer_requests: usize,
+    newer_calls: usize,
     looped_arguments: usize,
     default_lengths: usize,
     fixed_uses: usize,
     history_offsets: usize,
     input_default_warnings: usize,
+    folded_widths: usize,
     lib_global_stmts: usize,
     lib_units: Vec<usize>,
     expansion_nodes: usize,
@@ -725,7 +726,7 @@ impl<'r> Analyzer<'r> {
         // `gaps`/`lookahead` can be supplied by name independently (a named
         // `lookahead=` must NOT force `gaps` to be present), unlike the dense
         // `bind_positional` helper (which E0204s an interior gap).
-        let newer = self.newer_requests.len();
+        let newer = self.newer_calls.len();
         let (bound, overflow) =
             match self.bind_call_args("request.security", &SECURITY_PARAM_NAMES, args) {
                 Some(a) => a,
@@ -943,7 +944,7 @@ impl<'r> Analyzer<'r> {
         // For the chart's own symbol, an expression that the tree cannot hold
         // becomes a program of its own (`request_program.rs`).
         let before = self.diagnostics.mark();
-        let older = self.newer_requests.len() == newer;
+        let older = self.newer_calls.len() == newer;
         let requested =
             self.analyze_requested(expression_arg, span, tuple_result, evaluator, older);
         if evaluator == Evaluator::Either {
@@ -1089,8 +1090,7 @@ impl<'r> Analyzer<'r> {
                 }
                 return self.error_expr(span);
             }
-            self.newer_requests
-                .push(Newer::Merged(expression_arg.span()));
+            self.newer_calls.push(Newer::Merged(expression_arg.span()));
         }
         let mut results = Vec::with_capacity(result_types.len());
         if let Some(program) = program {
@@ -1396,6 +1396,9 @@ impl<'r> Analyzer<'r> {
         if nested {
             return requested;
         }
+        // The expression runs on the requested bars. What is newer in it makes the request
+        // a newer one, which is noted below.
+        self.newer_calls.truncate(before.newer_calls);
         let changed = self.changed_by_a_loop(names, variables);
         if let Some(refusal) = changed.as_ref().filter(|_| !as_published) {
             // That a value is not fixed, or that the host cannot evaluate it, can come
@@ -1411,7 +1414,7 @@ impl<'r> Analyzer<'r> {
         }
         let mut requested = requested?;
         if !as_published && requested.ok {
-            self.newer_requests
+            self.newer_calls
                 .push(Newer::Expression(expression_arg.span()));
         }
         requested.changed = changed;
@@ -1427,12 +1430,13 @@ impl<'r> Analyzer<'r> {
             ta_input_formulas: self.ta_input_formulas.len(),
             inputs: self.inputs.len(),
             held_requests: self.held_requests.len(),
-            newer_requests: self.newer_requests.len(),
+            newer_calls: self.newer_calls.len(),
             looped_arguments: self.looped_arguments.len(),
             default_lengths: self.request_default_lengths.borrow().len(),
             fixed_uses: self.temporal_fixedness.borrow().fixed_uses(),
             history_offsets: self.max_bars_back_offsets.len(),
             input_default_warnings: self.input_default_warnings.len(),
+            folded_widths: self.folded_widths.len(),
             lib_global_stmts: self.lib_global_stmts.len(),
             lib_units: self.lib_globals.keys().copied().collect(),
             expansion_nodes: self.expansion_nodes,
@@ -1450,7 +1454,7 @@ impl<'r> Analyzer<'r> {
         self.ta_input_formulas.truncate(before.ta_input_formulas);
         self.inputs.truncate(before.inputs);
         self.held_requests.truncate(before.held_requests);
-        self.newer_requests.truncate(before.newer_requests);
+        self.newer_calls.truncate(before.newer_calls);
         self.looped_arguments.truncate(before.looped_arguments);
         self.request_default_lengths
             .borrow_mut()
@@ -1461,6 +1465,8 @@ impl<'r> Analyzer<'r> {
         self.max_bars_back_offsets.truncate(before.history_offsets);
         self.input_default_warnings
             .truncate(before.input_default_warnings);
+        // A pivot width of code that is gone reads variables without a store.
+        self.folded_widths.truncate(before.folded_widths);
         // The globals of a library that the expression was the first to use.
         self.lib_global_stmts.truncate(before.lib_global_stmts);
         self.lib_globals

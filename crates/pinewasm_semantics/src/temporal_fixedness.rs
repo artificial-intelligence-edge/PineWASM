@@ -1313,6 +1313,16 @@ pub(super) fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
         | HirExprKind::TaCall {
             source: operand, ..
         } => visitor(operand),
+        HirExprKind::TaPivotDynamic {
+            source,
+            left,
+            right,
+            ..
+        } => {
+            visitor(source);
+            visitor(left);
+            visitor(right);
+        }
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::TaCallDynamic {
             source: lhs,
@@ -1445,6 +1455,16 @@ pub(super) fn expr_children_mut(expr: &mut HirExpr, visitor: &mut dyn FnMut(&mut
         | HirExprKind::TaCall {
             source: operand, ..
         } => visitor(operand),
+        HirExprKind::TaPivotDynamic {
+            source,
+            left,
+            right,
+            ..
+        } => {
+            visitor(source);
+            visitor(left);
+            visitor(right);
+        }
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::TaCallDynamic {
             source: lhs,

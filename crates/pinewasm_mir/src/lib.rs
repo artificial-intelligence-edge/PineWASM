@@ -332,6 +332,16 @@ pub enum MirInstr {
         func: TaFunc,
         span: Span,
     },
+    /// `ta.pivothigh` (`high`) or `ta.pivotlow` with run-time `left` and
+    /// `right` lengths over the values the site stored in a user series slot.
+    WindowPivotDynamic {
+        dst: ValueId,
+        slot: SeriesSlot,
+        left: ValueId,
+        right: ValueId,
+        high: bool,
+        span: Span,
+    },
     /// EMA with a runtime `simple int` length, retaining recursive state by
     /// call-site slot rather than storing a source-history window.
     EmaSimpleDynamic {
@@ -566,6 +576,7 @@ impl MirInstr {
             | MirInstr::WindowMeanDynamic { span, .. }
             | MirInstr::WindowExtremumDynamic { span, .. }
             | MirInstr::WindowStatisticDynamic { span, .. }
+            | MirInstr::WindowPivotDynamic { span, .. }
             | MirInstr::EmaSimpleDynamic { span, .. }
             | MirInstr::CallPure { span, .. }
             | MirInstr::CallCollection { span, .. }
@@ -1088,6 +1099,24 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                         func.name(),
                         slot.0,
                         length.0
+                    );
+                }
+                MirInstr::WindowPivotDynamic {
+                    dst,
+                    slot,
+                    left,
+                    right,
+                    high,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  v{} = window_pivot{}_dynamic slot{} left=v{} right=v{}",
+                        dst.0,
+                        if *high { "high" } else { "low" },
+                        slot.0,
+                        left.0,
+                        right.0
                     );
                 }
                 MirInstr::EmaSimpleDynamic {

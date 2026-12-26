@@ -3059,14 +3059,16 @@ fn user_slot_gc_depths(program: &CsilProgram, values: &HashMap<TaInputTarget, i6
                         .map_or(*length, |value| *value as u32)
                         .saturating_sub(1),
                 ),
-                // A run-time `ta.wma` keeps its window in its own per-site
-                // ring (`sma::States::weighted_mean`) and reads only the
-                // current cell of its slot, so the slot needs no history.
+                // A run-time `ta.wma` or pivot keeps its window in its own
+                // per-site ring (`sma::States::weighted_mean` and `pivot`)
+                // and reads only the current cell of its slot, so the slot
+                // needs no history.
                 // `WindowMeanDynamic` keeps its observer although it also has
                 // a ring. Agrees with `history_binding_walk::observer`.
                 CsilInstr::WindowStatisticDynamic {
                     func: TaFunc::Wma, ..
-                } => continue,
+                }
+                | CsilInstr::WindowPivotDynamic { .. } => continue,
                 CsilInstr::WindowMeanDynamic { slot }
                 | CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic { slot, .. } => {
@@ -3130,9 +3132,9 @@ struct Vm {
     /// by a slot's own mask names the same bar.
     slot_mask: usize,
     /// The bars the history buffers have room for, a power of two
-    /// ([`run_cells`]): no slot ring, SMA or WMA observation ring or window
-    /// scratch is longer. One shorter than its reads need therefore has a cell
-    /// for every bar and has not wrapped.
+    /// ([`run_cells`]): no slot ring, SMA, WMA or pivot observation ring or
+    /// window scratch is longer. One shorter than its reads need therefore has
+    /// a cell for every bar and has not wrapped.
     run_cells: usize,
     /// Only these per-slot historical cells may be read after a bar boundary.
     /// The global ring can be much deeper because of an unrelated numeric
@@ -5410,8 +5412,8 @@ fn planned_slot_rings(
 }
 
 /// Heap payload of the buffers [`Vm::run_cells`] bounds: the slot rings, the
-/// SMA and WMA observation rings with their realtime rollback copy, and the
-/// window scratch.
+/// SMA, WMA and pivot observation rings with their realtime rollback copy, and
+/// the window scratch.
 fn run_sized_bytes(
     program: &CsilProgram,
     ta_values: &HashMap<TaInputTarget, i64>,
@@ -14704,6 +14706,53 @@ impl Vm {
         self.push(value, pc)
     }
 
+    /// A run-time-length `ta.pivothigh` / `ta.pivotlow`: record the current
+    /// cell's observation in the call site's own ring (`sma::States::pivot`),
+    /// which advances once per execution, as the fixed pivot state does. It
+    /// costs what the fixed state does, `max(1, left) + max(1, right) + 1`,
+    /// also while the window fills.
+    fn exec_window_pivot_dynamic(
+        &mut self,
+        slot: u32,
+        (left, right): (u32, u32),
+        high: bool,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let extra = u64::from(left.max(1)) + u64::from(right.max(1));
+        self.charge_instructions(budget, extra, pc)?;
+        self.profile_extra(pc, extra);
+        let history = self.user_slots.get(slot as usize).ok_or_else(|| {
+            self.fail(
+                RuntimeErrorKind::InvalidProgram,
+                format!("series slot {slot} out of range"),
+                pc,
+            )
+        })?;
+        // As `exec_window_weighted_mean_dynamic`: the slot's ring may be the
+        // two-cell minimum, so reduce the cell by that ring.
+        let source = match &history[vm_layout::ring_cell(self.bar, history.len())] {
+            Value::Float(value) => *value,
+            Value::Int(value) => *value as f64,
+            Value::Na | Value::DisplacedTable(_) => f64::NAN,
+            other => {
+                return Err(self.fail(
+                    RuntimeErrorKind::TypeMismatch,
+                    format!(
+                        "a pivot requires numeric cells, found {}",
+                        other.type_name()
+                    ),
+                    pc,
+                ));
+            }
+        };
+        let value = self
+            .sma
+            .pivot(slot, self.bar, Some(source), (left, right), high)
+            .map_or(Value::Na, Value::from_f64);
+        self.push(value, pc)
+    }
+
     /// A run-time-length `ta.wma`: store nothing but the current cell's
     /// observation in the call site's own ring (`sma::States::weighted_mean`),
     /// which advances once per execution, as the fixed `ta.wma` state does.
@@ -15229,6 +15278,44 @@ impl Vm {
                 } else {
                     self.exec_window_statistic_dynamic(*slot, *func, length, pc, budget)?;
                 }
+            }
+            CsilInstr::WindowPivotDynamic { slot, high } => {
+                let right = self.pop(pc)?;
+                let left = self.pop(pc)?;
+                let name = if *high { "ta.pivothigh" } else { "ta.pivotlow" };
+                let mut lengths = [0u32; 2];
+                for ((length, value), parameter) in lengths
+                    .iter_mut()
+                    .zip([left, right])
+                    .zip(["leftbars", "rightbars"])
+                {
+                    *length = match value {
+                        Value::Int(value)
+                            if (0..=i64::from(MAX_WINDOW_LENGTH)).contains(&value) =>
+                        {
+                            value as u32
+                        }
+                        Value::Int(value) => {
+                            return Err(self.fail(
+                                RuntimeErrorKind::InvalidTaLength,
+                                format!(
+                                    "{name} {parameter} {value} is outside 0..={MAX_WINDOW_LENGTH}"
+                                ),
+                                pc,
+                            ));
+                        }
+                        _ => {
+                            return Err(self.fail(
+                                RuntimeErrorKind::InvalidTaLength,
+                                format!(
+                                    "{name} {parameter} must be an int from 0 to {MAX_WINDOW_LENGTH}"
+                                ),
+                                pc,
+                            ));
+                        }
+                    };
+                }
+                self.exec_window_pivot_dynamic(*slot, (lengths[0], lengths[1]), *high, pc, budget)?;
             }
             CsilInstr::EmaSimpleDynamic { slot } => {
                 let length_value = self.pop(pc)?;

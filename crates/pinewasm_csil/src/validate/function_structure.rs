@@ -305,6 +305,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
         CsilInstr::WindowMeanDynamic { slot }
         | CsilInstr::WindowExtremumDynamic { slot, .. }
         | CsilInstr::WindowStatisticDynamic { slot, .. }
+        | CsilInstr::WindowPivotDynamic { slot, .. }
         | CsilInstr::EmaSimpleDynamic { slot } => {
             if *slot as usize >= program.series_slots.len() {
                 issues.push(StructureIssue::SeriesSlot { slot: *slot });
@@ -532,6 +533,7 @@ fn baseline_instruction_issues(
         CsilInstr::WindowMeanDynamic { slot }
         | CsilInstr::WindowExtremumDynamic { slot, .. }
         | CsilInstr::WindowStatisticDynamic { slot, .. }
+        | CsilInstr::WindowPivotDynamic { slot, .. }
         | CsilInstr::EmaSimpleDynamic { slot } => {
             if *slot as usize >= program.series_slots.len() {
                 issues.push(StructureIssue::SeriesSlot { slot: *slot });
@@ -1284,6 +1286,13 @@ mod tests {
                 "series slot 1 out of range",
             ),
             (
+                CsilInstr::WindowPivotDynamic {
+                    slot: 1,
+                    high: true,
+                },
+                "series slot 1 out of range",
+            ),
+            (
                 CsilInstr::JumpIfExact {
                     target: 1,
                     on: true,
@@ -1569,6 +1578,10 @@ mod tests {
                 slot: 0,
                 func: crate::TaFunc::Median,
             },
+            CsilInstr::WindowPivotDynamic {
+                slot: 0,
+                high: true,
+            },
             CsilInstr::EmaSimpleDynamic { slot: 0 },
             CsilInstr::CallPure {
                 func: PureFunc::MathSqrt,
@@ -1670,7 +1683,7 @@ mod tests {
         empty.inputs.clear();
         empty.object_types.clear();
         let cases = every_opcode();
-        assert_eq!(cases.len(), 80);
+        assert_eq!(cases.len(), 81);
         for program in [&p, &empty] {
             for len in [0, 1, 3] {
                 for instr in &cases {
@@ -1786,7 +1799,7 @@ mod tests {
         empty_tables.inputs.clear();
         empty_tables.object_types.clear();
         let opcodes = every_opcode();
-        assert_eq!(opcodes.len(), 80);
+        assert_eq!(opcodes.len(), 81);
         for base in [&p, &empty_tables] {
             let mut bodies: Vec<Vec<CsilInstr>> =
                 opcodes.iter().cloned().map(|i| vec![i]).collect();

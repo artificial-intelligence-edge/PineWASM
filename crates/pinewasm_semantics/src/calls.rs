@@ -874,7 +874,7 @@ impl<'r> Analyzer<'r> {
         let saved_inside_request = std::mem::replace(&mut self.inside_request, false);
         let saved_in_request_expression = std::mem::replace(&mut self.in_request_expression, false);
         let saved_earlier_changes = std::mem::take(&mut self.earlier_changes);
-        let (newer, variables) = (self.newer_requests.len(), self.symbols.len() as u32);
+        let (newer, variables) = (self.newer_calls.len(), self.symbols.len() as u32);
         let saved_assignment_controls = std::mem::take(&mut self.assignment_controls);
         let saved_in_var_initializer = std::mem::replace(&mut self.in_var_initializer, false);
         let saved_defer_tuple_na = std::mem::replace(&mut self.defer_tuple_na, false);
@@ -900,7 +900,7 @@ impl<'r> Analyzer<'r> {
         self.inside_request = saved_inside_request;
         self.in_request_expression = saved_in_request_expression;
         self.earlier_changes = saved_earlier_changes;
-        self.newer_requests.truncate(newer);
+        self.newer_calls.truncate(newer);
         self.library_variables
             .push(variables..self.symbols.len() as u32);
         self.assignment_controls = saved_assignment_controls;

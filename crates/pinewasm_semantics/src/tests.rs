@@ -2457,6 +2457,551 @@ fn ta_pivot_source_defaults_and_arity() {
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 }
 
+/// A pivot length with no value before the run lowers both lengths to the
+/// run-time node, and a stateful length is analyzed once.
+#[test]
+fn pivot_lengths_with_no_value_before_the_run_take_the_runtime_node() {
+    let (dump, diagnostics) = check(
+        "indicator(\"P\")\nn = bar_index % 2 + 1\nplot(ta.pivothigh(close, n, 2))\nplot(ta.pivotlow(3, n))\n\
+         plot(ta.pivothigh(close, ta.barssince(close > open) % 3, 1))\n",
+    );
+    assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+    assert_eq!(
+        dump.matches("TaPivotDynamic ta.pivothigh").count(),
+        2,
+        "{dump}"
+    );
+    assert_eq!(
+        dump.matches("TaPivotDynamic ta.pivotlow").count(),
+        1,
+        "{dump}"
+    );
+    // The two-argument form reads `low` by default.
+    assert!(dump.contains("ReadBuiltin low"), "{dump}");
+    // One `ta.barssince` state.
+    assert_eq!(dump.matches("ta.barssince params").count(), 1, "{dump}");
+    assert!(!dump.contains("ta state 1"), "{dump}");
+    // A formula over an input written in place has no formula to follow, so
+    // it is read on every execution.
+    let (dump, diagnostics) =
+        check("indicator(\"P\")\nplot(ta.pivothigh(close, input.int(3) + 1, 1))\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(dump.contains("TaPivotDynamic"), "{dump}");
+    // A call that some bars skip warns, as the fixed form does.
+    let (_, diagnostics) = check(
+        "indicator(\"P\")\nfloat p = na\nif bar_index % 2 == 0\n    p := ta.pivothigh(close, bar_index % 3, 1)\nplot(p)\n",
+    );
+    assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("W0004"))
+            .count(),
+        1,
+        "{diagnostics:?}"
+    );
+    // A `var` that a later `:=` changes has no value before the run.
+    let (dump, diagnostics) = check(
+        "indicator(\"P\")\nvar m = 2\nif bar_index % 5 == 4\n    m += 1\nplot(ta.pivothigh(close, m, 1))\n",
+    );
+    assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+    assert!(dump.contains("TaPivotDynamic"), "{dump}");
+}
+
+/// A standalone module has no run-time pivot, so a width with a compile-time
+/// value keeps the pivot state wherever the call is. The call checks a formula
+/// that the defaults, or a selection behind a guard, put out of range.
+#[test]
+fn a_pivot_length_that_inputs_decide_keeps_the_pivot_state() {
+    for (body, warned) in [
+        ("plot(ta.pivothigh(close, 2, 3))", 0),
+        ("m = input.int(2)\nplot(ta.pivothigh(close, m, 3))", 0),
+        ("m = input.int(-2)\nplot(ta.pivothigh(close, m, 3))", 0),
+        (
+            "m = input.int(2, minval=1)\nplot(ta.pivothigh(close, math.max(m, 3), m + 1))",
+            0,
+        ),
+        ("m = input.int(-2)\nplot(ta.pivothigh(close, nz(m), -m))", 0),
+        (
+            "m = input.int(2)\nplot(bar_index > 2 ? ta.pivotlow(close, nz(m), 1) : na)",
+            0,
+        ),
+        (
+            "m = input.int(-1)\nplot(m > 0 ? ta.pivotlow(close, 1, nz(m)) : na)",
+            0,
+        ),
+        (
+            "m = input.int(2)\nx = 0\nwhile x < 2 and nz(ta.pivothigh(close, nz(m), 1)) > 0\n    x += 1\nplot(x)",
+            0,
+        ),
+        ("f(l) => ta.pivothigh(high, l, 2)\nplot(f(3))", 0),
+        ("plot(ta.pivothigh(close, input.int(3), (input(2))))", 0),
+        (
+            "plot(ta.pivotlow(close, 1, input.int(defval = 2, title = \"R\")))",
+            0,
+        ),
+        ("plot(ta.pivotlow(close, math.max(2, 1), nz(3)))", 0),
+        // With no formula, the width keeps the defaults' value and says so.
+        ("m = input.int(2)\nplot(ta.pivothigh(close, nz(m + 1), 1))", 1),
+        (
+            "m = input.int(2)\nf(series int l) => ta.pivothigh(high, nz(l), 2)\nplot(f(m))",
+            1,
+        ),
+    ] {
+        let (dump, diagnostics) = check(&format!("indicator(\"P\")\n{body}\n"));
+        assert!(!has_errors(&diagnostics), "{body}: {diagnostics:?}");
+        assert!(!dump.contains("TaPivotDynamic"), "{body}:\n{dump}");
+        let warnings = diagnostics
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("W0010"));
+        assert_eq!(warnings.count(), warned, "{body}: {diagnostics:?}");
+    }
+}
+
+/// Beside a run-time length, an input length is read on every execution and
+/// gives no `W0010`; a constant one keeps its range check.
+#[test]
+fn a_runtime_pivot_length_beside_a_fixed_one() {
+    let (dump, diagnostics) =
+        check("indicator(\"P\")\nm = input.int(2)\nplot(ta.pivothigh(close, m, bar_index % 2))\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(dump.contains("TaPivotDynamic"), "{dump}");
+    for (body, message) in [
+        (
+            "plot(ta.pivothigh(close, -1, bar_index % 2))",
+            "invalid `ta.pivothigh` argument `leftbars`: must be at least 0, found -1",
+        ),
+        (
+            "plot(ta.pivotlow(close, bar_index % 2, 100001))",
+            "invalid `ta.pivotlow` argument `rightbars`: must be at most 100000, found 100001",
+        ),
+        (
+            "plot(ta.pivothigh(close, nz(-1), 2))",
+            "invalid `ta.pivothigh` argument `leftbars`: must be at least 0, found -1",
+        ),
+        (
+            "plot(ta.pivotlow(close, bar_index % 2, math.max(100001, 2)))",
+            "invalid `ta.pivotlow` argument `rightbars`: must be at most 100000, found 100001",
+        ),
+        (
+            "plot(ta.pivotlow(close, bar_index % 2, 100001.5))",
+            "invalid `ta.pivotlow` argument `rightbars`: must be at most 100000, found 100001",
+        ),
+        (
+            "plot(ta.pivothigh(close, 1.0 / 0, bar_index % 2))",
+            "invalid `ta.pivothigh` argument `leftbars`: must be an int, found na",
+        ),
+    ] {
+        let (_, diagnostics) = check(&format!("indicator(\"P\")\n{body}\n"));
+        assert_eq!(error_codes(&diagnostics), vec!["E0219"], "{body}");
+        assert!(
+            diagnostics[0].message.starts_with(message),
+            "{body}: {diagnostics:?}"
+        );
+    }
+    let (_, diagnostics) = check(
+        "indicator(\"P\")\nfloat s = 0.0\nfor i = 0 to 2\n    s += nz(ta.pivothigh(close, bar_index % 2 + i, 1))\nplot(s)\n",
+    );
+    assert!(
+        error_codes(&diagnostics).contains(&"E0222"),
+        "{diagnostics:?}"
+    );
+    // A width that alone would keep its input default (`W0010`) is read on
+    // every execution beside a run-time width, so it follows the input.
+    let (dump, diagnostics) = check(
+        "//@version=6\nindicator(\"P\")\nn = input.int(3, \"N\")\nf(l, r) => ta.pivothigh(high, l, r)\nplot(f(n + 9007199254740992 - 9007199254740991, bar_index % 2))\n",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(dump.contains("TaPivotDynamic"), "{dump}");
+    // A variable written after the call is read on every execution beside a
+    // run-time width, so it needs no proof that it stays fixed.
+    for declaration in ["var m = 2", "m = 2"] {
+        let (dump, diagnostics) = check(&format!(
+            "indicator(\"P\")\n{declaration}\nplot(ta.pivothigh(close, m, bar_index % 2))\nif bar_index % 5 == 4\n    m := 3\n"
+        ));
+        assert!(diagnostics.is_empty(), "{declaration}: {diagnostics:?}");
+        assert!(dump.contains("TaPivotDynamic"), "{dump}");
+    }
+    // So is a function's `var` written after the call, also alone.
+    for right in ["bar_index % 2", "1"] {
+        let (dump, diagnostics) = check(&format!(
+            "indicator(\"P\")\nf(simple int l) =>\n    var m = 10\n    x = ta.pivothigh(close, m, {right})\n    if bar_index % 20 == 19\n        m := m + 1\n    x\nplot(f(3))\n"
+        ));
+        assert!(diagnostics.is_empty(), "{right}: {diagnostics:?}");
+        assert!(dump.contains("TaPivotDynamic"), "{right}: {dump}");
+    }
+}
+
+/// Any number can be a pivot width, so another type is asked for an int, not
+/// for a literal.
+#[test]
+fn a_pivot_width_of_another_type_asks_for_an_int() {
+    for (width, found) in [
+        ("close > open", "bool"),
+        ("\"2\"", "string"),
+        ("color.red", "color"),
+        ("array.from(1)", "array<int>"),
+    ] {
+        for (call, name) in [
+            ("ta.pivothigh(close, WIDTH, 1)", "leftbars"),
+            ("ta.pivotlow(close, bar_index % 2, WIDTH)", "rightbars"),
+        ] {
+            let body = call.replace("WIDTH", width);
+            let (_, diagnostics) = check(&format!("indicator(\"P\")\nplot({body})\n"));
+            assert_eq!(error_codes(&diagnostics), vec!["E0219"], "{body}");
+            let refusal = diagnostic_with_code(&diagnostics, "E0219");
+            assert!(
+                refusal
+                    .message
+                    .ends_with(&format!("argument `{name}`: must be an int, found {found}")),
+                "{body}: {refusal:?}"
+            );
+            assert_eq!(refusal.labels[0].message, "expected an int", "{body}");
+        }
+    }
+    for width in ["1 / 0", "1.0 / 0", "1e300", "int(1e300)"] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"P\")\nplot(ta.pivothigh(close, {width}, 1))\n"
+        ));
+        assert!(
+            diagnostic_with_code(&diagnostics, "E0219")
+                .message
+                .ends_with("must be an int, found na"),
+            "{width}: {diagnostics:?}"
+        );
+    }
+    // The literal `na` alone has no type. Behind a name, a parameter or a cast,
+    // it is read where the call runs, because a condition may skip the call.
+    for (body, refused) in [
+        ("plot(ta.pivothigh(close, na, 1))", true),
+        ("plot(ta.pivothigh(close, int(na), 1))", false),
+        ("int n = na\nplot(ta.pivothigh(close, 1, n))", false),
+        (
+            "f(int len = na) => na(len) ? 0.0 : ta.pivotlow(close, len, 1)\nplot(f())",
+            false,
+        ),
+    ] {
+        let (dump, diagnostics) = check(&format!("indicator(\"P\")\n{body}\n"));
+        let codes: &[&str] = if refused { &["E0220"] } else { &[] };
+        assert_eq!(error_codes(&diagnostics), codes, "{body}");
+        assert_eq!(dump.contains("TaPivotDynamic"), !refused, "{body}:\n{dump}");
+    }
+    // A function that only takes a fixed length keeps its text.
+    let (_, diagnostics) = check("indicator(\"P\")\nplot(ta.rsi(close, 2.5))\n");
+    let refusal = diagnostic_with_code(&diagnostics, "E0219");
+    assert!(
+        refusal.message.contains("must be an int literal"),
+        "{refusal:?}"
+    );
+}
+
+/// A float width drops its fraction, like `int(...)` of it. It takes the fixed
+/// form where the compiler folds it.
+#[test]
+fn a_float_pivot_width_drops_its_fraction() {
+    for (declaration, width, whole, warned) in [
+        ("", "2.7", 2, 0),
+        ("", "-(-2.7)", 2, 0),
+        ("", "-0.5", 0, 0),
+        ("", "100000.9", 100_000, 0),
+        ("len = 2.7", "len", 2, 0),
+        ("var len = 2.7", "len", 2, 0),
+        ("const float len = -2.7", "-len", 2, 0),
+        ("float len = 5", "len / 2", 2, 0),
+        ("float len = 2", "len + 0.9", 2, 0),
+        ("float len = 2", "nz(len)", 2, 0),
+        // The sum is the one in floats: the int 2^53 + 1 is no float.
+        (
+            "float len = 9007199254740993",
+            "len - 9007199254740990",
+            2,
+            0,
+        ),
+        // A float name of an int input follows it. A float input keeps its
+        // default, as `int(...)` of it does.
+        ("float len = m", "len", 2, 0),
+        ("float len = m", "len + 1", 3, 0),
+        ("len = input.float(3.7)", "len", 3, 1),
+    ] {
+        let body =
+            format!("{PIVOT_WIDTH_HELPERS}{declaration}\nplot(ta.pivotlow(close, 1, {width}))\n");
+        let (dump, diagnostics) = check(&body);
+        assert!(!has_errors(&diagnostics), "{body}: {diagnostics:?}");
+        assert!(
+            dump.contains(&format!("ta.pivotlow params=[1, {whole}]")),
+            "{body}:\n{dump}"
+        );
+        let warnings = diagnostics
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("W0010"));
+        assert_eq!(warnings.count(), warned, "{body}: {diagnostics:?}");
+    }
+    for (declaration, width) in [
+        ("", "bar_index * 0.5"),
+        ("", "close > open ? 2.5 : 1"),
+        ("", "input.float(2.7)"),
+        ("", "ta.sma(close, 3)"),
+        ("float len = 9007199254740993", "nz(len - 9007199254740990)"),
+    ] {
+        let (dump, diagnostics) = check(&format!(
+            "indicator(\"P\")\n{declaration}\nplot(ta.pivothigh(close, {width}, 1))\n"
+        ));
+        assert!(diagnostics.is_empty(), "{width}: {diagnostics:?}");
+        assert!(dump.contains("TaPivotDynamic"), "{width}:\n{dump}");
+        assert!(dump.contains("CallPure int"), "{width}:\n{dump}");
+    }
+    for (width, message) in [
+        ("-2.7", "must be at least 0, found -2"),
+        ("100001.5", "must be at most 100000, found 100001"),
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"P\")\nplot(ta.pivothigh(close, {width}, 1))\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), ["E0219"], "{width}");
+        assert!(diagnostics[0].message.ends_with(message), "{diagnostics:?}");
+    }
+}
+
+/// The start of a script and two helpers whose `series` parameter hides that
+/// a width comes from a variable.
+const PIVOT_WIDTH_HELPERS: &str = "indicator(\"P\")\nm = input.int(2)\ng(series int q) => ta.pivothigh(close, q, 1)\nh(series int q) => g(q)\n";
+
+/// Scripts in which a `:=` changes the variable that a pivot width comes from.
+const CHANGING_PIVOT_WIDTHS: &[&str] = &[
+    // Each start of the variable and each way to read it.
+    "f() =>\n    var v = 2\n    x = ta.pivothigh(close, v, 1)\n    if bar_index % 9 == 8\n        v := v + 1\n    x\nplot(f())\n",
+    "f(l) =>\n    var v = l\n    x = ta.pivothigh(close, 1, v)\n    if bar_index % 9 == 8\n        v := v + 1\n    x\nplot(f(m))\n",
+    "f(series int l) =>\n    var v = l\n    x = ta.pivotlow(close, nz(v), 1)\n    if bar_index % 9 == 8\n        v := v + 1\n    x\nplot(f(m))\n",
+    "f() =>\n    var series int v = 2\n    w = v\n    x = ta.pivothigh(close, w, 1)\n    if bar_index % 9 == 8\n        v += 1\n    x\nplot(f())\n",
+    "f() =>\n    varip v = 2\n    x = h(v)\n    v := v + 1\n    x\nplot(f())\n",
+    // Only an input gives a `varip` a value that is known where it is read.
+    "f() =>\n    varip v = m\n    x = ta.pivothigh(close, v + 1, 1)\n    if bar_index % 7 == 6\n        v := v % 3 + 1\n    x\nplot(f())\n",
+    "f() =>\n    var v = 2\n    x = h(v)\n    for i = 0 to 0\n        v := v + 1\n    x\nplot(f())\n",
+    "method p(int q) => ta.pivothigh(close, q, 1)\nf() =>\n    var v = 2\n    x = v.p()\n    v := v + 1\n    x\nplot(f())\n",
+    "f() =>\n    var v = 2\n    w = nz(v) + 1\n    x = g(math.min(w, 9))\n    v := v + 1\n    x\nplot(f())\n",
+    // A float variable.
+    "f(series float l) =>\n    var v = l\n    x = ta.pivothigh(close, int(v), 1)\n    v := v + 1\n    x\nplot(f(2.0))\n",
+    "f() =>\n    var float v = 2\n    x = g(math.round(v))\n    v := v + 1\n    x\nplot(f())\n",
+    "f() =>\n    var float v = 2\n    x = ta.pivothigh(close, v, 1)\n    v := v + 0.5\n    x\nplot(f())\n",
+    "k(series float q) => ta.pivothigh(close, q, 1)\nf() =>\n    var float v = 2\n    x = k(v)\n    v := v + 0.5\n    x\nplot(f())\n",
+    // The first value of a guard proves nothing about a later bar.
+    "f() =>\n    var series bool go = false\n    var v = 2\n    x = ta.pivothigh(close, v, 1)\n    if go\n        v := v + 1\n    if bar_index > 5\n        go := true\n    x\nplot(f())\n",
+    "f(bool allow) =>\n    var grown = false\n    var v = 2\n    x = g(v)\n    if allow\n        grown := true\n    if grown\n        v := 5\n    x\nplot(f(true))\n",
+    "f(bool allow) =>\n    var grown = false\n    var v = 2\n    if allow\n        grown := true\n    x = g(v)\n    if grown\n        v := 5\n    x\nplot(f(input.bool(false)))\n",
+    // An illegal first value is no longer the width once the variable changes.
+    "f() =>\n    var v = -1\n    x = v < 0 ? na : ta.pivothigh(close, v, 1)\n    v := 3\n    x\nplot(f())\n",
+    "f() =>\n    var v = -1\n    x = v < 0 ? na : ta.pivothigh(close, v, 1)\n    v := na(x) ? 3 : 4\n    x\nplot(f())\n",
+    // The width comes from a name that chooses it, not only from the values it
+    // chooses between.
+    "f() =>\n    var on = true\n    w = on ? m : 5\n    x = g(w)\n    once\n        on := false\n    x\nplot(f())\n",
+    "var mode = \"a\"\nw = switch mode\n    \"a\" => m\n    => 5\nplot(ta.pivothigh(close, w, 1))\nfirst = false\nvar float base = if true\n    first := true\n    close\nif not first\n    mode := \"b\"\n",
+    // Each check of a `while` condition reads the variable again, also one without
+    // `var`.
+    "w = 2\nx = 0\nwhile x < nz(ta.pivothigh(close, w, 1)) + 3\n    w := 3\n    x += 1\nplot(x)\n",
+];
+
+/// Scripts in which nothing can change the variable that a pivot width comes
+/// from, and how many `W0010` each reports.
+const SETTLED_PIVOT_WIDTHS: &[(&str, usize)] = &[
+    ("f(l) =>\n    var v = l\n    ta.pivothigh(close, v, 1)\nplot(f(m))\n", 0),
+    ("f() =>\n    var v = 2\n    g(v)\nplot(f())\n", 0),
+    ("f(series int l) =>\n    var v = l\n    ta.pivothigh(close, v, 1)\nplot(f(m))\n", 1),
+    ("f() =>\n    var v = 2\n    x = g(v)\n    if false\n        v := v + 1\n    x\nplot(f())\n", 0),
+    ("f(bool go) =>\n    var v = 2\n    x = ta.pivothigh(close, v, 1)\n    if go\n        v := v + 1\n    x\nplot(f(false))\n", 0),
+    ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if go and close > open\n        v := v + 1\n    x\nplot(f(false))\n", 0),
+    ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if close > open and go\n        v := v + 1\n    x\nplot(f(false))\n", 0),
+    ("f(bool stay) =>\n    var v = 2\n    x = h(v)\n    if not (stay or close > open)\n        v := v + 1\n    x\nplot(f(true))\n", 0),
+    ("f(bool stay) =>\n    var v = 2\n    x = h(v)\n    if stay\n        x := x + 1\n    else\n        v := v + 1\n    x\nplot(f(true))\n", 0),
+    ("up(x) =>\n    y = x[1]\n    x > y\nf(bool go) =>\n    var v = 2\n    x = h(v)\n    if go and up(close)\n        v := v + 1\n    x\nplot(f(false))\n", 0),
+    ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if go ? close > open : false\n        v := v + 1\n    x\nplot(f(false))\n", 0),
+    ("f(int step) =>\n    var v = 2\n    x = h(v)\n    if step > 0\n        v := v + step\n    x\nplot(f(0))\n", 0),
+    ("f(float step) =>\n    var v = 2.5\n    x = h(int(v))\n    if step != 0\n        v := v + step\n    x\nplot(f(0))\n", 0),
+    ("f(string mode) =>\n    var v = 2\n    x = h(v)\n    switch mode\n        \"grow\" => v := v + 1\n        \"shrink\" => v := v - 1\n    x\nplot(f(\"hold\"))\n", 0),
+    ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if go\n        v := v + 1\n    x\nouter(bool go = false) => f(go)\nplot(outer())\n", 0),
+    ("f(series int l, bool go) =>\n    var v = l\n    x = ta.pivothigh(close, v, 1)\n    if go\n        v := v + 1\n    x\nplot(f(m, false))\n", 1),
+    ("f() =>\n    var series bool go = false\n    var v = 2\n    x = g(v)\n    if go\n        v := v + 1\n    x\nplot(f())\n", 0),
+    ("f() =>\n    var v = 2\n    x = g(v)\n    k = 0\n    while k > 0\n        v := v + 1\n    x\nplot(f())\n", 0),
+    // The block around the guard, or around the whole call, never runs.
+    ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if go\n        if close > open\n            v := v + 1\n    x\nplot(f(false))\n", 0),
+    ("f(bool grows) =>\n    float x = 0\n    if grows\n        var v = 2\n        x := h(v)\n        v := v + 1\n    else\n        x := h(5)\n    x\nplot(f(false))\n", 0),
+    // The guard's own write is dead, so the guard keeps its first value.
+    (
+        "f(bool allow) =>\n    var grown = false\n    var v = 2\n    x = ta.pivothigh(close, v, 1)\n    if allow\n        grown := true\n    if grown\n        v := 5\n    x\nplot(f(false))\n",
+        0,
+    ),
+    (
+        "f(bool allow) =>\n    var series int a = 0\n    var v = 2\n    x = g(v)\n    if a == 1\n        v := 5\n    if allow\n        a := 1\n    x\nplot(f(false))\n",
+        0,
+    ),
+    // Every write of the guard gives it the value that it starts with.
+    (
+        "f(bool allow) =>\n    var grown = false\n    var v = 2\n    if allow\n        grown := false\n    x = ta.pivothigh(close, v, 1)\n    if grown\n        v := 5\n    x\nplot(f(input.bool(true)))\n",
+        0,
+    ),
+    // Another variable that changes is no part of the width.
+    ("f() =>\n    var v = 2\n    var k = 0\n    x = g(v)\n    k := k + 1\n    x + k\nplot(f())\n", 0),
+    // `w` holds 2 at the call, whatever it gets later.
+    ("f() =>\n    var v = 3\n    w = 2\n    x = g(w)\n    w := v\n    v := v + 1\n    x + w\nplot(f())\n", 0),
+    // A constant condition chooses the input.
+    ("w = switch \"a\"\n    \"a\" => m\n    => 5\nplot(ta.pivothigh(close, w, 1))\n", 0),
+    // A variable without `var` is declared again before the next call: on the
+    // next bar, and for each check of a `while` condition.
+    ("w = 2\nx = g(w)\nfor i = 0 to 2\n    w := w + i\nplot(x + w)\n", 0),
+    ("f(bool go) =>\n    w = 2\n    x = ta.pivothigh(close, w, 1)\n    if go\n        w := 5\n    nz(x) + w > 5\ni = 0\nwhile f(i > 0) and i < 3\n    i += 1\nplot(i)\n", 0),
+    ("f(int n) =>\n    w = 2\n    x = g(w)\n    for k = 0 to 1\n        w += n\n    e = ta.ema(nz(x), 3)\n    nz(e) + w > 102\ni = 0\nwhile f(i) and i < 3\n    i += 1\nplot(i)\n", 0),
+];
+
+/// Scripts in which no `:=` changes the width either, but that is not proved:
+/// it takes the order of the statements, a calculation, an input or an earlier
+/// bar to see it. They read the width at run time.
+const UNPROVED_PIVOT_WIDTHS: &[&str] = &[
+    // Every write of the guard comes before its read.
+    "f(bool allow) =>\n    var grown = true\n    var v = 2\n    if allow\n        grown := false\n    x = ta.pivothigh(close, v, 1)\n    if grown\n        v := 5\n    x\nplot(f(true))\n",
+    "f() =>\n    go = true\n    go := false\n    var v = 2\n    x = g(v)\n    if go\n        v := 5\n    x\nplot(f())\n",
+    "f(int step) =>\n    var v = 2\n    x = g(v)\n    if step + 1 > 5\n        v := 5\n    x\nplot(f(0))\n",
+    "f(int step) =>\n    var v = 2\n    x = g(v)\n    if math.abs(step) > 0\n        v := 5\n    x\nplot(f(0))\n",
+    "f(bool go) =>\n    var v = 2\n    x = g(v)\n    if go\n        v := 5\n    x\nplot(f(input.bool(false)))\n",
+    "f() =>\n    age = 0\n    var v = 2\n    x = g(v)\n    if age[1] > 0\n        v := 5\n    x\nplot(f())\n",
+    // The write gives the value that the variable has.
+    "f() =>\n    var v = 2\n    x = g(v)\n    v := 2\n    x\nplot(f())\n",
+];
+
+/// A width that comes from a variable which a `:=` can change on some bar is
+/// evaluated on every execution, with no error and no warning. So is one that
+/// is not proved fixed.
+#[test]
+fn a_pivot_width_follows_a_variable_that_a_write_changes() {
+    for body in CHANGING_PIVOT_WIDTHS.iter().chain(UNPROVED_PIVOT_WIDTHS) {
+        let (dump, diagnostics) = check(&format!("{PIVOT_WIDTH_HELPERS}{body}"));
+        assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+        assert!(dump.contains("TaPivotDynamic"), "{body}:\n{dump}");
+        assert!(!dump.contains("CallTaState ta.pivot"), "{body}:\n{dump}");
+    }
+}
+
+/// Where no write can run, the width keeps the fixed form, which a standalone
+/// module can run.
+#[test]
+fn a_pivot_width_whose_variable_no_write_changes_keeps_the_pivot_state() {
+    for (body, warned) in SETTLED_PIVOT_WIDTHS {
+        let (dump, diagnostics) = check(&format!("{PIVOT_WIDTH_HELPERS}{body}"));
+        assert!(!has_errors(&diagnostics), "{body}: {diagnostics:?}");
+        assert!(!dump.contains("TaPivotDynamic"), "{body}:\n{dump}");
+        assert_eq!(diagnostics.len(), *warned, "{body}: {diagnostics:?}");
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.code.as_deref() == Some("W0010")),
+            "{body}: {diagnostics:?}"
+        );
+    }
+}
+
+/// Each inlined copy of a helper decides about its own width, also when the
+/// width stands two calls further in.
+#[test]
+fn each_call_of_a_helper_settles_its_own_pivot_width() {
+    let (dump, diagnostics) = check(&format!(
+        "{PIVOT_WIDTH_HELPERS}f(int start, bool go) =>\n    var v = start\n    x = h(v)\n    if go\n        v := v + 1\n    x\nplot(f(3, false))\nplot(f(4, true))\nplot(f(5, false))\nplot(h(6))\n"
+    ));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(dump.matches("TaPivotDynamic").count(), 1, "{dump}");
+    for width in [3, 5, 6] {
+        let state = format!("ta.pivothigh params=[{width}, 1]\n");
+        assert!(dump.contains(&state), "{state}:\n{dump}");
+    }
+}
+
+/// A guard that waits for one further down takes a round of the proof. The
+/// rounds are bounded, and a proof that stops early leaves the run-time form.
+#[test]
+fn a_long_chain_of_guards_leaves_a_pivot_width_unproved() {
+    let dump = |guards: usize| {
+        let declared: String = (0..=guards)
+            .map(|guard| format!("var bool g{guard} = false\n"))
+            .collect();
+        let chain: String = (0..guards)
+            .map(|guard| format!("g{guard} := g{}\n", guard + 1))
+            .collect();
+        let (dump, diagnostics) = check(&format!(
+            "indicator(\"P\")\n{declared}f() =>\n    var v = 2\n    x = ta.pivothigh(close, v, 1)\n    if g0\n        v := 3\n    x\nplot(f())\n{chain}"
+        ));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        dump
+    };
+    assert!(!dump(40).contains("TaPivotDynamic"));
+    assert!(dump(400).contains("TaPivotDynamic"));
+}
+
+/// Only a script with a width that is not settled is analyzed again, and the
+/// second analysis folds none that is not.
+#[test]
+fn a_second_analysis_settles_every_pivot_width() {
+    let settled = |body: &str, kept| {
+        let parsed = parse(&format!("{PIVOT_WIDTH_HELPERS}{body}"));
+        let registry = crate::BuiltinRegistry::standard_ref();
+        let mut analyzer = crate::Analyzer::new(registry, crate::ImportedLibraries::default());
+        analyzer.kept_widths = kept;
+        let finished = analyzer.analyze_script(&parsed.program);
+        analyzer.settled_widths(&finished)
+    };
+    let mut again = 0;
+    for body in CHANGING_PIVOT_WIDTHS.iter().chain(UNPROVED_PIVOT_WIDTHS) {
+        // A width with no compile-time value is evaluated on every execution
+        // from the start.
+        if let Some(kept) = settled(body, None) {
+            assert!(settled(body, Some(kept)).is_none(), "{body}");
+            again += 1;
+        }
+    }
+    assert!(again >= 15, "{again} scripts were analyzed again");
+    for (body, _) in SETTLED_PIVOT_WIDTHS {
+        assert!(settled(body, None).is_none(), "{body}");
+    }
+    // The diagnostics are those of the last analysis, each one once. Another
+    // function still needs a length that is proved fixed.
+    let (_, diagnostics) = check(&format!(
+        "{PIVOT_WIDTH_HELPERS}f() =>\n    var v = 2\n    x = ta.pivothigh(close, v, 1) + ta.rsi(close, v)\n    v := v + 1\n    x + unknown\nplot(f())\n"
+    ));
+    assert_eq!(error_codes(&diagnostics), ["E0201", "E0252"]);
+    assert!(
+        diagnostic_with_code(&diagnostics, "E0252")
+            .message
+            .contains("`ta.rsi` argument `length`"),
+        "{diagnostics:?}"
+    );
+}
+
+/// A width that no `:=` changes is checked once: a constant is refused where
+/// it is out of range.
+#[test]
+fn an_illegal_pivot_width_from_a_variable_is_refused() {
+    for (body, message) in [
+        (
+            "f() =>\n    var v = -1\n    ta.pivothigh(close, v, 1)\nplot(f())\n",
+            "must be at least 0, found -1",
+        ),
+        (
+            "f(bool go) =>\n    var v = 100001\n    x = ta.pivothigh(close, v, 1)\n    if go\n        v := 3\n    x\nplot(f(false))\n",
+            "must be at most 100000, found 100001",
+        ),
+        // Another width of the script changes, which takes a second analysis.
+        (
+            "f() =>\n    var v = -1\n    var w = 2\n    x = ta.pivothigh(close, v, 1) + g(w)\n    w := w + 1\n    x\nplot(f())\n",
+            "must be at least 0, found -1",
+        ),
+    ] {
+        let (_, diagnostics) = check(&format!("{PIVOT_WIDTH_HELPERS}{body}"));
+        assert_eq!(error_codes(&diagnostics), ["E0219"], "{body}");
+        assert!(
+            diagnostic_with_code(&diagnostics, "E0219")
+                .message
+                .ends_with(message),
+            "{body}: {diagnostics:?}"
+        );
+    }
+}
+
 #[test]
 fn ta_extended_batch_const_argument_violations_are_e0219() {
     // Percentages are number literals within 0..=100.

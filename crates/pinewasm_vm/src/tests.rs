@@ -5533,6 +5533,31 @@ fn ta_rci_saturates_on_monotone_windows_and_averages_tied_ranks() {
     assert_eq!(plots[0], vec![None, None, None]);
 }
 
+/// Pivot lengths that have no value before the run are worked out on every
+/// bar, and a length that changes from bar to bar decides that bar.
+#[test]
+fn pivots_with_lengths_worked_out_on_every_bar() {
+    let close = [1.0, 5.0, 2.0, 3.0, 1.0, 0.0, 4.0];
+    let plots = run_close(
+        "indicator(\"PIV\")\nn = bar_index < 0 ? 2 : 1\nplot(ta.pivothigh(close, n, n))\nplot(ta.pivotlow(close, n, n))\n\
+         plot(ta.pivothigh(close, 1, bar_index < 4 ? 1 : 2))\nz = bar_index < 0 ? 1 : 0\nplot(ta.pivothigh(close, z, z))\n",
+        &close,
+    );
+    assert_eq!(
+        plots[0],
+        vec![None, None, Some(5.0), None, Some(3.0), None, None]
+    );
+    assert_eq!(
+        plots[1],
+        vec![None, None, None, Some(2.0), None, None, Some(0.0)]
+    );
+    assert_eq!(
+        plots[2],
+        vec![None, None, Some(5.0), None, None, Some(3.0), None]
+    );
+    assert_eq!(plots[3], close.iter().map(|x| Some(*x)).collect::<Vec<_>>());
+}
+
 #[test]
 fn ta_pivothigh_pivotlow_report_on_the_confirmation_bar() {
     let plots = run_close(
@@ -9256,6 +9281,8 @@ mod collection_sizes;
 mod day_session_buckets;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
+#[path = "tests/pivots_runtime.rs"]
+mod pivots_runtime;
 #[path = "tests/request_runs.rs"]
 mod request_runs;
 #[path = "tests/request_selectors.rs"]

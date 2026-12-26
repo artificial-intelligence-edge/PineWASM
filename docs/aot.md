@@ -1114,8 +1114,10 @@ joins none), and `runtime.error`, a request whose
 `math.random` and unknown opcodes are always live. A `ta.sma` or `ta.change` call
 of the chart whose length follows inputs stays in place, with the check of that length,
 unless the call reads the length on each bar. What else only erased code read goes with
-it: a request, also one that the module cannot serve, the table row of a length, and the
-runtime ABI that they needed. The sliced program is re-validated, and if an indicator's
+it: a request, also one that the module cannot serve, a pivot whose widths are read on
+each execution, which the tier cannot run, the table row of a length, and the runtime ABI
+that they needed. The slice of a strategy keeps every plot (see below), so there a plotted
+pivot of that kind refuses the module. The sliced program is re-validated, and if an indicator's
 slice does not compile the whole program is compiled as before. A strategy's slice is its
 last attempt (see below), so its refusal is the one reported.
 

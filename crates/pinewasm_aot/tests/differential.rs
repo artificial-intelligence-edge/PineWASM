@@ -4689,6 +4689,73 @@ fn compile_time_wma_lengths_keep_native_code() {
     }
 }
 
+/// A pivot whose lengths have no value before the run uses the hosted
+/// interpreter in a module, with the interpreter's values, and keeps a
+/// standalone module refused with the opcode's name.
+#[test]
+fn runtime_pivot_lengths_use_hosted_wasm_with_matching_values() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Run-time pivots\")\nn = bar_index % 3\nplot(ta.pivothigh(close, n, 1))\nplot(ta.pivotlow(2, n))\n",
+    );
+    assert!(matches!(
+        compile_program(&program),
+        Err(AotError::UnsupportedOpcode(ref opcode)) if opcode == "WindowPivotDynamic"
+    ));
+    let artifact = compile_program_to_wasm(&program).expect("run-time pivots use the hosted VM");
+    assert_eq!(
+        artifact.layout.execution_mode,
+        ExecutionMode::InterpreterHosted
+    );
+    let data = synthetic_data(40);
+    let expected = run(&program, &data, &RunOptions::default());
+    let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
+    assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+    for plot in &expected.plots {
+        assert!(
+            plot.values.iter().any(|value| !matches!(value, Value::Na)),
+            "a plot with no pivot tests nothing"
+        );
+    }
+    assert_eq!(actual.plots, expected.plots);
+    assert!(matches!(
+        compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Indicator,
+            }
+        ),
+        Err(AotError::UnsupportedOpcode(ref opcode)) if opcode == "WindowPivotDynamic"
+    ));
+}
+
+/// Pivot lengths with a compile-time value, including a selected input and a
+/// value folded from a known binding, keep native code.
+#[test]
+fn compile_time_pivot_lengths_keep_native_code() {
+    for source in [
+        "//@version=6\nindicator(\"Input pivots\")\nplot(ta.pivothigh(close, input.int(3), 1))\n",
+        "//@version=6\nindicator(\"Folded pivots\")\nn = 2\nplot(ta.pivotlow(n * 2, n - 1))\n",
+    ] {
+        let program = compile_csil(source);
+        assert!(
+            !program
+                .main()
+                .code
+                .iter()
+                .any(|instr| matches!(instr, pinewasm_csil::CsilInstr::WindowPivotDynamic { .. })),
+            "{source}"
+        );
+        let artifact = compile_program_to_wasm(&program).expect("universal entry point");
+        assert_eq!(
+            artifact.layout.execution_mode,
+            ExecutionMode::Native,
+            "{source}"
+        );
+        differential_program(&program, &synthetic_data(30), source);
+    }
+}
+
 #[test]
 fn full_domain_integer_inputs_run_natively_and_min_stops_at_the_input_read() {
     let program = compile_csil(

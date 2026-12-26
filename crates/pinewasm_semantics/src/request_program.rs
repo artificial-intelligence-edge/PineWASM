@@ -50,6 +50,7 @@ use pinewasm_span::{codes, Diagnostic, Span};
 use crate::{
     request_names::IN_A_LOOP,
     temporal_fixedness::{expr_children_mut, visit_expr},
+    while_condition::{DOES_NOT_FOLLOW, STORE_AHEAD},
     Analyzer,
 };
 
@@ -80,15 +81,22 @@ pub(crate) struct HeldRequest {
     left_behind: Option<Vec<HirExpr>>,
 }
 
-/// What is newer about a request than what published versions take everywhere.
+/// What a call has that published versions do not take everywhere.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Newer {
-    /// Its expression.
+    /// A requested expression.
     Expression(Span),
-    /// A merge mode for a price, which is its expression.
+    /// A requested price with a merge mode.
     Merged(Span),
-    /// Its symbol or timeframe, which the run works out: the name of the argument.
+    /// The symbol or timeframe of a request, which the run works out: the name of the
+    /// argument.
     WorkedOut(&'static str, Span),
+    /// The widths of a pivot. `why` completes "a width of it ...".
+    Widths {
+        call: &'static str,
+        why: &'static str,
+        span: Span,
+    },
 }
 
 /// Why an expression cannot be requested.
@@ -182,40 +190,53 @@ impl Analyzer<'_> {
         Some(program)
     }
 
-    /// Refuse `end`, the end of a `for`, where it holds a request which published versions
-    /// do not take everywhere, one of those noted since `noted`.
+    /// Refuse `end`, the end of a `for`, where it holds a request or a pivot which published
+    /// versions do not take everywhere, one of those noted since `noted`.
     ///
     /// The loop works its end out again before every pass. But what a function in it stores
     /// and runs, and a constant that a length or a timeframe takes, is what it was before
-    /// the loop. The request itself has the same value on every pass, so it can always
-    /// stand ahead of the loop. An end whose requests published versions accept keeps
-    /// running as it did.
-    pub(crate) fn refuse_in_end_bound(&mut self, noted: usize, end: Span) {
-        let Some(&newer) = self.newer_requests.get(noted) else {
-            return;
+    /// the loop. A request has the same value on every pass, so it can always stand ahead of
+    /// the loop. An end whose calls published versions accept keeps running as it did.
+    /// Returns whether it refused `end`.
+    pub(crate) fn refuse_in_end_bound(&mut self, noted: usize, end: Span) -> bool {
+        let Some(&newer) = self.newer_calls.get(noted) else {
+            return false;
         };
         // One error is enough where this end is part of another one.
-        self.newer_requests.truncate(noted);
+        self.newer_calls.truncate(noted);
+        let request = |error: Diagnostic| {
+            error.with_label(
+                end,
+                "work the request out in a variable ahead of this loop, and use the variable here",
+            )
+        };
         let expression = |span| {
-            Diagnostic::error(
+            let error = Diagnostic::error(
                 codes::E0244,
                 "`request.security` cannot evaluate this expression in the end of a `for`",
-            )
-            .with_label(span, "requested here")
+            );
+            request(error.with_label(span, "requested here"))
         };
         let error = match newer {
             Newer::Expression(span) => expression(span),
             Newer::Merged(span) => expression(span).with_note(MERGED),
-            Newer::WorkedOut(name, span) => Diagnostic::error(
-                codes::E0242,
-                format!("`request.security` cannot work out its {name} in the end of a `for`"),
+            Newer::WorkedOut(name, span) => {
+                let error = Diagnostic::error(
+                    codes::E0242,
+                    format!("`request.security` cannot work out its {name} in the end of a `for`"),
+                );
+                request(error.with_label(span, "worked out here"))
+            }
+            Newer::Widths { call, why, span } => Diagnostic::error(
+                codes::E0222,
+                format!("`{call}` cannot read its widths in the end of a `for`"),
             )
-            .with_label(span, "worked out here"),
+            .with_label(span, format!("a width of it {why}"))
+            .with_label(end, STORE_AHEAD)
+            .with_note(DOES_NOT_FOLLOW),
         };
-        self.diagnostics.push(error.with_label(
-            end,
-            "work the request out in a variable ahead of this loop, and use the variable here",
-        ));
+        self.diagnostics.push(error);
+        true
     }
 
     /// Note the collections and objects that `value` changes, for the requested
@@ -1119,6 +1140,7 @@ fn written(statement: &HirStmt, visit: &mut dyn FnMut(SymbolId)) {
             | HirExprKind::MaterializeHistoryDynamic { slot, .. }
             | HirExprKind::TaCall { slot, .. }
             | HirExprKind::TaCallDynamic { slot, .. }
+            | HirExprKind::TaPivotDynamic { slot, .. }
             | HirExprKind::SetFields {
                 recv_slot: slot, ..
             }
@@ -1980,7 +2002,9 @@ impl Renumbered {
             HirExprKind::CallTaState { state, .. } => {
                 self.states.number(*state);
             }
-            HirExprKind::TaCall { slot, .. } | HirExprKind::TaCallDynamic { slot, .. } => {
+            HirExprKind::TaCall { slot, .. }
+            | HirExprKind::TaCallDynamic { slot, .. }
+            | HirExprKind::TaPivotDynamic { slot, .. } => {
                 self.symbols.number(slot.0);
             }
             _ => {}
@@ -2068,6 +2092,7 @@ impl Renumbered {
             | HirExprKind::MaterializeHistoryDynamic { slot, .. }
             | HirExprKind::TaCall { slot, .. }
             | HirExprKind::TaCallDynamic { slot, .. }
+            | HirExprKind::TaPivotDynamic { slot, .. }
             | HirExprKind::SetFields {
                 recv_slot: slot, ..
             } => self.slot(slot),

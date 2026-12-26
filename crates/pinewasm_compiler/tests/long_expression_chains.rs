@@ -19,9 +19,9 @@ use pinewasm_compiler::{
 const LONG: usize = 10_000;
 
 /// Rust's default stack for a spawned thread, stated so that `RUST_MIN_STACK`
-/// cannot hide a regression. An unoptimized build needs a little under three
-/// fifths of it for the deepest input the compiler accepts (a 198-term chain;
-/// a 190-level ternary needs about half).
+/// cannot hide a regression. An unoptimized build needs a little under nine
+/// tenths of it for the deepest input the compiler accepts (97 nested `ta.*`
+/// calls; a 198-term chain needs three fifths, a 190-level ternary half).
 const STACK_BYTES: usize = 2 * 1024 * 1024;
 
 const TOO_DEEP: &str = "nested too deeply";
@@ -260,6 +260,41 @@ fn the_longest_accepted_chains_compile_and_run() {
     nested.push_str(&"    ".repeat(90));
     nested.push_str("x := close\nplot(x)");
     assert_eq!(plotted("nested blocks", &nested), "[2.0,3.0]");
+}
+
+#[test]
+fn the_deepest_accepted_ta_calls_compile_and_run() {
+    // A `ta.*` call holds more stack than any other expression, and it stays
+    // there while the source and the lengths are analyzed. The parser takes 97
+    // calls inside each other.
+    let nested = |call: &str, depth| {
+        let value = (0..depth).fold("close".to_string(), |x, _| call.replace('X', &x));
+        format!("plot({value})")
+    };
+    // Each of these gives its source back.
+    for call in [
+        "ta.ema(X, 1)",
+        "ta.wma(X, 1)",
+        "ta.sma(X, 1)",
+        "ta.highest(X, 1)",
+        "ta.valuewhen(true, X, 0)",
+        "fixnan(X)",
+        "ta.pivothigh(X, 0, 0)",
+        "ta.pivotlow(X, 0, bar_index * 0)",
+    ] {
+        assert_eq!(plotted(call, &nested(call, 97)), "[2.0,3.0]");
+        assert_refused(call, &nested(call, 98));
+    }
+    // In a length, the conversion is a call of its own.
+    for (call, depth) in [
+        ("ta.pivothigh(close, X, 1)", 97),
+        ("ta.pivotlow(close, 1, int(X))", 48),
+        ("ta.wma(close, int(X))", 48),
+    ] {
+        let result = compile_script(&nested(call, depth));
+        assert!(result.success, "{call}: {:?}", result.diagnostics);
+        assert_refused(call, &nested(call, depth + 1));
+    }
 }
 
 /// `depth` collection keywords nested around `int`: `open` is the text up to

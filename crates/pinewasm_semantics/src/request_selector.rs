@@ -122,7 +122,7 @@ impl Analyzer<'_> {
         // other string, and for a `?:` with statements in an arm, that is not
         // known, so the loop may not change them.
         if !from_inputs || described.arm_statements {
-            self.newer_requests.push(Newer::WorkedOut(name, span));
+            self.newer_calls.push(Newer::WorkedOut(name, span));
             if self.loop_depth > 0 || self.repeated_operand_depth > 0 {
                 self.looped_arguments.push(LoopedArgument {
                     name,

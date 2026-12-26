@@ -21,6 +21,9 @@ pub(crate) enum TaParamInput {
     Formula(Vec<pinewasm_hir::TaFormulaOp>),
     /// A formula whose value is checked when its chart call runs.
     FormulaOnCall(Vec<pinewasm_hir::TaFormulaOp>),
+    /// Not at all: it keeps this value, which the input defaults give
+    /// (`W0010`).
+    Default(i64),
 }
 
 impl TaParamInput {
@@ -42,12 +45,17 @@ impl TaParamInput {
 }
 
 #[derive(Default)]
-struct IntArgumentMode {
-    allow_runtime: bool,
-    validate_direct_input_on_call: bool,
+pub(crate) struct IntArgumentMode {
+    pub(crate) allow_runtime: bool,
+    pub(crate) validate_direct_input_on_call: bool,
+    /// A pivot width. A float literal gives its whole part. A width with no
+    /// compile-time value may be read at run time, as with `allow_runtime`. One
+    /// that has a value takes it, and no fixed use is recorded: `pivots.rs`
+    /// decides on the finished script whether it is fixed.
+    pub(crate) pivot_width: bool,
 }
 
-/// The outcome of [`Analyzer::ta_int_argument`].
+/// The outcome of [`Analyzer::resolve_int_argument`].
 pub(crate) enum IntArgument {
     /// A compile-time value, with the selected inputs it follows, if any.
     Fixed(i64, Option<TaParamInput>),
@@ -422,7 +430,8 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Record how a TA parameter follows the selected inputs: a binding row,
-    /// plus a formula row for a calculated value.
+    /// plus a formula row for a calculated value. One that keeps the value of
+    /// the input defaults has neither, and reports that.
     pub(crate) fn push_ta_param_input(
         &mut self,
         param_input: TaParamInput,
@@ -440,6 +449,10 @@ impl<'r> Analyzer<'r> {
                     .expect("a TA formula reads at least one input"),
                 false,
             ),
+            TaParamInput::Default(value) => {
+                self.warn_fixed_at_input_default(func, param, value, span);
+                return;
+            }
         };
         self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
             input,
@@ -888,6 +901,9 @@ impl<'r> Analyzer<'r> {
             None => return self.error_expr(span),
         };
         let args = bound.as_slice();
+        if matches!(ta, TaFunc::PivotHigh | TaFunc::PivotLow) {
+            return self.analyze_pivot_call(func, ta, args, span);
+        }
         // Every timeframe, literal or not, is lowered onto `time(timeframe)`
         // (`analyze_timeframe_change`), which validates a literal one.
         if ta == TaFunc::TimeframeChange && args.len() == 1 {
@@ -1780,14 +1796,16 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    pub(crate) fn build_ta_engine_call(
+    /// Check that an engine-backed call is not in a loop and has the right
+    /// number of arguments. False after reporting that it is not; its arguments
+    /// are then analyzed here, so that their own errors surface.
+    #[inline(never)]
+    pub(crate) fn check_engine_call(
         &mut self,
         func: &BuiltinFunction,
-        ta: TaFunc,
         args: &[ast::Expr],
         span: Span,
-        allow_runtime_length: bool,
-    ) -> Option<EngineCall> {
+    ) -> bool {
         let sig = func
             .ta_engine
             .as_ref()
@@ -1800,7 +1818,7 @@ impl<'r> Analyzer<'r> {
             for arg in args {
                 let _ = self.analyze_expr(arg);
             }
-            return None;
+            return false;
         }
 
         // Argument count (E0204), same rule as the other builtins.
@@ -1824,6 +1842,25 @@ impl<'r> Analyzer<'r> {
             for arg in args {
                 let _ = self.analyze_expr(arg);
             }
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn build_ta_engine_call(
+        &mut self,
+        func: &BuiltinFunction,
+        ta: TaFunc,
+        args: &[ast::Expr],
+        span: Span,
+        allow_runtime_length: bool,
+    ) -> Option<EngineCall> {
+        let sig = func
+            .ta_engine
+            .as_ref()
+            .expect("engine ta functions declare a signature");
+
+        if !self.check_engine_call(func, args, span) {
             return None;
         }
 
@@ -1931,6 +1968,7 @@ impl<'r> Analyzer<'r> {
                                 validate_direct_input_on_call: param.name == "length"
                                     && ta.validates_chart_input_length_on_call()
                                     && !self.in_request_expression,
+                                pivot_width: false,
                             },
                         ) {
                             IntArgument::Fixed(v, param_input) => {
@@ -2146,12 +2184,13 @@ impl<'r> Analyzer<'r> {
     }
 
     /// The number a fixed `ta.*` argument computes, folded at compile time.
-    /// Callers apply it only when [`Self::ast_foldable_number`] accepts the
-    /// source, so no call with side effects reaches this fold. A variable
-    /// contributes a value only through what the analyzer already proved
-    /// about it: a folded stamp (`known_numbers`), an unchanged numeric input,
-    /// or an int stamp (`Symbol::const_int`). Each allowed function mirrors
-    /// its VM arm, with `na` folded to `None`.
+    /// Callers apply it only when [`Self::ast_foldable_number`] or
+    /// [`Self::ast_known_int`] accepts the source, so no call with side
+    /// effects reaches this fold. A variable contributes a value only through
+    /// what the analyzer already proved about it: a folded stamp
+    /// (`known_numbers`), an unchanged numeric input, or an int stamp
+    /// (`Symbol::const_int`). Each allowed function mirrors its VM arm, with
+    /// `na` folded to `None`.
     pub(crate) fn ta_known_number(&self, expr: &HirExpr) -> Option<KnownNumber> {
         match &expr.kind {
             HirExprKind::ConstInt(value)
@@ -2204,6 +2243,11 @@ impl<'r> Analyzer<'r> {
                     _ => Self::fold_const_binary(*op, values[0].clone(), values[1].clone()),
                 })
             }
+            // A known number is never `na`.
+            HirExprKind::CallPure {
+                func: PureFunc::Nz,
+                args,
+            } => self.ta_known_number(args.first()?),
             HirExprKind::CallPure { func, args } if is_known_pure_call(*func, args.len()) => {
                 let known = args
                     .iter()
@@ -2250,9 +2294,8 @@ impl<'r> Analyzer<'r> {
                 return input;
             }
         }
-        // This fold has no `nz`, so a name that holds one adds no value here
-        // either. A name that holds `math.max` or `math.min` of foldable
-        // numbers has its value in `known_numbers`.
+        // A name that holds `nz` adds no value here. One that holds `math.max`
+        // or `math.min` of foldable numbers has its value in `known_numbers`.
         if self.ints_folded_through_calls.contains(&symbol) {
             return None;
         }
@@ -2405,19 +2448,44 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Resolve an int argument of a stateful builtin. The argument is
-    /// analyzed once. A compile-time value (a literal, a known binding, a
-    /// value folded from input defaults, or a selected input) always gives
-    /// [`IntArgument::Fixed`]. A value calculated from int inputs that
-    /// [`Self::default_derived_formula`] can express follows them through a
-    /// formula. Only when `allow_runtime` holds and an
-    /// int-typed argument has no compile-time value does it give
-    /// [`IntArgument::Runtime`] instead of `E0219`.
+    /// Analyze an int argument of a stateful builtin once, and resolve it with
+    /// [`Self::resolve_int_argument`].
+    ///
+    /// This is on the stack while the argument is analyzed, so the rest is
+    /// kept out of it.
     fn ta_int_argument(
         &mut self,
         func_name: &str,
         param_name: &str,
         arg: &ast::Expr,
+        bounds: std::ops::RangeInclusive<i64>,
+        bind_input: bool,
+        mode: IntArgumentMode,
+    ) -> IntArgument {
+        let hir = match Self::unwrap_const_literal(arg) {
+            (_, ast::Expr::Int { .. } | ast::Expr::Float { .. }) => None,
+            // Analyze once before a cached integer erases its temporal source.
+            (_, other) => Some(self.analyze_expr(other)),
+        };
+        self.resolve_int_argument(func_name, param_name, arg, hir, bounds, bind_input, mode)
+    }
+
+    /// Resolve an int argument of a stateful builtin. `hir` is the analyzed
+    /// argument without its sign; a number literal needs none. A compile-time
+    /// value (a literal, a known binding, a value folded from input defaults,
+    /// or a selected input) always gives [`IntArgument::Fixed`]. A value
+    /// calculated from int inputs that [`Self::default_derived_formula`] can
+    /// express follows them through a formula. Only when `allow_runtime` or
+    /// `pivot_width` holds and an int-typed argument has no compile-time value
+    /// does it give [`IntArgument::Runtime`] instead of `E0219`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_int_argument(
+        &mut self,
+        func_name: &str,
+        param_name: &str,
+        arg: &ast::Expr,
+        hir: Option<HirExpr>,
         bounds: std::ops::RangeInclusive<i64>,
         bind_input: bool,
         mode: IntArgumentMode,
@@ -2440,6 +2508,10 @@ impl<'r> Analyzer<'r> {
         let mut deferred: Option<HirExpr> = None;
         let (value, binding) = match literal {
             ast::Expr::Int { value, .. } => (apply_sign(*value, negated), None),
+            ast::Expr::Float { value, .. } if mode.pivot_width => {
+                let whole = KnownNumber::literal(InputValue::Float(*value)).whole_part();
+                (whole.and_then(|whole| apply_sign(whole, negated)), None)
+            }
             ast::Expr::Float { .. } => {
                 self.e0219(
                     func_name,
@@ -2450,15 +2522,14 @@ impl<'r> Analyzer<'r> {
                 return IntArgument::Rejected;
             }
             other => {
-                // Analyze once before a cached integer erases its temporal source.
-                let hir = self.analyze_expr(other);
+                let hir = hir.expect("an argument that is no literal is analyzed");
                 if hir.ty.is_error() {
                     return IntArgument::Rejected;
                 }
                 // A run-time length is not a fixed use, so with a run-time
                 // route the use is recorded only for a fixed or rejected
                 // value, in the same order as without one.
-                if !allow_runtime {
+                if !allow_runtime && !mode.pivot_width {
                     self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
                 }
                 let binding = if bind_input {
@@ -2500,7 +2571,15 @@ impl<'r> Analyzer<'r> {
                 let keeps_runtime = allow_runtime
                     && self.keeps_runtime_length(arg, (min, max))
                     && !(self.ast_foldable_number(other) && self.ta_known_number(&hir).is_some());
-                let known_int = self.ast_known_int(other).filter(|_| !keeps_runtime);
+                // This folds in ints. A float pivot width is calculated in
+                // floats, which do not hold every int.
+                let known_int = self.ast_known_int(other).filter(|(value, _)| {
+                    let rounded = mode.pivot_width
+                        && self
+                            .ta_known_number(&hir)
+                            .is_some_and(|known| known.whole_part() != Some(*value));
+                    !(keeps_runtime || rounded)
+                });
                 // A calculated int length folds when nothing simpler gives
                 // its value. A kept fraction (`7 / 2`) reads the whole part.
                 let foldable = binding.is_none()
@@ -2530,7 +2609,7 @@ impl<'r> Analyzer<'r> {
                     // with no compile-time value at all may take a run-time
                     // route.
                     None if known_int.is_none() && folded.is_none() && !fixed_calculation => {
-                        if allow_runtime && hir.ty == Type::Int {
+                        if (allow_runtime || mode.pivot_width) && hir.ty == Type::Int {
                             unknown = Some(hir.clone());
                         }
                         None
@@ -2589,7 +2668,7 @@ impl<'r> Analyzer<'r> {
                         let on_call = self.call_checked(&ops, Some(v), (min, max));
                         return IntArgument::Fixed(v, Some(TaParamInput::formula(ops, on_call)));
                     }
-                    self.warn_fixed_at_input_default(func_name, param_name, v, arg.span());
+                    return IntArgument::Fixed(v, Some(TaParamInput::Default(v)));
                 }
                 return IntArgument::Fixed(
                     v,
@@ -2599,22 +2678,13 @@ impl<'r> Analyzer<'r> {
             None if matches!(literal, ast::Expr::Int { .. }) => format!("must be at least {min}"),
             None => {
                 if let Some(hir) = unknown {
-                    let length = if negated {
-                        HirExpr {
-                            kind: HirExprKind::Unary {
-                                op: UnOp::Neg,
-                                operand: Box::new(hir.clone()),
-                            },
-                            ty: Type::Int,
-                            qualifier: hir.qualifier,
-                            span: arg.span(),
-                        }
-                    } else {
-                        hir
-                    };
-                    return IntArgument::Runtime(length);
+                    return IntArgument::Runtime(Self::signed_length(hir, negated, arg.span()));
                 }
-                "must be an int literal".to_string()
+                if mode.pivot_width {
+                    "must be an int, found na".to_string()
+                } else {
+                    "must be an int literal".to_string()
+                }
             }
         };
         if let Some(hir) = &deferred {
@@ -2622,6 +2692,23 @@ impl<'r> Analyzer<'r> {
         }
         self.e0219(func_name, param_name, error, arg.span());
         IntArgument::Rejected
+    }
+
+    /// An analyzed int length with the minus that
+    /// [`Self::unwrap_const_literal`] took off, when there was one.
+    pub(crate) fn signed_length(hir: HirExpr, negated: bool, span: Span) -> HirExpr {
+        if !negated {
+            return hir;
+        }
+        HirExpr {
+            ty: Type::Int,
+            qualifier: hir.qualifier,
+            kind: HirExprKind::Unary {
+                op: UnOp::Neg,
+                operand: Box::new(hir),
+            },
+            span,
+        }
     }
 
     /// Carry literals and already-proved parameters through a call binding.

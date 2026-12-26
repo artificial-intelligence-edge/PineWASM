@@ -2227,6 +2227,7 @@ fn lane_read(instruction: &CsilInstr) -> Option<u32> {
         CsilInstr::ReadUserSlotDynamic { slot }
         | CsilInstr::WindowMean { slot, .. }
         | CsilInstr::WindowExtremumDynamic { slot, .. }
+        | CsilInstr::WindowPivotDynamic { slot, .. }
         | CsilInstr::EmaSimpleDynamic { slot } => Some(*slot),
         // A run-time average reads its own observation ring, not the lane.
         CsilInstr::WindowStatisticDynamic { slot, func } if *func != pinewasm_hir::TaFunc::Wma => {
@@ -2305,7 +2306,8 @@ fn slot_rings(program: &CsilProgram, slot_count: usize) -> Result<Vec<u32>, AotE
                     ..
                 } => continue,
                 CsilInstr::WindowExtremumDynamic { slot, .. }
-                | CsilInstr::WindowStatisticDynamic { slot, .. } => {
+                | CsilInstr::WindowStatisticDynamic { slot, .. }
+                | CsilInstr::WindowPivotDynamic { slot, .. } => {
                     (*slot as usize, pinewasm_csil::MAX_WINDOW_LENGTH - 1)
                 }
                 _ => continue,
@@ -4497,7 +4499,8 @@ mod slot_write_tests {
                     ..
                 } => continue,
                 CsilInstr::WindowExtremumDynamic { slot, .. }
-                | CsilInstr::WindowStatisticDynamic { slot, .. } => {
+                | CsilInstr::WindowStatisticDynamic { slot, .. }
+                | CsilInstr::WindowPivotDynamic { slot, .. } => {
                     (*slot as usize, pinewasm_csil::MAX_WINDOW_LENGTH - 1)
                 }
                 _ => continue,

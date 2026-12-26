@@ -7,6 +7,7 @@ use pinewasm_compiler::{
     compile, compile_with_libraries, run_program, CompileOptions, IncrementalSession, InputValue,
     MarketData, Program, RunOptions, RunResult, RuntimeError, RuntimeErrorKind, Tick, Value,
 };
+use pinewasm_csil::CsilInstr;
 
 const FIVE_MINUTES: i64 = 300_000;
 /// Monday, January 1, 2024, 00:00 UTC.
@@ -88,6 +89,46 @@ fn number(value: &Value) -> Option<f64> {
         Value::Int(value) => Some(*value as f64),
         Value::Na => None,
         other => panic!("a plot of {other:?}"),
+    }
+}
+
+/// Pivots whose widths change from bar to bar run in a request with the values
+/// of the hourly chart, which has pivots for them to find.
+#[test]
+fn pivots_with_widths_that_change_run_in_a_request() {
+    let follows = "f() =>\n    var int len = 1\n    x = ta.pivotlow(low, len, 1)\n    if bar_index % 5 == 4\n        len := 3 - len\n    x";
+    for (code, expression) in [
+        ("", "ta.pivothigh(high, bar_index % 3, 1)"),
+        ("", "ta.pivotlow(2, bar_index % 2 + 1)"),
+        (follows, "f()"),
+    ] {
+        let direct = run(&script(code, &[expression.to_owned()]), &hours(&chart()));
+        let mut pivots = direct.plots[0].values.iter().map(number);
+        assert!(
+            pivots.any(|value| value.is_some()),
+            "{expression} finds no pivot"
+        );
+        matches_the_hourly_chart(code, expression);
+    }
+}
+
+/// A width that is fixed for the run keeps the fixed form in a request as well,
+/// although the compiler analyzes a requested expression twice.
+#[test]
+fn a_fixed_pivot_width_stays_fixed_in_a_request() {
+    let code =
+        "n = input.int(3)\nf(len) =>\n    p = ta.pivothigh(high, len, 1)\n    na(p) ? 0.0 : p";
+    for (expression, fixed) in [
+        ("f(2)", true),
+        ("f(n)", true),
+        ("f(bar_index % 2 + 1)", false),
+    ] {
+        let request = format!("request.security(syminfo.tickerid, \"60\", {expression})");
+        let program = program(&script(code, &[request]));
+        let run_time = |instr: &CsilInstr| matches!(instr, CsilInstr::WindowPivotDynamic { .. });
+        let requested = &program.request_programs[0].program.main().code;
+        assert_eq!(!requested.iter().any(run_time), fixed, "{expression}");
+        matches_the_hourly_chart(code, expression);
     }
 }
 

@@ -1487,6 +1487,38 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
                 );
                 dst
             }
+            HirExprKind::TaPivotDynamic {
+                high,
+                slot,
+                source,
+                left,
+                right,
+            } => {
+                let value = kernel::lower_expr(self, st, source);
+                kernel::emit(
+                    st,
+                    MirInstr::StoreUserSeriesCurrent {
+                        slot: *slot,
+                        value,
+                        span: expr.span,
+                    },
+                );
+                let left = kernel::lower_expr(self, st, left);
+                let right = kernel::lower_expr(self, st, right);
+                let dst = kernel::new_value(st);
+                kernel::emit(
+                    st,
+                    MirInstr::WindowPivotDynamic {
+                        dst,
+                        slot: *slot,
+                        left,
+                        right,
+                        high: *high,
+                        span: expr.span,
+                    },
+                );
+                dst
+            }
             // Engine-backed functions never reach the slot-based TaCall node
             // (semantics emits CallTaState for them). The source is lowered
             // first, before the panic below, so a malformed program reports
