@@ -3683,10 +3683,11 @@ impl<'r> Analyzer<'r> {
         result
     }
 
-    /// `for counter = start to end [by step]`. The start/end/step expressions
-    /// are evaluated **once** at loop entry in PineWASM; the counter is a
-    /// loop-local variable in a fresh scope. The start and step determine the
-    /// counter's type; a float end bound does not widen an int counter.
+    /// `for counter = start to end [by step]`. The start and step expressions
+    /// are evaluated **once** at loop entry, and the end expression again before
+    /// each iteration; the counter is a loop-local variable in a fresh scope.
+    /// The start and step determine the counter's type; a float end bound does
+    /// not widen an int counter.
     /// A nonpositive numeric step compiles and fails when the loop executes.
     /// Stateful `ta.*` calls and compound-history materialization inside the
     /// body are `E0222` (strict divergence: per-call-site state assumes
@@ -3718,12 +3719,15 @@ impl<'r> Analyzer<'r> {
         let hoisted = self.pending_stmts.len();
         let (start, end, step) = self.without_arg_order_captures(|this| {
             let start = this.analyze_expr(&for_stmt.start);
-            let noted = this.newer_requests.len();
+            let noted = this.newer_calls.len();
             let worked_out = this.looped_arguments.len();
             this.repeated_operand_depth += 1;
             let end = this.analyze_expr(&for_stmt.end);
             this.repeated_operand_depth -= 1;
-            this.refuse_in_end_bound(noted, for_stmt.end.span());
+            let bound = for_stmt.end.span();
+            if !this.refuse_in_end_bound(noted, bound) {
+                this.check_end_bound(&end, bound);
+            }
             this.looped_arguments.truncate(worked_out);
             let step = for_stmt.step.as_ref().map(|s| this.analyze_expr(s));
             (start, end, step)

@@ -721,10 +721,22 @@ fn a_stateful_call_that_would_run_for_every_check_is_e0222() {
             "ta.ema(math.random(), 3)",
         ),
         (
+            "a pivot with fixed widths whose source changes in the loop",
+            "over(x) =>\n    p = ta.pivothigh(close + x, 1, 1)\n    nz(p) > 0\nint i = 0\nwhile over(i)\n    i += 1\nplot(i)",
+            "stateful `ta.pivothigh`",
+            "ta.pivothigh(close + x, 1, 1)",
+        ),
+        (
+            "a pivot whose width the check before changed",
+            "over() =>\n    var int width = 1\n    p = ta.pivothigh(close, width, 1)\n    width := width % 3 + 1\n    nz(p) > 0\nint i = 0\nwhile over() and i < 3\n    i += 1\nplot(i)",
+            "stateful `ta.pivothigh`",
+            "ta.pivothigh(close, width, 1)",
+        ),
+        (
             "a counted loop evaluates it again for its end",
-            "over(x) =>\n    float sum = 0.0\n    for k = 0 to ta.ema(close, 3)\n        sum += x\n    sum < 9\nint i = 0\nwhile over(i)\n    i += 1\nplot(i)",
-            "stateful `ta.ema`",
-            "ta.ema(close, 3)",
+            "over(x) =>\n    float sum = 0.0\n    for k = 0 to ta.sma(close, 3)\n        sum += x\n    sum < 9\nint i = 0\nwhile over(i)\n    i += 1\nplot(i)",
+            "stateful `ta.sma`",
+            "ta.sma(close, 3)",
         ),
         (
             "its source is on a bar chosen at run time, which may be this one",

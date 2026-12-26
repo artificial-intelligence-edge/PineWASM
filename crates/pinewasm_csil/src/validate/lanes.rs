@@ -554,6 +554,7 @@ pub fn lane_pushes(
         | CsilInstr::WindowMean { .. }
         | CsilInstr::WindowMeanDynamic { .. }
         | CsilInstr::WindowExtremumDynamic { .. }
+        | CsilInstr::WindowPivotDynamic { .. }
         | CsilInstr::EmaSimpleDynamic { .. } => vec![Tag::Is(Lane::F64)],
         CsilInstr::WindowStatisticDynamic { func, .. } => vec![match func.engine_result() {
             TaResult::Int => Tag::Top(Why::Host),

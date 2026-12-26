@@ -66,6 +66,7 @@ pub(crate) fn slot_is_unobserved(program: &CsilProgram, slot: u32) -> bool {
                 | CsilInstr::WindowMeanDynamic { slot: read }
                 | CsilInstr::WindowExtremumDynamic { slot: read, .. }
                 | CsilInstr::WindowStatisticDynamic { slot: read, .. }
+                | CsilInstr::WindowPivotDynamic { slot: read, .. }
                 | CsilInstr::EmaSimpleDynamic { slot: read }
                 | CsilInstr::JumpIfSlotWritten { slot: read, .. }
                     if *read == slot =>
@@ -296,6 +297,7 @@ fn quotient_slots(program: &CsilProgram, blocks: &[Block]) -> BTreeSet<u32> {
                     | CsilInstr::WindowMeanDynamic { slot }
                     | CsilInstr::WindowExtremumDynamic { slot, .. }
                     | CsilInstr::WindowStatisticDynamic { slot, .. }
+                    | CsilInstr::WindowPivotDynamic { slot, .. }
                     | CsilInstr::EmaSimpleDynamic { slot } => {
                         slots.remove(slot);
                     }
@@ -3881,12 +3883,13 @@ pub(crate) fn slot_gc_depths(program: &CsilProgram) -> Vec<(u32, bool)> {
                 CsilInstr::ReadUserSlot { slot, offset } => (*slot, *offset),
                 CsilInstr::ReadUserSlotDynamic { slot } => (*slot, program.metadata.max_bars_back),
                 CsilInstr::WindowMean { slot, length } => (*slot, length.saturating_sub(1)),
-                // A run-time `ta.wma` reads its own observation ring and only
-                // the current cell of its slot.
+                // A run-time `ta.wma` or pivot reads its own observation ring
+                // and only the current cell of its slot.
                 CsilInstr::WindowStatisticDynamic {
                     func: pinewasm_hir::TaFunc::Wma,
                     ..
-                } => continue,
+                }
+                | CsilInstr::WindowPivotDynamic { .. } => continue,
                 CsilInstr::WindowMeanDynamic { slot }
                 | CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic { slot, .. } => {
@@ -5061,9 +5064,11 @@ impl<'p> TypeInference<'p> {
                 results.push(VTy::F64);
                 stack.push(Cell::Ty(VTy::F64));
             }
-            // The run-time median, mode and range need a sorting or scanning
-            // kernel that the linked runtime does not export.
-            I::WindowStatisticDynamic { .. } => return Err(unsupported(instr)),
+            // The run-time median, mode, range and pivots need a sorting or
+            // scanning kernel that the linked runtime does not export.
+            I::WindowStatisticDynamic { .. } | I::WindowPivotDynamic { .. } => {
+                return Err(unsupported(instr))
+            }
             I::EmaSimpleDynamic { .. } => {
                 // Only the standalone WebAssembly tier lowers a run-time EMA
                 // length (`body/ema.rs`): its status protocol can report a

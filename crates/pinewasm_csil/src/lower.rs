@@ -1088,7 +1088,8 @@ fn dead_constant_store_keep(code: &Vec<CsilInstr>, slots: &[crate::SlotDef]) -> 
             CsilInstr::WindowMean { slot, .. }
             | CsilInstr::WindowMeanDynamic { slot }
             | CsilInstr::WindowExtremumDynamic { slot, .. }
-            | CsilInstr::WindowStatisticDynamic { slot, .. } => observed[slot as usize] = true,
+            | CsilInstr::WindowStatisticDynamic { slot, .. }
+            | CsilInstr::WindowPivotDynamic { slot, .. } => observed[slot as usize] = true,
             CsilInstr::JumpIfSlotWritten { slot, target } => {
                 observed[slot as usize] = true;
                 mark_branch_target(&mut targets, target);
@@ -1172,7 +1173,8 @@ fn single_use_slot_keep(code: &Vec<CsilInstr>, slots: &[crate::SlotDef]) -> Vec<
             CsilInstr::WindowMean { slot, .. }
             | CsilInstr::WindowMeanDynamic { slot }
             | CsilInstr::WindowExtremumDynamic { slot, .. }
-            | CsilInstr::WindowStatisticDynamic { slot, .. } => observed[slot as usize] = true,
+            | CsilInstr::WindowStatisticDynamic { slot, .. }
+            | CsilInstr::WindowPivotDynamic { slot, .. } => observed[slot as usize] = true,
             CsilInstr::JumpIfSlotWritten { slot, target } => {
                 observed[slot as usize] = true;
                 mark_branch_target(&mut targets, target);
@@ -1263,7 +1265,8 @@ fn entry_alias_plan(code: &Vec<CsilInstr>, slots: &[crate::SlotDef]) -> (Vec<boo
             CsilInstr::WindowMean { slot, .. }
             | CsilInstr::WindowMeanDynamic { slot }
             | CsilInstr::WindowExtremumDynamic { slot, .. }
-            | CsilInstr::WindowStatisticDynamic { slot, .. } => observed[slot as usize] = true,
+            | CsilInstr::WindowStatisticDynamic { slot, .. }
+            | CsilInstr::WindowPivotDynamic { slot, .. } => observed[slot as usize] = true,
             CsilInstr::JumpIfSlotWritten { slot, target } => {
                 observed[slot as usize] = true;
                 prefix_end = prefix_end.min(pc);
@@ -1657,9 +1660,9 @@ impl LowerCtx {
             | MirInstr::GetField { dst, .. }
             | MirInstr::RegisterDrawing { dst, .. }
             | MirInstr::DeleteDrawing { dst, .. } => self.check_fresh(1, *dst, span),
-            MirInstr::FootprintRowByPrice { dst, .. } | MirInstr::EmaSimpleDynamic { dst, .. } => {
-                self.check_fresh(2, *dst, span)
-            }
+            MirInstr::FootprintRowByPrice { dst, .. }
+            | MirInstr::EmaSimpleDynamic { dst, .. }
+            | MirInstr::WindowPivotDynamic { dst, .. } => self.check_fresh(2, *dst, span),
             MirInstr::Binary { dst, op, lhs, .. } => {
                 self.check_fresh(2, *dst, span)?;
                 self.check_guard_op(*op, *lhs, span)
@@ -2310,6 +2313,25 @@ impl LowerCtx {
                     CsilInstr::WindowStatisticDynamic {
                         slot: slot.0,
                         func: *func,
+                    },
+                    *span,
+                );
+                self.push_value(*dst);
+            }
+            MirInstr::WindowPivotDynamic {
+                dst,
+                slot,
+                left,
+                right,
+                high,
+                span,
+            } => {
+                self.pop_value(*right, *span)?;
+                self.pop_value(*left, *span)?;
+                self.emit(
+                    CsilInstr::WindowPivotDynamic {
+                        slot: slot.0,
+                        high: *high,
                     },
                     *span,
                 );

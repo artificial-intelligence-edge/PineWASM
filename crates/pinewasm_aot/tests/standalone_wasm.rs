@@ -5276,6 +5276,129 @@ fn guarded_lengths_build_a_module_that_follows_the_input() {
 }
 
 #[test]
+fn a_pivot_width_that_inputs_decide_builds_a_module() {
+    // A module has no run-time pivot, so these keep the fixed form: behind a
+    // guard that a selection turns off, with a default out of range, and in a
+    // `while` condition.
+    const GUARDED: &str = "x = n > 0 ? ta.pivothigh(high, LEN, 5) : na\n";
+    const BRANCH: &str = "float x = na\nif n >= 0\n    x := ta.pivotlow(low, 2, LEN)\n";
+    const WHILE: &str = "x = close\nwhile nz(ta.pivothigh(high, LEN, 2)) > x\n    x += 100.0\n";
+    let script = |default: i64, body: &str, width: &str| {
+        format!(
+            "indicator(\"Pivot width\")\nn = input.int({default}, \"Length\")\n{}plot(na(x) ? 0 : x > close ? 1 : -1, \"Signal\")\n",
+            body.replace("LEN", width)
+        )
+    };
+    let bars = spaced_walk(420, 3_600_000, false);
+    for (default, body, width, literal) in [
+        (3, GUARDED, "nz(n)", (|n| n) as fn(i64) -> i64),
+        (-1, GUARDED, "nz(n)", |n| n),
+        (-1, GUARDED, "n", |n| n),
+        (3, BRANCH, "math.min(nz(n), 4)", |n| n.min(4)),
+        (200_000, BRANCH, "nz(n) + 1", |n| n + 1),
+        (3, WHILE, "nz(n)", |n| n),
+        (-1, WHILE, "math.min(n, 6)", |n| n.min(6)),
+    ] {
+        let source = script(default, body, width);
+        let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        audit_standalone_wasm(&wasm).expect("importless");
+        let mut module = StandaloneWasm::new(&wasm);
+        let mut seen = Vec::new();
+        for n in [4_i64, 0, 1] {
+            let params = format!("\"params\":{{\"length\":{n}}},");
+            let got = posture_signals(&module.evaluate(&wire(&params, &bars)).expect("evaluates"));
+            let twin = script(n, body, &literal(n).to_string());
+            assert_same_signals(
+                &got,
+                &vm_posture(&twin, 0, &bars, "60"),
+                &format!("{source} with n = {n}"),
+            );
+            seen.push(got);
+        }
+        assert_ne!(seen[0], seen[2], "{source} follows the input");
+    }
+}
+
+#[test]
+fn a_run_time_pivot_outside_the_signal_leaves_the_module_buildable() {
+    // Widths worked out on each bar, and one that comes from a variable the
+    // function changes.
+    const HELPER: &str = "f(int start) =>\n    var v = start\n    x = ta.pivothigh(high, v, 2)\n    if bar_index % 40 == 39\n        v := v + 1\n    x\n";
+    const SIGNAL: &str = "plot(ta.sma(close, 3) > close ? 1 : -1, \"Signal\")\n";
+    let bars = spaced_walk(420, 3_600_000, false);
+    for pivot in [
+        "ta.pivothigh(high, bar_index % 3, 2)",
+        "ta.pivotlow(low, 2, close > open ? 1 : 3)",
+        "f(2)",
+    ] {
+        let script = |signal: &str| {
+            format!("indicator(\"Drawn pivots\")\n{HELPER}ph = {pivot}\n{signal}if not na(ph)\n    label.new(bar_index, ph)\n")
+        };
+        let source = script(SIGNAL);
+        let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        audit_standalone_wasm(&wasm).expect("importless");
+        let signals = posture_of(&wasm, &bars);
+        assert!(signals.len() > 10, "{source}: {} signals", signals.len());
+        assert_same_signals(&signals, &vm_posture(&source, 0, &bars, "60"), &source);
+        // The whole script, and a signal that reads the pivot, need the
+        // instruction that a module does not have.
+        let read = script("plot(na(ph) ? 0 : 1, \"Signal\")\n");
+        for (source, slice) in [(&source, false), (&read, true)] {
+            assert!(
+                matches!(
+                    compile_standalone_wasm_sliced(source, 0, slice),
+                    Err(AotError::UnsupportedOpcode(ref opcode)) if opcode == "WindowPivotDynamic"
+                ),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pivot_width_whose_variable_no_write_changes_builds_a_module() {
+    // The `:=` never runs, so the width keeps the fixed form. A float width
+    // that the compiler folds drops its fraction.
+    let script = |width: &str| {
+        format!(
+            "indicator(\"Settled width\")\ng(series int q) => ta.pivothigh(high, q, 2)\nf(int start, bool grow) =>\n    var v = start\n    x = {width}\n    if grow and bar_index % 40 == 39\n        v := v + 1\n    x\nx = f(3, false)\nplot(na(x) ? 0 : x > close ? 1 : -1, \"Signal\")\n"
+        )
+    };
+    let bars = spaced_walk(420, 3_600_000, false);
+    let expected = vm_posture(&script("ta.pivothigh(high, 3, 2)"), 0, &bars, "60");
+    assert!(expected.len() > 5, "{} signals", expected.len());
+    let widths = [
+        "ta.pivothigh(high, v, 2)",
+        "g(v)",
+        "ta.pivothigh(high, 3.9, 2.2)",
+    ];
+    // A whole call can stand in a block that never runs.
+    let adaptive = "indicator(\"Settled width\")\nf(bool grow) =>\n    float x = na\n    if grow\n        var v = 3\n        x := ta.pivothigh(high, v, 2)\n        v := v + 1\n    else\n        x := ta.pivothigh(high, 3, 2)\n    x\nx = f(false)\nplot(na(x) ? 0 : x > close ? 1 : -1, \"Signal\")\n";
+    let sources = widths.map(script).into_iter();
+    for source in sources.chain([adaptive.to_string()]) {
+        let wasm = compile_standalone_wasm_sliced(&source, 0, false)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_same_signals(&posture_of(&wasm, &bars), &expected, &source);
+    }
+    // A variable without `var` is declared again before the next call, so a
+    // `:=` below the call does not count, in a loop or in the function that a
+    // `while` condition calls.
+    for script in [
+        "indicator(\"Later write\")\nw = 3\nx = ta.pivothigh(high, WIDTH, 2)\nfor i = 0 to 2\n    w := w + 1\nplot(na(x) ? 0 : x > close ? 1 : -1, \"Signal\")\n",
+        "indicator(\"Later write\")\npeak(int n) =>\n    w = 3\n    x = ta.pivothigh(high, WIDTH, 2)\n    w := n\n    nz(x)\ni = 0\nwhile peak(i) > close and i < 1\n    i += 1\nplot(i == 1 ? 1 : -1, \"Signal\")\n",
+    ] {
+        let source = script.replace("WIDTH", "w");
+        let wasm = compile_standalone_wasm_sliced(&source, 0, false)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        let expected = vm_posture(&script.replace("WIDTH", "3"), 0, &bars, "60");
+        assert!(expected.len() > 5, "{} signals", expected.len());
+        assert_same_signals(&posture_of(&wasm, &bars), &expected, &source);
+    }
+}
+
+#[test]
 fn guarded_extrema_take_no_room_from_fixed_windows() {
     // A fixed window over an input reserves room for the longest legal length,
     // and a module has room for 83 of them. The run-time window of a guarded

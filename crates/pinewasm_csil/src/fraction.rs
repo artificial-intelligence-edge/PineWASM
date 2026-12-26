@@ -178,7 +178,8 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         // A run-time window length.
         CsilInstr::WindowMeanDynamic { .. }
         | CsilInstr::WindowExtremumDynamic { .. }
-        | CsilInstr::WindowStatisticDynamic { .. } => true,
+        | CsilInstr::WindowStatisticDynamic { .. }
+        | CsilInstr::WindowPivotDynamic { .. } => true,
         // (source, length): the source is a float.
         CsilInstr::EmaSimpleDynamic { .. } => operand == 1,
 
@@ -569,9 +570,10 @@ pub fn ta_result_carries_fraction(func: TaFunc) -> bool {
 /// that return a fractional source value ([`ta_result_carries_fraction`]): a
 /// `CALL_TA` of one whose operand may be fractional (as an int or as its
 /// `INT_TO_F64` image), and a run-time-length window statistic of one over a
-/// slot that may hold such a value. Only the whole-part
-/// rewrite follows a fraction through them; [`fractional`] does not, so a
-/// backend's view of what it can carry is unchanged.
+/// slot that may hold such a value. A run-time pivot over such a slot is not
+/// one of them: its result is a float, and a float is never truncated. Only the
+/// whole-part rewrite follows a fraction through these forms; [`fractional`]
+/// does not, so a backend's view of what it can carry is unchanged.
 fn propagate(
     code: &[CsilInstr],
     flow: &Flow,

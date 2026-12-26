@@ -270,7 +270,8 @@ fn scan_uses(
             CsilInstr::WindowMean { slot, .. }
             | CsilInstr::WindowMeanDynamic { slot }
             | CsilInstr::WindowExtremumDynamic { slot, .. }
-            | CsilInstr::WindowStatisticDynamic { slot, .. } => {
+            | CsilInstr::WindowStatisticDynamic { slot, .. }
+            | CsilInstr::WindowPivotDynamic { slot, .. } => {
                 count_use(access, *slot);
                 count_use(observe, *slot);
             }
@@ -928,7 +929,8 @@ fn alias_operands(instr: &CsilInstr) -> (Option<u32>, u8, Option<u32>, bool) {
         CsilInstr::WindowMean { slot, .. }
         | CsilInstr::WindowMeanDynamic { slot }
         | CsilInstr::WindowExtremumDynamic { slot, .. }
-        | CsilInstr::WindowStatisticDynamic { slot, .. } => (Some(*slot), 4, None, false),
+        | CsilInstr::WindowStatisticDynamic { slot, .. }
+        | CsilInstr::WindowPivotDynamic { slot, .. } => (Some(*slot), 4, None, false),
         CsilInstr::JumpIfSlotWritten { slot, target } => (Some(*slot), 4, Some(*target), true),
         CsilInstr::Jump { target } => (None, 0, Some(*target), true),
         CsilInstr::JumpIfFalse { target } => (None, 0, Some(*target), true),
@@ -1140,6 +1142,9 @@ mod tests {
             TaFunc::Wma,
         ] {
             result.push(CsilInstr::WindowStatisticDynamic { slot, func });
+        }
+        for high in [false, true] {
+            result.push(CsilInstr::WindowPivotDynamic { slot, high });
         }
         result
     }
@@ -1437,6 +1442,15 @@ mod tests {
                 value: Value::Int(1),
                 span,
             });
+            // A pivot pops a second width.
+            let pivot = matches!(window, CsilInstr::WindowPivotDynamic { .. });
+            if pivot {
+                instrs.push(MirInstr::Const {
+                    dst: ValueId(6),
+                    value: Value::Int(1),
+                    span,
+                });
+            }
             let operation = match &window {
                 CsilInstr::WindowMeanDynamic { slot } => MirInstr::WindowMeanDynamic {
                     dst: ValueId(5),
@@ -1462,6 +1476,14 @@ mod tests {
                         span,
                     }
                 }
+                CsilInstr::WindowPivotDynamic { slot, high } => MirInstr::WindowPivotDynamic {
+                    dst: ValueId(5),
+                    slot: SeriesSlot(*slot),
+                    left: ValueId(4),
+                    right: ValueId(6),
+                    high: *high,
+                    span,
+                },
                 _ => unreachable!(),
             };
             instrs.push(operation);
@@ -1480,7 +1502,7 @@ mod tests {
                     terminator: Terminator::Return { span },
                 }],
                 entry: BlockId(0),
-                value_count: 6,
+                value_count: if pivot { 7 } else { 6 },
                 metadata,
             };
             let ordinary = crate::lower_mir(&mir).expect("ordinary lowering");

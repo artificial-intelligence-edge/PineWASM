@@ -3358,6 +3358,18 @@ pub enum HirExprKind {
         source: Box<HirExpr>,
         length: Box<HirExpr>,
     },
+    /// `ta.pivothigh` (`high`) or `ta.pivotlow` whose `leftbars` or
+    /// `rightbars` has no value before the run. The source and both lengths
+    /// are evaluated on every execution of the call site. The site keeps the
+    /// source values its executions stored in `slot`, so a call under `if`
+    /// decides from the same values as the call with fixed lengths.
+    TaPivotDynamic {
+        high: bool,
+        slot: SeriesSlot,
+        source: Box<HirExpr>,
+        left: Box<HirExpr>,
+        right: Box<HirExpr>,
+    },
     /// An **engine-backed** stateful call (`ta.ema`, `ta.rsi`, `fixnan`,
     /// `math.sum`, ...). The call site owns entry `state` of the program's
     /// [`HirProgram::ta_states`] table (its [`TaStateDecl`] carries the
@@ -4474,6 +4486,19 @@ fn dump_expr_kind(
             let _ = writeln!(out, "TaCallDynamic {} slot{} : {ty}", func.name(), slot.0);
             dump_expr(out, program, source, depth + 1, annotate);
             dump_expr(out, program, length, depth + 1, annotate);
+        }
+        HirExprKind::TaPivotDynamic {
+            high,
+            slot,
+            source,
+            left,
+            right,
+        } => {
+            let name = if *high { "ta.pivothigh" } else { "ta.pivotlow" };
+            let _ = writeln!(out, "TaPivotDynamic {name} slot{} : {ty}", slot.0);
+            dump_expr(out, program, source, depth + 1, annotate);
+            dump_expr(out, program, left, depth + 1, annotate);
+            dump_expr(out, program, right, depth + 1, annotate);
         }
         HirExprKind::CallTaState { func, state, args } => {
             let _ = writeln!(

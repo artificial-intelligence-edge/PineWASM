@@ -13,10 +13,26 @@
 //! A condition left with no statement inside the loop keeps the plain form. A
 //! `ta.*` call that is part of such a condition, because the condition hoists
 //! nothing or a test may skip the call, still runs at every test.
+//!
+//! The end of a `for` is evaluated again before every pass too, but the
+//! statements that it hoists stay ahead of the loop
+//! ([`Analyzer::check_end_bound`]).
 use crate::temporal_fixedness::{
     expr_children, expr_children_mut, loop_written_symbols, statement_exprs_mut, visit_expr,
 };
 use crate::*;
+use pinewasm_hir::TaInputTarget;
+
+/// Why an engine call cannot run again within a bar.
+const STATE_ADVANCES: &str = "per-call-site state assumes once-per-bar execution";
+/// Why a call with an input length cannot stand in the end of a `for`.
+const INPUT_LENGTH: &str = "its length follows an input, which works in one place of the program \
+    only, and the end of a `for` is worked out in two";
+/// What to do about such a call, said at the end of the `for`.
+pub(crate) const STORE_AHEAD: &str =
+    "store the value in a variable ahead of this loop, and use the variable here";
+/// What that value does not do.
+pub(crate) const DOES_NOT_FOLLOW: &str = "the stored value does not follow what the loop changes";
 
 /// The statements a `while` condition hoisted, by where they run.
 #[derive(Default)]
@@ -62,23 +78,67 @@ impl Analyzer<'_> {
         ConditionStatements { ahead, every_test }
     }
 
-    /// Report a stateful construct that every test would run again. A
-    /// condition inside the function that this one calls may have reported it
-    /// already.
+    /// Report the calls in `end`, the end of a `for`, that cannot stand there. The loop
+    /// evaluates `end` before the first pass and again before every other one, in two
+    /// places of the program. An engine call has its state for one place, and a `ta.sma`
+    /// or `ta.change` the length that follows an input. What a function in the end stores
+    /// is evaluated once, ahead of the loop, and may hold such a call. `span` is where the
+    /// end stands.
+    ///
+    /// A `ta.ema` with a run-time length and `ta.pivot_point_levels` are let through,
+    /// although they go on each time that they run.
+    pub(crate) fn check_end_bound(&mut self, end: &HirExpr, span: Span) {
+        let mut calls = Vec::new();
+        visit_expr(end, &mut |expr| match &expr.kind {
+            HirExprKind::CallTaState { .. } => calls.push((expr.span, STATE_ADVANCES)),
+            HirExprKind::TaCall { slot, .. } if self.length_follows_an_input(*slot) => {
+                calls.push((expr.span, INPUT_LENGTH));
+            }
+            _ => {}
+        });
+        for (call, why) in calls {
+            if let Some(error) = self.repeated(call, "before every pass of a `for`", why) {
+                let error = error.with_label(span, STORE_AHEAD);
+                self.diagnostics.push(error.with_note(DOES_NOT_FOLLOW));
+            }
+        }
+    }
+
+    /// Whether an input sets the length of the `ta.sma` or `ta.change` with the hidden
+    /// `slot`.
+    fn length_follows_an_input(&self, slot: SeriesSlot) -> bool {
+        let mut bindings = self.ta_input_bindings.iter();
+        bindings.any(|binding| match binding.target {
+            TaInputTarget::Sma { slot: bound } | TaInputTarget::Change { slot: bound } => {
+                bound == slot.0
+            }
+            TaInputTarget::State { .. } => false,
+        })
+    }
+
+    /// Report a stateful construct that every test would run again.
     fn reject_stateful_test(&mut self, span: Span) {
+        let again = "for every check of a `while` condition";
+        if let Some(error) = self.repeated(span, again, STATE_ADVANCES) {
+            self.diagnostics.push(
+                error.with_note(
+                    "store its value in a variable before the loop and test that variable",
+                ),
+            );
+        }
+    }
+
+    /// The error for the stateful construct at `span`, which a loop would have to run
+    /// again: `again` says when. `None` where a loop inside the function that this one
+    /// calls has reported it already.
+    fn repeated(&mut self, span: Span, again: &str, why: &str) -> Option<Diagnostic> {
         let what = match self.stateful_sites.insert(span, None) {
-            Some(None) => return,
+            Some(None) => return None,
             Some(Some(what)) => what,
             None => "a stateful call".to_string(),
         };
-        self.diagnostics.push(
-            Diagnostic::error(
-                codes::E0222,
-                format!("{what} cannot run again for every check of a `while` condition"),
-            )
-            .with_label(span, "per-call-site state assumes once-per-bar execution")
-            .with_note("store its value in a variable before the loop and test that variable"),
-        );
+        let error = Diagnostic::error(codes::E0222, format!("{what} cannot run again {again}"));
+        Some(error.with_label(span, why))
     }
 
     /// Append `statement` to the pending statements, after a statement of its
@@ -276,6 +336,7 @@ fn keeps_state(kind: &HirExprKind) -> bool {
         kind,
         HirExprKind::TaCall { .. }
             | HirExprKind::TaCallDynamic { .. }
+            | HirExprKind::TaPivotDynamic { .. }
             | HirExprKind::CallTaState { .. }
             | HirExprKind::CallPivotPointLevels { .. }
             | HirExprKind::MaterializeHistory { .. }
@@ -461,6 +522,7 @@ fn expr_is_fixed(expr: &HirExpr, changing: &HashSet<SymbolId>) -> bool {
         | HirExprKind::MaterializeHistoryDynamic { .. }
         | HirExprKind::TaCall { .. }
         | HirExprKind::TaCallDynamic { .. }
+        | HirExprKind::TaPivotDynamic { .. }
         | HirExprKind::CallTaState { .. }
         | HirExprKind::CallPivotPointLevels { .. }
         | HirExprKind::Tuple { .. } => true,

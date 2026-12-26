@@ -122,7 +122,8 @@ fn scan(code: &[CsilInstr], slots: &[SlotDef]) -> Option<Scan> {
             | CsilInstr::WindowMean { slot, .. }
             | CsilInstr::WindowMeanDynamic { slot }
             | CsilInstr::WindowExtremumDynamic { slot, .. }
-            | CsilInstr::WindowStatisticDynamic { slot, .. } => (Some(slot), false, true, None),
+            | CsilInstr::WindowStatisticDynamic { slot, .. }
+            | CsilInstr::WindowPivotDynamic { slot, .. } => (Some(slot), false, true, None),
             CsilInstr::JumpIfSlotWritten { slot, target } => {
                 (Some(slot), false, true, Some(target))
             }

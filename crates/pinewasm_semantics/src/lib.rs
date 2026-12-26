@@ -61,6 +61,7 @@ mod arrow_runtime_colorers;
 mod arrow_static_colors;
 mod automatic_colors;
 mod ohlc_body_style;
+mod pivots;
 mod rendering_inline_provenance;
 mod temporal_fixedness;
 mod while_condition;
@@ -99,33 +100,35 @@ pub fn analyze_with_libraries(
 /// [`analyze_with_libraries`], reporting into `diagnostics`. A test passes a
 /// list with other limits to check that nothing but the list depends on
 /// them.
+///
+/// The script is analyzed a second time when the first analysis took a pivot
+/// width as fixed that is not (`pivots.rs`).
 fn analyze_into(
     program: &ast::Program,
     registry: &BuiltinRegistry,
     libs: ImportedLibraries,
     diagnostics: Diagnostics,
 ) -> AnalysisResult {
+    let before_analysis = diagnostics.mark();
     let mut analyzer = Analyzer::new(registry, libs);
-    analyzer.diagnostics = diagnostics;
-    let before_analysis = analyzer.diagnostics.mark();
-    analyzer.seed_drawing_types();
-    analyzer.seed_footprint_types();
-    // After seeding (so built-in object receivers such as `line` resolve) and
-    // before the main script's own types are collected.
-    analyzer.collect_library_types();
-    analyzer.qualify_library_signatures();
-    analyzer.collect_library_methods();
-    let mut body = analyzer.analyze_program(program);
-    analyzer.check_unevaluated_defaults();
-    let max_bars_back = analyzer.effective_max_bars_back();
-    // Prepend every used library's global-init statements so a
-    // library-scoped global's slot is initialized before any call site — in the
-    // main body or in another library — reads it.
-    if !analyzer.lib_global_stmts.is_empty() {
-        let mut prefixed = std::mem::take(&mut analyzer.lib_global_stmts);
-        prefixed.append(&mut body);
-        body = prefixed;
+    analyzer.diagnostics = diagnostics.clone();
+    let mut body = analyzer.analyze_script(program);
+    if let Some(settled) = analyzer.settled_widths(&body) {
+        // An analysis writes nothing into the libraries but the full names of
+        // the types in their signatures, and those stay the same when it is
+        // done again.
+        analyzer = Analyzer::new(registry, std::mem::take(&mut analyzer.libs));
+        analyzer.diagnostics = diagnostics;
+        analyzer.kept_widths = Some(settled);
+        body = analyzer.analyze_script(program);
+        // The widths change no store of a variable and no condition around
+        // one, so the proof still holds. A refused script needs none.
+        debug_assert!(
+            analyzer.settled_widths(&body).is_none()
+                || analyzer.diagnostics.errors_since(before_analysis)
+        );
     }
+    let max_bars_back = analyzer.effective_max_bars_back();
     analyzer.finalize_temporal_fixedness(&mut body);
     let clean = !analyzer.diagnostics.errors_since(before_analysis);
     let request_programs = analyzer.take_request_programs(&mut body, clean);
@@ -375,9 +378,9 @@ struct Analyzer<'r> {
     in_request_expression: bool,
     /// Requested expressions that become programs of their own.
     held_requests: Vec<request_program::HeldRequest>,
-    /// What published versions refuse of a request, or take only in some places. The end of
-    /// a `for` cannot hold such a request ([`Self::refuse_in_end_bound`]).
-    newer_requests: Vec<request_program::Newer>,
+    /// The requests and pivots that published versions refuse, or take only in some places.
+    /// The end of a `for` cannot hold one ([`Self::refuse_in_end_bound`]).
+    newer_calls: Vec<request_program::Newer>,
     /// The requested expressions that an analysis found to need a program. A library's own
     /// code is analyzed again with each expression that is the first to use the library.
     program_sites: HashSet<Site>,
@@ -492,9 +495,9 @@ struct Analyzer<'r> {
     /// (`E0222`): per-call-site state assumes once-per-bar execution.
     loop_depth: u32,
     /// How `E0222` names each stateful construct accepted outside a loop body,
-    /// by its span. A `while` condition is not a loop body but is tested as
-    /// often, so `while_condition` may still reject one there; `None` marks
-    /// one that it has reported.
+    /// by its span. A `while` condition and the end of a `for` are no loop body
+    /// but run as often, so `while_condition` may still reject one there; `None`
+    /// marks one that it has reported.
     stateful_sites: HashMap<Span, Option<String>>,
     /// How many stateful constructs have been analyzed ([`Self::stateful_sites`]), without
     /// those of a library's own variables. These stand in no loop.
@@ -594,6 +597,11 @@ struct Analyzer<'r> {
     persistent_write_plan: persistent_writes::Summary,
     /// Analyzer-only occurrence snapshots for deferred fixed-value proofs.
     temporal_fixedness: std::cell::RefCell<temporal_fixedness::TemporalFixedness>,
+    /// The pivot widths that this analysis folded.
+    folded_widths: Vec<pivots::FoldedWidth>,
+    /// The pivot widths that a second analysis of the script may fold; `None`
+    /// in the first one.
+    kept_widths: Option<HashSet<Site>>,
     /// Definition-only lexical scans are independent of call-site arguments.
     temporal_summarized_functions: HashSet<Span>,
     /// Built-in variables the script declares a variable over, by name, at
@@ -1110,7 +1118,7 @@ impl<'r> Analyzer<'r> {
             request_lowering: std::cell::Cell::default(),
             in_request_expression: false,
             held_requests: Vec::new(),
-            newer_requests: Vec::new(),
+            newer_calls: Vec::new(),
             program_sites: HashSet::new(),
             library_variables: Vec::new(),
             earlier_changes: Vec::new(),
@@ -1165,6 +1173,8 @@ impl<'r> Analyzer<'r> {
             assignment_declaration_depths: HashMap::new(),
             persistent_write_plan: persistent_writes::Summary::default(),
             temporal_fixedness: std::cell::RefCell::default(),
+            folded_widths: Vec::new(),
+            kept_widths: None,
             temporal_summarized_functions: HashSet::new(),
             shadowed_builtins: HashMap::new(),
             builtin_reads: HashMap::new(),
@@ -1618,6 +1628,28 @@ impl<'r> Analyzer<'r> {
     }
 
     // -- program ------------------------------------------------------------
+
+    /// Analyze a whole script, with its libraries, into its finished body.
+    fn analyze_script(&mut self, program: &ast::Program) -> Vec<HirStmt> {
+        self.seed_drawing_types();
+        self.seed_footprint_types();
+        // After seeding (so built-in object receivers such as `line` resolve)
+        // and before the main script's own types are collected.
+        self.collect_library_types();
+        self.qualify_library_signatures();
+        self.collect_library_methods();
+        let mut body = self.analyze_program(program);
+        self.check_unevaluated_defaults();
+        // Prepend every used library's global-init statements so a
+        // library-scoped global's slot is initialized before any call site — in
+        // the main body or in another library — reads it.
+        if !self.lib_global_stmts.is_empty() {
+            let mut prefixed = std::mem::take(&mut self.lib_global_stmts);
+            prefixed.append(&mut body);
+            body = prefixed;
+        }
+        body
+    }
 
     fn analyze_program(&mut self, program: &ast::Program) -> Vec<HirStmt> {
         self.persistent_write_plan = persistent_writes::summarize(program, self.registry);

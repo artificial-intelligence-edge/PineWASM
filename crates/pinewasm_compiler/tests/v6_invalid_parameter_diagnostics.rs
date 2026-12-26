@@ -281,12 +281,21 @@ fn wrong_type_is_e0205() {
         },
         // Stateful `ta.*` const arguments keep their own code.
         Case {
+            source: "//@version=6\nindicator(\"t\")\nplot(ta.linreg(close, 5, \"x\"))\n",
+            span_text: "\"x\"",
+            anchor: "",
+            code: "E0219",
+            message: "invalid `ta.linreg` argument `offset`: must be an int literal",
+            label: "this argument is fixed at compile time",
+        },
+        // Any int can be a pivot width.
+        Case {
             source: "//@version=6\nindicator(\"t\")\nplot(ta.pivothigh(2, \"x\"))\n",
             span_text: "\"x\"",
             anchor: "",
             code: "E0219",
-            message: "invalid `ta.pivothigh` argument `rightbars`: must be an int literal",
-            label: "this argument is fixed at compile time",
+            message: "invalid `ta.pivothigh` argument `rightbars`: must be an int, found string",
+            label: "expected an int",
         },
         Case {
             source: "//@version=6\nindicator(\"t\")\nx = input.int(\"a\")\nplot(x)\n",

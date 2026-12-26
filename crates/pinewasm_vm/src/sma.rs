@@ -1,12 +1,13 @@
 //! Bounded observation history for slot-based SMA instructions and the
-//! run-time-length `ta.wma` window.
+//! run-time-length `ta.wma` and pivot windows.
 //!
 //! Bar history and SMA history have different clocks: an `na` source consumes
 //! a bar but no SMA observation. Keep the latter separately so a long gap
 //! cannot evict a valid value from the ordinary user-slot ring.
 //!
-//! A run-time `ta.wma` ring has a third clock: one observation per execution
-//! of the call site, `na` included, as the fixed `ta.wma` state keeps.
+//! A run-time `ta.wma` or pivot ring has a third clock: one observation per
+//! execution of the call site, `na` included, as the fixed `ta.wma` and pivot
+//! states keep.
 
 use crate::vm_window::{self, MeanCell, MeanOut, MeanView};
 use pinewasm_csil::{CsilInstr, CsilProgram, MAX_WINDOW_LENGTH};
@@ -84,6 +85,8 @@ fn capacities(
                 slot,
                 func: TaFunc::Wma,
             } => (*slot, MAX_WINDOW_LENGTH),
+            // `leftbars + rightbars + 1` cells at most.
+            CsilInstr::WindowPivotDynamic { slot, .. } => (*slot, 2 * MAX_WINDOW_LENGTH + 1),
             _ => continue,
         };
         let capacity = (length as usize).next_power_of_two().min(run_cells);
@@ -218,6 +221,53 @@ impl States {
         let mean = sum / ((n * (n + 1.0)) / 2.0);
         mean.is_finite().then_some(mean)
     }
+
+    /// The run-time-length `ta.pivothigh` (`high`) or `ta.pivotlow`. Of the
+    /// newest `left + right + 1` observations, the one `right` back is the
+    /// pivot when no older one lies beyond it and every newer one lies
+    /// strictly inside it; otherwise `na`. Every execution records one
+    /// observation, a missing source as NaN, and the result is `na` while
+    /// there are fewer observations or when any of them is `na`. This is the
+    /// rule of the fixed pivot state (`pinewasm_ta`, `pivot_arm!`), so
+    /// constant run-time lengths give the fixed form's bits. The same-bar
+    /// rule of [`States::mean`] applies.
+    pub(crate) fn pivot(
+        &mut self,
+        slot: u32,
+        bar: usize,
+        source: Option<f64>,
+        (left, right): (u32, u32),
+        high: bool,
+    ) -> Option<f64> {
+        let state = self.0.get_mut(slot as usize)?.as_mut()?;
+        let mask = state.begin_bar(bar);
+        state.record(source.unwrap_or(f64::NAN), mask);
+        let left = left as usize;
+        let width = left + right as usize + 1;
+        if width > state.cells.len() || state.observations < width {
+            return None;
+        }
+        let start = state.observations - width;
+        let cell = |i: usize| state.cells[(start + i) & mask];
+        let center = cell(left);
+        for i in 0..width {
+            let x = cell(i);
+            if x.is_nan() {
+                return None;
+            }
+            let inside = match (i.cmp(&left), high) {
+                (std::cmp::Ordering::Equal, _) => true,
+                (std::cmp::Ordering::Less, true) => center >= x,
+                (std::cmp::Ordering::Less, false) => center <= x,
+                (std::cmp::Ordering::Greater, true) => center > x,
+                (std::cmp::Ordering::Greater, false) => center < x,
+            };
+            if !inside {
+                return None;
+            }
+        }
+        center.is_finite().then_some(center)
+    }
 }
 
 impl State {
@@ -302,6 +352,23 @@ mod tests {
     }
 
     #[test]
+    fn pivot_replaces_a_same_bar_observation() {
+        let mut states = states(4);
+        assert_eq!(states.pivot(0, 0, Some(1.0), (1, 1), true), None);
+        assert_eq!(states.pivot(0, 1, Some(5.0), (1, 1), true), None);
+        assert_eq!(states.pivot(0, 2, Some(2.0), (1, 1), true), Some(5.0));
+        // A re-evaluation of bar 2 replaces its observation, not adds one.
+        assert_eq!(states.pivot(0, 2, Some(6.0), (1, 1), true), None);
+        assert_eq!(states.pivot(0, 2, None, (1, 1), true), None);
+        assert_eq!(states.pivot(0, 2, Some(4.0), (1, 1), true), Some(5.0));
+        // The next bar reads bar 2's last value.
+        assert_eq!(states.pivot(0, 3, Some(3.0), (1, 1), false), None);
+        assert_eq!(states.pivot(0, 3, Some(3.0), (0, 0), true), Some(3.0));
+        // A window wider than the ring has no value.
+        assert_eq!(states.pivot(0, 4, Some(3.0), (2, 2), true), None);
+    }
+
+    #[test]
     fn weighted_mean_keeps_a_missing_observation_until_it_is_evicted() {
         let mut states = states(4);
         assert_eq!(states.weighted_mean(0, 0, Some(3.0), 2), None);
@@ -349,9 +416,11 @@ mod tests {
     struct Model {
         mean: Vec<f64>,
         weighted: Vec<f64>,
+        pivot: Vec<f64>,
         bar: Option<usize>,
         mean_bar_len: usize,
         weighted_bar_len: usize,
+        pivot_bar_len: usize,
     }
 
     impl Model {
@@ -359,12 +428,30 @@ mod tests {
             if self.bar == Some(bar) {
                 self.mean.truncate(self.mean_bar_len);
                 self.weighted.truncate(self.weighted_bar_len);
+                self.pivot.truncate(self.pivot_bar_len);
             } else {
                 self.bar = Some(bar);
                 self.mean_bar_len = self.mean.len();
                 self.weighted_bar_len = self.weighted.len();
+                self.pivot_bar_len = self.pivot.len();
             }
         }
+    }
+
+    /// The pivot of the newest `left + right + 1` values, by the rule of the
+    /// fixed pivot state: an older value may equal the candidate, a newer one
+    /// may not, and any NaN, too few values or an infinite candidate is `None`.
+    fn model_pivot(values: &[f64], left: usize, right: usize, high: bool) -> Option<f64> {
+        let window = values.get(values.len().checked_sub(left + right + 1)?..)?;
+        let center = window[left];
+        let older = &window[..left];
+        let newer = &window[left + 1..];
+        let fits = if high {
+            older.iter().all(|x| center >= *x) && newer.iter().all(|x| center > *x)
+        } else {
+            older.iter().all(|x| center <= *x) && newer.iter().all(|x| center < *x)
+        };
+        (fits && !window.iter().any(|x| x.is_nan()) && center.is_finite()).then_some(center)
     }
 
     fn model_mean(values: &[f64], length: usize) -> Option<f64> {
@@ -401,18 +488,25 @@ mod tests {
                 let mut rng = Lcg(seed * 7919 + capacity as u64);
                 let mut mean = states(capacity);
                 let mut weighted = states(capacity);
+                let mut pivots = states(capacity);
                 let mut model = Model::default();
-                let mut snapshot: Option<(States, States, Model)> = None;
+                let mut snapshot: Option<(States, States, States, Model)> = None;
                 let mut bar = 0usize;
                 for _ in 0..60 {
                     match rng.below(10) {
                         0 => {
-                            snapshot = Some((mean.clone(), weighted.clone(), model.clone()));
+                            snapshot = Some((
+                                mean.clone(),
+                                weighted.clone(),
+                                pivots.clone(),
+                                model.clone(),
+                            ));
                         }
                         1 => {
-                            if let Some((m, w, saved)) = &snapshot {
+                            if let Some((m, w, p, saved)) = &snapshot {
                                 mean.clone_from(m);
                                 weighted.clone_from(w);
+                                pivots.clone_from(p);
                                 model = saved.clone();
                             }
                         }
@@ -426,6 +520,13 @@ mod tests {
                         1 => Some(f64::NAN),
                         _ => Some(rng.below(1000) as f64 / 8.0 - 50.0),
                     };
+                    // The pivot ring also takes infinities, which the VM
+                    // never produces: a pivot at one is `na`.
+                    let pivot_source = match rng.below(40) {
+                        0 => Some(f64::INFINITY),
+                        1 => Some(f64::NEG_INFINITY),
+                        _ => source,
+                    };
                     let length = 1 + rng.below(capacity as u64) as u32;
                     // The VM never hands the SMA ring a NaN: an `na` cell
                     // is `None` there.
@@ -435,8 +536,20 @@ mod tests {
                         model.mean.push(value);
                     }
                     model.weighted.push(source.unwrap_or(f64::NAN));
+                    model.pivot.push(pivot_source.unwrap_or(f64::NAN));
                     let got_mean = mean.mean(0, bar, mean_source, length);
                     let got_weighted = weighted.weighted_mean(0, bar, source, length);
+                    // Any widths whose window fits the ring.
+                    let left = rng.below(capacity as u64) as usize;
+                    let right = rng.below((capacity - left) as u64) as usize;
+                    let high = rng.below(2) == 0;
+                    assert_eq!(
+                        pivots
+                            .pivot(0, bar, pivot_source, (left as u32, right as u32), high)
+                            .map(f64::to_bits),
+                        model_pivot(&model.pivot, left, right, high).map(f64::to_bits),
+                        "pivot cap {capacity} seed {seed}"
+                    );
                     let k = length as usize;
                     match (got_mean, model_mean(&model.mean, k)) {
                         (Some(got), Some(expected)) => {
@@ -457,6 +570,7 @@ mod tests {
                     for (ring, logical) in [
                         (mean.0[0].as_ref().unwrap(), &model.mean),
                         (weighted.0[0].as_ref().unwrap(), &model.weighted),
+                        (pivots.0[0].as_ref().unwrap(), &model.pivot),
                     ] {
                         assert_eq!(ring.observations, logical.len());
                         for k in 0..=capacity.min(logical.len()) {

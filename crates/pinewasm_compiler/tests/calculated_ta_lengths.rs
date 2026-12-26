@@ -1680,6 +1680,219 @@ fn a_guarded_length_held_in_a_reassigned_var_keeps_its_route() {
     assert!(compiled(&wma).success, "{wma}");
 }
 
+/// A pivot width that inputs decide keeps the fixed form, which a standalone
+/// module can run, also in a call that some selections skip. The call checks
+/// the width, so only a run that reaches it with an illegal one stops.
+#[test]
+fn a_skipped_pivot_width_has_a_fixed_length() {
+    for call in ["ta.pivothigh(high, LEN, 2)", "ta.pivotlow(low, 1, LEN)"] {
+        for length in [
+            "nz(n)",
+            "math.min(n, 50)",
+            "math.min(nz(n), 50)",
+            "nz(n) + 0",
+        ] {
+            for input in ["input.int(3)", "input.int(-1)", "input.int(200000)"] {
+                for &skip in SKIPS {
+                    let source = skipped(skip, input, call, length);
+                    assert_eq!(program(&source).ta_input_formulas.len(), 1, "{source}");
+                    for n in [0_i64, 1, 5] {
+                        let literal = skipped(skip, input, call, &n.to_string());
+                        assert_eq!(
+                            plots(&run(&source, &[(0, n)])),
+                            plots(&run(&literal, &[(0, n)])),
+                            "n = {n}\n{source}"
+                        );
+                    }
+                }
+                let source = skipped(SKIPS[0], input, call, length);
+                let literal = skipped(SKIPS[0], input, call, "2");
+                assert_eq!(
+                    plots(&run(&source, &[(0, -1)])),
+                    plots(&run(&literal, &[(0, -1)])),
+                    "{source}"
+                );
+                let reached = source.replace("n > 0 ?", "bar_index >= 5 ?");
+                assert_ne!(reached, source, "the guard is replaced");
+                let result = run(&reached, &[(0, -1)]);
+                assert!(runtime_error(&result).contains("length"), "{reached}");
+                assert_eq!(result.runtime_errors[0].bar_index, Some(5), "{reached}");
+            }
+        }
+    }
+}
+
+/// A width that reads a function's `var` follows a later `:=` of it, also
+/// where the variable starts at an input: the pivot is the one that the same
+/// code finds outside a function.
+#[test]
+fn a_pivot_width_follows_a_variable_that_the_function_changes() {
+    for (names, width) in [
+        ("", "v"),
+        ("", "v + 1"),
+        ("", "math.max(v, 1)"),
+        ("", "nz(v)"),
+        ("w = v", "w"),
+        ("w = v", "math.min(w, 9)"),
+    ] {
+        let body = |indent: &str, start: &str, step: i64| {
+            [
+                format!("var v = {start}"),
+                names.to_string(),
+                format!("x = ta.pivothigh(high + bar_index * 7 % 11, {width}, 1)"),
+                "if bar_index % 40 == 39".to_string(),
+                format!("    v := v + {step}"),
+            ]
+            .iter()
+            .filter(|line| !line.is_empty())
+            .fold(String::new(), |text, line| {
+                format!("{text}{indent}{line}\n")
+            })
+        };
+        let inside = script(
+            &format!("f(series int l) =>\n{}    x\n", body("    ", "l", 1)),
+            "plot(f(n))",
+        );
+        let outside = |step| script(&body("", "n", step), "plot(x)");
+        for n in [1_i64, 4] {
+            let result = run(&inside, &[(0, n)]);
+            assert_eq!(warnings(&result, "W0010"), 0, "{inside}");
+            let followed = plots(&result);
+            assert_eq!(followed, plots(&run(&outside(1), &[(0, n)])), "{inside}");
+            let frozen = plots(&run(&outside(0), &[(0, n)]));
+            assert_ne!(followed, frozen, "{inside}");
+        }
+    }
+}
+
+/// Each way a variable's value can reach a pivot width, in a function, a
+/// method, a library function and a library's own top level. The width starts
+/// at 2 and grows after every 40th bar, so the pivots are those of a width
+/// worked out from the bar.
+#[test]
+fn a_pivot_width_follows_a_variable_through_every_name() {
+    const SOURCE: &str = "high + bar_index * 7 % 11";
+    const HELPERS: &str = "g(series int q) => ta.pivothigh(high + bar_index * 7 % 11, q, 1)\nh(q) => g(q)\nmethod grow(int q) => ta.pivothigh(high + bar_index * 7 % 11, q, 1)\nk(series float q) => ta.pivothigh(high + bar_index * 7 % 11, int(q), 1)\n";
+    let function = |declaration: &str, call: &str| {
+        format!(
+            "f(int l) =>\n    {declaration}\n    x = {}\n    if bar_index % 40 == 39\n        v := v + 1\n    x\n",
+            call.replace("SOURCE", SOURCE)
+        )
+    };
+    let expected = |start: &str| {
+        plots(&run(
+            &script("", &format!("plot(ta.pivothigh({SOURCE}, {start}, 1))")),
+            &[],
+        ))
+    };
+    let grown = expected("2 + int(bar_index / 40)");
+    assert_ne!(grown, expected("2 + 0 * bar_index"), "the width matters");
+    let follows = |source: &str, libraries: &[(String, String)]| {
+        let result = run_with(source, libraries, &[]);
+        assert_eq!(plots(&result), grown, "{source}\n{libraries:?}");
+        assert_eq!(result.diagnostics, [], "{source}\n{libraries:?}");
+    };
+    for declaration in [
+        "var v = l",
+        "var int v = 2",
+        "var series int v = l",
+        "varip v = l",
+        "var float v = l",
+        "var series float v = 2.0",
+    ] {
+        for call in [
+            "ta.pivothigh(SOURCE, int(v), 1)",
+            "ta.pivothigh(SOURCE, math.round(v), 1)",
+            "g(int(v))",
+            "h(int(v))",
+            "int(v).grow()",
+            "k(v)",
+        ] {
+            let body = function(declaration, call);
+            follows(&script(&format!("{HELPERS}{body}"), "plot(f(2))"), &[]);
+        }
+    }
+    // A guard that starts false says nothing about a later bar.
+    follows(
+        &script(
+            HELPERS,
+            "f() =>\n    var series bool go = false\n    var v = 2\n    x = g(v)\n    if go and bar_index % 40 == 39\n        v := v + 1\n    go := true\n    x\nplot(f())",
+        ),
+        &[],
+    );
+    let library = |body: &str| {
+        [(
+            "me/L/1".to_string(),
+            format!("//@version=6\nlibrary(\"L\")\n{HELPERS}{body}"),
+        )]
+    };
+    let import = script("import me/L/1 as lib\n", "plot(lib.f(2))");
+    for body in [
+        function("var v = l", "ta.pivothigh(SOURCE, v, 1)"),
+        function("var v = l", "h(v)"),
+    ] {
+        follows(&import, &library(&format!("export {body}")));
+    }
+    // The library's own variable, read before the `:=` that follows it, and
+    // behind a guard of the library that starts false.
+    for write in [
+        "if bar_index % 40 == 39\n    v := v + 1\n",
+        "if go and bar_index % 40 == 39\n    v := v + 1\ngo := true\n",
+    ] {
+        follows(
+            &import,
+            &library(&format!(
+                "var go = false\nvar v = 2\nx = ta.pivothigh({SOURCE}, v, 1)\n{write}export f(int l) => x\n"
+            )),
+        );
+    }
+    // The variable is the script's and the pivot the library's.
+    let passes = script(
+        "import me/L/1 as lib\n",
+        &format!("{}plot(f(2))", function("var v = l", "lib.pivot(v)")),
+    );
+    follows(
+        &passes,
+        &library(&format!(
+            "export pivot(series int q) => ta.pivothigh({SOURCE}, q, 1)\n"
+        )),
+    );
+}
+
+/// Two calls of one function keep their own widths, and a width that nothing
+/// changes keeps the fixed form beside one that changes.
+#[test]
+fn each_call_keeps_the_width_of_its_own_variable() {
+    let source = script(
+        "g(series int q) => ta.pivothigh(high + bar_index * 7 % 11, q, 1)\nf(start, step) =>\n    var v = start\n    x = g(v)\n    if bar_index % 40 == 39\n        v := v + step\n    x\n",
+        "plot(f(2, 1))\nplot(f(5, -1))\nplot(g(3))",
+    );
+    let twin = script(
+        "",
+        "plot(ta.pivothigh(high + bar_index * 7 % 11, 2 + int(bar_index / 40), 1))\nplot(ta.pivothigh(high + bar_index * 7 % 11, math.max(5 - int(bar_index / 40), 0), 1))\nplot(ta.pivothigh(high + bar_index * 7 % 11, 3, 1))",
+    );
+    // The second width is -1 from bar 240 on, and the run stops there.
+    let legal = |result: &RunResult| -> Vec<Vec<Value>> {
+        result
+            .plots
+            .iter()
+            .map(|plot| plot.values.iter().take(240).cloned().collect())
+            .collect()
+    };
+    let followed = run(&source, &[]);
+    assert_eq!(
+        followed.runtime_errors.len(),
+        1,
+        "{:?}",
+        followed.runtime_errors
+    );
+    assert_eq!(followed.runtime_errors[0].bar_index, Some(240));
+    assert_eq!(legal(&followed), legal(&run(&twin, &[])));
+    let program = format!("{:?}", program(&source).main().code);
+    assert_eq!(program.matches("WindowPivotDynamic").count(), 2);
+    assert_eq!(program.matches("CallTa {").count(), 1);
+}
+
 /// A function with only a fixed window follows a guarded length wherever the
 /// call is, with no warning: pivots, offsets and averages alike.
 #[test]

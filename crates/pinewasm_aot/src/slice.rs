@@ -287,6 +287,7 @@ fn slot_read(instr: &CsilInstr) -> Option<usize> {
         | CsilInstr::WindowMeanDynamic { slot }
         | CsilInstr::WindowExtremumDynamic { slot, .. }
         | CsilInstr::WindowStatisticDynamic { slot, .. }
+        | CsilInstr::WindowPivotDynamic { slot, .. }
         | CsilInstr::EmaSimpleDynamic { slot } => Some(*slot as usize),
         _ => None,
     }
@@ -326,6 +327,7 @@ fn erasable(program: &CsilProgram, instr: &CsilInstr) -> bool {
         | CsilInstr::WindowExtremumDynamic { .. }
         | CsilInstr::WindowStatisticDynamic { .. }
         | CsilInstr::EmaSimpleDynamic { .. }
+        | CsilInstr::WindowPivotDynamic { .. }
         | CsilInstr::CallCollection { .. }
         | CsilInstr::CallTa { .. }
         | CsilInstr::IntAdd
@@ -990,6 +992,7 @@ fn handle_free_nodes(program: &CsilProgram, flow: &Flow) -> Option<Vec<bool>> {
                     | CsilInstr::WindowExtremumDynamic { .. }
                     | CsilInstr::WindowStatisticDynamic { .. }
                     | CsilInstr::EmaSimpleDynamic { .. }
+                    | CsilInstr::WindowPivotDynamic { .. }
                     | CsilInstr::IntAdd
                     | CsilInstr::IntSub
                     | CsilInstr::IntMul
@@ -1453,6 +1456,49 @@ mod tests {
         assert_eq!(conditional_jumps(&random), 1);
         let sliced = project_to_signal(&random, Anchor::Plot(0)).expect("the dead push is erased");
         assert_eq!(conditional_jumps(&sliced.program), 1);
+    }
+
+    #[test]
+    fn a_pivot_with_run_time_widths_is_erased_unless_the_signal_reads_it() {
+        const SIGNAL: &str = "plot(close > open ? 1 : -1, \"Signal\")\n";
+        // What of the pivot is left after slicing for the first plot.
+        let kept = |body: &str| {
+            let count = |program: &CsilProgram| {
+                let pivot =
+                    |instr: &&CsilInstr| matches!(instr, CsilInstr::WindowPivotDynamic { .. });
+                program.main().code.iter().filter(pivot).count()
+            };
+            let whole = program(&format!(
+                "n = bar_index % 3\nph = ta.pivothigh(high, n, 2)\n{body}"
+            ));
+            assert_eq!(count(&whole), 1, "{body}");
+            let sliced = project_to_signal(&whole, Anchor::Plot(0)).expect("something is erased");
+            count(&sliced.program)
+        };
+        for display in [
+            "if not na(ph)\n    label.new(bar_index, ph)\n",
+            "var last = 0.0\nlast := nz(ph, last)\nplot(last)\n",
+            "var peaks = array.new_float()\npeaks.push(ph)\nplot(peaks.size())\n",
+        ] {
+            assert_eq!(kept(&format!("{SIGNAL}{display}")), 0, "{display}");
+        }
+        for signal in [
+            "plot(na(ph) ? 0 : 1, \"Signal\")\n",
+            "var last = 0.0\nif not na(ph)\n    last := ph\nplot(close > last ? 1 : -1, \"Signal\")\n",
+            "var peaks = array.new_float()\npeaks.push(ph)\nplot(peaks.size() > 9 ? 1 : 0, \"Signal\")\n",
+        ] {
+            assert_eq!(kept(signal), 1, "{signal}");
+        }
+        // A pivot is a number, so it does not tie the array that takes it to
+        // the object that the signal reads.
+        assert_eq!(
+            kept(
+                "type Settings\n    float level\nlevels = array.from(1.5, 2.5)\nvar settings = Settings.new(levels.get(0))\n\
+                 plot(close > settings.level ? 1 : -1, \"Signal\")\nplot(na(ph) ? settings.level : ph)\n\
+                 var peaks = array.new_float()\npeaks.push(ph)\nplot(peaks.size())\n"
+            ),
+            0
+        );
     }
 
     #[test]

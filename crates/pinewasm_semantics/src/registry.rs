@@ -2325,6 +2325,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             },
         )
     };
+    // A pivot width that is not fixed for the run is read on every execution
+    // (`pivots.rs`).
     let pivot_bars = |name: &'static str| {
         TaParam::new(
             name,
@@ -2334,6 +2336,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
                 default: None,
             },
         )
+        .accepting(Qualifier::Series)
     };
     let src_len = |name: &'static str, func: TaFunc| {
         ta_engine_function(name, func, vec![src("source"), length()])
