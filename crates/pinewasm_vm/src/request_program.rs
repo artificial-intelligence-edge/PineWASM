@@ -704,8 +704,9 @@ impl Vm {
             bar_is_new: self.bar_is_new,
         };
         let reads_timenow = self.request_program(read.program).reads_timenow;
-        let requested =
-            self.with_run_feed(|feed| Requested::new(feed, read.timeframe, &chart, reads_timenow));
+        let requested = self.with_run_feed(read.timeframe, |feed| {
+            Requested::new(feed, read.timeframe, &chart, reads_timenow)
+        });
         let run = self.run_request_program(read, &requested, live.as_ref(), pc, budget);
         self.live_bars = live;
         let run = run?;

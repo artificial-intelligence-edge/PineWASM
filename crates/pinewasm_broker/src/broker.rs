@@ -244,6 +244,68 @@ fn floor_to_increment(qty: f64, increment: f64) -> f64 {
     }
 }
 
+/// From this many steps (2^51) on, a multiplication and a division by the
+/// increment can move a step count by half a step, so it cannot be recovered.
+const MAX_EXACT_STEPS: f64 = 2_251_799_813_685_248.0;
+
+/// The value [`floor_to_increment`] gives the step count nearest to `qty`, for
+/// a sum or difference of quantities that are whole numbers of steps.
+///
+/// Every filled, open and reserved quantity is such a value. Adding and
+/// subtracting them is not exact in binary, so each result goes through here:
+/// otherwise the error builds up until a quantity falls below its step count
+/// and loses a step, or leaves a remainder far below one. A size that a script
+/// asks for need not be a whole number of steps and must be rounded down
+/// instead. At an increment of 1 this changes nothing.
+fn whole_steps(qty: f64, increment: f64) -> f64 {
+    let steps = libm::rint(qty / increment);
+    if steps.abs() < MAX_EXACT_STEPS {
+        steps * increment
+    } else {
+        qty
+    }
+}
+
+/// How far script arithmetic on quantities of up to `scale` can miss the exact
+/// result: a few units in the last place of `scale`. The step cap keeps it
+/// below any real difference between two tradable quantities.
+fn qty_roundoff(scale: f64, increment: f64) -> f64 {
+    (scale * f64::EPSILON * 8.0).min(increment * 0.5)
+}
+
+/// `percent` percent of `qty`, a whole number of steps, rounded down to one.
+///
+/// A percentage such as 33.3, and the hundredth of one such as 70, has no exact
+/// binary value, so a product can land on the wrong side of a step. No
+/// allowance is right for every size: on a large lot it would exceed the
+/// distance of a percentage that really ends between two steps. A percentage
+/// of up to seven decimals is therefore read back as the integer ratio it
+/// stands for, and the steps are counted in integers. Any other percentage,
+/// such as `100 / 3`, is multiplied with an allowance for the rounding.
+fn percent_of_qty(qty: f64, percent: f64, increment: f64) -> f64 {
+    if percent >= 100.0 {
+        return qty;
+    }
+    let steps = libm::rint(qty / increment);
+    if steps < MAX_EXACT_STEPS {
+        for scale in [
+            1_u64, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000,
+        ] {
+            let digits = libm::rint(percent * scale as f64);
+            // A script that computes the percentage, as in `100 * 0.57`, can
+            // miss the decimal by a few units in the last place of 100.
+            if (percent - digits / scale as f64).abs() <= 100.0 * f64::EPSILON * 8.0 {
+                // `whole` and `digits` are at most 10^9: no product overflows.
+                let (steps, digits, whole) = (steps as u64, digits as u64, 100 * scale);
+                let filled = steps / whole * digits + steps % whole * digits / whole;
+                return filled as f64 * increment;
+            }
+        }
+    }
+    let product = qty * (percent / 100.0);
+    floor_to_increment(product + qty_roundoff(product, increment), increment)
+}
+
 /// One placed-but-unfilled order in the book.
 #[derive(Debug, Clone)]
 pub struct PendingOrder {
@@ -335,6 +397,15 @@ impl OcaType {
             _ => Self::None,
         }
     }
+}
+
+/// The open and the first available market price can differ inside a bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FillWindow {
+    Bar,
+    Segment,
+    AfterCrossing,
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1000,7 +1071,7 @@ impl Broker {
 
     /// The signed size of the open position.
     pub fn position_size(&self) -> f64 {
-        self.lots.iter().map(|l| l.qty).sum()
+        self.sum_quantities(self.lots.iter().map(|lot| lot.qty))
     }
 
     /// The three-way direction of the open position. `f64::signum` returns
@@ -1651,6 +1722,67 @@ impl Broker {
         floor_to_increment(qty, self.mincontract)
     }
 
+    fn whole_steps(&self, qty: f64) -> f64 {
+        whole_steps(qty, self.mincontract)
+    }
+
+    /// Add the step counts of filled lots or reservations. Rounding just
+    /// the final sum can lose a whole step when many small lots follow a
+    /// large one. Beyond the recoverable range keep the original sum.
+    fn sum_quantities(&self, quantities: impl Iterator<Item = f64>) -> f64 {
+        if self.mincontract == 1.0 {
+            return quantities.sum();
+        }
+        // Match f64::sum for an empty position, including its sign bit on
+        // the results wire, just as for whole contracts above.
+        let mut steps = -0.0;
+        let mut total = -0.0;
+        for qty in quantities {
+            steps += libm::rint(qty / self.mincontract);
+            total += qty;
+        }
+        if steps.abs() < MAX_EXACT_STEPS {
+            steps * self.mincontract
+        } else {
+            total
+        }
+    }
+
+    /// What a request to close `requested` out of `open` takes, where the
+    /// trades it names opened with `initial`. A script can work out the rest of
+    /// a trade, for example as entry less closed, and miss it by the rounding
+    /// of that subtraction. Such a request takes all of `open`; any smaller one
+    /// rounds down to the step.
+    fn closing_qty(&self, requested: f64, open: f64, initial: f64) -> f64 {
+        let tolerance = qty_roundoff(open, self.mincontract);
+        // A large initial quantity can make its error allowance a sizeable
+        // fraction of the final step. Accept that larger error only when
+        // the request actually matches the subtraction of whole steps.
+        if requested >= open - tolerance
+            || (requested >= open - qty_roundoff(initial, self.mincontract)
+                && (requested - (initial - self.whole_steps(initial - open))).abs() <= tolerance)
+        {
+            open
+        } else {
+            self.quantize_qty(requested)
+        }
+    }
+
+    /// The quantity `order` executes at `price` when it can close `open`,
+    /// opened with `initial` (both zero when its direction does not oppose the
+    /// position). A `strategy.order` for more than that keeps its own size,
+    /// because the excess opens the other direction.
+    fn order_qty(&self, order: &PendingOrder, open: f64, initial: f64, price: f64) -> f64 {
+        let closes_only = |qty: f64| {
+            order.reduce_only
+                || (!order.is_entry && qty <= open + qty_roundoff(initial, self.mincontract))
+        };
+        match order.magnitude {
+            Some(qty) if closes_only(qty) => self.closing_qty(qty, open, initial),
+            magnitude => self.resolve_qty(magnitude, price),
+        }
+    }
+
     /// Commission charged for filling `qty` contracts at `price`.
     fn commission_for(&self, qty: f64, price: f64) -> f64 {
         let qty = qty.abs();
@@ -1970,13 +2102,13 @@ impl Broker {
         let Some(lot) = self.lots.iter().find(|lot| lot.id == lot_id) else {
             return 0.0;
         };
-        let reserved: f64 = self
-            .pending
-            .iter()
-            .filter(|order| order.target_lot == Some(lot_id))
-            .filter_map(|order| order.magnitude)
-            .sum();
-        (lot.qty.abs() - reserved).max(0.0)
+        let reserved = self.sum_quantities(
+            self.pending
+                .iter()
+                .filter(|order| order.target_lot == Some(lot_id))
+                .filter_map(|order| order.magnitude),
+        );
+        self.whole_steps(lot.qty.abs() - reserved).max(0.0)
     }
 
     /// Reconcile live child reservations after another order closes a trade
@@ -1985,12 +2117,12 @@ impl Broker {
     /// shrink or disappear when the remaining trade quantity cannot satisfy
     /// their reservations.
     fn reconcile_exit_reservations(&mut self) {
+        let mincontract = self.mincontract;
         let mut capacities: Vec<(u64, f64)> = self
             .lots
             .iter()
             .map(|lot| (lot.id, lot.qty.abs()))
             .collect();
-        let mincontract = self.mincontract;
         for order in &mut self.pending {
             let Some(lot_id) = order.target_lot else {
                 continue;
@@ -1999,14 +2131,9 @@ impl Broker {
                 order.magnitude = Some(0.0);
                 continue;
             };
-            let requested = order.magnitude.unwrap_or(0.0).min(*available);
-            let reserved = if requested >= *available {
-                *available
-            } else {
-                floor_to_increment(requested, mincontract)
-            };
+            let reserved = order.magnitude.unwrap_or(0.0).min(*available);
             order.magnitude = Some(reserved);
-            *available = (*available - reserved).max(0.0);
+            *available = whole_steps(*available - reserved, mincontract).max(0.0);
         }
         self.pending.retain(|order| {
             order.target_lot.is_none() || order.magnitude.is_some_and(|qty| qty > 0.0)
@@ -2138,22 +2265,23 @@ impl Broker {
     /// `qty_percent` size the call across that complete trade set, then the
     /// quantity is reserved FIFO per lot. Calls are processed in source order,
     /// so earlier children reduce what later calls can claim from each trade.
+    ///
+    /// A call for everything that is still unreserved takes all of it, and any
+    /// smaller one rounds down to the quantity step.
     fn add_exit_children<'a>(
         &mut self,
         template: &PersistentExit,
         lot_ids: impl IntoIterator<Item = &'a u64>,
     ) {
-        let lot_ids: Vec<u64> = lot_ids.into_iter().copied().collect();
-        let applicable_qty: f64 = lot_ids
-            .iter()
-            .filter_map(|lot_id| self.lots.iter().find(|lot| lot.id == *lot_id))
-            .map(|lot| lot.qty.abs())
-            .sum();
-        let initial_qty: f64 = lot_ids
-            .iter()
-            .filter_map(|lot_id| self.lots.iter().find(|lot| lot.id == *lot_id))
-            .map(|lot| lot.initial_qty)
-            .sum();
+        let lots: Vec<(u64, f64)> = lot_ids
+            .into_iter()
+            .map(|lot_id| (*lot_id, self.unreserved_lot_qty(*lot_id)))
+            .collect();
+        let initial_qty = self.sum_quantities(
+            lots.iter()
+                .filter_map(|(lot_id, _)| self.lots.iter().find(|lot| lot.id == *lot_id))
+                .map(|lot| lot.initial_qty),
+        );
         let requested = if let Some(qty) = template.qty {
             if qty.is_finite() && qty > 0.0 {
                 qty
@@ -2162,38 +2290,34 @@ impl Broker {
             }
         } else if let Some(percent) = template.qty_percent {
             if percent.is_finite() && percent > 0.0 {
-                initial_qty * percent / 100.0
+                percent_of_qty(initial_qty, percent, self.mincontract)
             } else {
                 0.0
             }
         } else {
-            applicable_qty
+            f64::INFINITY
         };
-        let mut remaining_request = if requested >= applicable_qty {
-            applicable_qty
-        } else {
-            self.quantize_qty(requested)
-        };
+        if requested <= 0.0 {
+            return;
+        }
+        let unreserved = self.sum_quantities(lots.iter().map(|(_, available)| *available));
+        let mut remaining_request = self.closing_qty(requested, unreserved, initial_qty);
+        if remaining_request >= unreserved {
+            // Every lot in full, even where a sum of them is not exact.
+            remaining_request = f64::INFINITY;
+        }
 
-        for lot_id in lot_ids {
-            if remaining_request <= 0.0 {
-                break;
+        for (lot_id, available) in lots {
+            let reserved = remaining_request.min(available);
+            if reserved <= 0.0 {
+                continue;
             }
             let Some(lot) = self.lots.iter().find(|lot| lot.id == lot_id) else {
                 continue;
             };
-            let available = self.unreserved_lot_qty(lot_id);
-            if available <= 0.0 {
-                continue;
-            }
-            let reserved = if remaining_request >= available {
-                available
-            } else {
-                self.quantize_qty(remaining_request)
-            };
             if let Some(order) = self.exit_child_for_lot(template, lot, reserved) {
                 self.upsert_pending(order);
-                remaining_request = (remaining_request - reserved).max(0.0);
+                remaining_request = self.whole_steps(remaining_request - reserved);
             }
         }
     }
@@ -2293,11 +2417,14 @@ impl Broker {
     /// orders reduced to zero, while `cancel` removes every later-tick peer in
     /// the same `(name, type)` group. Peers that can execute on the same tick
     /// are left unaffected, so [`Broker::process_fills`] selects that batch
-    /// before calling this helper.
+    /// before calling this helper. `position` and `initial_qty` are the open
+    /// position's size and [`Self::initial_qty_of`] before the fill, which is
+    /// what the peers were sized against.
     fn apply_oca_to_orders(
         &self,
         filled: &PendingOrder,
         filled_qty: f64,
+        (position, initial_qty): (f64, f64),
         reference_price: f64,
         orders: &mut Vec<PendingOrder>,
     ) {
@@ -2314,8 +2441,13 @@ impl Broker {
                 OcaType::None => orders.push(candidate),
                 OcaType::Cancel => {}
                 OcaType::Reduce => {
-                    let current = self.resolve_qty(candidate.magnitude, reference_price);
-                    let remaining = self.quantize_qty((current - filled_qty).max(0.0));
+                    let (open, initial) = if position.signum() == candidate.sign.signum() {
+                        (0.0, 0.0)
+                    } else {
+                        (position.abs(), initial_qty)
+                    };
+                    let current = self.order_qty(&candidate, open, initial, reference_price);
+                    let remaining = self.whole_steps(current - filled_qty);
                     if remaining > 0.0 {
                         candidate.magnitude = Some(remaining);
                         orders.push(candidate);
@@ -2559,29 +2691,23 @@ impl Broker {
         if size == 0.0 {
             return 0;
         }
+        let initial_qty = self.initial_qty_of(target_entry.as_deref());
         // The closing order is opposite the position sign. An explicit zero is
         // a zero-sized close; it must not fall through to the default full size.
         let close_qty = if let Some(q) = qty {
             if !q.is_finite() || q <= 0.0 {
                 return 0;
             }
-            q.min(size.abs())
+            q
         } else if let Some(p) = qty_percent {
             if !p.is_finite() || p <= 0.0 {
                 return 0;
             }
-            (size.abs() * (p / 100.0)).min(size.abs())
+            percent_of_qty(size.abs(), p, self.mincontract)
         } else {
             size.abs()
         };
-        // A full close consumes the actual remaining lots. Re-quantizing a
-        // floating-point remainder can discard a whole contract step after
-        // several partial fills.
-        let close_qty = if close_qty >= size.abs() {
-            size.abs()
-        } else {
-            self.quantize_qty(close_qty)
-        };
+        let close_qty = self.closing_qty(close_qty, size.abs(), initial_qty);
         if close_qty <= 0.0 {
             return 0;
         }
@@ -2765,13 +2891,24 @@ impl Broker {
     fn close_target_size(&self, entry_id: Option<&str>) -> f64 {
         match entry_id.filter(|id| !id.is_empty()) {
             None => self.position_size(),
-            Some(id) => self
-                .lots
-                .iter()
-                .filter(|lot| lot.entry_id == id)
-                .map(|lot| lot.qty)
-                .sum(),
+            Some(id) => self.sum_quantities(
+                self.lots
+                    .iter()
+                    .filter(|lot| lot.entry_id == id)
+                    .map(|lot| lot.qty),
+            ),
         }
+    }
+
+    /// The initial quantity of the lots [`Self::close_target_size`] sums.
+    fn initial_qty_of(&self, entry_id: Option<&str>) -> f64 {
+        let entry_id = entry_id.filter(|id| !id.is_empty());
+        self.sum_quantities(
+            self.lots
+                .iter()
+                .filter(|lot| entry_id.is_none_or(|id| lot.entry_id == id))
+                .map(|lot| lot.initial_qty),
+        )
     }
 
     fn entry_direction_allowed(&self, qty_sign: f64) -> bool {
@@ -2796,8 +2933,42 @@ impl Broker {
         close: f64,
         market_at_close: bool,
     ) -> usize {
+        let window = if market_at_close {
+            FillWindow::Close
+        } else {
+            FillWindow::Bar
+        };
+        self.process_pending(bar, [open, high, low, close], window)
+            .0
+    }
+
+    /// Advance one historical tick. The previous price anchors crossings
+    /// for resting orders. A market order could first trade at this tick.
+    /// Return the fill count and whether all fills preceded the endpoint.
+    pub fn process_tick_segment(&mut self, bar: usize, previous: f64, price: f64) -> (usize, bool) {
+        self.process_pending(
+            bar,
+            [previous, previous.max(price), previous.min(price), price],
+            FillWindow::Segment,
+        )
+    }
+
+    /// A resting order filled before the end of a segment. A market
+    /// order from the resulting calculation can trade at the endpoint.
+    /// Do not walk the segment twice for resting or trailing orders.
+    pub fn fill_markets_after_crossing(&mut self, bar: usize, price: f64) {
+        let (fills, _) = self.process_pending(bar, [price; 4], FillWindow::AfterCrossing);
+        self.immediate_fill_count = self.immediate_fill_count.saturating_add(fills);
+    }
+
+    fn process_pending(
+        &mut self,
+        bar: usize,
+        [open, high, low, close]: [f64; 4],
+        window: FillWindow,
+    ) -> (usize, bool) {
         let mut queued_fills = 0;
-        if !market_at_close
+        if matches!(window, FillWindow::Bar | FillWindow::Segment)
             && self
                 .pending_close_margin
                 .is_some_and(|(queued, _)| queued < bar)
@@ -2832,7 +3003,7 @@ impl Broker {
             }
         }
         if self.pending.is_empty() {
-            return queued_fills;
+            return (queued_fills, false);
         }
         let open = self.quantize_fill_price(open);
         let high = self.quantize_fill_price(high);
@@ -2847,7 +3018,7 @@ impl Broker {
         let mut executable = Vec::new();
         let mut still_pending = Vec::new();
         for mut order in orders {
-            match self.fill_price(&mut order, open, high, low, close, market_at_close) {
+            match self.fill_price(&mut order, open, high, low, close, window) {
                 Some((raw_price, kind)) => executable.push((order, raw_price, kind)),
                 None => {
                     // Market orders always fill; a resting limit/stop that did
@@ -2857,6 +3028,7 @@ impl Broker {
             }
         }
 
+        let mut filled_at_end = queued_fills != 0;
         let mut fills = queued_fills;
         for (order, raw_price, kind) in executable {
             // Existing trades reach the order's actual fill price before a
@@ -2868,17 +3040,25 @@ impl Broker {
             self.update_maximum_margin_used(raw_price);
             let mut executed_order = order.clone();
             executed_order.comment = Self::comment_for_fill(&order, kind);
-            let position_sign_before = self.position_sign();
+            let position_before = (self.position_size(), self.initial_qty_of(None));
+            let position_sign_before = Self::position_sign_for(position_before.0);
             let filled_qty = self.execute_fill(&executed_order, raw_price, kind, bar);
             self.discard_deferred_opening_placement(order.opening_placement_id);
             if filled_qty > 0.0 {
                 fills += 1;
+                filled_at_end |= raw_price == close;
                 self.record_order_fill_alert(&order, kind, bar);
                 self.note_script_fill(bar, raw_price);
                 // Only orders that were ineligible on this tick remain subject
                 // to OCA cancellation/reduction. Every order in `executable`
                 // keeps the quantity selected at the tick boundary.
-                self.apply_oca_to_orders(&order, filled_qty, raw_price, &mut still_pending);
+                self.apply_oca_to_orders(
+                    &order,
+                    filled_qty,
+                    position_before,
+                    raw_price,
+                    &mut still_pending,
+                );
                 let position_sign_after = self.position_sign();
                 if position_sign_after == 0.0 {
                     // A persistent no-from-entry exit ends when its position
@@ -2914,7 +3094,7 @@ impl Broker {
             self.reconcile_exit_reservations();
             self.prune_deferred_named_exits();
         }
-        fills
+        (fills, fills > 0 && !filled_at_end)
     }
 
     /// The fill mode of `process_orders_on_close`.
@@ -2943,15 +3123,24 @@ impl Broker {
         high: f64,
         low: f64,
         close: f64,
-        market_at_close: bool,
+        window: FillWindow,
     ) -> Option<(f64, FillKind)> {
         let buy = order.sign > 0.0;
+        if window == FillWindow::AfterCrossing
+            && (order.limit.is_some() || order.stop.is_some() || order.trail_activation.is_some())
+        {
+            return None;
+        }
         // Reference price for a plain market fill.
-        let market = if market_at_close { close } else { open };
+        let market = if window == FillWindow::Bar {
+            open
+        } else {
+            close
+        };
         // Orders created during the bar-close execution did not exist while
         // the bar traversed its high/low. Their optional close-tick fill
         // attempt may inspect only the closing tick, never earlier OHLC.
-        let (open, high, low) = if market_at_close {
+        let (open, high, low) = if window == FillWindow::Close {
             (close, close, close)
         } else {
             (open, high, low)
@@ -3356,28 +3545,32 @@ impl Broker {
         };
         let fill_price = self.quantize_fill_price(slipped_price);
         self.update_maximum_margin_used(fill_price);
+        let position = self.position_size();
+        // What the order can close: its lot, or the trades it names.
+        let (closing_size, initial_qty) = if position.signum() == sign {
+            (0.0, 0.0)
+        } else {
+            order
+                .target_lot
+                .and_then(|id| self.lots.iter().find(|lot| lot.id == id))
+                .map_or_else(
+                    || {
+                        let target = order.target_entry.as_deref();
+                        (
+                            self.close_target_size(target).abs(),
+                            self.initial_qty_of(target),
+                        )
+                    },
+                    |lot| (lot.qty.abs(), lot.initial_qty),
+                )
+        };
         // Resolve the order magnitude (`None` => the strategy default, which is
         // price-dependent for cash/percent sizings).
-        let closing_size = order
-            .target_lot
-            .and_then(|id| {
-                self.lots
-                    .iter()
-                    .find(|lot| lot.id == id)
-                    .map(|lot| lot.qty.abs())
-            })
-            .unwrap_or_else(|| self.close_target_size(order.target_entry.as_deref()).abs());
-        let base_requested =
-            if order.reduce_only && order.magnitude.is_some_and(|q| q >= closing_size) {
-                closing_size
-            } else {
-                self.resolve_qty(order.magnitude, fill_price)
-            };
+        let base_requested = self.order_qty(order, closing_size, initial_qty, fill_price);
         if base_requested <= 0.0 {
             return 0.0;
         }
 
-        let position = self.position_size();
         // How much of this fill closes opposite lots vs. opens new exposure.
         let closing_capacity = if position != 0.0 && position.signum() != sign {
             position.abs()
@@ -3401,7 +3594,7 @@ impl Broker {
         } else if order.is_entry {
             base_requested
         } else {
-            self.quantize_qty((base_requested - close_qty).max(0.0))
+            self.whole_steps(base_requested - close_qty).max(0.0)
         };
 
         // `strategy.risk.max_position_size` applies to `strategy.entry()` only.
@@ -3495,7 +3688,7 @@ impl Broker {
         // 1) Close opposite lots FIFO, realizing PnL.
         if close_qty > 0.0 {
             let mut to_close = close_qty;
-            while to_close > 1e-12 && !self.lots.is_empty() {
+            while to_close > 0.0 && !self.lots.is_empty() {
                 let lot_index = if self.close_entries_rule == "ANY" {
                     if let Some(target_lot) = order.target_lot {
                         let Some(index) = self.lots.iter().position(|lot| lot.id == target_lot)
@@ -3611,15 +3804,8 @@ impl Broker {
                     }),
                 });
                 // Reduce or remove the lot.
-                let new_qty = lot_qty - closed;
-                // Summing then subtracting several lots can leave binary
-                // roundoff even when the request covers the whole position.
-                // Bound cleanup below a real tradable increment: a large
-                // position must never make one remaining contract into dust.
-                let qty_roundoff = (lot_qty * f64::EPSILON * 8.0)
-                    .max(1e-12)
-                    .min(self.mincontract * 0.5);
-                if new_qty <= qty_roundoff {
+                let new_qty = self.whole_steps(lot_qty - closed);
+                if new_qty <= 0.0 {
                     self.lots.remove(lot_index);
                 } else {
                     let remaining_ratio = new_qty / lot_qty;
@@ -3629,7 +3815,7 @@ impl Broker {
                     lot.max_runup *= remaining_ratio;
                     lot.max_drawdown *= remaining_ratio;
                 }
-                to_close -= closed;
+                to_close = self.whole_steps(to_close - closed);
             }
         }
 
@@ -7369,6 +7555,8 @@ mod tests {
         let flat = broker.position_size();
         assert_eq!(flat, 0.0);
         assert!(flat.is_sign_negative());
+        let fractional = Broker::new_with_symbol(&config(), 1.0, 1.0, 0.001, "USD");
+        assert_eq!(fractional.position_size().to_bits(), flat.to_bits());
         assert_eq!(flat.signum(), -1.0);
         assert_eq!(broker.position_sign(), 0.0);
         assert_eq!(Broker::position_sign_for(0.0_f64), 0.0);
