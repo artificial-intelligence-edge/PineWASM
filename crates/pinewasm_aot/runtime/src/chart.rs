@@ -32,7 +32,7 @@
 
 use pinewasm_csil::CsilProgram;
 use pinewasm_vm::{
-    aot_host::{SiteSpec, VmHost},
+    aot_host::{native_status, SiteSpec, VmHost},
     AlertEvent, MarketData, RunOptions,
 };
 use serde::{Deserialize, Serialize};
@@ -510,6 +510,50 @@ pub extern "C" fn pinewasm_rt_chart_vm_strings(site: u32, bar: u32, room: i64) -
         .vm_call_metered(site, bar, scratch_cells(state), room);
     stack_guard::check();
     left
+}
+
+/// The usual metered host protocol twice, with no intermediate return to
+/// emitted code. Both calls enter the VM at the original PC, preserving
+/// allocations, interning, broker progress and the exact failing operation.
+#[no_mangle]
+pub extern "C" fn pinewasm_rt_chart_vm_format_concat(
+    site: u32,
+    bar: u32,
+    room: i64,
+    pc: u32,
+) -> i64 {
+    let Some(state) = state() else {
+        return -i64::from(STATUS_ABI_MISMATCH);
+    };
+    let Some(tail) = site.checked_add(1) else {
+        return -i64::from(STATUS_ABI_MISMATCH);
+    };
+    let cells = scratch_cells(state);
+    let left = cells[1];
+    cells[1] = cells[2];
+    cells[3] = 0;
+    let room = state.host.vm_call_metered(site, bar, cells, room);
+    stack_guard::check();
+    if room < 0 {
+        return room;
+    }
+    cells[3] = 1;
+    // The emitter checked run >= bar before the first call. Both counters
+    // lose the same amount, so only the bar counter can fail first. The
+    // caller mirrors the entire delta including this second dispatch.
+    if cells[0] == 0 {
+        let status = state
+            .host
+            .native_stop(native_status::BUDGET_EXCEEDED, pc, bar, cells);
+        stack_guard::check();
+        return -i64::from(status);
+    }
+    cells[0] = cells[0].wrapping_sub(1);
+    cells[2] = cells[1];
+    cells[1] = left;
+    let room = state.host.vm_call_metered(tail, bar, cells, room);
+    stack_guard::check();
+    room
 }
 
 /// What is left of the run's string budget. The interpreter reserves string

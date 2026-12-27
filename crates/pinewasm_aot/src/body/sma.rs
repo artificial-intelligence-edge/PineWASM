@@ -2,7 +2,7 @@
 //! bar history: the fixed and run-time-length `ta.sma`, and the
 //! run-time-length `ta.wma`.
 use super::{mem_f64, mem_u32_at, BodyEmitter, VTy};
-use crate::emit::{self, SMA_META_BYTES};
+use crate::emit::{self, SmaLayout, SMA_META_BYTES};
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
 
 fn float_at(offset: u32) -> MemArg {
@@ -13,16 +13,26 @@ fn float_at(offset: u32) -> MemArg {
 }
 
 impl BodyEmitter<'_, '_> {
-    /// Address the dense observation cell, with the state's base in t32a.
-    fn sma_cell_addr(&mut self, observation: u32, mask: u32) {
+    /// Push a cell address and return the offset for its load or store.
+    /// Fixed cells follow the metadata at t32a. Run-sized cells begin at
+    /// their lane global, which `prepare` recomputes on every evaluation.
+    fn sma_cell_addr(&mut self, observation: u32, state: SmaLayout) -> MemArg {
+        let (base, offset) = match state.lane {
+            Some(lane) => (
+                I::GlobalGet(self.ctx.globals.observation_lane[lane as usize]),
+                0,
+            ),
+            None => (I::LocalGet(self.ctx.locals.t32a), SMA_META_BYTES),
+        };
         self.f
-            .instruction(&I::LocalGet(self.ctx.locals.t32a))
+            .instruction(&base)
             .instruction(&I::LocalGet(observation))
-            .instruction(&I::I32Const(mask as i32))
+            .instruction(&I::I32Const(state.mask as i32))
             .instruction(&I::I32And)
             .instruction(&I::I32Const(3))
             .instruction(&I::I32Shl)
             .instruction(&I::I32Add);
+        float_at(offset)
     }
 
     pub(super) fn emit_window_mean(&mut self, slot: u32, length: u32) {
@@ -110,11 +120,11 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::LocalGet(l.t32b))
             .instruction(&I::I32Ne)
             .instruction(&I::If(BlockType::Empty));
-        self.sma_cell_addr(l.t32c, state.mask);
+        let cell = self.sma_cell_addr(l.t32c, state);
         self.f
             .instruction(&I::LocalGet(l.t32a))
             .instruction(&I::F64Load(float_at(16)))
-            .instruction(&I::F64Store(float_at(SMA_META_BYTES)))
+            .instruction(&I::F64Store(cell))
             .instruction(&I::End)
             .instruction(&I::LocalGet(l.t32c))
             .instruction(&I::LocalSet(l.t32b))
@@ -148,14 +158,14 @@ impl BodyEmitter<'_, '_> {
             self.f.instruction(&I::LocalSet(l.tf0));
         }
         self.f.instruction(&I::LocalGet(l.t32a));
-        self.sma_cell_addr(l.t32b, state.mask);
+        let cell = self.sma_cell_addr(l.t32b, state);
         self.f
-            .instruction(&I::F64Load(float_at(SMA_META_BYTES)))
+            .instruction(&I::F64Load(cell))
             .instruction(&I::F64Store(float_at(16)));
-        self.sma_cell_addr(l.t32b, state.mask);
+        let cell = self.sma_cell_addr(l.t32b, state);
         self.f
             .instruction(&I::LocalGet(l.tf0))
-            .instruction(&I::F64Store(float_at(SMA_META_BYTES)))
+            .instruction(&I::F64Store(cell))
             .instruction(&I::LocalGet(l.t32b))
             .instruction(&I::I32Const(1))
             .instruction(&I::I32Add)
@@ -191,9 +201,9 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::LocalSet(l.wm_i))
             .instruction(&I::Loop(BlockType::Empty));
         // Sum oldest to newest in exactly the interpreter's arithmetic order.
-        self.sma_cell_addr(l.wm_i, state.mask);
+        let cell = self.sma_cell_addr(l.wm_i, state);
         self.f
-            .instruction(&I::F64Load(float_at(SMA_META_BYTES)))
+            .instruction(&I::F64Load(cell))
             .instruction(&I::LocalGet(l.wm_sum))
             .instruction(&I::F64Add)
             .instruction(&I::LocalSet(l.wm_sum))
@@ -242,9 +252,9 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::Loop(BlockType::Empty))
             .instruction(&I::LocalGet(l.wm_sum))
             .instruction(&I::LocalGet(weight));
-        self.sma_cell_addr(l.wm_i, state.mask);
+        let cell = self.sma_cell_addr(l.wm_i, state);
         self.f
-            .instruction(&I::F64Load(float_at(SMA_META_BYTES)))
+            .instruction(&I::F64Load(cell))
             .instruction(&I::F64Mul)
             .instruction(&I::F64Add)
             .instruction(&I::LocalSet(l.wm_sum))

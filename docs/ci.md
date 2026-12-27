@@ -23,8 +23,9 @@ validation. Their `CI result` job fails without checking out their code; see
 Every job uses a reviewed GitHub-hosted runner image. The workflows check the
 repository name and immutable numeric ID, independently
 of repository visibility. Forks and copies cannot report their validation as
-PineWASM's own. See [platform support](platform-support.md) for the host,
-target, and feature matrix.
+PineWASM's own. Setting `ENABLE_WINDOWS_CI` to `true` fails planning because
+there is no approved Windows job. See [platform support](platform-support.md)
+for the host, target, and feature matrix.
 
 Tests behind a crate feature, such as the `aeneas` extraction roots and the
 tests that compare them with the shipped code, run only in the `all-features`

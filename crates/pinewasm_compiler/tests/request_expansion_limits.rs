@@ -358,6 +358,32 @@ fn a_variable_read_twice_per_line_does_not_double_the_work_without_end() {
 }
 
 #[test]
+fn a_requested_helper_reads_three_preceding_variables_per_link() {
+    use std::fmt::Write;
+
+    let mut body = String::from("v0 = close\n");
+    for i in 1_usize..=60 {
+        writeln!(
+            body,
+            "v{i} = v{} + v{} + v{}",
+            i - 1,
+            i.saturating_sub(2),
+            i.saturating_sub(3)
+        )
+        .unwrap();
+    }
+    // The helper reads the last variable even though it returns its argument.
+    // Expanding that read as a tree would repeat each earlier definition.
+    body.push_str("f(float x) =>\n    y = v60\n    x\n");
+    body.push_str(r#"plot(request.security(syminfo.tickerid, "D", f(close)))"#);
+    let what = "three reads per link in a helper";
+    let result = compile_script(&body);
+    assert!(result.success, "{what}: {:?}", result.diagnostics);
+    let expected: Vec<_> = (1..=30).map(|i| Value::Float(f64::from(i))).collect();
+    assert_eq!(plotted(what, &body, expected.len()), expected);
+}
+
+#[test]
 fn realtime_offset_conditions_share_the_limit() {
     // The condition that picks a history offset is followed through the
     // parameters of the calls that lead to it, here read twice per call.

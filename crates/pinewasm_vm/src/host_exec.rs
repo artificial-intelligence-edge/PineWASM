@@ -581,6 +581,13 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
         let src = self.pop(pc)?;
+        if self.drawing_retired(&src) {
+            return Err(self.fail(
+                RuntimeErrorKind::NaFieldAccess,
+                "cannot copy a deleted or evicted drawing".into(),
+                pc,
+            ));
+        }
         let h = self.object_handle(&src, pc)?;
         let field_count = match self.heap.get(h) {
             Some(HeapObj::Object { fields, .. }) => fields.len(),
@@ -656,6 +663,9 @@ impl Vm {
         // below it.
         let value = self.pop(pc)?;
         let obj = self.pop(pc)?;
+        if self.drawing_retired(&obj) {
+            return Ok(());
+        }
         let h = self.object_handle(&obj, pc)?;
         let idx = field_idx as usize;
         match self.heap.get_mut(h) {
@@ -678,6 +688,29 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    /// Drawing aliases in slots, collections and module memory share a handle.
+    /// Consult the same live list as *.all instead of rewriting those stores
+    /// on every eviction. The list is bounded by the drawing cap and restored
+    /// with the heap on every realtime rollback. Tables have separate lifetime
+    /// markers for replacement, and chart points have no live list.
+    pub(crate) fn drawing_retired(&self, value: &Value) -> bool {
+        let Value::Ref(handle) = value else {
+            return false;
+        };
+        let Some(HeapObj::Object { type_id, .. }) = self.heap.get(*handle) else {
+            return false;
+        };
+        let Some(ty) = self.program.object_types.get(*type_id as usize) else {
+            return false;
+        };
+        let Some(kind) = DrawKind::from_tag(&ty.name) else {
+            return false;
+        };
+        kind != DrawKind::Table
+            && DrawingRegistry::slot_of(kind)
+                .is_some_and(|slot| !self.drawings.live[slot].contains(handle))
     }
 
     #[inline]
@@ -1374,7 +1407,12 @@ impl Vm {
                         let extra = (combined as u64).saturating_sub(1);
                         self.charge_extra_work(budget, extra, pc)?;
                         self.reserve_string_bytes(combined, pc)?;
-                        Value::String(format!("{l}{r}"))
+                        // The charge already established the exact UTF-8
+                        // length. Build the result in one allocation.
+                        let mut text = String::with_capacity(combined);
+                        text.push_str(l);
+                        text.push_str(r);
+                        Value::String(text)
                     }
                 }
                 Err(crate::vm_ops::OpMismatch) => {
