@@ -95,7 +95,7 @@ The reviewed runtime checksums for this source revision are:
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
 | `pinewasm_aot_runtime_standalone_wasm.wasm` | `b6c17af1977251ecda4fe0d612609a2becf43d6048adfb49edb09572bd5dc2e0` |
-| `pinewasm_aot_runtime_broker.wasm` | `b5b990330b43baea3812e8aa01d39dd09ad49de444b15949a091f41580842d10` |
+| `pinewasm_aot_runtime_broker.wasm` | `49b1c9de9148cccb50dd18c94dac5eeaf7e929d59bafcf87024a398aef4a6804` |
 | `pinewasm_aot_runtime_ta.wasm` | `2dfd7955bb25c5589e5e01a9f1961120912a018cb09d5dca7a15a8ff7174d210` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -144,17 +144,24 @@ native backend to use WebAssembly values and typed memory lanes:
 | color            | packed `i32` RGBT (whole transparency)            | `0xFFFF_FFFF`       |
 | string/reference | `i32` handle                                     | `-1`                |
 
-The color row carries exact RGB bytes and a whole transparency percentage,
-not selected palette-source identity. A program that reads `input.color`
-therefore selects the interpreter-hosted universal artifact; strict native
-and standalone entry points report `color input provenance`. Fractional or
-unproven transparency also uses the hosted tier. The full interpreter result
-retains `paletteIndices`, including independent inputs or fractional constants
-that happen to paint identical RGBA. Native constant-color lanes map exact
-RGBT values and roles to the compiler palette before paint quantization;
-the frontend rejects cached native artifacts with unrepresentable palette
-sources. This boundary preserves execution semantics but can reduce native
-coverage for color-input programs outside the pinned fixture census.
+The packed color cell carries exact RGB bytes and a whole transparency
+percentage. It has no room for the identity of the selected input. The
+compiler and the imported host both check how a color input is used. They
+follow selections, local variables and history. An unused input, a channel
+read such as `color.r(c)`, an `na` check or a new color made with
+`color.new(c, 40)` can use the packed cell. A fractional transparency in
+an override still requires interpreter replay (`ABI_MISMATCH`). A standalone
+module uses the declared color default. A linked chart uses the host's
+color handle even when the script reads only the channels.
+
+If the input can reach a display, comparison, heap write or another use
+whose handling of identity is unknown, strict native analysis reports
+`color input provenance`. The universal artifact uses the interpreter-hosted
+tier, as it does for fractional or unproven transparency. The interpreter
+retains `paletteIndices` even when two distinct inputs paint identical RGBA.
+Native constant-color lanes map exact RGBT values and roles to the compiler
+palette before paint quantization. The frontend rejects cached native
+artifacts with unrepresentable palette sources.
 
 The integer lane reserves `i64::MIN` for `na` and therefore cannot encode a
 present minimum integer in a cell whose execution continues. Static analysis
@@ -193,9 +200,12 @@ into `f64` code and compile the result; other integers keep their `i64` lane,
 and a program the typed pass accepts as written is not rewritten. An `f64` holds
 every integer exactly only below 2^53 in magnitude. From there up, the module
 checks each integer it widens into that code and each `+`, `-` and `*` on two
-whole operands. When the result would lose bits, a standalone module stops
-the run with status 15, reported as `Indicator failure: a whole number too
-large to hold exactly met the result of dividing two whole numbers`, and a
+whole operands. If two adjacent integer literal pushes are the only inputs
+to a division with a nonzero remainder, the module converts them to `f64`
+with the same rounding as the interpreter. A checked result that would lose
+bits stops a standalone module with status 15, reported as `Indicator failure:
+a whole number too large to hold exactly met the result of dividing two
+whole numbers`, and a
 chart-tier module returns the reroute status 6. The embedding host must
 rerun the original request on the interpreter; the native module does not
 return a silently rounded result. On the chart tier a program that passes such a value to a `host.vm`
@@ -464,14 +474,15 @@ programs. Reproduce the current aggregate with:
 cargo xtask aot-census
 ```
 
-On the current 52 compiler-supported fixtures, 49 compile natively and
-3 use the interpreter-hosted tier; 32 of the native modules also pass the
-zero-import standalone audit. One hosted fixture is the `strategy()` source
-that places no orders and reads no broker state, so its module would have no
-host to return strategy results from. `inputs.pine` uses the hosted tier to
-preserve color-input identity. `drawings.pine` uses same-position table
+On the current 52 compiler-supported fixtures, 50 compile natively and
+2 use the interpreter-hosted tier. Of the native modules, 32 also pass the
+zero-import standalone audit. The unused tint in `inputs.pine` allows a
+native build, though the free-form string input still needs a host.
+One hosted fixture is the `strategy()` source that places no orders and
+reads no broker state, so its module would have no host to return strategy
+results from. `drawings.pine` uses same-position table
 replacement, which the strict native AOT tier declines so the interpreter can
-preserve table and alias state. The census pins the color-identity and table
+preserve table and alias state. The census pins the input and table
 replacement fixtures by name as well as the aggregate, so a broader coverage
 change cannot hide behind the same total. These figures describe this
 repository corpus, not a general measure of language support. The exact fixture
@@ -587,12 +598,19 @@ layout choice: the header's `ring_mask` still publishes the deepest ring, and
 the standalone WebAssembly exports, JSON protocol, parameter bounds, and
 256 MiB memory maximum are unchanged.
 
-A `ta.sma`, `ta.vwma` or `ta.wma` whose length is read on each bar keeps its
-window in an observation area after the slot rings, one for each average
-(two for `ta.vwma`). Each area holds 131,072 cells, about 1 MiB, because the
-length can reach 100,000. The slot itself keeps only its current value. The
-bar count is not known at build, so a module close to its memory maximum can
-build and then report that a longer run does not fit.
+A `ta.sma`, `ta.vwma` or `ta.wma` whose length is read on each bar keeps a
+separate observation window (two for `ta.vwma`). The slot itself needs
+only its current value. Each window normally reserves 131,072 cells, or
+1 MiB, to cover the maximum length of 100,000.
+
+At 250 full-sized windows the six builtin lanes and the windows alone would
+fill the 256 MiB standalone memory at 131,072 bars. With that many windows
+or more, the module reserves one eight-byte cell per bar for each full-sized
+window when it prepares a run. This lets a script with 256 moving averages
+or 128 volume-weighted moving averages run on a short feed. The module checks
+the complete layout and input relocation against the same memory ceiling
+before execution. An oversized run returns an error and the instance can
+still accept a shorter run.
 
 standalone WebAssembly keeps current values in typed Wasm locals. When a slot has no past read,
 window reader, or persistent carry, its backing history writes and per-bar
@@ -1358,7 +1376,10 @@ carries at most 16`. The reasons also cover a plain series read from another
 symbol, a calendar week or month literal in a spelling the module does not
 read, a timeframe worked out by an expression, and a timeframe no option of which
 the module can serve. The error's kind, class, site and feature are unchanged.
-A true/false request result is still refused earlier, as a type conflict.
+A standalone module refuses a true/false result with
+`request.security: the expression uses a true/false result`. Native and
+linked chart modules read that result from the host as a `Bool3` cell,
+preserving missing values between closes with `barmerge.gaps_on`.
 
 A request carries the chart's own bars and none of the other feeds or clocks
 the interpreter's host can supply, which leaves these documented differences
@@ -1447,7 +1468,9 @@ Array elements use one of four lanes: `float` (`f64`), `int` (`i64`), and
 collection calls are the constructors (`array.new_float`/`new_int`/`new_bool`/
 `new_color`, `array.from`), `push`, `get`, `set`, `size`, `shift`, `pop`,
 `first`, `last`, `clear`, and the aggregates `sum`, `avg`, `min`, `max`,
-`stdev` and `variance`. The aggregates need an `int` or `float` lane; they skip
+`stdev` and `variance`. With an `na` index, `get` returns `na` and `set`
+leaves the array unchanged, even when it is empty.
+The aggregates need an `int` or `float` lane; they skip
 `na` and add in element order, as the interpreter does. The heap is all or
 nothing: one collection call outside this list keeps every heap operation of
 the program on `host.vm`. So does a request whose
@@ -1460,9 +1483,9 @@ lane is the type of its arguments, which only the typed pass knows, so the
 first element pass leaves it open, and an open lane admits only `size` and
 `clear`. When that first gate fails, the analyzer takes each `array.from`
 site's lane from the typed pass and runs the element pass and the typed pass
-again with those lanes. It keeps the second analysis only when the second
-typed pass gives every site the same lane and the native plan then passes;
-otherwise the program keeps its first analysis, unchanged.
+again with those lanes. It keeps the new analysis when the inferred lanes
+stabilize. Even when strings or object handles keep the heap on the host,
+those lanes tell the module how to read the result of an element access.
 
 The interpreter collects its heap at a bar boundary, just after the slot
 preamble, when the objects it ever made, its live elements or its live objects
@@ -1536,11 +1559,23 @@ contracts remain unchanged.
 `compile_chart_wasm_program` emits a chart module that imports nothing. It is
 the native module of §§3–9 with one difference: the interpreter that such a
 module reaches through its `host.vm` import is linked into the module, and
-each host site calls it directly. The instruction a site executes, the
-handler that executes it, the scratch-cell contract and the statuses are
-those of §5. Only the boundary moved, from a WebAssembly import to a call
-inside the module. With its host inside it, a module also leaves the stops
-of its own code to that host (Limits and errors, below).
+each host site calls it directly. The linked host uses the handlers, scratch
+cells and statuses of §5. It also handles stops from emitted code (Limits
+and errors, below).
+
+One linked call can format a number with one-argument `str.tostring` and
+append it to the text immediately below it on the stack. The two instructions
+must be adjacent in the same basic block, with both results typed as strings.
+This requires a chart runtime with the combined entry point and a module that
+meters strings. A plan with a fraction carry or a host site in a loop keeps
+the separate calls. The imported host always keeps them separate.
+
+The combined site names the formatting PC and takes two cells, the left text
+and the number. The VM keeps both instruction descriptors in their original
+order and still interns the intermediate string. The module charges both
+dispatches and all string work. On a failure, scratch cell 3 tells the
+emitter whether to report the formatting PC or the following concatenation
+PC. `hostSites` counts one boundary crossing for this pair.
 
 The linked host is the chart runtime: the runtime crate built with its
 `chart` feature, which adds `pinewasm_vm`'s `VmHost` to the numeric and

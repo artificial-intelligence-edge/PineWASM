@@ -224,8 +224,10 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   dynamic opcodes evaluate length on each bar and check 1..=100000. The
   extrema retain enough source history for any valid window; a run-time SMA or
   WMA instead reads an observation ring of its own. In the interpreter that ring
-  holds the longest valid window or every bar of the run, whichever is less; in
-  a module it always holds the longest valid window. A fixed-length SMA also
+  holds the longest valid window or every bar of the run, whichever is less.
+  A module normally reserves the longest valid window. Standalone WebAssembly
+  with at least 250 full-sized windows reserves one cell per bar for each
+  full-sized window when it prepares the run. A fixed-length SMA also
   reads an observation ring, sized for its length. Chart and standalone WebAssembly
   evaluate all of them natively. Run-time `ta.median`, `ta.mode` and
   `ta.range` use the hosted VM. Variable-length `ta.pivothigh` and
@@ -1241,7 +1243,10 @@ Most are display/metadata-only in this headless VM (a matrix note flags each):
 `explicit_plot_zorder`/`calc_bars_count`/`behind_chart`. `timeframe_gaps` is
 accepted only with a `timeframe` argument. `dynamic_requests = false` keeps
 `request.*()` calls out of local scopes, as it does for `strategy(...)` and
-`library(...)`.
+`library(...)`. An input or chart property can cause `and` or `or` to skip
+the right operand. A request inside that operand, even through a function,
+produces `E0242` in this mode. To run the request unconditionally, assign its
+result to a variable before the logical expression.
 `calc_on_every_tick` belongs to `strategy(...)`, not `indicator(...)`, and is
 rejected on indicators. The `IndicatorInfo.calc_on_every_tick` field is
 kept as false for wire/API compatibility and does not gate execution.
@@ -1300,6 +1305,14 @@ heap handle, so collections, user objects and `chart.point`s allocated around
 a drawing leave no gap in it, and the interpreter and a compiled module report
 the same id for the same drawing. An id is never reissued after a delete or an
 eviction, and a rolled-back realtime tick issues the same ids again.
+
+For labels, lines, boxes, polylines and linefills, `na(id)` checks whether
+the drawing is still live. Deleting it or exceeding the drawing limit makes
+all aliases report missing, including earlier values held in history, arrays,
+matrices, maps or object fields. Getters return `na`, and setters and repeated
+deletes have no effect. Rolling back a live tick restores the live list, so
+the previous id works again if that tick alone removed it. Copying a deleted or
+evicted drawing raises a runtime error.
 
 A member that refers to another object (`line1`, `line2`, `points`) is `null`
 in `fields`. A linefill names its two lines under `lineRefs` by their drawing
@@ -1434,6 +1447,21 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   `pyramiding_zero_and_one_allow_one_entry_while_two_allows_two`).
   `strategy.order` ignores this cap (**verified**:
   `strategy_order_ignores_pyramiding_and_splits_reversal_quantity`).
+- **Quantity steps.** The broker rounds a partial order down to whole
+  `syminfo.mincontract` steps. An exit with no size or with 100 percent
+  takes the entire available quantity of each matching lot. Earlier exits
+  keep their reservations. Once all lots close, the position is exactly
+  zero and a script waiting for a flat position can enter again.
+  At a step of `0.00000001`, exits for 70 and 30 percent of `3.01419100`
+  together close the lot. Two 50 percent exits on an odd number of steps
+  leave one step open.
+  The broker adds filled quantities in steps to limit rounding across
+  lots and partial fills. At 2^51 steps or more, converting a quantity
+  back to a step count can lose half a step. The broker then falls back
+  to the floating-point quantity. See the
+  [broker tests](../crates/pinewasm_broker/tests/whole_lot_closes.rs)
+  and `full_exit_of_a_fractional_lot_allows_the_next_entry` in the
+  [VM tests](../crates/pinewasm_vm/src/tests.rs).
 - **Slippage** (`slippage` ticks × `mintick`) is applied adversely to every
   fill; **commission** (`percent` / `cash_per_contract` / `cash_per_order`) is
   charged on every fill. A closed trade's `pnl` is net of **both** its entry and
@@ -1513,20 +1541,52 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   `a_bar_start_checkpoint_restores_a_lane_shorter_than_its_bar`
   in `crates/pinewasm_broker/src/broker.rs`).
 
-Indicators, including `request.security`, also run in realtime. The
-`request.security` back-mapped memo is invalidated whenever a tick appends or
-overwrites a bar, so an appended bar recomputes its higher-timeframe value
-instead of reading `na` (**verified**:
-`request_security_memo_is_invalidated_on_a_realtime_appended_bar`). The memory
-of the memos that a tick drops stays reserved for the ones built next, so
-further ticks charge only what an appended bar adds (**verified**:
-`live_ticks_reuse_the_memory_of_the_memos_they_drop`,
-`each_memo_is_charged_once_and_then_only_for_growth`); the work of each rebuild
-still counts against the instruction limits. A strategy replays the ticks of
-each history bar, and with `calc_on_every_history_tick` the script sees the
-prices reached so far. A memo is built from the supplied bar all the same, so a
-request shows the same values on every tick of the bar (**verified**:
-`a_memo_built_on_a_replayed_history_tick_sees_the_whole_bar`).
+Indicators, including `request.security`, also run in realtime. A tick
+invalidates the back-mapped values of the earlier feed. On the first live
+read of a same-feed request, the VM groups the chart bars and runs the
+requested expression through the last bucket. It keeps the aggregate from
+before the last chart bar and the indicator state from before the last
+requested bar. Each later read updates that chart bar and any appended
+bars, including bars the script skipped. A replacement tick therefore
+changes the forming bucket without adding a second observation
+(`live_security_updates_match_fresh_runs_at_every_tick`,
+`three_requested_emas_finish_ten_thousand_live_ticks_at_default_limits`).
+
+The first supplied trading day can regroup the history. A complete host
+request feed or requested close-time lane keeps the full rebuild path.
+All replayed work counts against both instruction limits. The VM charges
+for the retained state and reuses the memory reservation of each dropped
+memo, including when a later read needs a longer series
+(`live_ticks_reuse_the_memory_of_the_memos_they_drop`,
+`each_memo_is_charged_once_and_then_only_for_growth`).
+
+A market order placed on a historical tick normally fills at the next
+available tick. For example, an order placed at a bar's low fills at
+the close if that is the next price on the replay path. Resting stops
+and limits can still fill between the two prices. A market order created
+by recalculation at such a crossing can fill at the endpoint of that
+move. An opening gap starts at the new open. Immediate closes and
+close-tick processing keep their own fill rules.
+
+With `calc_on_every_history_tick`, a regular historical execution of
+`request.security` uses chart prices and volume through the current tick.
+It cannot see a later tick or chart bar, even if the current request was
+first evaluated earlier in the run. With `calc_on_order_fills`,
+a fill-triggered execution keeps its own price snapshot. The VM discards
+cached request results between executions. A long replay can reach the instruction
+limit because each execution rebuilds the requested series
+(`each_history_tick_sees_the_request_through_that_tick`,
+`a_historical_request_cannot_trade_on_a_later_tick`,
+`fill_and_regular_history_ticks_do_not_share_a_request_snapshot`).
+
+A complete `requestBars` feed or a `requestData` result supplied once per
+chart bar has no intrabar prices to replay. Reading either through
+`request.security` during historical tick replay stops with `Unsupported`.
+A `requestTimeClose` lane can set the publication clock while prices still
+come from the chart. Unused feeds, missing selectors and other `request.*`
+calls keep their previous behavior
+(`complete_host_prices_cannot_supply_the_ticks_of_a_request`,
+`historical_replay_rejects_only_host_prices_that_are_read`).
 
 `time(timeframe)` and `time_close(timeframe)` keep their per-timeframe bucket
 memo across ticks instead. A tick that appends a bar groups only that bar onto
@@ -2426,6 +2486,9 @@ can be 2^53 or more in size, or in a tuple (`a_constant_int_can_be_requested`). 
 a function reassigns or adds up in a loop is worked out when the script compiles. It counts
 as divided when that gives a fraction. For another symbol an int that divides or has a part
 of that size is refused (`E0244`), because the host works with floats.
+The size check also applies to integer arithmetic inside a comparison or
+a float result. For example, `(9007199254740993 - 9007199254740990) * 1.0`
+must subtract the integers before converting the difference to a float.
 
 Float/boolean tuple expressions and tuple-returning helpers can be destructured from
 `request.security`. Each component uses the same requested symbol, timeframe,
@@ -2689,6 +2752,11 @@ values that the same code plots on a chart of that timeframe
   (`a_program_that_starts_again_for_want_of_memory_is_charged_for_both_runs`). While a
   program runs, it can hold more elements than the limit together with the script and the
   kept engines. When the tick is over, they are within the limit again.
+  The VM updates totals when it takes an engine out, keeps it again or
+  frees garbage. It remembers the last read and the order of earlier
+  reads. A new read no longer sums every engine's memory or searches the
+  whole set for the next engine to give up
+  (`live_ticks_with_thousands_of_kept_requests`).
 - **The elements of a program.** It may hold as many as the script leaves of its limit
   when it first reads the request, whatever the other engines hold. So a program reaches
   the limit on the same requested bar in a session and in a run over the same bars. Where

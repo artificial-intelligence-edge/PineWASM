@@ -394,6 +394,19 @@ impl Vm {
             return Ok(None);
         };
         let series = self.data.request_data.get(&**name);
+        // Match the resolved name after input and chart substitutions.
+        // Missing selectors still read na. Other request.* calls keep
+        // their ordinary per-bar semantics.
+        if series.is_some()
+            && self.replaying_request_tick()
+            && (name.starts_with("security/") || name.starts_with("security_expression/"))
+        {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                "`calc_on_every_history_tick` cannot replay a `request.security` result supplied once per bar in `requestData`.".into(),
+                pc,
+            ));
+        }
         let sample = series.and_then(|series| series.get(self.bar).copied());
         Ok(Some(sample.map_or(Value::Na, Value::from_f64)))
     }

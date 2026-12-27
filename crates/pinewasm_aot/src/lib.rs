@@ -360,16 +360,31 @@ pub mod cell_tag {
     pub const DISCARD: u8 = 6;
 }
 
-/// One `host.vm(site_id, bar)` call site: which instruction it executes and
-/// the static cell encodings of its operands (argument order) and result.
-/// `site_id` is the index into [`Layout::host_sites`]; the emitted module
-/// and the host both derive this list from the same program analysis, so
-/// they agree by construction.
+/// One host call and the cell encodings of its operands and result. For an
+/// imported `host.vm(site_id, bar)` call, `site_id` indexes [`Layout::host_sites`].
+/// A linked unary `str.tostring` with two operands also runs the next
+/// `StrConcat`. Its PC names the format and its operands are the left text
+/// and the number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSiteSpec {
     pub pc: u32,
     pub args: Vec<u8>,
     pub ret: Option<u8>,
+}
+
+impl HostSiteSpec {
+    // An ordinary unary site always has exactly one argument cell. The
+    // second cell exists only in the linked plan built below.
+    fn format_append(&self, program: &CsilProgram) -> bool {
+        self.args.len() == 2
+            && matches!(
+                program.main().code.get(self.pc as usize),
+                Some(CsilInstr::CallPure {
+                    func: pinewasm_hir::PureFunc::StrTostring,
+                    argc: 1
+                })
+            )
+    }
 }
 
 fn vty_tag(ty: analysis::VTy) -> u8 {
@@ -490,7 +505,7 @@ pub struct Layout {
     pub vm_heap_residual: bool,
     /// `host.interpret() -> status`, used only by universal hosted modules.
     pub imports_interpreter: bool,
-    /// `host.vm` call sites in site-id order (ascending pc).
+    /// Emitted host call sites in ascending PC order.
     pub host_sites: Vec<HostSiteSpec>,
     /// How many of [`Layout::host_sites`] are inside a loop. A site outside
     /// every loop runs at most once a bar, so a module with none in a loop
@@ -1228,6 +1243,49 @@ pub fn chart_runtime_linked() -> bool {
     runtime::runtime_chart().is_some()
 }
 
+/// Merge the boundary crossing only. Both instructions still execute in the
+/// original VM with the original PCs, budgets and intermediate string handle.
+/// Keep the imported host contract, carry map and loop counts unchanged.
+fn link_format_appends(program: &CsilProgram, plan: &mut NativePlan) {
+    if plan.layout.host_sites.len() < 2
+        || plan.carried.is_some()
+        || plan.layout.host_sites_in_loops != 0
+        || !emit::reserves_strings(program)
+    {
+        return;
+    }
+    let code = &program.main().code;
+    let mut heads = std::mem::take(&mut plan.layout.host_sites)
+        .into_iter()
+        .peekable();
+    let mut sites = Vec::with_capacity(heads.len());
+    while let Some(mut head) = heads.next() {
+        let pc = head.pc as usize;
+        if matches!(
+                code.get(pc),
+                Some(CsilInstr::CallPure {
+                    func: pinewasm_hir::PureFunc::StrTostring,
+                    argc: 1,
+                })
+            ) && matches!(code.get(pc + 1), Some(CsilInstr::StrConcat))
+            && matches!(&head.args[..], [cell_tag::F64 | cell_tag::I64])
+            && head.ret == Some(cell_tag::STR)
+            && heads.peek().is_some_and(|tail| {
+                tail.pc as usize == pc + 1
+                    && tail.args == [cell_tag::STR, cell_tag::STR]
+                    && tail.ret == Some(cell_tag::STR)
+            })
+            // A branch to the join would bypass formatting.
+            && !analysis::is_block_start(&plan.analysis.blocks, pc + 1)
+        {
+            head.args.insert(0, cell_tag::STR);
+            heads.next();
+        }
+        sites.push(head);
+    }
+    plan.layout.host_sites = sites;
+}
+
 /// Compile a chart module whose host is linked into it, so the module
 /// imports nothing.
 ///
@@ -1295,6 +1353,11 @@ pub fn compile_chart_wasm_program(program: &CsilProgram) -> Result<AotModule, Ao
         "canonical_strings": plan.analysis.canonical_strings,
     }))
     .map_err(|error| AotError::InvalidProgram(error.to_string()))?;
+    // Keep the serialized VM descriptors exactly as written. Only the
+    // emitted call sites and their public layout change.
+    if runtime::runtime_chart().is_some_and(|rt| rt.format_append.is_some()) {
+        link_format_appends(program, &mut plan);
+    }
     let compiled = plan
         .carried
         .as_ref()
@@ -1826,19 +1889,36 @@ fn input_feature(program: &CsilProgram, input: u32) -> &'static str {
     }
 }
 
-/// Whether the host site at `pc` is an argument the compiler supplied for
-/// the call after it, which a refusal does not name: `timeframe.in_seconds()`
-/// reads `timeframe.period` for its default, and `ticker.standard()` reads
-/// `syminfo.tickerid`. The call is what the script says. An argument the
-/// script wrote has its own span.
-fn supplied_argument(program: &CsilProgram, analysis: &analysis::Analysis, pc: usize) -> bool {
-    let code = &program.main().code;
-    let source_map = &program.main().source_map;
-    matches!(code.get(pc), Some(CsilInstr::ReadBuiltin { .. }))
-        && analysis.host_site.get(pc + 1).copied().unwrap_or(false)
-        && matches!(code.get(pc + 1), Some(CsilInstr::CallPure { .. }))
-        && source_map.get(pc).is_some()
-        && source_map.get(pc) == source_map.get(pc + 1)
+/// Only report the source call that requires a host. A compiler-supplied
+/// argument or drawing guard shares the span of that call. An explicit
+/// argument or `na` test has its own span.
+fn implicit_host_site(program: &CsilProgram, analysis: &analysis::Analysis, pc: usize) -> bool {
+    let main = program.main();
+    let Some(span) = main.source_map.get(pc) else {
+        return false;
+    };
+    let shared = |other: usize| {
+        analysis.host_site.get(other).copied().unwrap_or(false)
+            && main.source_map.get(other) == Some(span)
+    };
+    match (main.code.get(pc), main.code.get(pc + 1)) {
+        // timeframe.in_seconds() and ticker.standard() supply the chart
+        // timeframe and ticker respectively.
+        (Some(CsilInstr::ReadBuiltin { .. }), Some(CsilInstr::CallPure { .. })) => shared(pc + 1),
+        // Drawing getters lower to `na(id) ? na : id.field`. The false
+        // branch loads the captured receiver and reads its field.
+        (
+            Some(CsilInstr::CallPure {
+                func: pinewasm_hir::PureFunc::Na,
+                ..
+            }),
+            Some(CsilInstr::JumpIfFalse { target }),
+        ) => {
+            let field = (*target as usize).saturating_add(1);
+            matches!(main.code.get(field), Some(CsilInstr::GetField { .. })) && shared(field)
+        }
+        _ => false,
+    }
 }
 
 /// Why each `request.security` host site in `layout` stays one, as
@@ -1855,7 +1935,7 @@ fn security_refusal_reasons(
     let mut reasons: Vec<String> = Vec::new();
     for site in &layout.host_sites {
         let pc = site.pc as usize;
-        if supplied_argument(program, analysis, pc) {
+        if implicit_host_site(program, analysis, pc) {
             continue;
         }
         if let Some(refusal) = projection.security_refusals.get(&pc) {
@@ -1891,7 +1971,7 @@ fn standalone_host_features(
         match instr {
             // Joins the host plan only when something else already needs it.
             CsilInstr::AlertCondition => {}
-            _ if supplied_argument(program, analysis, pc) => {}
+            _ if implicit_host_site(program, analysis, pc) => {}
             CsilInstr::CallCollection { func, argc } if !native_heap => {
                 let lowers = analysis::native_coll_op(
                     *func,
@@ -1961,7 +2041,7 @@ fn strategy_host_features(
     let mut lowering: Vec<(usize, String)> = Vec::new();
     for site in &layout.host_sites {
         let pc = site.pc as usize;
-        if supplied_argument(program, analysis, pc) {
+        if implicit_host_site(program, analysis, pc) {
             continue;
         }
         let name = host_site_feature_at(program, pc);
@@ -2004,7 +2084,7 @@ fn strategy_host_features(
         .host_sites
         .iter()
         .map(|site| site.pc as usize)
-        .find(|pc| !supplied_argument(program, analysis, *pc) && !held_pcs.contains(pc));
+        .find(|pc| !implicit_host_site(program, analysis, *pc) && !held_pcs.contains(pc));
     StrategyHostFeatures {
         names: causes.into_iter().collect(),
         note,

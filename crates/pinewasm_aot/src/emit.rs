@@ -309,6 +309,7 @@ pub(crate) struct Globals {
     builtin: [Option<u32>; BUILTIN_LANE_COUNT as usize],
     source_lane: BTreeMap<u32, u32>,
     security_lane: Vec<u32>,
+    pub observation_lane: Vec<u32>,
     slot: Vec<u32>,
     plot: Vec<u32>,
     plot_color: Vec<Vec<u32>>,
@@ -339,6 +340,7 @@ impl Globals {
     fn plan(
         program: &CsilProgram,
         layout: &Layout,
+        slots: &SlotLayout,
         base: u32,
         collects: bool,
         projection: Option<&crate::projection::StandaloneWasmProjection>,
@@ -392,6 +394,7 @@ impl Globals {
             .map(|&input| (input, next()))
             .collect();
         let security_lane: Vec<u32> = (0..layout.security_lanes).map(|_| next()).collect();
+        let observation_lane = (0..slots.observation_lanes).map(|_| next()).collect();
         let slot: Vec<u32> = (0..layout.slot_count).map(|_| next()).collect();
         let plot: Vec<u32> = (0..layout.plot_count).map(|_| next()).collect();
         let plot_color: Vec<Vec<u32>> = layout
@@ -430,6 +433,7 @@ impl Globals {
             builtin,
             source_lane,
             security_lane,
+            observation_lane,
             slot,
             plot,
             plot_color,
@@ -564,6 +568,8 @@ pub(crate) struct StringFns {
     /// [`HostFns::vm`] with the budget going in and coming back, or the
     /// call's nonzero status negated.
     pub vm: u32,
+    /// Two consecutive VM operations sharing a single linked host call.
+    pub format_append: Option<u32>,
     /// `pinewasm_rt_chart_string_reserve(pc, bar, left, bytes) -> status`:
     /// the nonzero status to stop with after a reservation did not fit.
     pub reserve: u32,
@@ -1037,6 +1043,7 @@ fn emit_module(
     let globals = Globals::plan(
         program,
         layout,
+        &slots,
         global_base,
         gc_plan.is_some(),
         standalone_wasm.map(|spec| spec.projection),
@@ -1607,6 +1614,7 @@ fn emit_module(
                     room,
                     seed: rt.chart_entry(runtime::chart::STRING_ROOM),
                     vm: rt.chart_entry(runtime::chart::VM_STRINGS),
+                    format_append: rt.format_append,
                     reserve: rt.chart_entry(runtime::chart::STRING_RESERVE),
                     len: rt.chart_entry(runtime::chart::STRING_LEN),
                 }
@@ -2144,9 +2152,11 @@ fn layout_footprint(
     let counts = FootprintCounts {
         inputs,
         lane_floor,
-        // `request.security` lanes extend the builtin region exactly like
-        // source lanes do, so the proved footprint counts them together.
-        source_inputs: layout.source_inputs.len() as u64 + u64::from(layout.security_lanes),
+        // Source, security and observation lanes extend the builtin region
+        // by one eight-byte cell per bar in both prepare and relocation.
+        source_inputs: layout.source_inputs.len() as u64
+            + u64::from(layout.security_lanes)
+            + u64::from(slots.observation_lanes),
         color_lanes: total_color_lanes(layout),
         plot_count: layout.plot_count,
         alert_sites: layout.alert_sites,
@@ -2188,9 +2198,9 @@ fn footprint_error(error: FootprintError) -> AotError {
 /// reads; every other slot keeps the program's ordinary history capacity, so
 /// a few adjustable lookbacks do not multiply the maximum window by every
 /// temporary in a large script. Rings are internal working state in the
-/// module ABI (consumers never address them), so Universal Wasm takes the
-/// same plan as standalone WebAssembly; only the lane omissions
-/// (`history_observed`, `written_observed`) differ by tier ([`SlotLanes`]).
+/// module ABI (consumers never address them). Only standalone WebAssembly
+/// may put full observation windows in run-sized lanes. Each tier retains
+/// the history and written flags its consumers need ([`SlotLanes`]).
 pub(crate) struct SlotLayout {
     rings: Vec<u32>,
     offsets: Vec<u32>,
@@ -2198,6 +2208,7 @@ pub(crate) struct SlotLayout {
     history_observed: Vec<bool>,
     written_observed: Vec<bool>,
     sma: Vec<Option<SmaLayout>>,
+    observation_lanes: u32,
     ema: Vec<Option<EmaLayout>>,
 }
 
@@ -2211,6 +2222,8 @@ pub(crate) const SMA_META_BYTES: u32 = 24;
 pub(crate) struct SmaLayout {
     pub relative_offset: u32,
     pub mask: u32,
+    /// A run-sized lane holds the cells separately from the fixed metadata.
+    pub lane: Option<u32>,
 }
 
 /// One run-time-length EMA call site's smoother (`EMA_SIMPLE_DYNAMIC`): the
@@ -2426,6 +2439,18 @@ impl SlotLayout {
             };
             observations[slot] = observations[slot].max(cells);
         }
+        // At most one observation survives each bar, including a site
+        // re-evaluated in a loop. If the full rings and six builtin lanes
+        // alone would fill memory at `full_ring` bars, no longer run could
+        // have fit. Give each full ring one cell per bar in that case.
+        // This preserves the capacity of all previously admitted runs and
+        // the fixed circular layout for programs that can run past a wrap.
+        let full_ring = pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two();
+        let full_rings = observations.iter().filter(|&&n| n == full_ring).count();
+        let run_sized = standalone_wasm
+            && (full_rings as u64 + u64::from(BUILTIN_LANE_COUNT)) * u64::from(full_ring) * 8
+                >= MEMORY_MAX_PAGES * 65_536;
+        let mut observation_lanes = 0;
         let mut sma = vec![None; rings.len()];
         for instruction in program.functions.iter().flat_map(|function| &function.code) {
             let slot = match instruction {
@@ -2440,11 +2465,22 @@ impl SlotLayout {
             if sma[slot].is_some() {
                 continue;
             }
+            let lane = (run_sized && observations[slot] == full_ring).then(|| {
+                let index = observation_lanes;
+                observation_lanes += 1;
+                index
+            });
             sma[slot] = Some(SmaLayout {
                 relative_offset: bytes - offsets[slot],
                 mask: observations[slot] - 1,
+                lane,
             });
-            bytes = observations[slot]
+            let fixed_cells = if lane.is_some() {
+                0
+            } else {
+                observations[slot]
+            };
+            bytes = fixed_cells
                 .checked_mul(8)
                 .and_then(|cells| cells.checked_add(SMA_META_BYTES))
                 .and_then(|state| bytes.checked_add(state))
@@ -2546,6 +2582,7 @@ impl SlotLayout {
             history_observed,
             written_observed,
             sma,
+            observation_lanes,
             ema,
         })
     }
@@ -2726,7 +2763,12 @@ fn emit_prepare(
             .instruction(&I::I32Add)
             .instruction(&I::GlobalSet(g));
     }
-    for (k, &g) in globals.security_lanes().iter().enumerate() {
+    for (k, &g) in globals
+        .security_lanes()
+        .iter()
+        .chain(&globals.observation_lane)
+        .enumerate()
+    {
         let offset = prepare_lane_offset(
             BUILTIN_LANE_COUNT as usize + layout.source_inputs.len() + k,
             8,
@@ -2831,7 +2873,7 @@ fn prepare_consts_error(error: PrepareConstsError) -> AotError {
 /// string bytes at and a module may run itself. One that is a host site
 /// reserves in the host. When every one of them is, the budget is kept for
 /// nothing, which costs a run one call and each host call one operand.
-fn reserves_strings(program: &CsilProgram) -> bool {
+pub(crate) fn reserves_strings(program: &CsilProgram) -> bool {
     program.main().code.iter().any(|instr| {
         matches!(
             instr,
@@ -3283,11 +3325,17 @@ fn emit_run(
         }
     }
 
-    let site_of: BTreeMap<usize, u32> = layout
+    // The VM keeps one descriptor per instruction. A linked pair consumes
+    // two descriptors, but only its first PC emits a host call.
+    let mut descriptor = 0;
+    let site_of: BTreeMap<_, _> = layout
         .host_sites
         .iter()
-        .enumerate()
-        .map(|(i, s)| (s.pc as usize, i as u32))
+        .map(|site| {
+            let id = descriptor;
+            descriptor += if site.format_append(program) { 2 } else { 1 };
+            (site.pc as usize, (id, site))
+        })
         .collect();
     // The start of every bar: reload the per-bar counter (into `budget_set`),
     // reset the plot and color cells to na, and set every slot's current cell
@@ -3534,7 +3582,6 @@ fn emit_run(
             let ctx = BodyCtx {
                 program,
                 analysis,
-                layout,
                 slots,
                 globals,
                 locals: &locals,
@@ -3629,7 +3676,6 @@ fn emit_run(
                     &BodyCtx {
                         program,
                         analysis,
-                        layout,
                         slots,
                         globals,
                         locals: &Locals::for_piece(

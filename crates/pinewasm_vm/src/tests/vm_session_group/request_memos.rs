@@ -1,6 +1,6 @@
-//! The memos behind `request.security`. A live tick changes the feed, so it
-//! drops them and the next read builds them again; a strategy that replays the
-//! ticks of a history bar builds them while the feed holds partial prices.
+//! The memos behind `request.security`. A live tick changes the feed and
+//! invalidates the current values. A strategy that replays history builds
+//! its memos while the feed holds partial prices.
 use super::super::{compile, floats};
 use crate::{
     run, vm_resample_reservation, IncrementalSession, MarketData, RunOptions, RunOutcome, Tick,
@@ -172,7 +172,7 @@ fn a_host_state_round_trip_keeps_the_memo_reservation() {
 }
 
 #[test]
-fn a_memo_built_on_a_replayed_history_tick_sees_the_whole_bar() {
+fn each_history_tick_sees_the_request_through_that_tick() {
     let run_with = |flags: &str, body: &str| {
         let source = format!("//@version=6\nstrategy(\"S\"{flags})\n{body}");
         plots(&run(&compile(&source), &hourly(24), &RunOptions::default()))
@@ -196,12 +196,22 @@ fn a_memo_built_on_a_replayed_history_tick_sees_the_whole_bar() {
                 // Read from the first bar on, and from the middle of a bucket.
                 let body = format!("plot({request})\nplot(bar_index >= 9 ? {request} : na)\n");
                 let closing = run_with("", &body);
+                assert_eq!(run_with(", calc_on_order_fills = true", &body), closing);
+                // The requested bar is still growing. Each closing tick has
+                // the feed up to that tick, including for a late first read.
+                let p = compile(&format!("//@version=6\nstrategy(\"S\")\n{body}"));
+                let mut prefix = vec![Vec::new(), Vec::new()];
+                for bars in 1..=24 {
+                    let result = plots(&run(&p, &hourly(bars), &RunOptions::default()));
+                    for (lane, values) in prefix.iter_mut().zip(result) {
+                        lane.push(values[bars - 1]);
+                    }
+                }
                 for flags in [
                     ", calc_on_every_history_tick = true",
-                    ", calc_on_order_fills = true",
                     ", calc_on_every_history_tick = true, calc_on_order_fills = true",
                 ] {
-                    assert_eq!(run_with(flags, &body), closing, "{flags}: {request}");
+                    assert_eq!(run_with(flags, &body), prefix, "{flags}: {request}");
                 }
             }
         }
@@ -224,8 +234,8 @@ fn a_memo_build_puts_the_prices_of_the_tick_back() {
 }
 
 /// The closing tick writes the extremes of the path into the feed, which
-/// differ from supplied prices that are out of order. A request shows the
-/// supplied ones, on the bar that builds the memo as on every other.
+/// differ from supplied prices that are out of order. Tick replay requests
+/// see those same developing extremes. Close-only runs use supplied prices.
 #[test]
 fn a_memo_shows_the_supplied_prices_of_every_bar() {
     let mut data = hourly(6);
@@ -235,7 +245,452 @@ fn a_memo_shows_the_supplied_prices_of_every_bar() {
             "//@version=6\nstrategy(\"S\"{flags})\nplot(request.security(syminfo.tickerid, \"\", high))\n"
         );
         let plots = plots(&run(&compile(&source), &data, &RunOptions::default()));
-        let supplied: Vec<_> = data.high.iter().copied().map(Some).collect();
-        assert_eq!(plots[0], supplied, "{flags}");
+        let highs = if flags.is_empty() {
+            &data.high
+        } else {
+            &data.close
+        };
+        let expected: Vec<_> = highs.iter().copied().map(Some).collect();
+        assert_eq!(plots[0], expected, "{flags}");
+    }
+}
+
+#[test]
+fn a_historical_request_cannot_trade_on_a_later_tick() {
+    let mut data = hourly(4);
+    data.open.fill(100.);
+    data.high = vec![100., 100., 100., 110.];
+    data.low = vec![100., 100., 100., 95.];
+    data.close = vec![100., 100., 100., 108.];
+    data.volume.fill(40.);
+    for expression in [
+        "close",
+        "close + (high - high)",
+        "ta.sma(close, 1)",
+        "price()",
+    ] {
+        let source = format!(
+            r#"//@version=6
+strategy("Tick prices", calc_on_every_history_tick=true, calc_on_every_tick=true)
+price() =>
+    var float last = na
+    last := close
+    last
+r = request.security(syminfo.tickerid, "", {expression})
+if r > close + 5
+    strategy.entry("L", strategy.long)
+plot(strategy.position_size)
+plot(r)
+"#
+        );
+        let p = compile(&source);
+        let history = run(&p, &data, &RunOptions::default());
+        assert_eq!(
+            plots(&history)[1],
+            vec![Some(100.), Some(100.), Some(100.), Some(108.)]
+        );
+        let actual = history.strategy.expect("strategy");
+        assert_eq!(actual.position.size, 0., "{expression}");
+        assert!(actual.trades.is_empty(), "{expression}");
+        let mut session =
+            IncrementalSession::new(&p, &data.first_bars(3), &RunOptions::default()).unwrap();
+        for (i, price) in [100., 95., 110., 108.].into_iter().enumerate() {
+            let tick = Tick {
+                bar_index: 3,
+                open: 100.,
+                high: if i >= 2 { 110. } else { 100. },
+                low: if i == 0 { 100. } else { 95. },
+                close: price,
+                volume: (i + 1) as f64 * 10.,
+                time: data.time[3],
+                trading_day: None,
+                is_bar_close: i == 3,
+            };
+            let live = session.advance(&[tick]);
+            assert_eq!(
+                plots(&live)[1].last(),
+                Some(&Some(price)),
+                "{expression}, {i}"
+            );
+            let live = live.strategy.unwrap();
+            assert_eq!(live.position.size, actual.position.size);
+            assert_eq!(live.trades.len(), actual.trades.len());
+        }
+    }
+}
+
+#[test]
+fn a_host_price_with_merge_modes_cannot_supply_historical_ticks() {
+    let mut data = hourly(4);
+    let program = compile(
+        r#"//@version=6
+strategy("Replayed host feed", calc_on_every_history_tick=true)
+plot(request.security(input.symbol("X:Y"), input.timeframe("240"), close, barmerge.gaps_on))
+"#,
+    );
+    data.request_data
+        .insert("security/X:Y/240/close".into(), vec![5.; 4]);
+    let missing = run(&program, &data, &RunOptions::default());
+    assert!(missing.errors.is_empty(), "{:?}", missing.errors);
+    data.request_data.insert(
+        "security_expression/X:Y/240/gaps_on/lookahead_off/s5:close".into(),
+        vec![5.; 4],
+    );
+    let result = run(&program, &data, &RunOptions::default());
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|e| e.kind == crate::RuntimeErrorKind::Unsupported
+                && e.message.contains("requestData")),
+        "{:?}",
+        result.errors
+    );
+}
+
+#[test]
+fn complete_host_prices_cannot_supply_the_ticks_of_a_request() {
+    let mut data = hourly(4);
+    let code = |symbol: &str| {
+        compile(&format!(
+            r#"//@version=6
+strategy("Replayed host feed", calc_on_every_history_tick=true)
+plot(request.security({symbol}, "240", close))
+"#
+        ))
+    };
+    data.request_data
+        .insert("security/X:Y/240/close".into(), vec![5.; 4]);
+    let result = run(&code("\"X:Y\""), &data, &RunOptions::default());
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|e| e.message.contains("requestData")),
+        "{:?}",
+        result.errors
+    );
+    data.time_close = data.time.iter().map(|open| open + HOUR).collect();
+    data.request_bars.insert(
+        "240".into(),
+        crate::RequestTimeframeBars {
+            time: vec![T0],
+            time_close: vec![T0 + 4 * HOUR],
+            open: vec![1.],
+            high: vec![1.],
+            low: vec![1.],
+            close: vec![1.],
+            volume: vec![1.],
+        },
+    );
+    let p = code("syminfo.tickerid");
+    let result = run(&p, &data, &RunOptions::default());
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|e| e.message.contains("requestBars")),
+        "{:?}",
+        result.errors
+    );
+    data.request_bars.clear();
+    data.request_time_close
+        .insert("240".into(), vec![T0 + 4 * HOUR; 4]);
+    assert_eq!(
+        plots(&run(&p, &data, &RunOptions::default()))[0],
+        vec![None, None, None, Some(103.)]
+    );
+}
+
+/// A fill on the second vertex sees the final close. The regular execution
+/// on that very same vertex must see the low again.
+#[test]
+fn fill_and_regular_history_ticks_do_not_share_a_request_snapshot() {
+    let mut data = hourly(1);
+    data.open[0] = 100.;
+    data.high[0] = 110.;
+    data.low[0] = 95.;
+    data.close[0] = 108.;
+    let program = compile(
+        r#"//@version=6
+strategy("Fill and tick", calc_on_every_history_tick=true, calc_on_order_fills=true)
+varip int executions = 0
+varip float afterFill = na
+varip float regular = na
+executions += 1
+price = request.security(syminfo.tickerid, "", close)
+if executions == 1
+    strategy.entry("L", strategy.long)
+if executions == 2
+    afterFill := price
+if executions == 3
+    regular := price
+plot(executions)
+plot(afterFill)
+plot(regular)
+"#,
+    );
+    let result = run(&program, &data, &RunOptions::default());
+    assert_eq!(
+        plots(&result),
+        vec![vec![Some(5.)], vec![Some(108.)], vec![Some(95.)]]
+    );
+}
+
+#[test]
+fn historical_replay_rejects_only_host_prices_that_are_read() {
+    let mut data = hourly(4);
+    data.time_close = data.time.iter().map(|open| open + HOUR).collect();
+    data.request_bars.insert(
+        "240".into(),
+        crate::RequestTimeframeBars {
+            time: vec![T0],
+            time_close: vec![T0 + 4 * HOUR],
+            open: vec![1.],
+            high: vec![1.],
+            low: vec![1.],
+            close: vec![1.],
+            volume: vec![1.],
+        },
+    );
+    data.request_data
+        .insert("security/X:Y/240/close".into(), vec![5.; 4]);
+    data.request_data
+        .insert("financial/X:Y/EARNINGS_PER_SHARE/FQ".into(), vec![7.; 4]);
+    let source = r#"//@version=6
+strategy("Unrelated feeds", calc_on_every_history_tick=true)
+plot(request.security(syminfo.tickerid, "", close))
+plot(request.financial("X:Y", "EARNINGS_PER_SHARE", "FQ"))
+plot(bar_index >= 4 ? request.security("X:Y", "240", close) : na)
+"#;
+    let result = run(&compile(source), &data, &RunOptions::default());
+    let values = plots(&result);
+    assert_eq!(
+        values[0],
+        vec![Some(100.), Some(101.), Some(102.), Some(103.)]
+    );
+    assert_eq!(values[1], vec![Some(7.); 4]);
+    assert_eq!(values[2], vec![None; 4]);
+    let normal = compile(
+        r#"//@version=6
+strategy("Normal", calc_on_order_fills=true)
+plot(request.security("X:Y", "240", close))
+plot(request.security(syminfo.tickerid, "240", close))
+"#,
+    );
+    let values = plots(&run(&normal, &data, &RunOptions::default()));
+    assert_eq!(values[0], vec![Some(5.); 4]);
+    assert_eq!(values[1], vec![None, None, None, Some(1.)]);
+
+    for expression in ["high - low", "price()"] {
+        let code = format!(
+            r#"//@version=6
+strategy("Blocked", calc_on_every_history_tick=true)
+price() =>
+    var float last = na
+    last := close
+    last
+plot(request.security(syminfo.tickerid, "240", {expression}))
+"#
+        );
+        let result = run(&compile(&code), &data, &RunOptions::default());
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|error| error.kind == crate::RuntimeErrorKind::Unsupported
+                    && error.message.contains("requestBars")),
+            "{expression}: {:?}",
+            result.errors
+        );
+    }
+}
+
+#[test]
+fn a_market_order_uses_the_next_price_in_replay_and_live_trading() {
+    let mut feed = hourly(5);
+    feed.open.fill(100.);
+    feed.high = vec![100., 100., 100., 105., 112.];
+    feed.low = vec![100., 100., 100., 88., 95.];
+    feed.close = vec![100., 100., 100., 103., 96.];
+    feed.volume.fill(40.);
+    for price in ["close", r#"request.security(syminfo.tickerid, "", close)"#] {
+        let code = format!(
+            r#"//@version=6
+strategy("Market orders",calc_on_every_tick=true,calc_on_every_history_tick=true)
+r={price}
+if r < open - 7
+    strategy.entry("S",strategy.short)
+if r > open + 7
+    strategy.entry("L",strategy.long)
+plot(r)
+"#
+        );
+        let program = compile(&code);
+        let options = RunOptions::default();
+        let history = run(&program, &feed, &options);
+        assert!(history.errors.is_empty(), "{:?}", history.errors);
+        let mut session = IncrementalSession::new(&program, &feed.first_bars(3), &options).unwrap();
+        let mut ticks = Vec::new();
+        for (bar_index, path) in [(3, [100_f64, 105., 88., 103.]), (4, [100., 95., 112., 96.])] {
+            let (mut high, mut low) = (100_f64, 100_f64);
+            for (i, close) in path.into_iter().enumerate() {
+                high = high.max(close);
+                low = low.min(close);
+                ticks.push(Tick {
+                    bar_index,
+                    open: 100.,
+                    high,
+                    low,
+                    close,
+                    volume: (i + 1) as f64 * 10.,
+                    time: feed.time[bar_index],
+                    trading_day: None,
+                    is_bar_close: i == 3,
+                });
+            }
+        }
+        let live = session.advance(&ticks);
+        assert!(live.errors.is_empty(), "{:?}", live.errors);
+        let expected = live.strategy.unwrap();
+        assert_eq!(expected.trades.len(), 1);
+        let trade = &expected.trades[0];
+        assert_eq!((trade.entry_price, trade.exit_price), (103., 96.));
+        let actual = history.strategy.unwrap();
+        assert_eq!(actual.trades, expected.trades, "{price}");
+    }
+}
+
+/// A full-history reference for each tick. Replace the last historical
+/// candle, update a forming candle, re-run its close, and skip some requests
+/// across bucket boundaries. Highs, lows and volume can shrink on a re-run.
+#[test]
+fn live_security_updates_match_fresh_runs_at_every_tick() {
+    let program = compile(
+        r#"//@version=6
+indicator("Live")
+plot(request.security(syminfo.tickerid, "240", high))
+plot(request.security(syminfo.tickerid, "240", volume))
+plot(request.security(syminfo.tickerid, "240", low, gaps=barmerge.gaps_on, lookahead=barmerge.lookahead_on))
+plot(request.security(syminfo.tickerid, "240", close, gaps=barmerge.gaps_on))
+plot(request.security(syminfo.tickerid, "240", ta.ema(close, 3)))
+plot(request.security(syminfo.tickerid, "240", ta.sma(high[1], 2) + ta.change(close, 2)))
+plot(request.security(syminfo.tickerid, "240", ta.wma(close, 3) + ta.vwma(low, 2)))
+plot(request.security(syminfo.tickerid, "240", ta.hma(close, 3) + ta.atr(2) + ta.rsi(close, 2)))
+plot(request.security(syminfo.tickerid, "", ta.ema(close, 4)))
+plot(request.security(syminfo.tickerid, "240", close > open) ? 1 : -1)
+plot(close > 103 ? request.security(syminfo.tickerid, "120", ta.ema(volume + high, 3)) : 0)
+"#,
+    );
+    let options = RunOptions::default();
+    // The second feed has no trades in the last hour of each bucket, so a
+    // requested bar waits for the next one before history shows it.
+    for hours_with_trades in [4, 3] {
+        let time = |bar: usize| {
+            T0 + (bar + bar / hours_with_trades * (4 - hours_with_trades)) as i64 * HOUR
+        };
+        let mut history = hourly(HISTORY);
+        history.time = (0..HISTORY).map(time).collect();
+        let mut session = IncrementalSession::new(&program, &history, &options).unwrap();
+        for bar in HISTORY - 1..HISTORY + 12 {
+            for (price, closed) in [(104.0, false), (102.0, true), (101.0, true)] {
+                let mut tick = update(price, price - 100.0);
+                tick.bar_index = bar;
+                tick.time = time(bar);
+                tick.low = 200.0 - price;
+                tick.high = price + 1.0;
+                tick.is_bar_close = closed;
+                let samples = session.advance_samples(&[tick]).expect("live update");
+                let fresh = run(&program, &session.vm.data, &options);
+                assert!(fresh.errors.is_empty(), "{:?}", fresh.errors);
+                for (plot, reference) in fresh.plots.iter().enumerate() {
+                    assert_eq!(
+                        samples[0].values[plot], reference.values[bar],
+                        "plot {plot}, bar {bar}, price {price}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn live_security_still_charges_the_changed_bar_and_keeps_skipped_state_reserved() {
+    let program = compile(
+        "//@version=6\nindicator('Live')\nplot(close > 102 ? request.security(syminfo.tickerid, '240', ta.ema(close, 20)) : 0)\n",
+    );
+    let mut session = IncrementalSession::new(&program, &hourly(HISTORY), &RunOptions::default())
+        .expect("session");
+    session.advance_samples(&[update(105.0, 1.0)]).unwrap();
+    let held = session.vm.request_memo.used;
+    let bytes = session.vm.bytes_reserved;
+    assert!(held > 0);
+    session.advance_samples(&[update(100.0, 2.0)]).unwrap();
+    assert_eq!(session.vm.request_memo.idle, held);
+    let before = session.vm.instructions_remaining;
+    session.advance_samples(&[update(105.0, 3.0)]).unwrap();
+    let cost = before - session.vm.instructions_remaining;
+    assert!(cost >= 20);
+    assert_eq!(session.vm.request_memo.idle, 0);
+    assert_eq!(session.vm.bytes_reserved, bytes);
+    session.vm.instructions_remaining = cost - 1;
+    let error = session.advance_samples(&[update(105.0, 4.0)]).unwrap_err();
+    assert_eq!(
+        error.kind,
+        crate::RuntimeErrorKind::RunInstructionLimitExceeded
+    );
+}
+
+/// Three hourly EMAs over 20,000 five-minute bars. Compute the reference
+/// from the twelve-bar closes, sampling the partial hour without committing
+/// it until its last five-minute bar closes.
+#[test]
+fn three_requested_emas_finish_ten_thousand_live_ticks_at_default_limits() {
+    use pinewasm_mir::Value;
+    use pinewasm_ta::Smoother;
+
+    let program = compile(
+        r#"//@version=6
+indicator("Hourly averages")
+a = request.security(syminfo.tickerid, "60", ta.ema(close, 20))
+b = request.security(syminfo.tickerid, "60", ta.ema(close, 50))
+c = request.security(syminfo.tickerid, "60", ta.ema(close, 200))
+plot(a + b + c)
+"#,
+    );
+    let mut data = hourly(20_000);
+    data.timeframe = "5".into();
+    data.time = (0..20_000).map(|i| T0 + i * HOUR / 12).collect();
+    let mut session = IncrementalSession::new(&program, &data, &RunOptions::default()).unwrap();
+    let step = |states: &mut [Smoother; 3], price| -> f64 {
+        states
+            .iter_mut()
+            .zip([20, 50, 200])
+            .map(|(s, n)| s.step(price, n, 2.0 / (f64::from(n) + 1.0)))
+            .sum()
+    };
+    let mut previous = [Smoother::default(); 3];
+    for hour in data.close.chunks_exact(12) {
+        step(&mut previous, hour[11]);
+    }
+    for i in 0..10_000 {
+        let bar = data.bars() + i / 3;
+        let price = 100.0 + (i % 6) as f64;
+        let mut tick = update(price, 1.0);
+        tick.bar_index = bar;
+        tick.time = T0 + bar as i64 * HOUR / 12;
+        tick.is_bar_close = i % 3 == 2;
+        let before = session.vm.instructions_remaining;
+        let mut current = previous;
+        let expected = step(&mut current, price);
+        if tick.is_bar_close && bar % 12 == 11 {
+            previous = current;
+        }
+        let samples = session.advance_samples(&[tick]).expect("live update");
+        assert_eq!(samples[0].values[0], Value::Float(expected), "tick {i}");
+        if i > 0 {
+            let used = before - session.vm.instructions_remaining;
+            assert!((1..1_000).contains(&used), "tick {i} charged {used}");
+        }
     }
 }

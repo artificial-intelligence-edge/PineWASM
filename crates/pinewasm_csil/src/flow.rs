@@ -6,7 +6,8 @@
 //! to it. `Dup`, `Pop` and slot stores are plumbing and forward provenance;
 //! every other instruction is a node that produces its own results.
 
-use crate::{CsilInstr, CsilProgram, StackEffectRule, TaStateDecl};
+use crate::{CsilInstr, CsilProgram, PureFunc, StackEffectRule, TaStateDecl};
+use pinewasm_hir::InputKind;
 use std::collections::BTreeSet;
 
 /// The instructions (by pc) that may have produced one value.
@@ -191,4 +192,84 @@ fn merge(into: &mut Producers, from: &Producers) -> bool {
     let before = into.len();
     into.extend(from.iter().copied());
     into.len() != before
+}
+
+/// Can a packed native module and its host discard the origin of a color
+/// input? A channel read, `na` and `color.new` inspect no identity and
+/// return none. Everything else (including comparisons, heap writes and
+/// display outputs) must keep it unless it just forwards the value.
+///
+/// Walk backwards from those uses through every possible selection and
+/// slot write, including persistent state and history. `Flow` already
+/// forwards the producers of duplicated and stored values. An unknown
+/// instruction is a potential observer, and an incomplete proof refuses.
+pub fn color_input_identity_unobserved(program: &CsilProgram) -> bool {
+    let Some(flow) = Flow::build(program) else {
+        return false;
+    };
+    let code = &program.main().code;
+    let forwards = |instr: &CsilInstr| {
+        matches!(
+            instr,
+            CsilInstr::Select
+                | CsilInstr::CallPure {
+                    func: PureFunc::CastColor | PureFunc::Nz,
+                    ..
+                }
+        )
+    };
+    let mut pending = Vec::new();
+    for (pc, instr) in code.iter().enumerate() {
+        if forwards(instr)
+            || matches!(
+                instr,
+                CsilInstr::CallPure {
+                    func: PureFunc::Na
+                        | PureFunc::ColorNew
+                        | PureFunc::ColorR
+                        | PureFunc::ColorG
+                        | PureFunc::ColorB
+                        | PureFunc::ColorT
+                        | PureFunc::ColorRFloat
+                        | PureFunc::ColorGFloat
+                        | PureFunc::ColorBFloat
+                        | PureFunc::ColorTFloat,
+                    ..
+                }
+            )
+        {
+            continue;
+        }
+        pending.extend(flow.operands[pc].iter().flatten().copied());
+    }
+    let mut visited = vec![false; code.len()];
+    let mut slots = vec![false; flow.slots.len()];
+    while let Some(pc) = pending.pop() {
+        if std::mem::replace(&mut visited[pc], true) {
+            continue;
+        }
+        match &code[pc] {
+            CsilInstr::ReadInput { input } => {
+                if program
+                    .inputs
+                    .get(*input as usize)
+                    .is_none_or(|decl| decl.kind == InputKind::Color)
+                {
+                    return false;
+                }
+            }
+            CsilInstr::ReadUserSlot { slot, .. } | CsilInstr::ReadUserSlotDynamic { slot } => {
+                let slot = *slot as usize;
+                let Some(seen) = slots.get_mut(slot) else {
+                    return false;
+                };
+                if !std::mem::replace(seen, true) {
+                    pending.extend(&flow.slots[slot]);
+                }
+            }
+            instr if forwards(instr) => pending.extend(flow.operands[pc].iter().flatten()),
+            _ => {}
+        }
+    }
+    true
 }

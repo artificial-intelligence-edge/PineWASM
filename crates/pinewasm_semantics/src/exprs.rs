@@ -1304,6 +1304,14 @@ impl<'r> Analyzer<'r> {
         let mut rhs_lazy_stmts: Vec<HirStmt> = Vec::new();
         let second = if logical {
             let series_lhs = first.ty == Type::Bool && first.qualifier == Qualifier::Series;
+            // An input or a chart property can also skip the right side.
+            // Only series control makes a stateful call miss individual bars.
+            let request_control = u32::from(
+                !series_lhs
+                    && !self.dynamic_requests_enabled()
+                    && self.unresolved_request_control(&first),
+            );
+            self.request_branch_depth += request_control;
             let saved = std::mem::take(&mut self.pending_stmts);
             let rhs_hir = self.analyze_expr_in_conditional_context(
                 rhs,
@@ -1312,6 +1320,7 @@ impl<'r> Analyzer<'r> {
                 series_lhs,
             );
             rhs_lazy_stmts = std::mem::replace(&mut self.pending_stmts, saved);
+            self.request_branch_depth -= request_control;
             rhs_hir
         } else {
             let expected = (lhs_na != rhs_na).then(|| Self::operand_expectation(op, &first.ty));

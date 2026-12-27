@@ -73,6 +73,8 @@ type SecurityExprMemo = HashMap<SecurityExprMemoKey, Vec<Option<f64>>>;
 struct RequestMemoReservation {
     reserved: usize,
     used: usize,
+    /// Live requests not yet read on this tick still own their checkpoints.
+    idle: usize,
 }
 
 /// A history bar whose ticks are being replayed, with its supplied prices.
@@ -266,6 +268,7 @@ mod constant_pow;
 mod display_binding;
 mod format;
 mod linalg;
+mod live_security;
 mod loop_bound;
 mod math_chain;
 mod numeric_call;
@@ -1332,6 +1335,12 @@ impl MarketData {
     /// This feed cut to its first `bars` bars, with what a request reads from
     /// it.
     fn first_bars(&self, bars: usize) -> MarketData {
+        self.request_prefix(bars, None)
+    }
+
+    /// A replayed request needs at most its own publication clock. Avoid
+    /// copying complete, unrelated host feeds on every synthetic tick.
+    fn request_prefix(&self, bars: usize, replay: Option<SecurityTimeframe>) -> MarketData {
         fn cut<T: Clone>(lane: &[T], bars: usize) -> Vec<T> {
             lane[..bars.min(lane.len())].to_vec()
         }
@@ -1347,9 +1356,19 @@ impl MarketData {
             request_time_close: self
                 .request_time_close
                 .iter()
+                .filter(|(tf, _)| match replay {
+                    Some((seconds, calendar, relative)) => {
+                        !relative && resample::host_timeframe_key(tf) == Some((seconds, calendar))
+                    }
+                    None => true,
+                })
                 .map(|(timeframe, closes)| (timeframe.clone(), cut(closes, bars)))
                 .collect(),
-            request_bars: self.request_bars.clone(),
+            request_bars: if replay.is_some() {
+                HashMap::default()
+            } else {
+                self.request_bars.clone()
+            },
             mintick: self.mintick,
             timeframe: self.timeframe.clone(),
             syminfo: self.syminfo.clone(),
@@ -3324,6 +3343,8 @@ struct Vm {
     /// context over the resampled bars with its own `ta.*` state and mapping
     /// back (see [`Vm::read_security_expr`]). Feed-only and deterministic.
     security_expr_memo: SecurityExprMemo,
+    /// Same-feed requests keep the state before the current requested bar.
+    live_security: live_security::LiveSecurity,
     /// The values of the requested expressions that are programs of their own
     /// (see [`request_program`]), kept like the two memos above.
     request_program_memo:
@@ -6137,6 +6158,7 @@ impl Vm {
             }),
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
+            live_security: live_security::LiveSecurity::default(),
             request_program_memo: HashMap::new(),
             request_programs: HashMap::new(),
             request_runs: request_program::KeptRuns::default(),
@@ -6934,34 +6956,37 @@ impl Vm {
         self.reserve_vm_bytes(bytes, pc)
     }
 
-    /// Reserve one `request.security` memo. A live tick drops these memos and
-    /// the next read builds them again. The new ones take over what the dropped
-    /// ones had reserved, so only growth past it is charged, as for the
-    /// distance index; the work charged for each build bounds the churn.
+    /// Reserve one `request.security` memo. Its bytes can come from a dropped
+    /// memo or from its own live checkpoint. Other retained checkpoints still
+    /// count, even if their calls were skipped on this tick.
     fn reserve_request_memo(
         &mut self,
         per_bar_bytes: usize,
         fixed_bytes: usize,
         pc: usize,
-    ) -> Result<(), RuntimeError> {
-        let used = vm_resample_reservation::project(self.bars, per_bar_bytes, fixed_bytes)
-            .and_then(|bytes| self.request_memo.used.checked_add(bytes))
-            .ok_or_else(|| {
-                self.fail(
-                    RuntimeErrorKind::VmMemoryLimitExceeded,
-                    format!(
-                        "resample cache size overflowed; VM memory limit is {} bytes",
-                        self.options.max_vm_bytes_per_run
-                    ),
-                    pc,
-                )
-            })?;
-        if used > self.request_memo.reserved {
-            self.reserve_vm_bytes(used - self.request_memo.reserved, pc)?;
-            self.request_memo.reserved = used;
+    ) -> Result<usize, RuntimeError> {
+        let (bytes, used, peak) =
+            vm_resample_reservation::project(self.bars, per_bar_bytes, fixed_bytes)
+                .and_then(|bytes| {
+                    let used = self.request_memo.used.checked_add(bytes)?;
+                    Some((bytes, used, used.checked_add(self.request_memo.idle)?))
+                })
+                .ok_or_else(|| {
+                    self.fail(
+                        RuntimeErrorKind::VmMemoryLimitExceeded,
+                        format!(
+                            "resample cache size overflowed; VM memory limit is {} bytes",
+                            self.options.max_vm_bytes_per_run
+                        ),
+                        pc,
+                    )
+                })?;
+        if peak > self.request_memo.reserved {
+            self.reserve_vm_bytes(peak - self.request_memo.reserved, pc)?;
+            self.request_memo.reserved = peak;
         }
         self.request_memo.used = used;
-        Ok(())
+        Ok(bytes)
     }
 
     /// Drop every `request.security` memo, because a tick has changed the feed they
@@ -6971,14 +6996,22 @@ impl Vm {
         self.security_expr_memo.clear();
         self.request_program_memo.clear();
         self.request_memo.used = 0;
+        self.request_memo.idle = self.live_security.next_tick();
         self.request_runs.forget_first_reads(self.bar);
     }
 
-    /// Run `build` on the feed as it was supplied. A strategy replays the ticks
-    /// of each history bar and writes the prices reached so far into the feed,
-    /// and a memo built at one of them is read for the rest of the run. Like a
-    /// memo that an earlier bar built, it shows the bar's final prices from the
-    /// bar's first tick.
+    /// Strategies that recalculate on every historical tick have only the
+    /// chart prefix and the developing prices of the bar at its end.
+    fn replaying_request_tick(&self) -> bool {
+        self.replayed_history_bar.is_some()
+            && self
+                .broker
+                .as_ref()
+                .is_some_and(Broker::calc_on_every_history_tick)
+    }
+
+    /// Close-only and order-fill-only recalculation read the supplied bar.
+    /// Historical tick replay bypasses this swap in `with_run_feed`.
     fn with_complete_feed<R>(&mut self, build: impl FnOnce(&MarketData) -> R) -> R {
         let Some(mut complete) = self.replayed_history_bar else {
             return build(&self.data);
@@ -6992,7 +7025,19 @@ impl Vm {
     /// [`Self::with_complete_feed`], for a request: only the bars that this run
     /// executes. `max_bars` can leave supplied bars out, and a requested bar
     /// must not show what they hold.
-    fn with_run_feed<R>(&mut self, build: impl FnOnce(&MarketData) -> R) -> R {
+    fn with_run_feed<R>(
+        &mut self,
+        timeframe: SecurityTimeframe,
+        build: impl FnOnce(&MarketData) -> R,
+    ) -> R {
+        if self.replaying_request_tick() {
+            let bars = self.bar + 1;
+            return if self.data.bars() > bars {
+                build(&self.data.request_prefix(bars, Some(timeframe)))
+            } else {
+                build(&self.data)
+            };
+        }
         let bars = self.bars;
         self.with_complete_feed(|data| {
             if data.bars() > bars {
@@ -7775,9 +7820,30 @@ impl Vm {
         host_feeds: bool,
         pc: usize,
     ) -> Result<(), RuntimeError> {
+        // Non-relative requests prefer the matching host feed. Its final
+        // prices have no ticks to replay. A publication clock alone is safe.
+        if host_feeds
+            && self.replaying_request_tick()
+            && self
+                .data
+                .request_bars
+                .keys()
+                .any(|tf| resample::host_timeframe_key(tf) == Some((seconds, calendar)))
+        {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                "`calc_on_every_history_tick` cannot replay a complete `requestBars` feed. Supply chart prices and a `requestTimeClose` lane instead.".into(),
+                pc,
+            ));
+        }
         // A request groups only the bars of this run.
         let refusal = if host_feeds && self.data.bars() > self.bars {
-            let run = self.data.first_bars(self.bars);
+            let run = if self.replaying_request_tick() {
+                self.data
+                    .request_prefix(self.bar + 1, Some((seconds, calendar, false)))
+            } else {
+                self.data.first_bars(self.bars)
+            };
             run.bucket_refusal(seconds, calendar, host_feeds)
         } else {
             self.data.bucket_refusal(seconds, calendar, host_feeds)
@@ -7840,6 +7906,9 @@ impl Vm {
             gaps_on,
             lookahead_on,
         );
+        if self.can_update_live_security() {
+            return self.read_live_security(live_security::Site::Plain(key), None, pc, budget);
+        }
         if !self.security_memo.contains_key(&key) {
             if !chart_relative {
                 self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
@@ -7855,7 +7924,7 @@ impl Vm {
                 RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
                 pc,
             )?;
-            let series = self.with_run_feed(|data| {
+            let series = self.with_run_feed((htf_seconds, calendar, chart_relative), |data| {
                 Self::compute_security_series(
                     data,
                     source,
@@ -7906,6 +7975,14 @@ impl Vm {
             gaps_on,
             lookahead_on,
         );
+        if self.can_update_live_security() {
+            return self.read_live_security(
+                live_security::Site::Compound(key),
+                Some(expr),
+                pc,
+                budget,
+            );
+        }
         if !self.security_expr_memo.contains_key(&key) {
             if !chart_relative {
                 self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
@@ -7919,46 +7996,9 @@ impl Vm {
             let resolved = self.resolve_htf_input_expr(expr, pc)?;
             let expr_work = Self::htf_expr_work(&resolved).saturating_add(2);
             self.charge_extra_work(budget, (self.bars as u64).saturating_mul(expr_work), pc)?;
-            let history_lanes = (expr.ta_slot_count() as usize)
-                .checked_add(expr.history_slot_count() as usize)
-                .ok_or_else(|| {
-                    self.fail(
-                        RuntimeErrorKind::VmMemoryLimitExceeded,
-                        "compound security history-lane count overflowed".into(),
-                        pc,
-                    )
-                })?;
-            let history_bytes_per_bar = history_lanes
-                .checked_mul(std::mem::size_of::<Option<f64>>())
-                .ok_or_else(|| {
-                    self.fail(
-                        RuntimeErrorKind::VmMemoryLimitExceeded,
-                        "compound security cache size overflowed".into(),
-                        pc,
-                    )
-                })?;
-            let per_bar_bytes = RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR
-                .checked_add(history_bytes_per_bar)
-                .ok_or_else(|| {
-                    self.fail(
-                        RuntimeErrorKind::VmMemoryLimitExceeded,
-                        "compound security cache size overflowed".into(),
-                        pc,
-                    )
-                })?;
-            let history_headers = history_lanes
-                .checked_mul(std::mem::size_of::<Vec<Option<f64>>>())
-                .and_then(|bytes| bytes.checked_add(RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES))
-                .ok_or_else(|| {
-                    self.fail(
-                        RuntimeErrorKind::VmMemoryLimitExceeded,
-                        "compound security cache header size overflowed".into(),
-                        pc,
-                    )
-                })?;
-            self.reserve_request_memo(per_bar_bytes, history_headers, pc)?;
+            self.reserve_compound_memo(expr, pc)?;
             let realtime_bar = self.realtime_active.then_some(self.bar);
-            let series = self.with_run_feed(|data| {
+            let series = self.with_run_feed((htf_seconds, calendar, chart_relative), |data| {
                 Self::compute_security_expr_series(
                     data,
                     &resolved,
@@ -7983,6 +8023,47 @@ impl Vm {
                     Value::from_f64(value)
                 }
             }))
+    }
+
+    fn reserve_compound_memo(&mut self, expr: &HtfExpr, pc: usize) -> Result<usize, RuntimeError> {
+        let history_lanes = (expr.ta_slot_count() as usize)
+            .checked_add(expr.history_slot_count() as usize)
+            .ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::VmMemoryLimitExceeded,
+                    "compound security history-lane count overflowed".into(),
+                    pc,
+                )
+            })?;
+        let history_bytes_per_bar = history_lanes
+            .checked_mul(std::mem::size_of::<Option<f64>>())
+            .ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::VmMemoryLimitExceeded,
+                    "compound security cache size overflowed".into(),
+                    pc,
+                )
+            })?;
+        let per_bar_bytes = RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR
+            .checked_add(history_bytes_per_bar)
+            .ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::VmMemoryLimitExceeded,
+                    "compound security cache size overflowed".into(),
+                    pc,
+                )
+            })?;
+        let history_headers = history_lanes
+            .checked_mul(std::mem::size_of::<Vec<Option<f64>>>())
+            .and_then(|bytes| bytes.checked_add(RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES))
+            .ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::VmMemoryLimitExceeded,
+                    "compound security cache header size overflowed".into(),
+                    pc,
+                )
+            })?;
+        self.reserve_request_memo(per_bar_bytes, history_headers, pc)
     }
 
     /// Bind run-constant source/length inputs before metering or evaluating a
@@ -8404,33 +8485,11 @@ impl Vm {
             .and_then(|bucket| u32::try_from(bucket).ok());
         // One value per HTF bucket, computed in bar order so the secondary
         // context's `ta.*` state (per-slot source history) advances correctly.
-        let slot_count = expr.ta_slot_count() as usize;
-        let mut ta_histories: Vec<Vec<Option<f64>>> = vec![Vec::new(); slot_count];
-        let mut ema_states = vec![pinewasm_ta::Smoother::default(); slot_count];
-        let mut decls = vec![pinewasm_ta::Decl::default(); slot_count];
-        Self::collect_htf_window_decls(expr, &mut decls);
-        let layout = pinewasm_ta::Layout::plan(&decls);
-        let mut states = vec![pinewasm_ta::State::Invalid; slot_count];
-        let mut cells = vec![f64::NAN; layout.cells as usize];
-        let mut scratch = vec![f64::NAN; layout.scratch as usize];
-        let mut engine = pinewasm_ta::Engine::init(&decls, &mut states, &mut cells, &mut scratch);
+        let mut state = live_security::Context::new(expr);
         let lanes = HtfLanes(&r.bars);
-        let history_slot_count = expr.history_slot_count() as usize;
-        let mut value_histories: Vec<Vec<Option<f64>>> = vec![Vec::new(); history_slot_count];
-        let mut per_bucket: Vec<Option<f64>> = Vec::with_capacity(r.bars.len());
-        for b in 0..r.bars.len() {
-            let v = Self::eval_htf(
-                expr,
-                &mut ta_histories,
-                &mut ema_states,
-                &mut value_histories,
-                &mut engine,
-                &lanes,
-                b as u32,
-                realtime_bucket,
-            );
-            per_bucket.push(v);
-        }
+        let per_bucket: Vec<_> = (0..r.bars.len())
+            .map(|b| state.eval(expr, &lanes, b as u32, realtime_bucket))
+            .collect();
         let gaps = if gaps_on {
             resample::Gaps::On
         } else {
@@ -13183,7 +13242,9 @@ impl Vm {
         Ok(match func {
             // na(x): true iff x is na — a plain bool, never na itself.
             PureFunc::Na => Value::Bool(
-                args[0].is_na() || matches!(&args[0], Value::String(value) if value.is_empty()),
+                args[0].is_na()
+                    || self.drawing_retired(&args[0])
+                    || matches!(&args[0], Value::String(value) if value.is_empty()),
             ),
             // nz(x, replacement): select; the compiler materialized the
             // typed default when the source form omitted the replacement.
@@ -15005,6 +15066,11 @@ impl Vm {
     }
 
     fn run_bar(&mut self) -> Result<(), RuntimeError> {
+        // A fill and a regular tick may run at the same price with different
+        // OHLCV snapshots. Each execution needs its own request values.
+        if self.replaying_request_tick() {
+            self.drop_request_memos();
+        }
         if let Some(broker) = self.broker.as_mut() {
             broker.begin_script_execution();
         }
@@ -16403,20 +16469,8 @@ impl Vm {
             self.bar_is_new = tick_index == 0;
             self.bar_is_confirmed = tick_index == 3;
 
-            let fills = self.broker.as_mut().map_or(0, |broker| {
-                // Historical bars model a continuous intrabar path between
-                // adjacent OHLC vertices.  Use the previous vertex as the
-                // segment open so crossed stop/limit orders fill at their
-                // trigger price; passing `price` for every field incorrectly
-                // treated each vertex as a gap and filled at the extreme.
-                broker.process_fills(
-                    bar,
-                    previous_price,
-                    previous_price.max(price),
-                    previous_price.min(price),
-                    price,
-                    false,
-                )
+            let (fills, crossed) = self.broker.as_mut().map_or((0, false), |broker| {
+                broker.process_tick_segment(bar, previous_price, price)
             });
             if let Some(broker) = self.broker.as_mut() {
                 // Each historical call represents one available OHLC vertex.
@@ -16453,6 +16507,11 @@ impl Vm {
                 // An immediate order placed there still fills at the tick.
                 self.fill_recalculation_price = Some(price);
                 let recalculated = self.run_bar().and_then(|()| {
+                    if crossed {
+                        if let Some(broker) = self.broker.as_mut() {
+                            broker.fill_markets_after_crossing(bar, price);
+                        }
+                    }
                     self.recalculate_after_immediate_fills(
                         bar,
                         bar_snapshot.as_ref(),
@@ -17758,6 +17817,7 @@ impl Vm {
             fill_recalculation_price: None,
             security_memo: std::mem::take(&mut st.security_memo),
             security_expr_memo: std::mem::take(&mut st.security_expr_memo),
+            live_security: live_security::LiveSecurity::default(),
             request_program_memo: std::mem::take(&mut st.request_program_memo),
             request_programs: std::mem::take(&mut st.request_programs),
             request_runs: request_program::KeptRuns::default(),

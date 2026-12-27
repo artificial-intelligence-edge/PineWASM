@@ -346,6 +346,8 @@ pub(crate) struct Runtime {
     data: Vec<(u32, &'static [u8])>,
     /// Defined-function index per [`chart`] id, for the chart runtime.
     chart_entry: Option<[u32; chart::COUNT as usize]>,
+    /// Older chart bundles still serve the two original instructions.
+    pub(crate) format_append: Option<u32>,
     /// The chart runtime's table and element sections, verbatim. It is the
     /// one runtime that calls through a table (`std`'s formatting and the
     /// VM's regular expressions do); its functions are spliced first and
@@ -1001,6 +1003,11 @@ impl Runtime {
             direct_calls,
             data,
             chart_entry,
+            format_append: if with_chart {
+                func_named("pinewasm_rt_chart_vm_format_concat").ok()
+            } else {
+                None
+            },
             table_section,
             element_section,
             entry,
