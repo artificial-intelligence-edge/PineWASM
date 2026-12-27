@@ -159,6 +159,103 @@ fn runtime_color_overrides_use_hosted_wasm_without_truncation() {
 }
 
 #[test]
+fn an_unused_color_input_permits_a_strict_native_module() {
+    let source =
+        "//@version=6\nindicator('Unused tint')\ntint = input.color(color.red)\nplot(close)\n";
+    let program = compile_csil(source);
+    assert!(program
+        .main()
+        .code
+        .iter()
+        .any(|i| matches!(i, pinewasm_csil::CsilInstr::ReadInput { .. })));
+    let module = compile_program(&program).expect("unused tint has no observer");
+    assert_eq!(module.layout.execution_mode, ExecutionMode::Native);
+    differential_program(&program, &synthetic_data(4), "unused color");
+}
+
+#[test]
+fn color_inputs_with_only_channel_uses_match_the_interpreter_natively() {
+    for body in [
+        "plot(color.r(a) + color.g(a) + color.b(a) + color.t(a))",
+        "chosen = bar_index % 2 == 0 ? a : b\nplot(color.r(chosen[1]))\nplot(color.b(chosen[bar_index % 2]))",
+        "var color saved = a\nsaved := bar_index % 2 == 0 ? b : saved\nplot(color.g(saved))",
+        "plot(close, color = color.new(a, 40))\nplot(color.t(b))",
+        "plot(na(a) ? 1 : 0)\nplot(close, color=color.red)",
+        "plot(close)\nplot(color.blue == color.red ? 1 : 0)",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Color channels\")\na = input.color(#102030)\nb = input.color(#102030)\n{body}\n");
+        let program = compile_csil(&source);
+        let module = compile_program(&program).unwrap_or_else(|error| panic!("{body}: {error}"));
+        assert_eq!(module.layout.execution_mode, ExecutionMode::Native);
+        let mut overrides = RunOptions::default();
+        for (index, r, g, b, t) in [(0, 200, 45, 50, 19.0), (1, 90, 180, 10, 71.0)] {
+            overrides.inputs.insert(program.inputs[index].id, InputValue::Color { r, g, b, t });
+        }
+        for options in [RunOptions::default(), overrides] {
+            let data = synthetic_data(17);
+            let reference = run(&program, &data, &options);
+            assert!(reference.errors.is_empty(), "{body}: {:?}", reference.errors);
+            let actual = run_aot(&module, &program, &data, &options);
+            assert_eq!(actual.status, status::OK, "{body}: {:?}", actual.mismatch);
+            assert_outcomes_match(&reference, &actual, 17, body);
+        }
+    }
+}
+
+#[test]
+fn observable_color_input_identity_stays_on_the_hosted_tier() {
+    for body in [
+        "plot(close, color=a)",
+        "plot(a == b ? 1 : 0)",
+        "plot(close, color=bar_index % 2 == 0 ? a : b)",
+        "chosen = bar_index % 2 == 0 ? a : b\nbgcolor(chosen[1])",
+        "chosen = bar_index % 2 == 0 ? a : b\nplot(close, color=chosen[bar_index % 2])",
+        "var color saved = b\nsaved := bar_index > 0 ? saved : a\nbarcolor(saved)",
+        "plot(close, color=color(a))",
+        "plot(close, color=nz(a[1], b))",
+        "items = array.from(a, b)\nplot(close, color=items.get(0))",
+        "plot(color.r(a))\nplot(close, color=b)",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Color identity\")\na = input.color(#102030)\nb = input.color(#102030)\n{body}\n");
+        let program = compile_csil(&source);
+        assert_eq!(
+            compile_program(&program).unwrap_err(),
+            AotError::UnsupportedOpcode("color input provenance".into()),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_fractional_color_input_override_is_never_truncated_to_a_packed_channel() {
+    let source =
+        "//@version=6\nindicator(\"Transparency\")\nc = input.color(#102030)\nplot(color.t(c))\n";
+    let program = compile_csil(source);
+    let module = compile_program(&program).unwrap();
+    let data = synthetic_data(3);
+    let mut options = RunOptions::default();
+    options.inputs.insert(
+        program.inputs[0].id,
+        InputValue::Color {
+            r: 9,
+            g: 20,
+            b: 30,
+            t: 47.6,
+        },
+    );
+    assert_eq!(
+        run(&program, &data, &options).plots[0].values,
+        vec![Value::Float(47.6); 3]
+    );
+    let actual = run_aot(&module, &program, &data, &options);
+    assert_eq!(actual.status, status::ABI_MISMATCH);
+    assert!(actual
+        .mismatch
+        .as_deref()
+        .is_some_and(|why| why.contains("color")));
+}
+
+#[test]
 fn proved_whole_color_producers_still_run_natively() {
     for body in [
         "c = color.new(#123456,input.int(40))",
@@ -4406,7 +4503,8 @@ fn many_runtime_averages(func: &str, calls: usize) -> pinewasm_csil::CsilProgram
         .iter()
         .filter(|instr| is_runtime_average(instr))
         .count();
-    assert_eq!(sites, calls);
+    // A VWMA divides the averages of price times volume and volume.
+    assert_eq!(sites, if func == "vwma" { calls * 2 } else { calls });
     program
 }
 
@@ -4435,37 +4533,55 @@ fn many_runtime_averages_fit_and_complete_ten_thousand_bars() {
     }
 }
 
-/// Each site reserves an observation area of about 1 MiB. A module near its
-/// memory maximum can build and then have no room for a long run's bars: it
-/// reports that, returns no result, and still completes a shorter run. Past
-/// the maximum the build itself is refused.
+/// A maximum-sized ring per site would exhaust the entire module before
+/// bar zero. The same instance must also replan its lanes on shorter runs.
+#[test]
+fn large_average_ensembles_size_their_observations_by_the_run() {
+    for (func, calls) in [("sma", 256), ("vwma", 128), ("wma", 257)] {
+        let program = many_runtime_averages(func, calls);
+        let mut host = StandaloneWasmHost::new(&standalone_indicator(&program, func));
+        for bars in [9, 123, 5] {
+            let data = synthetic_data(bars);
+            let expected = run(&program, &data, &RunOptions::default());
+            assert!(expected.errors.is_empty(), "{func}: {:?}", expected.errors);
+            host.evaluate(&standalone_wasm_wire(&data, None))
+                .unwrap_or_else(|error| panic!("{func}: {error}"));
+            let lane = host.plot_lane(0);
+            assert_eq!(lane.len(), bars);
+            let reference = plot_floats(&expected, 0);
+            // The first seven lengths exceed the available history. The
+            // shortest run must see no observations from its predecessor.
+            assert_eq!(reference.iter().any(Option::is_some), bars > 7);
+            for (bar, (expected, got)) in reference.iter().zip(lane).enumerate() {
+                match expected {
+                    None => assert!(got.is_nan(), "{func} bar {bar}: {got}"),
+                    Some(value) => assert_eq!(value.to_bits(), got.to_bits(), "{func} bar {bar}"),
+                }
+            }
+        }
+    }
+}
+
+/// A longer request that really exceeds the memory ceiling is refused
+/// before relocation, and the same module still completes a shorter run.
 #[test]
 fn runtime_averages_report_when_their_history_does_not_fit() {
     let program = many_runtime_averages("wma", 250);
     let mut host = StandaloneWasmHost::new(&standalone_indicator(&program, "near the maximum"));
     let short = standalone_wasm_wire(&synthetic_data(50), None);
     let first = host.evaluate(&short).expect("a short run fits");
-    let error = host
-        .evaluate(&standalone_wasm_wire(&synthetic_data(40_000), None))
-        .unwrap_err();
-    assert!(error.contains("memory allocation failed"), "{error}");
-    assert_eq!(host.evaluate(&short).expect("recovered"), first);
-
-    let refused = compile_standalone_wasm_program(
-        &many_runtime_averages("wma", 257),
-        &StandaloneWasmOptions {
-            module_type: StandaloneWasmModuleType::Indicator,
-            signal_plot: None,
-        },
+    // 250 observation lanes plus six builtins alone consume 256 MiB at
+    // 131,072 bars. Empty objects suffice for the first, counting pass.
+    let oversized = format!(
+        r#"{{"version":1,"params":{{}},"bars":[{}{{}}]}}"#,
+        "{},".repeat(131_071)
     );
+    let error = host.evaluate(&oversized).unwrap_err();
     assert!(
-        matches!(
-            &refused,
-            Err(AotError::UnsupportedOpcode(reason))
-                if reason == "observation history exceeds the standalone WebAssembly memory maximum"
-        ),
-        "{refused:?}"
+        error.contains("too many bars for layout arithmetic"),
+        "{error}"
     );
+    assert_eq!(host.evaluate(&short).expect("recovered"), first);
 }
 
 #[test]
@@ -5600,6 +5716,19 @@ fn native_heap_with_drawings_differential(
 
 fn drawing_ids(group: &[pinewasm_vm::DrawingObject]) -> Vec<u32> {
     group.iter().map(|drawing| drawing.id).collect()
+}
+
+#[test]
+fn unary_string_calls_type_the_result_of_a_drawing_getter() {
+    let source = r#"//@version=6
+indicator("Label text")
+l = label.new(bar_index, high, "abc")
+plot(str.length(label.get_text(l)))
+plot(str.length(str.upper(label.get_text(l))))
+"#;
+    let program = compile_csil(source);
+    compile_program(&program).expect("native module");
+    differential_program(&program, &synthetic_data(4), "drawing text");
 }
 
 #[test]
@@ -7166,6 +7295,45 @@ fn loop_index_in_udt_array_processing_runs_natively_behind_the_minimum_guard() {
         &synthetic_data(48),
         "arrays_inside_udt_fields",
     );
+}
+
+#[test]
+fn native_heap_missing_index_reads_na_and_skips_the_write() {
+    let source = r#"//@version=6
+indicator("Missing index")
+a = array.from(1.0, 2.0)
+empty = array.new_int()
+flags = array.from(true, false)
+int missing = na
+int i = bar_index % 2 == 0 ? na : -1
+a.set(i, 9.0)
+empty.set(missing, 4)
+flags.set(i, true)
+plot(na(a.get(i)) ? 1 : -1)
+plot(na(a.get(bar_index % 2 == 0 ? na : 0)) ? 1 : -1)
+plot(a.get(0) + a.get(-1))
+plot(na(empty.get(missing)) ? empty.size() : -1)
+plot(flags.get(i) ? 1 : not flags.get(i) ? -1 : 0)
+"#;
+    native_heap_differential(source, &synthetic_data(4), "missing index");
+}
+
+#[test]
+fn hosted_object_elements_keep_their_handle_without_a_typed_consumer() {
+    let data = synthetic_data(4);
+    for body in [
+        "ob = array.from(T.new(1.0), T.new(2.0))\nx = ob.get(0)\nplot(ob.size())",
+        "ob = array.from(T.new(1.0), T.new(2.0))\nint n = 0\nfor el in ob\n    n += 1\nplot(n)",
+        "m = map.new<string, T>()\nm.put('key', T.new(1.0))\nx = m.get('key')\nplot(m.size())",
+        "ob = array.from(T.new(1.0), T.new(2.0))\nx = ob.get(0)\nplot(na(x) ? 0 : 1)",
+    ] {
+        let source =
+            format!("//@version=6\nindicator('Objects')\ntype T\n    float value\n{body}\n");
+        let program = compile_csil(&source);
+        let module = compile_program(&program).expect("native module");
+        assert!(module.layout.vm_heap_residual, "{body}");
+        differential_program(&program, &data, body);
+    }
 }
 
 #[test]
@@ -12004,6 +12172,26 @@ fn a_carried_chart_module_serves_host_sites_from_the_program_as_written() {
     }
 }
 
+#[test]
+fn an_uneven_literal_quotient_uses_the_interpreters_float_conversion() {
+    let data = synthetic_data(4);
+    let options = RunOptions::default();
+    for (divisor, expected) in [(2, status::OK), (1, status::ABI_MISMATCH)] {
+        let source = format!(
+            "//@version=6\nindicator('Large quotient')\nbig = 9007199254740995\nx = big / {divisor}\nplot(x * 3)\n"
+        );
+        let program = compile_csil(&source);
+        let module = compile_program(&program).expect("native module");
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(actual.status, expected, "divisor {divisor}");
+        if expected == status::OK {
+            let reference = run(&program, &data, &options);
+            assert!(reference.errors.is_empty());
+            assert_outcomes_match(&reference, &actual, data.bars(), "uneven division");
+        }
+    }
+}
+
 /// Past 2^53 the chart module makes the same exactness checks as the
 /// standalone one. Where that one stops, this one hands the run back: its
 /// loader has the interpreter, which holds those ints exactly. It agrees bit
@@ -14447,26 +14635,22 @@ fn the_strategy_regression_fixture_matches_the_interpreter() {
     let program = compile_csil(include_str!(
         "../../../tests/regression/language-strategy.pine"
     ));
-    assert_eq!(
-        compile_program(&program).unwrap_err(),
-        AotError::UnsupportedOpcode("color input provenance".into())
-    );
     let artifact = compile_program_to_wasm(&program).expect("strategy remains executable");
-    assert_eq!(
-        artifact.layout.execution_mode,
-        ExecutionMode::InterpreterHosted
-    );
+    assert_eq!(artifact.layout.execution_mode, ExecutionMode::Native);
     for seed in [2, 17] {
         let data = walk_data(500, seed);
         let options = RunOptions::default();
-        let expected = run(&program, &data, &options);
-        let actual = execute_hosted_wrapper(&artifact, &program, &data, &options);
-        assert_eq!(actual, expected, "language-strategy seed {seed}");
+        strategy_run_matches(
+            &program,
+            &data,
+            &options,
+            &format!("language-strategy seed {seed}"),
+        );
     }
 }
 
-/// Preserve native broker coverage separately from the strategy regression fixture's
-/// input-color surface, which requires the exact-color interpreter wrapper.
+/// Replacing these channel-only inputs with their default colors must leave
+/// both the broker and the plots unchanged.
 #[test]
 fn the_strategy_regression_with_fixed_colors_remains_native() {
     let source = include_str!("../../../tests/regression/language-strategy.pine");
@@ -15313,6 +15497,72 @@ fn map_handles_keep_element_types_through_functions_merges_history_and_loops() {
          plot(t)\n",
         &[52.0, 52.0, 33.0, 25.0, 3.0, 4.25, 14.0],
     );
+}
+
+#[test]
+fn boolean_request_and_price_use_distinct_host_result_cells() {
+    use pinewasm_aot::cell_tag;
+    use pinewasm_csil::CsilInstr;
+
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Request results")
+up = request.security(syminfo.tickerid, "60", close > open)
+plot(up ? 1 : 0)
+plot(request.security(syminfo.tickerid, "60", close))
+"#,
+    );
+    let module = compile_program_to_wasm(&program).expect("native chart");
+    assert_eq!(module.layout.execution_mode, ExecutionMode::Native);
+    let mut cells = Vec::new();
+    for site in &module.layout.host_sites {
+        match program.main().code[site.pc as usize] {
+            CsilInstr::ReadSecurityExpr { .. } | CsilInstr::ReadSecurity { .. } => {
+                cells.push(site.ret);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(cells, [Some(cell_tag::BOOL3), Some(cell_tag::F64)]);
+    let mut data = hourly_timeframe_feed();
+    data.close[0] = data.open[0] + 0.5;
+    data.close[1] = data.open[1] + 0.5;
+    data.close[2] = data.open[2] - 0.5;
+    let options = RunOptions::default();
+    let result = run_aot(&module, &program, &data, &options);
+    assert_eq!(result.status, status::OK);
+    assert_eq!(&result.plots[0][..3], [1.0, 1.0, 0.0]);
+    assert_eq!(result.plots[1], data.close);
+}
+
+/// A requested comparison can be true, false, or missing between bucket
+/// closes. In the last case neither the value nor its negation is true.
+#[test]
+fn native_boolean_requests_keep_gaps_and_history() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Requested booleans")
+up = request.security(syminfo.tickerid, "240", close > open, barmerge.gaps_on)
+[last, delta] = request.security(syminfo.tickerid, "240", [barstate.islast, close - open])
+plot(up ? 1 : not up ? -1 : 0)
+plot(up[1] ? delta : 0)
+plot(last ? 1 : 0)
+plot(request.security(syminfo.tickerid, "240", true) ? 1 : 0)
+plot(request.security(syminfo.tickerid, "240", close))
+"#,
+    );
+    let data = hourly_timeframe_feed();
+    let options = RunOptions::default();
+    let module = compile_program_to_wasm(&program).expect("chart module");
+    assert_eq!(module.layout.execution_mode, ExecutionMode::Native);
+    let result = run_aot(&module, &program, &data, &options);
+    assert_eq!(result.status, status::OK);
+    let reference = run(&program, &data, &options);
+    assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+    assert_outcomes_match(&reference, &result, data.bars(), "requested booleans");
+    for value in [-1.0, 0.0, 1.0] {
+        assert!(result.plots[0].contains(&value));
+    }
 }
 
 /// Hourly UTC bars from Monday 2024-01-01 00:00 over twenty days.

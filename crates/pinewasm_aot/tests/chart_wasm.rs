@@ -684,6 +684,45 @@ fn primary_non_finite_samples_reach_the_linked_host_without_rerouting() {
     );
 }
 
+#[test]
+fn linked_boolean_requests_match_the_interpreter() {
+    assert_source_matches(
+        r#"//@version=6
+indicator("Requested booleans")
+plot(request.security(syminfo.tickerid, "1W", close > open) ? 1 : 0)
+plot(request.security(syminfo.tickerid, "1W", true) ? 1 : 0)
+plot(request.security(syminfo.tickerid, "1W", close))
+[up, last, delta] = request.security(syminfo.tickerid, "1W", [close > open, barstate.islast, close - open], barmerge.gaps_on)
+plot(up ? 1 : not up ? -1 : 0)
+plot(last or up[1] ? delta : 0)
+"#,
+        &RunOptions::default(),
+        &[1, 40],
+    );
+}
+
+#[test]
+fn linked_object_elements_keep_their_handle_without_a_typed_consumer() {
+    assert_source_matches(
+        r#"//@version=6
+indicator("Host values")
+type T
+    float value
+objects = array.from(T.new(1.0), T.new(2.0))
+unused = objects.get(0)
+int n = 0
+for item in objects
+    n += 1
+m = map.new<string, T>()
+m.put("key", T.new(3.0))
+unused_map = m.get("key")
+plot(n + m.size())
+"#,
+        &RunOptions::default(),
+        &[4],
+    );
+}
+
 /// Requested expressions that run as programs of their own: the module asks its
 /// host for each, so both engines give the same values and spend the same.
 #[test]
@@ -1273,6 +1312,32 @@ fn color_input_overrides_match_the_interpreter() {
     }
 }
 
+/// A linked host supplies a handle even when only channel reads use the
+/// color. A packed operation on the handle would read its index as RGB.
+#[test]
+fn channel_only_color_inputs_keep_linked_host_handles() {
+    let source = "//@version=6\nindicator(\"Channels\")\nc = input.color(#123456)\nplot(color.r(c) + color.t(c))\n";
+    let program = compile_csil(source);
+    compile_program(&program).expect("the imported host can pack unobserved color origins");
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    for t in [0.0, 30.0, 47.6] {
+        let mut options = RunOptions::default();
+        options.inputs.insert(
+            program.inputs[0].id,
+            InputValue::Color {
+                r: 200,
+                g: 100,
+                b: 50,
+                t,
+            },
+        );
+        let data = synthetic_data(11);
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, 11, &format!("transparency {t}"));
+    }
+}
+
 /// A fixed presentation value computed by the script (a line width from an
 /// input) is read by the linked host from a slot the program itself never
 /// reads back. A linked module writes the per-bar cells only of slots
@@ -1563,6 +1628,123 @@ fn packable_colors_stay_native() {
         "{:?}",
         module.layout.host_sites
     );
+}
+
+#[test]
+fn linked_format_append_keeps_utf8_text_and_skips_masked_or_joined_formats() {
+    let source = r#"//@version=6
+indicator("Format and append")
+tag = input.string("Ω✨")
+message = tag + " " + str.tostring(close[1]) + " " + str.tostring(bar_index)
+label.new(bar_index, high, message)
+alert(message)
+plot(str.length(message))
+"#;
+    let mut options = RunOptions::default();
+    options.inputs.insert(0, InputValue::String("β📈".into()));
+    let linked = assert_source_matches(source, &options, &[0, 1, 4]);
+    let prog = compile_csil(source);
+    let count = linked
+        .layout
+        .host_sites
+        .iter()
+        .filter(|site| {
+            matches!(
+                prog.main().code[site.pc as usize],
+                pinewasm_csil::CsilInstr::CallPure {
+                    func: pinewasm_hir::PureFunc::StrTostring,
+                    argc: 1
+                }
+            ) && site.args.len() == 2
+        })
+        .count();
+    assert_eq!(count, 2);
+    // Neither a format argument nor an alternate path into the concat
+    // belongs to the unary same-block case.
+    for body in [
+        r##"s = "v" + str.tostring(close, "#.00")"##,
+        r#"s = "v" + (bar_index == 0 ? "start" : str.tostring(close))"#,
+    ] {
+        let src = format!("//@version=6\nindicator(\"Other\")\n{body}\nplot(str.length(s))\n");
+        let p = compile_csil(&src);
+        let m = assert_source_matches(&src, &RunOptions::default(), &[3]);
+        assert!(m.layout.host_sites.iter().all(|site| {
+            !matches!(
+                p.main().code[site.pc as usize],
+                pinewasm_csil::CsilInstr::CallPure {
+                    func: pinewasm_hir::PureFunc::StrTostring,
+                    argc: 1
+                }
+            ) || site.args.len() == 1
+        }));
+    }
+}
+
+#[test]
+fn linked_format_append_keeps_the_following_orders_and_fill_alerts_in_step() {
+    let source = r#"//@version=6
+strategy("Fill messages", initial_capital=10000)
+if bar_index % 8 == 0
+    strategy.entry("A", strategy.long, qty=1, alert_message="open " + str.tostring(close))
+if bar_index % 8 == 4
+    strategy.close("A", alert_message="close " + str.tostring(bar_index))
+plot(strategy.equity)
+plot(strategy.position_size)
+"#;
+    let program = compile_csil(source);
+    let options = RunOptions::default();
+    let reference = run(&program, &synthetic_data(32), &options);
+    assert_eq!(reference.strategy.unwrap().closed_trades, 4);
+    assert_eq!(reference.alerts.len(), 8);
+    let linked = assert_source_matches(source, &options, &[1, 6, 32]);
+    let imported = compile_program(&program).expect("imported");
+    assert!(linked.layout.host_broker);
+    assert_eq!(
+        linked.layout.host_sites.len() + 2,
+        imported.layout.host_sites.len()
+    );
+}
+
+#[test]
+fn linked_format_append_preserves_each_charge_and_error_pc() {
+    let source = r#"//@version=6
+indicator("Exact budget")
+s = "a" + str.tostring(close)
+plot(str.length(s))
+"#;
+    let p = compile_csil(source);
+    let m = compile_chart_wasm_program(&p).expect("linked");
+    let plain = compile_program(&p).expect("imported");
+    assert_eq!(m.layout.host_sites.len() + 1, plain.layout.host_sites.len());
+    let data = synthetic_data(1);
+    let seen = sweep_string_budget(&m, &p, &data, &RunOptions::default(), 100, source);
+    let pc = m
+        .layout
+        .host_sites
+        .iter()
+        .find(|s| {
+            matches!(
+                p.main().code[s.pc as usize],
+                pinewasm_csil::CsilInstr::CallPure {
+                    func: pinewasm_hir::PureFunc::StrTostring,
+                    argc: 1
+                }
+            )
+        })
+        .unwrap()
+        .pc;
+    assert!(
+        seen.stop_pcs.contains(&pc) && seen.stop_pcs.contains(&(pc + 1)),
+        "{seen:?}"
+    );
+    let limits = |n| RunOptions {
+        max_instructions_per_bar: n,
+        max_instructions_per_run: n,
+        ..RunOptions::default()
+    };
+    let enough = least_limit(&p, &data, limits);
+    let seen = sweep(&m, &p, &data, (0..=enough + 1).map(limits), source);
+    assert_eq!(seen.finished, 2, "{seen:?}");
 }
 
 /// A strategy's broker is the interpreter's, inside the module: orders,

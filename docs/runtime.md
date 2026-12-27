@@ -224,8 +224,10 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   dynamic opcodes evaluate length on each bar and check 1..=100000. The
   extrema retain enough source history for any valid window; a run-time SMA or
   WMA instead reads an observation ring of its own. In the interpreter that ring
-  holds the longest valid window or every bar of the run, whichever is less; in
-  a module it always holds the longest valid window. A fixed-length SMA also
+  holds the longest valid window or every bar of the run, whichever is less.
+  A module normally reserves the longest valid window. Standalone WebAssembly
+  with at least 250 full-sized windows reserves one cell per bar for each
+  full-sized window when it prepares the run. A fixed-length SMA also
   reads an observation ring, sized for its length. Chart and standalone WebAssembly
   evaluate all of them natively. Run-time `ta.median`, `ta.mode` and
   `ta.range` use the hosted VM. Variable-length `ta.pivothigh` and

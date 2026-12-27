@@ -310,7 +310,9 @@ fn expected_decoded(
     let counts = FootprintCounts {
         inputs: program.inputs.len() as u64,
         lane_floor,
-        source_inputs: layout.source_inputs.len() as u64 + u64::from(layout.security_lanes),
+        source_inputs: layout.source_inputs.len() as u64
+            + u64::from(layout.security_lanes)
+            + u64::from(slots.observation_lanes),
         color_lanes: total_color_lanes(layout),
         plot_count: layout.plot_count,
         alert_sites: layout.alert_sites,
@@ -336,10 +338,10 @@ fn expected_decoded(
     );
 
     // Builtin lanes: one per builtin series the program reads, in lane
-    // order, then the `input.source` and `request.security` lanes. Which
-    // lanes and slots get an address global is the emitter's own plan.
-    let globals = Globals::plan(program, layout, 0, false, projection);
-    let tail = layout.source_inputs.len() as u64 + u64::from(layout.security_lanes);
+    // order, then the source, security and run-sized observation lanes.
+    // The emitter's own plan assigns their address globals.
+    let globals = Globals::plan(program, layout, slots, 0, false, projection);
+    let tail = counts.source_inputs;
     let builtin_lanes = (0..u64::from(BUILTIN_LANE_COUNT))
         .filter(|&lane| globals.builtin[lane as usize].is_some())
         .chain((0..tail).map(|j| u64::from(BUILTIN_LANE_COUNT) + j))
@@ -801,4 +803,70 @@ fn source_and_security_lanes_follow_the_builtin_lanes() {
     let decoded = decode(&wasm);
     assert_eq!(decoded.builtin_lanes, [8, 48, 56]);
     assert_eq!(decoded.consts.builtin_stride, 64);
+}
+
+/// Observation lanes must follow the source and request lanes without
+/// changing either address. Check the encoded layout on both sides of the
+/// transition, including the standalone input relocation bound.
+#[test]
+fn run_sized_observation_lanes_follow_the_source_and_request_lanes() {
+    let options = StandaloneWasmOptions {
+        signal_plot: None,
+        module_type: StandaloneWasmModuleType::Indicator,
+    };
+    for (sites, extra) in [(249, 0), (250, 250)] {
+        let mut source = String::from(
+            "//@version=6\nindicator('Lanes')\nsrc = input.source(close, 'Source')\n\
+             hourly = request.security(syminfo.tickerid, '60', close)\n\
+             n = bar_index % 5 + 1\nfloat total = hourly - high\n",
+        );
+        for i in 0..sites {
+            source.push_str(&format!("total += ta.sma(src + {i}, n)\n"));
+        }
+        source.push_str("plot(total)\n");
+        let program = compile(&source, CompileOptions::default())
+            .program
+            .expect("fixture compiles");
+        let (expected, wasm, _) =
+            standalone_expected_and_emitted(&program, &options).expect("fixture emits");
+        let decoded = decode(&wasm);
+        assert_eq!(decoded, expected);
+        assert_eq!(&decoded.builtin_lanes[..3], &[8, 48, 56]);
+        assert_eq!(decoded.consts.builtin_stride, 64 + 8 * extra);
+        if extra != 0 {
+            assert!(decoded.max_bars < pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two());
+            assert_eq!(decoded.builtin_lanes[3], 64);
+            assert_eq!(decoded.builtin_lanes.last(), Some(&(56 + 8 * extra)));
+        }
+    }
+}
+
+/// Chart modules keep their circular windows even when a standalone
+/// module would switch to one cell per bar.
+#[test]
+fn chart_observations_stay_fixed_across_the_standalone_threshold() {
+    for sites in [249, 250] {
+        let mut source = String::from(
+            "//@version=6\nindicator('Chart')\nn = bar_index % 5 + 1\nfloat total = 0.0\n",
+        );
+        for i in 0..sites {
+            source.push_str(&format!("total += ta.sma(close + {i}, n)\n"));
+        }
+        source.push_str("plot(total)\n");
+        let program = compile(&source, CompileOptions::default())
+            .program
+            .expect("fixture compiles");
+        let (expected, wasm, layout) =
+            expected_and_emitted(&program).expect("fixture emits a native chart module");
+        let decoded = decode(&wasm);
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.consts.builtin_stride, 48);
+        let styles = style_slot_ids(&program);
+        for lanes in [SlotLanes::All, SlotLanes::Linked { styles: &styles }] {
+            let slots = SlotLayout::plan(&program, &layout, lanes).expect("chart slot plan");
+            assert_eq!(slots.observation_lanes, 0);
+            assert_eq!(slots.sma.iter().flatten().count(), sites);
+            assert!(slots.sma.iter().flatten().all(|state| state.lane.is_none()));
+        }
+    }
 }

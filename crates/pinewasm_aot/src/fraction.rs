@@ -36,8 +36,9 @@
 //! is fine as long as it is exactly representable and each `+`, `-` and `*`
 //! on two whole operands is exact, because the interpreter's int arithmetic
 //! and its float arithmetic then agree (an even `/` of two exact operands is
-//! always exact). The emitter checks
-//! exactly that at every widened int and rewritten operation
+//! always exact). A proven uneven literal division widens both operands
+//! just as the interpreter does, even if doing so rounds. The emitter
+//! checks every other widening and each rewritten operation
 //! ([`Carried::exact_guard`]) and stops the run (`INT_FRACTION_RANGE` in a
 //! standalone module, the reroute status `ABI_MISMATCH` in a linked chart-module one)
 //! only when a whole result would lose bits. One difference remains: where
@@ -62,11 +63,10 @@ pub(crate) struct Carried {
     /// and the caller's own free set, moved to their new positions.
     pub budget_free: BTreeSet<usize>,
     /// Instructions the emitter treats specially: every inserted widening
-    /// of a whole int, and every rewritten operation. At a widening and at
-    /// `+`, `-`, `*`, when two whole operands give a result f64 cannot hold
-    /// exactly, the module stops the run instead of returning a value the
-    /// interpreter would not. At every rewritten operation, `%` and negation
-    /// included, an `na` result is made the canonical NaN.
+    /// that needs to preserve the whole int, and every rewritten operation.
+    /// The module stops the run if a widening or a `+`, `-`, `*` on whole
+    /// operands would lose bits. At every rewritten operation, `%` and
+    /// negation included, an `na` result is made the canonical NaN.
     pub exact_guard: BTreeSet<usize>,
     /// For each instruction of `program`, the instruction of the program as
     /// written that it came from, so a refusal of the rewritten program can
@@ -109,6 +109,29 @@ fn slot_of(instr: &CsilInstr) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+/// An uneven integer division converts both operands to f64 in the
+/// interpreter, even when the conversion rounds. The two adjacent pushes
+/// feed only this division. Check its incoming producers too, since another
+/// path can jump to the second push or to the division with different values.
+fn uneven_literal_operands(code: &[CsilInstr], flow: &Flow) -> BTreeSet<usize> {
+    let mut operands = BTreeSet::new();
+    for (pc, triple) in code.windows(3).enumerate() {
+        let [CsilInstr::PushI64(a), CsilInstr::PushI64(b), CsilInstr::PineIntDiv] = triple else {
+            continue;
+        };
+        let [left, right] = flow.operands[pc + 2].as_slice() else {
+            continue;
+        };
+        if left.iter().copied().eq([pc])
+            && right.iter().copied().eq([pc + 1])
+            && a.checked_rem(*b).is_some_and(|r| r != 0)
+        {
+            operands.extend([pc, pc + 1]);
+        }
+    }
+    operands
 }
 
 /// The program with every kept quotient carried as a float, or `None` when
@@ -273,6 +296,7 @@ pub(crate) fn carry(program: &CsilProgram, budget_free: &BTreeSet<usize>) -> Opt
 
     let mut free = BTreeSet::new();
     let mut exact_guard = BTreeSet::new();
+    let uneven = uneven_literal_operands(code, &flow);
     let mut float = BTreeSet::new();
     let mut offset_casts = BTreeSet::new();
     let mut new_code = Vec::with_capacity(n + 8);
@@ -343,7 +367,9 @@ pub(crate) fn carry(program: &CsilProgram, budget_free: &BTreeSet<usize>) -> Opt
         }
         if widened[pc] {
             push(CsilInstr::IntToF64, false, &mut new_code);
-            exact_guard.insert(new_code.len() - 1);
+            if !uneven.contains(&pc) {
+                exact_guard.insert(new_code.len() - 1);
+            }
         }
         if carried[pc] || widened[pc] {
             float.insert(new_code.len() - 1);
@@ -413,6 +439,24 @@ mod tests {
             result.diagnostics
         );
         result.program.expect("program")
+    }
+
+    #[test]
+    fn a_branch_into_the_literal_pair_keeps_the_widening_guards() {
+        use CsilInstr::{Jump, JumpIfFalse, PineIntDiv, Pop, PushBool, PushI64, Return};
+        let code = [
+            PushBool(true),
+            JumpIfFalse { target: 4 },
+            PushI64(9_007_199_254_740_994),
+            Jump { target: 5 },
+            PushI64(9_007_199_254_740_995),
+            PushI64(2),
+            PineIntDiv,
+            Pop,
+            Return,
+        ];
+        let flow = Flow::build_code(&code, &[], 0).expect("valid control flow");
+        assert!(uneven_literal_operands(&code, &flow).is_empty());
     }
 
     #[test]

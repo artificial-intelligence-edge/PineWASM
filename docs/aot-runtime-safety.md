@@ -224,14 +224,15 @@ site makes `cargo xtask check` fail until a reviewer runs
 | [`crates/pinewasm_aot/runtime/src/chart.rs:484:5`](../crates/pinewasm_aot/runtime/src/chart.rs#L484) | unsafe block | `unsafe { core::slice::from_raw_parts_mut(state.scratch as *mut i64, state.scratch_cells) }` |
 | [`crates/pinewasm_aot/runtime/src/chart.rs:489:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L489) | unsafe attribute | `#[no_mangle]` |
 | [`crates/pinewasm_aot/runtime/src/chart.rs:503:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L503) | unsafe attribute | `#[no_mangle]` |
-| [`crates/pinewasm_aot/runtime/src/chart.rs:519:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L519) | unsafe attribute | `#[no_mangle]` |
-| [`crates/pinewasm_aot/runtime/src/chart.rs:529:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L529) | unsafe attribute | `#[no_mangle]` |
-| [`crates/pinewasm_aot/runtime/src/chart.rs:546:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L546) | unsafe attribute | `#[no_mangle]` |
-| [`crates/pinewasm_aot/runtime/src/chart.rs:555:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L555) | unsafe attribute | `#[no_mangle]` |
-| [`crates/pinewasm_aot/runtime/src/chart.rs:582:20`](../crates/pinewasm_aot/runtime/src/chart.rs#L582) | unsafe block | `let cell = unsafe {` |
-| [`crates/pinewasm_aot/runtime/src/chart.rs:651:9`](../crates/pinewasm_aot/runtime/src/chart.rs#L651) | unsafe block | `unsafe { core::slice::from_raw_parts(at as *const i32, visible) }` |
-| [`crates/pinewasm_aot/runtime/src/chart.rs:729:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L729) | unsafe attribute | `#[no_mangle]` |
-| [`crates/pinewasm_aot/runtime/src/chart.rs:742:28`](../crates/pinewasm_aot/runtime/src/chart.rs#L742) | unsafe block | `return encode(&unsafe { (*core::ptr::addr_of!(INIT_ERROR)).as_deref() });` |
+| [`crates/pinewasm_aot/runtime/src/chart.rs:518:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L518) | unsafe attribute | `#[no_mangle]` |
+| [`crates/pinewasm_aot/runtime/src/chart.rs:563:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L563) | unsafe attribute | `#[no_mangle]` |
+| [`crates/pinewasm_aot/runtime/src/chart.rs:573:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L573) | unsafe attribute | `#[no_mangle]` |
+| [`crates/pinewasm_aot/runtime/src/chart.rs:590:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L590) | unsafe attribute | `#[no_mangle]` |
+| [`crates/pinewasm_aot/runtime/src/chart.rs:599:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L599) | unsafe attribute | `#[no_mangle]` |
+| [`crates/pinewasm_aot/runtime/src/chart.rs:626:20`](../crates/pinewasm_aot/runtime/src/chart.rs#L626) | unsafe block | `let cell = unsafe {` |
+| [`crates/pinewasm_aot/runtime/src/chart.rs:695:9`](../crates/pinewasm_aot/runtime/src/chart.rs#L695) | unsafe block | `unsafe { core::slice::from_raw_parts(at as *const i32, visible) }` |
+| [`crates/pinewasm_aot/runtime/src/chart.rs:773:1`](../crates/pinewasm_aot/runtime/src/chart.rs#L773) | unsafe attribute | `#[no_mangle]` |
+| [`crates/pinewasm_aot/runtime/src/chart.rs:786:28`](../crates/pinewasm_aot/runtime/src/chart.rs#L786) | unsafe block | `return encode(&unsafe { (*core::ptr::addr_of!(INIT_ERROR)).as_deref() });` |
 | [`crates/pinewasm_aot/runtime/src/lib.rs:103:5`](../crates/pinewasm_aot/runtime/src/lib.rs#L103) | unsafe impl | `unsafe impl GlobalAlloc for ArenaBump {` |
 | [`crates/pinewasm_aot/runtime/src/lib.rs:105:9`](../crates/pinewasm_aot/runtime/src/lib.rs#L105) | unsafe method | `unsafe fn alloc(&self, layout: Layout) -> *mut u8 {` |
 | [`crates/pinewasm_aot/runtime/src/lib.rs:110:9`](../crates/pinewasm_aot/runtime/src/lib.rs#L110) | unsafe method | `unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {` |

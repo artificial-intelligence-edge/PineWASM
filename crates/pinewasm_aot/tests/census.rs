@@ -47,6 +47,7 @@ fn native_blocker_census() {
     files.sort();
 
     let mut native = 0usize;
+    let mut inputs_native = false;
     let mut links_ta = 0usize;
     let mut imports_vm = 0usize;
     let mut standalone = 0usize;
@@ -72,6 +73,7 @@ fn native_blocker_census() {
         match compile_program(&program) {
             Ok(module) => {
                 native += 1;
+                inputs_native |= name == "inputs.pine";
                 links_ta += usize::from(module.layout.links_ta);
                 imports_vm += usize::from(module.layout.imports_vm);
                 // The gate's own definition of portable, over real bytes, so
@@ -99,12 +101,9 @@ fn native_blocker_census() {
         let sample: Vec<&str> = files.iter().take(4).map(String::as_str).collect();
         eprintln!("[census] {count:>4}  {reason}  e.g. {sample:?}");
     }
-    let identity_blocker =
-        pinewasm_aot::AotError::UnsupportedOpcode("color input provenance".into()).to_string();
-    assert_eq!(
-        blocked[&identity_blocker],
-        vec!["inputs.pine".to_string()],
-        "review every fixture moved by the color identity gate"
+    assert!(
+        inputs_native,
+        "the unused tint in inputs.pine must be safe to pack"
     );
     let table_replacement_blocker = pinewasm_aot::AotError::UnsupportedOpcode(
         "table position replacement requires interpreter".into(),
@@ -117,7 +116,7 @@ fn native_blocker_census() {
     );
     assert_eq!(
         (native, hosted, standalone, imports_vm, links_ta),
-        (49, 3, 32, 17, 6),
+        (50, 2, 32, 18, 7),
         "AOT census changed; review the boundary, update this assertion, \
          and reassess the AOT description"
     );

@@ -3,95 +3,95 @@
 //! `EMITTER_BYTE_GATE_BLESS=1 cargo test -p pinewasm_aot --test emitter_byte_gate`
 
 pub const INVENTORY: &str = r"# Programs with at least one natively lowered module (a `native` chart module or a
-# standalone module): 58 of 62 fixtures, 7869 of 8181 matrix cells.
+# standalone module): 60 of 62 fixtures, 7869 of 8181 matrix cells.
 # Columns: <variant><TAB><fixtures containing it><TAB><matrix cells containing it>.
 [CsilInstr] 82 variants, 68 exercised, 14 never exercised
-PushNa	19	946
-PushBool	9	177
-PushI64	35	7869
-PushF64	32	6616
-PushStr	12	0
-PushColor	56	7869
-Dup	6	73
-Pop	12	0
-ReadBuiltin	48	4920
-ReadUserSlot	44	6763
+PushNa	20	946
+PushBool	10	177
+PushI64	36	7869
+PushF64	33	6616
+PushStr	13	0
+PushColor	58	7869
+Dup	7	73
+Pop	13	0
+ReadBuiltin	50	4920
+ReadUserSlot	46	6763
 ReadBuiltinDynamic	1	38
 ReadUserSlotDynamic	1	0
-StoreUserSlotCurrent	46	6798
-ReadInput	4	2009
-ReadSecurity	2	0
-ReadSecurityExpr	1	0
+StoreUserSlotCurrent	48	6798
+ReadInput	6	2009
+ReadSecurity	3	0
+ReadSecurityExpr	2	0
 ReadRequestProgram	0	0
-ReadRequest	1	0
-BuildFootprint	1	0
-ReadSecurityLowerTf	1	0
+ReadRequest	2	0
+BuildFootprint	2	0
+ReadSecurityLowerTf	2	0
 ReadPivotLevels	0	0
 CallPivotPointLevels	1	0
 ReadTimeTf	0	0
 FootprintRowByPrice	0	0
-WindowMean	8	88
+WindowMean	10	88
 WindowMeanDynamic	1	30
 WindowExtremumDynamic	0	0
 WindowStatisticDynamic	1	0
 WindowPivotDynamic	0	0
 EmaSimpleDynamic	0	4
-CallPure	15	5067
-CallCollection	12	495
-CallTa	8	430
-IntAdd	19	776
+CallPure	16	5067
+CallCollection	13	495
+CallTa	10	430
+IntAdd	20	776
 IntSub	5	60
 IntMul	2	297
 IntDiv	0	0
 PineIntDiv	5	1080
 IntRem	6	60
 IntNeg	6	297
-F64Add	19	427
-F64Sub	17	156
-F64Mul	12	1985
-F64Div	6	1911
+F64Add	21	427
+F64Sub	18	156
+F64Mul	14	1985
+F64Div	7	1911
 F64Rem	1	38
 F64Neg	7	121
-IntToF64	33	7869
+IntToF64	35	7869
 StrConcat	2	0
-Select	22	7869
-CmpGt	14	7359
-CmpGe	6	386
+Select	23	7869
+CmpGt	15	7359
+CmpGe	7	386
 CmpLt	5	78
-CmpLe	5	386
-CmpEq	15	108
-CmpNe	3	108
-BoolAnd	6	30
-BoolOr	2	45
-BoolNot	3	45
-Jump	18	1431
-JumpIfFalse	20	1431
-JumpIfExact	6	73
-JumpIfSlotWritten	14	1475
+CmpLe	6	386
+CmpEq	16	108
+CmpNe	4	108
+BoolAnd	7	30
+BoolOr	3	45
+BoolNot	4	45
+Jump	20	1431
+JumpIfFalse	22	1431
+JumpIfExact	7	73
+JumpIfSlotWritten	15	1475
 PlotF64	2	0
-PlotStyledF64	56	7869
+PlotStyledF64	58	7869
 VisualColor	0	0
 FillColor	0	0
 RuntimeError	0	0
-NewObject	6	1645
+NewObject	7	1645
 CopyObject	1	0
-GetField	5	1645
+GetField	6	1645
 SetField	4	0
-RegisterDrawing	3	0
+RegisterDrawing	4	0
 ReadDrawingsAll	0	0
-DeleteDrawing	1	0
+DeleteDrawing	2	0
 SetCell	0	0
 ClearCells	0	0
 MergeCells	0	0
-Log	2	0
+Log	3	0
 Alert	1	0
 AlertCondition	1	0
-Order	3	0
-Return	58	7869
+Order	4	0
+Return	60	7869
 [CsilInstr never exercised] ReadRequestProgram ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor RuntimeError ReadDrawingsAll SetCell ClearCells MergeCells
-[PureFunc] 73 variants, 46 exercised, 27 never exercised
-Na	5	78
-Nz	2	516
+[PureFunc] 73 variants, 47 exercised, 26 never exercised
+Na	6	78
+Nz	3	516
 MathAbs	2	358
 MathSign	2	358
 MathSqrt	4	78
@@ -115,15 +115,15 @@ MathToDegrees	2	78
 MathToRadians	2	78
 MathRandom	1	0
 MathRoundToMintick	1	78
-StrTostring	2	0
+StrTostring	3	0
 StrTonumber	1	0
 StrFormat	1	0
-StrLength	4	0
+StrLength	5	0
 StrSubstring	1	0
 StrReplace	0	0
 StrReplaceAll	1	0
 StrContains	1	0
-StrStartswith	1	0
+StrStartswith	2	0
 StrEndswith	0	0
 StrPos	1	0
 StrUpper	1	0
@@ -139,14 +139,14 @@ ColorR	0	0
 ColorG	0	0
 ColorB	0	0
 ColorT	0	0
-ColorRFloat	1	0
+ColorRFloat	2	0
 ColorGFloat	0	0
 ColorBFloat	0	0
-ColorTFloat	0	0
-StrategyClosedTrade	1	0
-StrategyOpenTrade	1	0
-StrategyConvertToAccount	1	0
-StrategyConvertToSymbol	1	0
+ColorTFloat	1	0
+StrategyClosedTrade	2	0
+StrategyOpenTrade	2	0
+StrategyConvertToAccount	2	0
+StrategyConvertToSymbol	2	0
 StrategyDefaultEntryQty	0	0
 TimeframeInSeconds	1	0
 TimeframeFromSeconds	1	0
@@ -160,10 +160,10 @@ CastBool	0	95
 CastColor	0	0
 WeekOfYear	0	0
 Calendar	0	0
-Ticker	1	0
+Ticker	2	0
 SyminfoPrefix	0	0
 SyminfoTicker	0	0
-[PureFunc never exercised] StrReplace StrEndswith StrLower StrTrim StrRepeat StrMatch StrFormatTime ColorNew ColorRgb ColorFromGradient ColorR ColorG ColorB ColorT ColorGFloat ColorBFloat ColorTFloat StrategyDefaultEntryQty TimeOpen TimeClose Timestamp TimestampTz CastColor WeekOfYear Calendar SyminfoPrefix SyminfoTicker
+[PureFunc never exercised] StrReplace StrEndswith StrLower StrTrim StrRepeat StrMatch StrFormatTime ColorNew ColorRgb ColorFromGradient ColorR ColorG ColorB ColorT ColorGFloat ColorBFloat StrategyDefaultEntryQty TimeOpen TimeClose Timestamp TimestampTz CastColor WeekOfYear Calendar SyminfoPrefix SyminfoTicker
 ";
 
 pub const PINNED: &str = r"# [modules] A program line is `P<TAB><program id>`. Each tier line under it is
@@ -269,9 +269,9 @@ chart	native	e585a8a3ab4297beb5556ba8d4a7f655c1d7a857e2e901b57aa578c4777ad8ca	79
 strategy	refused:StandaloneWasmNotStandalone
 indicator	refused:StandaloneWasmNotStandalone
 P	fixture:compile-pass/inputs.pine
-chart	hosted:UnsupportedOpcode	2e0c98f3b7bf6fdd45f4eee940884af31b335ea929d930664657a18520af1292	2	c250edd8f3d538947efbf07b85381b1d63d996fe50aba2eb7286caeda856ee16
-strategy	refused:UnsupportedOpcode
-indicator	refused:UnsupportedOpcode
+chart	native	406b923408825aaa96b71698a9abf220b6a02ca1dd1d9f7c18e4ac6a90390fe6	79	75400d096cfde74e55bfce8e8fd0ec6305edebeb002922ebc5dbd1c09670c7a4
+strategy	refused:StandaloneWasmNotStandalone
+indicator	refused:StandaloneWasmNotStandalone
 P	fixture:compile-pass/int_arithmetic.pine
 chart	native	c84308140f4ded089160b6740523c03d48b973f494732b57d79ba8efea64a535	6	9bb70af252876f1cbd74aef456034e82df9587c13b43985164e86c3efb893565
 strategy	refused:StandaloneWasmNoDesignatedPlot
@@ -384,7 +384,7 @@ indicator	ok	f92757e94c5d8163ff3b9d8738eb3fcc804aef5906c674cbbee13f9034e2c573	21
 P	fixture:regression/indexed_distance_scan.pine
 chart	native	a1252b99aada19c8749c1d2d01c6b14dfec64ba269dfbd8db30698258b3287b6	57	0c9fefba950ee1cc296b0bd788238842f75fe543122e9d4b188e7520ab51ca00
 strategy	refused:StandaloneWasmNoDesignatedPlot
-indicator	ok	5252902326f73d9ddbc17ad145129851bb61cae4aa6dca856ad3457b71720491	231	fa636dd02e7ee46ec53a180361a7dc460b1789f04a374379bf9b7d1f83ec6396
+indicator	ok	4627c83a4ef7d1fd60e08f9db0381f1f38ec660120ca2d7e6ceded9908c131d2	231	9db79810a46f1bfd76027c9d779654404e8cffda1e5dbd2e495674adbbe6a091
 P	fixture:regression/language-indicator.pine
 chart	hosted:UnsupportedOpcode	bc063363bdb322f551e7b88a4f0b6460c7416d781fcb036d9cc2ebd72a566f51	2	c250edd8f3d538947efbf07b85381b1d63d996fe50aba2eb7286caeda856ee16
 strategy	refused:UnsupportedOpcode
@@ -397,16 +397,16 @@ P	fixture:fixed-color-control/regression/language-strategy.pine
 chart	native	b0e75bd548e44199311a5895b9ab885eca8f0a84a4e1323c9b8477e6f98f6d81	81	9c74577d0bd7903592922a712c6fcb67376dda16d57b45e78f05d679d24b1e51
 strategy	refused:StrategyFeatureUnsupported
 P	fixture:regression/language-strategy.pine
-chart	hosted:UnsupportedOpcode	a4b457d40f6915373e5c5c5bc666421c980617d93ade04c9b2f7387e596ee6cc	2	c250edd8f3d538947efbf07b85381b1d63d996fe50aba2eb7286caeda856ee16
-strategy	refused:UnsupportedOpcode
+chart	native	08ef1fa05da1e59b6ec7d98d385201c4ded92d96347877c771af5a06512b67ce	81	9ba32a6bf7fc67a90962dca8f8b6285d804286d2e876058323ef2929787b673d
+strategy	refused:StrategyFeatureUnsupported
 P	fixture:regression/migration-parity-loop-bound-v6.pine
 chart	native	1fb21d9d76317a8ba7c57bb1fd5145da690d246f384ed363b5b39960ee33141b	22	91f4464565a1a5047731c27b6a3c8bd8f534f40cedaaffef8fd26ea35fe39bc9
 strategy	ok	b8565e94653edc79fe62a3e49d7cff2d866ab1812104d5371584cb56e5bb22a8	231	97fd86a4c6871b7c0f13ccbaaf921e6d055dca8b9fa4e95bffc0cf0cd74f87e4
 indicator	ok	1663b3ce251ef6161d21a2c785a5856d7d07dae7a627e8f925a80afe29992afe	231	78491fb6c2187e4c8a5b5d61ad7b8ab32a943c4c8d7305d7c28c798e59da2287
 P	fixture:regression/migration-parity-runtime-audit-v6.pine
-chart	native	dc109df56ac7a693a5c732a255a624dd68ff13a0c35cb7df81517f07c602c4ec	22	47c1b3c1b3599c1c88356b575f8dc86bd4338db110766e2ae38cf0fcfe325b46
+chart	native	374e1b9a239e1929a3939f34ac2bb703202534ca3c95f6299965dd57ee62e16f	22	62acde6de917cda4a335a29eebfc6946df44a2840b7dd87541f57bc122584b97
 strategy	refused:StandaloneWasmNoDesignatedPlot
-indicator	ok	91e8d61a43f638713fe399b48cdf67356e7027c22250854832f6ef9b4f9e210b	231	beaff92d03a768c11bf3ed8be2a62e317591572853f959d1f2660254086bcfad
+indicator	ok	e5b0b5f9b3175bdb76861137ab812fb5f6eb1b45f29124841d20f95e40e7b756	231	619a61a90d1ca6a12d6418f61b7421e78cffea8b7eae7b3e998378c54d70ed64
 P	fixture:regression/numeric-runtime.pine
 chart	native	e3b18c3086e2a7ac71eef9c0ca3f6d14e4d9b81d5eb7a3ad929ec63410a78e43	57	1a62ab374ace2c1c309850d0a065f5edabd8a489338e7efeb29cdfeb02f01b47
 strategy	refused:StandaloneWasmNoDesignatedPlot
@@ -38349,8 +38349,85 @@ F	fixture:fixed-color-control/compile-pass/inputs.pine	chart
 77	46	54c132f3e206322d
 78	3170	b93847b5f5d755aa
 F	fixture:compile-pass/inputs.pine	chart
-0	4	ffa2edca2d3a0ef8
-1	4	37a5b89b8f209f43
+0	489	abc764646d21651b
+1	204	ffe25b072db0aa89
+2	84	739b7d0f0ed608da
+3	160	2bc4bfe180b89e12
+4	309	53df7fa816d3aef9
+5	130	d82e8a4ed64dd1aa
+6	3	d406912bebabc06f
+7	427	47a7b8a719d72c91
+8	3	d406912bebabc06f
+9	3	d406912bebabc06f
+10	3	d406912bebabc06f
+11	3	d406912bebabc06f
+12	3	d406912bebabc06f
+13	3	d406912bebabc06f
+14	3	d406912bebabc06f
+15	3	d406912bebabc06f
+16	492	64d80ac4e4e1f4b3
+17	3	d406912bebabc06f
+18	3	d406912bebabc06f
+19	3	d406912bebabc06f
+20	3	d406912bebabc06f
+21	174	fb0047d5ebc527d6
+22	3	d406912bebabc06f
+23	5	715deefb1d8d18ff
+24	3	d406912bebabc06f
+25	3	d406912bebabc06f
+26	3	d406912bebabc06f
+27	24317	64b8f6dc31b55cd2
+28	185	d65cb40dac6c73f8
+29	164	7fd12d68d164110a
+30	154	cf981d09f03ca94b
+31	137	5cabdf86acbc6a55
+32	273	7fc817223d3ec5d7
+33	176	de3358668fd556ea
+34	238	dc2b8adfd448e21b
+35	790	3027eb787eed1872
+36	173	859651739da4dbcf
+37	413	328b6d0a660c6d4d
+38	5	715deefb1d8d18ff
+39	255	554bd1f46b0548c6
+40	3396	c94493bab83cd070
+41	434	8d4225f693c23a41
+42	3	d406912bebabc06f
+43	3	d406912bebabc06f
+44	3	d406912bebabc06f
+45	3	d406912bebabc06f
+46	90	c82bcfa22c6139b4
+47	3	d406912bebabc06f
+48	3	d406912bebabc06f
+49	3	d406912bebabc06f
+50	3	d406912bebabc06f
+51	3	d406912bebabc06f
+52	3	d406912bebabc06f
+53	3	d406912bebabc06f
+54	3	d406912bebabc06f
+55	3	d406912bebabc06f
+56	3	d406912bebabc06f
+57	3	d406912bebabc06f
+58	3	d406912bebabc06f
+59	3	d406912bebabc06f
+60	3	d406912bebabc06f
+61	3	d406912bebabc06f
+62	3	d406912bebabc06f
+63	3	d406912bebabc06f
+64	3	d406912bebabc06f
+65	3	d406912bebabc06f
+66	569	98c74e058af37d12
+67	110	29e3afdce382a0d1
+68	3	d406912bebabc06f
+69	3	d406912bebabc06f
+70	3	d406912bebabc06f
+71	3	d406912bebabc06f
+72	3	d406912bebabc06f
+73	445	0b4fa4bce51b6e2e
+74	154	79333e3eaf0b30eb
+75	25	dc0e4a2bbcf119bf
+76	18	8e6486f4e87c6b42
+77	46	54c132f3e206322d
+78	3355	9d59f6f1d5dfcb5a
 F	fixture:compile-pass/int_arithmetic.pine	chart
 0	373	723ead0adacf63f2
 1	95	b1926d7942d7d646
@@ -44481,7 +44558,7 @@ F	fixture:regression/indexed_distance_scan.pine	indicator
 226	25	dc0e4a2bbcf119bf
 227	19	620a70857899a33a
 228	47	dda7103c8393ac96
-229	33060	190a7c491738a6ec
+229	33928	f92450e4898cdee4
 230	180	a170c6cbf92d9d76
 F	fixture:regression/language-indicator.pine	chart
 0	4	ffa2edca2d3a0ef8
@@ -44792,8 +44869,87 @@ F	fixture:fixed-color-control/regression/language-strategy.pine	chart
 79	53	e7f20b9c45defc2c
 80	4888	234d8d6b5e53a4ae
 F	fixture:regression/language-strategy.pine	chart
-0	4	ffa2edca2d3a0ef8
-1	4	37a5b89b8f209f43
+0	489	abc764646d21651b
+1	204	ffe25b072db0aa89
+2	84	739b7d0f0ed608da
+3	160	2bc4bfe180b89e12
+4	309	53df7fa816d3aef9
+5	130	d82e8a4ed64dd1aa
+6	3	d406912bebabc06f
+7	427	47a7b8a719d72c91
+8	3	d406912bebabc06f
+9	3	d406912bebabc06f
+10	3	d406912bebabc06f
+11	3	d406912bebabc06f
+12	3	d406912bebabc06f
+13	3	d406912bebabc06f
+14	3	d406912bebabc06f
+15	3	d406912bebabc06f
+16	492	64d80ac4e4e1f4b3
+17	3	d406912bebabc06f
+18	3	d406912bebabc06f
+19	3	d406912bebabc06f
+20	3	d406912bebabc06f
+21	174	fb0047d5ebc527d6
+22	3	d406912bebabc06f
+23	5	715deefb1d8d18ff
+24	3	d406912bebabc06f
+25	3	d406912bebabc06f
+26	3	d406912bebabc06f
+27	24317	64b8f6dc31b55cd2
+28	185	d65cb40dac6c73f8
+29	164	7fd12d68d164110a
+30	154	cf981d09f03ca94b
+31	137	5cabdf86acbc6a55
+32	273	7fc817223d3ec5d7
+33	176	de3358668fd556ea
+34	238	dc2b8adfd448e21b
+35	790	3027eb787eed1872
+36	173	859651739da4dbcf
+37	413	328b6d0a660c6d4d
+38	5	715deefb1d8d18ff
+39	255	554bd1f46b0548c6
+40	3396	c94493bab83cd070
+41	434	8d4225f693c23a41
+42	3	d406912bebabc06f
+43	3	d406912bebabc06f
+44	3	d406912bebabc06f
+45	3	d406912bebabc06f
+46	90	c82bcfa22c6139b4
+47	3	d406912bebabc06f
+48	3	d406912bebabc06f
+49	3	d406912bebabc06f
+50	3	d406912bebabc06f
+51	3	d406912bebabc06f
+52	3	d406912bebabc06f
+53	3	d406912bebabc06f
+54	3	d406912bebabc06f
+55	3	d406912bebabc06f
+56	3	d406912bebabc06f
+57	3	d406912bebabc06f
+58	3	d406912bebabc06f
+59	3	d406912bebabc06f
+60	3	d406912bebabc06f
+61	3	d406912bebabc06f
+62	3	d406912bebabc06f
+63	3	d406912bebabc06f
+64	3	d406912bebabc06f
+65	3	d406912bebabc06f
+66	569	98c74e058af37d12
+67	110	29e3afdce382a0d1
+68	3	d406912bebabc06f
+69	3	d406912bebabc06f
+70	3	d406912bebabc06f
+71	3	d406912bebabc06f
+72	3	d406912bebabc06f
+73	1960	0ce77d610a810c45
+74	294	af63922ad57d63c4
+75	65202	c85a25b93bf27423
+76	75886	896cef5d13a6b41c
+77	25	dc0e4a2bbcf119bf
+78	18	e43f937f95f01cad
+79	53	e7f20b9c45defc2c
+80	4881	ff22576ee4b3a040
 F	fixture:regression/migration-parity-loop-bound-v6.pine	chart
 0	380	c476c38d313ab87d
 1	186	5aba05aad460e0a5
@@ -45303,7 +45459,7 @@ F	fixture:regression/migration-parity-runtime-audit-v6.pine	chart
 18	25	dc0e4a2bbcf119bf
 19	18	65a2f83afd67dde0
 20	46	61ee65e68656de1f
-21	4910	fc12da816fc76bf6
+21	4968	ca2152e4d12291ac
 F	fixture:regression/migration-parity-runtime-audit-v6.pine	indicator
 0	25	fa7741e36a7d031d
 1	9	43f2bd75ad14f608
@@ -45534,7 +45690,7 @@ F	fixture:regression/migration-parity-runtime-audit-v6.pine	indicator
 226	25	dc0e4a2bbcf119bf
 227	19	620a70857899a33a
 228	47	5dc9e2ef4431a045
-229	4855	d07907068f39e517
+229	4913	c6754da691b45a5e
 230	178	8a80cf80d7bc3c4c
 F	fixture:regression/numeric-runtime.pine	chart
 0	383	fb634e214c3b01de
