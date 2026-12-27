@@ -48,77 +48,96 @@ fn collect<'a>(body: &'a [HirStmt], origins: &mut Origins<'a>, outputs: &mut Vec
     }
 }
 
-fn append_unique(destination: &mut Vec<StyleColorSource>, sources: Vec<StyleColorSource>) {
-    for source in sources {
-        if !destination.contains(&source) {
-            destination.push(source);
+/// The distinct color choices of one output argument, in the order they are
+/// first reached.
+#[derive(Default)]
+struct Sources {
+    found: Vec<StyleColorSource>,
+    seen: HashSet<(Option<u32>, [u8; 3], u64)>,
+}
+
+impl Sources {
+    fn add(&mut self, source: StyleColorSource) {
+        let key = match source {
+            StyleColorSource::Constant { r, g, b, t } => {
+                // Two choices are one when they compare equal: `-0.0` is
+                // `0.0` (adding zero drops the sign).
+                (None, [r, g, b], (t + 0.0).to_bits())
+            }
+            StyleColorSource::Input { input } => (Some(input), [0; 3], 0),
+        };
+        if self.seen.insert(key) {
+            self.found.push(source);
         }
     }
 }
 
 impl Analyzer<'_> {
+    /// The colors `expr` can select, or `None` when one of them is calculated
+    /// at run time.
+    ///
+    /// The answer is the set of leaves reachable through variables and
+    /// branches, so each variable is entered once per call however many paths
+    /// lead to it: a chain of `c1 = cond ? c0 : c0` lines has a path count
+    /// that doubles with every line. The walk keeps its own list of pending
+    /// expressions because a chain of variables nests as deeply as all of its
+    /// values together, which no per-expression limit bounds. Later branches
+    /// are pushed first, so the leaves come out in source order.
     fn automatic_color_sources(
         &self,
         expr: &HirExpr,
         origins: &Origins<'_>,
-        visiting: &mut HashSet<SymbolId>,
     ) -> Option<Vec<StyleColorSource>> {
-        let constant = |value: InputValue| match value {
-            InputValue::Color { r, g, b, t } => {
-                Some(vec![StyleColorSource::Constant { r, g, b, t }])
-            }
-            _ => None,
-        };
-        match &expr.kind {
-            HirExprKind::ConstColor { r, g, b, t } => Some(vec![StyleColorSource::Constant {
-                r: *r,
-                g: *g,
-                b: *b,
-                t: *t,
-            }]),
-            HirExprKind::ConstNa => Some(Vec::new()),
-            HirExprKind::ReadInput { input } => self
-                .inputs
-                .get(*input as usize)
-                .filter(|decl| decl.kind == InputKind::Color)
-                .map(|_| vec![StyleColorSource::Input { input: *input }]),
-            HirExprKind::ReadVar { symbol, .. } | HirExprKind::ReadVarDynamic { symbol, .. } => {
-                // A persistent color may retain a previous choice through a
-                // self-read. Its initializer and other writes still contribute.
-                if !visiting.insert(*symbol) {
-                    return Some(Vec::new());
+        let mut sources = Sources::default();
+        let mut entered = HashSet::new();
+        let mut pending = vec![expr];
+        while let Some(expr) = pending.pop() {
+            match &expr.kind {
+                HirExprKind::ConstColor { r, g, b, t } => {
+                    sources.add(StyleColorSource::Constant {
+                        r: *r,
+                        g: *g,
+                        b: *b,
+                        t: *t,
+                    });
                 }
-                let result = origins.get(symbol).and_then(|expressions| {
-                    let mut result = Vec::new();
-                    for expression in expressions {
-                        append_unique(
-                            &mut result,
-                            self.automatic_color_sources(expression, origins, visiting)?,
-                        );
+                HirExprKind::ConstNa => {}
+                HirExprKind::ReadInput { input } => {
+                    let declaration = self.inputs.get(*input as usize)?;
+                    if declaration.kind != InputKind::Color {
+                        return None;
                     }
-                    Some(result)
-                });
-                visiting.remove(symbol);
-                result
+                    sources.add(StyleColorSource::Input { input: *input });
+                }
+                HirExprKind::ReadVar { symbol, .. }
+                | HirExprKind::ReadVarDynamic { symbol, .. } => {
+                    // A persistent color may retain a previous choice through
+                    // a self-read. Its initializer and other writes still
+                    // contribute.
+                    if entered.insert(*symbol) {
+                        pending.extend(origins.get(symbol)?.iter().rev());
+                    }
+                }
+                HirExprKind::Ternary { then_e, else_e, .. } => {
+                    pending.push(else_e);
+                    pending.push(then_e);
+                }
+                HirExprKind::MaterializeHistory { expr, .. }
+                | HirExprKind::MaterializeHistoryDynamic { expr, .. } => pending.push(expr),
+                HirExprKind::CallPure {
+                    func: PureFunc::CastColor,
+                    args,
+                } => pending.push(args.first()?),
+                _ => {
+                    let InputValue::Color { r, g, b, t } = self.const_input_value_from_hir(expr)?
+                    else {
+                        return None;
+                    };
+                    sources.add(StyleColorSource::Constant { r, g, b, t });
+                }
             }
-            HirExprKind::Ternary { then_e, else_e, .. } => {
-                let mut colors = self.automatic_color_sources(then_e, origins, visiting)?;
-                append_unique(
-                    &mut colors,
-                    self.automatic_color_sources(else_e, origins, visiting)?,
-                );
-                Some(colors)
-            }
-            HirExprKind::MaterializeHistory { expr, .. }
-            | HirExprKind::MaterializeHistoryDynamic { expr, .. } => {
-                self.automatic_color_sources(expr, origins, visiting)
-            }
-            HirExprKind::CallPure {
-                func: PureFunc::CastColor,
-                args,
-            } => self.automatic_color_sources(args.first()?, origins, visiting),
-            _ => self.const_input_value_from_hir(expr).and_then(constant),
         }
+        Some(sources.found)
     }
 
     pub(crate) fn finalize_automatic_colors(&mut self, body: &[HirStmt]) {
@@ -134,7 +153,7 @@ impl Analyzer<'_> {
                 if expr.ty != Type::Color {
                     continue;
                 }
-                match self.automatic_color_sources(expr, &origins, &mut HashSet::new()) {
+                match self.automatic_color_sources(expr, &origins) {
                     Some(sources) => {
                         palette.extend(sources.into_iter().map(|source| StyleColorPaletteEntry {
                             role: *role,

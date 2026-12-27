@@ -171,12 +171,14 @@ impl<'r> Analyzer<'r> {
             Some(expr) => match self.const_input_value_from_hir(expr) {
                 Some(InputValue::String(value)) => Some(value),
                 _ => {
-                    self.error(
-                        codes::E0205,
-                        "`plot` title must be a constant string expression",
-                        expr.span,
-                        "expected a string known at compile time",
-                    );
+                    if !self.report_long_const_string(expr, expr.span) {
+                        self.error(
+                            codes::E0205,
+                            "`plot` title must be a constant string expression",
+                            expr.span,
+                            "expected a string known at compile time",
+                        );
+                    }
                     return None;
                 }
             },
@@ -826,7 +828,10 @@ impl<'r> Analyzer<'r> {
             if pname == "title" {
                 title = match self.const_input_value_from_hir(&checked_arg) {
                     Some(InputValue::String(value)) => Some(value),
-                    _ => None,
+                    _ => {
+                        self.report_long_const_string(&checked_arg, arg.span());
+                        None
+                    }
                 };
             }
             checked.push(Some(checked_arg));
