@@ -25,6 +25,9 @@ use pinewasm_vm::{run, MarketData, RunOptions, RunOutcome};
 use serde_json::{json, Value as Json};
 use std::path::{Path, PathBuf};
 
+#[path = "support/whole_lot.rs"]
+mod whole_lot;
+
 /// `chartCommand` operations (`runtime/src/chart.rs`, `mod command`).
 mod command {
     pub const TAKE_ERROR: i32 = 0;
@@ -1762,6 +1765,20 @@ fn strategies_match_the_interpreter() {
         let module = assert_source_matches(&source, &RunOptions::default(), &[0, 1, 64]);
         assert!(module.layout.host_broker, "the linked host runs the broker");
     }
+}
+
+/// A close of a whole lot leaves nothing open in a linked chart module.
+#[test]
+fn whole_lots_close_like_the_interpreters() {
+    let program = compile_csil(whole_lot::SOURCE);
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let mut data = synthetic_data(whole_lot::BARS);
+    data.syminfo.mincontract = whole_lot::MINCONTRACT;
+    let options = RunOptions::default();
+    let reference = run(&program, &data, &options);
+    whole_lot::assert_closed(&reference);
+    let chart = run_chart(&module, &program, &data, &options);
+    assert_run_matches(&reference, &chart, whole_lot::BARS, "whole lots");
 }
 
 /// A script's own error stops the run on the bar it happens, with the

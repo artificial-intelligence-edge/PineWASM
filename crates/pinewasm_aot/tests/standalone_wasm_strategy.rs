@@ -31,6 +31,9 @@ use pinewasm_compiler::{compile, CompileOptions};
 use pinewasm_mir::Value;
 use pinewasm_vm::{run, MarketData, RunOptions};
 
+#[path = "support/whole_lot.rs"]
+mod whole_lot;
+
 // ---------------------------------------------------------------------------
 // Synthetic fixtures. These stay self-contained and use only generated market data.
 
@@ -3415,6 +3418,24 @@ fn split_strategy_pieces_preserve_order_phases_snapshots_and_full_results() {
     }
 }
 
+/// A close of a whole lot leaves nothing open in the linked broker runtime.
+#[test]
+fn whole_lots_close_like_the_interpreters() {
+    let all_bars = synthetic_bars();
+    let bars = &all_bars[..whole_lot::BARS];
+    let mut data = market_data(bars);
+    data.syminfo.mincontract = whole_lot::MINCONTRACT;
+    let program = compile_csil(whole_lot::SOURCE);
+    let expected = run(&program, &data, &RunOptions::default());
+    whole_lot::assert_closed(&expected);
+    let mut input: serde_json::Value = serde_json::from_str(&wire(bars)).unwrap();
+    input["mincontract"] = whole_lot::MINCONTRACT.into();
+    input["include_results"] = true.into();
+    let wasm = compile_strategy_standalone_wasm(whole_lot::SOURCE);
+    let result = StandaloneWasm::new(&wasm).evaluate_reclaiming(&input.to_string());
+    assert_full_strategy_results(&serde_json::from_slice(&result).unwrap(), &expected);
+}
+
 /// A native heap guard inside an outlined region must abort immediately
 /// with its original source PC and bar. Running again after the failure
 /// must initialize the piece globals and broker as a fresh evaluation.
@@ -3767,8 +3788,10 @@ const PINNED_CLOSE_PASS: &str = concat!(
 /// SHA-256 of the returned bytes. The projection is opt-in, so a request
 /// without the flag still returns exactly these bytes. The full and binary
 /// results of the two trading fixtures are pinned at their current values: the
-/// account drawdown sums every open lot's adverse move, and a `strategy.close`
-/// or `close_all` exit carries its order name (`exitOrderName`).
+/// account drawdown sums every open lot's adverse move, a `strategy.close` or
+/// `close_all` exit carries its order name (`exitOrderName`), and a closed
+/// quantity is a whole number of steps without the rounding of a sum (21.521,
+/// not 21.520999999999997).
 const PINNED_OUTPUTS: [(&str, &str); 12] = [
     (
         "brackets/signals",
@@ -3776,11 +3799,11 @@ const PINNED_OUTPUTS: [(&str, &str); 12] = [
     ),
     (
         "brackets/full",
-        "2758cf56cc4bef787d124d7639139c884608f6aa3bfa195ef054299c30a76fd7",
+        "7dc4e035cbd1262342252cac92cfc5676db88114f96eb5946767ce56acdb94ac",
     ),
     (
         "brackets/binary",
-        "02183765ce5bdf5880cbe2208cd0b676637dc37e6376ef40702238bad87a7a4b",
+        "0ba3c484ea136ae32eb32a2f7f1af6d94a00d91d423548146d06c3d020a13758",
     ),
     (
         "brackets/objectives",

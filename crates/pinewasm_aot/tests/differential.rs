@@ -25,6 +25,8 @@ mod matrix;
 
 #[path = "support/kept_quotients.rs"]
 mod kept_quotients;
+#[path = "support/whole_lot.rs"]
+mod whole_lot;
 use kept_quotients::{
     KEPT_INT_DIVISION_BODIES, KEPT_INT_DIVISION_BODIES_ON_MAIN, LARGE_INTS, LARGE_INT_BODIES,
 };
@@ -14441,6 +14443,13 @@ plot(fast)\nplot(slow)\n";
     let outcome = strategy_differential(source, &synthetic_data(400), "cross");
     let trades = &outcome.strategy.as_ref().unwrap().trades;
     assert!(!trades.is_empty(), "fixture must trade");
+}
+
+#[test]
+fn a_chart_strategy_closes_whole_lots_like_the_interpreter() {
+    let mut data = synthetic_data(whole_lot::BARS);
+    data.syminfo.mincontract = whole_lot::MINCONTRACT;
+    whole_lot::assert_closed(&strategy_differential(whole_lot::SOURCE, &data, "whole"));
 }
 
 #[test]
