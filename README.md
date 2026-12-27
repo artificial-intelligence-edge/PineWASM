@@ -177,8 +177,10 @@ and [`benchmarks/workloads/`](docs/benchmarks.md). YAML and TOML are declarative
 configuration. The `.cargo/config.toml` alias exposes the
 Rust-native `pinewasm_xtask` as `cargo xtask`. Isolated Python helpers under
 `.github/ci/` handle CI preflight and native build-cache recovery; there is no
-tracked Just build system. No JavaScript or TypeScript source files are maintained here. Browser
-bindings are generated from Rust into ignored build outputs. The Rust benchmark runner takes an explicit adapter path argument. Orchestration,
+tracked Just build system. The only JavaScript and TypeScript sources are the
+[two consumer examples](examples/README.md) that CI runs against the local npm package.
+Browser bindings are generated from Rust into ignored build outputs.
+The Rust benchmark runner takes an explicit adapter path argument. Orchestration,
 calculations, and statistics remain in Rust.
 
 ## Highlights
