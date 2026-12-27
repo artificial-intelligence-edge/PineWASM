@@ -2727,6 +2727,24 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                             }
                                             _ => Elem::Known(VTy::Ref),
                                         }
+                                    } else if matches!(
+                                        func,
+                                        pinewasm_csil::CollectionFunc::MatrixNew
+                                    ) {
+                                        // matrix.new<T> ends with the element type tag.
+                                        // A lone na(matrix.get(...)) does not otherwise
+                                        // demand a reference cell for a drawing id.
+                                        match code.get(pc.wrapping_sub(1)) {
+                                            Some(CsilInstr::PushI64(tag))
+                                                if *tag >= 1000
+                                                    && usize::try_from(*tag - 1000).is_ok_and(
+                                                        |id| id < program.object_types.len(),
+                                                    ) =>
+                                            {
+                                                Elem::Known(VTy::Ref)
+                                            }
+                                            _ => Elem::Mixed,
+                                        }
                                     } else {
                                         constructor_elem(*func)
                                     };
@@ -3175,7 +3193,8 @@ fn unify_field(cell: &mut Option<VTy>, seen: VTy) -> bool {
 }
 
 /// The lane of each `array.from` site whose arguments all have the same
-/// native lane type in `typed` (the plan's own `FromArgs` rule).
+/// type. References and strings stay on the host, but their element reads
+/// need the right return cell even when no later instruction demands one.
 fn from_site_lanes(program: &CsilProgram, typed: &TypedOut) -> BTreeMap<usize, VTy> {
     let code = &program.main().code;
     code.iter()
@@ -3192,8 +3211,7 @@ fn from_site_lanes(program: &CsilProgram, typed: &TypedOut) -> BTreeMap<usize, V
             }
             let tys = typed.operand_tys.get(pc)?;
             let lane = *tys.first()?;
-            (tys.iter().all(|&ty| ty == lane) && (native_lane(lane) || lane == VTy::Str))
-                .then_some((pc, lane))
+            tys.iter().all(|&ty| ty == lane).then_some((pc, lane))
         })
         .collect()
 }
@@ -6193,9 +6211,9 @@ impl<'p> TypeInference<'p> {
                         VTy::F64
                     }
                 };
-                // String handles do not encode content. PineWASM treats the
-                // empty string as na here; ask the string-owning host.
-                if t == VTy::Str {
+                // The host knows which strings are empty and which drawing
+                // ids have been deleted or pushed out of the live list.
+                if t == VTy::Str || (t == VTy::Ref && !self.elem_facts.host_types.is_empty()) {
                     self.host_site[pc] = true;
                 }
                 Ok(Some((vec![t], VTy::Bool3)))

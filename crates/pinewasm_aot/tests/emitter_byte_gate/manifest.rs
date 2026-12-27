@@ -370,7 +370,7 @@ chart	native	ff10f7b0b38cfb9ca8a3177e624d6732e185cc8eca81f23e04cbbf518d0f093d	6	
 strategy	refused:StandaloneWasmNotStandalone
 indicator	refused:StandaloneWasmNotStandalone
 P	fixture:compile-pass/udt_field_series.pine
-chart	native	eda5a60e567a435daa7f491ba52f581f702bf9c055aae934c2a6fe051f6f85f6	6	a994106ae00301405539edaccb31ef8a95a15995a6c9604f4151214302b24915
+chart	native	4e6af49c663979bb5f4c13a6dd7e01d703c281df12889a383c84b3de063ea096	6	dabd97a817acd3f43dbbfe8fac41ee41bb99af52ddcecdd9f609febb00002223
 strategy	refused:StandaloneWasmNotStandalone
 indicator	refused:StandaloneWasmNotStandalone
 P	fixture:compile-pass/udt_methods.pine
@@ -43746,7 +43746,7 @@ F	fixture:compile-pass/udt_field_series.pine	chart
 2	25	dc0e4a2bbcf119bf
 3	18	146b21f9c7ecba6b
 4	46	ac1d2a63bd3e651b
-5	6207	d9bb932f9f21e10d
+5	6331	a30fe0813b79de0e
 F	fixture:compile-pass/udt_methods.pine	chart
 0	848	db7ac0490499a666
 1	171	82e71aa214b11b3e
