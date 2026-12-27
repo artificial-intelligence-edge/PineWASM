@@ -65,16 +65,19 @@ const REQUIRED_TYPESCRIPT_SIGNATURES: &[&str] = &[
     "prepareVm(): PreparedProgram;",
     "compileStandaloneWasm(options: StandaloneWasmOptions): StandaloneWasmCompileResult;",
     "readonly inputs: ReadonlyArray<InputDeclaration>;\n    readonly metadata: ProgramMetadata;\n    readonly plots: ReadonlyArray<CsilPlot>;",
-    "export function outline(source: string): ReadonlyArray<OutlineNode>;",
-    "export function languageQuery(request: LanguageQueryRequest): LanguageQueryResponse;",
-    "export function languageCapabilities(): LanguageCapabilities;",
     "export function runProgram(program: Program, market_data: MarketData, run_options?: RunOptions | null): RunResult;",
-    "export function searchFiles(files: ReadonlyArray<SearchFile>, query: string, options: SearchOptions): SearchResults;",
-    "export function symbols(source: string): ReadonlyArray<DocumentSymbol>;",
     "export function version(): VersionInfo;",
     "export function renderingContract(): RenderingContract;",
     "constructor(program: Program);",
     "runColumns(columns: Float64Array, metadata: MarketData, options: RunOptions | null | undefined, numeric_plots: boolean): RunResult | NumericRunResult;",
+];
+
+const EDITOR_TYPESCRIPT_SIGNATURES: &[&str] = &[
+    "export function outline(source: string): ReadonlyArray<OutlineNode>;",
+    "export function languageQuery(request: LanguageQueryRequest): LanguageQueryResponse;",
+    "export function languageCapabilities(): LanguageCapabilities;",
+    "export function searchFiles(files: ReadonlyArray<SearchFile>, query: string, options: SearchOptions): SearchResults;",
+    "export function symbols(source: string): ReadonlyArray<DocumentSymbol>;",
 ];
 
 const REQUIRED_TYPESCRIPT_CONTRACT_SNIPPETS: &[&str] = &[
@@ -118,14 +121,15 @@ const REQUIRED_TYPESCRIPT_CONTRACT_SNIPPETS: &[&str] = &[
 
 /// Build `target/wasm-pkg`. `migrate` builds the bindings with the `migrate`
 /// feature, which adds `migrateToV6` to the JavaScript API.
-pub(crate) fn build_wasm_package_with_path(path: &Path, migrate: bool) -> TaskResult {
+pub(crate) fn build_wasm_package_with_path(path: &Path, migrate: bool, editor: bool) -> TaskResult {
     build_wasm_package_with_optimizer(
         &path.join(format!("wasm-opt{}", env::consts::EXE_SUFFIX)),
         migrate,
+        editor,
     )
 }
 
-fn build_wasm_package_with_optimizer(wasm_opt: &Path, migrate: bool) -> TaskResult {
+fn build_wasm_package_with_optimizer(wasm_opt: &Path, migrate: bool, editor: bool) -> TaskResult {
     let root = repo_root()?;
     require_identical(
         &root.join("LICENSE"),
@@ -209,6 +213,9 @@ fn build_wasm_package_with_optimizer(wasm_opt: &Path, migrate: bool) -> TaskResu
         .arg("--target-dir")
         .arg(root.join("target"))
         .arg("--locked");
+    if !editor {
+        build.arg("--no-default-features");
+    }
     if migrate {
         build.args(["--features", "migrate"]);
     }
@@ -270,7 +277,7 @@ fn build_wasm_package_with_optimizer(wasm_opt: &Path, migrate: bool) -> TaskResu
         )
     })?;
     write_package_manifest(&package_dir)?;
-    finalize_directory(&root, &package_dir)
+    finalize_directory(&root, &package_dir, editor)
 }
 
 fn write_package_manifest(package_dir: &Path) -> TaskResult {
@@ -312,10 +319,10 @@ pub(crate) fn finalize(args: &[String]) -> TaskResult {
             package_dir.display()
         )
     })?;
-    finalize_directory(&root, &package_dir)
+    finalize_directory(&root, &package_dir, true)
 }
 
-fn finalize_directory(root: &Path, package_dir: &Path) -> TaskResult {
+fn finalize_directory(root: &Path, package_dir: &Path, editor: bool) -> TaskResult {
     let manifest_path = package_dir.join("package.json");
     if !package_dir.is_dir() || !manifest_path.is_file() {
         return Err(format!(
@@ -334,7 +341,16 @@ fn finalize_directory(root: &Path, package_dir: &Path) -> TaskResult {
         return Err("package.json must declare license AGPL-3.0-only".into());
     }
     object.insert("name".into(), json!("@aiedge/pinewasm"));
-    object.insert("publishConfig".into(), json!({"access": "public"}));
+    if editor {
+        object.insert("publishConfig".into(), json!({"access": "public"}));
+    } else {
+        // Local embeds do not implement the full published package contract.
+        object.insert("private".into(), json!(true));
+        object.insert(
+            "description".into(),
+            json!("PineWASM compiler, runtime and AOT APIs for local embeds"),
+        );
+    }
     object.insert(
         "repository".into(),
         json!({
@@ -382,7 +398,7 @@ fn finalize_directory(root: &Path, package_dir: &Path) -> TaskResult {
     validate_generated_api_docs(&package_dir.join("pinewasm.js"))?;
     let declarations = package_dir.join("pinewasm.d.ts");
     validate_generated_api_docs(&declarations)?;
-    validate_typescript_contract(&declarations)?;
+    validate_typescript_contract(&declarations, editor)?;
     for (destination, source) in PACKAGE_FILES {
         let source_path = root.join(source);
         require_nonempty(&source_path, "required source file")?;
@@ -551,18 +567,18 @@ fn validate_generated_api_docs(file: &Path) -> TaskResult {
     Ok(())
 }
 
-fn validate_typescript_contract(file: &Path) -> TaskResult {
+fn validate_typescript_contract(file: &Path, editor: bool) -> TaskResult {
     let source = fs::read_to_string(file).map_err(|error| {
         format!(
             "cannot read generated TypeScript declarations {}: {error}",
             file.display()
         )
     })?;
-    validate_typescript_contract_source(&source)
+    validate_typescript_contract_source(&source, editor)
         .map_err(|error| format!("{error}: {}", file.display()))
 }
 
-fn validate_typescript_contract_source(source: &str) -> TaskResult {
+fn validate_typescript_contract_source(source: &str, editor: bool) -> TaskResult {
     // Keep two position-preserving projections: declarations retain literal
     // contents so exact enum/wire spellings remain checked, while syntax also
     // blanks strings so text inside a literal cannot impersonate a declaration.
@@ -644,14 +660,21 @@ fn validate_typescript_contract_source(source: &str) -> TaskResult {
             ));
         }
     }
-    for required in REQUIRED_TYPESCRIPT_SIGNATURES {
+    for required in REQUIRED_TYPESCRIPT_SIGNATURES
+        .iter()
+        .chain(EDITOR_TYPESCRIPT_SIGNATURES)
+    {
         let count = count_typescript_code_occurrences(
             ergonomic_declarations,
             ergonomic_syntax,
             required,
             &non_code,
         );
-        if count != 1 {
+        if !editor && EDITOR_TYPESCRIPT_SIGNATURES.contains(required) {
+            if count != 0 {
+                return Err(format!("unexpected editor signature {required:?}"));
+            }
+        } else if count != 1 {
             return Err(format!(
                 "generated TypeScript must contain exactly one ergonomic signature {required:?}; found {count}"
             ));
@@ -811,14 +834,29 @@ mod tests {
         source.push('\n');
         source.push_str(&REQUIRED_TYPESCRIPT_SIGNATURES.join("\n"));
         source.push('\n');
+        source.push_str(&EDITOR_TYPESCRIPT_SIGNATURES.join("\n"));
+        source.push('\n');
         source.push_str(INIT_OUTPUT_DECLARATION);
         source.push_str(" { raw(value: any): any; }\n");
         source
     }
 
     #[test]
+    fn editor_free_contract_requires_the_rest_of_the_api() {
+        let mut source = valid_typescript_contract();
+        for signature in EDITOR_TYPESCRIPT_SIGNATURES {
+            assert!(validate_typescript_contract_source(&source, false).is_err());
+            source = source.replace(signature, "");
+        }
+        validate_typescript_contract_source(&source, false).unwrap();
+        assert!(validate_typescript_contract_source(&source, true).is_err());
+        let missing = source.replace(REQUIRED_TYPESCRIPT_SIGNATURES[0], "");
+        assert!(validate_typescript_contract_source(&missing, false).is_err());
+    }
+
+    #[test]
     fn typescript_contract_accepts_any_only_in_low_level_abi() {
-        validate_typescript_contract_source(&valid_typescript_contract()).unwrap();
+        validate_typescript_contract_source(&valid_typescript_contract(), true).unwrap();
     }
 
     #[test]
@@ -827,7 +865,7 @@ mod tests {
             "export interface Program {",
             "export interface ProgramMetadata { title: string | null; }\nexport interface Program {",
         );
-        validate_typescript_contract_source(&source).unwrap();
+        validate_typescript_contract_source(&source, true).unwrap();
     }
 
     #[test]
@@ -840,7 +878,7 @@ mod tests {
             ),
             1,
         );
-        let error = validate_typescript_contract_source(&source).unwrap_err();
+        let error = validate_typescript_contract_source(&source, true).unwrap_err();
         assert!(error.contains("exposes `any` outside"));
     }
 
@@ -855,7 +893,7 @@ mod tests {
             ),
             1,
         );
-        validate_typescript_contract_source(&source).unwrap();
+        validate_typescript_contract_source(&source, true).unwrap();
     }
 
     #[test]
@@ -864,7 +902,7 @@ mod tests {
             "{}\nexport type PostAbiRegression = any;\n",
             valid_typescript_contract()
         );
-        let error = validate_typescript_contract_source(&source).unwrap_err();
+        let error = validate_typescript_contract_source(&source, true).unwrap_err();
         assert!(error.contains("exposes `any` outside"));
     }
 
@@ -874,7 +912,7 @@ mod tests {
             "readonly inputs?: Map<number, InputValue>;",
             "readonly inputs?: Record<number, InputValue>;",
         );
-        let error = validate_typescript_contract_source(&source).unwrap_err();
+        let error = validate_typescript_contract_source(&source, true).unwrap_err();
         assert!(error.contains("Map<number, InputValue>"));
     }
 
@@ -884,7 +922,7 @@ mod tests {
             "readonly [Other in Exclude<InputValueTag, Tag>]?: never",
             "readonly [Other in Exclude<InputValueTag, Tag>]?: unknown",
         );
-        let error = validate_typescript_contract_source(&source).unwrap_err();
+        let error = validate_typescript_contract_source(&source, true).unwrap_err();
         assert!(error.contains("Exclude<InputValueTag, Tag>]?: never"));
     }
 
@@ -894,14 +932,14 @@ mod tests {
             "readonly astDebug: string | null;",
             "readonly astDebug?: string;",
         );
-        let error = validate_typescript_contract_source(&retained_null).unwrap_err();
+        let error = validate_typescript_contract_source(&retained_null, true).unwrap_err();
         assert!(error.contains("readonly astDebug: string | null;"));
 
         let omitted = valid_typescript_contract().replace(
             "readonly strategy?: StrategyOutcome;",
             "readonly strategy: StrategyOutcome | null;",
         );
-        let error = validate_typescript_contract_source(&omitted).unwrap_err();
+        let error = validate_typescript_contract_source(&omitted, true).unwrap_err();
         assert!(error.contains("readonly strategy?: StrategyOutcome;"));
     }
 
@@ -925,7 +963,7 @@ mod tests {
             ),
         ] {
             let source = valid_typescript_contract().replace(nullable, non_nullable);
-            let error = validate_typescript_contract_source(&source).unwrap_err();
+            let error = validate_typescript_contract_source(&source, true).unwrap_err();
             assert!(error.contains(property));
         }
     }
@@ -933,7 +971,7 @@ mod tests {
     #[test]
     fn typescript_contract_rejects_missing_exact_signature() {
         let source = valid_typescript_contract().replacen(REQUIRED_TYPESCRIPT_SIGNATURES[0], "", 1);
-        let error = validate_typescript_contract_source(&source).unwrap_err();
+        let error = validate_typescript_contract_source(&source, true).unwrap_err();
         assert!(error.contains("exactly one ergonomic signature"));
         assert!(error.contains("found 0"));
     }
@@ -946,7 +984,7 @@ mod tests {
             &format!("{signature}\n{signature}"),
             1,
         );
-        let error = validate_typescript_contract_source(&source).unwrap_err();
+        let error = validate_typescript_contract_source(&source, true).unwrap_err();
         assert!(error.contains("exactly one ergonomic signature"));
         assert!(error.contains("found 2"));
     }
@@ -956,7 +994,7 @@ mod tests {
         let contract = REQUIRED_TYPESCRIPT_CONTRACT_SNIPPETS[0];
         let source =
             valid_typescript_contract().replacen(contract, &format!("{contract}\n{contract}"), 1);
-        let error = validate_typescript_contract_source(&source).unwrap_err();
+        let error = validate_typescript_contract_source(&source, true).unwrap_err();
         assert!(error.contains("exactly one ergonomic contract"));
         assert!(error.contains("found 2"));
     }
@@ -969,7 +1007,7 @@ mod tests {
             format!("type Shadow = '{signature}';"),
         ] {
             let source = valid_typescript_contract().replacen(signature, &shadow, 1);
-            let error = validate_typescript_contract_source(&source).unwrap_err();
+            let error = validate_typescript_contract_source(&source, true).unwrap_err();
             assert!(error.contains("exactly one ergonomic signature"), "{error}");
             assert!(error.contains("found 0"), "{error}");
         }
@@ -979,7 +1017,7 @@ mod tests {
     fn typescript_contract_rejects_contract_shadowed_by_comment() {
         let contract = REQUIRED_TYPESCRIPT_CONTRACT_SNIPPETS[1];
         let source = valid_typescript_contract().replacen(contract, &format!("// {contract}"), 1);
-        let error = validate_typescript_contract_source(&source).unwrap_err();
+        let error = validate_typescript_contract_source(&source, true).unwrap_err();
         assert!(error.contains("exactly one ergonomic contract"), "{error}");
         assert!(error.contains("found 0"), "{error}");
     }
@@ -991,7 +1029,7 @@ mod tests {
             format!("type Shadow = '{INIT_OUTPUT_DECLARATION}';"),
         ] {
             let source = valid_typescript_contract().replacen(INIT_OUTPUT_DECLARATION, &shadow, 1);
-            let error = validate_typescript_contract_source(&source).unwrap_err();
+            let error = validate_typescript_contract_source(&source, true).unwrap_err();
             assert!(error.contains("exactly one"), "{error}");
             assert!(error.contains("found 0"), "{error}");
         }
@@ -1003,14 +1041,14 @@ mod tests {
             "type TemplateRegression = `it's hidden`;\n{}",
             valid_typescript_contract()
         );
-        let error = validate_typescript_contract_source(&source).unwrap_err();
+        let error = validate_typescript_contract_source(&source, true).unwrap_err();
         assert!(error.contains("template-literal syntax"), "{error}");
     }
 
     #[test]
     fn typescript_contract_rejects_ambiguous_low_level_boundary() {
         let source = format!("{}\n{INIT_OUTPUT_DECLARATION}", valid_typescript_contract());
-        let error = validate_typescript_contract_source(&source).unwrap_err();
+        let error = validate_typescript_contract_source(&source, true).unwrap_err();
         assert!(error.contains("exactly one"));
     }
 }

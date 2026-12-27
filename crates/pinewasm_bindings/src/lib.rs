@@ -28,6 +28,7 @@ use pinewasm_compiler::{
     CompileOptions, MarketData, RunOptions, MAX_LIBRARY_COUNT, MAX_LIBRARY_PATH_LEN,
     MAX_LIBRARY_SOURCE_BYTES, MAX_SOURCE_LEN,
 };
+#[cfg(feature = "editor")]
 use pinewasm_search::{
     MAX_SEARCH_FILES, MAX_SEARCH_FILE_CONTENT_BYTES, MAX_SEARCH_PATH_BYTES, MAX_SEARCH_QUERY_BYTES,
     MAX_SEARCH_RESULTS, MAX_SEARCH_TOTAL_CONTENT_BYTES,
@@ -138,6 +139,7 @@ fn options_from_js(options: JsValue) -> Result<CompileOptions, JsValue> {
 /// Apply the compiler's source boundary before a navigation endpoint builds a
 /// line index or parse tree. Returning the stable host-facing message lets native
 /// tests pin both its wording and its UTF-8 byte semantics.
+#[cfg(any(test, feature = "editor"))]
 fn validate_navigation_source(source: &str) -> Result<(), String> {
     if source.len() > MAX_SOURCE_LEN {
         return Err(format!(
@@ -148,6 +150,7 @@ fn validate_navigation_source(source: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "editor")]
 fn preflight_navigation_source(source: &str) -> Result<(), JsValue> {
     validate_navigation_source(source).map_err(|error| JsValue::from_str(&error))
 }
@@ -155,6 +158,7 @@ fn preflight_navigation_source(source: &str) -> Result<(), JsValue> {
 /// One Outline row: a parse-only document symbol with zero-based UTF-16
 /// editor coordinates (the compiler's spans are UTF-8 byte offsets; the
 /// conversion happens here where the source is at hand).
+#[cfg(feature = "editor")]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OutlineSymbol {
@@ -176,6 +180,7 @@ struct OutlineSymbol {
 /// wholeWord, isRegex, maxResults }`; returns `{ files: [{ path, matches:
 /// [{ line, lineText, ranges: [[startCol, endCol]] }] }], hitLimit, total }`
 /// with zero-based lines and UTF-16 columns. Invalid patterns reject.
+#[cfg(feature = "editor")]
 #[wasm_bindgen(js_name = searchFiles, unchecked_return_type = "SearchResults")]
 pub fn search_files(
     #[wasm_bindgen(unchecked_param_type = "ReadonlyArray<SearchFile>")] files: JsValue,
@@ -261,6 +266,7 @@ fn bounded_js_string_utf8_len(
     .map_err(|_| ())
 }
 
+#[cfg(feature = "editor")]
 fn validate_search_query(
     query: &js_sys::JsString,
     encoder: &SearchTextEncoder,
@@ -307,6 +313,7 @@ fn own_property(target: &JsValue, key: &JsValue) -> Result<OwnProperty, ()> {
         .map_err(|_| ())
 }
 
+#[cfg(feature = "editor")]
 fn is_plain_record(value: &JsValue, object_prototype: &JsValue) -> Result<bool, ()> {
     if !value.is_object() || try_array_is_array(value).map_err(|_| ())? {
         return Ok(false);
@@ -330,6 +337,7 @@ fn own_data_property(
     }
 }
 
+#[cfg(feature = "editor")]
 fn set_snapshot_property(
     target: &js_sys::Object,
     key: &str,
@@ -345,6 +353,7 @@ fn set_snapshot_property(
 /// Build a plain, bounded JS snapshot before Serde allocates Rust strings or
 /// the `Vec<SearchFile>`. Only own data properties are accepted, so accessors
 /// cannot change their answer between validation and deserialization.
+#[cfg(feature = "editor")]
 fn snapshot_search_files(
     files: &JsValue,
     encoder: &SearchTextEncoder,
@@ -477,6 +486,7 @@ fn snapshot_search_files(
     Ok(snapshot)
 }
 
+#[cfg(feature = "editor")]
 fn search_option_data_property(
     options: &JsValue,
     key: &str,
@@ -491,6 +501,7 @@ fn search_option_data_property(
     }
 }
 
+#[cfg(feature = "editor")]
 fn snapshot_search_boolean(
     input: &JsValue,
     output: &js_sys::Object,
@@ -520,6 +531,7 @@ fn snapshot_search_boolean(
 
 /// Normalize search options into a fresh object so Serde never observes an
 /// accessor or a second proxy result. `smartCase` retains its native default.
+#[cfg(feature = "editor")]
 fn snapshot_search_options(options: &JsValue) -> Result<js_sys::Object, JsValue> {
     let object_prototype = js_sys::Object::get_prototype_of(&js_sys::Object::new());
     match is_plain_record(options, object_prototype.as_ref()) {
@@ -566,6 +578,7 @@ fn snapshot_search_options(options: &JsValue) -> Result<js_sys::Object, JsValue>
 
 /// One node of the hierarchical Outline: the walker's byte offsets resolved
 /// to zero-based editor lines.
+#[cfg(feature = "editor")]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OutlineTreeNode {
@@ -576,6 +589,7 @@ struct OutlineTreeNode {
     children: Vec<OutlineTreeNode>,
 }
 
+#[cfg(feature = "editor")]
 fn to_tree(
     node: pinewasm_lsp::outline::OutlineNode,
     index: &pinewasm_lsp::text::LineIndex,
@@ -599,6 +613,7 @@ fn to_tree(
 /// titles, variables, functions with locals, types, and the plot/alert/
 /// strategy output surface. Parse-tolerant; zero-based lines. Sources larger
 /// than 1 MiB reject before indexing or parsing.
+#[cfg(feature = "editor")]
 #[wasm_bindgen(unchecked_return_type = "ReadonlyArray<OutlineNode>")]
 pub fn outline(source: &str) -> Result<JsValue, JsValue> {
     preflight_navigation_source(source)?;
@@ -633,6 +648,7 @@ pub fn migrate_to_v6(source: &str, idiomatic: bool) -> Result<JsValue, JsValue> 
 /// Parse-only document symbols for the Outline view. Error-tolerant: a source
 /// that no longer compiles still yields the symbols its parse tree carries.
 /// Sources larger than 1 MiB reject before indexing or parsing.
+#[cfg(feature = "editor")]
 #[wasm_bindgen(unchecked_return_type = "ReadonlyArray<DocumentSymbol>")]
 pub fn symbols(source: &str) -> Result<JsValue, JsValue> {
     preflight_navigation_source(source)?;
@@ -2338,6 +2354,7 @@ pub fn version() -> Result<JsValue, JsValue> {
     to_js(&pinewasm_compiler::version_info())
 }
 
+#[cfg(feature = "editor")]
 fn null_prototype_object() -> js_sys::Object {
     let null_prototype: js_sys::Object = JsValue::NULL.unchecked_into();
     js_sys::Object::create(&null_prototype)
@@ -2345,6 +2362,7 @@ fn null_prototype_object() -> js_sys::Object {
 
 /// Define a snapshot data property without invoking inherited setters on the
 /// destination or on the property descriptor.
+#[cfg(feature = "editor")]
 fn set_language_snapshot_property(
     target: &js_sys::Object,
     key: &str,
@@ -2367,6 +2385,7 @@ fn set_language_snapshot_property(
     }
 }
 
+#[cfg(feature = "editor")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LanguageSnapshotContext {
     Request,
@@ -2377,6 +2396,7 @@ enum LanguageSnapshotContext {
     Other,
 }
 
+#[cfg(feature = "editor")]
 fn language_snapshot_child_context(
     parent: LanguageSnapshotContext,
     key: &str,
@@ -2394,6 +2414,7 @@ fn language_snapshot_child_context(
 // Snapshot the bounded plain-data protocol before Serde copies strings into Wasm.
 // Null-prototype records and direct data-property definitions prevent inherited
 // setters from substituting a value after its source bytes have been measured.
+#[cfg(feature = "editor")]
 fn snapshot_language_value(
     value: &JsValue,
     encoder: &SearchTextEncoder,
@@ -2511,6 +2532,7 @@ fn snapshot_language_value(
     Ok(snapshot.into())
 }
 
+#[cfg(feature = "editor")]
 fn validate_language_record_fields(
     value: &JsValue,
     allowed_fields: &[&str],
@@ -2534,6 +2556,7 @@ fn validate_language_record_fields(
     Ok(())
 }
 
+#[cfg(feature = "editor")]
 fn language_record_field(value: &JsValue, key: &str) -> Option<JsValue> {
     match own_property(value, &JsValue::from_str(key)) {
         Ok(OwnProperty::Data(value)) => Some(value),
@@ -2541,6 +2564,7 @@ fn language_record_field(value: &JsValue, key: &str) -> Option<JsValue> {
     }
 }
 
+#[cfg(feature = "editor")]
 fn validate_language_position_fields(value: &JsValue) -> Result<(), JsValue> {
     validate_language_record_fields(value, &["line", "character"])
 }
@@ -2548,6 +2572,7 @@ fn validate_language_position_fields(value: &JsValue) -> Result<(), JsValue> {
 /// Preserve the closed-record Serde contract across the JavaScript snapshot
 /// boundary. `serde_wasm_bindgen` ignores unrecognized map entries for structs,
 /// so validate each record before deserializing it.
+#[cfg(feature = "editor")]
 fn validate_language_request_fields(request: &JsValue) -> Result<(), JsValue> {
     validate_language_record_fields(
         request,
@@ -2595,6 +2620,7 @@ fn validate_language_request_fields(request: &JsValue) -> Result<(), JsValue> {
 
 /// Query the explicit in-memory document set. Does not access the filesystem
 /// or any host application state.
+#[cfg(feature = "editor")]
 #[wasm_bindgen(js_name = languageQuery, unchecked_return_type = "LanguageQueryResponse")]
 pub fn language_query(
     #[wasm_bindgen(unchecked_param_type = "LanguageQueryRequest")] request: JsValue,
@@ -2624,6 +2650,7 @@ pub fn language_query(
 }
 
 /// Versioned capability discovery; old bundles do not expose this export.
+#[cfg(feature = "editor")]
 #[wasm_bindgen(js_name = languageCapabilities, unchecked_return_type = "LanguageCapabilities")]
 pub fn language_capabilities() -> Result<JsValue, JsValue> {
     #[derive(serde::Serialize)]
@@ -2656,6 +2683,7 @@ pub fn language_capabilities() -> Result<JsValue, JsValue> {
     .map_err(|_| JsValue::from_str("language capabilities serialization failed"))
 }
 
+#[cfg(feature = "editor")]
 #[wasm_bindgen(typescript_custom_section)]
 const LANGUAGE_QUERY_TYPES: &str = r#"
 export type LanguageCapability = 'analyze' | 'hover' | 'definition' | 'references' | 'codeActions' | 'prepareRename' | 'rename';

@@ -16,6 +16,11 @@ fn generated_library_boundary_snapshots_only_bounded_data_properties() {
         .expect("generate target/wasm-pkg with cargo xtask wasm before this test");
     let output = Command::new("node")
         .args(["--input-type=module", "--eval", LIBRARY_BOUNDARY_REGRESSION])
+        .arg(if cfg!(feature = "editor") {
+            "editor"
+        } else {
+            "core"
+        })
         .arg(package)
         .output()
         .expect("Node.js is required for the generated package regression");
@@ -126,11 +131,15 @@ try {
   rejects([['🙂'.repeat(65), lib]], /path exceeds 256 bytes/);
   rejects([['p/L/1', 'x'.repeat(1048577)]], /source exceeds 1048576 bytes/);
   rejects([['p/L/1', 'é'.repeat(524288) + 'x']], /source exceeds 1048576 bytes/);
-  const searchOptions = {caseSensitive: true, wholeWord: false, isRegex: false, maxResults: 10};
-  assert.equal(api.searchFiles([{path: 'p.pine', content: 'café 🙂'}], '🙂', searchOptions).total, 1n);
-  checks++;
-  assert.throws(() => api.searchFiles([{path: 'p.pine', content: 'x'}], '\ud800', searchOptions), /well-formed UTF-16/);
-  checks++;
+  if (process.argv.at(-2) === 'editor') {
+    const searchOptions = {caseSensitive: true, wholeWord: false, isRegex: false, maxResults: 10};
+    assert.equal(api.searchFiles([{path: 'p.pine', content: 'café 🙂'}], '🙂', searchOptions).total, 1n);
+    checks++;
+    assert.throws(() => api.searchFiles([{path: 'p.pine', content: 'x'}], '\ud800', searchOptions), /well-formed UTF-16/);
+    checks++;
+  } else {
+    assert.equal('searchFiles' in api, false);
+  }
 } finally {
   if (wellFormedDescriptor === undefined) {
     delete String.prototype.isWellFormed;

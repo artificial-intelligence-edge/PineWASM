@@ -168,25 +168,33 @@ pub(crate) fn build(args: &[String]) -> TaskResult {
 }
 
 pub(crate) fn wasm(args: &[String]) -> TaskResult {
-    let migrate = match args {
-        [] => false,
-        [flag] if flag == "--migrate" => true,
-        _ => return Err("usage: wasm [--migrate]".into()),
-    };
+    let mut migrate = false;
+    let mut editor = true;
+    for flag in args {
+        match flag.as_str() {
+            "--migrate" if !migrate => migrate = true,
+            "--no-editor" if editor => editor = false,
+            _ => return Err("usage: wasm [--migrate] [--no-editor]".into()),
+        }
+    }
     let root = repo_root()?;
     let prefix = tool_prefix(&root, "binaryen", BINARYEN_VERSION);
     installers::install_binaryen(&[
         BINARYEN_VERSION.to_string(),
         utf8_path(&prefix)?.to_string(),
     ])?;
-    package::build_wasm_package_with_path(&prefix.join("bin"), migrate)
+    package::build_wasm_package_with_path(&prefix.join("bin"), migrate, editor)
 }
 
 /// Test the actual generated adapter, whose JavaScript reflection behavior
 /// cannot be exercised by native DTO tests. Node is already pinned in the
 /// package CI job; local `ci` and release validation require it as well.
 pub(crate) fn wasm_test(args: &[String]) -> TaskResult {
-    no_args("wasm-test", args)?;
+    let editor = match args {
+        [] => true,
+        [flag] if flag == "--no-editor" => false,
+        _ => return Err("usage: wasm-test [--no-editor]".into()),
+    };
     let root = repo_root()?;
     // Each runs Node.js against `target/wasm-pkg`: the library boundary, the
     // JavaScript types of the version surface, and a linked chart module,
@@ -205,10 +213,17 @@ pub(crate) fn wasm_test(args: &[String]) -> TaskResult {
             "linked_chart_package",
             "generated_package_runs_a_linked_chart_module",
         ),
-        (
-            "language_query_package",
-            "generated_package_language_queries_match_native_and_boundaries",
-        ),
+        if editor {
+            (
+                "language_query_package",
+                "generated_package_language_queries_match_native_and_boundaries",
+            )
+        } else {
+            (
+                "without_editor",
+                "generated_package_compiles_without_editor_exports",
+            )
+        },
         (
             "table_identity_package",
             "generated_package_preserves_retired_table_identity",
@@ -220,18 +235,11 @@ pub(crate) fn wasm_test(args: &[String]) -> TaskResult {
     ] {
         let command = || -> TaskResult<Command> {
             let mut cargo = pinned_cargo(&root)?;
-            cargo.args([
-                "test",
-                "--locked",
-                "-p",
-                "pinewasm_bindings",
-                "--test",
-                target,
-                "--",
-                "--ignored",
-                "--exact",
-                test_name,
-            ]);
+            cargo.args(["test", "--locked", "-p", "pinewasm_bindings"]);
+            if !editor {
+                cargo.arg("--no-default-features");
+            }
+            cargo.args(["--test", target, "--", "--ignored", "--exact", test_name]);
             Ok(cargo)
         };
         let listing = output(command()?.arg("--list"))?;

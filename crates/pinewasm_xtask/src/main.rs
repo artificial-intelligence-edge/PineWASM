@@ -41,9 +41,10 @@ repository workflows:
   hooks                  Install the pre-commit hook that checks staged files
   build                  Build the native workspace
   terminology-check      Reject disallowed names in source and paths
-  wasm [--migrate]       Build target/wasm-pkg with pinned tooling; --migrate
-                         adds migrateToV6 (migrates Pine Script® v5 source to v6) to the package
-  wasm-test              Exercise generated package boundaries with Node.js
+  wasm [--migrate] [--no-editor]
+                         Build target/wasm-pkg. Optionally add migrateToV6
+                         or omit language services and workspace search
+  wasm-test [--no-editor]  Exercise generated package boundaries with Node.js
   wasm-watch [--once]    Rebuild Wasm when Rust or Cargo sources change
   aot-runtime-all        Rebuild all four checked-in runtime modules
   aot-runtime-chart      Build the chart runtime, which is linked into the

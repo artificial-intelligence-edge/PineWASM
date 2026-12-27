@@ -13,9 +13,10 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 # `migrate` adds `migrateToV6`, the Pine v5 → v6 source migration, to the
-# JavaScript API. It is off by default so the standard package stays the
-# compiler and runtime only.
+# JavaScript API. The default editor feature keeps all published entry points.
 [features]
+default = ["editor"]
+editor = ["dep:pinewasm_lsp", "dep:pinewasm_search"]
 migrate = ["dep:pinewasm_migrate"]
 
 [dependencies]
@@ -27,9 +28,9 @@ pinewasm_num = { workspace = true }
 # Analysis layer only (no Language Server Protocol transport) — powers the Outline symbols.
 # Direct path dep: `default-features = false` is ignored when inherited from
 # the workspace table (which keeps the default `server` feature for the bin).
-pinewasm_lsp = { path = "../pinewasm_lsp", default-features = false }
+pinewasm_lsp = { path = "../pinewasm_lsp", default-features = false, optional = true }
 # Ripgrep's engine over in-memory files — the browser workspaces' Search.
-pinewasm_search = { path = "../pinewasm_search" }
+pinewasm_search = { path = "../pinewasm_search", optional = true }
 wasm-bindgen = { workspace = true }
 serde = { workspace = true }
 serde-wasm-bindgen = { workspace = true }
@@ -40,6 +41,8 @@ js-sys = "0.3"
 sha2.workspace = true
 
 [dev-dependencies]
+# The native contract tests compare generated bindings with the analysis API.
+pinewasm_lsp = { path = "../pinewasm_lsp", default-features = false }
 pinewasm_csil = { workspace = true }
 proptest = { workspace = true }
 serde_json = { workspace = true }

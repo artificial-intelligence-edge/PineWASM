@@ -14,6 +14,22 @@ npm install @aiedge/pinewasm
 
 ### Build from source
 
+For applications that compile and run scripts without editing them, build
+and test a smaller package with these commands.
+
+```sh
+cargo xtask wasm --no-editor
+cargo xtask wasm-test --no-editor
+```
+
+This disables the default `editor` Cargo feature of `pinewasm_bindings`.
+It removes the language service and search engine, along with `outline`,
+`symbols`, `searchFiles`, `languageQuery` and `languageCapabilities`.
+Compilation, library imports, execution and ahead-of-time compilation remain
+available. The separate `--migrate` option works with either build. Both builds
+write to `target/wasm-pkg`. The editor-free manifest sets `private: true`
+to prevent accidental publication. Rebuild the default package to publish.
+
 To build a tarball from a trusted source checkout, run:
 
 ```sh
