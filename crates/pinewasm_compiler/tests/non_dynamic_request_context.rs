@@ -431,3 +431,59 @@ fn closed_request_provenance_never_substitutes_input_defaults() {
         assert_eq!(request_count(&program), usize::from(rejected), "{program}");
     }
 }
+
+fn logical_request(lhs: &str, op: &str, dynamic: bool) -> String {
+    format!(
+        r#"//@version=6
+indicator("Lazy request", dynamic_requests={dynamic})
+fetch() =>
+    value = request.security(syminfo.tickerid, "1D", close)
+    value
+shown = {lhs}
+b = shown {op} fetch() > 0
+plot(b ? 1 : 0)
+"#
+    )
+}
+
+#[test]
+fn short_circuit_requests_respect_static_mode() {
+    for op in ["and", "or"] {
+        for lhs in ["input.bool(true)", "timeframe.isintraday", "close > open"] {
+            let script = logical_request(lhs, op, false);
+            let result = compile(&script, CompileOptions::default());
+            let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
+            assert_eq!(errors.len(), 1, "{lhs} {op}: {:?}", result.diagnostics);
+            assert_eq!(errors[0].code.as_deref(), Some("E0242"), "{lhs} {op}");
+            let span = errors[0].primary_span().expect("request source span");
+            assert_eq!(
+                &script[span.start as usize..span.end as usize],
+                r#"request.security(syminfo.tickerid, "1D", close)"#
+            );
+        }
+    }
+}
+
+#[test]
+fn short_circuit_requests_keep_unconditional_and_dynamic_calls() {
+    for op in ["and", "or"] {
+        let after = source(
+            &format!(
+                r#"shown = input.bool(true) {op} close > open
+value = request.security(syminfo.tickerid, "1D", close)"#
+            ),
+            false,
+        );
+        for script in [
+            after,
+            logical_request("input.bool(true)", op, true),
+            logical_request("timeframe.isintraday", op, true),
+            logical_request("close > open", op, true),
+            logical_request("true", op, false),
+            logical_request("false", op, false),
+        ] {
+            let result = compile(&script, CompileOptions::default());
+            assert!(result.success, "{script}: {:?}", result.diagnostics);
+        }
+    }
+}

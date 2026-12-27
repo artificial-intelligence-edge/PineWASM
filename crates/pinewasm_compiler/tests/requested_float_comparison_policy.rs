@@ -173,15 +173,17 @@ fn tolerance_does_not_change_gaps_or_lookahead_publication_clocks() {
 }
 
 #[test]
-fn existing_float_only_requested_integer_precision_boundary_is_not_represented_as_exact() {
-    // Known limitation: HtfExpr stores numeric literals as f64, so requested
-    // integers above 2^53 are not exact. The test keeps that limitation
-    // explicit.
+fn requested_comparisons_preserve_integer_operands_above_float_precision() {
+    // The requested result is a bool. Its operands must remain exact
+    // integers until the comparison, even in the higher timeframe.
     let source = "//@version=6\nindicator(\"Requested integer precision boundary\")\nplot(9007199254740993>9007199254740992?1:0)\nplot(request.security(syminfo.tickerid,timeframe.period,9007199254740993>9007199254740992)?1:0)\nplot(request.security(syminfo.tickerid,\"15\",9007199254740993>9007199254740992)?1:0)\n";
     let plots = run(source);
     assert_eq!(plots[0], flags(true, 0));
-    assert_eq!(plots[1], flags(false, 0));
-    assert_eq!(plots[2], flags(false, 0));
+    assert_eq!(plots[1], flags(true, 0));
+    assert_eq!(plots[2], flags(true, 2));
+    for plot in run(&source.replace('>', "==")) {
+        assert_eq!(plot, flags(false, 0));
+    }
 }
 
 /// A scalar input in a requested comparison runs in a program of its own, with
