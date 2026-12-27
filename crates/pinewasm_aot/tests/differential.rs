@@ -3584,6 +3584,34 @@ fn extrema_windows_match_through_history_conditional_calls_and_na() {
 }
 
 #[test]
+fn sparse_fixed_pivots_and_offsets_match_in_both_module_paths() {
+    let source = r#"indicator("Sparse observations")
+x = bar_index % 7 == 0 ? na : float((bar_index * 37) % 13)
+active = bar_index % 3 != 1
+plot(ta.pivothigh(x, 3, 2))
+plot(ta.pivotlow(x, 2, 1))
+plot(active ? ta.pivothigh(x, 3, 1) : na)
+plot(active ? ta.pivotlow(x, 2, 0) : na)
+plot(ta.highestbars(x, 6))
+plot(ta.lowestbars(x, 4))
+plot(ta.highestbars(x, 39))
+plot(ta.lowestbars(x, 35))
+"#;
+    let data = synthetic_data(384);
+    differential(source, &data);
+    let program = compile_csil(source);
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            module_type: StandaloneWasmModuleType::Indicator,
+            signal_plot: None,
+        },
+    )
+    .expect("native sparse windows");
+    assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "sparse fixed windows");
+}
+
+#[test]
 fn extrema_cache_refills_match_in_linked_wasm() {
     differential(
         concat!(
@@ -3678,8 +3706,8 @@ fn signed_zero_ties_match_in_linked_wasm_at_every_window_length() {
 
 #[test]
 fn extrema_cache_preserves_aot_region_admission() {
-    // 48 * 100,000 values fit the existing 64-MiB TA region limit;
-    // doubling that storage for candidate indices rejected this program.
+    // All 48 rings fit the 64 MiB region. Only the 24 offset sites need
+    // a second lane for observation bar indices. The cache is inline.
     let mut source = String::from("indicator(\"region budget\")\nn = 100000\n");
     for i in 0..48 {
         let func = ["highest", "lowest", "highestbars", "lowestbars"][i % 4];
@@ -3688,7 +3716,7 @@ fn extrema_cache_preserves_aot_region_admission() {
     let program = compile_csil(&source);
     let aot = compile_program(&program).expect("previously admitted region must still compile");
     assert_eq!(aot.layout.ta_decls.len(), 48);
-    assert_eq!(aot.layout.ta_layout.cells, 4_800_000);
+    assert_eq!(aot.layout.ta_layout.cells, 7_200_000);
     let result = run_aot(
         &aot,
         &program,
@@ -4479,9 +4507,9 @@ fn dynamic_extrema_match_the_vm_through_warmup_missing_cells_and_skipped_calls()
         "plot(bar_index % 2 == 0 ? ta.lowest(bar_index, length) : na)\n",
     ));
     let aot = compile_program(&program).expect("dynamic extrema lower natively");
-    assert_eq!(
-        aot.layout.ring,
-        pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two()
+    assert!(
+        aot.layout.ring <= 4,
+        "missing cells do not require chart history"
     );
     let wasm = compile_standalone_wasm_program(
         &program,
@@ -4501,7 +4529,7 @@ fn dynamic_extrema_match_the_vm_through_warmup_missing_cells_and_skipped_calls()
         reference.plots[0].values[..5],
         [
             Value::Na,
-            Value::Na,
+            Value::Float(2.0),
             Value::Float(4.0),
             Value::Float(0.0),
             Value::Float(4.0)

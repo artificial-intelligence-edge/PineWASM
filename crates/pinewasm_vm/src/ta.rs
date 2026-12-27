@@ -839,13 +839,14 @@ mod tests {
             resolved_state_footprint(&identity, 0, TaFunc::Wma, &[]),
             (1, 0)
         );
+        // One value and one chart index for every present observation.
         assert_eq!(
             resolved_state_footprint(&identity, 0, TaFunc::PivotHigh, &[]),
-            (3, 0)
+            (6, 0)
         );
         assert_eq!(
             resolved_state_footprint(&identity, 0, TaFunc::PivotLow, &[i64::MIN, i64::MAX]),
-            (100_001, 0)
+            (200_002, 0)
         );
         assert_eq!(
             resolved_state_footprint(&identity, 0, TaFunc::ValueWhenColor, &[i64::MAX]),

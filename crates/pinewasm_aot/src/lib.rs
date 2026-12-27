@@ -401,12 +401,12 @@ pub struct Layout {
     /// frontier without making the script non-exportable.
     pub native_blocker: Option<String>,
     /// The deepest user series ring, in cells (power of two ≥ every literal
-    /// history offset + 1, every mean or dynamic extremum window, and
+    /// history offset + 1, every fixed mean window, and
     /// `max_bars_back + 1`), published as the header's `ring_mask + 1`.
     /// Each slot's own ring is
     /// planned separately and is often smaller (`emit::SlotLayout`). The
-    /// observation ring of a run-time `ta.sma` or `ta.wma` is not a slot
-    /// ring: it follows them in the slot area and does not raise this value.
+    /// observation rings of run-time averages and extrema follow the
+    /// slot rings in the slot area and do not raise this value.
     pub ring: u32,
     pub slot_count: u32,
     pub plot_count: u32,
@@ -856,9 +856,6 @@ fn plan_layout(program: &CsilProgram, analysis: &analysis::Analysis) -> Layout {
         match instr {
             CsilInstr::ReadUserSlot { offset, .. } => deepest = deepest.max(*offset),
             CsilInstr::WindowMean { length, .. } => deepest = deepest.max(length.saturating_sub(1)),
-            CsilInstr::WindowExtremumDynamic { .. } => {
-                deepest = deepest.max(pinewasm_csil::MAX_DYNAMIC_WINDOW_DEPTH);
-            }
             CsilInstr::CallTa { .. } => links_ta = true,
             CsilInstr::AlertCondition => alert_sites += 1,
             CsilInstr::F64Rem => {

@@ -3059,8 +3059,8 @@ fn user_slot_gc_depths(program: &CsilProgram, values: &HashMap<TaInputTarget, i6
                         .map_or(*length, |value| *value as u32)
                         .saturating_sub(1),
                 ),
-                // A run-time `ta.wma` or pivot keeps its window in its own
-                // per-site ring (`sma::States::weighted_mean` and `pivot`)
+                // A run-time weighted mean, extremum or pivot keeps its
+                // window in its own per-site ring (`sma::States`)
                 // and reads only the current cell of its slot, so the slot
                 // needs no history.
                 // `WindowMeanDynamic` keeps its observer although it also has
@@ -3068,9 +3068,9 @@ fn user_slot_gc_depths(program: &CsilProgram, values: &HashMap<TaInputTarget, i6
                 CsilInstr::WindowStatisticDynamic {
                     func: TaFunc::Wma, ..
                 }
+                | CsilInstr::WindowExtremumDynamic { .. }
                 | CsilInstr::WindowPivotDynamic { .. } => continue,
                 CsilInstr::WindowMeanDynamic { slot }
-                | CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic { slot, .. } => {
                     (*slot, MAX_DYNAMIC_WINDOW_DEPTH)
                 }
@@ -3114,8 +3114,8 @@ struct Vm {
     /// [`CsilProgram::history_depth`] is observable: dynamic offsets past
     /// `max_bars_back` abort, literal offsets and `WindowMean` lengths are
     /// compile-time constants the ring is sized to cover, and a
-    /// runtime-length window (`WindowMeanDynamic`, `WindowExtremumDynamic`,
-    /// `WindowStatisticDynamic`) is rejected above [`MAX_WINDOW_LENGTH`], so
+    /// runtime-length window with a history observer (`WindowMeanDynamic`,
+    /// or `WindowStatisticDynamic` for median, mode and range) is rejected above [`MAX_WINDOW_LENGTH`], so
     /// its observer sizes the ring for [`MAX_DYNAMIC_WINDOW_DEPTH`], which
     /// `run_cells` then cuts to the run. Storing
     /// full history instead costs 24 bytes per slot per bar, and it
@@ -3132,7 +3132,7 @@ struct Vm {
     /// by a slot's own mask names the same bar.
     slot_mask: usize,
     /// The bars the history buffers have room for, a power of two
-    /// ([`run_cells`]): no slot ring, SMA, WMA or pivot observation ring or
+    /// ([`run_cells`]): no slot ring, per-site observation ring or
     /// window scratch is longer. One shorter than its reads need therefore has
     /// a cell for every bar and has not wrapped.
     run_cells: usize,
@@ -3164,7 +3164,7 @@ struct Vm {
     /// Runtime-simple EMA lengths share the TA engine's smoothing primitive,
     /// keyed by their synthetic call-site slot.
     dynamic_ema: Vec<Option<DynamicEmaState>>,
-    /// Dense, bounded source observations for the slot-based SMA path.
+    /// Dense, bounded observations for means, extrema and pivots.
     sma: sma::States,
     stack: Vec<Value>,
     /// Reusable scratch for call-instruction arguments (`CALL_PURE`,
@@ -5412,7 +5412,7 @@ fn planned_slot_rings(
 }
 
 /// Heap payload of the buffers [`Vm::run_cells`] bounds: the slot rings, the
-/// SMA, WMA and pivot observation rings with their realtime rollback copy, and
+/// observation rings with their realtime rollback copy and pivot bar numbers, and
 /// the window scratch.
 fn run_sized_bytes(
     program: &CsilProgram,
@@ -14665,50 +14665,33 @@ impl Vm {
                 pc,
             )
         })?;
-        let len = length as usize;
-        let value = if self.bar + 1 < len
-            || history[vm_layout::ring_cell(self.bar, history.len())].is_na()
-        {
-            Value::Na
-        } else {
-            let mut best = None;
-            for offset in (0..len).rev() {
-                let cell = &history[vm_layout::ring_cell(self.bar - offset, history.len())];
-                let value = match cell {
-                    Value::Float(value) => *value,
-                    Value::Int(value) => *value as f64,
-                    Value::Na | Value::DisplacedTable(_) => continue,
-                    other => {
-                        return Err(self.fail(
-                            RuntimeErrorKind::TypeMismatch,
-                            format!(
-                                "window extremum requires numeric cells, found {}",
-                                other.type_name()
-                            ),
-                            pc,
-                        ));
-                    }
-                };
-                best = Some(match best {
-                    Some(previous) if highest => f64::max(previous, value),
-                    Some(previous) => f64::min(previous, value),
-                    None => value,
-                });
+        let source = match &history[vm_layout::ring_cell(self.bar, history.len())] {
+            Value::Float(value) => Some(*value),
+            Value::Int(value) => Some(*value as f64),
+            Value::Na | Value::DisplacedTable(_) => None,
+            other => {
+                return Err(self.fail(
+                    RuntimeErrorKind::TypeMismatch,
+                    format!(
+                        "window extremum requires numeric cells, found {}",
+                        other.type_name()
+                    ),
+                    pc,
+                ));
             }
-            // Window extrema never return `-0.0` (the engine's rule for
-            // constant lengths, `pinewasm_ta`'s `canon_zero`):
-            // `f64::max`/`f64::min` leave the sign of a zero result to the
-            // target, and a zero extremum is `+0.0` on every one.
-            best.map_or(Value::Na, |best| {
-                Value::from_f64(canonical_window_zero(best))
-            })
         };
+        // Keep present values across gaps, including gaps longer than the
+        // slot's history. Like the fixed form, always return +0 for a zero.
+        let value = self
+            .sma
+            .extremum(slot, self.bar, source, length, highest)
+            .map_or(Value::Na, |x| Value::from_f64(canonical_window_zero(x)));
         self.push(value, pc)
     }
 
     /// A run-time-length `ta.pivothigh` / `ta.pivotlow`: record the current
-    /// cell's observation in the call site's own ring (`sma::States::pivot`),
-    /// which advances once per execution, as the fixed pivot state does. It
+    /// present value and bar in the call site's ring (`sma::States::pivot`).
+    /// The window counts observations, and confirmation counts bars. It
     /// costs what the fixed state does, `max(1, left) + max(1, right) + 1`,
     /// also while the window fills.
     fn exec_window_pivot_dynamic(

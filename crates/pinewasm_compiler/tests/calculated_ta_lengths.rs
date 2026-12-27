@@ -1521,11 +1521,11 @@ fn a_skipped_call_whose_length_can_divide_by_zero_still_runs() {
     }
 }
 
-/// On bars that skip the call, a run-time window counts bars and a fixed one
-/// counts executions. A guarded length keeps counting bars there, and where a
-/// `while` condition runs the call more than once on a bar.
+/// Extrema retain present observations across skipped calls in either form.
+/// Other statistics still read chart slots at run time. A repeated `while`
+/// check can replace the current observation in a run-time window.
 #[test]
-fn a_guarded_window_keeps_counting_bars() {
+fn guarded_windows_preserve_their_history_rules() {
     const BRANCH: &str = "float x = na\nif close > close[1]\n    x := CALL\n";
     for (function, place) in [
         ("highest", BRANCH),
@@ -1557,11 +1557,19 @@ fn a_guarded_window_keeps_counting_bars() {
             "{}",
             source("math.max(n, 2)")
         );
-        assert_ne!(
-            plots(&guarded),
-            plots(&run(&source("10"), &[])),
-            "{function}: the two forms differ here\n{place}"
-        );
+        let fixed = plots(&run(&source("10"), &[]));
+        if matches!(function, "highest" | "lowest") && !place.contains("while") {
+            assert_eq!(plots(&guarded), fixed, "{function}: {place}");
+            let selected = run(&source("math.max(n, 2)"), &[(0, 20)]);
+            assert_eq!(plots(&selected), plots(&run(&source("20"), &[])));
+            assert_ne!(plots(&selected), fixed, "{function}: {place}");
+        } else {
+            assert_ne!(
+                plots(&guarded),
+                fixed,
+                "{function}: the two forms differ here\n{place}"
+            );
+        }
     }
 }
 

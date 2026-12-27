@@ -2226,10 +2226,9 @@ fn lane_read(instruction: &CsilInstr) -> Option<u32> {
         CsilInstr::ReadUserSlot { slot, offset } if *offset != 0 => Some(*slot),
         CsilInstr::ReadUserSlotDynamic { slot }
         | CsilInstr::WindowMean { slot, .. }
-        | CsilInstr::WindowExtremumDynamic { slot, .. }
         | CsilInstr::WindowPivotDynamic { slot, .. }
         | CsilInstr::EmaSimpleDynamic { slot } => Some(*slot),
-        // A run-time average reads its own observation ring, not the lane.
+        // A run-time average or extremum reads its own observation ring, not the lane.
         CsilInstr::WindowStatisticDynamic { slot, func } if *func != pinewasm_hir::TaFunc::Wma => {
             Some(*slot)
         }
@@ -2298,15 +2297,15 @@ fn slot_rings(program: &CsilProgram, slot_count: usize) -> Result<Vec<u32>, AotE
                 CsilInstr::WindowMean { slot, length } => {
                     (*slot as usize, length.saturating_sub(1))
                 }
-                // A run-time average reads its own observation ring
+                // A run-time average or extremum reads its own observation ring
                 // ([`SmaLayout`]) and only the current cell of its slot.
                 CsilInstr::WindowMeanDynamic { .. }
+                | CsilInstr::WindowExtremumDynamic { .. }
                 | CsilInstr::WindowStatisticDynamic {
                     func: pinewasm_hir::TaFunc::Wma,
                     ..
                 } => continue,
-                CsilInstr::WindowExtremumDynamic { slot, .. }
-                | CsilInstr::WindowStatisticDynamic { slot, .. }
+                CsilInstr::WindowStatisticDynamic { slot, .. }
                 | CsilInstr::WindowPivotDynamic { slot, .. } => {
                     (*slot as usize, pinewasm_csil::MAX_WINDOW_LENGTH - 1)
                 }
@@ -2369,14 +2368,15 @@ impl SlotLayout {
                 ));
             }
         }
-        // Each averaged slot's observation ring. A fixed mean needs its slot
-        // ring's cells; a run-time average may be asked for the longest legal
+        // Each dense observation ring. A fixed mean needs its slot
+        // ring's cells. A dynamic average or extremum may need the longest legal
         // window, whatever its slot's own ring is.
         let mut observations = vec![0u32; rings.len()];
         for instruction in program.functions.iter().flat_map(|function| &function.code) {
             let (slot, cells) = match instruction {
                 CsilInstr::WindowMean { slot, .. } => (*slot as usize, rings[*slot as usize]),
                 CsilInstr::WindowMeanDynamic { slot }
+                | CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic {
                     slot,
                     func: pinewasm_hir::TaFunc::Wma,
@@ -2393,6 +2393,7 @@ impl SlotLayout {
             let slot = match instruction {
                 CsilInstr::WindowMean { slot, .. }
                 | CsilInstr::WindowMeanDynamic { slot }
+                | CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic {
                     slot,
                     func: pinewasm_hir::TaFunc::Wma,
@@ -2457,8 +2458,7 @@ impl SlotLayout {
                         history_observed[*slot as usize] = true;
                     }
                     CsilInstr::ReadUserSlotDynamic { slot }
-                    | CsilInstr::WindowMean { slot, .. }
-                    | CsilInstr::WindowExtremumDynamic { slot, .. } => {
+                    | CsilInstr::WindowMean { slot, .. } => {
                         history_observed[*slot as usize] = true;
                     }
                     CsilInstr::JumpIfSlotWritten { slot, .. } => {
@@ -2525,7 +2525,7 @@ impl SlotLayout {
     }
 
     pub(crate) fn sma(&self, slot: u32) -> SmaLayout {
-        self.sma[slot as usize].expect("window average has a planned observation ring")
+        self.sma[slot as usize].expect("window has a planned observation ring")
     }
 
     pub(crate) fn ema(&self, slot: u32) -> EmaLayout {
@@ -4491,15 +4491,15 @@ mod slot_write_tests {
                 CsilInstr::WindowMean { slot, length } => {
                     (*slot as usize, length.saturating_sub(1))
                 }
-                // A run-time average reads its own observation ring
+                // A run-time average or extremum reads its own observation ring
                 // ([`SmaLayout`]) and only the current cell of its slot.
                 CsilInstr::WindowMeanDynamic { .. }
+                | CsilInstr::WindowExtremumDynamic { .. }
                 | CsilInstr::WindowStatisticDynamic {
                     func: pinewasm_hir::TaFunc::Wma,
                     ..
                 } => continue,
-                CsilInstr::WindowExtremumDynamic { slot, .. }
-                | CsilInstr::WindowStatisticDynamic { slot, .. }
+                CsilInstr::WindowStatisticDynamic { slot, .. }
                 | CsilInstr::WindowPivotDynamic { slot, .. } => {
                     (*slot as usize, pinewasm_csil::MAX_WINDOW_LENGTH - 1)
                 }
@@ -4561,7 +4561,7 @@ mod slot_write_tests {
             .code
             .push(CsilInstr::WindowMeanDynamic { slot: 0 });
         assert_slot_rings_match(&program, slot_count);
-        // A run-time average reads its own observation ring, so it adds no
+        // A run-time average or extremum reads its own observation ring, so it adds no
         // bar history to its slot.
         assert_eq!(slot_rings(&program, slot_count).unwrap()[0], 8);
         program.functions[0]
@@ -4571,10 +4571,7 @@ mod slot_write_tests {
                 highest: true,
             });
         assert_slot_rings_match(&program, slot_count);
-        assert_eq!(
-            slot_rings(&program, slot_count).unwrap()[0],
-            pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two()
-        );
+        assert_eq!(slot_rings(&program, slot_count).unwrap()[0], 8);
     }
 
     /// A program over one numeric slot and exactly `windows`, planned as a
@@ -4594,10 +4591,34 @@ mod slot_write_tests {
     }
 
     #[test]
-    fn runtime_averages_keep_one_slot_cell_and_a_full_observation_ring() {
+    fn runtime_extrema_root_only_the_current_source_cell() {
+        let program = pinewasm_compiler::compile(
+            "indicator('Extrema')\nplot(ta.highest(close, bar_index % 4 + 1))\n",
+            pinewasm_compiler::CompileOptions::default(),
+        )
+        .program
+        .unwrap();
+        let slot = program
+            .main()
+            .code
+            .iter()
+            .find_map(|instruction| match instruction {
+                CsilInstr::WindowExtremumDynamic { slot, .. } => Some(*slot as usize),
+                _ => None,
+            })
+            .expect("run-time extremum");
+        assert_eq!(crate::analysis::slot_gc_depths(&program)[slot], (0, false));
+    }
+
+    #[test]
+    fn runtime_averages_and_extrema_keep_one_slot_cell_and_a_full_observation_ring() {
         let ring = pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two();
         for window in [
             CsilInstr::WindowMeanDynamic { slot: 0 },
+            CsilInstr::WindowExtremumDynamic {
+                slot: 0,
+                highest: true,
+            },
             CsilInstr::WindowStatisticDynamic {
                 slot: 0,
                 func: pinewasm_hir::TaFunc::Wma,

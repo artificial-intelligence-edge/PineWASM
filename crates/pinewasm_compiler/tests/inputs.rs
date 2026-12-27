@@ -1828,8 +1828,11 @@ fn ta_input_lengths_apply_memory_limits_to_the_selected_windows() {
 }
 
 #[test]
-fn extrema_cache_preserves_memory_admission_for_selected_window_lengths() {
+fn extrema_admission_charges_bar_positions_only_for_offsets() {
     for func in ["highest", "lowest", "highestbars", "lowestbars"] {
+        // One f64 per present value. Offsets need another cell for the
+        // observation's bar position because missing bars leave gaps.
+        let cells = if func.ends_with("bars") { 2 } else { 1 };
         for default in [2, 100_000] {
             let source = format!(
                 "indicator(\"memory\")\nn = input.int({default})\nplot(ta.{func}(close, n))\n"
@@ -1838,24 +1841,25 @@ fn extrema_cache_preserves_memory_admission_for_selected_window_lengths() {
             for selected in [2, 100_000] {
                 let options = RunOptions {
                     inputs: HashMap::from([(0, InputValue::Int(selected))]),
-                    max_vm_bytes_per_run: 1024 * 1024,
+                    max_vm_bytes_per_run: cells * 1024 * 1024,
                     ..RunOptions::default()
                 };
-                // The cache fits in the existing state stride. The one-MiB
-                // budget still admits 100,000 window values.
                 let result = pinewasm_vm::run(&program, &data(), &options);
                 assert!(
                     result.errors.is_empty(),
                     "{func}/{default}/{selected}: {:?}",
                     result.errors
                 );
-                assert_eq!(result.bars_executed, data().close.len() as u32);
+                assert_eq!(
+                    result.bars_executed,
+                    u32::try_from(data().close.len()).unwrap()
+                );
                 if selected == 100_000 {
                     let limited = pinewasm_vm::run(
                         &program,
                         &data(),
                         &RunOptions {
-                            max_vm_bytes_per_run: 512 * 1024,
+                            max_vm_bytes_per_run: cells * 512 * 1024,
                             ..options
                         },
                     );

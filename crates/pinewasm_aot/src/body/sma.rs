@@ -1,11 +1,11 @@
-//! Slot-based window averages use a dense observation clock, separate from
+//! Slot-based window averages and extrema use a dense observation clock, separate from
 //! bar history: the fixed and run-time-length `ta.sma`, and the
-//! run-time-length `ta.wma`.
+//! run-time-length `ta.wma`, `ta.highest` and `ta.lowest`.
 use super::{mem_f64, mem_u32_at, BodyEmitter, VTy};
 use crate::emit::{self, SMA_META_BYTES};
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
 
-fn float_at(offset: u32) -> MemArg {
+pub(super) fn float_at(offset: u32) -> MemArg {
     MemArg {
         offset: u64::from(offset),
         ..mem_f64()
@@ -14,7 +14,7 @@ fn float_at(offset: u32) -> MemArg {
 
 impl BodyEmitter<'_, '_> {
     /// Address the dense observation cell, with the state's base in t32a.
-    fn sma_cell_addr(&mut self, observation: u32, mask: u32) {
+    pub(super) fn sma_cell_addr(&mut self, observation: u32, mask: u32) {
         self.f
             .instruction(&I::LocalGet(self.ctx.locals.t32a))
             .instruction(&I::LocalGet(observation))
@@ -55,7 +55,7 @@ impl BodyEmitter<'_, '_> {
     /// Pop a run-time length into ti0. The dispatch unit was charged by the
     /// caller. Validate the length, then charge its remaining cost before
     /// touching the observations, in the same order as the interpreter.
-    fn emit_window_length(&mut self, pc: u32) {
+    pub(super) fn emit_window_length(&mut self, pc: u32) {
         let l = self.ctx.locals;
         self.want(1);
         if self.consumed() == VTy::F64 {
@@ -84,7 +84,7 @@ impl BodyEmitter<'_, '_> {
 
     /// Leave the state's base in t32a and the number of observations before
     /// this evaluation in t32b, undoing an earlier evaluation on this bar.
-    fn begin_observation(&mut self, slot: u32) {
+    pub(super) fn begin_observation(&mut self, slot: u32) {
         let l = self.ctx.locals;
         let state = self.ctx.slots.sma(slot);
         self.f
@@ -134,10 +134,11 @@ impl BodyEmitter<'_, '_> {
     /// t32b. With `skip_missing`, a missing value appends nothing. Save the
     /// overwritten cell so a second evaluation on this bar can restore the
     /// prior history.
-    fn record_observation(&mut self, slot: u32, skip_missing: bool) {
+    pub(super) fn record_observation(&mut self, slot: u32, skip_missing: bool) {
         let l = self.ctx.locals;
         let state = self.ctx.slots.sma(slot);
         self.f.instruction(&l.cur_get(slot));
+        self.extremum_cell_as_float(self.ctx.analysis.slot_ty[slot as usize]);
         if skip_missing {
             self.f
                 .instruction(&I::LocalTee(l.tf0))

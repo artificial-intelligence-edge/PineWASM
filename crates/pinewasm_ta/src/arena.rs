@@ -141,6 +141,15 @@ impl Ring {
         }
     }
 
+    /// Parallel storage for an indexed window. Only the value ring advances
+    /// its cursor. Its copy addresses the same slot in the following lane.
+    pub(crate) fn bar_indices(self) -> Self {
+        Self {
+            base: self.base.saturating_add(self.cap),
+            ..self
+        }
+    }
+
     pub(crate) fn cap(self) -> u32 {
         self.cap
     }
@@ -151,6 +160,27 @@ impl Ring {
 
     pub(crate) fn full(self) -> bool {
         self.len == self.cap
+    }
+
+    /// The previous values of a full ring in chronological order,
+    /// excluding its newest cell. The second slice is empty when all
+    /// history precedes the newest value in physical storage.
+    pub(crate) fn history_slices<T>(self, cells: &[T]) -> Option<(&[T], &[T])> {
+        if !self.full() || self.cap == 0 {
+            return None;
+        }
+        let base = self.base as usize;
+        let oldest = base + self.head as usize;
+        let end = base + self.cap as usize;
+        let (first_end, second_end) = if self.head == 0 {
+            (end - 1, base)
+        } else {
+            (end, oldest - 1)
+        };
+        match (cells.get(oldest..first_end), cells.get(base..second_end)) {
+            (Some(first), Some(second)) => Some((first, second)),
+            _ => None,
+        }
     }
 
     /// Wrap `head + i` into the ring without a division.
@@ -365,6 +395,7 @@ macro_rules! extremum_push_fn {
 }
 
 /// `ExtremumWindow::best`'s body over an operation dictionary.
+#[cfg(any(test, feature = "aeneas"))]
 macro_rules! extremum_best_fn {
     ($op:ident, $name:ident, $window_ready:ident, $value:ident $(, $g:ident: $bound:path)?; $f:ty) => {
         pub(crate) fn $name $(<$g: $bound>)? (&self, cells: &[$f]) -> $f {
@@ -378,6 +409,7 @@ macro_rules! extremum_best_fn {
 
 /// Scalar extrema require a full bar window and a present current source,
 /// but skip earlier missing cells. Offset extrema retain the strict window.
+#[cfg(any(test, feature = "aeneas"))]
 macro_rules! extremum_best_present_fn {
     ($op:ident, $name:ident, $value:ident $(, $g:ident: $bound:path)?; $f:ty) => {
         pub(crate) fn $name $(<$g: $bound>)? (&self, cells: &[$f]) -> $f {
@@ -398,6 +430,7 @@ macro_rules! extremum_best_present_fn {
 }
 
 /// `ExtremumWindow::offset`'s body over an operation dictionary.
+#[cfg(any(test, feature = "aeneas"))]
 macro_rules! extremum_offset_fn {
     ($op:ident, $name:ident $(, $g:ident: $bound:path)?; $f:ty) => {
         pub(crate) fn $name $(<$g: $bound>)? (&self) -> $f {
@@ -406,11 +439,12 @@ macro_rules! extremum_offset_fn {
     };
 }
 
-/// The engine's `State::WindowExtremum` arm (`ta.highest`, `ta.lowest`,
+/// Raw ring operation for the arena extraction and its tests (`ta.highest`, `ta.lowest`,
 /// `ta.highestbars`, `ta.lowestbars`) over an operation dictionary. `$bars`
 /// selects the offset output; `$fallback` is what the arm returns on a
 /// zero extremum (the engine passes `+0.0`; evaluated only in that branch). `$best` checks offsets' strict window, while
 /// `$best_present` implements scalar extrema's missing-value rule.
+#[cfg(any(test, feature = "aeneas"))]
 macro_rules! window_extremum_arm {
     ($op:ident, $window:expr, $cells:expr, $x:expr, $highest:expr, $bars:expr, $fallback:expr,
         $push:ident, $best:ident, $best_present:ident, $offset:ident) => {{
@@ -435,7 +469,6 @@ macro_rules! window_extremum_arm {
         }
     }};
 }
-pub(crate) use window_extremum_arm;
 
 /// A window plus a bounded monotonic cache of candidate cell indices. The
 /// cache fits inside the existing reserved state stride; the window still
@@ -539,11 +572,20 @@ impl ExtremumWindow {
     extremum_value_fn!(f64_op, value; f64);
     extremum_append_fn!(f64_op, append, value; f64);
     extremum_push_fn!(f64_op, push, push, append, value; f64);
+    #[cfg(test)]
     extremum_best_fn!(f64_op, best, window_ready, value; f64);
+    #[cfg(test)]
     extremum_best_present_fn!(f64_op, best_present, value; f64);
+    #[cfg(test)]
     extremum_offset_fn!(f64_op, offset; f64);
 
-    /// Bars from the front candidate to the newest cell, walking forward
+    /// Position of the most recent extreme, counting from the oldest
+    /// retained observation, also when the queue is still filling.
+    pub(crate) fn best_index(&self) -> Option<u32> {
+        (self.len != 0).then(|| self.ring.len - 1 - self.offset_distance())
+    }
+
+    /// Observations from the front candidate to the newest cell, walking forward
     /// around the ring: the integer half of [`ExtremumWindow::offset`].
     /// Requires `ring.len > 0` and `len > 0`.
     #[inline]

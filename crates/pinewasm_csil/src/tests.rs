@@ -1418,10 +1418,18 @@ fn dynamic_window_mean_validates_length_type_and_retains_maximum_history() {
 }
 
 #[test]
-fn dynamic_extremum_validates_length_and_retains_history() {
+fn dynamic_extremum_validates_length_and_keeps_its_own_window() {
     let program = compile_to_csil("indicator(\"TA\")\nplot(ta.highest(close, bar_index + 1))\n");
     validate(&program).expect("dynamic highest should validate");
-    assert!(program.history_depth() >= MAX_WINDOW_LENGTH - 1);
+    assert_eq!(program.history_depth(), crate::MIN_HISTORY_DEPTH);
+    #[cfg(feature = "aeneas")]
+    assert_eq!(
+        crate::aeneas_roots::history_depth_with_ta_inputs(
+            &program,
+            &std::collections::HashMap::new()
+        ),
+        crate::MIN_HISTORY_DEPTH
+    );
     let pc = program
         .main()
         .code

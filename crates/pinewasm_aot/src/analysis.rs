@@ -3883,15 +3883,15 @@ pub(crate) fn slot_gc_depths(program: &CsilProgram) -> Vec<(u32, bool)> {
                 CsilInstr::ReadUserSlot { slot, offset } => (*slot, *offset),
                 CsilInstr::ReadUserSlotDynamic { slot } => (*slot, program.metadata.max_bars_back),
                 CsilInstr::WindowMean { slot, length } => (*slot, length.saturating_sub(1)),
-                // A run-time `ta.wma` or pivot reads its own observation ring
+                // A run-time WMA, pivot or extremum reads its own ring
                 // and only the current cell of its slot.
                 CsilInstr::WindowStatisticDynamic {
                     func: pinewasm_hir::TaFunc::Wma,
                     ..
                 }
+                | CsilInstr::WindowExtremumDynamic { .. }
                 | CsilInstr::WindowPivotDynamic { .. } => continue,
                 CsilInstr::WindowMeanDynamic { slot }
-                | CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic { slot, .. } => {
                     (*slot, pinewasm_csil::MAX_DYNAMIC_WINDOW_DEPTH)
                 }
