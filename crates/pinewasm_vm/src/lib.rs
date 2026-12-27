@@ -1309,6 +1309,12 @@ impl MarketData {
     /// This feed cut to its first `bars` bars, with what a request reads from
     /// it.
     fn first_bars(&self, bars: usize) -> MarketData {
+        self.request_prefix(bars, None)
+    }
+
+    /// A replayed request needs at most its own publication clock. Avoid
+    /// copying complete, unrelated host feeds on every synthetic tick.
+    fn request_prefix(&self, bars: usize, replay: Option<SecurityTimeframe>) -> MarketData {
         fn cut<T: Clone>(lane: &[T], bars: usize) -> Vec<T> {
             lane[..bars.min(lane.len())].to_vec()
         }
@@ -1324,9 +1330,19 @@ impl MarketData {
             request_time_close: self
                 .request_time_close
                 .iter()
+                .filter(|(tf, _)| match replay {
+                    Some((seconds, calendar, relative)) => {
+                        !relative && resample::host_timeframe_key(tf) == Some((seconds, calendar))
+                    }
+                    None => true,
+                })
                 .map(|(timeframe, closes)| (timeframe.clone(), cut(closes, bars)))
                 .collect(),
-            request_bars: self.request_bars.clone(),
+            request_bars: if replay.is_some() {
+                HashMap::default()
+            } else {
+                self.request_bars.clone()
+            },
             mintick: self.mintick,
             timeframe: self.timeframe.clone(),
             syminfo: self.syminfo.clone(),
@@ -6951,11 +6967,18 @@ impl Vm {
         self.request_runs.forget_first_reads(self.bar);
     }
 
-    /// Run `build` on the feed as it was supplied. A strategy replays the ticks
-    /// of each history bar and writes the prices reached so far into the feed,
-    /// and a memo built at one of them is read for the rest of the run. Like a
-    /// memo that an earlier bar built, it shows the bar's final prices from the
-    /// bar's first tick.
+    /// Strategies that recalculate on every historical tick have only the
+    /// chart prefix and the developing prices of the bar at its end.
+    fn replaying_request_tick(&self) -> bool {
+        self.replayed_history_bar.is_some()
+            && self
+                .broker
+                .as_ref()
+                .is_some_and(Broker::calc_on_every_history_tick)
+    }
+
+    /// Close-only and order-fill-only recalculation read the supplied bar.
+    /// Historical tick replay bypasses this swap in `with_run_feed`.
     fn with_complete_feed<R>(&mut self, build: impl FnOnce(&MarketData) -> R) -> R {
         let Some(mut complete) = self.replayed_history_bar else {
             return build(&self.data);
@@ -6969,7 +6992,19 @@ impl Vm {
     /// [`Self::with_complete_feed`], for a request: only the bars that this run
     /// executes. `max_bars` can leave supplied bars out, and a requested bar
     /// must not show what they hold.
-    fn with_run_feed<R>(&mut self, build: impl FnOnce(&MarketData) -> R) -> R {
+    fn with_run_feed<R>(
+        &mut self,
+        timeframe: SecurityTimeframe,
+        build: impl FnOnce(&MarketData) -> R,
+    ) -> R {
+        if self.replaying_request_tick() {
+            let bars = self.bar + 1;
+            return if self.data.bars() > bars {
+                build(&self.data.request_prefix(bars, Some(timeframe)))
+            } else {
+                build(&self.data)
+            };
+        }
         let bars = self.bars;
         self.with_complete_feed(|data| {
             if data.bars() > bars {
@@ -7752,9 +7787,30 @@ impl Vm {
         host_feeds: bool,
         pc: usize,
     ) -> Result<(), RuntimeError> {
+        // Non-relative requests prefer the matching host feed. Its final
+        // prices have no ticks to replay. A publication clock alone is safe.
+        if host_feeds
+            && self.replaying_request_tick()
+            && self
+                .data
+                .request_bars
+                .keys()
+                .any(|tf| resample::host_timeframe_key(tf) == Some((seconds, calendar)))
+        {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                "`calc_on_every_history_tick` cannot replay a complete `requestBars` feed. Supply chart prices and a `requestTimeClose` lane instead.".into(),
+                pc,
+            ));
+        }
         // A request groups only the bars of this run.
         let refusal = if host_feeds && self.data.bars() > self.bars {
-            let run = self.data.first_bars(self.bars);
+            let run = if self.replaying_request_tick() {
+                self.data
+                    .request_prefix(self.bar + 1, Some((seconds, calendar, false)))
+            } else {
+                self.data.first_bars(self.bars)
+            };
             run.bucket_refusal(seconds, calendar, host_feeds)
         } else {
             self.data.bucket_refusal(seconds, calendar, host_feeds)
@@ -7832,7 +7888,7 @@ impl Vm {
                 RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
                 pc,
             )?;
-            let series = self.with_run_feed(|data| {
+            let series = self.with_run_feed((htf_seconds, calendar, chart_relative), |data| {
                 Self::compute_security_series(
                     data,
                     source,
@@ -7935,7 +7991,7 @@ impl Vm {
                 })?;
             self.reserve_request_memo(per_bar_bytes, history_headers, pc)?;
             let realtime_bar = self.realtime_active.then_some(self.bar);
-            let series = self.with_run_feed(|data| {
+            let series = self.with_run_feed((htf_seconds, calendar, chart_relative), |data| {
                 Self::compute_security_expr_series(
                     data,
                     &resolved,
@@ -14915,6 +14971,11 @@ impl Vm {
     }
 
     fn run_bar(&mut self) -> Result<(), RuntimeError> {
+        // A fill and a regular tick may run at the same price with different
+        // OHLCV snapshots. Each execution needs its own request values.
+        if self.replaying_request_tick() {
+            self.drop_request_memos();
+        }
         if let Some(broker) = self.broker.as_mut() {
             broker.begin_script_execution();
         }
@@ -16313,20 +16374,8 @@ impl Vm {
             self.bar_is_new = tick_index == 0;
             self.bar_is_confirmed = tick_index == 3;
 
-            let fills = self.broker.as_mut().map_or(0, |broker| {
-                // Historical bars model a continuous intrabar path between
-                // adjacent OHLC vertices.  Use the previous vertex as the
-                // segment open so crossed stop/limit orders fill at their
-                // trigger price; passing `price` for every field incorrectly
-                // treated each vertex as a gap and filled at the extreme.
-                broker.process_fills(
-                    bar,
-                    previous_price,
-                    previous_price.max(price),
-                    previous_price.min(price),
-                    price,
-                    false,
-                )
+            let (fills, crossed) = self.broker.as_mut().map_or((0, false), |broker| {
+                broker.process_tick_segment(bar, previous_price, price)
             });
             if let Some(broker) = self.broker.as_mut() {
                 // Each historical call represents one available OHLC vertex.
@@ -16363,6 +16412,11 @@ impl Vm {
                 // An immediate order placed there still fills at the tick.
                 self.fill_recalculation_price = Some(price);
                 let recalculated = self.run_bar().and_then(|()| {
+                    if crossed {
+                        if let Some(broker) = self.broker.as_mut() {
+                            broker.fill_markets_after_crossing(bar, price);
+                        }
+                    }
                     self.recalculate_after_immediate_fills(
                         bar,
                         bar_snapshot.as_ref(),
