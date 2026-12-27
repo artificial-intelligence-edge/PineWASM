@@ -359,12 +359,26 @@ The stable CSIL v2 JSON representation keeps the `il_version` key so existing
 serialized programs remain readable. Rust APIs and PineWASM-facing terminology
 use `csil_version`; deserialization also accepts that spelling.
 
-The validator rejects any program whose magic is not `CSIL` or whose
-`csil_version` is not the supported `CSIL_VERSION` (currently 2). Format changes
-bump `csil_version`; changes to opcode semantics or the slot model bump
-`runtime_abi_version`; and `language_version` records which source-language
-semantics the program encodes. A compact binary encoding can be added behind
-the same header without changing semantics.
+Validation requires the exact magic, format version and language version in
+the table. The runtime also checks the declared ABI against the versions it
+implements and the features used by the program. Format changes bump
+`csil_version`. Changes to opcode semantics or the slot model require a new
+`runtime_abi_version`. A language version identifies the source language,
+so two compiler releases can implement different fixes for the same
+`language_version`.
+
+Treat a compiler upgrade as a cache boundary. Include the compiler version
+and all compilation inputs in the cache key. Validate cached programs before
+execution and rebuild from source on a version mismatch. Editing a header
+cannot migrate an old program. If source is unavailable, pin the producing
+toolchain and its compatible runtime until the artifact can be replaced.
+Retire the artifact when that runtime is no longer supported.
+
+The JSON reader accepts extra metadata fields on the program and its
+header. These fields disappear on a round trip. An unknown opcode fails
+to decode. A field that changes execution must be guarded by a version
+change that older readers reject. Never rely on an extra metadata field
+to signal required behavior.
 
 The `ORDER` operand layouts are fixed per primitive kind and cover the strategy
 order arguments PineWASM supports (see the `ORDER` table below). Validators
