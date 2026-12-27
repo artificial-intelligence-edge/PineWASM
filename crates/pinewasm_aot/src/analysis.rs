@@ -129,7 +129,7 @@ fn is_plain_push(instr: Option<&CsilInstr>) -> bool {
 }
 
 /// Whether `pc` starts a basic block (`blocks` is in pc order).
-fn is_block_start(blocks: &[Block], pc: usize) -> bool {
+pub(crate) fn is_block_start(blocks: &[Block], pc: usize) -> bool {
     blocks
         .binary_search_by(|block| block.start.cmp(&pc))
         .is_ok()
@@ -1715,7 +1715,7 @@ fn analyze_mode(
     // A packed RGBT cell holds every color of a program that passes both
     // checks. A linked host keeps the colors of one that does not.
     let packed_colors = color_precision::require_representable_transparency(program)
-        .and_then(|()| color_precision::require_representable_identity(program));
+        .and_then(|()| color_precision::require_representable_identity(program, linked_chart));
     let host_colors = match packed_colors {
         Ok(()) => false,
         Err(_) if linked_chart => true,
@@ -5003,9 +5003,9 @@ impl<'p> TypeInference<'p> {
                     .ok_or_else(|| unsupported(instr))?;
                 // String inputs resolve on the host here; the standalone
                 // projection later clears the site for an options-list or
-                // held string input (`projected_input`). The shared type plan
-                // retains color handling defensively, but the native identity
-                // preflight sends color-input execution to the hosted tier.
+                // held string input (`projected_input`). The imported host
+                // packs the channels of a color input only after the same
+                // identity check as the preflight.
                 // A linked host has written both kinds' cells into the input
                 // table, so the module reads them like any other input.
                 if matches!(decl.kind, InputKind::String | InputKind::Color) && !self.linked_host {
@@ -5209,9 +5209,23 @@ impl<'p> TypeInference<'p> {
                     // host (`Vm::call_pure` — str.*, math.random, timestamps,
                     // calendar functions, everything else).
                     self.host_site[pc] = true;
-                    let observed = match self.observe_args(*argc as usize, stack, pc)? {
-                        Some(tys) => tys,
-                        None => return Ok(None),
+                    // A unary string consumer fixes the argument's type,
+                    // even when its producer (a drawing field) does not.
+                    let observed = match func {
+                        PureFunc::StrLength
+                        | PureFunc::StrTonumber
+                        | PureFunc::StrUpper
+                        | PureFunc::StrLower
+                        | PureFunc::StrTrim
+                        | PureFunc::SyminfoPrefix
+                        | PureFunc::SyminfoTicker => {
+                            demand_pop!(VTy::Str);
+                            vec![VTy::Str]
+                        }
+                        _ => match self.observe_args(*argc as usize, stack, pc)? {
+                            Some(tys) => tys,
+                            None => return Ok(None),
+                        },
                     };
                     // `pure_result_ty` wants popped types top-of-stack first.
                     let popped: Vec<AbstractTy> =
@@ -5884,6 +5898,12 @@ impl<'p> TypeInference<'p> {
                 self.host_site[pc] = true;
                 demand_pop!(VTy::Str);
                 ops.push(VTy::Str);
+            }
+            // The host restores the tree's result type after merging the
+            // requested bars. A gap needs the missing Bool3 cell as well.
+            I::ReadSecurityExpr { expr, .. } if expr.result_is_bool() => {
+                self.host_site[pc] = true;
+                self.push_result(Some(VTy::Bool3), pc, stack, &mut results);
             }
             I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequest { .. } => {
                 self.host_site[pc] = true;

@@ -19466,6 +19466,40 @@ fn strategy_close_with_explicit_zero_quantity_creates_no_order() {
 }
 
 #[test]
+fn full_exit_of_a_fractional_lot_allows_the_next_entry() {
+    // Multiplying this quantity by 100 and dividing by 100 loses a bit.
+    // A remaining step would block the next entry and add a tiny trade
+    // when the script closes everything.
+    let program = compile(
+        r#"//@version=6
+strategy("Fractional exits", initial_capital=10000)
+if bar_index == 0
+    strategy.entry("First", strategy.long, qty=82.13812111)
+if bar_index == 1
+    strategy.exit("Stop", "First", stop=9)
+if bar_index == 2 and strategy.position_size == 0
+    strategy.entry("Next", strategy.long, qty=1)
+if bar_index == 3
+    strategy.close_all()
+plot(strategy.position_size)
+"#,
+    );
+    let mut data = data_from_close(&[10.0, 10.0, 8.0, 8.0, 8.0]);
+    data.syminfo.mincontract = 0.00000001;
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        floats(&outcome.plots[0].values),
+        [0.0, 82.13812111, 0.0, 1.0, 0.0].map(Some)
+    );
+    let strategy = outcome.strategy.expect("strategy outcome");
+    assert_eq!(strategy.trades.len(), 2);
+    assert_eq!(strategy.trades[0].qty, 82.13812111);
+    assert_eq!(strategy.trades[1].entry_id, "Next");
+    assert_eq!(strategy.trades[1].qty, 1.0);
+}
+
+#[test]
 fn mincontract_floor_is_ulp_safe_at_decimal_boundaries() {
     let program = compile(
         "//@version=6\nstrategy(\"S\", initial_capital=10000)\nif bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=0.3)\nplot(strategy.position_size)\n",

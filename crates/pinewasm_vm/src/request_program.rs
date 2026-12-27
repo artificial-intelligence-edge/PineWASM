@@ -135,52 +135,122 @@ impl LiveBars {
 /// The engines of request programs that are kept between live ticks.
 #[derive(Default)]
 pub(crate) struct KeptRuns {
-    runs: HashMap<RequestProgramRead, Box<RequestProgramRun>>,
-    /// How many times a run has been kept so far.
-    reads: u64,
+    runs: HashMap<RequestProgramRead, KeptRun>,
+    #[cfg(test)]
+    collection_visits: usize,
+    newest: Option<RequestProgramRead>,
+    /// Totals for runs in the map only. An engine leaves before it runs again.
+    bytes: usize,
+    elements: usize,
     /// The chart bar on which each request was first read, and the collection
     /// elements that the script left there ([`Vm::request_elements`]).
     first_reads: HashMap<RequestProgramRead, (usize, usize)>,
 }
 
+/// Read order lets us evict the last read in constant time even when a tick
+/// skips requests or reads them in a different order.
+struct KeptRun {
+    run: Box<RequestProgramRun>,
+    older: Option<RequestProgramRead>,
+    newer: Option<RequestProgramRead>,
+    /// All older entries were visited too. Re-insertion starts a new visit.
+    checked: bool,
+}
+
+#[cfg(test)]
 impl KeptRuns {
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.runs.len()
+        // Check the incremental totals and both directions of the chain
+        // against the actual engines, including after collection and eviction.
+        let mut newer = None;
+        let mut next = self.newest;
+        let mut checked = false;
+        let (mut bytes, mut elements, mut count) = (0, 0, 0);
+        while let Some(read) = next {
+            let entry = &self.runs[&read];
+            let () = assert_eq!(entry.newer, newer);
+            let () = assert!(
+                !checked || entry.checked,
+                "unchecked run after checked suffix"
+            );
+            checked = entry.checked;
+            bytes += entry.run.vm.bytes_reserved;
+            elements += entry.run.vm.heap.stored_elements();
+            count += 1;
+            let () = assert!(count <= self.runs.len());
+            next = entry.older;
+            newer = Some(read);
+        }
+        let () = assert_eq!(
+            (bytes, elements, count),
+            (self.bytes, self.elements, self.runs.len())
+        );
+        count
+    }
+}
+
+impl KeptRuns {
+    fn keep(&mut self, read: RequestProgramRead, run: Box<RequestProgramRun>) {
+        // The engine ran within the remaining reservation. The element
+        // total can temporarily exceed the script's limit until we trim it.
+        self.bytes += run.vm.bytes_reserved;
+        self.elements += run.vm.heap.stored_elements();
+        let older = self.newest.replace(read);
+        if let Some(previous) = older {
+            self.runs.get_mut(&previous).expect("last kept run").newer = Some(read);
+        }
+        let replaced = self.runs.insert(
+            read,
+            KeptRun {
+                run,
+                older,
+                newer: None,
+                checked: false,
+            },
+        );
+        let () = debug_assert!(replaced.is_none());
     }
 
-    /// Give up `count` runs, or as many as there are. The one that was read last goes
-    /// first: a script reads its requests in the same order on every tick, so that one
-    /// is needed again last. Returns whether there was one.
+    fn take(&mut self, read: RequestProgramRead) -> Option<Box<RequestProgramRun>> {
+        let KeptRun {
+            run, older, newer, ..
+        } = self.runs.remove(&read)?;
+        if let Some(key) = older {
+            self.runs.get_mut(&key).expect("older kept run").newer = newer;
+        }
+        if let Some(key) = newer {
+            self.runs.get_mut(&key).expect("newer kept run").older = older;
+        } else {
+            self.newest = older;
+        }
+        self.bytes -= run.vm.bytes_reserved;
+        self.elements -= run.vm.heap.stored_elements();
+        Some(run)
+    }
+
+    /// A script usually reads its requests in the same order on every tick,
+    /// so the last one read is usually needed again last.
     fn give_up(&mut self, count: usize) -> bool {
-        let any = !self.runs.is_empty();
-        for _ in 0..count.min(self.runs.len()) {
-            let last = self.runs.iter().max_by_key(|(_, run)| run.read_at);
-            if let Some(read) = last.map(|(read, _)| *read) {
-                self.runs.remove(&read);
-            }
+        let any = self.newest.is_some();
+        for _ in 0..count {
+            let Some(read) = self.newest else { break };
+            self.take(read);
         }
         any
     }
 
-    /// The memory that they hold.
     pub(crate) fn bytes(&self) -> usize {
-        let runs = self.runs.values();
-        runs.fold(0, |sum, run| sum.saturating_add(run.vm.bytes_reserved))
+        self.bytes
     }
 
-    /// The collection elements that they hold.
     pub(crate) fn elements(&self) -> usize {
-        let runs = self.runs.values();
-        runs.fold(0, |sum, run| {
-            sum.saturating_add(run.vm.heap.stored_elements())
-        })
+        self.elements
     }
 
-    /// The elements that each holds, may hold, and has when its garbage is due.
     #[cfg(test)]
     pub(crate) fn garbage_due(&self) -> Vec<[usize; 3]> {
-        let runs = self.runs.values().map(|run| {
+        let runs = self.runs.values().map(|entry| {
+            let run = &entry.run;
             let heap = &run.vm.heap;
             let due = run.vm.gc_due.elements;
             [heap.live_elements(), heap.max_elements(), due]
@@ -188,14 +258,40 @@ impl KeptRuns {
         runs.collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn count_collection_visits(&mut self) -> usize {
+        let before = self.collection_visits;
+        self.free_garbage();
+        self.collection_visits - before
+    }
+
     /// Free the garbage of those that have run a bar since this was done last. They still
     /// collect, and reach a limit, on the bars on which they would have without this
     /// ([`Heap::free_ahead`]).
     fn free_garbage(&mut self) {
-        for run in self.runs.values_mut().filter(|run| !run.tidy) {
+        // New entries are always at the front. Under sustained pressure we
+        // visit each insertion once, even if every read needs a collection.
+        let mut next = self.newest;
+        while let Some(key) = next {
+            let entry = self.runs.get_mut(&key).expect("kept run");
+            #[cfg(test)]
+            {
+                self.collection_visits += 1;
+            }
+            if entry.checked {
+                break;
+            }
+            entry.checked = true;
+            next = entry.older;
+            let run = &mut entry.run;
+            if run.tidy {
+                continue;
+            }
             // Between two bars nothing but the roots refers to an object.
             let roots = run.vm.gc_roots();
+            let before = run.vm.heap.stored_elements();
             run.vm.heap.free_ahead(&roots);
+            self.elements -= before - run.vm.heap.stored_elements();
             run.tidy = true;
         }
     }
@@ -222,8 +318,6 @@ pub(crate) struct RequestingChart {
 /// A request program's engine between two reads.
 pub(crate) struct RequestProgramRun {
     vm: Vm,
-    /// A higher number than that of every kept run that was read before.
-    read_at: u64,
     /// Whether its garbage has been freed since it last ran a bar
     /// ([`KeptRuns::free_garbage`]).
     tidy: bool,
@@ -610,8 +704,9 @@ impl Vm {
             bar_is_new: self.bar_is_new,
         };
         let reads_timenow = self.request_program(read.program).reads_timenow;
-        let requested =
-            self.with_run_feed(|feed| Requested::new(feed, read.timeframe, &chart, reads_timenow));
+        let requested = self.with_run_feed(read.timeframe, |feed| {
+            Requested::new(feed, read.timeframe, &chart, reads_timenow)
+        });
         let run = self.run_request_program(read, &requested, live.as_ref(), pc, budget);
         self.live_bars = live;
         let run = run?;
@@ -643,10 +738,8 @@ impl Vm {
 
     /// Keep `run` for the next tick, if there is room. Its memory fits: it ran in what
     /// was left.
-    fn keep_request_run(&mut self, read: RequestProgramRead, mut run: Box<RequestProgramRun>) {
-        self.request_runs.reads += 1;
-        run.read_at = self.request_runs.reads;
-        self.request_runs.runs.insert(read, run);
+    fn keep_request_run(&mut self, read: RequestProgramRead, run: Box<RequestProgramRun>) {
+        self.request_runs.keep(read, run);
         self.fit_kept_elements();
     }
 
@@ -689,8 +782,7 @@ impl Vm {
         let elements = self.request_elements(read);
         let mut kept = self
             .request_runs
-            .runs
-            .remove(&read)
+            .take(read)
             .filter(|run| run.continues(requested))
             .and_then(|mut run| run.set_elements(elements).then_some(run));
         let mut given_up = 1;
@@ -770,7 +862,6 @@ impl Vm {
         });
         let run = RequestProgramRun {
             vm,
-            read_at: 0,
             tidy: false,
             last: None,
         };

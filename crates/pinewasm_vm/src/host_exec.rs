@@ -1407,7 +1407,12 @@ impl Vm {
                         let extra = (combined as u64).saturating_sub(1);
                         self.charge_extra_work(budget, extra, pc)?;
                         self.reserve_string_bytes(combined, pc)?;
-                        Value::String(format!("{l}{r}"))
+                        // The charge already established the exact UTF-8
+                        // length. Build the result in one allocation.
+                        let mut text = String::with_capacity(combined);
+                        text.push_str(l);
+                        text.push_str(r);
+                        Value::String(text)
                     }
                 }
                 Err(crate::vm_ops::OpMismatch) => {
