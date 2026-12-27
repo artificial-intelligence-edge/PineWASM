@@ -378,6 +378,9 @@ struct Analyzer<'r> {
     request_default_lengths: std::cell::RefCell<Vec<RequestDefaultLength>>,
     /// Set while the expression of a `request.security()` call is lowered.
     request_lowering: std::cell::Cell<RequestLowering>,
+    /// Whether the current request component would lose integer precision
+    /// before conversion to its result type.
+    request_large_int: std::cell::Cell<bool>,
     /// How much of its budget the running `request.security` expansion has
     /// spent ([`MAX_REQUEST_EXPANSION_DEPTH`],
     /// [`MAX_REQUEST_EXPANSION_NODES`]).
@@ -1172,6 +1175,7 @@ impl<'r> Analyzer<'r> {
             input_formula_ema_lengths: HashMap::new(),
             request_default_lengths: std::cell::RefCell::new(Vec::new()),
             request_lowering: std::cell::Cell::default(),
+            request_large_int: std::cell::Cell::default(),
             request_expansion: requests::RequestExpansion::default(),
             request_nodes: 0,
             request_nodes_reported: false,

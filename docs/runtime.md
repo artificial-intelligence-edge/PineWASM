@@ -1202,7 +1202,10 @@ Most are display/metadata-only in this headless VM (a matrix note flags each):
 `explicit_plot_zorder`/`calc_bars_count`/`behind_chart`. `timeframe_gaps` is
 accepted only with a `timeframe` argument. `dynamic_requests = false` keeps
 `request.*()` calls out of local scopes, as it does for `strategy(...)` and
-`library(...)`.
+`library(...)`. An input or chart property can cause `and` or `or` to skip
+the right operand. A request inside that operand, even through a function,
+produces `E0242` in this mode. To run the request unconditionally, assign its
+result to a variable before the logical expression.
 `calc_on_every_tick` belongs to `strategy(...)`, not `indicator(...)`, and is
 rejected on indicators. The `IndicatorInfo.calc_on_every_tick` field is
 kept as false for wire/API compatibility and does not gate execution.
@@ -2435,6 +2438,9 @@ can be 2^53 or more in size, or in a tuple (`a_constant_int_can_be_requested`). 
 a function reassigns or adds up in a loop is worked out when the script compiles. It counts
 as divided when that gives a fraction. For another symbol an int that divides or has a part
 of that size is refused (`E0244`), because the host works with floats.
+The size check also applies to integer arithmetic inside a comparison or
+a float result. For example, `(9007199254740993 - 9007199254740990) * 1.0`
+must subtract the integers before converting the difference to a float.
 
 Float/boolean tuple expressions and tuple-returning helpers can be destructured from
 `request.security`. Each component uses the same requested symbol, timeframe,
