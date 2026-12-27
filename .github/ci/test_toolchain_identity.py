@@ -1,11 +1,10 @@
 """Identity checks use local test tool fixtures; no installs or network."""
 
-import copy
 import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import tempfile
 import unittest
 from unittest import mock
@@ -23,18 +22,25 @@ class ToolchainIdentityControls(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="toolchain-check-")
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name).resolve()
+        self.install_home(Path(self.temporary.name).resolve())
+
+    def install_home(self, root):
+        self.root = root
         self.proxies = self.root / ".cargo/bin"
         self.proxies.mkdir(parents=True)
-        rustup = self.proxies / "rustup"
+        rustup = self.proxies / identity.tool_name("rustup")
         rustup.write_bytes(b"local rustup fixture")
         rustup.chmod(0o700)
         for tool in identity.TOOLS:
-            (self.proxies / tool).symlink_to("rustup")
+            alias = self.proxies / identity.tool_name(tool)
+            if identity.WINDOWS:
+                alias.hardlink_to(rustup)
+            else:
+                alias.symlink_to(rustup.name)
         self.brew = self.root / "brew/bin"
         self.brew.mkdir(parents=True)
         for tool in identity.TOOLS:
-            path = self.brew / tool
+            path = self.brew / identity.tool_name(tool)
             path.write_bytes(b"stale 1.87 toolchain fixture")
             path.chmod(0o700)
         self.environment = {
@@ -51,7 +57,7 @@ class ToolchainIdentityControls(unittest.TestCase):
         self.caller = self.root / "caller"
         self.caller.mkdir()
         self.default_path = self.caller / "rust-toolchain.toml"
-        self.default_path.write_text('[toolchain]\nchannel="1.97.1"\n')
+        self.default_path.write_bytes(b'[toolchain]\nchannel="1.97.1"\n')
         self.tracked = {"rust-toolchain.toml": self.default_path.read_text()}
         self.revision = "a" * 40
         self.active_stdout = (
@@ -68,7 +74,7 @@ class ToolchainIdentityControls(unittest.TestCase):
         self.tools = {}
         self.versions = {}
         for tool in identity.TOOLS:
-            path = self.toolchain / "bin" / tool
+            path = self.toolchain / "bin" / identity.tool_name(tool)
             path.write_bytes(("local " + tool + " " + release).encode())
             path.chmod(0o700)
             self.tools[tool] = path
@@ -92,7 +98,8 @@ class ToolchainIdentityControls(unittest.TestCase):
 
     def fake_run(self, argv, *, environment, cwd=None):
         self.calls.append((argv, dict(environment)))
-        if Path(argv[0]).name == "git":
+        tool = Path(argv[0]).name.removesuffix(".exe")
+        if tool == "git":
             if argv[-2:] == ["rev-parse", "--show-toplevel"]:
                 output = str(self.caller) + "\n"
             elif argv[-2:] == ["--verify", "HEAD^{commit}"]:
@@ -120,9 +127,9 @@ class ToolchainIdentityControls(unittest.TestCase):
                 if "RUSTUP_TOOLCHAIN" in environment
                 else self.default_versions
             )
-            output = versions[Path(argv[0]).name]
+            output = versions[tool]
         elif argv[1:] == ["+" + self.pin, "--version", "--verbose"]:
-            output = self.versions[Path(argv[0]).name]
+            output = self.versions[tool]
         else:
             raise AssertionError(argv)
         return {"stdout": output, "stderr": ""}
@@ -156,20 +163,23 @@ class ToolchainIdentityControls(unittest.TestCase):
 
     def test_homebrew_shadow_is_replaced_by_verified_proxy_directory(self):
         parent, selected, proxies = self.parent()
-        self.assertEqual(selected["PATH"].split(os.pathsep)[0], str(self.proxies))
+        separator = ";" if identity.WINDOWS else os.pathsep
+        self.assertEqual(selected["PATH"].split(separator)[0], str(self.proxies))
         self.assertEqual(proxies["directory"], str(self.proxies))
         self.assertEqual({v["release"] for v in parent["tools"].values()}, {"1.97.1"})
         self.assertFalse(any(str(self.brew) in call[0][0] for call in self.calls))
 
     def test_missing_and_foreign_proxy_tools_are_rejected(self):
-        (self.proxies / "rustdoc").unlink()
+        rustdoc = self.proxies / identity.tool_name("rustdoc")
+        rustdoc.unlink()
         with self.assertRaisesRegex(ValueError, "missing rustup proxy"):
             identity.verify_proxies(self.proxies)
-        (self.proxies / "rustdoc").write_bytes(b"foreign rustdoc")
-        (self.proxies / "rustdoc").chmod(0o700)
+        rustdoc.write_bytes(b"foreign rustdoc")
+        rustdoc.chmod(0o700)
         with self.assertRaisesRegex(ValueError, "foreign executable"):
             identity.verify_proxies(self.proxies)
 
+    @mock.patch.object(identity, "WINDOWS", False)
     def test_symlinked_manager_discovers_its_verified_installation(self):
         installation = self.root / "cellar/rustup/bin"
         installation.mkdir(parents=True)
@@ -186,6 +196,7 @@ class ToolchainIdentityControls(unittest.TestCase):
             identity.discover_proxies(environment)["directory"], str(installation)
         )
 
+    @mock.patch.object(identity, "WINDOWS", False)
     def test_homebrew_wrappers_discover_the_verified_libexec_proxies(self):
         keg = self.root / "cellar/rustup"
         installation = keg / "libexec/bin"
@@ -208,9 +219,10 @@ class ToolchainIdentityControls(unittest.TestCase):
         )
 
     def test_byte_identical_official_proxy_copy_is_supported(self):
-        (self.proxies / "cargo").unlink()
-        (self.proxies / "cargo").write_bytes((self.proxies / "rustup").read_bytes())
-        (self.proxies / "cargo").chmod(0o700)
+        cargo = self.proxies / identity.tool_name("cargo")
+        cargo.unlink()
+        cargo.write_bytes((self.proxies / identity.tool_name("rustup")).read_bytes())
+        cargo.chmod(0o700)
         self.assertEqual(
             identity.verify_proxies(self.proxies)["aliases"]["cargo"]["relation"],
             "byte-identical-rustup-copy",
@@ -220,7 +232,7 @@ class ToolchainIdentityControls(unittest.TestCase):
         self.tools["rustdoc"].unlink()
         with self.assertRaisesRegex(ValueError, "missing/nonabsolute"):
             self.parent()
-        self.tools["rustdoc"] = self.brew / "rustdoc"
+        self.tools["rustdoc"] = self.brew / identity.tool_name("rustdoc")
         with self.assertRaisesRegex(ValueError, "outside the pinned"):
             self.parent()
 
@@ -383,7 +395,7 @@ class ToolchainIdentityControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "observed tool version"):
             self.caller_selection()
         self.default_versions["rustc"] = self.versions["rustc"]
-        self.default_tools["rustdoc"] = self.brew / "rustdoc"
+        self.default_tools["rustdoc"] = self.brew / identity.tool_name("rustdoc")
         with self.assertRaisesRegex(ValueError, "plain caller tool resolution"):
             self.caller_selection()
 
@@ -418,7 +430,7 @@ class ToolchainIdentityControls(unittest.TestCase):
         parent, _, _ = self.parent()
         for tool in identity.TOOLS:
             child = self.child(parent)
-            child["tools"][tool]["path"] = str(self.brew / tool)
+            child["tools"][tool]["path"] = str(self.brew / identity.tool_name(tool))
             with self.subTest(tool=tool), self.assertRaisesRegex(
                 ValueError, "Cargo child selected"
             ):
@@ -437,6 +449,136 @@ class ToolchainIdentityControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "actual Cargo invocation"):
             identity.validate_child(parent, child)
 
+    @mock.patch.object(identity, "WINDOWS", True)
+    def test_windows_system_git_cannot_fall_back_to_path_or_an_alias(self):
+        expected = r"C:\Program Files\Git\cmd\git.exe"
+        with (
+            mock.patch.object(identity, "Path") as path,
+            mock.patch.object(identity.shutil, "which") as search,
+        ):
+            candidate = path.return_value
+            candidate.is_file.return_value = False
+            self.assertIsNone(identity.system_git())
+            candidate.is_file.return_value = True
+            candidate.resolve.return_value = PureWindowsPath(r"C:\temp\git.exe")
+            self.assertIsNone(identity.system_git())
+            candidate.resolve.return_value = candidate
+            candidate.__str__.return_value = expected
+            self.assertEqual(identity.system_git(), expected)
+            path.assert_called_with(expected)
+            search.assert_not_called()
+
+    @mock.patch.object(identity, "WINDOWS", True)
+    @mock.patch.object(identity, "Path", PureWindowsPath)
+    def test_windows_trace_preserves_backslashes_for_identity_checks(self):
+        plain = r"C:\Rust\bin\rustc.exe"
+        spaced = r"C:\Rust Kit\bin\rustdoc.exe"
+        commands = identity.cargo_commands(
+            f" Running `set CARGO=x&& set EMPTY=&& {plain} --edition=2021`\n"
+            f' Running `set LIB="two && words"&& "{spaced}" src/lib.rs`\n'
+        )
+        self.assertEqual(
+            [(item["tool"], item["executable"]) for item in commands],
+            [("rustc", plain), ("rustdoc", spaced)],
+        )
+
+    @mock.patch.object(identity, "WINDOWS", True)
+    def test_windows_trace_rejects_an_incomplete_set_command(self):
+        with self.assertRaisesRegex(ValueError, "environment prefix"):
+            identity.cargo_commands(
+                r" Running `set LIB=x C:\Rust\bin\rustc.exe lib.rs`"
+            )
+
+    @mock.patch.object(identity, "WINDOWS", True)
+    def test_windows_env_selection_keys_are_case_insensitive(self):
+        config = self.proxies.parent / "config.toml"
+        for key in ["SystemRoot", "UserProfile", "PathExt", "Path", "rustc_wrapper"]:
+            config.write_text(f'[env]\n{key} = "alternate"\n')
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(ValueError, "selection override"),
+            ):
+                identity.audit_cargo_configs(self.environment, self.caller)
+
+    @mock.patch.object(identity, "WINDOWS", True)
+    def test_windows_pinned_tools_do_not_inherit_system_paths(self):
+        self.install_home(self.root / "windows")
+        self.environment.update(
+            SYSTEMROOT="untrusted", USERPROFILE="untrusted", GH_TOKEN="sensitive"
+        )
+        proxies = identity.discover_proxies(self.environment)
+        selected = identity.limited_environment(
+            self.environment, proxies["directory"], self.pin, self.root / "private"
+        )
+        self.assertEqual(selected["SYSTEMROOT"], r"C:\Windows")
+        self.assertEqual(selected["USERPROFILE"], selected["HOME"])
+        self.assertNotIn("GH_TOKEN", selected)
+        self.assertEqual(
+            selected["PATH"].split(";"),
+            [str(self.proxies), r"C:\Windows\System32", r"C:\Windows"],
+        )
+
+        with mock.patch.object(identity, "system_git", return_value="git.exe"):
+            identity.caller_selection(self.caller, selected, proxies, self.fake_run)
+        parent, _ = identity.parent_identity(
+            self.pin,
+            self.environment,
+            proxies,
+            self.fake_run,
+            execution_environment=selected,
+        )
+        identity.validate_child(parent, self.child(parent))
+        (self.proxies / "rustc.exe").unlink()
+        (self.proxies / "rustc.exe").write_bytes(b"foreign")
+        (self.proxies / "rustc.exe").chmod(0o700)
+        with self.assertRaisesRegex(ValueError, "foreign executable"):
+            identity.discover_proxies(self.environment)
+        for path in ("relative", str(self.root) + ";extra"):
+            with self.assertRaisesRegex(ValueError, "absolute Windows Cargo home"):
+                identity.discover_proxies({**self.environment, "CARGO_HOME": path})
+
+    @mock.patch.object(identity, "WINDOWS", True)
+    def test_shared_fixture_uses_exact_windows_names_for_every_tool(self):
+        # Decorators run after setUp. Construct the same fixture under the
+        # Windows naming rules, including on non-Windows test hosts.
+        self.install_home(self.root / "windows")
+        parent, _, proxies = self.parent()
+        self.assertEqual(Path(proxies["rustup"]).name, "rustup.exe")
+        for tool in identity.TOOLS:
+            self.assertEqual(Path(parent["tools"][tool]["path"]).name, tool + ".exe")
+            path = Path(proxies["aliases"][tool]["path"])
+            self.assertEqual(path.name, tool + ".exe")
+            # An extensionless stand-in must never satisfy a missing alias.
+            alternate = path.rename(path.with_suffix(""))
+            with self.assertRaisesRegex(ValueError, "missing rustup proxy"):
+                identity.verify_proxies(self.proxies)
+            alternate.rename(path)
+
+    def test_probe_hashes_match_the_bytes_cargo_receives_with_crlf_defaults(self):
+        parent, selected, proxies = self.parent()
+        files = {}
+        write_text = Path.write_text
+
+        def windows_write_text(path, data, **kwargs):
+            kwargs.setdefault("newline", "\r\n")
+            return write_text(path, data, **kwargs)
+
+        def cargo(argv, *, environment, cwd):
+            crate = Path(argv[argv.index("--manifest-path") + 1]).parent
+            for name in identity.PROBE_FILES:
+                files[name] = (crate / name).read_bytes()
+            return self.fake_doc(environment)
+
+        with mock.patch.object(Path, "write_text", windows_write_text):
+            child = identity.child_probe(parent, selected, proxies, cargo)
+        self.assertEqual(
+            child["fixtureSha256"],
+            {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()},
+        )
+        for name, raw in files.items():
+            self.assertEqual(raw, identity.PROBE_FILES[name].encode("utf-8"))
+
+    @mock.patch.object(identity, "WINDOWS", False)
     def test_verbose_command_reader_ignores_environment_prefixes(self):
         commands = identity.cargo_commands(
             " Running `CARGO=/official/cargo VALUE='contains spaces' /official/rustdoc --edition=2021 src/lib.rs`\n"
@@ -547,6 +689,18 @@ class ToolchainIdentityControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlink"):
             identity.audit_cargo_configs(self.environment, workspace)
 
+    def fake_doc(self, env):
+        observed = Path(env["IDENTITY_PROBE_DIR"])
+        for name in identity.TOOLS:
+            (observed / (name + ".path")).write_text(str(self.tools[name]))
+            (observed / (name + ".version")).write_text(self.versions[name])
+        (observed / "rustc.sysroot").write_text(str(self.toolchain))
+        stderr = "\n".join(
+            f' Running `"{self.tools[name]}" fixture`'
+            for name in ["rustc", "rustdoc"]
+        )
+        return {"stdout": "", "stderr": stderr}
+
     def test_loader_and_arbitrary_credentials_never_cross_exec_boundary(self):
         caller = {
             **self.environment,
@@ -570,26 +724,24 @@ class ToolchainIdentityControls(unittest.TestCase):
             self.assertNotEqual(env["HOME"], caller["HOME"])
             self.assertNotEqual(env["CARGO_HOME"], caller["CARGO_HOME"])
             self.assertEqual(env["RUSTUP_HOME"], str((self.root / ".rustup").resolve()))
-            self.assertEqual(
-                env["PATH"].split(os.pathsep),
-                [str(self.proxies), "/usr/bin", "/bin", "/usr/sbin", "/sbin"],
-            )
+            if identity.WINDOWS:
+                self.assertEqual(
+                    env["PATH"].split(";"),
+                    [str(self.proxies), r"C:\Windows\System32", r"C:\Windows"],
+                )
+            else:
+                self.assertEqual(
+                    env["PATH"].split(os.pathsep),
+                    [str(self.proxies), "/usr/bin", "/bin", "/usr/sbin", "/sbin"],
+                )
             if "RUSTUP_TOOLCHAIN" in env:
                 self.assertNotEqual(Path(cwd), workspace)
             else:
                 self.assertEqual(Path(cwd), workspace)
             if "doc" in argv:
-                observed = Path(env["IDENTITY_PROBE_DIR"])
-                for name in identity.TOOLS:
-                    (observed / (name + ".path")).write_text(str(self.tools[name]))
-                    (observed / (name + ".version")).write_text(self.versions[name])
-                (observed / "rustc.sysroot").write_text(str(self.toolchain))
-                stderr = "\n".join(
-                    " Running `" + str(self.tools[name]) + " fixture`"
-                    for name in ["rustc", "rustdoc"]
-                )
-                return subprocess.CompletedProcess(argv, 0, "", stderr)
-            response = self.fake_run(argv, environment=env, cwd=cwd)
+                response = self.fake_doc(env)
+            else:
+                response = self.fake_run(argv, environment=env, cwd=cwd)
             return subprocess.CompletedProcess(
                 argv, 0, response["stdout"], response["stderr"]
             )
