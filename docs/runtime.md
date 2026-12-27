@@ -407,13 +407,16 @@ metadata**:
   `supplied_time_axis_is_used_verbatim`, `non_monotonic_time_axis_is_malformed`,
   `wrong_length_time_axis_is_malformed`,
   `overflowing_market_timestamps_are_structured_failures`.
-- `timeframe: String` — a timeframe string (default `"1D"`). Its length
-  in seconds (`"1S"`=1, bare `"5"`=300 minutes-form, `"1D"`=86 400,
-  `"1W"`=604 800, `"1M"`=nominal 30 days) drives `time_close`; an
-  unrecognized string falls back to one day. — **verified**:
-  `timeframe_in_seconds_matrix`, `time_close_tracks_the_timeframe_string`.
+- `timeframe: String` defaults to `"1D"`. In the absence of closing times,
+  week and month units use the exchange calendar. A three-month bar
+  starting in January on a continuous feed ends at local midnight on
+  April 1. A fixed `"30D"` bar spans thirty days across February.
+  A single daytime session can shorten the final intraday bar. See
+  `a_monthly_chart_publishes_every_month_including_february`,
+  `a_multi_month_chart_ends_on_the_exchange_calendar` and
+  `time_close_tracks_the_timeframe_string`.
 - `timeClose: Vec<i64>` — optional authoritative chart closing instants.
-  These override the nominal built-in `time_close` series, must follow their own opens, and must
+  These override calculated chart closes, must follow their own opens, and must
   not overlap the next supplied bar. `requestTimeClose: HashMap<String, Vec<i64>>`
   optionally supplies the requested bar's closing instant on each chart bar,
   keyed by a timeframe string such as `"1W"`. Equal closing instants identify
@@ -462,7 +465,7 @@ truth consulted by both the resolver and the validator):
 | Variable                                                         | Type           | Value                                                       |
 | ---------------------------------------------------------------- | -------------- | ----------------------------------------------------------- |
 | `time`                                                           | `series int`   | bar open time (epoch ms)                                    |
-| `time_close`                                                     | `series int`   | `time + timeframe_in_seconds × 1000`                        |
+| `time_close`                                                     | `series int`   | Supplied or calculated [chart close](#exchange-time-zones-and-sessions) |
 | `timenow`                                                        | `series int`   | **deterministic**: the last bar's _close_ time on every bar |
 | `last_bar_index`                                                 | `series int`   | `bar_index` of the run's last bar (respects `max_bars`, in a request too) |
 | `last_bar_time`                                                  | `series int`   | _open_ `time` of the run's last bar                         |
@@ -538,7 +541,7 @@ only where the session leaves no doubt:
 | --- | --- | --- |
 | A chart-relative `request.security` (`""`, `timeframe.period`, a timeframe input that selects `""`, or a [worked-out timeframe](#symbols-and-timeframes-that-are-worked-out-in-the-run) that is the chart's own) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
 | Any other fixed timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket | — |
-| The chart's own calendar (`W` on a `1W` chart, `3M` on a `3M` chart) | always: each bar is grouped by its nominal close date, so bars that open in different weeks or months can merge. A calendar request on any other chart, a `7D` or `30D` one included, follows the rows below | — |
+| The chart's own calendar (`W` on a `1W` chart, `3M` on a `3M` chart) | always: each bar is grouped by the trading day or the date of its last millisecond. Without supplied closes, monthly bars end at the next calendar boundary in the exchange timezone. A calendar request on any other chart, a `7D` or `30D` one included, follows the rows below | — |
 | Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused, unless the next row applies |
 | Under a day, when the session is one period within one local day (`0930-1600:23456`) | every bar opens inside the session, on one of its weekdays, and the exchange's clock does not change between the open and the close of a day with bars | refused, naming the first bar outside the session, or the clock |
 | One day | the session is `24x7`, or none is declared and the exchange keeps UTC, or the session opens and closes within one local day, or the host supplies a `tradingDay` lane (which then groups the days) | refused |
@@ -561,10 +564,15 @@ buckets open at 09:30, 10:30, ... and the last one, from 15:30, closes at 16:00.
 The open is read on the clock of the bar's own date. A bucket opens there also
 when its first bars are missing, and `time(timeframe)` returns that open. For a
 timeframe above the chart's, `time_close(timeframe)` returns the bucket's close,
-which is never later than the session's. The chart's own timeframe has no such
-buckets: on a `60` chart, `time_close`, `time_close("")` and `time_close("60")`
-are the bar's open plus an hour, so 16:30 for the bar from 15:30. A width of the
-whole session or more gives one bucket a day.
+which is never later than the session's. A width of the whole session or more
+gives one bucket a day.
+
+**Intraday chart closes.** A supplied `timeClose` takes precedence. Otherwise,
+on a `60` chart in the same session, `time_close`, `time_close("")` and
+`time_close("60")` all return 16:00 for the bar from 15:30. Ordinary chart
+bars keep their full width. Clipping requires a single daytime session with
+a settled clock and a bar opening inside it. A bar outside those hours keeps
+its nominal close. A host can supply a different close on an early-closing day.
 
 `timeframe_bars_back` steps through the session's buckets, empty ones included,
 and from one trading day to the next. PineWASM knows the hours and weekdays of a
@@ -580,46 +588,63 @@ knows the early close, steps over the closed hours to 12:30. An offset from or
 onto a day whose clock changes inside the session, or reads its open twice, is
 refused.
 
-**Chart bars past the end of the feed.** A negative `bars_back` can name a chart
-bar after the feed's last one:
+**Chart bars past the end of the feed.** A negative `bars_back` can name a
+chart bar beyond the last supplied bar. PineWASM projects from the last
+supplied open and then finds the bucket that contains the projected bar.
 
-- `time("")` and `time_close("")` place it the chart's length apart, counted from
-  the current bar: on a daily chart the bar after Friday's is on Saturday. An
-  intraday chart that fills a session of one period within one local day goes on
-  along the session instead, inside its hours and then from the next trading day's
-  open. The feed shows such a chart when no bar opens outside the session and the
-  last bar opens where one of the session's bars of that length does. When the
-  clock changes inside the session on a day on the way, from the last bar's day to
-  the named bar's, or goes back over its close, the bars stay the chart's length
-  apart.
-- A timeframe between the chart's and a day on a day session returns the session's
-  bucket of that bar. After the feed's last bar only bars of the session count:
-  they go on at the chart's length to the end of that day, and then from the
-  next trading day's open. A bar of the feed outside the session, such as one of
-  the closing auction, does not change that. The call is refused when the clock
-  changes inside the session on a day on the way, or goes back over its close.
-  With `timeframe_bars_back`, a bucket on another day is looked up among the
-  days of the feed's bars, so a bar without a bucket is refused there as usual.
-- Every other timeframe and session counts in steps of the timeframe's length from
-  the feed's first bar, up to where the chart's length puts the bar. This is a
-  known limit: days, weeks and months count from the first bar there, so the
-  bucket can be another one than the feed gives the bar once it holds it. On a
-  30-minute chart of `0930-1600:23456` whose first bar opens at 09:30 on the same
-  clock and whose last one opens on a Friday at 15:30, `time("", bars_back = -1)`
-  is Monday at 09:30, and `time("D", bars_back = -1)` is still Friday at 09:30.
+- Daily charts advance on the session's weekdays. Weekly and monthly charts
+  advance on the exchange calendar. A chart dated at 00:00 UTC can keep that
+  convention across clock changes when the host declares a daytime session
+  or supplies `tradingDay`.
+- Intraday bars on a regular single daytime session continue from one
+  trading session to the next. On a 30-minute chart with `0930-1600:23456`
+  ending Friday at 15:30, `time("D", bars_back = -1)` gives Monday at 09:30.
+  For the chart's own timeframe, bars outside the session, a last bar off
+  the grid or a clock change inside a projected session can cause the
+  projection to use fixed steps instead.
+- A higher intraday timeframe on a day session uses the session bucket
+  containing the projected chart bar. Only bars of that session count after
+  the end of the feed. An auction bar outside the session does not change
+  this projection. The call is refused when a clock change makes the
+  projected session ambiguous. A shift to a different day using
+  `timeframe_bars_back` still needs the observed sessions on the feed.
+- Around the clock, intraday grids restart at exchange midnight, including
+  after a short final bar. On an incomplete first day an enclosing bucket
+  keeps its first observed open while the projected bar still belongs to it.
+  A new bucket begins with the first projected bar in it.
 
-Holidays and early closes to come are not known: every weekday of the session
-counts. `timeframe_bars_back` counts steps of the timeframe's own length for a
-timeframe of a day or more, and can land on a day without trading (**verified**:
-`a_bar_after_the_feed_is_the_one_a_longer_feed_holds`,
-`a_bar_outside_the_session_does_not_hide_the_next_bars_bucket` and
-`any_other_bucket_after_the_feed_counts_from_its_first_bar`, in
-`crates/pinewasm_vm/src/tests/day_session_buckets.rs`).
+**Offsets of a higher timeframe.** The chart offset applies first.
+`timeframe_bars_back` then steps through the selected timeframe. For one day,
+calendar weeks and calendar months it follows the observed buckets, skipping
+empty ones in both directions. The first observed open of a partial week
+or month is retained. In a single daytime session, a missing weekday
+between two observed sessions counts as a holiday. A completed week or
+month can therefore close on Thursday when the final Friday had no bars.
+
+Outside the data the calendar and the session's weekday mask supply
+estimates. Weeks follow the existing Monday anchor, and multiweek blocks
+restart at the first Monday of each year. A projected day on a continuous
+feed ends at the next local midnight. Fixed multi-day widths and overnight
+offsets retain nominal stepping. A split session has no single weekday
+mask. Future holidays, early closes, arbitrary timestamps, missing trades
+and irregular grids cannot be inferred. A host should provide actual
+`timeClose` or `tradingDay` values when its chart bars have special dates.
+
+See `day_week_and_month_offsets_follow_observed_trading_days`,
+`a_projected_bar_uses_the_same_bucket_as_a_longer_feed`,
+`a_projected_june_month_stays_in_the_same_quarter` and
+`projected_bars_handle_short_last_bars_and_clock_changes` in
+`crates/pinewasm_vm/src/tests/day_session_buckets.rs`.
 
 **The day of a bar in weeks and months.** A host's `tradingDay` settles it. Without
 one, a bar has the date on which it closes, minus one millisecond, on the
-exchange's clock: at the `timeClose` that the host gives it, or else one length of
-the chart's timeframe after its stamp.
+exchange's clock. Without a supplied `timeClose`, weekly and monthly bars
+end with the last trading session of their period, or at the next local
+midnight on a continuous feed. For example, the June 2024 New York bar
+opens on Monday June 3. On a weekday 09:30–16:00 session, it closes Friday
+June 28 at 16:00. On a continuous feed, it closes July 1 at midnight.
+In either case its final millisecond belongs to June. Projected bars use
+the same calendar. A fixed `30D` bar always lasts thirty full days.
 
 In months, a daily bar has the day that it covers instead, when the session opens
 and closes within one local day. So the last day of a month stays in it. A stamp of
@@ -663,14 +688,28 @@ runtime session filtering. The chart feed is resampled to `timeframe`
 bar; see the realtime notes below), `bars_back` first shifts the chart bar,
 and `timeframe_bars_back` shifts the selected higher-timeframe bucket (through
 the session's buckets, for an intraday timeframe on a day session). The
-`timeframe`, `session`, and `timezone` arguments are runtime strings; invalid
-runtime values return `na`, not a panic. Session strings support `24x7`,
+`timeframe`, `session` and `timezone` arguments can be runtime strings.
+Malformed session text returns `na`. A malformed timeframe selected by a
+script stops the call with `Unsupported`. The same rule applies to
+`request.security`, `timeframe.change` and `timeframe.in_seconds`. Known
+malformed literals and folded constants give `E0242` in `request.security`
+or `E0219` in the time functions. Input values are checked when the call runs,
+so a valid override can replace an invalid default. For four hours use
+`"240"`, the number of minutes. The host's chart metadata keeps its own
+nominal defaults. Supply a valid chart timeframe. If a time function receives
+the exact same malformed text as the host's chart period, it can retain the
+chart fallback because both arguments arrive as the same string.
+Recompile cached programs from source after upgrading.
+An older compiler can have replaced an unknown literal with daily seconds.
+Session strings support `24x7`,
 comma-separated `HHMM-HHMM[:days]` windows, overnight spans, and fixed-offset
 or IANA timezones (read at the bucket's open; the close is converted back by
 the zone's own rules); `time()` returns `na` outside the active session, while
 `time_close()` clips the close to the active session boundary when a bucket
-extends past it. A week or a month closes 7 or 30 days a unit after its open.
-That is a known limit: its last trading day ends at another time. **Verified:** `time_function_daily_returns_each_bar_enclosing_bucket_open`,
+extends past it. A higher calendar week or month ends with its final
+trading session, or at the next period's midnight on a continuous feed.
+The calendar and data requirements above apply. The chart's own timeframe
+uses supplied closes or the same calendar and session rules as `time_close`. **Verified:** `time_function_daily_returns_each_bar_enclosing_bucket_open`,
 `time_close_function_is_bucket_open_plus_one_day`,
 `time_function_weekly_buckets_share_one_open_time`,
 `time_function_dynamic_timeframe_runs_at_runtime`,
@@ -693,27 +732,29 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   `isdwm`/`isintraday`/`isminutes`/`isseconds` (bool). `isticks` is always
   false (no tick timeframes). The functions `timeframe.in_seconds(tf)`
   (`pine_timeframe_in_seconds`: `timeframe_in_seconds`, except that a month is
-  2,628,003 seconds, `PINE_MONTH_SECONDS`, for every month count; requests and
-  close times keep the 30-day month) and `timeframe.from_seconds(seconds)` are
+  2,628,003 seconds, `PINE_MONTH_SECONDS`, for every month count, while
+  request comparisons use a 30-day month) and `timeframe.from_seconds(seconds)` are
   `CALL_PURE` builtins. `timeframe.from_seconds` gives the shortest chart timeframe at least
   `seconds` long: 1, 5, 10, 15 or 30 seconds (`"5S"`), whole minutes under a day
   (`"1"` for 31 seconds, up to `"1440"`), a whole number of 2,628,003-second
   months under a year as `"<n>M"`, a whole number of weeks as `"<n>W"`,
   any other length of a day or more as whole days (`"8D"`), and `"12M"` from 365
   days; zero and negative lengths give `"1S"` and `na` gives `"0D"` (**verified**
-  by `from_seconds_rounds_up_to_a_chart_timeframe`). `timeframe.change(tf)` returns `true` on the first chart bar of
-  each `tf` bucket. The analyzer lowers every call site to ordinary
-  statements over `time(tf)`: a hidden `var int` holds the opening time the
-  call saw when it last executed, and the call is `true` on its first
-  execution and whenever `time(tf)` differs from it. Buckets are therefore
-  `time`'s (`resample::TimeframeBuckets`, shared with `request.security`):
+  by `from_seconds_rounds_up_to_a_chart_timeframe`).
+  `timeframe.change(tf)` returns `false` the first time a call site executes.
+  The compiler records whether the call has run and the opening time
+  returned by `time(tf)`. On later calls a different opening time marks a
+  new bucket. Each call site has its own history, even if a condition
+  delays the first call. Grouping follows `time(tf)` and `request.security`.
+  The rules for calendar and fixed widths differ. For example,
   calendar months and multiples of them start on the first trading day of
   the month and weeks on Monday (see "The day of a bar in weeks and months"
   above), multi-week blocks restart at the year's first Monday, a fixed width
   under a day walks from local midnight, or from the open of a day session, and a
   width of a day or more walks from the first bar's local midnight. A
-  timeframe shorter than the chart's makes `time` `na` and every bar a
-  change; the chart's own makes every bar its own bucket. A literal or
+  timeframe shorter than the chart's makes `time` `na`. After the first
+  call, a missing previous opening time counts as a change. The chart's own
+  timeframe gives each bar its own bucket. A literal or
   `const` `tf` is passed to `time` as a literal; any other is evaluated on
   every execution. Bucketing by `floor(time_ms / (tf_seconds × 1000))` is not used
   for this call.
@@ -2156,9 +2197,16 @@ selector.
   lanes defer a requested bucket until its closing instant is reached by a
   chart close, or until the first supplied bar after that instant. A partial
   final bucket remains unconfirmed. OHLCV aggregation and publication indices
-  are distinct. Without host clocks, publication retains the last-available-
-  chart-bar fallback, which can publish sparse or partial buckets early.
-  Calendar alignment is checked; publication timing is otherwise unverified.
+  are distinct.
+- **Missing intraday trades.** For a higher intraday request without
+  `requestBars` or `requestTimeClose`, a gap before the bucket closes delays
+  `lookahead_off` publication until the next available chart bar. The new
+  bucket wins if both values become available together. With no successor,
+  the final chart bar still shows its developing bucket. A supplied request
+  clock is needed to leave a partial tail unconfirmed. On a continuous feed,
+  the observed first trade can be late. For an unshifted higher intraday
+  bucket on the supplied chart, `time()` reports that trade and `time_close()`
+  stays on the exchange grid, ending no later than local midnight.
 - **`lookahead_on` repaints**; it is deterministic here but
   still leaks the forming bucket's close backward.
 
@@ -2534,13 +2582,12 @@ values that the same code plots on a chart of that timeframe
   `"1440"` is the same request as one for `"1D"`, so `timeframe.*` inside it are
   those of a daily chart (`the_main_period_stays_the_charts_in_a_request`).
   `time(timeframe)` and `timeframe.change(timeframe)` group the requested bars as
-  that chart does. It knows when they close only where the host says it
-  (`requestBars`, `requestTimeClose`)
+  that chart does
   (`the_calendar_of_a_request_is_that_of_a_chart_of_its_timeframe`).
 - **Its session.** `session.isfirstbar`, `session.islastbar` and their `_regular`
   forms are refused (`E0244`). PineWASM marks the first and the last bar of a run
   with them, and requested bars are those of many sessions.
-  `timeframe.change("1D")` is true on the first requested bar of a day
+  `timeframe.change("1D")` marks each new day after the first requested day
   (`a_request_cannot_read_which_bar_of_its_session_it_is`).
 - **Its trading day.** With the host's `tradingDay`, a requested bar has the trading
   day on which it opens, that of the first chart bar that it holds
@@ -2570,10 +2617,23 @@ values that the same code plots on a chart of that timeframe
   history that of the history's last bar. These follow from the bars alone, so a
   program that has to run its bars again finds the same ones
   (`a_closed_requested_bar_keeps_its_timenow`).
-- **When a requested bar closes is not settled.** Whatever depends on it is refused
-  (`E0244`), however the expression reaches it and whatever the host supplies:
-  `time_close`, `time_close(...)`, `time_tradingday`, `barstate.isconfirmed` and
-  `barstate.islastconfirmedhistory` (`a_request_cannot_read_when_its_bar_ends`).
+- **Requested closing times.** On the chart's own symbol,
+  `request.security(syminfo.tickerid, "D", time_close)` reads the requested
+  bar's closing timestamp. History offsets count requested bars. A
+  chart-relative request uses the chart clock. For a named timeframe,
+  `requestBars` and `requestTimeClose` provide authoritative closes, including
+  early closes and sessions with breaks. Without either, PineWASM can derive
+  the clock on a continuous UTC market open every day, with chart bars of a day or
+  less aligned to a grid that evenly divides a day. The request can be a week or month
+  interval, a day, or an intraday multiple of the chart width. An irregular
+  bar or a trading day shifted from UTC needs a supplied clock. Where the
+  clock is unknown the request stops with an error naming both host fields.
+  A missing final trade cannot confirm a bar early. A weekday-only schedule needs
+  a host clock even if each session runs from midnight to midnight.
+- **Confirmation and other clocks.** A timestamp alone does not tell which
+  bar was confirmed. `time_close(...)`, `time_tradingday`, `barstate.isconfirmed`
+  and `barstate.islastconfirmedhistory` in requested expressions still give
+  `E0244` (`a_request_cannot_read_confirmation_states_or_project_other_clocks`).
   The bar before the one in progress is over. So this close of a 15-minute bar no
   longer changes. It is the same live, after a reload and in history:
 
@@ -2662,7 +2722,7 @@ values that the same code plots on a chart of that timeframe
   that is never read reports nothing.
 - **Refused (`E0244`).** The message names what the expression uses or changes: a change
   to a collection, an object or a drawing of the script, a change that the program
-  cannot run, a read of when a requested bar closes or which bar of its session it is,
+  cannot run, confirmation flags, projected closing times, trading days or session flags,
   something that [a loop around the call](#requests-in-loops) changes, the end of a
   `for`, a `varip` variable, another request,
   `ta.pivot_point_levels`, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a

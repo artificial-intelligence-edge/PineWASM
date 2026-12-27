@@ -697,7 +697,10 @@ the session window.
 The baked-timeframe `READ_TIME_TF { close, tf_seconds }` opcode remains in
 the CSIL for compatibility with serialized programs that lack runtime arguments.
 It uses the same helper with empty session/timezone and zero offsets.
-**Metering:** both paths cost 1 unit (the resample is memoized per run).
+**Metering** includes the base instruction, grouping each newly supplied
+chart bar for the memoized timeframe, and the projected chart bars or
+session days that the call walks. Offsets through calendar blocks of more
+than one week also charge one unit per step across blocks.
 
 ### Program structure
 
@@ -828,8 +831,8 @@ An `CsilProgram` contains:
   `outputs` gives the type of each value. The validator holds each one to the
   rules of every program. It also refuses a request, a request program, a
   drawing, a log, an alert, an order or a visual in it, a read of a strategy's
-  broker, of a series that a host supplies for the chart's bars alone, of when a
-  bar ends (`time_close`, `time_tradingday`, `barstate.isconfirmed`,
+  broker, of a series supplied only for chart bars, of a projected close,
+  trading day or confirmation (`time_close(...)`, `time_tradingday`, `barstate.isconfirmed`,
   `barstate.islastconfirmedhistory`), of the first or last bar of a session
   (`session.isfirstbar`, `session.islastbar` and their `_regular` forms) or of
   `math.random`, a plot count other than
@@ -837,7 +840,10 @@ An `CsilProgram` contains:
   value, and an input that differs from the one it stands for. A program with an
   entry declares runtime ABI 5, or 6 where a request needs that
   ([below](#symbols-and-timeframes-that-are-worked-out-in-the-run)). The field is
-  absent when empty.
+  absent when empty. Bare `time_close` uses the existing `READ_BUILTIN` or
+  `READ_BUILTIN_DYNAMIC` instruction on the requested clock. Older validators
+  that disallow this series in a request reject these programs even at ABI 5.
+  The VM stops a request that reads it without a known clock.
 - `metadata` — the program title from `indicator(...)`, plus the
   `strategy` field: `Some(StrategyInfo { … })` const-folded from a
   `strategy(...)` declaration, `None` for indicators. It carries the

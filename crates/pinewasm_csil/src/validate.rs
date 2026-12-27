@@ -1241,15 +1241,14 @@ fn branch_targets(instr: &CsilInstr) -> &[u32] {
 
 /// Whether a request program may contain `instr`: anything that only computes
 /// on its own bars, and plots. It may not read the broker of a strategy, a
-/// series that only the chart's bars have, when a bar ends or which bar of its
-/// session it is, which are not settled for its own, or random numbers, which
-/// would differ each time the program runs again.
+/// chart-only series, confirmation or session flags, trading days or random
+/// numbers. The VM requires a known requested clock for bare `time_close`.
 fn request_program_allows(instr: &CsilInstr) -> bool {
     let reads_elsewhere = match instr {
         CsilInstr::ReadBuiltin { source, .. } | CsilInstr::ReadBuiltinDynamic { source } => {
             source.is_strategy()
                 || source.chart_bars_only()
-                || source.needs_bar_end()
+                || (source.needs_bar_end() && *source != pinewasm_hir::BuiltinSeries::TimeClose)
                 || source.marks_session_bar()
         }
         CsilInstr::CallPure { func, .. } => {

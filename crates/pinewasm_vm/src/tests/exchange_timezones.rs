@@ -158,7 +158,7 @@ fn a_continuous_session_starts_days_at_new_york_midnight_across_the_change() {
             "indicator(\"T\")\nplot(timeframe.change(\"D\") ? 1 : 0)\n",
             &data
         ),
-        [0, 5, 29, 52]
+        [5, 29, 52]
     );
     // Four-hour buckets would meet the skipped hour: refused.
     let (kind, _) = error(
@@ -174,7 +174,7 @@ fn a_continuous_session_starts_days_at_new_york_midnight_across_the_change() {
             "indicator(\"T\")\nplot(timeframe.change(\"240\") ? 1 : 0)\n",
             &data
         ),
-        [0, 2, 6, 10, 14, 18, 22]
+        [2, 6, 10, 14, 18, 22]
     );
 }
 
@@ -194,22 +194,20 @@ fn a_day_session_groups_days_weeks_and_months_but_not_several_days() {
             "indicator(\"T\")\nplot(timeframe.change(\"D\") ? 1 : 0)\n",
             &data
         ),
-        [0, 78]
+        [78]
     );
     assert_eq!(
         marked(
             "indicator(\"T\")\nplot(timeframe.change(\"W\") ? 1 : 0)\n",
             &data
         ),
-        [0, 78]
+        [78]
     );
-    assert_eq!(
-        marked(
-            "indicator(\"T\")\nplot(timeframe.change(\"M\") ? 1 : 0)\n",
-            &data
-        ),
-        [0]
-    );
+    assert!(marked(
+        "indicator(\"T\")\nplot(timeframe.change(\"M\") ? 1 : 0)\n",
+        &data
+    )
+    .is_empty());
     // `day_session_buckets.rs` covers the timeframes shorter than a day.
     for call in [
         "timeframe.change(\"2D\") ? 1 : 0",
@@ -236,7 +234,7 @@ fn an_overnight_session_needs_a_trading_day_lane_for_its_days() {
     data.trading_day = (0..30)
         .map(|bar| if bar < 23 { monday } else { monday + DAY })
         .collect();
-    assert_eq!(marked(source, &data), [0, 23]);
+    assert_eq!(marked(source, &data), [23]);
 }
 
 #[test]
@@ -248,7 +246,7 @@ fn no_session_on_a_utc_exchange_keeps_the_midnight_walk() {
             "indicator(\"T\")\nplot(timeframe.change(\"D\") ? 1 : 0)\n",
             &data
         ),
-        [0, 24]
+        [24]
     );
     // A non-UTC exchange with no session declared is refused instead.
     let mut data = data;
@@ -276,7 +274,8 @@ fn a_timeframe_no_longer_than_the_charts_is_never_refused() {
         ),
         &data,
     );
-    assert!(values[0].iter().all(|v| *v == Some(1.0)));
+    assert_eq!(values[0][0], Some(0.0));
+    assert!(values[0][1..].iter().all(|v| *v == Some(1.0)));
     assert!(values[1].iter().all(|v| *v == Some(1.0)));
     assert!(values[2].iter().all(|v| *v == Some(1.0)));
     assert!(values[3].iter().all(|v| *v == Some(1.0)));
@@ -295,13 +294,11 @@ fn sub_day_buckets_are_refused_across_a_clock_change() {
     assert_eq!(kind, RuntimeErrorKind::Unsupported);
     assert!(message.contains("changes during them"), "{message}");
     // A day is unaffected: both 01:00 readings fall on 3 November.
-    assert_eq!(
-        marked(
-            "indicator(\"T\")\nplot(timeframe.change(\"D\") ? 1 : 0)\n",
-            &data
-        ),
-        [0]
-    );
+    assert!(marked(
+        "indicator(\"T\")\nplot(timeframe.change(\"D\") ? 1 : 0)\n",
+        &data
+    )
+    .is_empty());
     // Without a clock change in the bars, hours group normally.
     let data = new_york(feed(NOV_3_5H + 2 * HOUR, 30 * 60_000, 6, "30"), "24x7");
     assert_eq!(
@@ -309,7 +306,7 @@ fn sub_day_buckets_are_refused_across_a_clock_change() {
             "indicator(\"T\")\nplot(timeframe.change(\"60\") ? 1 : 0)\n",
             &data
         ),
-        [0, 2, 4]
+        [2, 4]
     );
 }
 
@@ -325,7 +322,7 @@ fn a_zone_that_never_changed_is_utc_for_grouping() {
                 "indicator(\"T\")\nplot(timeframe.change(\"D\") ? 1 : 0)\n",
                 &data
             ),
-            [0, 24],
+            [24],
             "{timezone}"
         );
     }

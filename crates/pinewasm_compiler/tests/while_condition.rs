@@ -525,7 +525,7 @@ fn a_stateful_call_the_loop_cannot_change_runs_once_per_bar() {
 fn per_call_site_history_also_runs_once_per_bar() {
     // Compound history keeps a stored value per bar, and `timeframe.change`
     // its last bucket. The bars open at minutes 13 to 16, so a five-minute
-    // bucket starts on the first and the third.
+    // bucket change occurs only on the third bar.
     for (case, helper, condition, expected) in [
         (
             "history of an expression",
@@ -537,13 +537,13 @@ fn per_call_site_history_also_runs_once_per_bar() {
             "timeframe.change",
             "",
             "timeframe.change(\"5\") and i < 3",
-            [3.0, 0.0, 3.0, 0.0],
+            [0.0, 0.0, 3.0, 0.0],
         ),
         (
             "not timeframe.change",
             "",
             "not timeframe.change(\"5\") and i < 3",
-            [0.0, 3.0, 0.0, 3.0],
+            [3.0, 3.0, 0.0, 3.0],
         ),
         (
             // A tuple element that is then reassigned. Both bands of length 1
@@ -619,7 +619,7 @@ fn per_call_site_history_also_runs_once_per_bar() {
             "timeframe.change in a function, with an argument that changes",
             "fresh(x) =>\n    c = timeframe.change(\"5\")\n    n = x + 1\n    c and n < 4\n",
             "fresh(i)",
-            [3.0, 0.0, 3.0, 0.0],
+            [0.0, 0.0, 3.0, 0.0],
         ),
     ] {
         let script = format!("{helper}int i = 0\nwhile {condition}\n    i += 1\nplot(i)");

@@ -2,7 +2,7 @@
 //!
 //! A same-symbol request for `W`, `nW`, `M` or `nM` groups the chart's bars
 //! by calendar date, as the `pinewasm_vm` interpreter groups them: a bar is
-//! dated by its nominal close minus one millisecond (the request carries no
+//! dated by its calculated close minus one millisecond (the request carries no
 //! `timeClose` or `tradingDay` lane), read on the exchange's clock, but a daily bar
 //! is in the month of the day it covers when the session lies within one local
 //! day; weeks start on Monday, `n` weeks restart at the first Monday of
@@ -374,7 +374,7 @@ const JAN_2024: i64 = 1_704_067_200_000;
 const UNSETTLED: &str =
     "Indicator failure: where this market's session starts each requested bucket is not settled in PineWASM yet";
 const TIMEZONE: &str = "Indicator failure: standalone WebAssembly groups bars only on a fixed-offset exchange clock or a time zone the module carries, and this request's timezone is neither";
-const MONTHLY_CHART: &str = "Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks or months yet";
+const MONTHLY_CHART: &str = "Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks";
 const UNAVAILABLE: &str =
     "Indicator failure: this request.security timeframe is not available in standalone WebAssembly";
 
@@ -495,10 +495,10 @@ fn calendar_literals_in_other_spellings_follow_the_interpreter() {
             assert_matches(&source, &wasm, &bars, "240", exchange, &[]);
         }
     }
-    // A week count with a sign, a leading zero or zero itself: the
+    // A week count with a sign or a leading zero: the
     // interpreter reads each, but the module serves weeks only as a plain
     // count, so it refuses them at build rather than read them differently.
-    for tf in ["+2W", "02W", "0W"] {
+    for tf in ["+2W", "02W"] {
         let error = build(&literal_source(tf)).expect_err(tf);
         assert!(
             error.to_string().ends_with(
@@ -615,14 +615,10 @@ fn a_daily_bar_belongs_to_the_month_of_the_day_it_covers() {
             assert!(starts_a_month(&next, exchange), "{timezone}: {stamp}");
         }
     }
-    // A longer bar goes by its nominal close. The week of Monday 25 August 2025
-    // closes on 1 September when it is stamped at the open.
+    // The week of Monday 25 August 2025 closes in August, even on a
+    // weekly feed stamped at the session open.
     let monday = OCT_31 + 298 * DAY;
-    for (stamp, september) in [
-        (0, false),
-        (5 * HOUR, false),
-        (14 * HOUR + 30 * MINUTE, true),
-    ] {
+    for stamp in [0, 5 * HOUR, 14 * HOUR + 30 * MINUTE] {
         let exchange = Exchange {
             timezone: "UTC-5",
             session: "0930-1600",
@@ -632,7 +628,12 @@ fn a_daily_bar_belongs_to_the_month_of_the_day_it_covers() {
         let data = market_data(&bars, "1W", exchange.timezone, exchange.session);
         let outcome = run(&compile_csil(MONTH_END), &data, &RunOptions::default());
         let opens = outcome.plots[0].values[10] == Value::Float(bars[10].open);
-        assert_eq!(opens, september, "{stamp}");
+        assert!(!opens, "{stamp}");
+        assert_eq!(
+            outcome.plots[0].values[11],
+            Value::Float(bars[11].open),
+            "{stamp}"
+        );
     }
 }
 
@@ -760,7 +761,8 @@ fn a_free_text_default_and_a_held_input_group_by_the_calendar() {
 #[test]
 fn option_spellings_are_served_exactly_where_they_are_canonical() {
     let options = [
-        " w ", "2w", "3m", "5228W", "1220M", "0W", "+2W", "02W", "5229W", "1221M", "0M",
+        " w ", "2w", "3m", "5228W", "1220M", "0W", "+2W", "02W", "5229W", "1221M", "0M", "4H",
+        "abc",
     ];
     let quoted: Vec<String> = options.iter().map(|o| format!("\"{o}\"")).collect();
     let source = format!(
@@ -793,9 +795,15 @@ fn option_spellings_are_served_exactly_where_they_are_canonical() {
                 assert!(interpreter.contains("out of range"), "{interpreter}");
                 assert_eq!(module_error(&wasm, &bars, "240", UTC, &params), UNAVAILABLE);
             }
-            // A sign, a leading zero or a zero count: the interpreter reads
-            // a calendar timeframe the module does not, so it refuses.
-            "0W" | "+2W" | "02W" | "0M" => {
+            // Unknown units and zero counts must not select daily prices.
+            "0W" | "0M" | "4H" | "abc" => {
+                let error = interpreter_error(&source, &bars, "240", UTC, &[choice]);
+                assert!(error.contains("invalid timeframe"), "{error}");
+                assert!(error.contains(text), "{error}");
+                assert_eq!(module_error(&wasm, &bars, "240", UTC, &params), UNAVAILABLE);
+            }
+            // Padded or signed calendar counts are valid in the interpreter.
+            "+2W" | "02W" => {
                 assert!(interpreter_runs_with(&source, &bars, "240", UTC, choice));
                 assert_eq!(
                     module_error(&wasm, &bars, "240", UTC, &params),
@@ -1017,13 +1025,8 @@ fn monthly_bars() -> Vec<Bar> {
 }
 
 #[test]
-fn the_interpreter_joins_february_and_march_on_a_monthly_chart() {
-    // Recorded interpreter behaviour, which the module's status 18 refuses
-    // rather than copy: with no `timeClose`, a monthly bar closes 30 nominal
-    // days after it opens, so the 1 February bar's last millisecond falls on
-    // 2 March (1 March in a leap year) and the bar groups with the
-    // 1 March bar, in 2023, 2024 and 2025 alike. Every other month is its
-    // own bucket.
+fn the_interpreter_keeps_february_and_march_separate_on_a_monthly_chart() {
+    // Each opening value belongs to its own month across leap years.
     let bars = monthly_bars();
     let source = concat!(
         "indicator(\"Monthly\")\n",
@@ -1035,11 +1038,7 @@ fn the_interpreter_joins_february_and_march_on_a_monthly_chart() {
     let values: Vec<Option<f64>> = outcome.plots[0].values.iter().map(cell).collect();
     for (index, bar) in bars.iter().enumerate() {
         let month = index % 12 + 1;
-        let expected = if month == 3 {
-            bars[index - 1].open
-        } else {
-            bar.open
-        };
+        let expected = bar.open;
         assert_eq!(
             values[index],
             Some(expected),
@@ -1049,21 +1048,107 @@ fn the_interpreter_joins_february_and_march_on_a_monthly_chart() {
 }
 
 #[test]
-fn a_calendar_request_on_a_monthly_chart_is_refused_with_its_own_status() {
+fn monthly_bars_close_at_the_calendar_boundary_and_group_by_month() {
+    let bars = monthly_bars();
+    let source = concat!(
+        "strategy(\"Monthly\")\n",
+        "plot(request.security(syminfo.tickerid, \"1M\", close))\n",
+        "plot(request.security(syminfo.tickerid, \"2M\", open, lookahead = barmerge.lookahead_on))\n",
+        "plot(request.security(syminfo.tickerid, \"3M\", open, lookahead = barmerge.lookahead_on))\n",
+        "plot(time_close)\n",
+    );
+    let wasm = build(source).expect("standalone");
+    assert_matches(source, &wasm, &bars, "1M", UTC, &[]);
+    let data = market_data(&bars, "1M", "UTC", "");
+    let outcome = run(&compile_csil(source), &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    for (index, bar) in bars.iter().enumerate() {
+        let value = |plot: usize| cell(&outcome.plots[plot].values[index]);
+        assert_eq!(value(0), Some(bar.close), "{index}");
+        for width in [2, 3] {
+            assert_eq!(
+                value(width - 1),
+                Some(bars[index - index % width].open),
+                "{index}"
+            );
+        }
+        let next = data
+            .time
+            .get(index + 1)
+            .copied()
+            .unwrap_or(1_767_225_600_000);
+        assert_eq!(value(3), Some(next as f64), "{index}");
+    }
+}
+
+#[test]
+fn monthly_bars_follow_the_stock_session_through_clock_changes() {
+    // NYSE first trading days in 2024, at 09:30 New York time.
+    let bars = bars_at(
+        [2, 1, 1, 1, 1, 3, 1, 1, 3, 1, 1, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(i, day)| {
+                let hour = if (3..=10).contains(&i) { 13 } else { 14 };
+                pinewasm_tz::days_from_civil(2024, i64::try_from(i).unwrap() + 1, day) * DAY
+                    + hour * HOUR
+                    + 30 * MINUTE
+            }),
+    );
+    let source = concat!(
+        "strategy(\"Quarter\")\n",
+        "plot(request.security(syminfo.tickerid, \"3M\", open, lookahead = barmerge.lookahead_on))\n",
+        "plot(time_close)\n",
+    );
+    let exchange = Exchange {
+        timezone: "America/New_York",
+        session: "0930-1600:23456",
+    };
+    assert_matches(
+        source,
+        &build(source).expect("standalone"),
+        &bars,
+        "1M",
+        exchange,
+        &[],
+    );
+    let data = market_data(&bars, "1M", exchange.timezone, exchange.session);
+    let outcome = run(&compile_csil(source), &data, &RunOptions::default());
+    for i in 0..12 {
+        assert_eq!(
+            cell(&outcome.plots[0].values[i]),
+            Some(bars[i - i % 3].open),
+            "{i}"
+        );
+    }
+    // June ends on Sunday. The last session closed on Friday, at 20:00 UTC.
+    assert_eq!(
+        data.time_close_at(5),
+        pinewasm_tz::days_from_civil(2024, 6, 28) * DAY + 20 * HOUR
+    );
+}
+
+#[test]
+fn monthly_charts_serve_months_and_refuse_weeks() {
     let bars = monthly_bars();
     for tf in ["M", "W", "3M", "2W"] {
         let source = literal_source(tf);
         let wasm = build(&source).expect("standalone");
         for chart in ["1M", "M", "3M"] {
-            assert_eq!(
-                module_error(&wasm, &bars, chart, UTC, ""),
-                MONTHLY_CHART,
-                "{tf} on {chart}"
-            );
+            if tf.ends_with('W') {
+                assert_eq!(
+                    module_error(&wasm, &bars, chart, UTC, ""),
+                    MONTHLY_CHART,
+                    "{tf} on {chart}"
+                );
+            } else if chart == "3M" && tf == "M" {
+                assert_eq!(module_error(&wasm, &bars, chart, UTC, ""), UNAVAILABLE);
+            } else {
+                assert_matches(&source, &wasm, &bars, chart, UTC, &[]);
+            }
         }
     }
-    // Selected by an input: only the calendar option stops, and only when
-    // it is selected. The chart's own period still runs.
+    // An input can select either the chart's period or its literal name.
     let source = concat!(
         "strategy(\"Monthly option\")\n",
         "tf = input.string(\"\", \"Trend Timeframe\", options = [\"\", \"M\"])\n",
@@ -1077,9 +1162,17 @@ fn a_calendar_request_on_a_monthly_chart_is_refused_with_its_own_status() {
         text: "",
     };
     assert_matches(source, &wasm, &bars, "1M", UTC, &[own]);
-    assert_eq!(
-        module_error(&wasm, &bars, "1M", UTC, "\"trend_timeframe\":1"),
-        MONTHLY_CHART
+    assert_matches(
+        source,
+        &wasm,
+        &bars,
+        "1M",
+        UTC,
+        &[Choice {
+            index: 1,
+            text: "M",
+            ..own
+        }],
     );
     // The numbered status is the runtime's own.
     assert_eq!(pinewasm_aot::status::SECURITY_CALENDAR_CHART, 18);
@@ -1218,12 +1311,11 @@ fn a_period_comparison_guards_a_calendar_request_chosen_from_options() {
     // `M` is not `1M` byte for byte, so on a chart spelled `M` the guard
     // lets the request run for every option but `M` itself. The interpreter
     // groups `3M` and stops on `W` and `2W`, which are below the chart; the
-    // module refuses all three with the monthly chart status, so it never
-    // returns a value where the interpreter refuses, and never copies the
-    // February and March merge.
+    // module groups months too and refuses the weekly options.
     let bars = monthly_bars();
     assert_matches(source, &wasm, &bars, "M", UTC, &[choice(2)]);
-    for index in [0, 1, 3] {
+    assert_matches(source, &wasm, &bars, "M", UTC, &[choice(3)]);
+    for index in [0, 1] {
         let data = market_data(&bars, "M", UTC.timezone, UTC.session);
         let mut run_options = RunOptions::default();
         run_options.inputs.insert(
@@ -1231,15 +1323,11 @@ fn a_period_comparison_guards_a_calendar_request_chosen_from_options() {
             pinewasm_hir::InputValue::String(options[index].to_string()),
         );
         let outcome = run(&compile_csil(source), &data, &run_options);
-        if index == 3 {
-            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-        } else {
-            assert!(
-                outcome.errors[0].message.contains("lower than the chart"),
-                "{:?}",
-                outcome.errors
-            );
-        }
+        assert!(
+            outcome.errors[0].message.contains("lower than the chart"),
+            "{:?}",
+            outcome.errors
+        );
         assert_eq!(
             module_error(
                 &wasm,
@@ -1279,4 +1367,49 @@ fn a_chart_with_no_millisecond_length_fails_a_calendar_module_as_the_interpreter
             }
         }
     }
+}
+
+#[test]
+fn sparse_intraday_requests_wait_for_their_close() {
+    let source = concat!(
+        "strategy(\"Late bucket\")\n",
+        "plot(request.security(syminfo.tickerid, \"60\", close))\n",
+        "plot(request.security(syminfo.tickerid, \"60\", close, gaps = barmerge.gaps_on))\n",
+        "plot(request.security(syminfo.tickerid, \"60\", close + 10))\n",
+        "plot(request.security(syminfo.tickerid, \"60\", close, lookahead = barmerge.lookahead_on))\n",
+        "plot(time_close)\n",
+        "plot(timenow)\n",
+    );
+    let wasm = build(source).expect("standalone");
+    for (start, exchange) in [(JAN_2024, UTC), (JAN_2024 + 870 * MINUTE, SETTLED[2])] {
+        let times = [0, 58, 60, 61, 119, 177, 239, 240, 299, 365, 389];
+        let bars = bars_at(times.map(|m| start + m * MINUTE));
+        assert_matches(source, &wasm, &bars, "1", exchange, &[]);
+    }
+    // Multiple holes just before hour boundaries, including one
+    // across an entire close. Keep the regular developing tail.
+    let bars = walk_missing(301, JAN_2024, MINUTE, |i| {
+        matches!(i, 58 | 59 | 119 | 179..=183)
+    });
+    assert_matches(source, &wasm, &bars, "1", UTC, &[]);
+}
+
+#[test]
+fn a_weekly_bar_ending_in_june_stays_in_june() {
+    // A 09:30 Monday open plus seven days would put the first bar in July.
+    // The final Friday of that week belongs to June.
+    let source = concat!(
+        "strategy(\"Weekly close\")\n",
+        "plot(request.security(syminfo.tickerid, \"M\", open, lookahead = barmerge.lookahead_on))\n",
+        "plot(time_close)\n",
+    );
+    let bars = bars_at([1_719_235_800_000, 1_719_840_600_000]);
+    let exchange = Exchange {
+        timezone: "America/New_York",
+        session: "0930-1600:23456",
+    };
+    let wasm = build(source).expect("weekly chart");
+    assert_matches(source, &wasm, &bars, "1W", exchange, &[]);
+    let data = market_data(&bars, "1W", exchange.timezone, exchange.session);
+    assert_eq!(data.time_close_at(0), 1_719_604_800_000);
 }

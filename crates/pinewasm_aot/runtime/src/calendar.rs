@@ -1,5 +1,5 @@
 //! The timeframe a standalone WebAssembly request names, and the civil
-//! calendar of a timestamp in a fixed-offset timezone.
+//! calendar functions and timestamps evaluated by the module.
 //!
 //! These are what the VM reads for `timeframe.*`, `time_close`,
 //! `timenow` and the calendar functions (`year(t, tz)`, `dayofmonth(t, tz)`,
@@ -287,7 +287,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 }
 
 /// `timestamp(year, month, day, hour, minute, second)` and
-/// `timestamp(timezone, ...)` in a fixed-offset timezone: the epoch
+/// `timestamp(timezone, ...)` with a literal timezone: the epoch
 /// milliseconds the interpreter returns (`PureFunc::Timestamp` and
 /// `PureFunc::TimestampTz`), `na` (`i64::MIN`) where its is. The emitter
 /// passes `na` for a call with an `na` field, so only the arithmetic is here.
@@ -295,24 +295,32 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 /// The fields are read as a wall-clock time and turned into epoch
 /// milliseconds as `pinewasm_vm::session::epoch_ms_from_civil` does, months
 /// carrying into the year and every step checked. The plain form (`zoned`
-/// 0) is that reading in UTC. The timezone form (`zoned` 1) is `na` when the
-/// reading is within two days of the `i64` limits, as the interpreter's
-/// `local_ms_in_range` is, and otherwise moves it by the zone's offset, as
-/// `pinewasm_tz::TimeZone::utc_from_local` does for a fixed zone.
+/// 0) is that reading in UTC. The timezone form is `na` near the `i64`
+/// limits, as in the interpreter. For a fixed offset (`zoned` 1), the
+/// emitter supplies seconds east of UTC. For a named zone with transitions
+/// it supplies the address of the zone's TZif data and its length in bytes.
+/// The VM and this runtime use the same rule for repeated and skipped times.
 ///
 /// A present result is a whole number of seconds, so it is never `i64::MIN`
 /// and never mistaken for `na`.
+///
+/// # Safety
+///
+/// For `zoned > 1`, the next `zoned` bytes starting at `offset_or_address`
+/// must be readable for the lifetime of the instance. The emitter supplies
+/// the address and size of a literal's static TZif data. Neither value
+/// depends on the six input fields or the request.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn standalone_wasm_timestamp(
+pub unsafe extern "C" fn standalone_wasm_timestamp(
     year: i64,
     month: i64,
     day: i64,
     hour: i64,
     minute: i64,
     second: i64,
-    offset_seconds: i64,
-    zoned: i32,
+    offset_or_address: i64,
+    zoned: u32,
 ) -> i64 {
     let Some(local) = epoch_ms_from_civil(year, month, day, hour, minute, second) else {
         return NA;
@@ -324,9 +332,19 @@ pub extern "C" fn standalone_wasm_timestamp(
     if local <= i64::MIN + MARGIN || local >= i64::MAX - MARGIN {
         return NA;
     }
-    local
-        .div_euclid(1000)
-        .saturating_sub(offset_seconds)
+    let zone = if zoned == 1 {
+        pinewasm_tz::TimeZone::Fixed(offset_or_address as i32)
+    } else {
+        // SAFETY: both operands come from the compiler's static table layout.
+        let bytes = unsafe {
+            crate::standalone_wasm::zone_table(offset_or_address as *const u8, zoned as usize)
+        };
+        let Some(zone) = pinewasm_tz::Zone::from_tzif(bytes) else {
+            return NA;
+        };
+        pinewasm_tz::TimeZone::Rules(zone)
+    };
+    zone.utc_from_local(local.div_euclid(1000))
         .saturating_mul(1000)
         .saturating_add(local.rem_euclid(1000))
 }

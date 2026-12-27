@@ -263,7 +263,7 @@ impl Analyzer<'_> {
         // Such a read of a persistent variable gets what the test before this
         // one stored, for example in `count += 1`.
         changing.extend(read_before_stored.into_iter().filter(|symbol| {
-            self.symbols[symbol.0 as usize].persistent && !self.holds_last_bucket(*symbol)
+            self.symbols[symbol.0 as usize].persistent && !self.holds_timeframe_state(*symbol)
         }));
         // A statement mostly depends on the ones before it, so few passes are
         // needed even for a long function.
@@ -290,10 +290,9 @@ impl Analyzer<'_> {
         }
     }
 
-    /// Whether `symbol` is the hidden variable in which `timeframe.change`
-    /// keeps its last bucket (`%tfcN_prev`, see `analyze_timeframe_change`). It
-    /// is that call's per-call-site state, not a variable of the script.
-    fn holds_last_bucket(&self, symbol: SymbolId) -> bool {
+    /// Whether `symbol` holds the last bucket or the first-call flag of
+    /// a `timeframe.change` site (see `analyze_timeframe_change`).
+    fn holds_timeframe_state(&self, symbol: SymbolId) -> bool {
         let symbol = &self.symbols[symbol.0 as usize];
         symbol.persistent && symbol.name.starts_with("%tfc")
     }
@@ -312,7 +311,7 @@ impl Analyzer<'_> {
         let mut collect = |expr: &mut HirExpr| {
             visit_expr(expr, &mut |expr| {
                 let last_bucket = matches!(expr.kind, HirExprKind::ReadVar { symbol, .. }
-                    if self.holds_last_bucket(symbol));
+                    if self.holds_timeframe_state(symbol));
                 if last_bucket || keeps_state(&expr.kind) {
                     spans.push(expr.span);
                 }

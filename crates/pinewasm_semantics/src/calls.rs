@@ -3071,6 +3071,14 @@ impl<'r> Analyzer<'r> {
             }
         }
 
+        if pure == PureFunc::TimeframeInSeconds
+            && checked
+                .first()
+                .is_some_and(|arg| !self.check_const_timeframe(func.name, arg))
+        {
+            return self.error_expr(span);
+        }
+
         // Result rule: decide the result type, coerce int arguments where
         // the rule calls for floats, and materialize omitted defaults.
         let result = func

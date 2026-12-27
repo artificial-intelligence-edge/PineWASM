@@ -402,7 +402,7 @@ pub struct MarketData {
     pub time: Vec<i64>,
     /// Optional host-supplied chart-bar closing instants, epoch milliseconds.
     /// A supplied lane must be bar-aligned, later than each bar's open, and
-    /// no later than the next supplied open. Empty uses nominal duration.
+    /// no later than the next supplied open. For the fallback, see [`Self::time_close_at`].
     #[serde(default, rename = "timeClose")]
     pub time_close: Vec<i64>,
     /// Same-symbol requested-timeframe closing instants, repeated on each
@@ -1068,6 +1068,11 @@ impl MarketData {
                     self.timeframe
                 ))
             })?;
+        let calendar = matches!(session::timeframe_parts(&self.timeframe).1, Some('M' | 'W'));
+        let outside = |open: i64| {
+            open.checked_add(close_offset_ms).is_none()
+                || (calendar && self.chart_close(open, close_offset_ms).is_none())
+        };
         // A supplied time axis must match the bar count and be strictly
         // increasing (bar open times are monotonic). An empty vector opts
         // into synthesis and is always valid.
@@ -1086,9 +1091,13 @@ impl MarketData {
                     )));
                 }
             }
-            if let Some((index, open)) = self.time.iter().copied().enumerate().find(|(_, open)| {
-                self.time_close.is_empty() && open.checked_add(close_offset_ms).is_none()
-            }) {
+            if let Some((index, open)) = self
+                .time
+                .iter()
+                .copied()
+                .enumerate()
+                .find(|(_, open)| self.time_close.is_empty() && outside(*open))
+            {
                 return Err(malformed(format!(
                     "timeframe close time exceeds the i64 timestamp range at bar {index}: open {open}, timeframe `{}`",
                     self.timeframe
@@ -1099,10 +1108,7 @@ impl MarketData {
             let last_open = last_index
                 .and_then(|index| index.checked_mul(MS_PER_DAY))
                 .and_then(|offset| SYNTHETIC_EPOCH_MS.checked_add(offset));
-            if last_open
-                .and_then(|open| open.checked_add(close_offset_ms))
-                .is_none()
-            {
+            if last_open.is_none_or(outside) {
                 return Err(malformed(format!(
                     "timeframe close time exceeds the i64 timestamp range at synthesized bar {} for timeframe `{}`",
                     n - 1,
@@ -1260,22 +1266,39 @@ impl MarketData {
     }
 
     /// The close time (epoch ms) of bar `index`, from `timeClose` when
-    /// supplied, otherwise its open plus the nominal timeframe duration.
-    /// Fallback arithmetic saturates for unvalidated input; execution rejects
-    /// that overflow when no closing-time lane is supplied.
+    /// supplied. Without it weeks and months follow the exchange calendar.
+    /// A single daytime session can shorten its final intraday bar.
+    /// Execution rejects an unrepresentable close before evaluating a script.
     ///
     /// # Panics
     ///
     /// Panics when a supplied `time` or `timeClose` lane is indexed outside
     /// its bounds. Execution validates these lengths before reading them.
     pub fn time_close_at(&self, index: usize) -> i64 {
-        match vm_ops::time_close_lane(&self.time_close, index) {
-            Some(close) => close,
-            None => vm_ops::time_close_fallback(
-                self.time_at(index),
-                timeframe_in_seconds(&self.timeframe),
-            ),
+        if let Some(close) = vm_ops::time_close_lane(&self.time_close, index) {
+            return close;
         }
+        let open = self.time_at(index);
+        let seconds = timeframe_in_seconds(&self.timeframe);
+        let Some(width) = seconds.checked_mul(1000) else {
+            return vm_ops::time_close_fallback(open, seconds);
+        };
+        self.chart_close(open, width).unwrap_or(i64::MAX)
+    }
+
+    fn chart_close(&self, open: i64, width: i64) -> Option<i64> {
+        use pinewasm_tz::ChartPeriod;
+        let period = match session::timeframe_parts(&self.timeframe) {
+            (count, Some('M')) => ChartPeriod::Months(count),
+            (count, Some('W')) => ChartPeriod::Weeks(count),
+            _ if width >= MS_PER_DAY || self.syminfo.session_hours.is_empty() => {
+                return open.checked_add(width);
+            }
+            _ => ChartPeriod::Fixed,
+        };
+        session::session_shape(&self.syminfo.session_hours)
+            .unwrap_or(pinewasm_tz::SessionShape::Absent)
+            .chart_close(&self.exchange_zone(), open, width, period)
     }
 
     /// The exchange timezone, `syminfo.timezone`. [`Self::validate`], which
@@ -8886,6 +8909,9 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<Option<(i64, i64)>, RuntimeError> {
+        if requested_tf != self.data.timeframe.trim() {
+            self.check_script_timeframe(requested_tf, pc)?;
+        }
         let requested = if requested_tf.trim().is_empty() {
             self.data.timeframe.clone()
         } else {
@@ -8914,7 +8940,24 @@ impl Vm {
                     }
                 }
             }
-            return Ok(Some((open, open.saturating_add(chart_step_ms))));
+            if index.is_none() && (!intraday || self.data.day_session().is_none()) {
+                let last = self.bars - 1;
+                let count = self.projected_chart_steps(offset);
+                self.charge_extra_work(budget, count.unsigned_abs(), pc)?;
+                let mut projected = Some(self.data.time_at(last));
+                for _ in 0..count {
+                    projected = projected.and_then(|t| self.data.next_chart_open(t, chart_step_ms));
+                }
+                open = projected.unwrap_or(open);
+            }
+            let close = match index {
+                Some(i) => self.data.time_close_at(i),
+                None => self
+                    .data
+                    .chart_close(open, chart_step_ms)
+                    .unwrap_or(i64::MAX),
+            };
+            return Ok(Some((open, close)));
         }
 
         let Some((target_index, target_time)) =
@@ -8964,19 +9007,57 @@ impl Vm {
                 Err(_) => Err(self.session_clock_error(&requested, pc)),
             };
         }
-        let base_open = match target_index {
-            Some(index) => self.time_function_bucket_open(&requested, index, pc, budget)?,
-            None => Some(Self::bucket_open_from_anchor(
-                self.data.time_at(0),
-                target_time,
-                requested_step_ms,
-            )),
-        };
+        let steps = timeframe_bars_back.saturating_neg();
+        if steps != 0
+            && matches!(chart_calendar_alignment(&requested), resample::CalendarAlignment::Weeks(n) if n > 1)
+        {
+            self.charge_extra_work(budget, steps.unsigned_abs(), pc)?;
+        }
+        let base_open =
+            match target_index {
+                Some(index) => {
+                    let open = self.time_function_bucket_open(&requested, index, pc, budget)?;
+                    if !intraday {
+                        if let Some(times) = self
+                            .time_func_memo
+                            .get(&requested)
+                            .and_then(|memo| memo.calendar_time(&self.data, index, steps))
+                        {
+                            return Ok(Some(times));
+                        }
+                    }
+                    open
+                }
+                None => {
+                    let last = self.bars - 1;
+                    let after = self.projected_chart_steps(bars_back);
+                    self.charge_extra_work(budget, after.unsigned_abs(), pc)?;
+                    self.time_function_bucket_open(&requested, last, pc, budget)?;
+                    if let Some(times) = self.time_func_memo.get(&requested).and_then(|memo| {
+                        memo.projected_time(&self.data, after, chart_step_ms, steps)
+                    }) {
+                        return Ok(Some(times));
+                    }
+                    Some(Self::bucket_open_from_anchor(
+                        self.data.time_at(0),
+                        target_time,
+                        requested_step_ms,
+                    ))
+                }
+            };
         let Some(base_open) = base_open else {
             return Ok(None);
         };
-        let open = Self::time_offset_from_open(base_open, requested_step_ms, timeframe_bars_back);
-        Ok(Some((open, open.saturating_add(requested_step_ms))))
+        if intraday && timeframe_bars_back == 0 && target_index.is_some() {
+            // The first observed trade may come after the bucket opens.
+            let close = self.data.intraday_bucket_end(base_open, requested_step_ms);
+            return Ok(Some((base_open, close)));
+        }
+        Ok(Some(self.data.fixed_bucket_times(
+            base_open,
+            requested_step_ms,
+            steps,
+        )))
     }
 
     fn session_close_for_open(
@@ -9040,13 +9121,11 @@ impl Vm {
         (-500..=5000).contains(&offset)
     }
 
-    fn time_offset_from_open(open: i64, step_ms: i64, offset: i64) -> i64 {
-        let delta = offset.saturating_abs().saturating_mul(step_ms);
-        if offset >= 0 {
-            open.saturating_sub(delta)
-        } else {
-            open.saturating_add(delta)
-        }
+    /// The target is beyond the feed. The two valid negative offsets can
+    /// put it at most 1,000 chart bars past the last supplied bar.
+    fn projected_chart_steps(&self, bars_back: i64) -> i64 {
+        let available = self.bars - 1 - self.bar;
+        (-bars_back).saturating_sub(i64::try_from(available).unwrap_or(i64::MAX))
     }
 
     fn bucket_open_from_anchor(anchor: i64, target_time: i64, step_ms: i64) -> i64 {
@@ -9057,7 +9136,7 @@ impl Vm {
     }
 
     fn chart_open_for_offset(&self, bars_back: i64, step_ms: i64) -> Option<(Option<usize>, i64)> {
-        let target_index = (self.bar as i64).checked_sub(bars_back)?;
+        let target_index = i64::try_from(self.bar).ok()?.checked_sub(bars_back)?;
         if target_index < 0 {
             return None;
         }
@@ -13634,7 +13713,13 @@ impl Vm {
             // timeframe.in_seconds(tf): na argument propagates to na.
             PureFunc::TimeframeInSeconds => match self.pure_str(func, &args[0], pc)? {
                 None => Value::Na,
-                Some(s) => Value::Int(pine_timeframe_in_seconds(s)),
+                Some(s) => {
+                    // The default argument is the trimmed chart period.
+                    if s != self.data.timeframe.trim() {
+                        self.check_script_timeframe(s, pc)?;
+                    }
+                    Value::Int(pine_timeframe_in_seconds(s))
+                }
             },
             // timeframe.from_seconds(seconds): the shortest chart timeframe at
             // least that long; an `na` length gives "0D".
@@ -16846,7 +16931,7 @@ impl Vm {
         }
         let close_offset_ms = timeframe_in_seconds(&self.data.timeframe).checked_mul(1000);
         if close_offset_ms
-            .and_then(|offset| time.checked_add(offset))
+            .and_then(|offset| self.data.chart_close(time, offset))
             .is_none()
         {
             return Err(RuntimeError {

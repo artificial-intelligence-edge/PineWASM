@@ -174,6 +174,13 @@ fn decode_tree(encoded: &str) -> Result<InputActiveExpr, String> {
 }
 
 impl Vm {
+    /// Check a string supplied by the script before any duration conversion.
+    /// A chart's own metadata keeps the host's nominal fallback rules.
+    pub(crate) fn check_script_timeframe(&self, text: &str, pc: usize) -> Result<(), RuntimeError> {
+        pinewasm_hir::check_script_timeframe(text)
+            .map_err(|message| self.fail(RuntimeErrorKind::Unsupported, message, pc))
+    }
+
     /// Resolve a timeframe operand that is not a literal from the run's inputs
     /// and the chart (see [`Vm::security_timeframe`]).
     pub(crate) fn resolve_security_timeframe(
@@ -223,6 +230,7 @@ impl Vm {
                 pc,
             )
         })?;
+        self.check_script_timeframe(selected, pc)?;
         Ok((!selected.is_empty()).then(|| selected.to_owned()))
     }
 
@@ -240,6 +248,11 @@ impl Vm {
             )
         };
         let text = text.filter(|text| !text.is_empty());
+        if let Some(text) = text.as_deref() {
+            if text != self.data.timeframe.trim() || !request_tree_reads_chart(&tree) {
+                self.check_script_timeframe(text, pc)?;
+            }
+        }
         let is_charts = text.as_deref().is_none_or(|text| {
             request_tree_reads_chart(&tree) && bars(text) == bars(&self.data.timeframe)
         });
@@ -481,7 +494,10 @@ impl Vm {
             SelectorTimeframe::Text(text) if is_worked_out(text) => {
                 self.worked_out_timeframe(text, pc)?.text
             }
-            SelectorTimeframe::Text(text) => Some(text.to_owned()),
+            SelectorTimeframe::Text(text) => {
+                self.check_script_timeframe(text, pc)?;
+                Some(text.to_owned())
+            }
         };
         let timeframe = timeframe.unwrap_or_else(|| self.data.timeframe.clone());
         let symbol = if let Some(input) = symbol_input {

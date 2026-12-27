@@ -713,17 +713,16 @@ fn what_a_refusal_advises_is_right_on_every_bar() {
     // all but the last.
     let holes = without(&whole, &[42, 46, 50, 54, 55]);
     for (data, minutes, history) in [(whole, 15, 40), (holes, 15, 40), (new_york, 240, 2)] {
-        // Which requested bar holds a chart bar, and where it ends. Around the clock it
-        // counts from the first chart bar that it holds.
+        // A missing opening trade does not move the end of a scheduled
+        // quarter hour. A day session clips its last bucket at the close.
         let holder = |bar: usize| {
             let minute = data.time[bar] / MINUTE - OPEN;
             (minute.div_euclid(1440), minute.rem_euclid(1440) / minutes)
         };
         let ends = |bar: usize| {
-            let first = (0..=bar).find(|&first| holder(first) == holder(bar));
             let (day, number) = holder(bar);
             let minute = match minutes {
-                15 => data.time[first.expect("a bar")] / MINUTE + 15,
+                15 => (data.time[bar].div_euclid(15 * MINUTE) + 1) * 15,
                 _ => day * 1440 + OPEN + (number * 240 + 240).min(390),
             };
             Some((minute * MINUTE) as f64)

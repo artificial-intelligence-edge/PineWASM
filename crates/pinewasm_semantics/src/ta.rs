@@ -1028,16 +1028,20 @@ impl<'r> Analyzer<'r> {
     /// ```text
     /// %tfcN_tf = <timeframe>                     // only when not a literal
     /// var int %tfcN_prev = na                    // per call site
+    /// var bool %tfcN_seen = false
     /// %tfcN_bucket = time(<timeframe>)
-    /// %tfcN = na(%tfcN_prev) or %tfcN_bucket != %tfcN_prev
+    /// %tfcN = %tfcN_seen and (na(%tfcN_prev) or %tfcN_bucket != %tfcN_prev)
     /// %tfcN_prev := %tfcN_bucket
+    /// %tfcN_seen := true
     /// ```
     ///
-    /// The first execution reports a change. A literal timeframe, or one that
-    /// folds to a `const` string, is passed to `time` as the literal itself,
-    /// so a standalone WebAssembly module can serve a fixed-width one from a
-    /// generated module (`pinewasm_aot`'s projection); any other timeframe is read from
-    /// the temporary on every execution.
+    /// A call needs a previous execution to report a change. A timeframe
+    /// shorter than the chart's gives `na` on every bar, so the previous
+    /// opening time alone cannot distinguish those bars from the first call.
+    ///
+    /// A literal timeframe, or one that folds to a `const` string, goes to
+    /// `time` as a literal so a standalone WebAssembly module can serve a
+    /// fixed width. Other timeframes use a temporary read on every execution.
     ///
     /// The previous bucket is the opening time the call saw when it last
     /// executed, so a timeframe whose value changes between bars reports a
@@ -1167,6 +1171,7 @@ impl<'r> Analyzer<'r> {
         );
 
         let prev = format!("{base}_prev");
+        let seen = format!("{base}_seen");
         let bucket = format!("{base}_bucket");
         let changed = base;
         let lowered = [
@@ -1182,6 +1187,14 @@ impl<'r> Analyzer<'r> {
                 }),
                 span,
             },
+            ast::Stmt::Assign {
+                name: ident(seen.clone()),
+                value: ast::Expr::Bool { value: false, span },
+                is_var: true,
+                is_varip: false,
+                annotation: None,
+                span,
+            },
             // The bucket's opening time: opening times taken under
             // different timeframes stay comparable when the timeframe
             // changes between bars.
@@ -1189,14 +1202,23 @@ impl<'r> Analyzer<'r> {
             declare(
                 &changed,
                 binary(
-                    ast::BinaryOp::Or,
-                    call("na", vec![read(&prev)]),
-                    binary(ast::BinaryOp::Ne, read(&bucket), read(&prev)),
+                    ast::BinaryOp::And,
+                    read(&seen),
+                    binary(
+                        ast::BinaryOp::Or,
+                        call("na", vec![read(&prev)]),
+                        binary(ast::BinaryOp::Ne, read(&bucket), read(&prev)),
+                    ),
                 ),
             ),
             ast::Stmt::Reassign {
-                name: ident(prev.clone()),
+                name: ident(prev),
                 value: read(&bucket),
+                span,
+            },
+            ast::Stmt::Reassign {
+                name: ident(seen),
+                value: ast::Expr::Bool { value: true, span },
                 span,
             },
         ];
@@ -2899,18 +2921,10 @@ impl<'r> Analyzer<'r> {
             }
             return None;
         };
-        // `timeframe_seconds` saturates an absurd numeral to `i64::MAX`, which
-        // the CSIL validator accepts (the tf-seconds param range is 1..=MAX).
-        let secs = timeframe_seconds(value);
-        if secs < 1 {
-            self.e0219(
-                func_name,
-                param_name,
-                format!("`{value}` is not a valid timeframe"),
-                arg.span(),
-            );
+        if let Err(message) = pinewasm_hir::check_script_timeframe(value) {
+            self.e0219(func_name, param_name, message, arg.span());
             return None;
         }
-        Some(secs)
+        Some(timeframe_seconds(value))
     }
 }

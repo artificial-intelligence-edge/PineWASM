@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `a056e691460759096c85f5d44a2fe63000f8de5064de169247747aaedb77914b` |
-| `pinewasm_aot_runtime_broker.wasm` | `abc8a6ca486f9d8cde1801001cd95e299d341008c9ecd482226a3b6ba8e113e5` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `b6c17af1977251ecda4fe0d612609a2becf43d6048adfb49edb09572bd5dc2e0` |
+| `pinewasm_aot_runtime_broker.wasm` | `b5b990330b43baea3812e8aa01d39dd09ad49de444b15949a091f41580842d10` |
 | `pinewasm_aot_runtime_ta.wasm` | `2dfd7955bb25c5589e5e01a9f1961120912a018cb09d5dca7a15a8ff7174d210` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -697,9 +697,12 @@ alike. The module then answers these reads itself:
   timeframe);
 - `timeframe.in_seconds()`, and `timeframe.in_seconds(timeframe.period)` or
   `timeframe.in_seconds(timeframe.main_period)` written out;
-- `time_close`, the bar's open time plus the timeframe's nominal length (a
-  month is 30 days), as the interpreter computes it without a `timeClose`
-  lane, and `timenow`, the last bar's `time_close`;
+- `time_close`, computed on the exchange clock, and `timenow`, the last
+  bar's `time_close`. Weekly and monthly bars end with their period's last
+  trading session, or at the following local midnight on a continuous feed.
+  Fixed widths such as `30D` keep their elapsed length. An intraday bar in
+  a single daytime session ends no later than that session. Only a VM-backed
+  chart accepts a host's explicit `timeClose` lane.
 - `time(timeframe)` over a fixed-width literal, and `timeframe.change`, which
   lowers onto it (below).
 
@@ -745,9 +748,11 @@ answered too, and needs no request timeframe. That holds when every value
 `tf` can take is a literal, an option of a text input with an `options=`
 list, a held text input (below), `na`, or a choice between them, as in
 `timeframe.in_seconds(close > open ? "30S" : "3D")`. The module carries each
-candidate's length in seconds, worked out as the interpreter does, returns
-`na` for `na`, and charges the interpreter's extra unit for each byte after
-the first. Any other string, such as a free-text `input.timeframe` that
+valid candidate's length in seconds, returns `na` for `na` and charges the
+interpreter's extra unit for each byte after the first. Selecting a malformed
+timeframe at an executed call stops the module with its existing unavailable
+timeframe error. This generic status omits the input text, including held
+text. A request with no usable timeframe option cannot run standalone. Any other string, such as a free-text `input.timeframe` that
 the build does not hold or `syminfo.ticker`, keeps `host.vm`.
 
 `time(timeframe)` over a fixed-width literal (`time("240")`, `time("2D")`),
@@ -784,6 +789,13 @@ declares no session. A request without either is refused (`missing required
 field: timezone`), as is one whose `session_hours` is not a session
 specification.
 
+A module that reads `time_close` or `timenow` without grouping bars still
+accepts a timeframe alone. When omitted, `timezone` defaults to UTC and
+`session_hours` to no declared hours. For a weekly or monthly chart, or an
+intraday chart with a single day session, the module needs a fixed offset
+or a zone it carries to find the closing instant. It rejects an unknown
+zone in those cases.
+
 The module groups bars as the interpreter does, on the exchange's clock. It
 reads a fixed-offset `timezone` (`pinewasm_tz::parse_fixed`), and carries the
 rules of the 97 exchange time zones that charting hosts offer
@@ -791,9 +803,9 @@ rules of the 97 exchange time zones that charting hosts offer
 the interpreter), under every name whose data in that release is the same, 226
 in all: `America/Denver` as well as `US/Mountain`, but not `Etc/GMT`, whose
 abbreviation is not that of `Etc/UTC`. Names match without regard to ASCII case
-and to spaces around them. Only a module that can group bars carries the zones,
-in its static tables: about 61 KB. A module whose lanes are all chart-relative
-carries none. The decision for each lane is made when the request fills it, and
+and to spaces around them. A module that can group bars or reads chart
+closes carries one copy of this table, about 61 KB. Other modules omit it.
+The decision for each grouping lane is made when the request fills it, and
 acted on only when a site reading it executes, as in the interpreter:
 
 - a chart-relative lane (`""`, `timeframe.period`, or a timeframe input
@@ -835,10 +847,9 @@ acted on only when a site reading it executes, as in the interpreter:
 #### Calendar weeks and months
 
 A same-symbol request for `W`, `nW`, `M` or `nM` groups bars by calendar
-date, as the interpreter does without a `timeClose` or `tradingDay` lane,
-which a request does not carry: each bar is dated by its nominal close (its
-open plus the chart timeframe's nominal length) minus one millisecond, read on
-the exchange's clock at that instant. In months, a daily bar is dated by the day
+date. A request carries neither `timeClose` nor `tradingDay`. Each bar is
+dated by its calculated close minus one millisecond on the exchange clock,
+using the same calendar as the interpreter. In months, a daily bar is dated by the day
 that it covers instead, when the session lies within one local day (see
 [Exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
 A week starts on Monday; `n` weeks are
@@ -875,19 +886,17 @@ interpreter refuses such a request before any script runs.
 Each calendar lane then decides, in this order, mirroring the interpreter's
 `bucket_refusal_with`:
 
-- on a monthly chart (`1M`, `3M`, ...): status 18, `Indicator failure:
-  standalone WebAssembly does not regroup a monthly chart into calendar weeks
-  or months yet`. The interpreter dates a monthly chart's bar by its open
-  plus a nominal 30 days, which puts the 1 February bar in March with the
-  1 March bar, in leap and other years alike; the module refuses rather than
-  copy that;
+- a weekly request on a monthly chart stops with status 18,
+  `Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks`.
+  A monthly chart can serve months. On a one-month chart, `3M` groups
+  by calendar quarter, including when June's first session falls on June 3.
 - a nominal length below the chart's (`W` on a `2W` or `8D` chart): status
   13, as the interpreter stops such a request. A fixed width below the chart
   is left to the host (`request_timeframes`), but a calendar lane refuses it;
 - a timezone that is neither a fixed offset nor a carried zone: status 17,
   even for the chart's own calendar, because every calendar bucket follows
   the exchange's date;
-- the chart's own calendar (`W` on a `1W` chart, `2W` on a `2W` chart): never
+- the chart's own calendar (`W` on a `1W` chart, `M` on a `1M` chart): never
   refused, whatever the session;
 - otherwise grouped when the session is `24x7` (or `0000-0000`), absent on a
   UTC exchange, or within one local day, and status 16 for anything else.
@@ -914,22 +923,24 @@ reads the exchange timezone, which the request does not carry, and one whose
 timezone is chosen at run time reads a string the module does not have; both
 keep `host.vm`.
 
-`timestamp(year, month, day, hour, minute, second)` and
-`timestamp(timezone, year, ...)` with a timezone literal of those fixed-offset
-forms call the runtime's `standalone_wasm_timestamp`. It does the
-interpreter's arithmetic: months carry into the year, days, hours, minutes and
-seconds out of range carry through, an `na` field or an intermediate that
-leaves `i64` gives `na`, and the timezone form is `na` within two days of the
-`i64` limits before it moves the reading by the literal's offset. The literal
-need not sit right before the call: the projection follows the stack back
-through the call's own block to the `PushStr` that pushed it, so fields
-computed at run time (`timestamp("UTC", year(time, "UTC"), 1, 1, 0, 0)`) are
-served too. A timezone from any other producer, such as `syminfo.timezone` or
-a conditional, and an IANA name keep `host.vm`.
+The six-field `timestamp(year, month, day, hour, minute, second)` uses UTC.
+`timestamp(timezone, year, ...)` accepts a fixed offset or an IANA name as
+a string literal. Both forms call `standalone_wasm_timestamp`. Months carry
+into the year and out-of-range days, hours, minutes and seconds carry through.
+An `na` field or an intermediate outside `i64` gives `na`. The timezone form
+also gives `na` within two days of the `i64` limits before conversion.
+
+The compiler embeds the transition data each literal needs. Aliases share
+one copy. The module and interpreter use the same conversion rules. A
+repeated time maps to the earlier instant and a skipped time uses the offset
+before the change. The projection follows the stack back to a `PushStr` in
+the call's own block, so the fields can vary each bar. An unknown name or a
+timezone from another producer, such as `syminfo.timezone` or a conditional,
+keeps `host.vm`.
 
 A served call is charged what the interpreter charges for it: one unit, then
 one per byte of its string argument after the first, the timezone literal or
-the trimmed timeframe. A `timestamp` in UTC has no string argument. An instruction budget therefore runs out at the same
+the trimmed timeframe. The six-field `timestamp` has no string argument. An instruction budget therefore runs out at the same
 instruction. The interpreter also reserves a string constant's bytes against
 the run's string budget each time it pushes one; a standalone module keeps no
 string budget, for a timezone literal as for any other constant.
@@ -1249,6 +1260,14 @@ lane load at the current bar. The lane is rebuilt on every evaluation from the
 evaluated prefix, so `fraction` behaves as a run over those bars alone.
 Identical plain requests share a lane.
 
+With lookahead off, a higher intraday bucket normally appears when a
+chart bar reaches its scheduled close. If the last trade in the bucket
+comes too early and the next bar opens after a gap, the value first
+appears on that next bar. If a newer value is due on the same bar, it
+takes precedence. The final bar of the evaluated prefix can still show the
+developing bucket. Lookahead on keeps the bucket's value visible from its
+first bar, subject to the gaps setting.
+
 As in the interpreter, a request is settled when it first executes. Each lane
 has a status cell in the scratch region: the runtime leaves either the
 resample's one-time budget charge (one unit per bar for a plain series; for a
@@ -1354,8 +1373,8 @@ from the interpreter:
   A host can find such requests before a run from `request_timeframes` in
   `pinewasm_capabilities` (below).
 - Host-supplied request clocks and feeds (`request_time_close`,
-  `request_bars`) do not exist, so confirmation is never deferred past a
-  bucket's last supplied bar.
+  `request_bars`) require a VM-backed chart. Use that route to withhold the
+  last developing value until an explicit request clock confirms it.
 - The interpreter's resample-cache memory reservation is not modeled; the
   lanes are part of the artifact's fixed per-bar layout.
 - Plain requests share a lane, and its one-time charge, only when they are

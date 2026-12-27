@@ -114,16 +114,20 @@ fn assert_groups_as_walked(data: &MarketData, days: &[i64], width: i64) {
     for bar in 0..walked.len() {
         let (open, close) = walked[bar];
         let last = last_of(bar);
-        if bar == last {
+        let previous = completed;
+        let starts = bar > 0 && walked[bar - 1].0 != open;
+        if starts {
+            completed = Some((bar - 1) as f64);
+        }
+        if bar == last && (data.time_close_at(bar) >= close || bar + 1 == walked.len()) {
             completed = Some(bar as f64);
         }
-        let starts = bar == 0 || walked[bar - 1].0 != open;
         let expected = [
             Some(open as f64),
             Some(close as f64),
             Some(f64::from(u8::from(starts))),
             completed,
-            (bar == last).then_some(bar as f64),
+            completed.filter(|_| completed != previous),
             Some(last as f64),
         ];
         for (plot, expected) in plots.iter().zip(expected) {
@@ -148,9 +152,62 @@ fn intraday_buckets_start_at_the_sessions_open() {
         &data,
     );
     let starts: Vec<f64> = plots[0].iter().flatten().copied().collect();
-    let expected = [0, 12, 24, 36, 48, 60, 72, 78, 90, 102, 114, 126, 138, 150];
+    let expected = [12, 24, 36, 48, 60, 72, 78, 90, 102, 114, 126, 138, 150];
     assert_eq!(starts, expected.map(f64::from));
     assert_eq!(plots[1][72], Some((FRI_8_MAR + LENGTH * MINUTE) as f64));
+}
+
+#[test]
+fn a_missing_last_minute_delays_publication_until_the_next_bar() {
+    let source = concat!(
+        "plot(request.security(syminfo.tickerid, \"60\", close))\n",
+        "plot(request.security(syminfo.tickerid, \"60\", close, gaps = barmerge.gaps_on))\n",
+        "plot(request.security(syminfo.tickerid, \"60\", close + 10))\n",
+        "f() => close + 20\n",
+        "plot(request.security(syminfo.tickerid, \"60\", f()))\n",
+        "plot(request.security(syminfo.tickerid, \"60\", close, lookahead = barmerge.lookahead_on))\n",
+    );
+    for (start, session, zone) in [(0, "24x7", "UTC"), (FRI_8_MAR, STOCK, "America/New_York")] {
+        let times = [0, 58, 60, 61, 119, 177, 239, 240, 299].map(|m| start + m * MINUTE);
+        let mut data = feed("1", session, times.to_vec());
+        data.syminfo.timezone = zone.into();
+        let actual = plots(source, &data);
+        // At 239 both the prior bucket and the new one are due.
+        let expected = [
+            None,
+            None,
+            Some(1.0),
+            Some(1.0),
+            Some(4.0),
+            Some(4.0),
+            Some(6.0),
+            Some(6.0),
+            Some(8.0),
+        ];
+        assert_eq!(actual[0], expected);
+        assert_eq!(
+            actual[1],
+            [
+                None,
+                None,
+                Some(1.0),
+                None,
+                Some(4.0),
+                None,
+                Some(6.0),
+                None,
+                Some(8.0)
+            ]
+        );
+        for (index, extra) in [(2, 10.0), (3, 20.0)] {
+            assert_eq!(actual[index], expected.map(|v| v.map(|n| n + extra)));
+        }
+        assert_eq!(actual[4], [1., 1., 4., 4., 4., 5., 6., 8., 8.].map(Some));
+        // The host can extend the second chart bar to the hour.
+        data.time_close = data.time.iter().map(|open| open + MINUTE).collect();
+        data.time_close[1] = start + 60 * MINUTE;
+        assert_eq!(plots(source, &data)[0][1], Some(1.0));
+    }
 }
 
 #[test]
@@ -429,19 +486,32 @@ fn the_charts_own_period_keeps_its_grid() {
 }
 
 #[test]
-fn the_charts_own_last_bar_keeps_its_length() {
-    // The bar from 15:30 on a 60-minute chart closes at 16:30, however its
-    // close is read. The same bucket on a 30-minute chart closes with the
-    // session.
-    let source = "plot(time_close(\"60\"))\nplot(time_close(\"\"))\nplot(time_close)\n";
-    let last = FRI_8_MAR + 360 * MINUTE;
-    for (chart, step, closes) in [("60", 60, [60; 3]), ("30", 30, [30; 3])] {
-        let plots = plots(source, &feed(chart, STOCK, bars(&[FRI_8_MAR], step)));
-        for (plot, length) in plots.iter().zip(closes) {
-            let expected = (last + length * MINUTE) as f64;
-            assert_eq!(plot.last(), Some(&Some(expected)), "{chart}");
+fn the_charts_own_last_bar_closes_with_the_session() {
+    let source =
+        "plot(time_close(\"60\"))\nplot(time_close(\"\"))\nplot(time_close)\nplot(timenow)\n";
+    for day in [FRI_8_MAR, MON_11_MAR, FRI_1_NOV, MON_4_NOV] {
+        for step in [30, 60] {
+            let data = feed(&step.to_string(), STOCK, bars(&[day], step));
+            for plot in plots(source, &data) {
+                assert_eq!(plot.last(), Some(&Some((day + LENGTH * MINUTE) as f64)));
+            }
+            // An ordinary bar keeps its width.
+            assert_eq!(data.time_close_at(0), day + step * MINUTE);
         }
     }
+    // A host can declare an early close.
+    let mut data = feed("60", STOCK, vec![WED_3_JUL + 180 * MINUTE]);
+    let early = WED_3_JUL + 210 * MINUTE;
+    data.time_close = vec![early];
+    for plot in plots(source, &data) {
+        assert_eq!(plot, [Some(early as f64)]);
+    }
+    // The declared hours make no prediction for an off-session bar.
+    let after = FRI_8_MAR + LENGTH * MINUTE;
+    assert_eq!(
+        feed("60", STOCK, vec![after]).time_close_at(0),
+        after + 60 * MINUTE
+    );
 }
 
 #[test]
@@ -1016,88 +1086,207 @@ fn a_bar_far_after_the_feed_costs_an_instruction_a_day() {
     assert_eq!(error(500), Some(limit));
 }
 
-/// What `time(timeframe)` reads for the bar `count` after bar `bar`, which the
-/// feed does not hold, wherever a day session has no say: the bars after bar `bar`
-/// are the chart's length apart, and buckets of the timeframe's length count from
-/// the feed's first bar.
-fn counted_from_the_first_bar(data: &MarketData, bar: usize, count: i64, timeframe: &str) -> i64 {
-    let length = |timeframe: &str| crate::timeframe_in_seconds(timeframe) * 1_000;
-    let (first, target) = (
-        data.time[0],
-        data.time[bar] + count * length(&data.timeframe),
+#[test]
+fn day_week_and_month_offsets_follow_observed_trading_days() {
+    let friday = WED_3_JUL + 2 * DAY;
+    let monday = WED_3_JUL + 5 * DAY;
+    let data = feed("30", STOCK, bars(&[WED_3_JUL, friday, monday], 30));
+    let source = concat!(
+        "plot(time(\"D\", timeframe_bars_back = 1))\n",
+        "plot(time(\"D\", timeframe_bars_back = -1))\n",
+        "plot(time_close(\"D\", timeframe_bars_back = 1))\n",
+        "plot(time(\"W\", timeframe_bars_back = 1))\n",
+        "plot(time_close(\"W\", timeframe_bars_back = 1))\n",
+        "plot(time(\"W\", timeframe_bars_back = -1))\n",
+        "plot(time(\"M\", timeframe_bars_back = -1))\n",
+        "plot(time_close(\"M\", timeframe_bars_back = -1))\n",
     );
-    target - (target - first) % length(timeframe)
+    let values = plots(source, &data);
+    let at = |plot: usize, bar: usize| values[plot][bar].unwrap() as i64;
+    // Thursday was a holiday, and the session is closed on weekends.
+    assert_eq!(at(0, 13), WED_3_JUL);
+    assert_eq!(at(0, 26), friday);
+    assert_eq!(at(1, 0), friday);
+    assert_eq!(at(1, 13), monday);
+    assert_eq!(at(1, 26), monday + DAY);
+    assert_eq!(at(2, 26), friday + LENGTH * MINUTE);
+    // The first week began before the feed. Its first bar here is Wednesday.
+    assert_eq!(at(3, 26), WED_3_JUL);
+    assert_eq!(at(4, 26), friday + LENGTH * MINUTE);
+    assert_eq!(at(5, 26), monday + 7 * DAY);
+    assert_eq!(at(6, 26), WED_3_JUL + 29 * DAY); // Thu Aug 1
+    assert_eq!(at(7, 26), WED_3_JUL + 58 * DAY + LENGTH * MINUTE); // Fri Aug 30
+
+    let clock = feed("30", STOCK, bars(&[FRI_8_MAR, MON_11_MAR], 30));
+    assert_eq!(
+        offset("time", "\"D\"", 0, -1, &clock)[0],
+        Some(MON_11_MAR as f64)
+    );
+    assert_eq!(
+        offset("time", "\"D\"", 0, 1, &clock)[13],
+        Some(FRI_8_MAR as f64)
+    );
+    let short = feed("30", STOCK, bars(&[FRI_8_MAR], 30));
+    assert_eq!(
+        offset("time", "\"D\"", 0, -1, &short)[0],
+        Some(MON_11_MAR as f64)
+    );
 }
 
 #[test]
-fn any_other_bucket_after_the_feed_counts_from_its_first_bar() {
-    // Monday 1 January 2024, 00:00 UTC.
+fn period_closes_follow_the_last_trading_day_and_real_month_lengths() {
+    let source = concat!(
+        "plot(time_close(\"1W\"))\n",
+        "plot(time_close(\"1M\"))\n",
+        "plot(time_close(\"12M\"))\n",
+        "plot(time_close(\"M\", timeframe_bars_back = 1))\n",
+    );
+    for year in 2023..=2025 {
+        let at = |month, day| pinewasm_tz::days_from_civil(year, month, day) * DAY;
+        let to = pinewasm_tz::days_from_civil(year + 1, 1, 1) * DAY;
+        let mut daily = feed(
+            "D",
+            "24x7",
+            (at(1, 1)..to)
+                .step_by(usize::try_from(DAY).unwrap())
+                .collect(),
+        );
+        daily.syminfo.timezone = "UTC".into();
+        let values = plots(source, &daily);
+        for (i, time) in daily.time.iter().enumerate() {
+            let (_, month, _) = pinewasm_tz::civil_from_days(*time / DAY);
+            let next = if month == 12 { to } else { at(month + 1, 1) };
+            assert_eq!(values[1][i], Some(next as f64), "day {time}");
+            assert_eq!(values[2][i], Some(to as f64), "day {time}");
+            assert_eq!(values[3][i], Some(at(month, 1) as f64), "day {time}");
+        }
+    }
+    // Good Friday was the last weekday of both the week and the month.
+    let thursday = MON_11_MAR + 17 * DAY;
+    let monday = thursday + 4 * DAY;
+    let values = plots(source, &feed("D", STOCK, vec![thursday, monday]));
+    assert_eq!(values[0][0], Some((thursday + LENGTH * MINUTE) as f64));
+    assert_eq!(values[1][0], Some((thursday + LENGTH * MINUTE) as f64));
+    assert_eq!(values[3][1], values[1][0]);
+}
+
+#[test]
+fn a_multi_day_chart_open_does_not_set_the_periods_last_trading_day() {
+    // A week opening on Jan 29 ends in February. The previous weekly
+    // bar opened on Jan 22, while January still ran through Wednesday 31.
+    let jan_22 = FRI_8_MAR - 46 * DAY;
+    let weekly = feed("W", STOCK, vec![jan_22, jan_22 + 7 * DAY]);
+    let closes = plots("plot(time_close(\"M\"))\n", &weekly);
+    assert_eq!(
+        closes[0][0],
+        Some((jan_22 + 9 * DAY + LENGTH * MINUTE) as f64)
+    );
+
+    // The last monthly bar of Q2 opens on June 3. June 28 was a Friday.
+    let june_3 = WED_3_JUL - 30 * DAY;
+    // A monthly open alone does not fix the chart bar's closing date.
+    // Supply the actual closes of the June and July bars.
+    let mut monthly = feed("M", STOCK, vec![june_3, june_3 + 28 * DAY]);
+    monthly.time_close = [25, 58]
+        .map(|days| june_3 + days * DAY + LENGTH * MINUTE)
+        .to_vec();
+    let closes = plots("plot(time_close(\"3M\"))\n", &monthly);
+    assert_eq!(
+        closes[0][0],
+        Some((june_3 + 25 * DAY + LENGTH * MINUTE) as f64)
+    );
+}
+
+#[test]
+fn a_projected_bar_uses_the_same_bucket_as_a_longer_feed() {
     let new_year = 1_704_067_200_000;
-    let new_york = "America/New_York";
-    // Chart, session, timezone, days, and the first and last minute of a day.
-    for (chart, session, timezone, days, from, to) in [
-        // Days and longer on a day session: on its grid and off it, in daily bars
-        // from the open and from midnight, and in weekly ones.
-        ("30", STOCK, new_york, 12, 870, 1_260),
-        ("60", STOCK, new_york, 12, 900, 1_260),
-        ("D", STOCK, new_york, 40, 870, 871),
-        ("D", STOCK, new_york, 40, 0, 1),
-        ("W", STOCK, new_york, 100, 870, 871),
-        // Around the clock, from 05:15, and in bars that open again at midnight.
-        ("15", "24x7", "UTC", 1, 315, 4_000),
-        ("50", "24x7", "UTC", 5, 0, 1_440),
-        ("50", "", "UTC", 5, 0, 1_440),
-        ("D", "24x7", new_york, 40, 300, 301),
-        // Several periods, a session that opens the evening before, and none.
-        ("30", "0900-1130,1230-1500", "UTC", 5, 540, 690),
-        ("30", "1700-1600", new_york, 5, 0, 1_260),
-        ("30", "", new_york, 5, 870, 1_260),
-    ] {
-        let step = crate::timeframe_in_seconds(chart) as usize / 60;
-        let times: Vec<i64> = (0..days)
-            .filter(|day| session != STOCK || day % 7 < 5 && (chart != "W" || day % 7 == 0))
+    let around = |width: i64, start: i64| {
+        let times = (0..8)
             .flat_map(|day| {
-                let minutes = (from..to).step_by(step);
-                minutes.map(move |minute| new_year + day * DAY + minute * MINUTE)
+                (0..1440)
+                    .step_by(usize::try_from(width).unwrap())
+                    .map(move |minute| (day, minute))
             })
+            .filter(|&(day, minute)| day > 0 || minute >= start)
+            .map(|(day, minute)| new_year + day * DAY + minute * MINUTE)
             .collect();
-        for lanes in 0..4 {
-            let last = times.len() - 1 - lanes;
-            let mut data = feed(chart, session, times[..=last].to_vec());
-            data.syminfo.timezone = timezone.to_string();
-            if lanes % 2 == 1 {
-                data.time_close = data.time.iter().map(|open| open + 10 * MINUTE).collect();
+        let mut data = feed(&width.to_string(), "24x7", times);
+        data.syminfo.timezone = "UTC".into();
+        data
+    };
+    let weekday_times = [
+        FRI_8_MAR,
+        MON_11_MAR,
+        MON_11_MAR + DAY,
+        MON_11_MAR + 2 * DAY,
+    ];
+    let mut stamped = feed("D", STOCK, weekday_times.map(|t| t / DAY * DAY).to_vec());
+    stamped.trading_day = stamped.time.clone();
+    let mut late = feed(
+        "240",
+        "0110-2200:23456",
+        (1..15)
+            .filter(|day| day % 7 < 5)
+            .flat_map(|day| (0..6).map(move |bar| new_year + day * DAY + (10 + 240 * bar) * MINUTE))
+            .collect(),
+    );
+    late.syminfo.timezone = "Europe/Berlin".into();
+    late.time_close = late
+        .time
+        .iter()
+        .enumerate()
+        .map(|(i, t)| t + if i % 6 == 5 { 50 } else { 240 } * MINUTE)
+        .collect();
+    for whole in [
+        around(15, 315),
+        around(50, 0),
+        feed("30", STOCK, bars(&weekday_times, 30)),
+        stamped,
+        late,
+    ] {
+        let mut source = String::new();
+        for tf in ["60", "240", "D", "W", "2W", "M", "3M"] {
+            if crate::timeframe_in_seconds(tf) <= crate::timeframe_in_seconds(&whole.timeframe) {
+                continue;
             }
-            if lanes / 2 == 1 {
-                let dates = data.time.iter().map(|open| open / DAY * DAY);
-                data.trading_day = dates.collect();
+            for call in ["time", "time_close"] {
+                source += &format!("plot({call}(\"{tf}\"))\n");
             }
-            let mut source = String::new();
-            let mut expected = Vec::new();
-            for timeframe in ["60", "240", "D", "W", "2W", "M", "3M"] {
-                let seconds = crate::timeframe_in_seconds(timeframe);
-                if seconds as usize <= step * 60 || session == STOCK && seconds < 86_400 {
+        }
+        let reference = plots(&source, &whole);
+        for count in [1, 2, 7, 13, 29] {
+            if count >= whole.bars() {
+                continue;
+            }
+            let projected = source.replace("\"))", &format!("\", bars_back = -{count}))"));
+            for last in [0, 3, 12, 15, 24, 28, 57, whole.bars() - count - 1] {
+                if last + count >= whole.bars() {
                     continue;
                 }
-                for count in [1, 9, 499] {
-                    let open = counted_from_the_first_bar(&data, last, count, timeframe);
-                    for (call, time) in [("time", open), ("time_close", open + seconds * 1_000)] {
-                        let call = format!("{call}(\"{timeframe}\", bars_back = -{count})");
-                        source += &format!("plot(barstate.islast ? {call} : na)\n");
-                        expected.push((call, time));
-                    }
+                let mut data = feed(&whole.timeframe, "", whole.time[..=last].to_vec());
+                data.syminfo = whole.syminfo.clone();
+                data.time_close = whole.time_close.iter().take(last + 1).copied().collect();
+                data.trading_day = whole.trading_day.iter().take(last + 1).copied().collect();
+                let projected = projected
+                    .replace("plot(", "plot(barstate.islast ? ")
+                    .replace("))", ") : na)");
+                let values = plots(&projected, &data);
+                for (i, (real, future)) in reference.iter().zip(values.iter()).enumerate() {
+                    assert_eq!(
+                        future[last],
+                        real[last + count],
+                        "{}: {last} + {count}, {}",
+                        whole.timeframe,
+                        projected.lines().nth(i).unwrap()
+                    );
                 }
-            }
-            for (plot, (call, time)) in plots(&source, &data).iter().zip(expected) {
-                let context = format!("{call}: {chart} `{session}` {timezone}, lanes {lanes}");
-                assert_eq!(plot[last], Some(time as f64), "{context}");
             }
         }
     }
 }
 
 #[test]
-fn the_count_from_the_first_bar_finds_these_buckets_of_a_longer_feed() {
+fn projected_bars_handle_short_last_bars_and_clock_changes() {
     // Monday 1 January 2024, 00:00 UTC.
     let new_year = 1_704_067_200_000;
     let chart = |chart: &str, session: &str, timezone: &str, times: Vec<i64>| {
@@ -1137,6 +1326,80 @@ fn the_count_from_the_first_bar_finds_these_buckets_of_a_longer_feed() {
         data.time_close = whole.time_close.iter().take(last + 1).copied().collect();
         let call = format!("time(\"{timeframe}\", bars_back = -1)");
         assert_eq!(on_the_last_bar(&call, &data), open, "{call}, {last}");
+    }
+}
+
+#[test]
+fn a_chart_cut_short_keeps_the_grid_and_the_first_observed_open() {
+    let midnight = 1_704_067_200_000; // Monday 1 January 2024
+    let times = (0..16).map(|i| midnight + (315 + 15 * i) * MINUTE);
+    let mut data = feed("15", "24x7", times.collect());
+    data.syminfo.timezone = "UTC".into();
+    for (tf, minute) in [("60", 540), ("240", 480), ("D", 315)] {
+        assert_eq!(
+            on_the_last_bar(&format!("time(\"{tf}\", bars_back = -1)"), &data),
+            midnight + minute * MINUTE
+        );
+    }
+    // The same last bar in a feed extending back through the preceding
+    // day has an observed midnight. The grid starts over each day.
+    let times = (0..112).map(|i| midnight - DAY + (315 + 15 * i) * MINUTE);
+    let mut longer = feed("15", "24x7", times.collect());
+    longer.syminfo.timezone = "UTC".into();
+    assert_eq!(
+        on_the_last_bar("time(\"D\", bars_back = -1)", &longer),
+        midnight
+    );
+    // A partial first day opens with its first observed bar. Once the
+    // next day starts the grid is local midnight.
+    assert_eq!(
+        on_the_last_bar("time(\"D\", bars_back = -60)", &data),
+        midnight + DAY
+    );
+    let future = offset("time", "\"D\"", -501, 0, &data);
+    assert!(future.iter().all(Option::is_none));
+    assert_eq!(
+        on_the_last_bar("time(\"D\", bars_back = -500)", &data),
+        midnight + 5 * DAY
+    );
+}
+
+#[test]
+fn projected_and_observed_offsets_share_the_same_weekday_calendar() {
+    for (friday, monday) in [
+        (FRI_8_MAR, MON_11_MAR),
+        (MON_11_MAR + 4 * DAY, MON_11_MAR + 7 * DAY),
+        (FRI_1_NOV, MON_4_NOV),
+    ] {
+        let data = feed("30", STOCK, bars(&[friday], 30));
+        for tf in ["D", "W"] {
+            let next = format!("time(\"{tf}\", bars_back = -1)");
+            assert_eq!(on_the_last_bar(&next, &data), monday);
+            let prior = format!("time(\"{tf}\", bars_back = -1, timeframe_bars_back = 1)");
+            assert_eq!(on_the_last_bar(&prior, &data), friday);
+        }
+        assert_eq!(
+            on_the_last_bar("time_close(\"D\", bars_back = -1)", &data),
+            monday + LENGTH * MINUTE
+        );
+    }
+}
+
+#[test]
+fn multiweek_offsets_cross_the_short_final_block_once() {
+    let monday = 1_735_516_800_000; // Monday 30 December 2024, UTC
+    let mut data = feed("D", "24x7", vec![monday]);
+    data.syminfo.timezone = "UTC".into();
+    // The last two-week block of 2024 starts on its 53rd Monday.
+    for (by, start, end) in [(1, -14, 0), (0, 0, 7), (-1, 7, 21), (-2, 21, 35)] {
+        assert_eq!(
+            offset("time", "\"2W\"", 0, by, &data)[0],
+            Some((monday + start * DAY) as f64)
+        );
+        assert_eq!(
+            offset("time_close", "\"2W\"", 0, by, &data)[0],
+            Some((monday + end * DAY) as f64)
+        );
     }
 }
 
@@ -1242,9 +1505,16 @@ fn the_charts_next_bar_follows_a_clock_that_changes_inside_the_session() {
                 let steps = |count: i64| data.time[last] + count * 15 * MINUTE;
                 let call = |name, more| format!("{name}(\"\", bars_back = -{count}{more})");
                 let context = format!("{session}, {bars} bars, {count} on");
+                // The last bar of Saturday ends at 23:59, even before
+                // a Sunday whose clock change prevents counting its bars.
+                let close = if steps(count + 1) == saturday + DAY {
+                    saturday + DAY - MINUTE
+                } else {
+                    steps(count + 1)
+                };
                 for (call, open) in [
                     (call("time", ""), steps(count)),
-                    (call("time_close", ""), steps(count + 1)),
+                    (call("time_close", ""), close),
                     (call("time", ", timeframe_bars_back = -2"), steps(count + 2)),
                 ] {
                     assert_eq!(on_the_last_bar(&call, &data), open, "{context}: {call}");
@@ -1343,4 +1613,132 @@ fn a_live_session_refuses_the_first_bar_outside_its_hours() {
     let error = outcome.errors.first().expect("a refusal");
     assert_eq!(error.kind, RuntimeErrorKind::Unsupported);
     assert!(error.message.contains("bar 78"), "{}", error.message);
+}
+
+#[test]
+fn a_monthly_chart_publishes_every_month_including_february() {
+    let open = |i: i64| pinewasm_tz::days_from_civil(2022 + i / 12, i % 12 + 1, 1) * DAY;
+    let mut data = feed("1M", "24x7", (0..60).map(open).collect());
+    data.syminfo.timezone = "UTC".into();
+    let values = plots(
+        "plot(request.security(syminfo.tickerid, \"1M\", close))\nplot(request.security(syminfo.tickerid, timeframe.period, close))\nplot(time_close)\n",
+        &data,
+    );
+    for (i, &price) in data.close.iter().enumerate() {
+        assert_eq!(values[0][i], Some(price), "literal month at {i}");
+        assert_eq!(values[1][i], Some(price), "chart period at {i}");
+        assert_eq!(
+            values[2][i],
+            Some(open(i64::try_from(i).unwrap() + 1) as f64),
+            "end at {i}"
+        );
+    }
+}
+
+#[test]
+fn a_multi_month_chart_ends_on_the_exchange_calendar() {
+    // First quarters include the spring offset change. The exchange sees
+    // midnight on April 1 at 04:00 UTC, one hour earlier than in January.
+    let unix = |year, month, hour: i64| {
+        pinewasm_tz::days_from_civil(year, month, 1) * DAY + hour * 60 * MINUTE
+    };
+    let mut data = feed("3M", "24x7", vec![unix(2023, 1, 5), unix(2024, 1, 5)]);
+    assert_eq!(data.time_close_at(0), unix(2023, 4, 4));
+    assert_eq!(data.time_close_at(1), unix(2024, 4, 4));
+    data.timeframe = "30D".into();
+    assert_eq!(data.time_close_at(1), data.time[1] + 30 * DAY);
+    data.timeframe = "M".into();
+    data.time_close = data.time.iter().map(|t| t + 27 * DAY).collect();
+    assert_eq!(data.time_close_at(0), data.time_close[0]);
+    assert_eq!(data.time_close_at(1), data.time_close[1]);
+}
+
+#[test]
+fn a_projected_june_month_stays_in_the_same_quarter() {
+    let may = WED_3_JUL - 63 * DAY; // May 1 at 09:30 in New York
+    let june = WED_3_JUL - 30 * DAY; // June 3, the first trading day
+    let july = WED_3_JUL - 2 * DAY;
+    let june_close = june + 25 * DAY + LENGTH * MINUTE; // Friday June 28
+    for supplied in [false, true] {
+        let mut full = feed("M", STOCK, vec![may, june, july]);
+        let mut short = feed("M", STOCK, vec![may]);
+        if supplied {
+            full.time_close = vec![
+                may + 30 * DAY + LENGTH * MINUTE,
+                june_close,
+                july + 30 * DAY + LENGTH * MINUTE,
+            ];
+            short.time_close = vec![full.time_close[0]];
+        }
+        for (call, expected) in [("time", may), ("time_close", june_close)] {
+            let observed = offset(call, "\"3M\"", -1, 0, &full)[0];
+            assert_eq!(
+                observed,
+                Some(expected as f64),
+                "{call}, supplied={supplied}"
+            );
+            assert_eq!(
+                offset(call, "\"3M\"", -1, 0, &short)[0],
+                observed,
+                "{call}, supplied={supplied}"
+            );
+        }
+        assert_eq!(
+            offset("time_close", "\"3M\"", 0, 1, &full)[2],
+            Some(june_close as f64)
+        );
+    }
+}
+
+#[test]
+fn a_projected_monthly_close_uses_the_same_exchange_boundary_as_an_observed_one() {
+    let may = WED_3_JUL - 63 * DAY;
+    let june = WED_3_JUL - 30 * DAY;
+    let end = june + 25 * DAY + LENGTH * MINUTE; // June 28 at 16:00 EDT
+    let mut full = feed("M", STOCK, vec![may, june]);
+    let short = feed("M", STOCK, vec![may]);
+    for (bars, periods) in [(-1, 0), (0, -1)] {
+        for chart in [&short, &full] {
+            assert_eq!(
+                offset("time_close", "\"M\"", bars, periods, chart)[0],
+                Some(end as f64)
+            );
+        }
+    }
+    let friday = end - 3 * 60 * MINUTE; // a host-supplied early close
+    full.time_close = vec![may + 30 * DAY + LENGTH * MINUTE, friday];
+    assert_eq!(
+        offset("time_close", "\"M\"", -1, 0, &full)[0],
+        Some(friday as f64)
+    );
+}
+
+#[test]
+fn a_supplied_trading_day_and_a_supplied_close_have_different_jobs() {
+    let june = WED_3_JUL - 30 * DAY;
+    let july = WED_3_JUL - DAY;
+    let mut data = feed("M", STOCK, vec![june, july]);
+    // The first host close is in July. Its explicit trading date is in June.
+    let close = july - DAY;
+    data.time_close = vec![close, WED_3_JUL + 28 * DAY];
+    assert_eq!(offset("time", "\"3M\"", 0, 0, &data)[1], Some(june as f64));
+    data.trading_day = vec![(june / DAY + 25) * DAY, july / DAY * DAY];
+    assert_eq!(offset("time", "\"3M\"", 0, 0, &data)[1], Some(july as f64));
+    assert_eq!(offset("time", "\"3M\"", 0, 1, &data)[1], Some(june as f64));
+    assert_eq!(
+        offset("time_close", "\"M\"", 0, 1, &data)[1],
+        Some(close as f64)
+    );
+}
+
+#[test]
+fn a_projected_thirty_day_bar_keeps_its_fixed_width_across_a_clock_change() {
+    let start = FRI_8_MAR - 10 * DAY;
+    let full = feed("30D", "24x7", vec![start, start + 30 * DAY]);
+    let short = feed("30D", "24x7", vec![start]);
+    for (call, days) in [("time", 30), ("time_close", 60)] {
+        let observed = offset(call, "\"30D\"", -1, 0, &full)[0];
+        assert_eq!(observed, Some((start + days * DAY) as f64));
+        assert_eq!(offset(call, "\"30D\"", -1, 0, &short)[0], observed);
+    }
 }

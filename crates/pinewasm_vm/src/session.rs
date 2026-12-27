@@ -7,9 +7,8 @@
 /// empty trimmed string or an unrecognized trailing ASCII unit gives one day.
 /// A malformed numeric part uses a multiplier of one under the selected unit
 /// (one minute for the bare form). Valid multipliers are clamped below at one,
-/// and duration products saturate at `i64::MAX`. `1M` is treated as 30 days for
-/// close-time arithmetic: a fixed nominal month, with calendar-aware month length
-/// not modelled.
+/// and duration products saturate at `i64::MAX`. `1M` has a nominal width
+/// of 30 days. The end of a monthly chart bar follows the exchange calendar.
 pub fn timeframe_in_seconds(tf: &str) -> i64 {
     timeframe_seconds_trimmed_bytes(tf.trim().as_bytes())
 }
@@ -19,8 +18,8 @@ pub fn timeframe_in_seconds(tf: &str) -> i64 {
 pub const PINE_MONTH_SECONDS: i64 = 2_628_003;
 
 /// What Pine's `timeframe.in_seconds` returns for `tf`: [`timeframe_in_seconds`],
-/// except that a month is [`PINE_MONTH_SECONDS`]. Requests and bar close times
-/// keep measuring with the 30-day month of [`timeframe_in_seconds`].
+/// except that a month is [`PINE_MONTH_SECONDS`]. Request comparisons
+/// keep the 30-day month of [`timeframe_in_seconds`].
 pub fn pine_timeframe_in_seconds(tf: &str) -> i64 {
     let bytes = tf.trim().as_bytes();
     match bytes.split_last() {

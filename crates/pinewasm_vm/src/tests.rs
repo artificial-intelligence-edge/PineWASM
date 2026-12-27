@@ -21609,15 +21609,10 @@ fn security_gaps_on_lookahead_on_emits_at_requested_bucket_start() {
 
 #[test]
 fn security_literal_at_chart_is_not_reinterpreted_as_chart_timeframe() {
-    let program = compile(
+    let codes = security_error_codes(
         "//@version=6\nindicator(\"S\")\nplot(request.security(\"EXCHANGE:ACME\", \"@chart\", close))\n",
     );
-    let mut data = nine_daily_closes();
-    data.request_data
-        .insert("security/EXCHANGE:ACME/@chart/close".into(), vec![44.0; 9]);
-    let outcome = run(&program, &data, &RunOptions::default());
-    assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
-    assert_eq!(floats(&outcome.plots[0].values), vec![Some(44.0); 9]);
+    assert!(codes.iter().any(|code| code == "E0242"), "got {codes:?}");
 }
 
 #[test]
@@ -24197,7 +24192,6 @@ fn a_month_in_timeframe_in_seconds() {
         (" 3M ", 7_884_009.0),
         ("12M", 31_536_036.0),
         ("24M", 63_072_072.0),
-        ("0M", 2_628_003.0),
         ("4000000000000M", i64::MAX as f64),
         ("30D", 2_592_000.0),
         ("1W", 604_800.0),
@@ -24539,15 +24533,15 @@ fn a_week_from_seconds_changes_with_the_calendar_week() {
 fn timeframe_change_opens_calendar_months_quarters_and_years() {
     // Daily bars from Thursday 2024-01-25 through 2024-12-31 (342 bars).
     let data = spaced_feed(THU_2024_01_25, DAY_MS, 342, "1D");
-    // The first bar, then the first day of each month: Feb 1 is day 7, and
+    // The first day of each new month: Feb 1 is day 7, and
     // 2024 is a leap year.
-    let month_starts = [0, 7, 36, 67, 97, 128, 158, 189, 220, 250, 281, 311];
+    let month_starts = [7, 36, 67, 97, 128, 158, 189, 220, 250, 281, 311];
     assert_eq!(timeframe_change_bars("M", &data), month_starts);
     assert_eq!(timeframe_change_bars("1M", &data), month_starts);
     // Quarters open on Apr 1, Jul 1 and Oct 1.
-    assert_eq!(timeframe_change_bars("3M", &data), [0, 67, 158, 250]);
+    assert_eq!(timeframe_change_bars("3M", &data), [67, 158, 250]);
     // A 12-month bucket is the calendar year: nothing reopens inside 2024.
-    assert_eq!(timeframe_change_bars("12M", &data), [0]);
+    assert!(timeframe_change_bars("12M", &data).is_empty());
 }
 
 #[test]
@@ -24555,22 +24549,13 @@ fn timeframe_change_opens_monday_weeks() {
     // Thursday 2024-01-25 to Sunday 2024-03-10: Mondays are 4 days apart
     // from the first bar, then every 7.
     let data = spaced_feed(THU_2024_01_25, DAY_MS, 46, "1D");
-    assert_eq!(
-        timeframe_change_bars("W", &data),
-        [0, 4, 11, 18, 25, 32, 39]
-    );
-    assert_eq!(
-        timeframe_change_bars("1W", &data),
-        [0, 4, 11, 18, 25, 32, 39]
-    );
+    assert_eq!(timeframe_change_bars("W", &data), [4, 11, 18, 25, 32, 39]);
+    assert_eq!(timeframe_change_bars("1W", &data), [4, 11, 18, 25, 32, 39]);
     // Two-week blocks restart at the first Monday of the year (2024-01-01),
     // so they open on Jan 29 (bar 4), Feb 12 and Feb 26.
-    assert_eq!(timeframe_change_bars("2W", &data), [0, 4, 18, 32]);
+    assert_eq!(timeframe_change_bars("2W", &data), [4, 18, 32]);
     // Seven days is not a week: it walks from the first bar's day.
-    assert_eq!(
-        timeframe_change_bars("7D", &data),
-        [0, 7, 14, 21, 28, 35, 42]
-    );
+    assert_eq!(timeframe_change_bars("7D", &data), [7, 14, 21, 28, 35, 42]);
 }
 
 #[test]
@@ -24580,21 +24565,21 @@ fn timeframe_change_walks_fixed_widths_on_the_exchange_clock() {
     let hourly = spaced_feed(THU_2024_01_25 + 13 * 3_600_000, 3_600_000, 30, "60");
     assert_eq!(
         timeframe_change_bars("240", &hourly),
-        [0, 3, 7, 11, 15, 19, 23, 27]
+        [3, 7, 11, 15, 19, 23, 27]
     );
     // A width that does not divide a day restarts at midnight: 420 minutes
     // opens at 00:00, 07:00, 14:00 and 21:00 each day.
-    assert_eq!(timeframe_change_bars("420", &hourly), [0, 1, 8, 11, 18, 25]);
+    assert_eq!(timeframe_change_bars("420", &hourly), [1, 8, 11, 18, 25]);
     // A day opens at the exchange's midnight: three hours east of UTC, that
     // is 21:00 UTC.
     let mut east = hourly.clone();
     east.syminfo.timezone = "UTC+3".to_string();
     east.syminfo.session_hours = "24x7".to_string();
-    assert_eq!(timeframe_change_bars("D", &east), [0, 8]);
-    assert_eq!(timeframe_change_bars("D", &hourly), [0, 11]);
+    assert_eq!(timeframe_change_bars("D", &east), [8]);
+    assert_eq!(timeframe_change_bars("D", &hourly), [11]);
     // Two days walk from the first bar's day.
     let daily = spaced_feed(THU_2024_01_25, DAY_MS, 9, "1D");
-    assert_eq!(timeframe_change_bars("2D", &daily), [0, 2, 4, 6, 8]);
+    assert_eq!(timeframe_change_bars("2D", &daily), [2, 4, 6, 8]);
 }
 
 #[test]
@@ -24606,15 +24591,14 @@ fn timeframe_change_follows_the_trading_day_lane() {
     data.trading_day = (0..10).map(|bar| THU_2024_01_25 + bar * DAY_MS).collect();
     // Trading days Jan 25 .. Feb 3: February opens on bar 7, whose bar
     // opened on Jan 31 at 22:00.
-    assert_eq!(timeframe_change_bars("M", &data), [0, 7]);
+    assert_eq!(timeframe_change_bars("M", &data), [7]);
 }
 
 #[test]
 fn timeframe_change_is_time_opening_a_new_bucket() {
-    // For every timeframe, the call is true exactly when `time(timeframe)`
-    // differs from the previous bar's, on the first bar, and on every bar
-    // where `time` has no bucket to report: a timeframe below the chart's
-    // reads `na`, and each chart bar opens a new period of it.
+    // After the first bar, the call is true when the bucket opens at a
+    // different time. Below the chart's timeframe, `time` reads `na` and
+    // every subsequent chart bar opens a new period.
     let hourly = spaced_feed(THU_2024_01_25 + 5 * 3_600_000, 3_600_000, 24 * 40, "60");
     let daily = spaced_feed(THU_2024_01_25, DAY_MS, 400, "1D");
     for (timeframe, data) in [
@@ -24635,7 +24619,7 @@ fn timeframe_change_is_time_opening_a_new_bucket() {
         ("", &daily),
     ] {
         let source = format!(
-            "indicator(\"T\")\nt = time(\"{timeframe}\")\nplot(timeframe.change(\"{timeframe}\") == (bar_index == 0 or na(t) or t != t[1]) ? 1.0 : 0.0)\n"
+            "indicator(\"T\")\nt = time(\"{timeframe}\")\nplot(timeframe.change(\"{timeframe}\") == (bar_index > 0 and (na(t) or t != t[1])) ? 1.0 : 0.0)\n"
         );
         let outcome = run(&compile(&source), data, &RunOptions::default());
         assert!(
@@ -24671,8 +24655,9 @@ fn timeframe_change_nested_in_its_own_timeframe_compiles() {
     ] {
         let outcome = run(&compile(source), &data, &RunOptions::default());
         assert!(outcome.errors.is_empty(), "{source}: {:?}", outcome.errors);
-        // On daily bars every bar opens a day, so the outer timeframe is
-        // always "M": the first bar and the first day of each month.
+        // The inner call starts false, then changes every day. The first week
+        // and month both start at the feed's first bar, so switching from
+        // "W" to "M" on bar 1 leaves the opening time unchanged.
         let bars: Vec<usize> = floats(&outcome.plots[0].values)
             .iter()
             .enumerate()
@@ -25739,11 +25724,9 @@ fn time_close_function_is_bucket_open_plus_one_day() {
 
 #[test]
 fn time_function_weekly_buckets_share_one_open_time() {
-    // Nine daily bars, "1W" timeframe: the resample groups days 0..6 into weekly
-    // bucket 0 (open = day-0 open) and days 7..8 into bucket 1 (open = day-7
-    // open) — see the `resample` unit tests. Every chart bar in a bucket reports
-    // that bucket's OPEN time, so `time("1W")` is a step function, NOT the bar's
-    // own daily open. `time_close("1W")` adds one week (7 * 86_400_000).
+    // These daily bars are stamped on Sunday at 12:26:40 UTC and
+    // close the following day, so they begin a calendar week. Its last
+    // instant is before midnight at the end of the next Sunday.
     const DAY: i64 = 86_400_000;
     const WEEK: i64 = 7 * DAY;
     const T0: i64 = 1_600_000_000_000;
@@ -25772,21 +25755,11 @@ fn time_function_weekly_buckets_share_one_open_time() {
         ],
         "time(\"1W\") reports the weekly bucket open, shared across its bars"
     );
-    // time_close("1W") = bucket open + one week.
+    let monday = 1_600_646_400_000; // 2020-09-21 00:00 UTC
     assert_eq!(
         floats(&outcome.plots[1].values),
-        vec![
-            f(b0 + WEEK),
-            f(b0 + WEEK),
-            f(b0 + WEEK),
-            f(b0 + WEEK),
-            f(b0 + WEEK),
-            f(b0 + WEEK),
-            f(b0 + WEEK),
-            f(b1 + WEEK),
-            f(b1 + WEEK),
-        ],
-        "time_close(\"1W\") = weekly bucket open + 7 days"
+        [vec![f(monday); 7], vec![f(monday + WEEK); 2]].concat(),
+        "time_close(\"1W\") is the next Monday at midnight"
     );
 }
 

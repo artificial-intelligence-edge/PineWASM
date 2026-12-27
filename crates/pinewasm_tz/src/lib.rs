@@ -647,7 +647,72 @@ pub enum SessionShape {
     Overnight,
 }
 
+/// How the chart's bars are dated in the absence of closing times. Weeks
+/// and months follow the exchange calendar, even when a fixed number of
+/// days would have the same nominal duration.
+#[derive(Clone, Copy)]
+pub enum ChartPeriod {
+    Fixed,
+    Weeks(i64),
+    Months(i64),
+}
+
 impl SessionShape {
+    /// A chart bar's close in the absence of a supplied close. A calendar
+    /// bar extends through its last trading day. A shorter-than-daily
+    /// bar in a day session cannot extend past the end of that session.
+    /// `None` means that the timestamp would be outside the range of i64.
+    pub fn chart_close(
+        self,
+        zone: &TimeZone<'_>,
+        open: i64,
+        width_ms: i64,
+        period: ChartPeriod,
+    ) -> Option<i64> {
+        let nominal = open.checked_add(width_ms)?;
+        if !matches!(period, ChartPeriod::Fixed) {
+            let day = match self.day_end() {
+                Some(end) => covered_day(zone, end, open),
+                None => {
+                    let offset = i64::from(zone.offset_at(open.div_euclid(1000)));
+                    open.saturating_add(offset * 1000).div_euclid(DAY * 1000)
+                }
+            };
+            let end = match period {
+                ChartPeriod::Months(months) => month_start(day, months),
+                ChartPeriod::Weeks(weeks) => week_end(week_bucket_of_day(day, weeks), weeks),
+                ChartPeriod::Fixed => return Some(nominal),
+            };
+            let close = self.close_before(zone, end)?;
+            // A bar stamped after the period's last session is off its grid.
+            return Some(if close > open { close } else { nominal });
+        }
+        if let Self::SinglePeriod(session) = self {
+            if width_ms < DAY * 1000 {
+                if let Ok(day) = session.bucket(zone, open, DAY * 1000) {
+                    return Some(nominal.min(day.close_ms));
+                }
+            }
+        }
+        Some(nominal)
+    }
+
+    /// The close of the last trading day before the local date `end`.
+    /// Only a single period specifies which weekdays to skip. Without a
+    /// closing hour, count to the start of the next date.
+    pub fn close_before(self, zone: &TimeZone<'_>, end: i64) -> Option<i64> {
+        end.checked_mul(DAY)?;
+        let (day, minute) = match self {
+            Self::SinglePeriod(session) => {
+                (session.trading_day_after(end, -1), session.close_minute)
+            }
+            Self::SeveralPeriods { day_end } => (end.checked_sub(1)?, day_end),
+            _ => (end, 0),
+        };
+        let local = day.checked_mul(DAY)?.checked_add(i64::from(minute) * 60)?;
+        zone.utc_from_local(local).checked_mul(1000)
+    }
+
     /// Whether every period opens and closes within one local day, so that
     /// each bar belongs to the trading day of its own local date.
     pub fn within_one_day(self) -> bool {
@@ -920,6 +985,56 @@ pub fn covered_day(zone: &TimeZone<'_>, day_end: u16, time_ms: i64) -> i64 {
     let local = time_ms.saturating_add(offset * 1000);
     let ended = local.rem_euclid(DAY_MS) >= i64::from(day_end) * 60_000;
     local.div_euclid(DAY_MS) + i64::from(ended)
+}
+
+/// The bucket of epoch day `day` in blocks of `weeks` Monday-based weeks
+/// (`calendar_week_bucket_id` after its date is read).
+pub fn week_bucket_of_day(day: i64, weeks: i64) -> i64 {
+    const FIRST_MONDAY: i64 = 4;
+    const DAY_MS: i64 = DAY * 1000;
+    let weeks = weeks.max(1);
+    // Euclidean division also handles pre-epoch days.
+    let week = day.saturating_sub(FIRST_MONDAY).div_euclid(7);
+    if weeks == 1 {
+        return week;
+    }
+    let monday = week.saturating_mul(7).saturating_add(FIRST_MONDAY);
+    // The interpreter reads the Monday's year from its epoch milliseconds,
+    // which saturate first; so do these.
+    let (year, ..) = civil_from_days(monday.saturating_mul(DAY_MS).div_euclid(DAY_MS));
+    let jan1 = days_from_civil(year, 1, 1);
+    let first_monday =
+        jan1.saturating_add((7 - jan1.saturating_add(3).rem_euclid(7)).rem_euclid(7));
+    let first_week = first_monday.saturating_sub(FIRST_MONDAY).div_euclid(7);
+    first_week.saturating_add(
+        week.saturating_sub(first_week)
+            .div_euclid(weeks)
+            .saturating_mul(weeks),
+    )
+}
+
+/// The first day after this block of weeks. Blocks restart at the first
+/// Monday of each year, so the last block can be shorter than `weeks`.
+pub fn week_end(id: i64, weeks: i64) -> i64 {
+    let start = id.saturating_mul(7).saturating_add(4);
+    let end = start.saturating_add(weeks.saturating_mul(7));
+    if weeks <= 1 {
+        return end;
+    }
+    let jan = days_from_civil(civil_from_days(start).0 + 1, 1, 1);
+    end.min(jan.saturating_add((4 - jan.rem_euclid(7)).rem_euclid(7)))
+}
+
+/// The first day of the month `months` after the month containing `day`,
+/// using days since 1970-01-01. A negative offset moves backwards.
+pub fn month_start(day: i64, months: i64) -> i64 {
+    let (year, month, _) = civil_from_days(day);
+    let index = (month - 1).saturating_add(months);
+    days_from_civil(
+        year.saturating_add(index.div_euclid(12)),
+        index.rem_euclid(12) + 1,
+        1,
+    )
 }
 
 /// `HHMM`, four ASCII digits, as minutes after midnight.

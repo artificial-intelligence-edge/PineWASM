@@ -2415,7 +2415,7 @@ context_constants_acc := context_constants_acc + context_constants_check(timefra
 context_constants_acc := context_constants_acc + context_constants_check(timeframe.from_seconds(86400) == "1D")
 context_constants_acc := context_constants_acc + context_constants_check(timeframe.from_seconds(30) == "30S")
 
-// timeframe.change(): true on the first chart bar of each higher-tf bucket.
+// timeframe.change(): false at first, then true when the bucket changes.
 context_constants_acc := context_constants_acc + (timeframe.change("1W") ? 1.0 : 0.0)
 context_constants_acc := context_constants_acc + (timeframe.change("1M") ? 1.0 : 0.0)
 

@@ -20,15 +20,17 @@
 //! Fixed-width timeframes follow the exchange clock: widths under a day walk
 //! from local midnight every day, longer ones from the first bar's local
 //! midnight (`fixed_bucket_id`). Week and month units are calendar-aligned using the chart bar's trading
-//! date: the host-supplied 00:00 UTC identity read as-is, or the nominal close
+//! date, either the supplied 00:00 UTC identity or the last covered
 //! instant read in the exchange timezone. In months, a daily bar has the day of
 //! the session that it covers instead (`month_day_end`). This preserves the semantic
 //! distinction between `1W`/`1M` and fixed-width `7D`/`30D`.
 
-use pinewasm_tz::{DaySession, SessionBucket, SessionMiss, SessionShape};
+use pinewasm_tz::{week_bucket_of_day, DaySession, SessionBucket, SessionMiss, SessionShape};
+
+mod time_offsets;
 
 use crate::{
-    session::{civil_from_epoch_ms, days_from_civil, timeframe_parts},
+    session::{civil_from_epoch_ms, timeframe_parts},
     timeframe_in_seconds, MarketData,
 };
 
@@ -113,10 +115,10 @@ pub struct HtfBar<F = f64> {
     pub time: i64,
     /// Index of the last supplied chart bar aggregated into this bucket.
     pub last_chart_bar: usize,
-    /// First chart bar on which the bucket is confirmed. A host clock
-    /// can defer this until the next bucket's first available bar.
+    /// First chart bar on which the bucket is confirmed. A host clock or
+    /// a gap before an intraday close can defer confirmation until the
+    /// first available bar of a later bucket.
     /// `usize::MAX` means no supplied chart bar has reached the closing time.
-    /// Without host clocks this equals `last_chart_bar`.
     pub publication_chart_bar: usize,
 }
 
@@ -187,8 +189,8 @@ impl Resampled {
 /// (Aeneas-extractable): the HTF bucket whose value `chart_bar` shows, or
 /// `None` for a gap / not-yet-available bucket. `lookahead` selects the bucket
 /// ([`visible_bucket_kernel`]); under `Gaps::On` a value appears when the
-/// visible requested bucket changes. A host clock can delay confirmation
-/// until a later chart bar.
+/// visible requested bucket changes. A host clock or missing trades can
+/// delay confirmation until a later chart bar.
 pub(crate) fn chart_bar_bucket<B: BucketClose>(
     bucket_of: &[usize],
     bars: &[B],
@@ -783,8 +785,8 @@ fn resample_day_session(data: &MarketData, session: DaySession, width_ms: i64) -
 /// localizing it a second time would shift a negative-offset symbol's
 /// first-of-month bar back a day and merge it into the previous bucket.
 ///
-/// Without a lane the nominal chart-bar close is used. That value IS an
-/// instant, so it is read in the exchange timezone; subtracting one
+/// Without a trading date the chart-bar close is used. That value is an
+/// instant on the exchange clock. Subtracting one
 /// millisecond keeps a bar that closes exactly at midnight in the calendar day
 /// it completed. A daily bar closes 24 hours after its stamp, which can be the
 /// next day, so it has the day of the session that it covers instead
@@ -796,7 +798,7 @@ pub fn resample_calendar_months(data: &MarketData, months: u32) -> Resampled {
 
 /// The minute at which the trading day of a daily chart ends, for a session
 /// within one local day ([`SessionShape::day_end`]). `None` for every other chart
-/// and session, whose bars are dated by their nominal close.
+/// and session, whose bars are dated by their closing instant.
 fn month_day_end(data: &MarketData) -> Option<u16> {
     if timeframe_in_seconds(&data.timeframe) != 86_400 {
         return None;
@@ -878,7 +880,7 @@ pub(crate) fn host_timeframe_key(tf: &str) -> Option<(i64, CalendarAlignment)> {
 /// Monday-based calendar weeks, with multiweek blocks restarted at the first
 /// Monday of the year containing that week's Monday. A week crossing New Year
 /// is grouped by the year that contains its Monday. Host trading days are UTC date
-/// identities; the fallback uses the nominal closing date in exchange time.
+/// identities. The fallback uses the last covered instant in exchange time.
 pub fn resample_calendar_weeks(data: &MarketData, weeks: u32) -> Resampled {
     let weeks = i64::from(weeks.max(1));
     resample_by_bucket(data, |i| calendar_week_bucket_id(data, i, weeks))
@@ -897,23 +899,7 @@ pub(crate) fn calendar_week_bucket_id(data: &MarketData, i: usize, weeks: i64) -
                 .div_euclid(DAY_MS)
         }
     };
-    // Epoch day 4 is Monday 1970-01-05. Euclidean division also handles
-    // pre-epoch bars and partially available opening weeks.
-    let week = day.saturating_sub(4).div_euclid(7);
-    if weeks == 1 {
-        return week;
-    }
-    let monday = week.saturating_mul(7).saturating_add(4);
-    let (year, ..) = civil_from_epoch_ms(monday.saturating_mul(DAY_MS), 0);
-    let jan1 = days_from_civil(year, 1, 1).unwrap_or(monday);
-    let first_monday =
-        jan1.saturating_add((7 - jan1.saturating_add(3).rem_euclid(7)).rem_euclid(7));
-    let first_week = first_monday.saturating_sub(4).div_euclid(7);
-    first_week.saturating_add(
-        week.saturating_sub(first_week)
-            .div_euclid(weeks)
-            .saturating_mul(weeks),
-    )
+    week_bucket_of_day(day, weeks)
 }
 
 impl MarketData {
@@ -1061,6 +1047,20 @@ impl MarketData {
             SessionShape::SinglePeriod(session) => Some(session),
             _ => None,
         }
+    }
+
+    /// Closing instant of the intraday bucket containing `open`. The caller
+    /// has checked the grouping rule and supplies a positive sub-day width.
+    pub(crate) fn intraday_bucket_end(&self, open: i64, width: i64) -> i64 {
+        if let Some(hours) = self.day_session() {
+            if let Ok(bucket) = hours.bucket(&self.exchange_zone(), open, width) {
+                return bucket.close_ms;
+            }
+        }
+        let offset = self.exchange_offset_at(open).saturating_mul(1000);
+        let elapsed = open.saturating_add(offset).rem_euclid(DAY_MS);
+        let remaining = width - elapsed.rem_euclid(width);
+        open.saturating_add(remaining.min(DAY_MS - elapsed))
     }
 
     /// Why a day whose clock changes between the session's open and close has
@@ -1287,6 +1287,8 @@ pub(crate) struct BucketOpens {
     opens: Vec<i64>,
     /// The local days on which a day session's feed has bars, in order.
     trading_days: Vec<i64>,
+    /// First chart bar in each observed calendar bucket.
+    starts: Vec<usize>,
 }
 
 /// Progress of [`MarketData::fills_session`] over an append-only feed.
@@ -1330,6 +1332,7 @@ impl BucketOpens {
             trading_day_lane: !data.trading_day.is_empty(),
             opens: Vec::with_capacity(data.bars()),
             trading_days: Vec::new(),
+            starts: Vec::new(),
         };
         opens.group_appended(data);
         opens
@@ -1352,6 +1355,7 @@ impl BucketOpens {
     pub(crate) fn refresh(&mut self, data: &MarketData) {
         if self.regroups(data) {
             self.opens.clear();
+            self.starts.clear();
         }
         self.trading_day_lane = !data.trading_day.is_empty();
         self.group_appended(data);
@@ -1457,7 +1461,12 @@ impl BucketOpens {
                     }
                     id
                 }
-                _ => data.time_at(bar),
+                _ => {
+                    if self.buckets.uses_calendar() {
+                        self.starts.push(bar);
+                    }
+                    data.time_at(bar)
+                }
             };
             self.opens.push(open);
             previous = Some(id);
@@ -1525,7 +1534,27 @@ pub(crate) fn resample_aligned_security(
         CalendarAlignment::Fixed if seconds == 86_400 && !data.trading_day.is_empty() => {
             resample_by_bucket(data, |i| data.trading_day[i])
         }
-        CalendarAlignment::Fixed => resample(data, seconds),
+        CalendarAlignment::Fixed => {
+            let mut grouped = resample(data, seconds);
+            if seconds < 86_400 && seconds > timeframe_in_seconds(&data.timeframe) {
+                // An observed successor distinguishes a gap from the developing
+                // tail. The earlier bucket keeps its prices but waits for the
+                // first chart bar of the next observed bucket.
+                let width = fixed_step_ms(seconds);
+                for bucket in &mut grouped.bars {
+                    let last = bucket.last_chart_bar;
+                    if last + 1 < data.bars() {
+                        let close = data.time_close_at(last);
+                        if close < data.time_at(last + 1)
+                            && close < data.intraday_bucket_end(data.time_at(last), width)
+                        {
+                            bucket.publication_chart_bar = last + 1;
+                        }
+                    }
+                }
+            }
+            grouped
+        }
     }
 }
 
@@ -2391,7 +2420,7 @@ mod tests {
                 (2026, 1, 5),
                 (2026, 1, 12),
             ]
-            .map(|(y, m, d)| days_from_civil(y, m, d).unwrap() * 86400000)
+            .map(|(y, m, d)| crate::session::days_from_civil(y, m, d).unwrap() * 86400000)
             .to_vec();
             assert_eq!(
                 resample_calendar_weeks(&md, 1).bucket_of,
@@ -2487,7 +2516,7 @@ mod tests {
         }
     }
 
-    /// The no-lane fallback reads the nominal chart-bar close, which IS a real
+    /// The fallback reads the chart-bar close, which is a real
     /// instant, so it keeps the exchange offset. This pins the asymmetry: a
     /// repair that simply dropped `timezone_offset` from both branches would
     /// turn this green test red.

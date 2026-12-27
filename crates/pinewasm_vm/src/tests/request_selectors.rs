@@ -214,7 +214,13 @@ impl Writer {
                 let (a, b, c) = (self.int(inner), self.int(inner), self.int(0));
                 format!("{function}({a}, {b}, {c})")
             }
-            _ => format!("timeframe.in_seconds({})", self.string(inner)),
+            // The log evaluates this nested call. Its operand must be a
+            // timeframe, even when the string under test can be arbitrary.
+            _ => format!(
+                "timeframe.in_seconds({} ? {} : timeframe.period)",
+                self.boolean(inner),
+                self.pick(&["\"30S\"", "\"240\"", "\"W\"", "\"3M\"", "na"])
+            ),
         }
     }
 
@@ -281,13 +287,16 @@ fn a_request_works_out_the_string_that_the_script_has() {
     let mut writer = Writer(7);
     let (mut strings, mut missing, mut unworkable) = (0, 0, 0);
     for script in 0..400 {
-        let mut source = format!("{HEAD}{INPUTS}");
+        // A request with an invalid constant timeframe is a compile error.
+        // Keep every generated string in a dynamic selector so we can
+        // compare even arbitrary text without executing that request.
+        let mut source = format!("{HEAD}{INPUTS}pick = input.bool(true)\n");
         for line in 0..LINES {
             let depth = 1 + writer.below(4) as u32;
             let string = writer.string(depth);
             source.push_str(&format!(
                 "x{line} = {string}\nlog.info(x{line} == x{line} ? \"<\" + x{line} + \">\" : \"na\")\n\
-                 plot(bar_index < 0 ? request.security(syminfo.tickerid, x{line}, close) : 0)\n"
+                 plot(bar_index < 0 ? request.security(syminfo.tickerid, pick ? x{line} : \"D\", close) : 0)\n"
             ));
         }
         let program = compile(&source);
@@ -580,7 +589,10 @@ fn a_worked_out_timeframe_reads_what_the_literal_reads() {
 /// the chart's bars. A literal, and one worked out from inputs, still group.
 #[test]
 fn a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars() {
-    let monthly = months();
+    // Two chart bars in the same month distinguish grouping from reading
+    // the original bars even when each calendar month has its true length.
+    let mut monthly = months();
+    monthly.time[1] = monthly.time[0] + DAY_MS;
     let own: Vec<Option<f64>> = monthly.close.iter().copied().map(Some).collect();
     let request = |timeframe: &str| {
         plot(

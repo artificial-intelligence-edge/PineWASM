@@ -513,3 +513,45 @@ fn a_tick_that_brings_a_trading_day_to_an_empty_history_keeps_it() {
         vec![Some(host_day as f64)]
     );
 }
+
+#[test]
+fn sparse_intraday_closes_stay_on_the_exchange_grid() {
+    const MINUTE: i64 = 60_000;
+    let mut data = data_from_close(&[1., 2., 3., 4., 5., 6.]);
+    data.timeframe = "1".into();
+    data.time = [57, 64, 118, 124, 179, 180]
+        .map(|m| T0 + m * MINUTE)
+        .to_vec();
+    let program = compile(
+        "//@version=6\nindicator(\"Sparse hours\")\n\
+         plot(time(\"60\"))\n\
+         plot(time_close(\"60\"))\n\
+         plot(time_close(\"60\", bars_back = 1))\n\
+         plot(request.security(syminfo.tickerid, \"60\", close))\n",
+    );
+    let stamp = |m: i64| Some((T0 + m * MINUTE) as f64);
+    for session in ["", "24x7"] {
+        data.syminfo.session_hours = session.into();
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let values = |i: usize| floats(&outcome.plots[i].values);
+        // Keep the opening trade. The closing instant does not move with it.
+        assert_eq!(values(0), [57, 64, 64, 124, 124, 180].map(stamp));
+        assert_eq!(values(1), [60, 120, 120, 180, 180, 240].map(stamp));
+        assert_eq!(
+            values(2),
+            [
+                None,
+                stamp(60),
+                stamp(120),
+                stamp(120),
+                stamp(180),
+                stamp(180)
+            ]
+        );
+        assert_eq!(
+            values(3),
+            [None, Some(1.), Some(1.), Some(3.), Some(5.), Some(6.)]
+        );
+    }
+}

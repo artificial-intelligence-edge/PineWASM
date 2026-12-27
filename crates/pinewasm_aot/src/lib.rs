@@ -238,9 +238,8 @@ pub mod status {
     /// (`zones.rs`).
     pub const SECURITY_TIMEZONE_UNSUPPORTED: i32 = 17;
     /// Standalone WebAssembly: an executed `request.security` groups a
-    /// monthly chart's bars into calendar weeks or months. The interpreter
-    /// dates a monthly bar by its open plus a nominal 30 days, which joins
-    /// February and March; the module refuses rather than copy that.
+    /// monthly chart's bars into calendar weeks. A weekly boundary
+    /// may fall inside a monthly bar.
     pub const SECURITY_CALENDAR_CHART: i32 = 18;
     /// Standalone WebAssembly: an executed `request.security` or
     /// `time(timeframe)` groups bars into intraday buckets of a day session,
@@ -429,7 +428,8 @@ pub struct Layout {
     /// Same-symbol `request.security` lanes (standalone WebAssembly only),
     /// laid out after the source lanes: lane `6 + source_inputs.len() + k`.
     /// The runtime fills them from the bars before the run (see
-    /// `projection::SecuritySpec`).
+    /// `projection::SecuritySpec`). When chart closes are read, this count
+    /// also includes a final private i64 lane for them.
     pub security_lanes: u32,
     /// Whether the module links the stateful `ta.*` engine (`CallTa` sites).
     /// Not an import: the engine's functions are spliced into the module the
@@ -2546,6 +2546,8 @@ fn standalone_wasm_preflight_as_written(
         .iter()
         .map(projection::SecuritySpec::lanes)
         .sum();
+    // Keep one private i64 lane for chart closes after the request lanes.
+    layout.security_lanes += u32::from(projection.reads_chart_closes());
     // One scratch cell per request lane, after every cell the run itself
     // uses: the runtime leaves the lane's first-read charge or status there.
     projection.security_status_base = layout.scratch_cells;

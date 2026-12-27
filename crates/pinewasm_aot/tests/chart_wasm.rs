@@ -661,6 +661,105 @@ fn assert_source_matches(source: &str, options: &RunOptions, bar_counts: &[usize
 }
 
 #[test]
+fn calendar_offsets_in_linked_charts_match_the_interpreter() {
+    const DAY: i64 = 86_400_000;
+    const MINUTE: i64 = 60_000;
+    // 09:30 in New York, on the two sides of a daylight saving change.
+    const FRIDAY: i64 = 1_709_908_200_000;
+    const MONDAY: i64 = 1_710_163_800_000;
+    let source = concat!(
+        "//@version=6\nindicator(\"Calendar offsets\")\n",
+        "plot(time(\"D\", bars_back = -1))\n",
+        "plot(time(\"W\", timeframe_bars_back = -1))\n",
+        "plot(time_close(\"M\", timeframe_bars_back = 1))\n",
+        "plot(time_close(\"D\", timeframe_bars_back = -1))\n",
+        "plot(time(\"D\", timeframe_bars_back = 1))\n",
+    );
+    let program = compile_csil(source);
+    let module = compile_chart_wasm_program(&program).expect("linked module");
+    let options = RunOptions::default();
+    for days in [vec![FRIDAY], vec![FRIDAY, MONDAY]] {
+        let mut data = synthetic_data(13 * days.len());
+        data.time = days
+            .iter()
+            .flat_map(|&day| (0..13).map(move |i| day + i * 30 * MINUTE))
+            .collect();
+        data.syminfo.timezone = "America/New_York".into();
+        data.syminfo.session_hours = "0930-1600:23456".into();
+        data.timeframe = "30".into();
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, data.bars(), "calendar offsets");
+        assert_eq!(chart.plots[0][12], MONDAY as f64);
+        assert_eq!(chart.plots[1][12], MONDAY as f64);
+        assert_eq!(chart.plots[2][12], 1_709_240_400_000.0); // Feb 29, 16:00 EST
+        assert_eq!(chart.plots[3][12], (MONDAY + 390 * MINUTE) as f64);
+        if days.len() == 2 {
+            assert_eq!(chart.plots[4][13], FRIDAY as f64);
+        }
+    }
+    assert_eq!(MONDAY - FRIDAY, 3 * DAY - 60 * MINUTE);
+}
+
+#[test]
+fn projected_monthly_bars_stay_in_their_quarter_in_linked_charts() {
+    const MAY: i64 = 1_714_570_200_000; // May 1 at 09:30 EDT
+    const JUNE: i64 = 1_717_421_400_000; // June 3 at 09:30 EDT
+    let program = compile_csil(concat!(
+        "//@version=6\nindicator(\"Monthly bars\")\n",
+        "plot(time(\"3M\", bars_back = -1))\n",
+        "plot(time_close(\"M\", bars_back = -1))\n",
+        "plot(time_close(\"3M\", bars_back = -1))\n",
+    ));
+    let module = compile_chart_wasm_program(&program).expect("linked module");
+    let options = RunOptions::default();
+    for times in [vec![MAY], vec![MAY, JUNE]] {
+        let mut data = synthetic_data(times.len());
+        data.time = times;
+        data.timeframe = "M".into();
+        data.syminfo.timezone = "America/New_York".into();
+        data.syminfo.session_hours = "0930-1600:23456".into();
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, data.bars(), "June forecast");
+        assert_eq!(chart.plots[0][0], MAY as f64);
+        assert_eq!(chart.plots[1][0], 1_719_604_800_000.0); // June 28, 16:00 EDT
+        assert_eq!(chart.plots[2][0], 1_719_604_800_000.0); // June 28, 16:00 EDT
+    }
+}
+
+#[test]
+fn calendar_offsets_name_the_calls_that_need_a_host() {
+    use pinewasm_aot::{
+        compile_standalone_wasm_program_explained, StandaloneWasmBuildConfig,
+        StandaloneWasmModuleType, StandaloneWasmOptions,
+    };
+    for (name, tf, offset) in [
+        ("time", "D", "bars_back = -1"),
+        ("time", "60", "bars_back = -1"),
+        ("time", "W", "timeframe_bars_back = 1"),
+        ("time_close", "M", "timeframe_bars_back = -1"),
+    ] {
+        let source =
+            format!("//@version=6\nindicator(\"Times\")\nplot({name}(\"{tf}\", {offset}))\n");
+        let failure = compile_standalone_wasm_program_explained(
+            &compile_csil(&source),
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Indicator,
+            },
+            &StandaloneWasmBuildConfig::default(),
+        )
+        .expect_err("offset needs the chart host");
+        let refusal = failure.eligibility().expect("eligibility refusal");
+        assert!(
+            refusal.host_features().iter().any(|call| call == name),
+            "{source} {refusal:?}"
+        );
+    }
+}
+
+#[test]
 fn primary_non_finite_samples_reach_the_linked_host_without_rerouting() {
     let program = compile_csil(
         "//@version=6\nindicator(\"Primary samples\")\nlabel.new(bar_index, close, str.tostring(volume))\nplot(nz(open))\nplot(nz(high))\nplot(nz(low))\nplot(nz(close))\nplot(nz(volume))\n",
