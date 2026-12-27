@@ -8950,7 +8950,12 @@ impl Vm {
                 }
                 open = projected.unwrap_or(open);
             }
+            // `7D` is as long as `1W` but not the same period: a fixed width
+            // lasts its nominal time, whatever closes the chart's own bar.
+            let own = chart_calendar_alignment(&requested)
+                == chart_calendar_alignment(&self.data.timeframe);
             let close = match index {
+                _ if !own => open.saturating_add(chart_step_ms),
                 Some(i) => self.data.time_close_at(i),
                 None => self
                     .data

@@ -586,7 +586,15 @@ fn requested_close_on_continuous_utc_is_independent_of_the_first_and_last_prices
         assert_eq!(
             *row,
             vec![
-                if completed == 0 { None } else { end(completed) },
+                // The last bar of a feed shows the day in progress, as it does
+                // for a price.
+                if i + 1 == rows.len() {
+                    end(hour / 24 + 1)
+                } else if completed == 0 {
+                    None
+                } else {
+                    end(completed)
+                },
                 end(hour / 24 + 1),
                 end(7),
                 end(10)
@@ -596,7 +604,10 @@ fn requested_close_on_continuous_utc_is_independent_of_the_first_and_last_prices
     }
     for history in [0, 2, 16, 17, 20] {
         for (i, tick) in live(&p, &data, &truncated(&data, history)) {
-            assert_eq!(tick, rows[i], "history {history}, bar {i}");
+            // A live tick is on the last bar, so it sees the day in progress.
+            let mut expected = rows[i].clone();
+            expected[0] = expected[1];
+            assert_eq!(tick, expected, "history {history}, bar {i}");
         }
     }
 }
@@ -660,12 +671,12 @@ fn requested_close_follows_the_calendar_over_new_year_and_gaps() {
     assert_eq!(
         values(&p, &data),
         vec![
-            vec![at(jan4), at(dec31 + DAY), at(dec31 + DAY), None],
+            vec![at(jan4), at(dec31 + DAY), at(dec31 + DAY), at(dec31 + DAY)],
             vec![
                 at(jan4 + 14 * DAY),
                 at(18_687 * DAY),
                 at(jan4 + 5 * HOUR),
-                at(dec31 + DAY)
+                at(jan4 + DAY)
             ],
         ]
     );
@@ -685,4 +696,37 @@ fn requested_close_needs_a_clock_for_a_week_with_days_off() {
     data.time_close.push(start + HOUR);
     data.request_time_close.insert("W".into(), vec![end]);
     assert_eq!(values(&p, &data), vec![vec![Some(end as f64)]]);
+}
+
+/// Asking for the close of a requested bar does not move its prices.
+#[test]
+fn reading_the_close_time_does_not_change_when_a_price_appears() {
+    // Three weeks of days with holes, and hours of which some are missing.
+    let days = (0..21)
+        .filter(|day| ![4, 5, 6, 12, 18].contains(day))
+        .map(|day| (SEPTEMBER_21 + day) * DAY)
+        .collect();
+    let hours = (0..90)
+        .filter(|hour| hour % 24 < 21 && hour % 7 != 3)
+        .map(|hour| SEPTEMBER_21 * DAY + hour * HOUR)
+        .collect();
+    for (data, periods) in [
+        (feed(days, "1D", "UTC", "24x7"), ["1W", "2W", "1M", "3M"]),
+        (feed(hours, "60", "UTC", "24x7"), ["240", "720", "1D", "1W"]),
+    ] {
+        for period in periods {
+            for modes in [
+                "",
+                ", gaps=barmerge.gaps_on",
+                ", lookahead=barmerge.lookahead_on",
+            ] {
+                let p = program(&format!(
+                    "[a, b] = request.security(syminfo.tickerid, \"{period}\", [close, time_close]{modes})\nplot(a)\nplot(request.security(syminfo.tickerid, \"{period}\", close{modes}))"
+                ));
+                for (bar, row) in values(&p, &data).iter().enumerate() {
+                    assert_eq!(row[0], row[1], "{period}{modes}, bar {bar}");
+                }
+            }
+        }
+    }
 }

@@ -1742,3 +1742,28 @@ fn a_projected_thirty_day_bar_keeps_its_fixed_width_across_a_clock_change() {
         assert_eq!(offset(call, "\"30D\"", -1, 0, &short)[0], observed);
     }
 }
+
+/// `7D` and `30D` are as long as a week and a month but are not the same
+/// periods: they last their own width on a weekly or monthly chart.
+#[test]
+fn a_fixed_width_as_long_as_the_charts_calendar_period_keeps_that_width() {
+    // 09:30 in New York on Monday 3 June 2024. The month's last session is on
+    // Friday 28 June.
+    let monday: i64 = 1_717_421_400_000;
+    for (chart, fixed, days, close) in [
+        ("1W", "7D", 7, monday + 4 * DAY + 390 * MINUTE),
+        ("1M", "30D", 30, monday + 25 * DAY + 390 * MINUTE),
+    ] {
+        let data = feed(chart, STOCK, vec![monday]);
+        let source = format!(
+            "plot(time_close(\"{fixed}\"))\nplot(time_close(\"{chart}\"))\nplot(time_close(\"\"))\nplot(time(\"{fixed}\"))\n"
+        );
+        let bar: Vec<_> = plots(&source, &data).iter().map(|plot| plot[0]).collect();
+        let at = |time: i64| Some(time as f64);
+        assert_eq!(
+            bar,
+            [at(monday + days * DAY), at(close), at(close), at(monday)],
+            "{chart}"
+        );
+    }
+}

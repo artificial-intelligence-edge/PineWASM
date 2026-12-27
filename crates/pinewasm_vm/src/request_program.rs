@@ -390,14 +390,8 @@ impl Requested {
             if chart_relative {
                 closes = (0..bars).map(|i| feed.time_close_at(i)).collect();
             } else if let Some(ends) = continuous_closes(feed, seconds, calendar, &buckets) {
-                // A closing timestamp is not a confirmation signal. Keep
-                // publication aligned with the observed chart clock.
-                for (bucket, end) in buckets.bars.iter_mut().zip(&ends) {
-                    let last = bucket.last_chart_bar;
-                    if feed.time_close_at(last) < *end {
-                        bucket.publication_chart_bar = last + 1;
-                    }
-                }
+                // Only the timestamps: when a value appears is the same
+                // whether or not the expression reads its bar's close.
                 closes = ends;
             }
         }

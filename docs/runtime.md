@@ -2628,8 +2628,10 @@ values that the same code plots on a chart of that timeframe
   interval, a day, or an intraday multiple of the chart width. An irregular
   bar or a trading day shifted from UTC needs a supplied clock. Where the
   clock is unknown the request stops with an error naming both host fields.
-  A missing final trade cannot confirm a bar early. A weekday-only schedule needs
-  a host clock even if each session runs from midnight to midnight.
+  A weekday-only schedule needs a host clock even if each session runs from
+  midnight to midnight. Reading `time_close` does not change the bar on which
+  the values of a request appear
+  (`reading_the_close_time_does_not_change_when_a_price_appears`).
 - **Confirmation and other clocks.** A timestamp alone does not tell which
   bar was confirmed. `time_close(...)`, `time_tradingday`, `barstate.isconfirmed`
   and `barstate.islastconfirmedhistory` in requested expressions still give
@@ -2641,11 +2643,12 @@ values that the same code plots on a chart of that timeframe
   plot(request.security(syminfo.tickerid, "15", close[1], lookahead = barmerge.lookahead_on))
   ```
 
-  The chart still reads the ends of its own bars. For an intraday timeframe,
-  `time_close(timeframe)` there tells where the requested bar in progress ends. It
-  does not know an early close, and around the clock it counts from the first chart
-  bar that the requested bar holds. For a day, a week or a month it counts 1, 7 or
-  30 days from the open (`what_a_refusal_advises_is_right_on_every_bar`).
+  The chart still reads the ends of its own bars. `time_close(timeframe)` there
+  tells where the requested bar in progress ends. For an intraday timeframe that is
+  on the exchange's grid, or at the end of a day session, also when the first trades
+  of the requested bar are missing (`what_a_refusal_advises_is_right_on_every_bar`).
+  A day, a week or a month ends on the exchange calendar. It does not know an early
+  close.
 - **Lengths.** A `ta.*` length follows the chosen inputs as on the chart. One that
   is checked when its call runs is checked there, so an input of 0 can turn off
   `n > 0 ? ta.sma(close, n) : close`, also as the default, and a call that is
