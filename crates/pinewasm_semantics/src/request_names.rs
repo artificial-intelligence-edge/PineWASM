@@ -25,11 +25,15 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use pinewasm_hir::{HirStmt, SymbolId};
+use pinewasm_hir::{HirExprKind, HirStmt, SymbolId, Type};
 use pinewasm_span::Span;
 use pinewasm_syntax as ast;
 
-use crate::{request_program::Refusal, temporal_fixedness::loop_written_symbols, Analyzer};
+use crate::{
+    request_program::Refusal,
+    temporal_fixedness::{loop_written_symbols, visit_expr},
+    Analyzer,
+};
 
 /// How a refusal tells of something that a loop changes.
 pub(crate) const IN_A_LOOP: &str = "changes in the loop around the call";
@@ -113,6 +117,79 @@ impl Analyzer<'_> {
         let sources = self.names.sources.entry(variable).or_default();
         sources.extend_from_slice(&names);
         found.append(&mut names);
+    }
+
+    /// Start with library globals resolved by the body (including calls
+    /// to private helpers) or an omitted default. A caller's arguments and
+    /// same-named locals are outside this scope.
+    pub(crate) fn export_global_object_since(&self, since: usize) -> Option<SymbolId> {
+        let globals = self.scopes.first()?;
+        let found = self.names.found.borrow();
+        self.global_object_in(
+            found[since.min(found.len())..]
+                .iter()
+                .copied()
+                .filter(|id| globals.get(&self.symbols[id.0 as usize].name) == Some(id)),
+        )
+    }
+
+    fn global_object_in(&self, names: impl Iterator<Item = SymbolId>) -> Option<SymbolId> {
+        let globals = self.scopes.first()?;
+        let mut seen = HashSet::new();
+        let mut pending: VecDeque<_> = names.filter(|id| seen.insert(*id)).collect();
+        while let Some(id) = pending.pop_front() {
+            let symbol = &self.symbols[id.0 as usize];
+            // A top-level for-in binds the iterable and map snapshots in
+            // the global scope. Follow these temporaries to their sources
+            // so only a library author's named object can cause an error.
+            if (symbol.ty.is_collection() || matches!(symbol.ty, Type::Object(_)))
+                && !symbol.synthetic
+                && !symbol.name.starts_with('%')
+                && globals.get(&symbol.name) == Some(&id)
+            {
+                return Some(id);
+            }
+            for &source in self.names.sources.get(&id).into_iter().flatten() {
+                if seen.insert(source) {
+                    pending.push_back(source);
+                }
+            }
+        }
+        None
+    }
+
+    /// A global scalar assigned a literal under a guard such as
+    /// `if a.size() > 0` still depends on the object in the guard.
+    pub(crate) fn note_library_control(&mut self, statement: &HirStmt) {
+        if self.lib_ctx.is_empty() || !self.function_scope_bases.is_empty() {
+            return;
+        }
+        let mut reads = Vec::new();
+        let mut read = |expr| {
+            visit_expr(expr, &mut |child| {
+                if let HirExprKind::ReadVar { symbol, .. }
+                | HirExprKind::ReadVarDynamic { symbol, .. } = child.kind
+                {
+                    reads.push(symbol);
+                }
+            });
+        };
+        match statement {
+            HirStmt::If { cond, .. } | HirStmt::While { cond, .. } => read(cond),
+            HirStmt::For {
+                start, end, step, ..
+            } => {
+                for value in [start, end, step] {
+                    read(value);
+                }
+            }
+            _ => return,
+        }
+        if let Some(object) = self.global_object_in(reads.into_iter()) {
+            for variable in loop_written_symbols(std::slice::from_ref(statement)) {
+                self.names.sources.entry(variable).or_default().push(object);
+            }
+        }
     }
 
     /// The loop at `span`. It evaluates `header` before every pass and then runs

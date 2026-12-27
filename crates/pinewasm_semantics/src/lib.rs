@@ -353,6 +353,13 @@ struct Analyzer<'r> {
     /// arguments must be able to see through aliases without weakening the
     /// qualifier requirement to input/simple/series.
     const_input_values: HashMap<SymbolId, InputValue>,
+    /// A user function result can be const but cannot supply an input default.
+    /// Count resolved calls and reads of their aliases during analysis, before
+    /// inlining and short-circuit lowering erase them. Each initializer and
+    /// default compares against its own starting count.
+    user_function_values: usize,
+    /// The subset of `const_input_values` derived from user function results.
+    consts_from_user_functions: HashSet<SymbolId>,
     /// Symbols that have no value in `const_input_values` only because
     /// constant strings are too long to join (`lacks_long_const_string`), so
     /// that a use that needs the value can say why it is missing.
@@ -1164,6 +1171,8 @@ impl<'r> Analyzer<'r> {
             input_color_property_transparencies: HashMap::new(),
             const_input_property_transparencies: HashMap::new(),
             const_input_values: HashMap::new(),
+            user_function_values: 0,
+            consts_from_user_functions: HashSet::new(),
             long_const_strings: HashSet::new(),
             long_const_string_reported: false,
             ints_from_input_defaults: HashSet::new(),

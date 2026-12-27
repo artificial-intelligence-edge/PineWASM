@@ -1580,6 +1580,7 @@ impl<'r> Analyzer<'r> {
         // Record origins before any later statement can flatten them.
         self.observe_temporal_pending(&self.pending_stmts);
         if let Some(statement) = &produced {
+            self.note_library_control(statement);
             self.observe_temporal_pending(std::slice::from_ref(statement));
         }
         // Drain the desugared control flow first, then the statement itself.
@@ -1725,6 +1726,7 @@ impl<'r> Analyzer<'r> {
         self.in_var_initializer = outer_var_initializer || is_var || is_varip;
         let hoisted_start = self.pending_stmts.len();
         let outputs_before = self.initializer_outputs;
+        let functions_before = self.user_function_values;
         // Keep a `var`/`varip` initializer's arguments inline (see
         // `arg_order.rs`). Its hoisted statements run under the initializer's
         // run-once guard, or on every bar when it emits a plot handle. Inline
@@ -1758,6 +1760,11 @@ impl<'r> Analyzer<'r> {
             span,
         );
         if let Some(HirStmt::Assign { symbol, .. }) = &declared {
+            if self.user_function_values != functions_before
+                && self.const_input_values.contains_key(symbol)
+            {
+                self.consts_from_user_functions.insert(*symbol);
+            }
             self.note_sources(*symbol, names);
         }
         declared
@@ -1930,6 +1937,14 @@ impl<'r> Analyzer<'r> {
         // Source closure is distinct from the declared qualifier. An explicit
         // Simple/Series annotation must not erase a literal initializer's proof.
         let source_closed_active_origin = self.source_closed_active_expr_is_proven(&value_hir);
+        // A simple annotation widens the qualifier of a literal. Save its
+        // numeric value while the initializer still has its own qualifier.
+        let initializer_number = (!is_varip
+            && declared_qualifier != Some(Qualifier::Series)
+            && value_hir.qualifier != Qualifier::Series
+            && self.ast_foldable_number(value))
+        .then(|| self.ta_known_number(&value_hir))
+        .flatten();
         let mut value_hir = value_hir;
         if let Some(qualifier) = declared_qualifier {
             // `const` on a reference prevents rebinding, but its contents and
@@ -2048,16 +2063,8 @@ impl<'r> Analyzer<'r> {
         // Read while the initializer's names still mean what they meant in it:
         // `len = len` in a block declares a second `len` below.
         let folds_through_call = known_int.is_some() && self.ast_folds_through_call(value);
-        // The same conditions stamp a calculated number for fixed `ta.*`
-        // arguments, when the initializer has a foldable shape.
-        let known_number = if is_varip
-            || symbol_qualifier == Qualifier::Series
-            || !self.ast_foldable_number(value)
-        {
-            None
-        } else {
-            self.ta_known_number(&value_hir)
-        };
+        // A persistent write can still make the symbol series-qualified.
+        let known_number = initializer_number.filter(|_| symbol_qualifier != Qualifier::Series);
         let ta_int_input = if !is_varip && symbol_qualifier != Qualifier::Series {
             self.ast_ta_input(value).or_else(|| {
                 self.selected_ta_int_input(&value_hir)
@@ -2557,6 +2564,7 @@ impl<'r> Analyzer<'r> {
         self.ta_int_inputs.remove(&symbol_id);
         self.ta_int_formulas.remove(&symbol_id);
         self.const_input_values.remove(&symbol_id);
+        self.consts_from_user_functions.remove(&symbol_id);
         self.long_const_strings.remove(&symbol_id);
         self.held_input_display_bits.remove(&symbol_id);
         self.default_display_masks.remove(&symbol_id);

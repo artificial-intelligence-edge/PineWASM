@@ -701,14 +701,13 @@ averaged() =>
         s += nz(request.security(syminfo.tickerid, \"60\", ta.sma(close, 2)))
     s
 length = input.int(3)
-levels = array.from(1.0, 2.0)
-float size = request.security(syminfo.tickerid, \"60\", count(levels.copy()))
+float size = request.security(syminfo.tickerid, \"60\", count(array.from(1.0, 2.0)))
 float mean = request.security(syminfo.tickerid, \"60\", nz(length > 0 ? ta.sma(close, length) : 7))
 float own = length > 0 ? ta.sma(close, length) : 8
 float looped = averaged()
 export sum() => size * 100 + mean * 10 + own + looped * 0
 export twice(float x) => x * 2
-export grow() =>
+export grow(array<float> levels) =>
     levels.push(1)
     1
 ";
@@ -745,9 +744,43 @@ export grow() =>
         "n := int(nz(a.pop()) + lib.twice(1))",
         "for i = 0 to 1\n    n += int(nz(R(lib.twice(close))))",
         // The chart works out what stands to the left of an offset first.
-        "n := int((lib.grow() + close)[int(lib.twice(0))])",
+        "n := int((lib.grow(a) + close)[int(lib.twice(0))])",
     ] {
         assert_eq!(values(first), expected, "{first}");
+    }
+}
+
+#[test]
+fn a_library_export_cannot_read_its_global_array_through_a_requested_value() {
+    let library = r#"//@version=6
+library("lib")
+last(array<float> x) =>
+    v = x.pop()
+    v
+count(array<float> x) => x.size() + last(x) * 0
+levels = array.from(1.0, 2.0)
+float size = request.security(syminfo.tickerid, "60", count(levels.copy()))
+export sum() => size * 100
+export grow() =>
+    levels.push(1)
+    1
+"#;
+    let libraries = [("user/lib/1".to_owned(), library.to_owned())];
+    for function in ["sum", "grow"] {
+        let source = format!(
+            "//@version=6\nindicator(\"t\")\nimport user/lib/1 as lib\nplot(lib.{function}())\n"
+        );
+        let result = compile_with_libraries(&source, &libraries, CompileOptions::default());
+        assert!(!result.success, "{function}");
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code.as_deref() == Some("E0243")
+                    && d.message.contains(function)
+                    && d.message.contains("levels")
+            }),
+            "{function}: {:?}",
+            result.diagnostics
+        );
     }
 }
 

@@ -370,6 +370,103 @@ plot(g.foo(5))
     assert_eq!(first_plot(main, &libs), Value::Float(15.0));
 }
 
+#[test]
+fn library_exports_cannot_depend_on_global_reference_values() {
+    use pinewasm_span::SourceId;
+
+    let main = "//@version=6\nindicator(\"Importer\")\nimport me/L/1 as lib\nplot(lib.size())\n";
+    for body in [
+        "var a = array.new<float>()\na.push(1.0)\nexport size() => a.size()",
+        "a = array.from(1, 2)\nexport size() => array.size(a)",
+        "var a = map.new<string, float>()\na.put(\"x\", 1.0)\nexport size() => a.size()",
+        "var a = matrix.new<float>(2, 2)\nexport size() => a.rows()",
+        "type P\n    int value\na = P.new(1)\na.value := 5\nexport size() => a.value",
+        "a = array.new<int>()\nread() => a.size()\nexport size() => read()",
+        "a = array.new<int>()\nadd() =>\n    a.push(1)\n    1\nx = add()\ny = x + 1\nexport size() => y",
+        "a = array.new<int>()\nexport size(int n = a.size()) => n",
+        "a = array.new<int>()\nn = 0\nif a.size() > 0\n    n := 1\nexport size() => n",
+        "a = array.new<int>()\nn = 0\nif true\n    k = a.size()\n    n := k\nexport size() => n",
+        "a = array.from(1, 2)\nn = 0\nfor value in a\n    n := 1\nexport size() => n",
+    ] {
+        let library = format!("//@version=6\nlibrary(\"L\")\n{body}\n");
+        let libraries = [("me/L/1".to_owned(), library.clone())];
+        let result = compile_with_libraries(main, &libraries, CompileOptions::default());
+        assert!(!result.success && result.program.is_none(), "{body}");
+        let error = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code.as_deref() == Some("E0243") && d.message.contains("global object"))
+            .unwrap_or_else(|| panic!("{body}: {:?}", result.diagnostics));
+        assert!(error.message.contains("`size`") && error.message.contains("`a`"));
+        for name in ["a", "size"] {
+            assert!(
+                error.labels.iter().any(|label| {
+                    let span = label.span;
+                    span.source == SourceId(1)
+                        && &library[span.start as usize..span.end as usize] == name
+                }),
+                "{body}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_top_level_iterable_temporary_is_not_a_library_global() {
+    let library = r#"//@version=6
+library("L")
+total = 0
+for value in array.from(1, 2)
+    total += value
+export sum() => total
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.sum())\n";
+    assert_eq!(first_plot(main, &libraries), Value::Float(3.0));
+}
+
+#[test]
+fn a_library_method_cannot_capture_a_global_object() {
+    let library =
+        "library(\"L\")\na = array.from(1)\nexport method plusSize(int n) => n + a.size()\n";
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    for call in ["lib.plusSize(1)", "n.plusSize()"] {
+        let main = format!("indicator(\"t\")\nimport me/L/1 as lib\nn = 1\nplot({call})\n");
+        let result = compile_with_libraries(&main, &libraries, CompileOptions::default());
+        assert!(!result.success, "{call}");
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code.as_deref() == Some("E0243") && d.message.contains("global object `a`")
+            }),
+            "{call}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn an_export_can_use_local_and_caller_objects_despite_a_same_named_library_global() {
+    let library = r#"//@version=6
+library("L")
+var a = array.new<int>()
+a.push(5)
+privateSize() => a.size()
+export size(array<int> a) => a.size()
+export local() =>
+    a = array.from(1, 2)
+    a.size()
+export method count(array<int> a) => a.size()
+"#;
+    let main = r#"//@version=6
+indicator("Importer")
+import me/L/1 as lib
+a = array.from(1, 2, 3)
+plot(lib.size(a) + lib.local() + a.count())
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    assert_eq!(first_plot(main, &libraries), Value::Float(8.0));
+}
+
 /// A library that itself imports another library and re-exports through it
 /// (transitive linking).
 const BASE_LIB: &str = r#"//@version=6
@@ -2101,4 +2198,78 @@ fn exported_wma_with_run_time_lengths_keeps_one_window_per_call_site() {
     assert_eq!(both[0], first_alone[0]);
     assert_eq!(both[1], second_alone[0]);
     assert_ne!(both[0], both[1]);
+}
+
+#[test]
+fn scalar_input_defaults_track_imports_and_methods_that_return_literals() {
+    let libraries = vec![(
+        "me/Values/1".to_owned(),
+        "//@version=6\nlibrary(\"Values\")\nexport six() => 6\nexport method fixed(int x) => 6\n"
+            .to_owned(),
+    )];
+    let definitions = r#"//@version=6
+indicator("Default origins")
+import me/Values/1 as lib
+method sixFrom(int x) => 6
+a = 3
+fromLibrary = lib.six()
+fromMethod = a.sixFrom()
+"#;
+    for (expr, rejected) in [
+        ("input.int(lib.six())", true),
+        ("input.int(fromLibrary)", true),
+        ("input(lib.six())", true),
+        ("input.int(math.max(lib.six(), 4))", true),
+        ("input.int(a.sixFrom())", true),
+        ("input.int(fromMethod)", true),
+        ("input.int(a.fixed())", true),
+        ("input.int(lib.fixed(a))", true),
+        ("input.int(true ? lib.six() : 1)", true),
+        ("input.int(false ? lib.six() : 1)", false),
+        ("input.int(math.max(3, 6))", false),
+        ("input.int(6)", false),
+        ("lib.six() + a.fixed() + fromMethod", false),
+    ] {
+        let source = format!("{definitions}v = {expr}\nplot(v)\n");
+        let result = compile_with_libraries(&source, &libraries, CompileOptions::default());
+        assert_eq!(
+            result.success, !rejected,
+            "{expr}: {:?}",
+            result.diagnostics
+        );
+        if rejected {
+            let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
+            assert_eq!(errors.len(), 1, "{expr}: {errors:?}");
+            assert_eq!(errors[0].code.as_deref(), Some("E0230"), "{expr}");
+            assert!(
+                errors[0].message.contains("user-defined function"),
+                "{expr}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn input_defaults_inside_imported_code_track_private_helpers() {
+    let source =
+        "//@version=6\nindicator(\"Defaults\")\nimport me/Settings/1 as lib\nplot(lib.load())\n";
+    for value in ["six()", "saved"] {
+        let library = format!(
+            "//@version=6\nlibrary(\"Settings\")\nsix() => 6\nsaved = six()\n\
+             export load() => input.int({value})\n"
+        );
+        let result = compile_with_libraries(
+            source,
+            &[("me/Settings/1".to_owned(), library)],
+            CompileOptions::default(),
+        );
+        assert!(!result.success, "accepted {value}");
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code.as_deref() == Some("E0230") && d.message.contains("user-defined function")
+            }),
+            "{value}: {:?}",
+            result.diagnostics
+        );
+    }
 }
