@@ -61,13 +61,20 @@ surface lives at its crate root and is grouped as follows:
 | Execution | `compile_and_run`, `compile_and_run_with_libraries`, `compile_and_run_with_libraries_profiled`, `run_program`, `run_program_profiled`, `RunResult`, and `IncrementalSession` |
 | Artifact and version identity | `Program`, `COMPILER_VERSION`, `VersionInfo`, `version_info`, and `rendering_contract` |
 | Builtin metadata | `builtin_catalog`: the builtin tables the compiler consults (registry signatures, TA engine signatures, collection call surfaces, drawing-call overloads, builtin series, namespaced constants, type casts, `footprint`/`volume_row` accessors, `strategy()` declaration parameters) as one JSON document, each table under its own key. Calls analyzed without a table (`request.footprint`, `library()`, `footprint.get_row_by_price`) are not listed. Its layout is versioned by `formatVersion` and is tooling metadata, not a stable host contract |
-| Host inputs and controls | `MarketData`, `SymInfo`, `UpcomingEvents`, `HostFootprint`, `HostVolumeRow`, `RunOptions`, `RealtimeSim`, `Tick`, input metadata/override types, external-source types, strategy overrides, and default resource-limit constants |
-| Host outputs and failures | diagnostics/source locations, `Value`/`HandleId`, plot/visual/fill metadata and lanes, drawings, logs, alerts, strategy outcomes/report types, VM profiles, and runtime error types |
+| Host inputs and controls | `MarketData`, `RequestTimeframeBars`, `SymInfo`, `UpcomingEvents`, `HostFootprint`, `HostVolumeRow`, `RunOptions`, `RealtimeSim`, `Tick`, input metadata/override types, external-source types, strategy overrides, and default resource-limit constants |
+| Host outputs and failures | `RequestedFeed`, diagnostics/source locations, `Value`/`HandleId`, plot/visual/fill metadata and lanes, drawings, logs, alerts, strategy outcomes/report types, VM profiles, and runtime error types |
 
 `MarketData::validate` exposes the same lane and metadata checks that the
 interpreter and incremental-session constructors apply before execution. A
 host building a linked runtime can use it to reject malformed auxiliary
 request lanes before creating runtime state.
+
+For [prices selected on each execution](runtime.md#prices-selected-on-each-execution),
+inspect `RunResult::requested_feeds` after a successful run. To supply a missing
+pair, add its `RequestTimeframeBars` under the exact symbol and timeframe in
+`MarketData::request_feeds` and call `run_program` again. Both collections
+default to empty on deserialization. Rust callers that spell out every field
+in a struct literal must add the new fields.
 
 <details>
 <summary>Exact supported compiler-root item manifest</summary>
@@ -147,6 +154,7 @@ reexport PolyPointDto = pinewasm_vm::PolyPointDto
 reexport Program = pinewasm_csil::CsilProgram
 reexport RealtimeSim = pinewasm_vm::RealtimeSim
 reexport RequestTimeframeBars = pinewasm_vm::RequestTimeframeBars
+reexport RequestedFeed = pinewasm_vm::RequestedFeed
 reexport RunOptions = pinewasm_vm::RunOptions
 reexport RuntimeError = pinewasm_vm::RuntimeError
 reexport RuntimeErrorKind = pinewasm_vm::RuntimeErrorKind
@@ -369,6 +377,7 @@ field MarketData::mintick
 field MarketData::open
 field MarketData::request_bars
 field MarketData::request_data
+field MarketData::request_feeds
 field MarketData::request_time_close
 field MarketData::security_lower_tf_data
 field MarketData::syminfo
@@ -430,6 +439,9 @@ field RequestTimeframeBars::open
 field RequestTimeframeBars::time
 field RequestTimeframeBars::time_close
 field RequestTimeframeBars::volume
+field RequestedFeed::supplied
+field RequestedFeed::symbol
+field RequestedFeed::timeframe
 field RunOptions::external_sources
 field RunOptions::inputs
 field RunOptions::max_bars
@@ -453,6 +465,7 @@ field RunResult::logs
 field RunResult::plots
 field RunResult::profile
 field RunResult::realtime_trace
+field RunResult::requested_feeds
 field RunResult::run_ms
 field RunResult::runtime_errors
 field RunResult::strategy

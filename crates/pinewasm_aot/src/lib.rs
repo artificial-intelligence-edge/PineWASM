@@ -763,6 +763,18 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
         );
         return Err(AotError::InvalidProgram(first));
     }
+    if program
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }))
+    {
+        // Until the host contract includes feed discovery, these reads need
+        // the interpreter, including on paths dead to a signal slice.
+        return Err(AotError::UnsupportedOpcode(
+            "request.security: its symbol or timeframe is worked out while the script runs".into(),
+        ));
+    }
     if program.functions.iter().any(|function| {
         function.code.iter().any(
             |instr| matches!(instr, CsilInstr::DeleteDrawing { kind } if *kind == DrawKind::Table),
@@ -1768,6 +1780,9 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         I::ReadSecurityExpr {
             selector: Some(_), ..
         } => format!("request.{}", RequestFunc::SecurityExpression.member()),
+        I::ReadDynamicSecurity { .. } => {
+            "request.security: its symbol or timeframe is worked out while the script runs".into()
+        }
         I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequestProgram { .. } => {
             "request.security".to_string()
         }

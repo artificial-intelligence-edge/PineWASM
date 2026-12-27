@@ -353,7 +353,7 @@ Every `CsilProgram` begins with a `CsilHeader`:
 | `magic`                       | `"CSIL"` | identifies a CSIL program                           |
 | `csil_version` (`il_version`) | `2`      | bytecode format version                             |
 | `language_version`            | `6`      | source-language semantics implemented (the implemented subset of the Pine v6 language) |
-| `runtime_abi_version`         | `0` to `6` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, and requests whose symbol the run works out, or whose timeframe it works out in a way that older runtimes do not know, `6` ([below](#symbols-and-timeframes-that-are-worked-out-in-the-run)). Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
+| `runtime_abi_version`         | `0` to `7` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, and [per-execution price requests](#per-execution-price-requests) `7`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
 
 The stable CSIL v2 JSON representation keeps the `il_version` key so existing
 serialized programs remain readable. Rust APIs and PineWASM-facing terminology
@@ -835,9 +835,9 @@ An `CsilProgram` contains:
   `math.random`, a plot count other than
   the output count, an int or bool output whose plot takes anything but such a
   value, and an input that differs from the one it stands for. A program with an
-  entry declares runtime ABI 5, or 6 where a request needs that
-  ([below](#symbols-and-timeframes-that-are-worked-out-in-the-run)). The field is
-  absent when empty.
+  entry needs at least runtime ABI 5. Other requests in the same program
+  may require [ABI 6](#symbols-and-timeframes-that-are-worked-out-in-the-run)
+  or [ABI 7](#per-execution-price-requests). The field is absent when empty.
 - `metadata` — the program title from `indicator(...)`, plus the
   `strategy` field: `Some(StrategyInfo { … })` const-folded from a
   `strategy(...)` declaration, `None` for indicators. It carries the
@@ -846,7 +846,7 @@ An `CsilProgram` contains:
   `strategy` section. No opcode accompanies the declaration — it is pure
   metadata, so `csil_version` and `runtime_abi_version` are both unchanged.
 
-The **`request.security`** call site uses the
+A **`request.security`** price request with fixed selectors uses the
 `READ_SECURITY { selector, source, htf_seconds, gaps_on, lookahead_on }` opcode.
 It backs the secondary-context feature (docs/runtime.md): the analyzer
 restricts `expression` to a plain builtin price series and bakes the requested
@@ -946,7 +946,7 @@ validator refuses a `symbol_input` without a selector or one that is not a strin
 input, and a selector on a read of a bool, which a host's series cannot hold
 (`validator_rejects_malformed_request_symbols`).
 
-A program declares runtime ABI 6 when the run works out the symbol of a request,
+A program needs at least runtime ABI 6 when the run works out the symbol of a request,
 or when a timeframe has a `@run_expr+` tree. An older runtime would ignore the new
 fields, not know the names in the tree or not follow it as deep, take an `na` in it
 for a string that it cannot work out, or read `na` for the chart's own symbol, so it
@@ -956,6 +956,29 @@ symbol is worked out to be the chart's own. Their `READ_REQUEST` for an expressi
 on such a symbol holds nothing to run on the chart's bars, and reads `na` as
 before.
 `renderingContract().programRuntimeAbi.requestSelectors` publishes the version.
+
+#### Per-execution price requests
+
+`READ_DYNAMIC_SECURITY { spec }` (`ReadDynamicSecurity` in a serialized
+program) consumes two strings, pushed in symbol then timeframe order, and
+returns a float or `na`. `spec.source` names a price series. `spec.symbol`
+is `Chart` for the chart feed, `Named` for an external name or `Selected`
+when the value can name either. `spec.chart_timeframe` marks a chart-relative
+period. The validator accepts `spec.gaps_on` or `spec.lookahead_on` set
+to true only for `Chart`.
+
+Each instruction resolves a pair of operand strings on its first historical
+use and reuses that resolution on later visits. The current bar determines
+the price. The [runtime contract](runtime.md#prices-selected-on-each-execution)
+covers discovery, host tables and realtime restrictions.
+
+A program containing this instruction requires runtime ABI 7. The validator
+also rejects ABI 7 without this instruction. The version is exposed as
+`renderingContract().programRuntimeAbi.dynamicSecurity`. The native AOT,
+linked chart and standalone WebAssembly compilers reject this opcode. Use
+the interpreter, including `runProgram` in the browser.
+
+#### Scalar request interfaces
 
 The scalar request interfaces use the single `READ_REQUEST { func, selector }` opcode for
 the scalar `request.*` external-data interfaces
@@ -997,6 +1020,7 @@ Semantics are as implemented by `pinewasm_vm`.
 | `STORE_USER_SLOT_CURRENT slot` | slot | 1→0 | Pop a value into the current bar's cell of `slot`, and set the slot's written flag (persisted across bars; carry-forward never sets it). |
 | `READ_INPUT input` | input id | 0→1 | Push the value of `inputs[input]`, resolved from the host override map (`RunOptions.inputs`, keyed by id) or the declared default. The pushed abstract type is fixed by the declaration's kind (`Int`/`F64`/`Bool`/`Str`/`Color`, `F64` for `input.source`, `Int` for `input.time` and `input.enum`, `F64` for `input.price`); the validator reads it from the `inputs` table. An out-of-range `input` is rejected by the validator and is `InvalidProgram` at runtime. For `input.source` the value is the selected builtin series' current-bar sample. **Metering:** costs a push (no window scan). |
 | `READ_SECURITY selector source htf_seconds gaps_on lookahead_on` | optional host selector, builtin series, HTF length (s), two mode flags | 0→1 | Push the `request.security` value for the current bar. With no selector, read builtin series `source` over the chart feed resampled to `htf_seconds`, mapped back onto this chart bar honoring `gaps_on`/`lookahead_on`; `gaps_on` yields `na` between HTF closes and `lookahead_on` reads the still-forming bucket (repaints). With a selector, read `MarketData::request_data[selector]` for the current bar (`security/<symbol>/<timeframe>/<source>`), using `na` for missing/non-finite/out-of-range host samples; a symbol that is worked out to be the chart's reads the chart feed. Always a float. Only a float-producing `source` reaches here (the analyzer rejects the rest). The VM memoizes same-feed back-mapped series per `(source, htf_seconds, gaps_on, lookahead_on)` site, so same-feed resampling runs once per run. **Metering:** costs 1 unit. |
+| `READ_DYNAMIC_SECURITY spec` | price source, symbol kind, chart timeframe and two mode flags | 2→1 | Read the selected price at the current bar. Operand text, retained contexts and host bar mapping count against the run budgets. |
 | `READ_SECURITY_EXPR selector expr htf_seconds gaps_on lookahead_on` | optional host selector, `HtfExpr` tree, HTF length (s), two mode flags | 0→1 | Evaluate the checked compound tree once per resampled bucket in a secondary context with independent TA and history slots, then map the results back to chart bars. Supports direct and stateful-expression history through `HtfExpr::History`; pushes float-or-`na`, or a bool for a `BoolResult` root. A selector is present when the run works the symbol out: another symbol than the chart's reads the host's series. **Metering:** costs 1 unit after the per-run memo is built. |
 | `READ_REQUEST_PROGRAM program.output htf_seconds gaps_on lookahead_on` | request program and its output, HTF length (s), two mode flags | 0→1 | Push the output's value for the current chart bar. The first read runs `request_programs[program]` over the resampled bars, with its own variables and state, and keeps every output for the run. After a live tick, the next read runs only the resampled bars that changed. The results map back to chart bars as for `READ_SECURITY`. The pushed type is the output's. An int output that an uneven `int / int` can reach carries the `fraction` mark, which the validator recomputes, and pushes the fraction. An int whose absolute value is 2^53 or more stops the run (`Unsupported`), because the program's float does not hold every int from there on. **Metering:** costs 1 unit after that first read, which costs what the program spent plus the mapping. |
 | `READ_REQUEST func selector` | `request.*` interface tag, selector string | 0→1 | Push the current bar's value from `MarketData::request_data` for scalar external-data calls, `request.seed`, or an external-symbol compound security expression. Selectors are canonical keys; corporate-action and financial requests may encode `syminfo.ticker`/`tickerid` for resolution against the current chart symbol per run. Missing, short, or non-finite host data yields `na`. The deprecated `request.quandl` tag is an accepted stub that always yields `na`. **Metering:** costs 1 unit. |

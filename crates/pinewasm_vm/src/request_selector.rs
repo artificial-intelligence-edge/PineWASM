@@ -1,5 +1,5 @@
-//! The symbol and the timeframe that a request reads, worked out when it first
-//! runs and kept for the run.
+//! Resolve fixed request selectors once per run. For a per-bar price request,
+//! resolve each pair once per call site and reuse it on subsequent visits.
 //!
 //! A `request.*` instruction names the host's series by a selector, such as
 //! `security/NASDAQ:AAPL/1D/close`. Parts of it can be known only in the run: the
@@ -36,11 +36,18 @@ const MAX_TREE_DIGITS: usize = 128 * 1024;
 /// timeframe are fixed for a run, so realtime ticks keep the entries.
 #[derive(Default)]
 pub(crate) struct RequestFeeds {
-    /// By the instruction offset of the request, from when it first runs.
+    /// By the instruction offset of a run-constant request.
     feeds: HashMap<usize, RequestFeed>,
+    /// Per-site, per-execution selectors first seen on historical bars.
+    dynamic: HashMap<(usize, String, String), DynamicFeed>,
+    /// First-use order for the host. Different sites can share a feed.
+    pub(super) discovered: Vec<crate::RequestedFeed>,
+    by_name: HashMap<String, HashMap<String, usize>>,
     /// The names of the host's series that the script's requests ask for, once a
     /// request has to know them.
     requested: Option<HashSet<String>>,
+    /// At most the nine plain-price source names, each a static string.
+    dynamic_prices: HashSet<&'static str>,
 }
 
 /// Where a request takes its values.
@@ -143,6 +150,284 @@ impl<'s> SecuritySelector<'s> {
     /// The host's name for the series of `symbol` on `timeframe`.
     fn name(&self, symbol: &str, timeframe: &str) -> String {
         format!("{}/{symbol}/{timeframe}/{}", self.head, self.tail)
+    }
+}
+
+/// Each key is local to the call site and includes both strings. Never use
+/// the fixed selector cache for these reads, even on a hit in the same bar.
+enum DynamicFeed {
+    Missing,
+    SuppliedBars(Vec<Option<f64>>),
+    Host(Box<str>),
+    Chart(SecurityTimeframe),
+}
+
+impl Vm {
+    fn dynamic_operand(&mut self, name: &str, pc: usize) -> Result<String, RuntimeError> {
+        match self.pop(pc)? {
+            Value::String(text) => Ok(text),
+            Value::Na => Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!("request.security: na {name} in a per-bar request is unsupported"),
+                pc,
+            )),
+            _ => Err(self.fail(
+                RuntimeErrorKind::TypeMismatch,
+                format!("request.security: expected a string {name}"),
+                pc,
+            )),
+        }
+    }
+
+    /// A fresh selector may reuse a previously sampled timeframe. Only a
+    /// historical visit to this particular instruction authorizes a live read.
+    pub(crate) fn exec_dynamic_security(
+        &mut self,
+        spec: pinewasm_hir::DynamicSecurity,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let period = self.dynamic_operand("timeframe", pc)?;
+        let symbol = self.dynamic_operand("symbol", pc)?;
+        let bytes = symbol.len().saturating_add(period.len());
+        self.charge_extra_work(budget, bytes as u64, pc)?;
+        let key = (pc, symbol, period);
+        let replaying = self.replayed_history_bar.is_some()
+            && self
+                .broker
+                .as_ref()
+                .is_some_and(pinewasm_broker::Broker::calc_on_every_history_tick);
+        let resolved = if let Some(feed) = self.request_feeds.dynamic.get(&key) {
+            feed
+        } else {
+            if self.realtime_active {
+                return Err(self.fail(
+                    RuntimeErrorKind::Unsupported,
+                    "request.security cannot start a new symbol or timeframe on a realtime bar"
+                        .into(),
+                    pc,
+                ));
+            }
+            // Deterministic logical allowance for this site's key, resolved
+            // value and hash table overhead. Count retained selector text too.
+            const ENTRY_OVERHEAD: usize = 192;
+            self.reserve_vm_bytes(ENTRY_OVERHEAD.saturating_add(bytes), pc)?;
+            let feed = self.dynamic_feed(spec, &key.1, &key.2, pc, budget)?;
+            self.record_dynamic_feed(
+                spec,
+                &key.1,
+                &key.2,
+                !matches!(feed, DynamicFeed::Missing),
+                pc,
+            )?;
+            &*self.request_feeds.dynamic.entry(key).or_insert(feed)
+        };
+        let value = match resolved {
+            DynamicFeed::Missing => Value::Na,
+            DynamicFeed::SuppliedBars(series) => {
+                if replaying {
+                    return Err(self.fail(
+                        RuntimeErrorKind::Unsupported,
+                        "request.security cannot replay supplied bars on historical ticks".into(),
+                        pc,
+                    ));
+                }
+                series
+                    .get(self.bar)
+                    .copied()
+                    .flatten()
+                    .map_or(Value::Na, Value::from_f64)
+            }
+            DynamicFeed::Host(name) => {
+                if replaying {
+                    return Err(self.fail(
+                        RuntimeErrorKind::Unsupported,
+                        "request.security cannot replay per-bar host data on historical ticks"
+                            .into(),
+                        pc,
+                    ));
+                }
+                self.data
+                    .request_data
+                    .get(&**name)
+                    .and_then(|series| series.get(self.bar))
+                    .copied()
+                    .map_or(Value::Na, Value::from_f64)
+            }
+            DynamicFeed::Chart(axes) => {
+                let (seconds, calendar, relative) = *axes;
+                self.read_security(
+                    spec.source,
+                    seconds,
+                    calendar,
+                    relative,
+                    spec.gaps_on,
+                    spec.lookahead_on,
+                    pc,
+                    budget,
+                )?
+            }
+        };
+        self.push(value, pc)
+    }
+
+    /// Discovery is a separate policy from the per-site live guard.
+    /// If one price of a pair is missing the host still needs the feed.
+    fn record_dynamic_feed(
+        &mut self,
+        spec: pinewasm_hir::DynamicSecurity,
+        symbol: &str,
+        period: &str,
+        supplied: bool,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        // Per-run ceiling on distinct host contexts. Per-site keys, text,
+        // snapshots and result copies also charge the run's VM budget.
+        const MAX_DISCOVERED_FEEDS: usize = 4096;
+        let chart;
+        let symbol = if spec.symbol == pinewasm_hir::SecuritySymbol::Chart || symbol.is_empty() {
+            chart = self.chart_tickerid();
+            chart.as_str()
+        } else {
+            symbol
+        };
+        let period = if spec.chart_timeframe || period.is_empty() {
+            self.data.timeframe.as_str()
+        } else {
+            period
+        };
+        if let Some(&i) = self
+            .request_feeds
+            .by_name
+            .get(symbol)
+            .and_then(|map| map.get(period))
+        {
+            self.request_feeds.discovered[i].supplied &= supplied;
+            return Ok(());
+        }
+        let next = self.request_feeds.discovered.len();
+        if next >= MAX_DISCOVERED_FEEDS {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                "request.security exceeds the limit of 4096 distinct feed contexts".into(),
+                pc,
+            ));
+        }
+        let bytes = symbol
+            .len()
+            .saturating_add(period.len())
+            .saturating_mul(3)
+            .saturating_add(384);
+        let item = crate::RequestedFeed {
+            symbol: symbol.to_owned(),
+            timeframe: period.to_owned(),
+            supplied,
+        };
+        self.reserve_vm_bytes(bytes, pc)?;
+        self.request_feeds
+            .by_name
+            .entry(item.symbol.clone())
+            .or_default()
+            .insert(item.timeframe.clone(), next);
+        self.request_feeds.discovered.push(item);
+        Ok(())
+    }
+
+    fn dynamic_feed(
+        &mut self,
+        spec: pinewasm_hir::DynamicSecurity,
+        symbol: &str,
+        period: &str,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<DynamicFeed, RuntimeError> {
+        use pinewasm_hir::SecuritySymbol;
+        let chart_period = spec.chart_timeframe || period.is_empty();
+        let timeframe = if chart_period {
+            &*self.data.timeframe
+        } else {
+            period
+        };
+        let (seconds, calendar) = if chart_period {
+            (
+                timeframe_in_seconds(timeframe),
+                chart_calendar_alignment(timeframe),
+            )
+        } else {
+            crate::resample::host_timeframe_key(timeframe).ok_or_else(|| self.fail(
+                RuntimeErrorKind::Unsupported,
+                "request.security requires a positive timeframe in minutes or an S, D, W or M period".into(),
+                pc,
+            ))?
+        };
+        if seconds > 100 * 366 * 86_400 {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                "request.security timeframe is out of range".into(),
+                pc,
+            ));
+        }
+        if spec.symbol != SecuritySymbol::Chart {
+            let len = symbol
+                .len()
+                .saturating_add(timeframe.len())
+                .saturating_add(spec.source.name().len())
+                .saturating_add("security///".len());
+            self.reserve_string_bytes(len, pc)?;
+            let timeframe = if chart_period {
+                &*self.data.timeframe
+            } else {
+                period
+            };
+            let name = format!("security/{symbol}/{timeframe}/{}", spec.source.name());
+            if self.data.request_data.contains_key(&name) {
+                self.reserve_vm_bytes(len, pc)?;
+                return Ok(DynamicFeed::Host(name.into_boxed_str()));
+            }
+            if let Some(count) = self
+                .data
+                .request_feeds
+                .get(symbol)
+                .and_then(|feeds| feeds.get(timeframe))
+                .map(|bars| bars.time.len())
+            {
+                // Charge the output memo and transient grouping vectors before
+                // allocating. Each chart open needs one binary search.
+                let cells = count.saturating_add(self.bars);
+                self.reserve_vm_bytes(
+                    cells
+                        .saturating_mul(crate::RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR)
+                        .saturating_add(crate::RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES),
+                    pc,
+                )?;
+                self.charge_extra_work(
+                    budget,
+                    (count as u64).saturating_add(
+                        (self.bars as u64)
+                            .saturating_mul(u64::from(usize::BITS - count.leading_zeros()) + 1),
+                    ),
+                    pc,
+                )?;
+                let timeframe = if chart_period {
+                    &*self.data.timeframe
+                } else {
+                    period
+                };
+                let feed = &self.data.request_feeds[symbol][timeframe];
+                let sampled = crate::resample::host_bar_buckets(&self.data, feed, self.bars);
+                let values = sampled.map_to_chart_bars(
+                    crate::resample::Gaps::Off,
+                    crate::resample::Lookahead::Off,
+                    |b| Self::htf_source_value(&sampled.bars[b], spec.source),
+                );
+                return Ok(DynamicFeed::SuppliedBars(values));
+            }
+            if spec.symbol == SecuritySymbol::Named || !self.is_chart_symbol(symbol) {
+                return Ok(DynamicFeed::Missing);
+            }
+        }
+        self.check_security_timeframe(seconds, pc)?;
+        Ok(DynamicFeed::Chart((seconds, calendar, chart_period)))
     }
 }
 
@@ -425,6 +710,13 @@ impl Vm {
             let program = Arc::clone(&self.program);
             let mut names = HashSet::new();
             for instr in program.functions.iter().flat_map(|function| &function.code) {
+                // With a per-bar selector in this program the default could be
+                // requested later. It cannot safely stand in for another feed.
+                if let CsilInstr::ReadDynamicSecurity { spec } = instr {
+                    if spec.symbol != pinewasm_hir::SecuritySymbol::Chart {
+                        self.request_feeds.dynamic_prices.insert(spec.source.name());
+                    }
+                }
                 let (selector, symbol_input) = match instr {
                     CsilInstr::ReadSecurity {
                         selector: Some(selector),
@@ -451,7 +743,11 @@ impl Vm {
             self.request_feeds.requested = Some(names);
         }
         let names = self.request_feeds.requested.as_ref();
-        Ok(names.is_some_and(|names| names.contains(name)))
+        let dynamic = name.starts_with("security/")
+            && name
+                .rsplit_once('/')
+                .is_some_and(|(_, source)| self.request_feeds.dynamic_prices.contains(source));
+        Ok(dynamic || names.is_some_and(|names| names.contains(name)))
     }
 
     /// Fill in the parts of a selector that are known only in the run.

@@ -162,6 +162,15 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
             func: PureFunc::Na,
             argc: 1,
         },
+        I::ReadDynamicSecurity {
+            spec: pinewasm_hir::DynamicSecurity {
+                source: BuiltinSeries::Close,
+                symbol: pinewasm_hir::SecuritySymbol::Chart,
+                chart_timeframe: false,
+                gaps_on: false,
+                lookahead_on: false,
+            },
+        },
         I::CallPivotPointLevels { argc: 3 },
         I::CallCollection {
             func: CollectionFunc::ArrayGet,
@@ -200,7 +209,7 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
 
 /// The number of `CsilInstr` variants that pop at least one value: the arms
 /// of `expected_instr` other than its last one. Raise it with a new arm.
-const OPERAND_TAKING_VARIANTS: usize = 60;
+const OPERAND_TAKING_VARIANTS: usize = 61;
 
 /// The expected description of each opcode. Exhaustive: a new opcode needs
 /// an arm, and one that pops a value needs a sample above.
@@ -236,6 +245,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         // Decided per function in the two tables below.
         I::CallPure { .. } => "1:Numeric[]",
         I::CallCollection { .. } => "2:Other[1]",
+        I::ReadDynamicSecurity { .. } => "2:Other[]",
         I::CallPivotPointLevels { .. } => "3:Other[]",
         // The stored group: every field of a constructor, the value of a
         // field assignment.

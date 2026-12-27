@@ -136,6 +136,7 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         }
         CsilInstr::ReadUserSlotDynamic { slot } => format!("READ_USER_SLOT_DYNAMIC {slot}"),
         CsilInstr::ReadInput { input } => format!("READ_INPUT {input}"),
+        CsilInstr::ReadDynamicSecurity { spec } => format!("READ_DYNAMIC_SECURITY {spec:?}"),
         CsilInstr::ReadSecurity {
             selector,
             symbol_input,

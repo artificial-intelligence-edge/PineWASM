@@ -5,8 +5,9 @@
 use crate::registry::{request_param_signature, RequestParamKind};
 use crate::request_prefix::ReplacedOrigins;
 use crate::request_program::{Newer, Refusal, MERGED};
-use crate::request_selector::RequestSymbol;
+use crate::request_selector::{RequestSymbol, Unworkable};
 use crate::*;
+use pinewasm_hir::{DynamicSecurity, SecuritySymbol};
 
 /// Who evaluates a requested expression.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -524,24 +525,24 @@ impl<'r> Analyzer<'r> {
     /// (`syminfo.tickerid`). A constant empty symbol, written directly or
     /// through a const binding, is read as `syminfo.tickerid`, so every later
     /// check treats it as the chart feed.
-    fn chart_symbol_for_empty(&self, hir: HirExpr) -> HirExpr {
+    fn chart_symbol_for_empty(&self, hir: &HirExpr) -> Option<HirExpr> {
         let empty = match &hir.kind {
             HirExprKind::ConstString(value) => value.is_empty(),
             _ => matches!(
-                self.const_input_value_from_hir(&hir),
+                self.const_input_value_from_hir(hir),
                 Some(InputValue::String(value)) if value.is_empty()
             ),
         };
         if !empty {
-            return hir;
+            return None;
         }
         let series = BuiltinSeries::SyminfoTickerid;
-        HirExpr {
+        Some(HirExpr {
             kind: HirExprKind::ReadBuiltin { series, offset: 0 },
             ty: series.value_type(),
             qualifier: series.current_read_qualifier(),
             span: hir.span,
-        }
+        })
     }
 
     /// Recover whether an expression denotes the chart's current feed. The two
@@ -806,13 +807,19 @@ impl<'r> Analyzer<'r> {
         let timeframe_arg = bound[1].unwrap();
         let expression_arg = bound[2].unwrap();
 
-        // --- symbol: own feed or host-provided external selector -------------
-        let symbol_hir = {
-            let symbol = self.analyze_expr(symbol_arg);
-            self.chart_symbol_for_empty(symbol)
+        // Keep the old form whenever both selectors are fixed. Only a
+        // series string can opt into the per-execution form.
+        let allow_dynamic = self.dynamic_requests_enabled();
+        let series = |value: &HirExpr| {
+            allow_dynamic && value.ty == Type::String && value.qualifier == Qualifier::Series
         };
+        let mut dynamic = false;
+        // --- symbol: own feed or host-provided external selector -------------
+        let symbol_hir = self.analyze_expr(symbol_arg);
+        let chart_alias = self.chart_symbol_for_empty(&symbol_hir);
+        let fixed_symbol = chart_alias.as_ref().unwrap_or(&symbol_hir);
         self.defer_temporal_fixedness_at(
-            &symbol_hir,
+            fixed_symbol,
             "request.security",
             "symbol",
             symbol_arg.span(),
@@ -822,7 +829,7 @@ impl<'r> Analyzer<'r> {
         let mut symbol_input = None;
         let mut evaluator = Evaluator::Chart;
         if ok {
-            match self.request_symbol(&symbol_hir, symbol_arg.span()) {
+            match self.request_symbol(fixed_symbol, symbol_arg.span()) {
                 Ok(RequestSymbol::Chart) => {}
                 Ok(RequestSymbol::Named(name)) => {
                     external_symbol = Some(name);
@@ -832,6 +839,10 @@ impl<'r> Analyzer<'r> {
                     external_symbol = Some(text);
                     symbol_input = input;
                     evaluator = Evaluator::Either;
+                }
+                Err(Unworkable::NotFixed) if series(&symbol_hir) => {
+                    evaluator = Evaluator::Either;
+                    dynamic = true;
                 }
                 Err(why) => {
                     if !self.report_long_const_string(&symbol_hir, symbol_arg.span()) {
@@ -970,6 +981,9 @@ impl<'r> Analyzer<'r> {
                             tf_token = Some(encoded.clone());
                             timeframe_expr = Some(encoded);
                         }
+                        Err(Unworkable::NotFixed) if series(&tf_hir) => {
+                            dynamic = true;
+                        }
                         Err(why) => {
                             if !self.report_long_const_string(&tf_hir, timeframe_arg.span()) {
                                 self.refuse_request_string(
@@ -990,6 +1004,20 @@ impl<'r> Analyzer<'r> {
             ok = false;
         }
 
+        // For a per-execution call, the *other* selector can change too.
+        // Its initializer may have looked like an explicit chart alias, an
+        // empty string or a literal symbol. Keep the read of its current value
+        // and leave the established fixed-request rules alone.
+        let symbol_hir = if dynamic && self.loop_changes_value(&symbol_hir) {
+            evaluator = Evaluator::Either;
+            symbol_hir
+        } else {
+            chart_alias.unwrap_or(symbol_hir)
+        };
+        if dynamic && self.loop_changes_value(&tf_hir) {
+            chart_tf = false;
+        }
+
         // --- expression: a plain price series OR a compound HTF sub-program --
         // A plain OHLCV/derived read lowers to `ReadSecurity` (fast path); a
         // tractable compound expression (ta.* / arithmetic over the resampled
@@ -1000,7 +1028,7 @@ impl<'r> Analyzer<'r> {
         // For the chart's own symbol, an expression that the tree cannot hold
         // becomes a program of its own (`request_program.rs`).
         let before = self.diagnostics.mark();
-        let older = self.newer_calls.len() == newer;
+        let older = !dynamic && self.newer_calls.len() == newer;
         let requested =
             self.analyze_requested(expression_arg, span, tuple_result, evaluator, older);
         if evaluator == Evaluator::Either {
@@ -1132,6 +1160,54 @@ impl<'r> Analyzer<'r> {
 
         if !ok {
             return self.error_expr(span);
+        }
+        if dynamic {
+            let [SecExpr::Plain(source)] = sec_exprs.as_slice() else {
+                self.error(
+                    codes::E0244,
+                    "a per-bar request needs a single price source",
+                    expression_arg.span(),
+                    "use close, open or another price series",
+                );
+                return self.error_expr(span);
+            };
+            if tuple_result || program.is_some() || changed.is_some() {
+                self.error(
+                    codes::E0244,
+                    "unsupported per-bar request expression",
+                    expression_arg.span(),
+                    "request a single unmodified price series",
+                );
+                return self.error_expr(span);
+            }
+            if (gaps_on || lookahead_on) && evaluator != Evaluator::Chart {
+                self.error(
+                    codes::E0242,
+                    "a host price series cannot apply merge modes",
+                    span,
+                    "use the chart symbol or omit gaps and lookahead",
+                );
+                return self.error_expr(span);
+            }
+            let spec = DynamicSecurity {
+                source: *source,
+                symbol: match evaluator {
+                    Evaluator::Chart => SecuritySymbol::Chart,
+                    Evaluator::Host => SecuritySymbol::Named,
+                    Evaluator::Either => SecuritySymbol::Selected,
+                },
+                chart_timeframe: chart_tf,
+                gaps_on,
+                lookahead_on,
+            };
+            return Self::requested_value(
+                HirExprKind::ReadDynamicSecurity {
+                    spec,
+                    args: vec![symbol_hir, tf_hir],
+                },
+                Type::Float,
+                span,
+            );
         }
         // Published versions refuse merge modes for a price of a symbol that the run works
         // out, also where they accept its string. So no loop may change that price.
@@ -2767,10 +2843,8 @@ impl<'r> Analyzer<'r> {
 
         let mut ok = true;
         // --- symbol: must name the chart's own feed --------------------------
-        let symbol_hir = {
-            let symbol = self.analyze_expr(symbol_arg);
-            self.chart_symbol_for_empty(symbol)
-        };
+        let symbol = self.analyze_expr(symbol_arg);
+        let symbol_hir = self.chart_symbol_for_empty(&symbol).unwrap_or(symbol);
         self.defer_temporal_fixedness_at(
             &symbol_hir,
             "request.security_lower_tf",

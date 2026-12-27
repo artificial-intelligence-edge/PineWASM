@@ -37,6 +37,31 @@ fn error(body: &str) -> Diagnostic {
 }
 
 /// Twenty daily bars from Thursday, January 25, 2024.
+/// Plain prices with a series selector leave the fixed selector grammar.
+/// Disabling dynamic requests must still reject the exact same source.
+fn per_execution(body: &str) {
+    assert_eq!(
+        compiled(body).header.runtime_abi_version,
+        pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION,
+        "{body}"
+    );
+    let fixed = script(body).replace(
+        "indicator(\"Worked out\")",
+        "indicator(\"Worked out\", dynamic_requests=false)",
+    );
+    let result = compile(&fixed, CompileOptions::default());
+    assert!(
+        !result.success
+            && result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0242")),
+        "{fixed}: {:?}",
+        result.diagnostics
+    );
+}
+
+/// Twenty daily bars from Thursday, January 25, 2024.
 fn chart() -> MarketData {
     let close: Vec<f64> = (0..20).map(|bar| 100.0 + f64::from(bar)).collect();
     let mut data = MarketData {
@@ -144,7 +169,7 @@ fn a_symbol_and_a_timeframe_share_one_grammar() {
 
 /// A string that can change from bar to bar, or that only the script's own code
 /// can work out. Each stands for the symbol and for the timeframe.
-const NOT_FIXED: [&str; 24] = [
+const SERIES: [&str; 9] = [
     "bar_index % 2 == 0 ? \"60\" : \"240\"",
     "close > open ? \"60\" : \"240\"",
     "timeframe.isdaily and close > open ? \"60\" : \"240\"",
@@ -152,6 +177,11 @@ const NOT_FIXED: [&str; 24] = [
     "timeframe.from_seconds(bar_index)",
     "timeframe.period[1]",
     "syminfo.recommendations_buy > 1 ? \"60\" : \"240\"",
+    "array.from(timeframe.period).get(0)",
+    "listed",
+];
+
+const NOT_FIXED: [&str; 15] = [
     // Floats.
     "syminfo.mintick > 0.001 ? \"60\" : \"240\"",
     "str.tostring(timeframe.multiplier / 2)",
@@ -165,10 +195,8 @@ const NOT_FIXED: [&str; 24] = [
     "ticker.new(syminfo.prefix, syminfo.ticker)",
     "timeframe.from_seconds(nz(timeframe.multiplier))",
     "timeframe.from_seconds(math.abs(timeframe.multiplier))",
-    "array.from(timeframe.period).get(0)",
     // Variables that are not followed.
     "changed",
-    "listed",
     "first",
     "chosen",
     "picked",
@@ -177,8 +205,8 @@ const NOT_FIXED: [&str; 24] = [
 const VARIABLES: &str = "string changed = timeframe.isdaily ? \"1W\" : \"1D\"\nchanged := \"2D\"\nseries string listed = timeframe.isdaily ? \"1W\" : \"1D\"\ntwo() => [timeframe.isdaily ? \"1W\" : \"1D\", 2]\n[first, second] = two()\nchosen = if timeframe.isdaily\n    \"1W\"\nelse\n    \"1D\"\npicked = switch\n    timeframe.isdaily => \"1W\"\n    => \"1D\"\n";
 
 #[test]
-fn a_string_that_is_not_fixed_is_refused() {
-    for string in NOT_FIXED {
+fn only_series_strings_use_per_execution_requests() {
+    for string in SERIES.into_iter().chain(NOT_FIXED) {
         for (name, request) in [
             (
                 "timeframe",
@@ -194,6 +222,10 @@ fn a_string_that_is_not_fixed_is_refused() {
             ),
         ] {
             let body = format!("{INPUTS}{VARIABLES}plot({request})");
+            if SERIES.contains(&string) {
+                per_execution(&body);
+                continue;
+            }
             let error = error(&body);
             assert_eq!(error.code.as_deref(), Some("E0242"), "{body}\n{error:?}");
             assert_eq!(
@@ -206,7 +238,7 @@ fn a_string_that_is_not_fixed_is_refused() {
 }
 
 /// A persistent variable that nothing changes is followed inside a larger
-/// expression. On its own it is not, and one that changes is refused everywhere.
+/// expression. When it changes, each read uses the current value.
 #[test]
 fn a_persistent_variable_is_followed_only_while_it_keeps_its_value() {
     let weekly = plotted("plot(request.security(syminfo.tickerid, \"1W\", close))");
@@ -222,14 +254,13 @@ fn a_persistent_variable_is_followed_only_while_it_keeps_its_value() {
             );
         }
         let changes = "if bar_index > 5\n    kept := \"2D\"\n    days += 1";
-        for refused in [
-            body("kept", ""),
+        assert_eq!(error(&body("kept", "")).code.as_deref(), Some("E0242"));
+        for changing in [
             body("kept", changes),
             body("kept + \"\"", changes),
             body("timeframe.from_seconds(days * 604800)", changes),
         ] {
-            let error = error(&refused);
-            assert_eq!(error.code.as_deref(), Some("E0242"), "{refused}\n{error:?}");
+            per_execution(&changing);
         }
     }
 }
@@ -262,16 +293,15 @@ fn a_variable_stands_for_the_value_that_it_was_declared_with() {
     for body in [
         format!("tf = {choice}\nif bar_index > 5\n    tf := \"2D\"\nplot({request})"),
         format!("tf = {choice}\nx = 0.0\nif bar_index > 5\n    tf := \"2D\"\nelse\n    x := {request}\nplot(x)"),
-        format!("f(int m) =>\n    s = timeframe.in_seconds()\n    s := s * m\n    timeframe.from_seconds(s)\ntf = f(7)\nplot({request})"),
     ] {
-        let error = error(&body);
-        assert_eq!(error.code.as_deref(), Some("E0242"), "{body}\n{error:?}");
+        per_execution(&body);
     }
+    let body = format!("f(int m) =>\n    s = timeframe.in_seconds()\n    s := s * m\n    timeframe.from_seconds(s)\ntf = f(7)\nplot({request})");
+    assert_eq!(error(&body).code.as_deref(), Some("E0242"));
 }
 
 /// A function stands for its value in an arm of `?:` as well, where its parameters and
-/// statements belong to the arm. An `if` value and a value that can change from bar to
-/// bar are refused there as anywhere.
+/// statements belong to the arm. A series choice uses a per-execution read.
 #[test]
 fn a_function_stands_for_its_value_in_an_arm_of_a_choice() {
     const FUNCTIONS: &str = "times(int m) => timeframe.from_seconds(timeframe.in_seconds() * m)\nsame(string x) => x\nwhole(string x) =>\n    w = x + \"\"\n    w\ndays(int m) => m * 7\nover(int m) => m > 1\npick(bool c) => c ? times(7) : \"1D\"\nbranch(int m) =>\n    if m > 1\n        \"1W\"\n    else\n        \"1D\"\n";
@@ -314,11 +344,15 @@ fn a_function_stands_for_its_value_in_an_arm_of_a_choice() {
     );
     assert_eq!(plotted(&symbols), vec![Value::Float(5.0); 20]);
     for string in [
+        "u ? same(close > 0 ? \"1W\" : \"1D\") : \"1D\"",
+        "close > 0 ? same(\"1W\") : \"1D\"",
+    ] {
+        per_execution(&body(string));
+    }
+    for string in [
         "timeframe.isdaily ? branch(2) : \"1D\"",
         "u ? same(branch(2)) : \"1D\"",
-        "u ? same(close > 0 ? \"1W\" : \"1D\") : \"1D\"",
         "u ? same(str.tostring(syminfo.mintick)) : \"1D\"",
-        "close > 0 ? same(\"1W\") : \"1D\"",
     ] {
         let errors = errors(&body(string));
         assert_eq!(errors.len(), 2, "{string}: {errors:?}");
@@ -337,7 +371,8 @@ fn a_function_stands_for_its_value_in_an_arm_of_a_choice() {
 /// refused.
 #[test]
 fn the_refusal_says_what_a_string_can_be_built_from() {
-    let error = error("plot(request.security(syminfo.tickerid, str.tostring(close), close))");
+    let error =
+        error("plot(request.security(syminfo.tickerid, str.tostring(syminfo.mintick), close))");
     let [forms, variables, switches] = &error.notes[..] else {
         panic!("{error:?}");
     };
@@ -834,14 +869,7 @@ fn a_value_of_the_loop_itself_is_not_fixed() {
     bodies.extend(loops("", SECONDS, &[CHANGE, TIMEFRAME]));
     bodies.extend(loops("", OF_ROOT, &["sym := \"Y:Z\"", SYMBOL]));
     for body in bodies {
-        let error = error(&body);
-        assert_eq!(error.code.as_deref(), Some("E0242"), "{body}\n{error:?}");
-        assert!(
-            error
-                .message
-                .ends_with("must be a string that is fixed for the run"),
-            "{body}\n{error:?}"
-        );
+        per_execution(&body);
     }
 }
 

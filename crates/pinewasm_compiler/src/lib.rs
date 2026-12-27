@@ -224,10 +224,11 @@ pub use pinewasm_span::{Diagnostic, Label, Severity, SourceId, Span};
 pub use pinewasm_vm::{
     AlertEvent, DrawingObject, Drawings, ExternalSourceLane, FillSeries, HostFootprint,
     HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries, PlotTickSample, PolyPointDto,
-    RealtimeSim, RequestTimeframeBars, RunOptions, RuntimeError, RuntimeErrorKind, StrategyOutcome,
-    StrategyRunOverrides, SymInfo, TableCellDto, Tick, UpcomingEvents, VisualSeries, VmProfile,
-    DEFAULT_MAX_INSTRUCTIONS_PER_BAR, DEFAULT_MAX_INSTRUCTIONS_PER_RUN, DEFAULT_MAX_STACK_DEPTH,
-    DEFAULT_MAX_STRING_BYTES_PER_RUN, DEFAULT_MAX_VM_BYTES_PER_RUN, MAX_INCREMENTAL_BARS,
+    RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions, RuntimeError, RuntimeErrorKind,
+    StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto, Tick, UpcomingEvents,
+    VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR, DEFAULT_MAX_INSTRUCTIONS_PER_RUN,
+    DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN, DEFAULT_MAX_VM_BYTES_PER_RUN,
+    MAX_INCREMENTAL_BARS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1073,6 +1074,9 @@ fn prune_library_globals(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunResult {
+    /// Dynamic price feeds, in historical first-use order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_feeds: Vec<RequestedFeed>,
     /// Ordered compile-stage diagnostics, including warnings on success.
     /// Direct [`run_program`] calls leave this empty.
     pub diagnostics: Vec<Diagnostic>,
@@ -1203,6 +1207,7 @@ pub fn compile_and_run_with_libraries_profiled(
     let Some(program) = compiled.program.as_ref() else {
         return RunResult {
             diagnostics: compiled.diagnostics.clone(),
+            requested_feeds: Vec::new(),
             runtime_errors: Vec::new(),
             plots: Vec::new(),
             visuals: Vec::new(),
@@ -1224,6 +1229,7 @@ pub fn compile_and_run_with_libraries_profiled(
     let run_ms = clock.zip(run_start).map(|(c, start)| c() - start);
     RunResult {
         diagnostics: compiled.diagnostics.clone(),
+        requested_feeds: outcome.requested_feeds,
         runtime_errors: outcome.errors,
         plots: outcome.plots,
         visuals: outcome.visuals,
@@ -1288,6 +1294,7 @@ pub fn run_program_profiled(
     clock: Option<NowMs<'_>>,
 ) -> RunResult {
     let empty = |runtime_errors| RunResult {
+        requested_feeds: Vec::new(),
         diagnostics: Vec::new(),
         runtime_errors,
         plots: Vec::new(),
@@ -1502,6 +1509,7 @@ fn validate_cached_program(program: &Program) -> Result<(), RuntimeError> {
 fn run_result_from_outcome(outcome: pinewasm_vm::RunOutcome, run_ms: Option<f64>) -> RunResult {
     RunResult {
         diagnostics: Vec::new(),
+        requested_feeds: outcome.requested_feeds,
         runtime_errors: outcome.errors,
         plots: outcome.plots,
         visuals: outcome.visuals,

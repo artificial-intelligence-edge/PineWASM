@@ -1465,6 +1465,45 @@ impl BucketOpens {
     }
 }
 
+/// Map a validated snapshot to the executed prefix. The final chart bar
+/// cannot use a later open outside that prefix to publish a forming bucket.
+pub(super) fn host_bar_buckets(
+    data: &MarketData,
+    feed: &crate::RequestTimeframeBars,
+    n: usize,
+) -> Resampled {
+    let mut bucket_of = Vec::with_capacity(n);
+    for chart_bar in 0..n {
+        let time = data.time_at(chart_bar);
+        // MarketData validation guarantees that the feed brackets every
+        // chart open and that feed bars are ordered and nonoverlapping.
+        let bucket = feed.time.partition_point(|&open| open <= time) - 1;
+        bucket_of.push(bucket);
+    }
+    let mut bars: Vec<HtfBar> = (0..feed.time.len())
+        .map(|bucket| HtfBar {
+            open: feed.open[bucket],
+            high: feed.high[bucket],
+            low: feed.low[bucket],
+            close: feed.close[bucket],
+            volume: feed.volume[bucket],
+            time: feed.time[bucket],
+            last_chart_bar: 0,
+            publication_chart_bar: usize::MAX,
+        })
+        .collect();
+    for (chart_bar, &bucket) in bucket_of.iter().enumerate() {
+        bars[bucket].last_chart_bar = chart_bar;
+        if bars[bucket].publication_chart_bar == usize::MAX
+            && (data.time_close_at(chart_bar) >= feed.time_close[bucket]
+                || (chart_bar + 1 < n && data.time_at(chart_bar + 1) >= feed.time_close[bucket]))
+        {
+            bars[bucket].publication_chart_bar = chart_bar;
+        }
+    }
+    Resampled { bars, bucket_of }
+}
+
 pub(crate) fn resample_aligned_security(
     data: &MarketData,
     seconds: i64,
@@ -1475,38 +1514,7 @@ pub(crate) fn resample_aligned_security(
         .iter()
         .find(|(tf, _)| host_timeframe_key(tf) == Some((seconds, calendar)))
     {
-        let n = data.bars();
-        let mut bucket_of = Vec::with_capacity(n);
-        for chart_bar in 0..n {
-            let time = data.time_at(chart_bar);
-            // MarketData validation guarantees that the feed brackets every
-            // chart open and that feed bars are ordered and nonoverlapping.
-            let bucket = feed.time.partition_point(|&open| open <= time) - 1;
-            bucket_of.push(bucket);
-        }
-        let mut bars: Vec<HtfBar> = (0..feed.time.len())
-            .map(|bucket| HtfBar {
-                open: feed.open[bucket],
-                high: feed.high[bucket],
-                low: feed.low[bucket],
-                close: feed.close[bucket],
-                volume: feed.volume[bucket],
-                time: feed.time[bucket],
-                last_chart_bar: 0,
-                publication_chart_bar: usize::MAX,
-            })
-            .collect();
-        for (chart_bar, &bucket) in bucket_of.iter().enumerate() {
-            bars[bucket].last_chart_bar = chart_bar;
-            if bars[bucket].publication_chart_bar == usize::MAX
-                && (data.time_close_at(chart_bar) >= feed.time_close[bucket]
-                    || (chart_bar + 1 < n
-                        && data.time_at(chart_bar + 1) >= feed.time_close[bucket]))
-            {
-                bars[bucket].publication_chart_bar = chart_bar;
-            }
-        }
-        return Resampled { bars, bucket_of };
+        return host_bar_buckets(data, feed, data.bars());
     }
     if let Some((_, closes)) = data
         .request_time_close

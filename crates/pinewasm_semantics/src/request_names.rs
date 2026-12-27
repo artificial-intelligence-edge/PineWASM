@@ -25,11 +25,15 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use pinewasm_hir::{HirStmt, SymbolId};
+use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, SymbolId};
 use pinewasm_span::Span;
 use pinewasm_syntax as ast;
 
-use crate::{request_program::Refusal, temporal_fixedness::loop_written_symbols, Analyzer};
+use crate::{
+    request_program::Refusal,
+    temporal_fixedness::{loop_written_symbols, visit_expr},
+    Analyzer,
+};
 
 /// How a refusal tells of something that a loop changes.
 pub(crate) const IN_A_LOOP: &str = "changes in the loop around the call";
@@ -197,6 +201,38 @@ impl Analyzer<'_> {
     pub(crate) fn is_library_variable(&self, variable: SymbolId) -> bool {
         let mut libraries = self.library_variables.iter();
         libraries.any(|variables| variables.contains(&variable.0))
+    }
+
+    /// A read before a later assignment in the loop can see the value
+    /// from the previous pass. Follow aliases and inlined parameters made
+    /// inside the loop. An alias made before it keeps its original value.
+    pub(crate) fn loop_changes_value(&self, value: &HirExpr) -> bool {
+        if self.loops_around.is_empty() {
+            return false;
+        }
+        let mut reads = Vec::new();
+        visit_expr(value, &mut |expr| {
+            if let HirExprKind::ReadVar { symbol, offset: 0 } = expr.kind {
+                reads.push(symbol);
+            }
+        });
+        self.loops_around.iter().any(|around| {
+            if around.changed.is_empty() {
+                return false;
+            }
+            let mut pending = reads.clone();
+            let mut seen = HashSet::new();
+            while let Some(symbol) = pending.pop() {
+                if (symbol.0 as usize) < around.variables {
+                    if around.changed.contains(&symbol) {
+                        return true;
+                    }
+                } else if seen.insert(symbol) {
+                    pending.extend(self.names.sources.get(&symbol).into_iter().flatten());
+                }
+            }
+            false
+        })
     }
 
     /// Whether a loop changes `variable`. One that it does not change can still

@@ -1038,6 +1038,9 @@ struct HirHost<'h> {
 /// [`ExprShape::Call`], or `None`.
 fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
     let (kind, arity) = match &expr.kind {
+        HirExprKind::ReadDynamicSecurity { spec, args } => {
+            (CallKind::ReadDynamicSecurity(*spec), args.len())
+        }
         HirExprKind::ReadSecurity {
             selector,
             symbol_input,
@@ -1355,6 +1358,7 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
             HirExprKind::CallTaState { args, .. }
             | HirExprKind::CallPure { args, .. }
             | HirExprKind::CallCollection { args, .. }
+            | HirExprKind::ReadDynamicSecurity { args, .. }
             | HirExprKind::CallPivotPointLevels { args }
             | HirExprKind::NewObject { fields: args, .. } => &args[index],
             HirExprKind::SetFields { writes, .. } => &writes[index].1,

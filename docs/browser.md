@@ -158,7 +158,7 @@ version-skewed programs before running them.
 
 `MarketData` requires equal-length `open`, `high`, `low`, `close`, and `volume`
 arrays. Optional fields include `mintick`, `time`, `timeClose`,
-`requestTimeClose`, `requestBars`, `tradingDay`, `timeframe`,
+`requestTimeClose`, `requestBars`, `requestFeeds`, `tradingDay`, `timeframe`,
 `syminfo`, and explicit host tables for supported `request.*` and footprint
 interfaces. When `time` is absent, the VM creates a deterministic daily lane;
 when present, it must be strictly increasing and bar-aligned.
@@ -178,8 +178,10 @@ A chart-relative request (`""`, `timeframe.period`, a timeframe input that
 selects `""`, or a
 [worked-out timeframe](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run)
 that is the chart's own) reads the chart's own bars and ignores both lanes.
-An incremental append with authoritative clocks requires rebuilding a complete
-history snapshot. See [runtime publication clocks](runtime.md) for validation
+[`requestFeeds`](#supplying-feeds-on-demand) supplies named bars for price
+requests that can switch contexts. An incremental append with authoritative
+clocks or a nonempty `requestFeeds` requires rebuilding a complete history
+snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
 
 `RunOptions` controls deterministic resource limits, bar limits, profiling,
@@ -190,8 +192,9 @@ The authoritative field definitions and defaults live in
 
 `RunResult` contains compile diagnostics, structured runtime errors, plot and
 visual lanes, fill bands, drawings, logs, alerts, optional strategy results,
-bar counts, optional realtime traces, and timing data. A language-level `na`
-is serialized as `null`.
+bar counts, optional realtime traces, and timing data. It includes
+[`requestedFeeds`](#supplying-feeds-on-demand) when the script runs a
+per-execution price request. A language-level `na` is serialized as `null`.
 
 ## Wire rules
 
@@ -312,13 +315,86 @@ const crossScript: RunOptions = {
 };
 ```
 
+## Supplying feeds on demand
+
+When a script [selects a price on each execution](runtime.md#prices-selected-on-each-execution),
+the next symbol can depend on a price the host hasn't supplied yet. Compile
+once and use `runProgram`. The interpreter reads a missing feed as `na` and
+reports it in `result.requestedFeeds`. Fixed requests do not add entries.
+The field is absent when there are none.
+
+Each entry gives `{ symbol, timeframe, supplied }`. Supply missing pairs in
+`market.requestFeeds`, keyed first by symbol and then by timeframe. Both
+levels accept a plain object or a `Map`. Each value is a `RequestTimeframeBars`
+with `time`, `timeClose` and five OHLCV arrays. A matching `requestData`
+price series takes precedence over the bars for that price alone.
+
+This example uses two daily bars and a local list of allowed symbols. The
+first run asks for `X:FALLBACK`. Once `a` has data the next run asks for
+`X:FOUND` instead. Only use a run's plots after checking for errors and
+deciding how to handle any remaining missing feeds.
+
+```ts
+import init, { compile, runProgram, type RequestTimeframeBars } from "@aiedge/pinewasm";
+
+await init();
+
+const source = `//@version=6
+indicator("Feed selection")
+a = request.security(bar_index == 0 ? "X:A" : "X:B", "1D", close)
+b = request.security(na(a) ? "X:FALLBACK" : "X:FOUND", "1D", close)
+plot(a)
+plot(b)
+`;
+
+const chart = {
+  timeframe: "1D", time: [0, 86400000],
+  open: [1, 2], high: [1, 2], low: [1, 2], close: [1, 2], volume: [1, 1],
+};
+const prices = new Map([["X:A", 31], ["X:B", 47], ["X:FALLBACK", 1], ["X:FOUND", 99]]);
+
+function runWithFeeds() {
+  const { program, diagnostics } = compile(source);
+  if (!program) throw new Error(JSON.stringify(diagnostics));
+
+  const requestFeeds = new Map<string, Map<string, RequestTimeframeBars>>();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = runProgram(program, { ...chart, requestFeeds });
+    if (result.runtimeErrors.length) throw new Error(JSON.stringify(result.runtimeErrors));
+
+    const missing = (result.requestedFeeds ?? []).filter(feed => !feed.supplied);
+    if (!missing.length) return result;
+
+    const before = requestFeeds.size;
+    for (const { symbol, timeframe } of missing) {
+      const price = prices.get(symbol);
+      if (price === undefined || timeframe !== "1D") continue;
+      const lane = [price, price];
+      requestFeeds.set(symbol, new Map([[timeframe, {
+        time: chart.time, timeClose: [86400000, 172800000],
+        open: lane, high: lane, low: lane, close: lane, volume: [1, 1],
+      }]]));
+    }
+    if (requestFeeds.size === before) break;
+  }
+  throw new Error("Missing feeds after retrying");
+}
+
+console.log(runWithFeeds().plots.map(plot => plot.values)); // [[31, 47], [99, 99]]
+```
+
+The three-run limit is specific to this example. Set limits on attempts, rows
+and bytes, and stop when the host cannot supply another pair. The script
+controls the names. Let the host decide which symbols and periods it can
+serve.
+
 ## Series for symbols that are worked out in the run
 
 `MarketData.requestData` holds the series that `request.security` reads for other
-symbols, one number for each chart bar, by the name of the request. A host finds
-the names in the program, whose instructions are plain data in
+symbols, one number for each chart bar, by the name of the request. For fixed
+selectors a host finds the names in the program, whose instructions are plain data in
 `program.functions[0].code`, although the TypeScript type declares only its inputs.
-Each instruction that can read such a series is an object with the key
+Each fixed request that can read such a series is an object with the key
 `ReadSecurity`, `ReadSecurityExpr` or `ReadRequest`, and has a `selector`. When the
 script writes the symbol and the timeframe out, the selector is the name:
 
@@ -363,10 +439,10 @@ request.security("BINANCE:" + syminfo.basecurrency + "USDT", timeframe.period, c
 on a one-hour chart of `COINBASE:BTCUSD`, that name is
 `security/BINANCE:BTCUSDT/60/close`.
 
-A symbol that turns out to be `na`, `""`, `syminfo.tickerid`,
+For fixed requests, a symbol that turns out to be `na`, `""`, `syminfo.tickerid`,
 `syminfo.prefix + ":" + syminfo.ticker` or `syminfo.ticker` reads the chart's own
 bars and needs no series. A series that the host does not supply is `na` on every
-bar, and the run does not report it.
+bar. These fixed requests do not appear in `requestedFeeds`.
 
 Supply only the series that the requests of this run ask for, and build
 `requestData` again when an input or the chart changes. A series that is left over
@@ -376,7 +452,9 @@ from an earlier run is read without an error in two cases:
 - under the default of a symbol input, it is read when the series of the selected
   symbol is missing, also when that symbol is the chart's own, unless another
   request of the script asks for it. This is for hosts that take the selector of a
-  symbol input as the name.
+  symbol input as the name. The VM disables this fallback for a price source
+  when a per-execution request in the program could read that source from a
+  host symbol.
 
 ## Libraries
 
