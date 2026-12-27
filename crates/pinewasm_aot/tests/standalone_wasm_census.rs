@@ -71,12 +71,17 @@ fn standalone_wasm_eligibility_census() {
     let mut internal: Vec<String> = Vec::new();
     let mut record = |mode: &'static str, name: &str, error: &AotError| {
         *by_kind.entry((mode, error.kind())).or_default() += 1;
+        if name == "inputs.pine" {
+            // The unbounded string input still needs an imported host.
+            // The unused color input no longer preempts that diagnosis.
+            assert_eq!(
+                error,
+                &AotError::StandaloneWasmNotStandalone("program would import host.vm".into())
+            );
+        }
         if error.kind() == "UnsupportedOpcode" {
-            // These two fixtures intentionally stay off the standalone tier:
-            // input-color provenance is unknown at compile time, and a
-            // same-position table replacement requires interpreter alias state.
+            // A same-position table replacement requires interpreter alias state.
             let expected_reason = match name {
-                "inputs.pine" => "color input provenance",
                 "drawings.pine" => "table position replacement requires interpreter",
                 _ => panic!("unexpected standalone-Wasm refusal: {name}: {error}"),
             };
@@ -196,9 +201,9 @@ fn standalone_wasm_eligibility_census() {
 /// Refusals per build mode and kind over the public fixtures. Every entry is a
 /// capability refusal; the census fails before this comparison if any is not.
 const PINNED_REFUSALS: &[(&str, &str, usize)] = &[
-    ("indicator", "StandaloneWasmNotStandalone", 14),
-    ("indicator", "UnsupportedOpcode", 2),
+    ("indicator", "StandaloneWasmNotStandalone", 15),
+    ("indicator", "UnsupportedOpcode", 1),
     ("strategy", "StandaloneWasmNoDesignatedPlot", 24),
-    ("strategy", "StandaloneWasmNotStandalone", 14),
-    ("strategy", "UnsupportedOpcode", 2),
+    ("strategy", "StandaloneWasmNotStandalone", 15),
+    ("strategy", "UnsupportedOpcode", 1),
 ];
