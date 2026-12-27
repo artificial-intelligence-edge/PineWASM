@@ -1766,6 +1766,20 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
         )),
         "label, user-defined type fields"
     );
+    assert_eq!(
+        feature_of(&gated(
+            "l = line.new(0, 1.0, 1, 2.0)\nx = line.get_price(l, 2)\n"
+        )),
+        "line, user-defined type fields"
+    );
+    // Only the getter's implicit guard is suppressed. An explicit test of
+    // a possibly retired drawing id still needs the host.
+    assert_eq!(
+        feature_of(&gated(
+            "t = label.new(bar_index, close, \"x\")\nx = na(t) ? 0 : label.get_y(t)\n"
+        )),
+        "label, na, user-defined type fields"
+    );
     // A built string as an order id, was "CallPure, StrConcat".
     assert_eq!(
         feature_of("strategy.entry(\"L\" + str.tostring(bar_index), strategy.long)\n"),

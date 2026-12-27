@@ -1262,6 +1262,14 @@ a drawing leave no gap in it, and the interpreter and a compiled module report
 the same id for the same drawing. An id is never reissued after a delete or an
 eviction, and a rolled-back realtime tick issues the same ids again.
 
+For labels, lines, boxes, polylines and linefills, `na(id)` checks whether
+the drawing is still live. Deleting it or exceeding the drawing limit makes
+all aliases report missing, including earlier values held in history, arrays,
+matrices, maps or object fields. Getters return `na`, and setters and repeated
+deletes have no effect. Rolling back a live tick restores the live list, so
+the previous id works again if that tick alone removed it. Copying a deleted or
+evicted drawing raises a runtime error.
+
 A member that refers to another object (`line1`, `line2`, `points`) is `null`
 in `fields`. A linefill names its two lines under `lineRefs` by their drawing
 ids; an entry is `null` when that line is `na`, deleted, or evicted.

@@ -28524,3 +28524,184 @@ fn runtime_median_selection_matches_the_sorted_window_at_changing_lengths() {
     }
     assert!(checked > 700, "checked {checked}");
 }
+
+#[test]
+fn retired_drawing_missing_through_every_alias() {
+    let source = r#"//@version=6
+indicator("Deleted drawings")
+type Holder
+    label item
+var l = label.new(bar_index, 5.0, "name")
+var a = array.from(l)
+var m = matrix.new<label>(1, 1, l)
+var byName = map.new<string, label>()
+var obj = Holder.new(l)
+if bar_index == 0
+    byName.put("name", l)
+if bar_index == 1
+    label.delete(l)
+    label.set_y(obj.item, 7)
+    label.delete(a.get(0))
+plot(na(l) and na(a.get(0)) and na(m.get(0, 0)) and na(byName.get("name")) and na(obj.item) ? 1 : 0)
+plot(label.get_y(l))
+plot(label.get_y(a.get(0)))
+plot(label.get_y(m.get(0, 0)))
+plot(label.get_y(byName.get("name")))
+plot(label.get_y(obj.item))
+"#;
+    let result = run_outcome(source, &[1., 2., 3.], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        floats(&result.plots[0].values),
+        [Some(0.), Some(1.), Some(1.)]
+    );
+    for plot in &result.plots[1..] {
+        assert_eq!(floats(&plot.values), [Some(5.), None, None]);
+    }
+    assert!(result.drawings.labels.is_empty());
+}
+
+#[test]
+fn retired_drawing_eviction_invalidates_held_aliases() {
+    let source = r#"//@version=6
+indicator("Drawing lifetime", max_labels_count=1, max_lines_count=2, max_boxes_count=1, max_polylines_count=1)
+var a = line.new(0, 2.0, 1, 3.0)
+var b = line.new(0, 1.0, 1, 2.0)
+var fill = linefill.new(a, b, color.red)
+var l = label.new(0, 5.0, "a")
+var boxId = box.new(0, 6.0, 1, 1.0)
+var points = array.from(chart.point.from_index(0, 1.0), chart.point.from_index(1, 2.0))
+var poly = polyline.new(points)
+if bar_index == 1
+    line.new(0, 3.0, 1, 4.0)
+    label.new(1, 7.0, "b")
+    box.new(0, 7.0, 1, 1.0)
+    polyline.new(points)
+    line.delete(b)
+    linefill.delete(fill)
+    polyline.delete(poly)
+    box.delete(boxId)
+plot(na(l) and na(a) and na(b) and na(fill) and na(boxId) and na(poly) ? 1 : 0)
+plot(line.get_y1(a))
+plot(box.get_top(boxId))
+plot(label.get_y(l))
+"#;
+    let result = run_outcome(source, &[1., 2., 3.], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        floats(&result.plots[0].values),
+        [Some(0.), Some(1.), Some(1.)]
+    );
+    for (plot, y) in result.plots[1..].iter().zip([2., 6., 5.]) {
+        assert_eq!(floats(&plot.values), [Some(y), None, None]);
+    }
+}
+
+#[test]
+fn retired_drawing_rollback_restores_current_and_historical_aliases() {
+    let source = r#"//@version=6
+indicator("Drawing rollback")
+var l = label.new(0, 5.0, "kept")
+var a = array.from(l)
+if barstate.isrealtime and barstate.isnew
+    label.delete(l)
+plot(na(l[1]) and na(a.get(0)) ? 1 : 0)
+plot(label.get_y(l))
+"#;
+    let outcome = run_outcome(
+        source,
+        &[10., 20.],
+        &RunOptions {
+            realtime_trace: true,
+            realtime: Some(RealtimeSim {
+                ticks: vec![tick(2, 30., false), tick(2, 31., true)],
+            }),
+            ..RunOptions::default()
+        },
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let trace = outcome.realtime_trace.expect("realtime trace");
+    assert_eq!(floats(&trace[0].values), [Some(1.), None]);
+    assert_eq!(floats(&trace[1].values), [Some(0.), Some(5.)]);
+    assert_eq!(outcome.drawings.labels.len(), 1);
+}
+
+#[test]
+fn retired_drawing_does_not_replace_a_live_copy_or_remove_array_entries() {
+    let source = r#"//@version=6
+indicator("Drawing aliases", max_labels_count=2)
+var l = label.new(0, 5.0, "a")
+var a = array.from(l)
+var keep = label.copy(l)
+if bar_index == 1
+    label.new(1, 8.0, "third")
+    label.set_y(a.get(0), 12.0)
+    label.delete(l)
+    label.set_y(keep, 9.0)
+plot(na(l) ? 1 : 0)
+plot(label.get_y(l))
+plot(label.get_y(keep))
+plot(array.size(a))
+plot(array.size(label.all))
+"#;
+    let result = run_outcome(source, &[1., 2., 3.], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        floats(&result.plots[0].values),
+        [Some(0.), Some(1.), Some(1.)]
+    );
+    assert_eq!(floats(&result.plots[1].values), [Some(5.), None, None]);
+    assert_eq!(
+        floats(&result.plots[2].values),
+        [Some(5.), Some(9.), Some(9.)]
+    );
+    assert_eq!(floats(&result.plots[3].values), [Some(1.); 3]);
+    assert_eq!(floats(&result.plots[4].values), [Some(2.); 3]);
+}
+
+#[test]
+fn retired_drawing_cannot_be_copied_after_eviction() {
+    let source = r#"//@version=6
+indicator("Evicted copy", max_labels_count=1)
+l = label.new(0, 5.0, "old")
+label.new(0, 6.0, "new")
+label.copy(l)
+"#;
+    let result = run_outcome(source, &[1.], &RunOptions::default());
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert_eq!(result.errors[0].kind, RuntimeErrorKind::NaFieldAccess);
+}
+
+#[test]
+fn retired_drawing_explicit_deletion_and_cascading_linefill_are_missing() {
+    let source = r#"//@version=6
+indicator("Delete drawing kinds")
+var ln = line.new(0, 1.0, 1, 2.0)
+var other = line.new(0, 3.0, 1, 4.0)
+var old = linefill.new(ln, other, color.red)
+var bx = box.new(0, 4.0, 1, 2.0)
+var points = array.from(chart.point.from_index(0, 1.0), chart.point.from_index(1, 2.0))
+var poly = polyline.new(points)
+if bar_index == 1
+    line.delete(ln)
+    box.delete(bx)
+    polyline.delete(poly)
+    line.set_y1(ln, 5)
+    box.set_top(bx, 9)
+plot(na(ln) and na(bx) and na(poly) and na(old) and na(linefill.get_line1(old)) ? 1 : 0)
+plot(line.get_y1(ln))
+plot(box.get_top(bx))
+plot(line.get_y1(other))
+plot(na(points.get(0)) ? 1 : 0)
+"#;
+    let result = run_outcome(source, &[1., 2., 3.], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        floats(&result.plots[0].values),
+        [Some(0.), Some(1.), Some(1.)]
+    );
+    assert_eq!(floats(&result.plots[1].values), [Some(1.), None, None]);
+    assert_eq!(floats(&result.plots[2].values), [Some(4.), None, None]);
+    assert_eq!(floats(&result.plots[3].values), [Some(3.); 3]);
+    assert_eq!(floats(&result.plots[4].values), [Some(0.); 3]);
+}

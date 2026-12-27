@@ -2727,6 +2727,24 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                             }
                                             _ => Elem::Known(VTy::Ref),
                                         }
+                                    } else if matches!(
+                                        func,
+                                        pinewasm_csil::CollectionFunc::MatrixNew
+                                    ) {
+                                        // matrix.new<T> ends with the element type tag.
+                                        // A lone na(matrix.get(...)) does not otherwise
+                                        // demand a reference cell for a drawing id.
+                                        match code.get(pc.wrapping_sub(1)) {
+                                            Some(CsilInstr::PushI64(tag))
+                                                if *tag >= 1000
+                                                    && usize::try_from(*tag - 1000).is_ok_and(
+                                                        |id| id < program.object_types.len(),
+                                                    ) =>
+                                            {
+                                                Elem::Known(VTy::Ref)
+                                            }
+                                            _ => Elem::Mixed,
+                                        }
                                     } else {
                                         constructor_elem(*func)
                                     };
@@ -6213,9 +6231,9 @@ impl<'p> TypeInference<'p> {
                         VTy::F64
                     }
                 };
-                // String handles do not encode content. PineWASM treats the
-                // empty string as na here; ask the string-owning host.
-                if t == VTy::Str {
+                // The host knows which strings are empty and which drawing
+                // ids have been deleted or pushed out of the live list.
+                if t == VTy::Str || (t == VTy::Ref && !self.elem_facts.host_types.is_empty()) {
                     self.host_site[pc] = true;
                 }
                 Ok(Some((vec![t], VTy::Bool3)))

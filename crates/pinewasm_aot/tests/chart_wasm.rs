@@ -4272,3 +4272,54 @@ plot(chart.is_standard[lag] ? 1 : 0)
         }
     }
 }
+
+#[test]
+fn a_deleted_or_evicted_drawing_is_missing_in_linked_chart_memory() {
+    let source = r#"//@version=6
+indicator("Drawing references", max_labels_count=1)
+var l = label.new(bar_index, 5.0, "held")
+var a = array.from(l)
+var b = box.new(0, 4.0, 1, 1.0)
+if bar_index == 1
+    label.new(bar_index, 7.0, "replacement")
+    box.delete(b)
+plot(na(l) and na(a.get(0)) and na(b) ? 1 : 0)
+plot(label.get_y(a.get(0)))
+plot(box.get_top(b))
+"#;
+    let options = RunOptions::default();
+    let module = assert_source_matches(source, &options, &[1, 2, 5]);
+    let chart = run_chart(&module, &compile_csil(source), &synthetic_data(3), &options);
+    assert_eq!(chart.status, status::OK);
+    assert_eq!(chart.plots[0], [0.0, 1.0, 1.0]);
+    for (lane, first) in chart.plots[1..].iter().zip([5.0, 4.0]) {
+        assert_eq!(lane[0], first);
+        assert!(lane[1..].iter().all(|y| y.is_nan()));
+    }
+}
+
+#[test]
+fn retired_drawing_aliases_match_in_linked_collections_and_fields() {
+    let source = r#"//@version=6
+indicator("Drawing fields")
+type Holder
+    label item
+var l = label.new(0, 5.0, "original")
+var survivor = label.copy(l)
+var m = matrix.new<label>(1, 1, l)
+var byName = map.new<string, label>()
+var holder = Holder.new(l)
+if bar_index == 0
+    byName.put("key", l)
+if bar_index == 1
+    label.delete(l)
+    label.set_y(holder.item, 12.0)
+    label.delete(byName.get("key"))
+plot(na(holder.item) and na(m.get(0, 0)) and na(byName.get("key")) ? 1 : 0)
+plot(label.get_y(holder.item))
+plot(label.get_y(m.get(0, 0)))
+plot(label.get_y(byName.get("key")))
+plot(label.get_y(survivor))
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 2, 5]);
+}

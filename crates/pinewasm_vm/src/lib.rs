@@ -13158,7 +13158,9 @@ impl Vm {
         Ok(match func {
             // na(x): true iff x is na — a plain bool, never na itself.
             PureFunc::Na => Value::Bool(
-                args[0].is_na() || matches!(&args[0], Value::String(value) if value.is_empty()),
+                args[0].is_na()
+                    || self.drawing_retired(&args[0])
+                    || matches!(&args[0], Value::String(value) if value.is_empty()),
             ),
             // nz(x, replacement): select; the compiler materialized the
             // typed default when the source form omitted the replacement.

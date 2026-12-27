@@ -1889,19 +1889,36 @@ fn input_feature(program: &CsilProgram, input: u32) -> &'static str {
     }
 }
 
-/// Whether the host site at `pc` is an argument the compiler supplied for
-/// the call after it, which a refusal does not name: `timeframe.in_seconds()`
-/// reads `timeframe.period` for its default, and `ticker.standard()` reads
-/// `syminfo.tickerid`. The call is what the script says. An argument the
-/// script wrote has its own span.
-fn supplied_argument(program: &CsilProgram, analysis: &analysis::Analysis, pc: usize) -> bool {
-    let code = &program.main().code;
-    let source_map = &program.main().source_map;
-    matches!(code.get(pc), Some(CsilInstr::ReadBuiltin { .. }))
-        && analysis.host_site.get(pc + 1).copied().unwrap_or(false)
-        && matches!(code.get(pc + 1), Some(CsilInstr::CallPure { .. }))
-        && source_map.get(pc).is_some()
-        && source_map.get(pc) == source_map.get(pc + 1)
+/// Only report the source call that requires a host. A compiler-supplied
+/// argument or drawing guard shares the span of that call. An explicit
+/// argument or `na` test has its own span.
+fn implicit_host_site(program: &CsilProgram, analysis: &analysis::Analysis, pc: usize) -> bool {
+    let main = program.main();
+    let Some(span) = main.source_map.get(pc) else {
+        return false;
+    };
+    let shared = |other: usize| {
+        analysis.host_site.get(other).copied().unwrap_or(false)
+            && main.source_map.get(other) == Some(span)
+    };
+    match (main.code.get(pc), main.code.get(pc + 1)) {
+        // timeframe.in_seconds() and ticker.standard() supply the chart
+        // timeframe and ticker respectively.
+        (Some(CsilInstr::ReadBuiltin { .. }), Some(CsilInstr::CallPure { .. })) => shared(pc + 1),
+        // Drawing getters lower to `na(id) ? na : id.field`. The false
+        // branch loads the captured receiver and reads its field.
+        (
+            Some(CsilInstr::CallPure {
+                func: pinewasm_hir::PureFunc::Na,
+                ..
+            }),
+            Some(CsilInstr::JumpIfFalse { target }),
+        ) => {
+            let field = (*target as usize).saturating_add(1);
+            matches!(main.code.get(field), Some(CsilInstr::GetField { .. })) && shared(field)
+        }
+        _ => false,
+    }
 }
 
 /// Why each `request.security` host site in `layout` stays one, as
@@ -1918,7 +1935,7 @@ fn security_refusal_reasons(
     let mut reasons: Vec<String> = Vec::new();
     for site in &layout.host_sites {
         let pc = site.pc as usize;
-        if supplied_argument(program, analysis, pc) {
+        if implicit_host_site(program, analysis, pc) {
             continue;
         }
         if let Some(refusal) = projection.security_refusals.get(&pc) {
@@ -1954,7 +1971,7 @@ fn standalone_host_features(
         match instr {
             // Joins the host plan only when something else already needs it.
             CsilInstr::AlertCondition => {}
-            _ if supplied_argument(program, analysis, pc) => {}
+            _ if implicit_host_site(program, analysis, pc) => {}
             CsilInstr::CallCollection { func, argc } if !native_heap => {
                 let lowers = analysis::native_coll_op(
                     *func,
@@ -2024,7 +2041,7 @@ fn strategy_host_features(
     let mut lowering: Vec<(usize, String)> = Vec::new();
     for site in &layout.host_sites {
         let pc = site.pc as usize;
-        if supplied_argument(program, analysis, pc) {
+        if implicit_host_site(program, analysis, pc) {
             continue;
         }
         let name = host_site_feature_at(program, pc);
@@ -2067,7 +2084,7 @@ fn strategy_host_features(
         .host_sites
         .iter()
         .map(|site| site.pc as usize)
-        .find(|pc| !supplied_argument(program, analysis, *pc) && !held_pcs.contains(pc));
+        .find(|pc| !implicit_host_site(program, analysis, *pc) && !held_pcs.contains(pc));
     StrategyHostFeatures {
         names: causes.into_iter().collect(),
         note,
