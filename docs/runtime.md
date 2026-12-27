@@ -1472,16 +1472,26 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   `a_bar_start_checkpoint_restores_a_lane_shorter_than_its_bar`
   in `crates/pinewasm_broker/src/broker.rs`).
 
-Indicators, including `request.security`, also run in realtime. The
-`request.security` back-mapped memo is invalidated whenever a tick appends or
-overwrites a bar, so an appended bar recomputes its higher-timeframe value
-instead of reading `na` (**verified**:
-`request_security_memo_is_invalidated_on_a_realtime_appended_bar`). The memory
-of the memos that a tick drops stays reserved for the ones built next, so
-further ticks charge only what an appended bar adds (**verified**:
-`live_ticks_reuse_the_memory_of_the_memos_they_drop`,
-`each_memo_is_charged_once_and_then_only_for_growth`); the work of each rebuild
-still counts against the instruction limits. A strategy replays the ticks of
+Indicators, including `request.security`, also run in realtime. A tick
+invalidates the back-mapped values of the earlier feed. On the first live
+read of a same-feed request, the VM groups the chart bars and runs the
+requested expression through the last bucket. It keeps the aggregate from
+before the last chart bar and the indicator state from before the last
+requested bar. Each later read updates that chart bar and any appended
+bars, including bars the script skipped. A replacement tick therefore
+changes the forming bucket without adding a second observation
+(`live_security_updates_match_fresh_runs_at_every_tick`,
+`three_requested_emas_finish_ten_thousand_live_ticks_at_default_limits`).
+
+The first supplied trading day can regroup the history. A complete host
+request feed or requested close-time lane keeps the full rebuild path.
+All replayed work counts against both instruction limits. The VM charges
+for the retained state and reuses the memory reservation of each dropped
+memo, including when a later read needs a longer series
+(`live_ticks_reuse_the_memory_of_the_memos_they_drop`,
+`each_memo_is_charged_once_and_then_only_for_growth`).
+
+A strategy replays the ticks of
 each history bar, and with `calc_on_every_history_tick` the script sees the
 prices reached so far. A memo is built from the supplied bar all the same, so a
 request shows the same values on every tick of the bar (**verified**:
@@ -2626,6 +2636,11 @@ values that the same code plots on a chart of that timeframe
   (`a_program_that_starts_again_for_want_of_memory_is_charged_for_both_runs`). While a
   program runs, it can hold more elements than the limit together with the script and the
   kept engines. When the tick is over, they are within the limit again.
+  The VM updates totals when it takes an engine out, keeps it again or
+  frees garbage. It remembers the last read and the order of earlier
+  reads. A new read no longer sums every engine's memory or searches the
+  whole set for the next engine to give up
+  (`live_ticks_with_thousands_of_kept_requests`).
 - **The elements of a program.** It may hold as many as the script leaves of its limit
   when it first reads the request, whatever the other engines hold. So a program reaches
   the limit on the same requested bar in a session and in a run over the same bars. Where
