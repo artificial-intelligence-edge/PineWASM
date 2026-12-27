@@ -24,10 +24,9 @@ PineWASM compiles Pine Script® to its own bytecode and, for eligible scripts, s
 WebAssembly. Repeated backtests can reuse the compiled code and market data. When you run
 a large script once, compilation and setup can take a substantial share of the total time.
 
-The [speedups below](#performance) measure repeated runs of one prepared strategy in
-standalone WebAssembly. They exclude initial setup. The
-[large strategy benchmark](docs/benchmarks.md#large-generated-strategies) explains which
-compilation and execution costs it measures separately for each route.
+The [speedups below](#performance) cover repeated runs of one prepared strategy in
+standalone WebAssembly and exclude initial setup. See the
+[large strategy benchmark](docs/benchmarks.md#large-generated-strategies) for cold runs.
 
 | Baseline | PineWASM Speedup |
 | --- | ---: |
