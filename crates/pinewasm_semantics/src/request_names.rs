@@ -25,11 +25,15 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use pinewasm_hir::{HirStmt, SymbolId};
+use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, InputValue, SymbolId};
 use pinewasm_span::Span;
 use pinewasm_syntax as ast;
 
-use crate::{request_program::Refusal, temporal_fixedness::loop_written_symbols, Analyzer};
+use crate::{
+    request_program::Refusal,
+    temporal_fixedness::{loop_written_symbols, visit_expr},
+    Analyzer,
+};
 
 /// How a refusal tells of something that a loop changes.
 pub(crate) const IN_A_LOOP: &str = "changes in the loop around the call";
@@ -98,6 +102,131 @@ impl LoopAround {
 }
 
 impl Analyzer<'_> {
+    /// A variable already declared outside a counted loop and reassigned
+    /// in it cannot supply a constant to the loop's end, even though the
+    /// initial value is still known when the analyzer reaches that end.
+    pub(crate) fn changes_during_for_end(&self, symbol: SymbolId) -> bool {
+        self.for_ends
+            .iter()
+            .any(|changed| changed.contains(&symbol))
+    }
+
+    /// A counted loop can keep using a constant when its only writes either
+    /// restore that same literal or sit in an unreachable branch. Keep the
+    /// full set of syntactic assignments for request checks.
+    pub(crate) fn for_end_changes(
+        &self,
+        counted: &ast::ForStmt,
+        around: &LoopAround,
+    ) -> HashSet<SymbolId> {
+        let writes = |name: &ast::Ident| {
+            let variable = name.name.split('.').next().unwrap_or(&name.name);
+            self.find_variable(variable)
+        };
+        let mut header = HashSet::new();
+        let mut note_header = |name: &ast::Ident| header.extend(writes(name));
+        assignments_in(&counted.end, &mut note_header);
+        if let Some(step) = &counted.step {
+            assignments_in(step, &mut note_header);
+        }
+        if around.changed.is_empty() {
+            return header;
+        }
+        // Resolve only names from before the loop that neither it nor an
+        // enclosing loop can change. Never infer a guard from an input's default.
+        let constant = |name: &ast::Ident| {
+            let id = self.find_variable(&name.name)?;
+            if header.contains(&id)
+                || self.symbol_is_temporal(id)
+                || self.changes_during_for_end(id)
+                || self
+                    .loops_around
+                    .iter()
+                    .any(|outer| outer.changed.contains(&id))
+            {
+                return None;
+            }
+            self.const_input_values.get(&id)
+        };
+        let mut changed = HashSet::new();
+        let mut note = |name: &ast::Ident| changed.extend(writes(name));
+        let mut local = HashSet::from([&counted.counter.name]);
+        for statement in &counted.body {
+            match statement {
+                ast::Stmt::Assign { name, .. } => {
+                    local.insert(&name.name);
+                }
+                ast::Stmt::Destructure { targets, .. } => {
+                    local.extend(targets.iter().map(|name| &name.name));
+                }
+                ast::Stmt::Reassign {
+                    name,
+                    value: ast::Expr::Int { value, .. },
+                    ..
+                } if constant(name) == Some(&InputValue::Int(*value)) => continue,
+                ast::Stmt::If(branch) => {
+                    let guard = match &branch.cond {
+                        ast::Expr::Bool { value, .. } => Some(*value),
+                        ast::Expr::Ident(name)
+                            if !local.contains(&name.name)
+                                && !around.assigned.contains(&name.name) =>
+                        {
+                            match constant(name) {
+                                Some(InputValue::Bool(value)) => Some(*value),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(taken) = guard {
+                        if taken {
+                            assignments_of(&branch.then_branch, &mut note);
+                        } else {
+                            assignments_of(branch.else_branch.iter().flatten(), &mut note);
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            assignments(statement, &mut note);
+        }
+        changed.extend(header);
+        changed
+    }
+
+    /// A read before a later assignment in the loop can see the value
+    /// from the previous pass. Follow aliases and inlined parameters made
+    /// inside the loop. An alias made before it keeps its original value.
+    pub(crate) fn loop_changes_value(&self, value: &HirExpr) -> bool {
+        if self.loops_around.is_empty() {
+            return false;
+        }
+        let mut reads = Vec::new();
+        visit_expr(value, &mut |expr| {
+            if let HirExprKind::ReadVar { symbol, offset: 0 } = expr.kind {
+                reads.push(symbol);
+            }
+        });
+        self.loops_around.iter().any(|around| {
+            if around.changed.is_empty() {
+                return false;
+            }
+            let mut pending = reads.clone();
+            let mut seen = HashSet::new();
+            while let Some(symbol) = pending.pop() {
+                if (symbol.0 as usize) < around.variables {
+                    if around.changed.contains(&symbol) {
+                        return true;
+                    }
+                } else if seen.insert(symbol) {
+                    pending.extend(self.names.sources.get(&symbol).into_iter().flatten());
+                }
+            }
+            false
+        })
+    }
+
     /// Where the names of the next value or expression start.
     pub(crate) fn names_found(&self) -> usize {
         self.names.found.borrow().len()

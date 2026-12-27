@@ -824,7 +824,10 @@ values, and inside other ternaries.
   cheaper `SELECT` opcode is kept; evaluating literals is total and
   side-effect free, so the result is the same. A literal-bound integer
   equality guarding `ta.valuewhen` selects one arm at compile time, so an
-  unreachable invalid occurrence is not analyzed.
+  unreachable invalid occurrence is not analyzed. A persistent integer
+  whose later assignment can change the decision keeps the runtime branch.
+  An invalid occurrence guarded only by that initial value requires proof
+  that the assignment cannot run (`E0252`).
 - **`W0004` fires for series-controlled ternary branches.** A
   series-materializing construct inside an arm
   (`c ? ta.sma(close, 2) : x`, `c ? (close - open)[1] : x`) records nothing
@@ -835,6 +838,12 @@ values, and inside other ternaries.
   bar and does not warn. A stateful call in an arm also warns `W0009`.
 
 ### `if` and `switch` as expressions
+
+`switch` tests its labels in source order. Once a label matches, the
+remaining labels have no effect. This includes any statements inside
+functions they call. A guard in an earlier arm can therefore protect
+an array lookup in a later test. The same rule applies to statements,
+single values and [tuple results](../crates/pinewasm_aot/tests/differential.rs).
 
 The `if` and `switch` forms double as **value-producing expressions**. An
 `if`/`switch` consumed as a value is an expression; in statement position it
@@ -1098,6 +1107,11 @@ makes the variable **persistent**:
   (`var p = plot(close)`, `var h = hline(1.0)`, `var x = f(plot(close))`)
   gets no guard: its output, its arguments and every statement it hoists
   run on every bar, and only the variable's own store runs once.
+- A `var` or `varip` initializer reads an earlier operand before a helper to
+  its right can mutate an array, map or matrix. The same initialization
+  rules apply to both. A method on a collection stored in an
+  object field also evaluates its arguments in order, so in
+  `holder.items.set(index(), value())`, `index()` runs before `value()`.
 - A series-materializing construct inside an initializer
   (`var x = ta.sma(close, 2)`, `var d = (close - open)[1]`) executes only
   when the variable initializes, and the compiler warns `W0004` at the site.
@@ -1112,6 +1126,20 @@ makes the variable **persistent**:
   branch initializing on the first bar the branch runs) is **assumed** and
   pinned by tests. `varip` shares this machinery, adding intrabar
   persistence (see below).
+
+A write below a read can change the next value that the read sees. For
+example, a function can pass a local `var` to a helper before reassigning
+it. On the next bar the helper receives the updated value. The same rule
+applies to methods and to a library's top-level `var`. A changing timeframe
+in `timeframe.change` and an enum member in `str.tostring` are read on each
+execution. In a loop, `color.t` and an enum title can also change between
+iterations of one bar.
+
+When an argument must stay fixed, the compiler checks later assignments
+before accepting the initial value. This includes a request symbol that
+starts as `""` and a `matrix.sort` field. A possible change can produce
+`E0252` at the argument. A write the compiler proves unreachable, such as
+one guarded by a helper parameter bound to `false`, leaves the value fixed.
 
 ### Type annotations
 
@@ -1303,35 +1331,20 @@ loops; the compiler currently reports `E0250` because it does not lower them.
   evaluation remain unsupported by the compiler; loop-body tails that are
   nested conditionals also remain untested.
 
-- **Bounds and evaluation timing.** `start`, `end`, and `step` are `int` or
-  `float` expressions (`E0222` otherwise). `start` and `step` are evaluated
-  once at loop entry; `end` is evaluated once to choose the direction for an
-  implicit step, then re-evaluated before every iteration.
-  Mutating an end-bound variable in the body can therefore extend or shorten
-  the loop. The regression
-  [`for_end_boundary_is_reevaluated_each_iteration`](../crates/pinewasm_vm/src/tests.rs)
-  covers this behavior.
-- **Some `ta.*` calls cannot stand in the end.** It is worked out again before every
-  iteration, in two places of the program. So these are `E0222` there:
-  - an [engine-backed](#engine-backed-stateful-built-ins--fixnan-mathsum-and-the-ta-batch)
-    call with fixed arguments, such as `ta.rsi(close, 14)` or a pivot with fixed widths,
-    which can run only once per bar;
-  - a `ta.sma` or `ta.change` with a length that is an input or is calculated from inputs
-    with `+`, `-` and `*`, which works in one place of the program only, and a `ta.change`
-    also with `math.max`, `math.min` or `nz` of an input;
-  - a pivot whose widths are [read on each execution](#calculated-fixed-arguments) or
-    that has a float as a width, also in a function that the end calls. A float that is
-    known to hold an int, such as `n` or `n + 1` after `float n = 2`, counts as an int.
-
-  Store the value in a variable before the loop, and use that variable in the end. A call
-  of the first two kinds may also stand in a function in the end that stores its value. It
-  then runs once, before the loop, and takes its source, its length and its widths from
-  there. Two other calls compile in the end, but go on with every iteration, so their value
-  can be wrong from the second one on: `ta.ema` with a calculated length, such as
-  `ta.ema(close, n * 2)`, and `ta.pivot_point_levels`. Store it before the loop as well
-  ([`a_call_that_runs_once_per_bar_is_e0222_in_the_end_of_a_for`](../crates/pinewasm_compiler/tests/pivot_widths.rs),
-  [`a_pivot_that_reads_its_widths_is_refused_in_the_end_of_a_for`](../crates/pinewasm_compiler/tests/pivot_widths.rs),
-  [`a_float_width_in_the_end_of_a_for_is_one_that_holds_an_int`](../crates/pinewasm_compiler/tests/pivot_widths.rs)).
+- **Bounds and evaluation timing.** `start`, `end` and `step` must be numeric
+  (`E0222`). The loop evaluates them in that order. The initial bounds set
+  the direction. Each subsequent check evaluates the end again, including
+  any function call and its effects. A `continue` reaches this check. A
+  `break` exits immediately. Changing a variable in the body can shorten
+  or extend the loop. See the [function and effect tests](../crates/pinewasm_compiler/tests/for_bounds.rs).
+- **Stateful calls in the end.** A stateful call such as `ta.ema` or
+  `ta.pivot_point_levels` can run once before the loop when every check
+  would use the same value. This includes an EMA with a length computed
+  from an input. A call that would have to advance again in the loop
+  produces `E0222`. To use its initial value explicitly, store the result
+  before the loop. The [pivot width restrictions](#calculated-fixed-arguments)
+  also apply in helper functions called from the end. See the
+  [pivot and length tests](../crates/pinewasm_compiler/tests/pivot_widths.rs).
 - **The counter is a fresh loop-local variable.** It lives in a new scope for
   the body only (the same scoping as an `if` branch — see below), does not
   leak past the loop, and may shadow an outer name. Assigning to the counter
@@ -1376,7 +1389,7 @@ branch-local behavior of `if` statements; the precise loop-local history
 semantics are **assumed**.
 
 **Stateful loop calls remain a frontend restriction.** Calling a
-stateful `ta.*` function **or** materializing compound history
+stateful `ta.*` function, including `ta.pivot_point_levels`, **or** materializing compound history
 (`(expr)[n]`, a `ta.obv`-family bare name) inside a loop body is a compile
 error (**`E0222`**). The SMA storage supports repeated same-bar replacement, but the compiler still rejects the source-level SMA loop
 form. Other stateful loop combinations are not covered by tests. The same
@@ -1572,6 +1585,12 @@ Other rules:
   chain is charged one unit, so links and the expressions they hold share the
   one budget; a flat chain of up to 197 arms still compiles, and a chain of
   198 or more, which base accepted up to 199, is `E0224`.
+  A `switch` generates the same chain in both statement and value positions.
+  Its first label is covered by the block's two units. After it, every third
+  label adds one unit for that arm and all following arms. The default adds
+  none. A top-level `x = switch bar_index` with integer labels and literal
+  results can hold 594 labels and a default. Inline arm bodies also count
+  toward the parser's 200-level block limit, just like indented bodies.
   An `if ... else if` used as a value (`x = if ...`) is charged as a nested
   `if` expression, so it is limited well below the statement form; a 120-arm
   value chain is `E0224`. More is `E0224`
@@ -2464,9 +2483,13 @@ Calls to user, library or method functions are never folded, even when
 they return a constant, because they can have side effects. Neither are
 `input.*` calls written inside the expression, ternaries, `series` values,
 tuple elements, and variables reassigned with `:=` or a compound operator,
-in any branch or loop. A `var` written after the call is reported as not
-provably fixed (`E0252`); a pivot width follows it instead. An int length
-calculated from input variables with only
+in any branch or loop. When a `var` can change after the call, a function
+that supports a run-time length reads the current length on each execution,
+even through a `series int` parameter. For example, if a helper calls
+`ta.wma(close, n)` before `n` changes from 3 to 6 on bar 9, it uses 6 on
+bar 10. Pivot widths follow the same rule. A fixed argument, such as the
+length of `ta.ema`, `ta.rsi` or `ta.stdev`, can instead produce `E0252`.
+An int length calculated from input variables with only
 `+`, `-`, `*`, `%`, signs, `math.max`, `math.min` and `nz` follows the
 selected inputs (see the `ta.*` length rules in
 [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions)). Any other value
@@ -2534,10 +2557,9 @@ A pivot whose widths are read on each execution is `E0222` in the end of a `for`
 a function there
 ([`a_pivot_that_reads_its_widths_is_refused_in_the_end_of_a_for`](../crates/pinewasm_compiler/tests/pivot_widths.rs)),
 and so is one with [a float as a width](#statements-and-scoping).
-Any other one may stand in a function in the end that stores its value. It runs
-once, before the loop, and a constant width is the one from there, also where the loop
-changes the variable
-([`a_pivot_with_fixed_widths_runs_once_in_a_function_of_the_end`](../crates/pinewasm_compiler/tests/pivot_widths.rs)).
+A fixed pivot can run once before the loop. If the loop can change its
+source or widths, the call in the end is refused
+([`a_pivot_width_or_source_changed_by_the_loop_is_refused`](../crates/pinewasm_compiler/tests/pivot_widths.rs)).
 In a `while` condition, and in a function that it calls, a pivot follows [the rules of the
 other `ta.*` calls](#statements-and-scoping).
 
@@ -2897,9 +2919,10 @@ elements. This has three observable consequences:
 
 **Typed constructors:** `array.new_float(size = 0,
 initial = na)` and its `array.new_int`/`new_bool`/`new_string`/`new_color`
-siblings, plus `array.from(v0, v1, …)` (variadic; element type inferred from
-the arguments — mixed int/float widens to float, mixed unrelated types are
-`E0234`).
+siblings, plus `array.from(v0, v1, …)` with 1 to 255 arguments (`E0204`
+outside that range). The element type is inferred from the arguments.
+Mixed int and float values widen to float. Mixed unrelated types give
+`E0234` ([boundary tests](../crates/pinewasm_compiler/tests/for_bounds.rs)).
 
 **Operations** (receiver-first): `push`, `pop`, `get`, `set`, `size`, `clear`,
 `shift`, `unshift`, `insert`, `remove`, `includes`, `indexof`, `lastindexof`,
@@ -3178,7 +3201,7 @@ assignment.
 | E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); and [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; an int length also accepts `nz` together with `+ - * %`, signs, `math.min` and `math.max`. Their reassigned/series values, expressions outside that fold (user, library, method and `input.*` calls, ternaries, series, reassigned values), float-typed lengths other than pivot widths, values the program computes as `na`, and out-of-range values are rejected. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead, if it is an input itself or a calculation the program carries: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma`, `ta.wma` and the widths of `ta.pivothigh` and `ta.pivotlow` instead validate the current integer length at runtime; `ta.wma` takes that form only for an int length with no compile-time value or with `nz`, so any other calculated fixed length that folds to `na`, or out of range without a carried calculation, is still `E0219`. Other structurally fixed parameters retain their callee-specific literal/range rules, including offsets, pivot widths written as constants, ALMA parameters, multipliers, percentages, SAR parameters, and boolean flags; each of them also accepts a calculated fixed value. |
 | E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
-| E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body, or among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as `ta.ema(close, 3)` or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
+| E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body, or among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as an EMA whose source changes in the loop or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
 | E0223 | error | `break` or `continue` outside of a loop (including inside an `if` that is not itself inside a loop); it is only valid inside a `for` or `while` body |
 | E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (a pathological call graph inlines to more than 10 000 statements), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
 | E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used where a single value is needed |
@@ -3446,7 +3469,7 @@ status.
     it outright rather than producing an ill-defined result. The same applies
     to a stateful call among the statements that a `while` condition must run
     for every check, and to a `ta.*` call in the end of a `for` that cannot be worked
-    out again, such as `ta.ema(close, 3)`. The
+    out again, such as an EMA whose source changes in the loop. The
     rule does not apply to the expression of a `request.security` call, which runs
     once for each requested bar ([Requests in loops](runtime.md#requests-in-loops)).
     Pinned by
@@ -3454,7 +3477,7 @@ status.
     [`compound_history_in_a_loop_body_is_e0222`](../crates/pinewasm_semantics/src/tests.rs),
     [`a_stateful_call_that_would_run_for_every_check_is_e0222`](../crates/pinewasm_compiler/tests/while_condition.rs)
     and
-    [`a_call_that_runs_once_per_bar_is_e0222_in_the_end_of_a_for`](../crates/pinewasm_compiler/tests/pivot_widths.rs).
+    [`an_invariant_call_runs_once_per_bar_in_the_end_of_a_for`](../crates/pinewasm_compiler/tests/pivot_widths.rs).
 
 20. **Loop-local scoping mirrors branch scoping (assumed).** The counter is
     immutable inside the body (`E0217`), and the loop body is a nested scope

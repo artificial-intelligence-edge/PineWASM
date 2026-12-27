@@ -849,6 +849,11 @@ impl<'r> Analyzer<'r> {
         // for the same unit returns the (partial) scope instead of recursing.
         self.lib_globals.insert(unit, HashMap::new());
         let globals = self.libs.units[unit].globals.clone();
+        // A library initializes its own persistent bindings before the
+        // script. Their earlier reads can still observe a later bar's write.
+        self.persistent_write_plan.potential_carried_reads.extend(
+            persistent_writes::function_potential_reads(&globals, self.registry),
+        );
         // Analyze the globals with the library namespace active and its scope as
         // the sole (global) scope, so names resolve library-locally.
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
@@ -1610,6 +1615,9 @@ impl<'r> Analyzer<'r> {
             ast::Expr::Int { value, .. } => Some((*value, false)),
             ast::Expr::Ident(ident) => {
                 let id = self.lookup_variable(&ident.name)?;
+                if self.changes_during_for_end(id) {
+                    return None;
+                }
                 let value = self.symbols[id.0 as usize].const_int?;
                 Some((value, self.ints_from_input_defaults.contains(&id)))
             }
@@ -2549,13 +2557,20 @@ impl<'r> Analyzer<'r> {
         };
         // A member known at compile time, directly or through a const alias,
         // folds to its title.
-        if let Some(InputValue::Enum { index, .. }) = self.const_input_value_from_hir(&value) {
-            if let Some(title) = titles.get(index as usize) {
-                return text(title.clone());
+        let repeated = self.loop_changes_value(&value);
+        if !repeated && !self.temporal_dependencies(&value) {
+            if let Some(InputValue::Enum { index, .. }) = self.const_input_value_from_hir(&value) {
+                if let Some(title) = titles.get(index as usize) {
+                    return text(title.clone());
+                }
             }
         }
         let ty = value.ty.clone();
-        let qualifier = value.qualifier;
+        let qualifier = if repeated {
+            Qualifier::Series
+        } else {
+            value.qualifier
+        };
         let slot = self.allocate_synthetic_slot(ty.clone(), value.span);
         self.temporal_binding(SymbolId(slot.0), &value);
         // A balanced selection on the member index: its depth grows with
@@ -3247,7 +3262,13 @@ impl<'r> Analyzer<'r> {
             self.dynamic_color_calculation = true;
         }
         if pure == PureFunc::ColorTFloat && qualifier == Qualifier::Const {
-            if let Some(transparency) = final_args
+            if final_args
+                .first()
+                .is_some_and(|color| self.loop_changes_value(color))
+            {
+                // A later assignment can be visible on the next pass.
+                qualifier = Qualifier::Series;
+            } else if let Some(transparency) = final_args
                 .first()
                 .and_then(|color| self.const_color_transparency(color))
             {

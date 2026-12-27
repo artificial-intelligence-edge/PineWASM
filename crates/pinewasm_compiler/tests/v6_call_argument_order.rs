@@ -517,10 +517,129 @@ fn var_initializer_pop_still_runs_once() {
 }
 
 #[test]
+fn a_persistent_initializer_reads_the_size_before_an_inlined_pop() {
+    for keyword in ["var", "varip"] {
+        let result = run(&format!(
+            "pop(array<float> z) =>\n    x = z.pop()\n    x\n\
+             {keyword} bag = array.new_float(100, 1.0)\n\
+             {keyword} x = bag.size() * 1000 + nz(pop(bag))\n\
+             plot(x, \"value\")\nplot(bag.size(), \"size\")"
+        ));
+        assert_eq!(plot_values(&result, "value"), [100001.0; BARS]);
+        assert_eq!(plot_values(&result, "size"), [99.0; BARS]);
+    }
+}
+
+#[test]
+fn persistent_reads_precede_the_mutating_helper() {
+    for (setup, read, change) in collection_changes() {
+        let prelude = format!("{setup}\nchange() =>\n    {change}\n    1\n");
+        for keyword in ["var", "varip"] {
+            let result = run(&format!(
+                "{prelude}{keyword} x = {read} * 1000 + change()\nplot(x, \"value\")\nplot({read}, \"after\")"
+            ));
+            assert_eq!(plot_values(&result, "value"), [100001.0; BARS], "{setup}");
+            assert_eq!(
+                plot_values(&result, "after"),
+                [99.0, 100.0, 100.0],
+                "{setup}"
+            );
+        }
+    }
+}
+
+#[test]
+fn collection_methods_on_fields_read_the_index_before_the_mutating_helper() {
+    for ((setup, read, change), (ty, initial, write, check)) in
+        collection_changes().into_iter().zip([
+            (
+                "array<int>",
+                "array.new_int(101, 0)",
+                "set(",
+                "holder.q.get(100)",
+            ),
+            (
+                "map<int, int>",
+                "map.new<int, int>()",
+                "put(",
+                "nz(holder.q.get(100))",
+            ),
+            (
+                "matrix<int>",
+                "matrix.new<int>(1, 101, 0)",
+                "set(0, ",
+                "holder.q.get(0, 100)",
+            ),
+        ])
+    {
+        let result = run(&format!(
+            "type Holder\n    {ty} q\nholder = Holder.new({initial})\n{setup}\nchange() =>\n    {change}\n    1\nholder.q.{write}{read}, change())\nplot({check}, \"value\")\nplot({read}, \"after\")"
+        ));
+        assert_eq!(plot_values(&result, "value"), [1.0; BARS], "{setup}");
+        assert_eq!(plot_values(&result, "after"), [99.0; BARS], "{setup}");
+    }
+}
+
+#[test]
 fn while_condition_pop_still_runs_on_every_test() {
     // A `while` condition is tested before every iteration. The pop in it must
     // stay inside the condition, not move before the loop: `c` pops 3, 2 and
     // then 1, which ends the loop after two iterations.
     let r = run("c = array.from(1.0, 2.0, 3.0)\nn = 0\nwhile array.pop(c) + f_num() > 1\n    n += 1\nplot(n, \"value\")");
     assert_eq!(plot_values(&r, "value"), [2.0; BARS]);
+}
+
+/// Each bar starts at 100. The inlined function decrements the observed
+/// value and returns 1, making the order and number of reads observable.
+fn collection_changes() -> [(&'static str, &'static str, &'static str); 3] {
+    [
+        ("bag = array.new_int(100, 1)", "bag.size()", "bag.pop()"),
+        (
+            "bag = map.new<int, int>()\nbag.put(0, 100)",
+            "bag.get(0)",
+            "bag.put(0, bag.get(0) - 1)",
+        ),
+        (
+            "bag = matrix.new<int>(1, 1, 100)",
+            "bag.get(0, 0)",
+            "bag.set(0, 0, bag.get(0, 0) - 1)",
+        ),
+    ]
+}
+
+#[test]
+fn a_later_switch_test_reads_before_the_mutating_helper() {
+    for (setup, read, change) in collection_changes() {
+        let prelude = format!("{setup}\nchange() =>\n    {change}\n    1\n");
+        let result = run(&format!(
+            "{prelude}x = switch\n    bar_index == 1 => -1\n    {read} * 1000 + change() == 100001 => 1\n    => 0\nplot(x, \"value\")\nplot({read}, \"after\")"
+        ));
+        assert_eq!(plot_values(&result, "value"), [1.0, -1.0, 1.0], "{setup}");
+        assert_eq!(
+            plot_values(&result, "after"),
+            [99.0, 100.0, 99.0],
+            "{setup}"
+        );
+    }
+}
+
+#[test]
+fn each_loop_header_operand_reads_before_the_mutating_helper() {
+    for (setup, read, change) in collection_changes() {
+        let prelude = format!("{setup}\nchange() =>\n    {change}\n    1\n");
+        for (header, count, after) in [
+            (format!("{read} + change() - 99 to 5"), 4.0, 99.0),
+            // The end is 2, 1 and 0 for the checks of i = 0, 1 and 2.
+            (format!("0 to {read} + change() - 99"), 2.0, 97.0),
+            (format!("0 to 5 by {read} + change() - 99"), 3.0, 99.0),
+            // The first end sets an ascending direction before the step changes it.
+            (format!("0 to {read} - 100 by change()"), 1.0, 99.0),
+        ] {
+            let result = run(&format!(
+                "{prelude}n = 0\nfor i = {header}\n    n += 1\nplot(n, \"value\")\nplot({read}, \"after\")"
+            ));
+            assert_eq!(plot_values(&result, "value"), [count; BARS], "{header}");
+            assert_eq!(plot_values(&result, "after"), [after; BARS], "{header}");
+        }
+    }
 }
