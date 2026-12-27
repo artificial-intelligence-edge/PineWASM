@@ -601,3 +601,44 @@ fn a_kept_run_goes_on_only_while_the_bars_before_its_last_are_the_same() {
     }
     assert_eq!(sums, [225.0, 1_225.0, 1_225.0]);
 }
+
+/// A read must not visit all other kept engines. Print tick times for a
+/// scaling check, but assert on deterministic work and values on shared CI.
+#[test]
+fn live_ticks_with_thousands_of_kept_requests() {
+    let measure = |count: usize| {
+        let requests = "x += request.security(t, \"5D\", nz(bar_index + 1))\n".repeat(count);
+        let program = compile(&format!(
+            "//@version=6\nindicator(\"Kept\")\nt = syminfo.tickerid\nfloat x = 0.0\n{requests}plot(x)\n"
+        ));
+        let data = data_from_close(&[1.0; 20]);
+        let mut session = IncrementalSession::new(&program, &data, &RunOptions::default()).unwrap();
+        let mut elapsed = Vec::new();
+        let before = session.vm.instructions_remaining;
+        let mut values = Vec::new();
+        for price in [1.0, 2.0, 3.0] {
+            let now = std::time::Instant::now();
+            let samples = session
+                .advance_samples(&[tick(&data, 20, price, false)])
+                .unwrap();
+            elapsed.push(now.elapsed());
+            assert_eq!(session.vm.request_runs.len(), count);
+            // A second pressure check stops at the first checked entry.
+            // Count host visits separately from the script's instructions.
+            assert!(session.vm.request_runs.count_collection_visits() <= count);
+            assert_eq!(session.vm.request_runs.count_collection_visits(), 1);
+            let [crate::Value::Float(value)] = samples[0].values[..] else {
+                panic!("expected one numeric sum");
+            };
+            assert!(value > 0.0);
+            values.push(value / count as f64);
+        }
+        elapsed.sort_unstable();
+        eprintln!("{count} requests, median tick {:?}", elapsed[1]);
+        (values, before - session.vm.instructions_remaining)
+    };
+    let (small, work) = measure(1_000);
+    let (large, more_work) = measure(4_000);
+    assert_eq!(small, large);
+    assert!(more_work <= 4 * work);
+}

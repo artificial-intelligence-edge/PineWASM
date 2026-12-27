@@ -1,6 +1,6 @@
-//! The memos behind `request.security`. A live tick changes the feed, so it
-//! drops them and the next read builds them again; a strategy that replays the
-//! ticks of a history bar builds them while the feed holds partial prices.
+//! The memos behind `request.security`. A live tick changes the feed and
+//! invalidates the current values. A strategy that replays history builds
+//! its memos while the feed holds partial prices.
 use super::super::{compile, floats};
 use crate::{
     run, vm_resample_reservation, IncrementalSession, MarketData, RunOptions, RunOutcome, Tick,
@@ -237,5 +237,129 @@ fn a_memo_shows_the_supplied_prices_of_every_bar() {
         let plots = plots(&run(&compile(&source), &data, &RunOptions::default()));
         let supplied: Vec<_> = data.high.iter().copied().map(Some).collect();
         assert_eq!(plots[0], supplied, "{flags}");
+    }
+}
+
+/// A full-history reference for each tick. Replace the last historical
+/// candle, update a forming candle, re-run its close, and skip some requests
+/// across bucket boundaries. Highs, lows and volume can shrink on a re-run.
+#[test]
+fn live_security_updates_match_fresh_runs_at_every_tick() {
+    let program = compile(
+        r#"//@version=6
+indicator("Live")
+plot(request.security(syminfo.tickerid, "240", high))
+plot(request.security(syminfo.tickerid, "240", volume))
+plot(request.security(syminfo.tickerid, "240", low, gaps=barmerge.gaps_on, lookahead=barmerge.lookahead_on))
+plot(request.security(syminfo.tickerid, "240", ta.ema(close, 3)))
+plot(request.security(syminfo.tickerid, "240", ta.sma(high[1], 2) + ta.change(close, 2)))
+plot(request.security(syminfo.tickerid, "240", ta.wma(close, 3) + ta.vwma(low, 2)))
+plot(request.security(syminfo.tickerid, "240", ta.hma(close, 3) + ta.atr(2) + ta.rsi(close, 2)))
+plot(request.security(syminfo.tickerid, "", ta.ema(close, 4)))
+plot(request.security(syminfo.tickerid, "240", close > open) ? 1 : -1)
+plot(close > 103 ? request.security(syminfo.tickerid, "120", ta.ema(volume + high, 3)) : 0)
+"#,
+    );
+    let options = RunOptions::default();
+    let mut session = IncrementalSession::new(&program, &hourly(HISTORY), &options).unwrap();
+    for bar in HISTORY - 1..HISTORY + 12 {
+        for (price, closed) in [(104.0, false), (102.0, true), (101.0, true)] {
+            let mut tick = update(price, price - 100.0);
+            tick.bar_index = bar;
+            tick.time = T0 + bar as i64 * HOUR;
+            tick.low = 200.0 - price;
+            tick.high = price + 1.0;
+            tick.is_bar_close = closed;
+            let samples = session.advance_samples(&[tick]).expect("live update");
+            let fresh = run(&program, &session.vm.data, &options);
+            assert!(fresh.errors.is_empty(), "{:?}", fresh.errors);
+            for (plot, reference) in fresh.plots.iter().enumerate() {
+                assert_eq!(
+                    samples[0].values[plot], reference.values[bar],
+                    "plot {plot}, bar {bar}, price {price}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn live_security_still_charges_the_changed_bar_and_keeps_skipped_state_reserved() {
+    let program = compile(
+        "//@version=6\nindicator('Live')\nplot(close > 102 ? request.security(syminfo.tickerid, '240', ta.ema(close, 20)) : 0)\n",
+    );
+    let mut session = IncrementalSession::new(&program, &hourly(HISTORY), &RunOptions::default())
+        .expect("session");
+    session.advance_samples(&[update(105.0, 1.0)]).unwrap();
+    let held = session.vm.request_memo.used;
+    let bytes = session.vm.bytes_reserved;
+    assert!(held > 0);
+    session.advance_samples(&[update(100.0, 2.0)]).unwrap();
+    assert_eq!(session.vm.request_memo.idle, held);
+    let before = session.vm.instructions_remaining;
+    session.advance_samples(&[update(105.0, 3.0)]).unwrap();
+    let cost = before - session.vm.instructions_remaining;
+    assert!(cost >= 20);
+    assert_eq!(session.vm.request_memo.idle, 0);
+    assert_eq!(session.vm.bytes_reserved, bytes);
+    session.vm.instructions_remaining = cost - 1;
+    let error = session.advance_samples(&[update(105.0, 4.0)]).unwrap_err();
+    assert_eq!(
+        error.kind,
+        crate::RuntimeErrorKind::RunInstructionLimitExceeded
+    );
+}
+
+/// Three hourly EMAs over 20,000 five-minute bars. Compute the reference
+/// from the twelve-bar closes, sampling the partial hour without committing
+/// it until its last five-minute bar closes.
+#[test]
+fn three_requested_emas_finish_ten_thousand_live_ticks_at_default_limits() {
+    use pinewasm_mir::Value;
+    use pinewasm_ta::Smoother;
+
+    let program = compile(
+        r#"//@version=6
+indicator("Hourly averages")
+a = request.security(syminfo.tickerid, "60", ta.ema(close, 20))
+b = request.security(syminfo.tickerid, "60", ta.ema(close, 50))
+c = request.security(syminfo.tickerid, "60", ta.ema(close, 200))
+plot(a + b + c)
+"#,
+    );
+    let mut data = hourly(20_000);
+    data.timeframe = "5".into();
+    data.time = (0..20_000).map(|i| T0 + i * HOUR / 12).collect();
+    let mut session = IncrementalSession::new(&program, &data, &RunOptions::default()).unwrap();
+    let step = |states: &mut [Smoother; 3], price| -> f64 {
+        states
+            .iter_mut()
+            .zip([20, 50, 200])
+            .map(|(s, n)| s.step(price, n, 2.0 / (f64::from(n) + 1.0)))
+            .sum()
+    };
+    let mut previous = [Smoother::default(); 3];
+    for hour in data.close.chunks_exact(12) {
+        step(&mut previous, hour[11]);
+    }
+    for i in 0..10_000 {
+        let bar = data.bars() + i / 3;
+        let price = 100.0 + (i % 6) as f64;
+        let mut tick = update(price, 1.0);
+        tick.bar_index = bar;
+        tick.time = T0 + bar as i64 * HOUR / 12;
+        tick.is_bar_close = i % 3 == 2;
+        let before = session.vm.instructions_remaining;
+        let mut current = previous;
+        let expected = step(&mut current, price);
+        if tick.is_bar_close && bar % 12 == 11 {
+            previous = current;
+        }
+        let samples = session.advance_samples(&[tick]).expect("live update");
+        assert_eq!(samples[0].values[0], Value::Float(expected), "tick {i}");
+        if i > 0 {
+            let used = before - session.vm.instructions_remaining;
+            assert!((1..1_000).contains(&used), "tick {i} charged {used}");
+        }
     }
 }

@@ -73,6 +73,8 @@ type SecurityExprMemo = HashMap<SecurityExprMemoKey, Vec<Option<f64>>>;
 struct RequestMemoReservation {
     reserved: usize,
     used: usize,
+    /// Live requests not yet read on this tick still own their checkpoints.
+    idle: usize,
 }
 
 /// A history bar whose ticks are being replayed, with its supplied prices.
@@ -266,6 +268,7 @@ mod constant_pow;
 mod display_binding;
 mod format;
 mod linalg;
+mod live_security;
 mod loop_bound;
 mod math_chain;
 mod numeric_call;
@@ -3301,6 +3304,8 @@ struct Vm {
     /// context over the resampled bars with its own `ta.*` state and mapping
     /// back (see [`Vm::read_security_expr`]). Feed-only and deterministic.
     security_expr_memo: SecurityExprMemo,
+    /// Same-feed requests keep the state before the current requested bar.
+    live_security: live_security::LiveSecurity,
     /// The values of the requested expressions that are programs of their own
     /// (see [`request_program`]), kept like the two memos above.
     request_program_memo:
@@ -6114,6 +6119,7 @@ impl Vm {
             }),
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
+            live_security: live_security::LiveSecurity::default(),
             request_program_memo: HashMap::new(),
             request_programs: HashMap::new(),
             request_runs: request_program::KeptRuns::default(),
@@ -6911,34 +6917,37 @@ impl Vm {
         self.reserve_vm_bytes(bytes, pc)
     }
 
-    /// Reserve one `request.security` memo. A live tick drops these memos and
-    /// the next read builds them again. The new ones take over what the dropped
-    /// ones had reserved, so only growth past it is charged, as for the
-    /// distance index; the work charged for each build bounds the churn.
+    /// Reserve one `request.security` memo. Its bytes can come from a dropped
+    /// memo or from its own live checkpoint. Other retained checkpoints still
+    /// count, even if their calls were skipped on this tick.
     fn reserve_request_memo(
         &mut self,
         per_bar_bytes: usize,
         fixed_bytes: usize,
         pc: usize,
-    ) -> Result<(), RuntimeError> {
-        let used = vm_resample_reservation::project(self.bars, per_bar_bytes, fixed_bytes)
-            .and_then(|bytes| self.request_memo.used.checked_add(bytes))
-            .ok_or_else(|| {
-                self.fail(
-                    RuntimeErrorKind::VmMemoryLimitExceeded,
-                    format!(
-                        "resample cache size overflowed; VM memory limit is {} bytes",
-                        self.options.max_vm_bytes_per_run
-                    ),
-                    pc,
-                )
-            })?;
-        if used > self.request_memo.reserved {
-            self.reserve_vm_bytes(used - self.request_memo.reserved, pc)?;
-            self.request_memo.reserved = used;
+    ) -> Result<usize, RuntimeError> {
+        let (bytes, used, peak) =
+            vm_resample_reservation::project(self.bars, per_bar_bytes, fixed_bytes)
+                .and_then(|bytes| {
+                    let used = self.request_memo.used.checked_add(bytes)?;
+                    Some((bytes, used, used.checked_add(self.request_memo.idle)?))
+                })
+                .ok_or_else(|| {
+                    self.fail(
+                        RuntimeErrorKind::VmMemoryLimitExceeded,
+                        format!(
+                            "resample cache size overflowed; VM memory limit is {} bytes",
+                            self.options.max_vm_bytes_per_run
+                        ),
+                        pc,
+                    )
+                })?;
+        if peak > self.request_memo.reserved {
+            self.reserve_vm_bytes(peak - self.request_memo.reserved, pc)?;
+            self.request_memo.reserved = peak;
         }
         self.request_memo.used = used;
-        Ok(())
+        Ok(bytes)
     }
 
     /// Drop every `request.security` memo, because a tick has changed the feed they
@@ -6948,6 +6957,7 @@ impl Vm {
         self.security_expr_memo.clear();
         self.request_program_memo.clear();
         self.request_memo.used = 0;
+        self.request_memo.idle = self.live_security.next_tick();
         self.request_runs.forget_first_reads(self.bar);
     }
 
@@ -7817,6 +7827,9 @@ impl Vm {
             gaps_on,
             lookahead_on,
         );
+        if self.can_update_live_security() {
+            return self.read_live_security(live_security::Site::Plain(key), None, pc, budget);
+        }
         if !self.security_memo.contains_key(&key) {
             if !chart_relative {
                 self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
@@ -7883,6 +7896,14 @@ impl Vm {
             gaps_on,
             lookahead_on,
         );
+        if self.can_update_live_security() {
+            return self.read_live_security(
+                live_security::Site::Compound(key),
+                Some(expr),
+                pc,
+                budget,
+            );
+        }
         if !self.security_expr_memo.contains_key(&key) {
             if !chart_relative {
                 self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
@@ -7896,44 +7917,7 @@ impl Vm {
             let resolved = self.resolve_htf_input_expr(expr, pc)?;
             let expr_work = Self::htf_expr_work(&resolved).saturating_add(2);
             self.charge_extra_work(budget, (self.bars as u64).saturating_mul(expr_work), pc)?;
-            let history_lanes = (expr.ta_slot_count() as usize)
-                .checked_add(expr.history_slot_count() as usize)
-                .ok_or_else(|| {
-                    self.fail(
-                        RuntimeErrorKind::VmMemoryLimitExceeded,
-                        "compound security history-lane count overflowed".into(),
-                        pc,
-                    )
-                })?;
-            let history_bytes_per_bar = history_lanes
-                .checked_mul(std::mem::size_of::<Option<f64>>())
-                .ok_or_else(|| {
-                    self.fail(
-                        RuntimeErrorKind::VmMemoryLimitExceeded,
-                        "compound security cache size overflowed".into(),
-                        pc,
-                    )
-                })?;
-            let per_bar_bytes = RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR
-                .checked_add(history_bytes_per_bar)
-                .ok_or_else(|| {
-                    self.fail(
-                        RuntimeErrorKind::VmMemoryLimitExceeded,
-                        "compound security cache size overflowed".into(),
-                        pc,
-                    )
-                })?;
-            let history_headers = history_lanes
-                .checked_mul(std::mem::size_of::<Vec<Option<f64>>>())
-                .and_then(|bytes| bytes.checked_add(RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES))
-                .ok_or_else(|| {
-                    self.fail(
-                        RuntimeErrorKind::VmMemoryLimitExceeded,
-                        "compound security cache header size overflowed".into(),
-                        pc,
-                    )
-                })?;
-            self.reserve_request_memo(per_bar_bytes, history_headers, pc)?;
+            self.reserve_compound_memo(expr, pc)?;
             let realtime_bar = self.realtime_active.then_some(self.bar);
             let series = self.with_run_feed(|data| {
                 Self::compute_security_expr_series(
@@ -7960,6 +7944,47 @@ impl Vm {
                     Value::from_f64(value)
                 }
             }))
+    }
+
+    fn reserve_compound_memo(&mut self, expr: &HtfExpr, pc: usize) -> Result<usize, RuntimeError> {
+        let history_lanes = (expr.ta_slot_count() as usize)
+            .checked_add(expr.history_slot_count() as usize)
+            .ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::VmMemoryLimitExceeded,
+                    "compound security history-lane count overflowed".into(),
+                    pc,
+                )
+            })?;
+        let history_bytes_per_bar = history_lanes
+            .checked_mul(std::mem::size_of::<Option<f64>>())
+            .ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::VmMemoryLimitExceeded,
+                    "compound security cache size overflowed".into(),
+                    pc,
+                )
+            })?;
+        let per_bar_bytes = RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR
+            .checked_add(history_bytes_per_bar)
+            .ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::VmMemoryLimitExceeded,
+                    "compound security cache size overflowed".into(),
+                    pc,
+                )
+            })?;
+        let history_headers = history_lanes
+            .checked_mul(std::mem::size_of::<Vec<Option<f64>>>())
+            .and_then(|bytes| bytes.checked_add(RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES))
+            .ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::VmMemoryLimitExceeded,
+                    "compound security cache header size overflowed".into(),
+                    pc,
+                )
+            })?;
+        self.reserve_request_memo(per_bar_bytes, history_headers, pc)
     }
 
     /// Bind run-constant source/length inputs before metering or evaluating a
@@ -8381,33 +8406,11 @@ impl Vm {
             .and_then(|bucket| u32::try_from(bucket).ok());
         // One value per HTF bucket, computed in bar order so the secondary
         // context's `ta.*` state (per-slot source history) advances correctly.
-        let slot_count = expr.ta_slot_count() as usize;
-        let mut ta_histories: Vec<Vec<Option<f64>>> = vec![Vec::new(); slot_count];
-        let mut ema_states = vec![pinewasm_ta::Smoother::default(); slot_count];
-        let mut decls = vec![pinewasm_ta::Decl::default(); slot_count];
-        Self::collect_htf_window_decls(expr, &mut decls);
-        let layout = pinewasm_ta::Layout::plan(&decls);
-        let mut states = vec![pinewasm_ta::State::Invalid; slot_count];
-        let mut cells = vec![f64::NAN; layout.cells as usize];
-        let mut scratch = vec![f64::NAN; layout.scratch as usize];
-        let mut engine = pinewasm_ta::Engine::init(&decls, &mut states, &mut cells, &mut scratch);
+        let mut state = live_security::Context::new(expr);
         let lanes = HtfLanes(&r.bars);
-        let history_slot_count = expr.history_slot_count() as usize;
-        let mut value_histories: Vec<Vec<Option<f64>>> = vec![Vec::new(); history_slot_count];
-        let mut per_bucket: Vec<Option<f64>> = Vec::with_capacity(r.bars.len());
-        for b in 0..r.bars.len() {
-            let v = Self::eval_htf(
-                expr,
-                &mut ta_histories,
-                &mut ema_states,
-                &mut value_histories,
-                &mut engine,
-                &lanes,
-                b as u32,
-                realtime_bucket,
-            );
-            per_bucket.push(v);
-        }
+        let per_bucket: Vec<_> = (0..r.bars.len())
+            .map(|b| state.eval(expr, &lanes, b as u32, realtime_bucket))
+            .collect();
         let gaps = if gaps_on {
             resample::Gaps::On
         } else {
@@ -17668,6 +17671,7 @@ impl Vm {
             fill_recalculation_price: None,
             security_memo: std::mem::take(&mut st.security_memo),
             security_expr_memo: std::mem::take(&mut st.security_expr_memo),
+            live_security: live_security::LiveSecurity::default(),
             request_program_memo: std::mem::take(&mut st.request_program_memo),
             request_programs: std::mem::take(&mut st.request_programs),
             request_runs: request_program::KeptRuns::default(),
