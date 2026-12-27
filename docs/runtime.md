@@ -1666,6 +1666,28 @@ the script through indexed accessor functions:
 | `max_bars`                 | none                  | caps a history-only bar loop at `min(max_bars, data bars)`. `request.security` groups only those bars. A nonempty realtime segment requires the complete supplied history and rejects a truncating value before execution — **verified**: `max_bars_limits_execution`, `realtime_rejects_a_truncated_historical_feed`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `max_collection_elements` | 4,000,000 | A budget of live elements across all collections and objects (array items, matrix cells, map pairs, object and drawing fields). On a 64-bit host an element takes 32 bytes and a map pair 64, so the default allows about 128 MB of them, or twice that in maps, plus the room that collections keep spare as they grow and shrink. Strings have a budget of their own, and the copies that a realtime session keeps of the heap are not counted. Separately, one array or matrix holds at most 100,000 elements and one map 50,000 pairs; no option changes that. Constructors and growth preflight both; explicit shrink returns budget. A [request program](#requested-expressions-that-run-as-programs) may hold what the script leaves of the budget. The VM collects unreachable objects at bar boundaries (see [collections](#collections-the-reference-value-heap) for when), marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, the tests in `crates/pinewasm_vm/src/tests/collection_sizes.rs`, `both_engines_collect_at_the_same_element_counts` and heap reserve/collect tests. |
 
+### Sizing a run for a long chart
+
+The string budget counts bytes allocated throughout the run. For example,
+appending ten fragments to one message can allocate ten progressively longer
+strings, plus temporary strings inside each fragment. Keeping just the final
+message in a variable does not refund those bytes.
+
+For a host running a known script, measure a representative prefix with the
+same inputs. If a 256 MiB budget runs out after about 16,400 bars and the
+text workload stays steady, 56,000 bars will need roughly 875 MiB
+(`256 × 56000 / 16400`). A 1 GiB cumulative allowance gives that workload
+some headroom. Set `maxStringBytesPerRun: 1073741824` in the JavaScript
+run options or `max_string_bytes_per_run: 1 << 30` in Rust. Recheck with
+longer strings, different inputs and live ticks. A message that grows with
+the chart can cost more per bar as the run progresses.
+
+Use the same approach separately for a cumulative instruction error
+(`maxInstructionsPerRun` in JavaScript, `max_instructions_per_run` in Rust).
+Keep the per-bar instruction limit and the live memory limit independent.
+For untrusted scripts, cap any increase at the host's own resource limits.
+A shorter history changes the context available to indicators and strategies.
+
 **Loop metering.** Loops (`for`, `while`) introduce no special charge:
 every instruction the loop executes — the header comparison, the body, and
 the counter advance — is metered at its ordinary per-instruction cost, and
