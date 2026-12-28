@@ -626,9 +626,9 @@ month can therefore close on Thursday when the final Friday had no bars.
 Outside the data the calendar and the session's weekday mask supply
 estimates. Weeks follow the existing Monday anchor, and multiweek blocks
 restart at the first Monday of each year. A projected day on a continuous
-feed ends at the next local midnight. Fixed multi-day widths and overnight
-offsets retain nominal stepping. A split session has no single weekday
-mask. Future holidays, early closes, arbitrary timestamps, missing trades
+feed ends at the next local midnight. Fixed multi-day widths and the offsets
+of an overnight session keep nominal stepping. A split session such as
+`0900-1130,1230-1500:23456` follows its weekdays like a single one. Future holidays, early closes, arbitrary timestamps, missing trades
 and irregular grids cannot be inferred. A host should provide actual
 `timeClose` or `tradingDay` values when its chart bars have special dates.
 
@@ -641,11 +641,19 @@ See `day_week_and_month_offsets_follow_observed_trading_days`,
 **The day of a bar in weeks and months.** A host's `tradingDay` settles it. Without
 one, a bar has the date on which it closes, minus one millisecond, on the
 exchange's clock. Without a supplied `timeClose`, weekly and monthly bars
-end with the last trading session of their period, or at the next local
-midnight on a continuous feed. For example, the June 2024 New York bar
-opens on Monday June 3. On a weekday 09:30–16:00 session, it closes Friday
-June 28 at 16:00. On a continuous feed, it closes July 1 at midnight.
-In either case its final millisecond belongs to June. Projected bars use
+end with the last session of their period. For example, the June 2024 New
+York bar opens on Monday June 3. On a weekday 09:30–16:00 session, it closes
+Friday June 28 at 16:00. An overnight session has the date on which it ends:
+a weekly bar of `1700-1600:23456` opens on Sunday at 17:00 and closes on Friday
+at 16:00. Around the clock, or when no session is declared, the bar ends where
+the next one opens: at the same time of day on the first date of the next
+period, on the clock of its own stamp. So a bar stamped 00:00 UTC ends at 00:00
+UTC, also where that is the evening before on the exchange. A bar of several
+weeks that starts one of the blocks of a week timeframe ends with that block,
+which is short at the end of a year. One that starts on another Monday lasts
+its full weeks (**verified**: `a_calendar_bar_ends_with_the_last_session_of_its_period`
+and `every_calendar_bar_closes_between_its_open_and_the_next_one` in
+`crates/pinewasm_tz/src/tests.rs`). Projected bars use
 the same calendar. A fixed `30D` bar always lasts thirty full days.
 
 In months, a daily bar has the day that it covers instead, when the session opens

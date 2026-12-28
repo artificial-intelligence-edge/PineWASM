@@ -3517,9 +3517,7 @@ impl Rule {
                 .ok()
                 .map(|b| b.close_ms),
             Self::Local { zone, step_ms } if (1..DAY_MS).contains(&step_ms) => {
-                let elapsed = local_ms(&zone, open).rem_euclid(DAY_MS);
-                let remaining = step_ms - elapsed.rem_euclid(step_ms);
-                Some(open.saturating_add(remaining.min(DAY_MS - elapsed)))
+                Some(pinewasm_tz::midnight_grid_end(&zone, open, step_ms))
             }
             _ => None,
         }

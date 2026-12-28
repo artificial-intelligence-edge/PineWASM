@@ -1443,12 +1443,18 @@ mod session_shape_tests {
             session_shape("0930-1600"),
             Some(S::SinglePeriod(_))
         ));
-        assert_eq!(
+        assert!(matches!(
             session_shape("0900-1130,1230-1500"),
-            Some(S::SeveralPeriods { day_end: 900 })
+            Some(S::SeveralPeriods(_))
+        ));
+        for hours in ["1700-1600", "1700-1700", "2100-0230,0900-1500"] {
+            let shape = session_shape(hours);
+            assert!(matches!(shape, Some(S::Overnight(Some(_)))), "{hours}");
+        }
+        // The last period crosses midnight, so its trading day has no one date.
+        assert_eq!(
+            session_shape("0930-1600,1800-0200"),
+            Some(S::Overnight(None))
         );
-        assert_eq!(session_shape("1700-1600"), Some(S::Overnight));
-        assert_eq!(session_shape("1700-1700"), Some(S::Overnight));
-        assert_eq!(session_shape("0930-1600,1800-0200"), Some(S::Overnight));
     }
 }

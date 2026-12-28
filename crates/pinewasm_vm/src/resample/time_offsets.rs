@@ -2,9 +2,15 @@
 //! through the buckets that actually traded. Outside it, only the exchange
 //! calendar can tell where a period starts.
 
-use super::{week_bucket_of_day, BucketOpens, MarketData, SessionShape, TimeframeBuckets, DAY_MS};
-use crate::session::{session_shape, timeframe_in_seconds, utc_from_local_ms};
-use pinewasm_tz::{civil_from_days, covered_day, days_from_civil, month_start, week_end, TimeZone};
+use super::{
+    week_bucket_of_day, BucketOpens, CalendarAlignment, MarketData, SessionShape, TimeframeBuckets,
+    DAY_MS,
+};
+use crate::session::{session_shape, timeframe_in_seconds, timeframe_parts, utc_from_local_ms};
+use pinewasm_tz::{
+    civil_from_days, covered_day, days_from_civil, midnight_grid_end, month_start, week_end,
+    DaySession, TimeZone,
+};
 
 /// The local date range of a calendar bucket, end excluded.
 #[derive(Clone, Copy)]
@@ -57,15 +63,10 @@ impl TimeframeBuckets {
 
     fn shifted(self, period: Dates, steps: i64, shape: SessionShape) -> Option<Dates> {
         match self {
-            Self::Fixed { step_ms: DAY_MS } => {
-                let day = match shape {
-                    SessionShape::SinglePeriod(hours) => {
-                        hours.trading_day_after(period.start, steps)
-                    }
-                    _ => period.start + steps,
-                };
-                self.dates(day)
-            }
+            Self::Fixed { step_ms: DAY_MS } => self.dates(match shape.trading_day() {
+                Some(hours) => hours.after(period.start, steps),
+                None => period.start + steps,
+            }),
             Self::Months { months, .. } => {
                 let start = month_start(period.start, months * steps);
                 Some(Dates {
@@ -95,6 +96,17 @@ impl TimeframeBuckets {
     }
 }
 
+/// The date after the calendar bucket of `bar`, for a week or month timeframe.
+pub(crate) fn calendar_bucket_end(
+    data: &MarketData,
+    seconds: i64,
+    calendar: CalendarAlignment,
+    bar: usize,
+) -> Option<i64> {
+    let buckets = TimeframeBuckets::resolved(data, seconds, calendar);
+    Some(buckets.dates(buckets.bucket_id(data, bar))?.end)
+}
+
 impl BucketOpens {
     /// Follow the calendar by `steps` from the bucket that contains `bar`.
     /// An observed open is the first supplied chart bar. A missing weekday
@@ -117,7 +129,7 @@ impl BucketOpens {
         let position = usize::try_from(place).ok()?;
         let start = self.starts[position];
         let shape = session_shape(&data.syminfo.session_hours)?;
-        if shape == SessionShape::Overnight {
+        if matches!(shape, SessionShape::Overnight(_)) {
             return None;
         }
         let zone = data.exchange_zone();
@@ -132,7 +144,7 @@ impl BucketOpens {
         let chart_seconds = timeframe_in_seconds(&data.timeframe);
         if let (Some(&after), Some(hours)) = (
             self.starts.get(position + 1),
-            data.day_session().filter(|_| chart_seconds <= 86_400),
+            shape.trading_day().filter(|_| chart_seconds <= 86_400),
         ) {
             let last_bar = after - 1;
             let day = if let Some(&date) = data.trading_day.get(last_bar) {
@@ -163,7 +175,10 @@ impl Dates {
                 let first = session.trading_day_after(self.start - 1, 1);
                 session.bucket_on(zone, first, 0, DAY_MS).ok()?.open_ms
             }
-            (None, _) => utc_from_local_ms(zone, self.start.checked_mul(DAY_MS)?),
+            (None, _) => match shape.trading_day() {
+                Some(hours) => hours.opens_on(zone, hours.after(self.start - 1, 1))?,
+                None => utc_from_local_ms(zone, self.start.checked_mul(DAY_MS)?),
+            },
         };
         let close = shape.close_before(zone, self.end)?;
         (close > open).then_some((open, close))
@@ -194,77 +209,93 @@ impl MarketData {
                 .saturating_add(bucket.rem_euclid(per_day) * width);
             utc_from_local_ms(&zone, local)
         };
-        let offset = self.exchange_offset_at(open).saturating_mul(1000);
-        let since_midnight = open.saturating_add(offset).rem_euclid(DAY_MS);
-        let remaining = width - since_midnight.rem_euclid(width);
-        let close = open.saturating_add(remaining.min(DAY_MS - since_midnight));
-        (open, close)
+        (open, midnight_grid_end(&zone, open, width))
+    }
+}
+
+/// What the bars after the end of a feed follow, resolved once for all of them.
+pub(crate) struct ChartGrid<'a> {
+    data: &'a MarketData,
+    shape: SessionShape,
+    zone: TimeZone<'static>,
+    /// The hours of a session with buckets of its own.
+    session: Option<DaySession>,
+    /// The chart's timeframe, in milliseconds and as written.
+    width: i64,
+    count: i64,
+    unit: Option<char>,
+}
+
+impl<'a> ChartGrid<'a> {
+    pub(crate) fn new(data: &'a MarketData, width: i64) -> Option<Self> {
+        let (count, unit) = timeframe_parts(&data.timeframe);
+        Some(Self {
+            data,
+            shape: session_shape(&data.syminfo.session_hours)?,
+            zone: data.exchange_zone(),
+            session: data.day_session(),
+            width,
+            count,
+            unit,
+        })
+    }
+
+    fn local(&self, time: i64) -> i64 {
+        let offset = i64::from(self.zone.offset_at(time.div_euclid(1000)));
+        time.saturating_add(offset * 1000)
     }
 
     /// The next chart open on a regular grid. A short final bar does not
-    /// displace the first bar of the next day. A daily feed stamped at UTC
-    /// midnight can keep that convention through exchange clock changes.
-    pub(crate) fn next_chart_open(&self, open: i64, width: i64) -> Option<i64> {
-        let zone = self.exchange_zone();
-        let shape = session_shape(&self.syminfo.session_hours)?;
-        let local = open.saturating_add(self.exchange_offset_at(open) * 1000);
-        let session = self.day_session();
-        if width < DAY_MS {
-            if let Some(session) = session {
-                return super::session_bar_after(&zone, session, width, open, 1);
+    /// displace the first bar of the next day. A feed stamped at UTC midnight
+    /// keeps that convention through exchange clock changes.
+    pub(crate) fn next_open(&self, open: i64) -> Option<i64> {
+        if self.width < DAY_MS {
+            if let Some(session) = self.session {
+                return super::session_bar_after(&self.zone, session, self.width, open, 1);
             }
-            let next = open.checked_add(width)?;
-            let midnight = (local.div_euclid(DAY_MS) + 1).checked_mul(DAY_MS)?;
-            let boundary = utc_from_local_ms(&zone, midnight);
+            let next = open.checked_add(self.width)?;
+            let midnight = (self.local(open).div_euclid(DAY_MS) + 1).checked_mul(DAY_MS)?;
+            let boundary = utc_from_local_ms(&self.zone, midnight);
             return Some(if boundary > open {
                 next.min(boundary)
             } else {
                 next
             });
         }
-
-        let stamped = open.rem_euclid(DAY_MS) == 0
-            && (shape.within_one_day() || !self.trading_day.is_empty());
-        let wall = if stamped { open } else { local };
-        let date = wall.div_euclid(DAY_MS);
-        let (count, unit) = crate::session::timeframe_parts(&self.timeframe);
-        let next = match unit {
-            Some('M' | 'W') => {
-                let first = if unit == Some('M') {
-                    month_start(date, count)
-                } else {
-                    let weeks = count.min(i64::from(u32::MAX));
-                    let period = TimeframeBuckets::Weeks { weeks };
-                    period.dates(week_bucket_of_day(date, weeks))?.end
-                };
-                session.map_or(first, |hours| hours.trading_day_after(first - 1, 1))
+        let dated = self.shape.dated(&self.zone, open);
+        let first = match self.unit {
+            Some('M') => month_start(dated.day, self.count),
+            Some('W') => {
+                let weeks = self.count.min(i64::from(u32::MAX));
+                week_end(week_bucket_of_day(dated.day, weeks), weeks)
             }
-            Some('D') if count == 1 => {
-                session.map_or(date + 1, |hours| hours.trading_day_after(date, 1))
-            }
-            _ if width == DAY_MS => date + 1,
+            _ if self.width == DAY_MS => dated.day + 1,
             // A fixed multi-day interval still spans that many elapsed
             // hours across changes of the exchange clock.
-            _ => return open.checked_add(width),
+            _ => return open.checked_add(self.width),
         };
-        let wall = next
-            .checked_mul(DAY_MS)?
-            .checked_add(wall.rem_euclid(DAY_MS))?;
-        Some(if stamped {
-            wall
-        } else {
-            utc_from_local_ms(&zone, wall)
-        })
+        let day = match self.shape.trading_day() {
+            Some(hours) => hours.after(first - 1, 1),
+            None => first,
+        };
+        dated.on(&self.zone, day)
     }
 }
 
 impl TimeframeBuckets {
     /// Match the date the chart's own grouping would use, including an
     /// exchange-date lane and a supplied close shorter than a full day.
-    fn projected_key(self, data: &MarketData, open: i64, width: i64) -> Option<i64> {
-        let local = open.saturating_add(data.exchange_offset_at(open) * 1000);
+    fn projected_key(self, grid: &ChartGrid<'_>, open: i64) -> Option<i64> {
+        let ChartGrid {
+            data,
+            shape,
+            zone,
+            width,
+            ..
+        } = grid;
+        let (shape, width) = (*shape, *width);
+        let local = grid.local(open);
         let own_day = local.div_euclid(DAY_MS);
-        let zone = data.exchange_zone();
         if let Self::Fixed { step_ms } = self {
             return Some(if step_ms == DAY_MS {
                 own_day
@@ -272,7 +303,6 @@ impl TimeframeBuckets {
                 super::fixed_bucket_id(local, data.local_time_at(0), step_ms, 0)
             });
         }
-        let shape = session_shape(&data.syminfo.session_hours)?;
         let day = if !data.trading_day.is_empty() {
             if width >= DAY_MS && open.rem_euclid(DAY_MS) == 0 {
                 open.div_euclid(DAY_MS)
@@ -283,32 +313,30 @@ impl TimeframeBuckets {
             day_end: Some(end), ..
         } = self
         {
-            covered_day(&zone, end, open)
+            covered_day(zone, end, open)
         } else {
             // Use the same fallback as an observed bar. A monthly bar
             // stays in its exchange month even when it opens on the
             // first trading day after a weekend.
-            let fallback = data.chart_close(open, width)?;
+            let fallback = data.chart_close_in(shape, zone, open, width)?;
             let close = if data.time_close.is_empty() {
                 fallback
             } else if width == DAY_MS {
                 let date = shape
                     .day_end()
-                    .map_or(own_day, |end| covered_day(&zone, end, open));
-                shape.close_before(&zone, date + 1)?
+                    .map_or(own_day, |end| covered_day(zone, end, open));
+                shape.close_before(zone, date + 1)?
             } else if width < DAY_MS {
-                if let Some(session) = data.day_session() {
-                    fallback.min(session.bucket(&zone, open, DAY_MS).ok()?.close_ms)
+                if let Some(session) = grid.session {
+                    fallback.min(session.bucket(zone, open, DAY_MS).ok()?.close_ms)
                 } else {
-                    data.next_chart_open(open, width)?.min(fallback)
+                    grid.next_open(open)?.min(fallback)
                 }
             } else {
                 fallback
             };
             let instant = close.saturating_sub(1);
-            instant
-                .saturating_add(data.exchange_offset_at(instant) * 1000)
-                .div_euclid(DAY_MS)
+            grid.local(instant).div_euclid(DAY_MS)
         };
         match self {
             Self::Weeks { weeks } => Some(week_bucket_of_day(day, weeks)),
@@ -333,7 +361,8 @@ impl BucketOpens {
         steps: i64,
     ) -> Option<(i64, i64)> {
         let last = data.bars().checked_sub(1)?;
-        if session_shape(&data.syminfo.session_hours)? == SessionShape::Overnight {
+        let grid = ChartGrid::new(data, width)?;
+        if matches!(grid.shape, SessionShape::Overnight(_)) {
             return None;
         }
         let mut key = self.buckets.key(data, last);
@@ -341,8 +370,8 @@ impl BucketOpens {
         let mut open = self.get(last)?;
         let mut elapsed = 0;
         for _ in 0..after {
-            chart = data.next_chart_open(chart, width)?;
-            let next = self.buckets.projected_key(data, chart, width)?;
+            chart = grid.next_open(chart)?;
+            let next = self.buckets.projected_key(&grid, chart)?;
             if next != key {
                 key = next;
                 open = chart;
@@ -353,10 +382,9 @@ impl BucketOpens {
             if elapsed + steps <= 0 {
                 return self.calendar_time(data, last, elapsed + steps);
             }
-            let shape = session_shape(&data.syminfo.session_hours)?;
             let target = self.buckets.dates(key)?;
-            let dates = self.buckets.shifted(target, steps, shape)?;
-            return dates.times(shape, &data.exchange_zone(), (steps == 0).then_some(open));
+            let dates = self.buckets.shifted(target, steps, grid.shape)?;
+            return dates.times(grid.shape, &grid.zone, (steps == 0).then_some(open));
         }
         let TimeframeBuckets::Fixed { step_ms } = self.buckets else {
             return None;

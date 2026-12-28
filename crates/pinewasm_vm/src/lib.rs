@@ -1290,6 +1290,19 @@ impl MarketData {
     }
 
     fn chart_close(&self, open: i64, width: i64) -> Option<i64> {
+        let shape = session::session_shape(&self.syminfo.session_hours)
+            .unwrap_or(pinewasm_tz::SessionShape::Absent);
+        self.chart_close_in(shape, &self.exchange_zone(), open, width)
+    }
+
+    /// [`Self::chart_close`], with the feed's own session and zone resolved.
+    fn chart_close_in(
+        &self,
+        shape: pinewasm_tz::SessionShape,
+        zone: &pinewasm_tz::TimeZone<'_>,
+        open: i64,
+        width: i64,
+    ) -> Option<i64> {
         use pinewasm_tz::ChartPeriod;
         let period = match session::timeframe_parts(&self.timeframe) {
             (count, Some('M')) => ChartPeriod::Months(count),
@@ -1299,9 +1312,7 @@ impl MarketData {
             }
             _ => ChartPeriod::Fixed,
         };
-        session::session_shape(&self.syminfo.session_hours)
-            .unwrap_or(pinewasm_tz::SessionShape::Absent)
-            .chart_close(&self.exchange_zone(), open, width, period)
+        shape.chart_close(zone, open, width, period)
     }
 
     /// The exchange timezone, `syminfo.timezone`. [`Self::validate`], which
@@ -9003,10 +9014,10 @@ impl Vm {
                 let last = self.bars - 1;
                 let count = self.projected_chart_steps(offset);
                 self.charge_extra_work(budget, count.unsigned_abs(), pc)?;
-                let mut projected = Some(self.data.time_at(last));
-                for _ in 0..count {
-                    projected = projected.and_then(|t| self.data.next_chart_open(t, chart_step_ms));
-                }
+                let grid = resample::ChartGrid::new(&self.data, chart_step_ms);
+                let projected = grid.and_then(|grid| {
+                    (0..count).try_fold(self.data.time_at(last), |open, _| grid.next_open(open))
+                });
                 open = projected.unwrap_or(open);
             }
             // `7D` is as long as `1W` but not the same period: a fixed width

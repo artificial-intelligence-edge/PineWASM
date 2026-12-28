@@ -388,7 +388,7 @@ fn continuous_closes(
     calendar: CalendarAlignment,
     buckets: &Resampled,
 ) -> Option<Vec<i64>> {
-    use pinewasm_tz::{civil_from_days, days_from_civil, TimeZone};
+    use pinewasm_tz::TimeZone;
     const DAY: i64 = DAY_SECONDS * 1000;
     let utc = match feed.exchange_zone() {
         TimeZone::Fixed(offset) => offset == 0,
@@ -429,28 +429,12 @@ fn continuous_closes(
         .bars
         .iter()
         .map(|bar| {
-            let day = bar.time.div_euclid(DAY);
             let end = match calendar {
                 CalendarAlignment::Fixed => {
-                    let within = bar.time.rem_euclid(DAY);
-                    let step = (within / width + 1) * width;
-                    day.checked_mul(DAY)?.checked_add(step.min(DAY))?
+                    pinewasm_tz::midnight_grid_end(&TimeZone::Fixed(0), bar.time, width)
                 }
-                CalendarAlignment::Weeks(n) => {
-                    let n = i64::from(n.max(1));
-                    // Use the same Monday as the resampler, including the
-                    // shortened block before the first Monday in January.
-                    let id = resample::calendar_week_bucket_id(feed, bar.last_chart_bar, n);
-                    let start = id * 7 + 4;
-                    let jan = days_from_civil(civil_from_days(start).0 + 1, 1, 1);
-                    let restart = jan + (4 - jan.rem_euclid(7)).rem_euclid(7);
-                    (start + 7 * n).min(restart).checked_mul(DAY)?
-                }
-                CalendarAlignment::Months(n) => {
-                    let (year, month, _) = civil_from_days(day);
-                    let n = i64::from(n.max(1));
-                    let next = (resample::month_bucket_id(year, month, n) + 1) * n;
-                    days_from_civil(next.div_euclid(12), next.rem_euclid(12) + 1, 1)
+                CalendarAlignment::Weeks(_) | CalendarAlignment::Months(_) => {
+                    resample::calendar_bucket_end(feed, seconds, calendar, bar.last_chart_bar)?
                         .checked_mul(DAY)?
                 }
             };

@@ -341,11 +341,19 @@ fn a_session_with_one_period_keeps_its_hours_and_days() {
     assert!(session_shape("0930-1600").is_some_and(SessionShape::within_one_day));
     assert_eq!(
         session_shape("0900-1130,1230-1500"),
-        Some(SessionShape::SeveralPeriods { day_end: 900 })
+        Some(SessionShape::SeveralPeriods(TradingDay {
+            open_minute: 540,
+            close_minute: 900,
+            days: 0b111_1111,
+        }))
     );
     assert_eq!(
         session_shape("0930-1600,0930-1600"),
-        Some(SessionShape::SeveralPeriods { day_end: 960 })
+        Some(SessionShape::SeveralPeriods(TradingDay {
+            open_minute: 570,
+            close_minute: 960,
+            days: 0b111_1111,
+        }))
     );
     for hours in [
         "24x7",
@@ -681,6 +689,290 @@ fn a_daily_bar_covers_the_same_day_however_it_is_stamped() {
             let ended = at(day, i64::from(end));
             if ended.rem_euclid(DAY_MS) != 0 {
                 assert_eq!(covered_day(&zone, end, ended), day + 1, "{hours}");
+            }
+        }
+    }
+}
+
+/// `YYYY-MM-DD HH:MM` on the clock of `zone`, as epoch milliseconds.
+#[cfg(feature = "bundled")]
+fn at(zone: &TimeZone<'_>, text: &str) -> i64 {
+    let number = |range: std::ops::Range<usize>| text[range].parse::<i64>().expect("digits");
+    let day = days_from_civil(number(0..4), number(5..7), number(8..10));
+    let seconds = day * DAY + number(11..13) * 3600 + number(14..16) * 60;
+    zone.utc_from_local(seconds) * 1000
+}
+
+#[cfg(feature = "bundled")]
+fn zone(name: &str) -> TimeZone<'static> {
+    resolve(name).expect("a time zone")
+}
+
+#[cfg(feature = "bundled")]
+const WEEK_MS: i64 = 7 * DAY * 1000;
+
+/// A weekly or monthly bar ends with the last session of its period, on
+/// overnight and split sessions too. The dates are of January and February 2024.
+#[cfg(feature = "bundled")]
+#[test]
+fn a_calendar_bar_ends_with_the_last_session_of_its_period() {
+    use ChartPeriod::{Months, Weeks};
+    let month = 30 * DAY * 1000;
+    for (hours, name, period, width, open, close) in [
+        // Foreign exchange and futures: a day starts in the evening before.
+        (
+            "1700-1700:23456",
+            "America/New_York",
+            Weeks(1),
+            WEEK_MS,
+            "2024-01-07 17:00",
+            "2024-01-12 17:00",
+        ),
+        (
+            "1700-1600:23456",
+            "America/Chicago",
+            Weeks(1),
+            WEEK_MS,
+            "2024-01-07 17:00",
+            "2024-01-12 16:00",
+        ),
+        (
+            "1700-1700:23456",
+            "America/New_York",
+            Months(1),
+            month,
+            "2024-01-31 17:00",
+            "2024-02-29 17:00",
+        ),
+        (
+            "2100-0230,0900-1500:23456",
+            "Asia/Shanghai",
+            Weeks(1),
+            WEEK_MS,
+            "2024-01-07 21:00",
+            "2024-01-12 15:00",
+        ),
+        // The last hours of the day end at midnight, on the day that they start.
+        (
+            "1700-0000:23456",
+            "America/New_York",
+            Weeks(1),
+            WEEK_MS,
+            "2024-01-08 17:00",
+            "2024-01-13 00:00",
+        ),
+        // Two periods within one day, closed at the weekend.
+        (
+            "0900-1130,1230-1500:23456",
+            "Asia/Tokyo",
+            Weeks(1),
+            WEEK_MS,
+            "2024-01-08 09:00",
+            "2024-01-12 15:00",
+        ),
+        (
+            "0900-1130,1230-1500:23456",
+            "Asia/Tokyo",
+            Months(1),
+            month,
+            "2024-06-03 09:00",
+            "2024-06-28 15:00",
+        ),
+        // One period, stamped at its open and at 00:00 UTC.
+        (
+            "0930-1600:23456",
+            "America/New_York",
+            Weeks(1),
+            WEEK_MS,
+            "2024-01-08 09:30",
+            "2024-01-12 16:00",
+        ),
+        (
+            "0930-1600:23456",
+            "America/New_York",
+            Weeks(1),
+            WEEK_MS,
+            "2024-01-07 19:00",
+            "2024-01-12 16:00",
+        ),
+        // Around the clock or unknown hours: where the next bar opens.
+        (
+            "24x7",
+            "America/New_York",
+            Months(1),
+            month,
+            "2024-01-31 19:00",
+            "2024-02-29 19:00",
+        ),
+        (
+            "24x7",
+            "America/New_York",
+            Months(1),
+            month,
+            "2024-02-01 00:00",
+            "2024-03-01 00:00",
+        ),
+        (
+            "",
+            "America/New_York",
+            Weeks(1),
+            WEEK_MS,
+            "2024-01-07 19:00",
+            "2024-01-14 19:00",
+        ),
+        (
+            "",
+            "America/New_York",
+            Weeks(1),
+            WEEK_MS,
+            "2024-01-07 17:00",
+            "2024-01-14 17:00",
+        ),
+        (
+            "",
+            "UTC",
+            Months(1),
+            month,
+            "2024-02-01 00:00",
+            "2024-03-01 00:00",
+        ),
+        // Blocks of weeks that count from January 1, and ones that do not.
+        (
+            "24x7",
+            "UTC",
+            Weeks(2),
+            2 * WEEK_MS,
+            "2024-01-01 00:00",
+            "2024-01-15 00:00",
+        ),
+        (
+            "24x7",
+            "UTC",
+            Weeks(2),
+            2 * WEEK_MS,
+            "2024-01-08 00:00",
+            "2024-01-22 00:00",
+        ),
+        (
+            "24x7",
+            "UTC",
+            Weeks(4),
+            4 * WEEK_MS,
+            "2024-02-05 00:00",
+            "2024-03-04 00:00",
+        ),
+        // The last block of a year is short. The next one opens on January 6.
+        (
+            "24x7",
+            "UTC",
+            Weeks(2),
+            2 * WEEK_MS,
+            "2024-12-30 00:00",
+            "2025-01-06 00:00",
+        ),
+    ] {
+        let zone = zone(name);
+        let shape = session_shape(hours).expect("a session");
+        let closes = shape.chart_close(&zone, at(&zone, open), width, period);
+        assert_eq!(closes, Some(at(&zone, close)), "{hours} {name} {open}");
+    }
+}
+
+/// Whatever the session, the zone and the stamp, a bar closes after its open,
+/// at most four days before the next bar opens and never after it.
+#[cfg(feature = "bundled")]
+#[test]
+fn every_calendar_bar_closes_between_its_open_and_the_next_one() {
+    let sessions = [
+        "",
+        "24x7",
+        "0930-1600:23456",
+        "0900-1130,1230-1500:23456",
+        "1700-1700:23456",
+        "1700-1600:23456",
+        "2100-0230,0900-1500:23456",
+        "1000-1700:12345",
+        "0900-1500,2100-0230:23456",
+    ];
+    let zones = [
+        "UTC",
+        "America/New_York",
+        "Europe/London",
+        "Asia/Tokyo",
+        "Australia/Sydney",
+        "Asia/Riyadh",
+    ];
+    for hours in sessions {
+        let shape = session_shape(hours).expect("a session");
+        for name in zones {
+            let zone = zone(name);
+            for period in [
+                ChartPeriod::Weeks(1),
+                ChartPeriod::Weeks(3),
+                ChartPeriod::Months(1),
+                ChartPeriod::Months(3),
+            ] {
+                // The first dates of the periods from 2023 on.
+                let mut starts = std::vec![days_from_civil(
+                    2023,
+                    1,
+                    if matches!(period, ChartPeriod::Weeks(_)) {
+                        2
+                    } else {
+                        1
+                    },
+                )];
+                while starts.len() < 40 {
+                    let day = *starts.last().expect("a date");
+                    starts.push(match period {
+                        ChartPeriod::Weeks(weeks) => {
+                            week_end(week_bucket_of_day(day, weeks), weeks)
+                        }
+                        ChartPeriod::Months(months) => month_start(day, months),
+                        ChartPeriod::Fixed => unreachable!(),
+                    });
+                }
+                let first = |day: i64| {
+                    shape
+                        .trading_day()
+                        .map_or(day, |hours| hours.after(day - 1, 1))
+                };
+                let stamps: [&dyn Fn(i64) -> i64; 3] = [
+                    // The session's open, or local midnight without one.
+                    &|day| match shape.trading_day() {
+                        Some(hours) => hours.opens_on(&zone, first(day)).expect("an open"),
+                        None => zone.utc_from_local(day * DAY) * 1000,
+                    },
+                    // The date as 00:00 UTC.
+                    &|day| first(day) * DAY * 1000,
+                    // 17:00 on the evening before, for hours that are not known.
+                    &|day| zone.utc_from_local((day - 1) * DAY + 17 * 3600) * 1000,
+                ];
+                let unknown = shape.trading_day().is_none();
+                for (kind, stamp) in stamps.iter().enumerate() {
+                    if kind == 2 && !unknown {
+                        continue;
+                    }
+                    for pair in starts.windows(2) {
+                        let (open, next) = (stamp(pair[0]), stamp(pair[1]));
+                        let close = shape
+                            .chart_close(&zone, open, WEEK_MS, period)
+                            .expect("a close");
+                        let label = format!("{hours:?} {name} stamp {kind}, day {}", pair[0]);
+                        assert!(close > open, "{label}: closes {close}, opens {open}");
+                        // A stamp of 00:00 UTC can lie before the real open.
+                        let real = if kind == 1 {
+                            stamps[0](pair[1]).max(next)
+                        } else {
+                            next
+                        };
+                        assert!(close <= real, "{label}: closes {close}, next {real}");
+                        assert!(
+                            next - close <= 4 * DAY * 1000,
+                            "{label}: closes {close}, next {next}"
+                        );
+                    }
+                }
             }
         }
     }

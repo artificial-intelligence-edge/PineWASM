@@ -28,6 +28,7 @@
 use pinewasm_tz::{week_bucket_of_day, DaySession, SessionBucket, SessionMiss, SessionShape};
 
 mod time_offsets;
+pub(crate) use time_offsets::{calendar_bucket_end, ChartGrid};
 
 use crate::{
     session::{civil_from_epoch_ms, timeframe_parts},
@@ -1057,10 +1058,7 @@ impl MarketData {
                 return bucket.close_ms;
             }
         }
-        let offset = self.exchange_offset_at(open).saturating_mul(1000);
-        let elapsed = open.saturating_add(offset).rem_euclid(DAY_MS);
-        let remaining = width - elapsed.rem_euclid(width);
-        open.saturating_add(remaining.min(DAY_MS - elapsed))
+        pinewasm_tz::midnight_grid_end(&self.exchange_zone(), open, width)
     }
 
     /// Why a day whose clock changes between the session's open and close has

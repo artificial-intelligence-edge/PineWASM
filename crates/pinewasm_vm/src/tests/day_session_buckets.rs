@@ -1767,3 +1767,58 @@ fn a_fixed_width_as_long_as_the_charts_calendar_period_keeps_that_width() {
         );
     }
 }
+
+/// Foreign exchange trades from Sunday 17:00 to Friday 17:00 in New York. A
+/// weekly bar opens on the evening before its first date, so it must not end
+/// at the midnight after its open.
+#[test]
+fn a_weekly_bar_of_an_overnight_session_lasts_until_friday() {
+    let sunday = MON_4_NOV - DAY + 450 * MINUTE; // November 3, 17:00 EST
+    let weeks: Vec<i64> = (0..6).map(|week| sunday + week * 7 * DAY).collect();
+    let data = feed("W", "1700-1700:23456", weeks.clone());
+    let values = plots("plot(time_close)\nplot(time_close(\"W\"))\n", &data);
+    let fridays: Vec<_> = weeks
+        .iter()
+        .map(|open| Some((open + 5 * DAY) as f64))
+        .collect();
+    assert_eq!(values[0], fridays);
+    assert_eq!(values[1], fridays);
+}
+
+/// A host can stamp monthly bars at 00:00 UTC, which is the evening before in
+/// New York. Every month still has its own date, also in a quarter.
+#[test]
+fn a_monthly_bar_stamped_at_utc_midnight_keeps_its_month_west_of_utc() {
+    // The first days of January to July 2024.
+    let first = [0, 31, 60, 91, 121, 152, 182].map(|day| (19_723 + day) * DAY);
+    let closes: Vec<_> = first[1..].iter().map(|time| Some(*time as f64)).collect();
+    // Without a session, a request is refused, but the chart has its closes.
+    for session in ["24x7", ""] {
+        let data = feed("M", session, first[..6].to_vec());
+        assert_eq!(plots("plot(time_close)\n", &data)[0], closes, "{session:?}");
+    }
+    let data = feed("M", "24x7", first[..6].to_vec());
+    let quarters = plots(
+        "plot(request.security(syminfo.tickerid, \"3M\", close))\n",
+        &data,
+    );
+    let expected = [None, None, Some(2.0), Some(2.0), Some(2.0), Some(5.0)];
+    assert_eq!(quarters[0], expected);
+}
+
+/// Tokyo trades twice a day, on weekdays. After the end of the feed the next
+/// week opens on Monday at 09:00 and ends on Friday at 15:00.
+#[test]
+fn a_projected_week_of_a_split_session_follows_its_hours_and_weekdays() {
+    let friday = 1_704_412_800_000; // January 5, 2024, 09:00 in Tokyo
+    let mut data = feed("D", "0900-1130,1230-1500:23456", vec![friday - DAY, friday]);
+    data.syminfo.timezone = "Asia/Tokyo".to_string();
+    assert_eq!(
+        offset("time", "\"W\"", 0, -1, &data)[1],
+        Some((friday + 3 * DAY) as f64)
+    );
+    assert_eq!(
+        offset("time_close", "\"W\"", 0, -1, &data)[1],
+        Some((friday + 7 * DAY + 360 * MINUTE) as f64)
+    );
+}
