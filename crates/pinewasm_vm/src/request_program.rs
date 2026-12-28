@@ -396,15 +396,8 @@ fn continuous_closes(
     };
     let chart_width = timeframe_in_seconds(&feed.timeframe).checked_mul(1000)?;
     let width = seconds.checked_mul(1000)?;
-    // SessionShape::Continuous includes midnight-to-midnight sessions
-    // restricted to certain weekdays. They can end a week before Monday.
-    let hours = feed.syminfo.session_hours.trim();
-    let all_days = hours
-        .split_once(':')
-        .is_none_or(|(_, days)| (b'1'..=b'7').all(|d| days.as_bytes().contains(&d)));
     if !utc
-        || !all_days
-        || crate::session::session_shape(hours) != Some(SessionShape::Continuous)
+        || feed.session_shape() != SessionShape::Continuous(None)
         || chart_width <= 0
         || chart_width > DAY
         || DAY % chart_width != 0
@@ -578,9 +571,9 @@ fn session_date(feed: &MarketData, session: DaySession, open: i64, seconds: i64)
     if seconds < DAY_SECONDS {
         return (session.holds(&zone, open)).then(|| feed.fallback_trading_day_for_time(open));
     }
-    let day_end = SessionShape::SinglePeriod(session).day_end()?;
-    let day = pinewasm_tz::covered_day(&zone, day_end, open);
-    (session.trades_on(day)).then(|| day.saturating_mul(DAY_SECONDS * 1000))
+    let hours = session.hours();
+    let day = hours.date_of(&zone, open);
+    (hours.trades_on(day)).then(|| day.saturating_mul(DAY_SECONDS * 1000))
 }
 
 /// What decides how the requested bars run on the chart's current bar.

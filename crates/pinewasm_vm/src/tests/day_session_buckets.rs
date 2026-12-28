@@ -1785,25 +1785,63 @@ fn a_weekly_bar_of_an_overnight_session_lasts_until_friday() {
     assert_eq!(values[1], fridays);
 }
 
-/// A host can stamp monthly bars at 00:00 UTC, which is the evening before in
-/// New York. Every month still has its own date, also in a quarter.
+/// A host can stamp weekly and monthly bars at 00:00 UTC, which is the evening
+/// before in New York and 09:00 in Tokyo, or at local midnight. Every bar belongs
+/// to the month and the quarter of its last trading day.
 #[test]
-fn a_monthly_bar_stamped_at_utc_midnight_keeps_its_month_west_of_utc() {
-    // The first days of January to July 2024.
-    let first = [0, 31, 60, 91, 121, 152, 182].map(|day| (19_723 + day) * DAY);
-    let closes: Vec<_> = first[1..].iter().map(|time| Some(*time as f64)).collect();
-    // Without a session, a request is refused, but the chart has its closes.
-    for session in ["24x7", ""] {
-        let data = feed("M", session, first[..6].to_vec());
-        assert_eq!(plots("plot(time_close)\n", &data)[0], closes, "{session:?}");
+fn weekly_and_monthly_bars_are_grouped_by_their_last_date_in_every_zone() {
+    let month_of = |day: i64| pinewasm_tz::civil_from_days(day).1;
+    let months: Vec<i64> = (1..=12)
+        .map(|month| pinewasm_tz::days_from_civil(2024, month, 1))
+        .collect();
+    let mondays: Vec<i64> = (0..52).map(|week| months[0] + week * 7).collect();
+    for name in [
+        "UTC",
+        "America/New_York",
+        "Europe/London",
+        "Asia/Tokyo",
+        "Australia/Sydney",
+    ] {
+        let zone = pinewasm_tz::resolve(name).expect("a time zone");
+        for (session, week_ends) in [("24x7", 6), ("0000-0000:23456", 4), (STOCK, 4)] {
+            for local in [false, true] {
+                let chart = |timeframe: &str, days: &[i64]| {
+                    let stamp = |&day: &i64| match local {
+                        true => zone.utc_from_local(day * DAY / 1000) * 1000,
+                        false => day * DAY,
+                    };
+                    let mut data = feed(timeframe, session, days.iter().map(stamp).collect());
+                    data.syminfo.timezone = name.into();
+                    plots(
+                        "plot(request.security(syminfo.tickerid, \"1M\", close))\nplot(request.security(syminfo.tickerid, \"3M\", close))\nplot(request.security(syminfo.tickerid, \"12M\", close))\n",
+                        &data,
+                    )
+                };
+                let label = format!("{name}, {session}, local midnight: {local}");
+                let values = chart("M", &months);
+                for bar in 0..12 {
+                    let quarter = ((bar + 1) / 3 * 3).checked_sub(1).map(|end| end as f64);
+                    assert_eq!(values[0][bar], Some(bar as f64), "{label}, month {bar}");
+                    assert_eq!(values[1][bar], quarter, "{label}, month {bar}");
+                    let year = (bar == 11).then_some(11.0);
+                    assert_eq!(values[2][bar], year, "{label}, month {bar}");
+                }
+                let values = chart("W", &mondays);
+                let mut month = None;
+                for (bar, week) in mondays.windows(2).enumerate() {
+                    if month_of(week[0] + week_ends) != month_of(week[1] + week_ends) {
+                        month = Some(bar as f64);
+                    }
+                    assert_eq!(values[0][bar], month, "{label}, week {bar}");
+                }
+            }
+        }
     }
-    let data = feed("M", "24x7", first[..6].to_vec());
-    let quarters = plots(
-        "plot(request.security(syminfo.tickerid, \"3M\", close))\n",
-        &data,
-    );
-    let expected = [None, None, Some(2.0), Some(2.0), Some(2.0), Some(5.0)];
-    assert_eq!(quarters[0], expected);
+    // Without a session, a request is refused, but the chart has its closes.
+    let first: Vec<i64> = months.iter().map(|day| day * DAY).collect();
+    let data = feed("M", "", first[..6].to_vec());
+    let closes: Vec<_> = first[1..7].iter().map(|time| Some(*time as f64)).collect();
+    assert_eq!(plots("plot(time_close)\n", &data)[0], closes);
 }
 
 /// Tokyo trades twice a day, on weekdays. After the end of the feed the next

@@ -1437,8 +1437,10 @@ mod session_shape_tests {
             );
             assert_eq!(shared == Some(S::Absent), blank, "{text:?}");
         }
-        assert_eq!(session_shape("24x7"), Some(S::Continuous));
-        assert_eq!(session_shape("0000-0000:23456"), Some(S::Continuous));
+        assert_eq!(session_shape("24x7"), Some(S::Continuous(None)));
+        assert_eq!(session_shape("0000-0000"), Some(S::Continuous(None)));
+        let shape = session_shape("0000-0000:23456");
+        assert!(matches!(shape, Some(S::Continuous(Some(_)))));
         assert!(matches!(
             session_shape("0930-1600"),
             Some(S::SinglePeriod(_))

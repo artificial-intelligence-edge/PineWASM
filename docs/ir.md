@@ -698,10 +698,11 @@ The baked-timeframe `READ_TIME_TF { close, tf_seconds }` opcode remains in
 the CSIL for compatibility with serialized programs that lack runtime arguments.
 It uses the same helper with empty session/timezone and zero offsets.
 **Metering** includes the base instruction, grouping each newly supplied
-chart bar for the memoized timeframe, and the projected chart bars or
-session days that the call walks, 32 units each on a chart without a day
-session or of a day or more. Offsets through calendar blocks of more than one
-week also charge 32 units per step across blocks.
+chart bar for the memoized timeframe, and 32 units for each chart bar past the
+end of the feed that the call steps through. For an intraday timeframe on a
+chart with a single day session it counts whole session days instead, at one unit
+each. Offsets through calendar blocks of more than one week also charge 32 units
+per step across blocks.
 
 ### Program structure
 

@@ -545,7 +545,7 @@ only where the session leaves no doubt:
 | --- | --- | --- |
 | A chart-relative `request.security` (`""`, `timeframe.period`, a timeframe input that selects `""`, or a [worked-out timeframe](#symbols-and-timeframes-that-are-worked-out-in-the-run) that is the chart's own) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
 | Any other fixed timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket | — |
-| The chart's own calendar (`W` on a `1W` chart, `3M` on a `3M` chart) | always: each bar is grouped by the trading day or the date of its last millisecond. Without supplied closes, weekly and monthly bars end with their last session or where the next one opens (**The day of a bar in weeks and months**, below). A calendar request on any other chart, a `7D` or `30D` one included, follows the rows below | — |
+| The chart's own calendar (`W` on a `1W` chart, `3M` on a `3M` chart) | always: each bar is grouped by the trading day, else by the date of its last session, or of its last millisecond when closes are supplied (**The day of a bar in weeks and months**, below). A calendar request on any other chart, a `7D` or `30D` one included, follows the rows below | — |
 | Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused, unless the next row applies |
 | Under a day, when the session is one period within one local day (`0930-1600:23456`) | every bar opens inside the session, on one of its weekdays, and the exchange's clock does not change between the open and the close of a day with bars | refused, naming the first bar outside the session, or the clock |
 | One day | the session is `24x7`, or none is declared and the exchange keeps UTC, or the session opens and closes within one local day, or the host supplies a `tradingDay` lane (which then groups the days) | refused |
@@ -597,9 +597,10 @@ chart bar beyond the last supplied bar. PineWASM projects from the last
 supplied open and then finds the bucket that contains the projected bar.
 
 - Daily charts advance on the session's weekdays. Weekly and monthly charts
-  advance on the exchange calendar. A chart dated at 00:00 UTC can keep that
-  convention across clock changes when the host declares a daytime session
-  or supplies `tradingDay`.
+  advance on the exchange calendar. The projected bars keep to the clock of the last
+  stamp: 00:00 UTC stays 00:00 UTC when the exchange's clock changes, and any other
+  stamp keeps its local time. Where 00:00 UTC is local midnight, as in London's
+  winter, or the time at which the session opens, it counts as a local time.
 - Intraday bars on a regular single daytime session continue from one
   trading session to the next. On a 30-minute chart with `0930-1600:23456`
   ending Friday at 15:30, `time("D", bars_back = -1)` gives Monday at 09:30.
@@ -629,8 +630,10 @@ Outside the data the calendar and the session's weekday mask supply
 estimates. Weeks follow the existing Monday anchor, and multiweek blocks
 restart at the first Monday of each year. A projected day on a continuous
 feed ends at the next local midnight. Fixed multi-day widths and the offsets
-of an overnight session keep nominal stepping. A split session such as
-`0900-1130,1230-1500:23456` follows its weekdays like a single one. Future holidays, early closes, arbitrary timestamps, missing trades
+of an overnight session keep nominal stepping. On a chart of a day or more, a split session such as
+`0900-1130,1230-1500:23456` follows its weekdays like a single one. On an intraday
+chart of one, bars past the end of the feed run on through its breaks and
+nights. Future holidays, early closes, arbitrary timestamps, missing trades
 and irregular grids cannot be inferred. A host should provide actual
 `timeClose` or `tradingDay` values when its chart bars have special dates.
 
@@ -642,25 +645,36 @@ See `day_week_and_month_offsets_follow_observed_trading_days`,
 
 **The day of a bar in weeks and months.** A host's `tradingDay` settles it. Without
 one, a bar has the date on which it closes, minus one millisecond, on the
-exchange's clock. Without a supplied `timeClose`, weekly and monthly bars
-end with the last session of their period. For example, the June 2024 New
-York bar opens on Monday June 3. On a weekday 09:30–16:00 session, it closes
-Friday June 28 at 16:00. An overnight session has the date on which it ends:
+exchange's clock. A weekly or monthly bar without a supplied `timeClose` ends with
+the last session of its period and has the date of that session. For example, the
+June 2024 New York bar opens on Monday June 3. On a weekday 09:30–16:00 session, it
+closes Friday June 28 at 16:00. An overnight session has the date on which it ends:
 a weekly bar of `1700-1600:23456` opens on Sunday at 17:00 and closes on Friday
-at 16:00. Around the clock, or when no session is declared, the bar ends where
-the next one opens: at the same time of day on the first date of the next
-period, on the clock of its own stamp. So a bar stamped 00:00 UTC ends at 00:00
-UTC, also where that is the evening before on the exchange. A bar of several
-weeks that starts one of the blocks of a week timeframe ends with that block,
-which is short at the end of a year. One that starts on another Monday lasts
-its full weeks (**verified**: `a_calendar_bar_ends_with_the_last_session_of_its_period`
-and `every_calendar_bar_closes_between_its_open_and_the_next_one` in
-`crates/pinewasm_tz/src/tests.rs`). Projected bars use
-the same calendar. A fixed `30D` bar always lasts thirty full days.
+at 16:00.
+
+Around the clock, or when no session is declared, the bar ends where the next one
+opens: at the same time of day on the first date of the next period, on the clock
+of its own stamp. It has the date before that one. So a monthly bar stamped
+00:00 UTC ends at 00:00 UTC and stays in its own month and quarter, in Tokyo as in
+New York. Without a session, a bar that opens at 17:00 or later on the exchange's
+clock counts as the next day's, as in foreign exchange and futures.
+
+A weekly bar starts on Monday, or on the first day of the session's own week:
+with `1000-1500:12345`, on Sunday. Where every day trades, a bar that opens on a
+Saturday or a Sunday starts its week there. A bar of several weeks that starts one
+of the blocks of a week timeframe ends with that block, which is short at the end of
+a year. One that starts with another week lasts its full weeks. Projected bars use
+the same calendar. A fixed `30D` bar always lasts thirty full days (**verified**:
+`a_calendar_bar_ends_with_the_last_session_of_its_period` and
+`every_calendar_bar_closes_between_its_open_and_the_next_one` in
+`crates/pinewasm_tz/src/tests.rs`, and
+`weekly_and_monthly_bars_are_grouped_by_their_last_date_in_every_zone` in
+`crates/pinewasm_vm/src/tests/day_session_buckets.rs`).
 
 In months, a daily bar has the day that it covers instead, when the session opens
 and closes within one local day. So the last day of a month stays in it. A stamp of
-00:00 UTC is that day's date. Any other stamp is an instant, and the bar covers the
+00:00 UTC is that day's date, unless the session opens at that moment. Any other
+stamp is an instant, and the bar covers the
 first day that has not ended by then, whether it is stamped at local midnight or at
 the session's open. A day ends with the last period that the session lists, so a
 bar stamped in the evening of `2100-2300,0900-1500` covers the next day. A Friday
@@ -671,7 +685,7 @@ Weeks start on Monday and hold the bars that close in them. So a daily Sunday ba
 stamped at the session's open, which closes on Monday, starts the week of that
 Monday (**verified**: `a_week_holds_the_bars_that_close_in_it`).
 
-Around the clock (`24x7`) a daily bar is dated by its close in months too. Stamped at
+Around the clock on all days (`24x7`) a daily bar is dated by its close in months too. Stamped at
 00:00 UTC on an exchange east of Greenwich, or at local midnight on the day that the
 clock goes forward, a month's last day belongs to the next month. A `tradingDay`
 avoids that.

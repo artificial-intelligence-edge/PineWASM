@@ -27,6 +27,8 @@ pub const TZDATA_VERSION: &str = "2026e";
 
 /// Seconds in a day.
 const DAY: i64 = 86_400;
+/// Milliseconds in a day.
+const DAY_MS: i64 = DAY * 1000;
 
 /// A time zone: a fixed offset, or the rules of an IANA zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -635,8 +637,9 @@ pub enum SessionShape {
     /// No session declared (an empty or blank specification).
     Absent,
     /// Trading around the clock, each day from local midnight to midnight
-    /// (`24x7`, `0000-0000`).
-    Continuous,
+    /// (`24x7`, `0000-0000`). It has hours only when it does not trade every
+    /// day (`0000-0000:23456`).
+    Continuous(Option<TradingDay>),
     /// One period that opens and closes within one local day (`0930-1600`).
     SinglePeriod(DaySession),
     /// Several periods, each within one local day (`0900-1130,1230-1500`).
@@ -663,16 +666,45 @@ pub struct TradingDay {
 }
 
 impl TradingDay {
-    /// The date of a bar of a day or more that opens at `time_ms`
-    /// ([`covered_day`]).
-    fn date_of(self, zone: &TimeZone<'_>, time_ms: i64) -> i64 {
-        covered_day(zone, self.close_minute, time_ms)
+    /// The date of a bar of a day or more that opens at `time_ms`, in days since
+    /// 1970-01-01. A stamp of 00:00 UTC is that date, unless the trading day opens
+    /// just then. Any other stamp is an instant, and the bar covers the first day
+    /// that has not ended by then. So the date is the same for a bar stamped at
+    /// 00:00 UTC, at local midnight or at the session's open. The weekday is not
+    /// checked, because an exchange can trade on a day that its session leaves out.
+    pub fn date_of(self, zone: &TimeZone<'_>, time_ms: i64) -> i64 {
+        let local = local_ms(zone, time_ms);
+        if time_ms.rem_euclid(DAY_MS) == 0 && !self.opens_at(local) {
+            return time_ms.div_euclid(DAY_MS);
+        }
+        let ended = local.rem_euclid(DAY_MS) >= i64::from(self.close_minute) * 60_000;
+        local.div_euclid(DAY_MS) + i64::from(ended)
+    }
+
+    /// Whether the clock reads the open at `local`, in local milliseconds.
+    fn opens_at(self, local: i64) -> bool {
+        local.rem_euclid(DAY_MS) == i64::from(self.open_minute) * 60_000
+    }
+
+    /// The weekday on which its week starts, 0 for Sunday: the first one after
+    /// the longest run of closed days. `None` when it trades every day.
+    fn first_weekday(self) -> Option<i64> {
+        let closed_before =
+            |day: i64| (1..7).take_while(move |back| !self.trades_on_weekday(day - back));
+        (0..7)
+            .rev()
+            .filter(|&day| self.trades_on_weekday(day) && !self.trades_on_weekday(day - 1))
+            .max_by_key(|&day| closed_before(day).count())
+    }
+
+    fn trades_on_weekday(self, weekday: i64) -> bool {
+        self.days >> weekday.rem_euclid(7) & 1 == 1
     }
 
     /// Whether it trades on the weekday of `day`, in days since 1970-01-01. The
     /// specification does not name holidays.
     pub fn trades_on(self, day: i64) -> bool {
-        self.days >> weekday_of(day) & 1 == 1
+        self.trades_on_weekday(weekday_of(day))
     }
 
     /// The day `steps` trading days after `day` (before it, when negative),
@@ -700,9 +732,10 @@ impl TradingDay {
         local_minute_ms(zone, day.checked_sub(evening_before)?, self.open_minute)
     }
 
-    /// When the trading day `day` closes, as [`Self::opens_on`].
-    pub fn closes_on(self, zone: &TimeZone<'_>, day: i64) -> Option<i64> {
-        local_minute_ms(zone, day, self.close_minute)
+    /// When the last trading day before the date `end` closes, as
+    /// [`Self::opens_on`].
+    pub fn close_before(self, zone: &TimeZone<'_>, end: i64) -> Option<i64> {
+        local_minute_ms(zone, self.after(end, -1), self.close_minute)
     }
 }
 
@@ -712,37 +745,43 @@ fn local_minute_ms(zone: &TimeZone<'_>, day: i64, minute: u16) -> Option<i64> {
     zone.utc_from_local(local).checked_mul(1000)
 }
 
-/// The date of a chart bar of a day or more, and the clock that its stamp is on.
+/// `time_ms` on the wall clock of `zone`.
+fn local_ms(zone: &TimeZone<'_>, time_ms: i64) -> i64 {
+    let offset = i64::from(zone.offset_at(time_ms.div_euclid(1000)));
+    time_ms.saturating_add(offset * 1000)
+}
+
+/// The dates of a chart bar of a day or more, in days since 1970-01-01.
 #[derive(Clone, Copy, Debug)]
-pub struct DatedOpen {
-    /// Days since 1970-01-01.
-    pub day: i64,
+struct DatedOpen {
+    /// The first trading day that the bar can cover. It differs from `stamped`
+    /// when that date is closed: a Friday evening opens Monday's trading day in
+    /// some markets, and a host can count its weeks from Sunday.
+    day: i64,
+    /// The date of the stamp. An evening counts as the next date.
+    stamped: i64,
     open: i64,
     /// The stamp is 00:00 UTC, which names the date and not an instant.
     utc: bool,
 }
 
 impl DatedOpen {
-    /// Where a bar of the same feed opens on the date `day`: at the same time
-    /// on the same clock.
-    pub fn on(self, zone: &TimeZone<'_>, day: i64) -> Option<i64> {
-        let days = day.checked_sub(self.day)?.checked_mul(DAY * 1000)?;
+    /// The stamp `days` later, at the same time on the same clock.
+    fn later(self, zone: &TimeZone<'_>, days: i64) -> Option<i64> {
+        let days = days.checked_mul(DAY_MS)?;
         if self.utc {
             return self.open.checked_add(days);
         }
-        let offset = i64::from(zone.offset_at(self.open.div_euclid(1000))) * 1000;
-        let local = self.open.checked_add(offset)?.checked_add(days)?;
+        let local = local_ms(zone, self.open).checked_add(days)?;
         let whole = zone.utc_from_local(local.div_euclid(1000));
         whole.checked_mul(1000)?.checked_add(local.rem_euclid(1000))
     }
 }
 
-/// How the chart's bars are dated in the absence of closing times. Weeks
-/// and months follow the exchange calendar, even when a fixed number of
-/// days would have the same nominal duration.
-#[derive(Clone, Copy)]
-pub enum ChartPeriod {
-    Fixed,
+/// The calendar that a chart of weeks or months follows, even when a fixed
+/// number of days has the same nominal duration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarPeriod {
     Weeks(i64),
     Months(i64),
 }
@@ -751,71 +790,152 @@ impl SessionShape {
     /// The trading day of a session that names its hours and their dates.
     pub fn trading_day(self) -> Option<TradingDay> {
         match self {
-            Self::SinglePeriod(session) => Some(session.trading_day()),
+            Self::SinglePeriod(session) => Some(session.hours),
             Self::SeveralPeriods(hours) => Some(hours),
-            Self::Overnight(hours) => hours,
-            Self::Absent | Self::Continuous => None,
+            Self::Continuous(hours) | Self::Overnight(hours) => hours,
+            Self::Absent => None,
         }
     }
 
-    /// The date of a chart bar of a day or more that opens at `open`. Without
-    /// trading hours, one that opens after noon starts in the evening before.
-    pub fn dated(self, zone: &TimeZone<'_>, open: i64) -> DatedOpen {
-        const DAY_MS: i64 = DAY * 1000;
-        let offset = i64::from(zone.offset_at(open.div_euclid(1000))) * 1000;
+    /// The date of a chart bar of a day or more that opens at `open`.
+    fn dated(self, zone: &TimeZone<'_>, open: i64) -> DatedOpen {
+        // Without trading hours, a bar that opens at 17:00 or later is taken to
+        // start the next day, as in foreign exchange and futures. New York's
+        // stock market opens at 14:30 on the clock of UTC.
+        const EVENING_MS: i64 = 17 * 3_600_000;
+        let hours = self.trading_day();
+        let local = local_ms(zone, open);
         // At UTC midnight with no offset, the stamp is local midnight too.
-        let utc = open.rem_euclid(DAY_MS) == 0 && offset != 0;
-        let local = open.saturating_add(offset);
-        let day = match self.trading_day() {
+        let utc = open.rem_euclid(DAY_MS) == 0
+            && local != open
+            && !hours.is_some_and(|hours| hours.opens_at(local));
+        let stamped = match hours {
             Some(hours) => hours.date_of(zone, open),
             None if utc => open.div_euclid(DAY_MS),
-            None => local.div_euclid(DAY_MS) + i64::from(local.rem_euclid(DAY_MS) >= DAY_MS / 2),
+            None => local.div_euclid(DAY_MS) + i64::from(local.rem_euclid(DAY_MS) >= EVENING_MS),
         };
-        DatedOpen { day, open, utc }
+        DatedOpen {
+            day: hours.map_or(stamped, |hours| hours.after(stamped - 1, 1)),
+            stamped,
+            open,
+            utc,
+        }
     }
 
-    /// A chart bar's close in the absence of a supplied close. A weekly or
-    /// monthly bar ends with the last session of its period or, without
-    /// trading hours, where the next one opens. A shorter-than-daily bar in a
-    /// day session cannot extend past the end of that session. `None` means
-    /// that the timestamp would be outside the range of i64.
+    /// The first date after the weekly or monthly chart bar that covers the
+    /// trading day `day`.
+    ///
+    /// Weeks start on Monday, or on the first day of the session's own week, as
+    /// `1000-1500:12345` starts on Sunday. In a market that trades every day, a bar
+    /// dated on a weekend shows that the host counts its weeks from that day. A
+    /// bar that starts one of the blocks of [`week_bucket_of_day`] ends with it,
+    /// also in the short last block of a year. A host can count its blocks
+    /// otherwise, and such a bar lasts all its weeks.
+    fn period_end(self, day: i64, period: CalendarPeriod) -> i64 {
+        const SUNDAY: i64 = 0;
+        const MONDAY: i64 = 1;
+        const SATURDAY: i64 = 6;
+        let weeks = match period {
+            CalendarPeriod::Months(months) => return month_start(day, months),
+            CalendarPeriod::Weeks(weeks) => weeks.max(1),
+        };
+        let own = self.trading_day().and_then(TradingDay::first_weekday);
+        let first = own.unwrap_or_else(|| match weekday_of(day) {
+            weekend @ (SUNDAY | SATURDAY) => weekend,
+            _ => MONDAY,
+        });
+        let start = day.saturating_sub((weekday_of(day) - first).rem_euclid(7));
+        // The Monday nearest to that start tells which block of weeks it is.
+        let to_monday = (MONDAY + 3 - first).rem_euclid(7) - 3;
+        let monday = start.saturating_add(to_monday);
+        let block = week_bucket_of_day(monday, weeks);
+        if block == week_bucket_of_day(monday, 1) {
+            week_end(block, weeks).saturating_sub(to_monday)
+        } else {
+            start.saturating_add(weeks.saturating_mul(7))
+        }
+    }
+
+    /// The last date of a weekly or monthly chart bar that opens at `open`: its
+    /// last trading day or, without trading hours, the day before the next bar's.
+    /// This date groups the bar into longer weeks and months.
+    pub fn last_date(self, zone: &TimeZone<'_>, open: i64, period: CalendarPeriod) -> i64 {
+        let end = self.period_end(self.dated(zone, open).day, period);
+        self.trading_day()
+            .map_or(end.saturating_sub(1), |hours| hours.after(end, -1))
+    }
+
+    /// A chart bar's close in the absence of a supplied close. `calendar` is the
+    /// period of a chart of weeks or months, `None` for a chart of fixed bars.
+    /// `None` means that the timestamp would be outside the range of i64.
     pub fn chart_close(
         self,
         zone: &TimeZone<'_>,
         open: i64,
         width_ms: i64,
-        period: ChartPeriod,
+        calendar: Option<CalendarPeriod>,
     ) -> Option<i64> {
         let nominal = open.checked_add(width_ms)?;
-        if !matches!(period, ChartPeriod::Fixed) {
-            let dated = self.dated(zone, open);
-            let end = match period {
-                ChartPeriod::Months(months) => month_start(dated.day, months),
-                ChartPeriod::Weeks(weeks) => chart_week_end(dated.day, weeks),
-                ChartPeriod::Fixed => return Some(nominal),
-            };
-            let close = match self.trading_day() {
-                Some(hours) => hours.closes_on(zone, hours.after(end, -1))?,
-                None => dated.on(zone, end)?,
-            };
-            // A bar stamped after the period's last session is off its grid.
-            return Some(if close > open { close } else { nominal });
+        let Some(period) = calendar else {
+            return Some(self.within_session(zone, open, nominal));
+        };
+        // A bar ends with the last session of its period or, without trading
+        // hours, where the next one opens.
+        let dated = self.dated(zone, open);
+        let end = self.period_end(dated.day, period);
+        let close = match self.trading_day() {
+            Some(hours) => hours.close_before(zone, end)?,
+            None => dated.later(zone, end.checked_sub(dated.day)?)?,
+        };
+        // A stamp of 00:00 UTC can come after the only session of its date.
+        Some(if close > open { close } else { nominal })
+    }
+
+    /// The end of an intraday bar from `open` to `nominal`, which cannot extend
+    /// past the end of a day session.
+    fn within_session(self, zone: &TimeZone<'_>, open: i64, nominal: i64) -> i64 {
+        match self {
+            Self::SinglePeriod(session) if nominal.saturating_sub(open) < DAY_MS => session
+                .bucket(zone, open, DAY_MS)
+                .map_or(nominal, |day| nominal.min(day.close_ms)),
+            _ => nominal,
         }
-        if let Self::SinglePeriod(session) = self {
-            if width_ms < DAY * 1000 {
-                if let Ok(day) = session.bucket(zone, open, DAY * 1000) {
-                    return Some(nominal.min(day.close_ms));
-                }
-            }
-        }
-        Some(nominal)
+    }
+
+    /// Where the chart bar after the one that opens at `open` opens, on a chart
+    /// of `calendar` periods, or of days when it is `None`. The specification
+    /// does not name holidays.
+    pub fn next_open(
+        self,
+        zone: &TimeZone<'_>,
+        open: i64,
+        calendar: Option<CalendarPeriod>,
+    ) -> Option<i64> {
+        let dated = self.dated(zone, open);
+        let end = match (calendar, self) {
+            (Some(period), _) => self.period_end(dated.day, period),
+            // The evening of a closed day opens the next trading day.
+            (None, Self::Overnight(_)) => dated.day.checked_add(1)?,
+            // An exchange can trade on a day that its session leaves out.
+            (None, _) => dated.stamped.checked_add(1)?,
+        };
+        let next = self
+            .trading_day()
+            .map_or(end, |hours| hours.after(end.saturating_sub(1), 1));
+        // Weeks open at the same time of the week, also over closed days. Days
+        // and months open at the same time of the day.
+        let from = match calendar {
+            Some(CalendarPeriod::Weeks(_)) => dated.day,
+            _ => dated.stamped,
+        };
+        dated.later(zone, next.checked_sub(from)?)
     }
 
     /// The close of the last trading day before the local date `end`.
     /// Without trading hours, count to the start of that date.
     pub fn close_before(self, zone: &TimeZone<'_>, end: i64) -> Option<i64> {
         match self.trading_day() {
-            Some(hours) => hours.closes_on(zone, hours.after(end, -1)),
+            Some(hours) => hours.close_before(zone, end),
             None => local_minute_ms(zone, end, 0),
         }
     }
@@ -829,29 +949,23 @@ impl SessionShape {
         )
     }
 
-    /// When the trading day ends, in minutes after local midnight, if every period
-    /// opens and closes within one local day: with the last period of the list. A
-    /// list that starts with the evening before, `2100-2300,0900-1500`, ends at
-    /// 15:00.
-    pub fn day_end(self) -> Option<u16> {
+    /// The hours that date a daily bar however it is stamped, when the trading
+    /// day ends on the date on which its last period opens. A list that starts
+    /// with the evening before, `2100-2300,0900-1500`, ends at 15:00.
+    pub fn daily_hours(self) -> Option<TradingDay> {
         match self {
-            SessionShape::SinglePeriod(session) => Some(session.close_minute),
-            SessionShape::SeveralPeriods(hours) => Some(hours.close_minute),
-            _ => None,
+            Self::Overnight(_) => None,
+            _ => self.trading_day(),
         }
     }
 }
 
-/// The one trading period of a day session, on the exchange's clock, and the
-/// weekdays it trades.
+/// The one trading period of a day session, on the exchange's clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DaySession {
-    /// Minutes after local midnight. The period holds `open_minute` and ends
-    /// before `close_minute`, which is later.
-    open_minute: u16,
-    close_minute: u16,
-    /// Bit 0 is Sunday, bit 6 Saturday.
-    days: u8,
+    /// The period holds the open minute and ends before the close minute, which
+    /// is later.
+    hours: TradingDay,
 }
 
 /// An intraday bucket, in epoch milliseconds.
@@ -915,16 +1029,15 @@ impl DaySession {
     /// How long after the session's open a bar at `time_ms` opens, on a clock
     /// `offset` seconds east of UTC, or `None` for a bar outside the session.
     fn since_open(self, offset: i32, time_ms: i64) -> Option<i64> {
-        const DAY_MS: i64 = DAY * 1000;
         let local = time_ms.saturating_add(i64::from(offset) * 1000);
-        let since_open = local.rem_euclid(DAY_MS) - i64::from(self.open_minute) * 60_000;
+        let since_open = local.rem_euclid(DAY_MS) - i64::from(self.hours.open_minute) * 60_000;
         let inside = (0..self.length_ms()).contains(&since_open);
-        (inside && self.trades_on(local.div_euclid(DAY_MS))).then_some(since_open)
+        (inside && self.hours.trades_on(local.div_euclid(DAY_MS))).then_some(since_open)
     }
 
     /// From the session's open to its close, in milliseconds.
     fn length_ms(self) -> i64 {
-        i64::from(self.close_minute - self.open_minute) * 60_000
+        i64::from(self.hours.close_minute - self.hours.open_minute) * 60_000
     }
 
     /// How many buckets of `width_ms` one trading day has, the short last one
@@ -937,28 +1050,14 @@ impl DaySession {
     /// of the day's buckets of `width_ms` holds it. Only for a bar that
     /// [`Self::bucket`] accepts.
     pub fn position(&self, zone: &TimeZone<'_>, time_ms: i64, width_ms: i64) -> (i64, i64) {
-        let offset = i64::from(zone.offset_at(time_ms.div_euclid(1000)));
-        let local = time_ms.saturating_add(offset * 1000);
-        let since_open = local.rem_euclid(DAY * 1000) - i64::from(self.open_minute) * 60_000;
-        (local.div_euclid(DAY * 1000), since_open / width_ms.max(1))
+        let local = local_ms(zone, time_ms);
+        let since_open = local.rem_euclid(DAY_MS) - i64::from(self.hours.open_minute) * 60_000;
+        (local.div_euclid(DAY_MS), since_open / width_ms.max(1))
     }
 
-    fn trading_day(self) -> TradingDay {
-        TradingDay {
-            open_minute: self.open_minute,
-            close_minute: self.close_minute,
-            days: self.days,
-        }
-    }
-
-    /// [`TradingDay::trades_on`].
-    pub fn trades_on(&self, day: i64) -> bool {
-        self.trading_day().trades_on(day)
-    }
-
-    /// [`TradingDay::after`].
-    pub fn trading_day_after(&self, day: i64, steps: i64) -> i64 {
-        self.trading_day().after(day, steps)
+    /// Its open, its close and the weekdays that it trades.
+    pub fn hours(&self) -> TradingDay {
+        self.hours
     }
 
     /// How many trading days follow `from`, up to and including the later day
@@ -966,9 +1065,9 @@ impl DaySession {
     pub fn trading_days_between(&self, from: i64, to: i64) -> i64 {
         let days = to.saturating_sub(from);
         let rest = (0..days % 7)
-            .filter(|back| self.trades_on(to - back))
+            .filter(|back| self.hours.trades_on(to - back))
             .count() as i64;
-        (days / 7).saturating_mul(i64::from(self.days.count_ones())) + rest
+        (days / 7).saturating_mul(i64::from(self.hours.days.count_ones())) + rest
     }
 
     /// Whether the clock reads the session's open twice on the local day
@@ -992,7 +1091,7 @@ impl DaySession {
     fn open_on(self, zone: &TimeZone<'_>, day: i64) -> i64 {
         let local = day
             .saturating_mul(DAY)
-            .saturating_add(i64::from(self.open_minute) * 60);
+            .saturating_add(i64::from(self.hours.open_minute) * 60);
         zone.utc_from_local(local).saturating_mul(1000)
     }
 
@@ -1038,7 +1137,7 @@ pub fn session_shape(hours: &str) -> Option<SessionShape> {
         return Some(SessionShape::Absent);
     }
     if hours.eq_ignore_ascii_case("24x7") {
-        return Some(SessionShape::Continuous);
+        return Some(SessionShape::Continuous(None));
     }
     let (periods, days) = hours.split_once(':').unwrap_or((hours, "1234567"));
     if periods.is_empty() || days.is_empty() {
@@ -1069,43 +1168,20 @@ pub fn session_shape(hours: &str) -> Option<SessionShape> {
         days,
     };
     Some(if continuous {
-        SessionShape::Continuous
+        SessionShape::Continuous((days != 0b111_1111).then_some(hours))
     } else if !within_day {
         SessionShape::Overnight((count == 1 || !crosses).then_some(hours))
     } else if count == 1 {
-        SessionShape::SinglePeriod(DaySession {
-            open_minute: opens,
-            close_minute: closes,
-            days,
-        })
+        SessionShape::SinglePeriod(DaySession { hours })
     } else {
         SessionShape::SeveralPeriods(hours)
     })
-}
-
-/// The local day that a daily bar stamped `time_ms` covers, in days since
-/// 1970-01-01, where the trading day ends at `day_end` ([`SessionShape::day_end`]).
-/// A stamp of 00:00 UTC is that day's date. Any other stamp is an instant, and the
-/// bar covers the first day that has not ended by then. So the day is the same for
-/// a bar stamped at 00:00 UTC, at local midnight or at the session's open. The
-/// weekday is not checked, because an exchange can trade on a day that its session
-/// leaves out.
-pub fn covered_day(zone: &TimeZone<'_>, day_end: u16, time_ms: i64) -> i64 {
-    const DAY_MS: i64 = DAY * 1000;
-    if time_ms.rem_euclid(DAY_MS) == 0 {
-        return time_ms.div_euclid(DAY_MS);
-    }
-    let offset = i64::from(zone.offset_at(time_ms.div_euclid(1000)));
-    let local = time_ms.saturating_add(offset * 1000);
-    let ended = local.rem_euclid(DAY_MS) >= i64::from(day_end) * 60_000;
-    local.div_euclid(DAY_MS) + i64::from(ended)
 }
 
 /// The bucket of epoch day `day` in blocks of `weeks` Monday-based weeks
 /// (`calendar_week_bucket_id` after its date is read).
 pub fn week_bucket_of_day(day: i64, weeks: i64) -> i64 {
     const FIRST_MONDAY: i64 = 4;
-    const DAY_MS: i64 = DAY * 1000;
     let weeks = weeks.max(1);
     // Euclidean division also handles pre-epoch days.
     let week = day.saturating_sub(FIRST_MONDAY).div_euclid(7);
@@ -1139,27 +1215,11 @@ pub fn week_end(id: i64, weeks: i64) -> i64 {
     end.min(jan.saturating_add((4 - jan.rem_euclid(7)).rem_euclid(7)))
 }
 
-/// The first day after the chart bar of `weeks` weeks that covers `day`. A bar
-/// that starts one of the blocks of [`week_bucket_of_day`] ends with it, also
-/// in the short last block of a year. A host can count its weeks otherwise,
-/// and such a bar lasts its full `weeks`.
-pub fn chart_week_end(day: i64, weeks: i64) -> i64 {
-    let week = week_bucket_of_day(day, 1);
-    let block = week_bucket_of_day(day, weeks);
-    if block == week {
-        week_end(block, weeks)
-    } else {
-        week_end(week, 1).saturating_add(weeks.saturating_sub(1).saturating_mul(7))
-    }
-}
-
 /// Where the bucket of `width_ms`, less than a day, that holds `open_ms` ends,
 /// on a grid that starts at every local midnight. The last bucket of a day can
 /// be short.
 pub fn midnight_grid_end(zone: &TimeZone<'_>, open_ms: i64, width_ms: i64) -> i64 {
-    const DAY_MS: i64 = DAY * 1000;
-    let offset = i64::from(zone.offset_at(open_ms.div_euclid(1000))) * 1000;
-    let elapsed = open_ms.saturating_add(offset).rem_euclid(DAY_MS);
+    let elapsed = local_ms(zone, open_ms).rem_euclid(DAY_MS);
     let width = width_ms.max(1);
     let remaining = width - elapsed.rem_euclid(width);
     open_ms.saturating_add(remaining.min(DAY_MS - elapsed))

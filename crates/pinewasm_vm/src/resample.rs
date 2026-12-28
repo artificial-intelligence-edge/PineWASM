@@ -22,10 +22,13 @@
 //! midnight (`fixed_bucket_id`). Week and month units are calendar-aligned using the chart bar's trading
 //! date, either the supplied 00:00 UTC identity or the last covered
 //! instant read in the exchange timezone. In months, a daily bar has the day of
-//! the session that it covers instead (`month_day_end`). This preserves the semantic
+//! the session that it covers instead (`BarDates`). This preserves the semantic
 //! distinction between `1W`/`1M` and fixed-width `7D`/`30D`.
 
-use pinewasm_tz::{week_bucket_of_day, DaySession, SessionBucket, SessionMiss, SessionShape};
+use pinewasm_tz::{
+    week_bucket_of_day, CalendarPeriod, DaySession, SessionBucket, SessionMiss, SessionShape,
+    TradingDay,
+};
 
 mod time_offsets;
 pub(crate) use time_offsets::{calendar_bucket_end, ChartGrid};
@@ -732,9 +735,9 @@ pub(crate) fn session_bar_after(
             return None;
         }
         index -= rest;
-        day = session.trading_day_after(day, 1);
-    } else if since_open >= 0 || !session.trades_on(day) {
-        day = session.trading_day_after(day, 1);
+        day = session.hours().after(day, 1);
+    } else if since_open >= 0 || !session.hours().trades_on(day) {
+        day = session.hours().after(day, 1);
     }
     let per_day = session.buckets_per_day(step_ms);
     for _ in 0..index / per_day {
@@ -742,7 +745,7 @@ pub(crate) fn session_bar_after(
         if session.closes_twice(zone, day) {
             return None;
         }
-        day = session.trading_day_after(day, 1);
+        day = session.hours().after(day, 1);
     }
     let bar = session.bucket_on(zone, day, index % per_day, step_ms);
     bar.ok().map(|bar| bar.open_ms)
@@ -786,48 +789,69 @@ fn resample_day_session(data: &MarketData, session: DaySession, width_ms: i64) -
 /// localizing it a second time would shift a negative-offset symbol's
 /// first-of-month bar back a day and merge it into the previous bucket.
 ///
-/// Without a trading date the chart-bar close is used. That value is an
-/// instant on the exchange clock. Subtracting one
-/// millisecond keeps a bar that closes exactly at midnight in the calendar day
-/// it completed. A daily bar closes 24 hours after its stamp, which can be the
-/// next day, so it has the day of the session that it covers instead
-/// (`month_day_end`), and the last day of a month stays in it.
+/// Without a trading date the bar has the one that [`BarDates`] gives it.
 pub fn resample_calendar_months(data: &MarketData, months: u32) -> Resampled {
-    let (months, day_end) = (i64::from(months.max(1)), month_day_end(data));
-    resample_by_bucket(data, |i| calendar_month_bucket_id(day_end, data, i, months))
+    let (months, dates) = (i64::from(months.max(1)), BarDates::in_months(data));
+    resample_by_bucket(data, |i| calendar_month_bucket_id(dates, data, i, months))
 }
 
-/// The minute at which the trading day of a daily chart ends, for a session
-/// within one local day ([`SessionShape::day_end`]). `None` for every other chart
-/// and session, whose bars are dated by their closing instant.
-fn month_day_end(data: &MarketData) -> Option<u16> {
-    if timeframe_in_seconds(&data.timeframe) != 86_400 {
-        return None;
+/// What tells the date of a chart bar that has no trading date, when bars are
+/// grouped into weeks and months.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarDates {
+    /// The trading day that a daily bar covers ([`TradingDay::date_of`]).
+    Covered(TradingDay),
+    /// The last date of a weekly or monthly chart bar
+    /// ([`SessionShape::last_date`]).
+    Last(SessionShape, CalendarPeriod),
+    /// The close, an instant on the exchange clock. Subtracting one millisecond
+    /// keeps a bar that closes exactly at midnight in the calendar day it
+    /// completed.
+    Close,
+}
+
+impl BarDates {
+    fn in_weeks(data: &MarketData) -> Self {
+        match data.calendar_period() {
+            Some(period) if data.time_close.is_empty() => Self::Last(data.session_shape(), period),
+            _ => Self::Close,
+        }
     }
-    crate::session::session_shape(&data.syminfo.session_hours)?.day_end()
+
+    /// As in weeks, except that a daily bar has the day that it covers. It
+    /// closes 24 hours after its stamp, which can be the next day, and the last
+    /// day of a month has to stay in it.
+    fn in_months(data: &MarketData) -> Self {
+        let daily = timeframe_in_seconds(&data.timeframe) == 86_400;
+        match data.session_shape().daily_hours() {
+            Some(hours) if daily => Self::Covered(hours),
+            _ => Self::in_weeks(data),
+        }
+    }
+
+    /// The date of chart bar `i`, in days since 1970-01-01. It reads only that bar,
+    /// so [`BucketOpens`] can group one appended bar at a time.
+    fn of(self, data: &MarketData, i: usize) -> i64 {
+        if let Some(&day) = data.trading_day.get(i) {
+            return day.div_euclid(DAY_MS);
+        }
+        let zone = data.exchange_zone();
+        match self {
+            Self::Covered(hours) => hours.date_of(&zone, data.time_at(i)),
+            Self::Last(shape, period) => shape.last_date(&zone, data.time_at(i), period),
+            Self::Close => {
+                let last = data.time_close_at(i).saturating_sub(1);
+                last.saturating_add(data.exchange_offset_at(last).saturating_mul(1000))
+                    .div_euclid(DAY_MS)
+            }
+        }
+    }
 }
 
 /// The bucket id [`resample_calendar_months`] gives chart bar `i`, for
-/// `months >= 1` and `day_end` from [`month_day_end`]. Beside that it reads only
-/// bar `i`, so [`BucketOpens`] can group one appended bar at a time.
-pub(crate) fn calendar_month_bucket_id(
-    day_end: Option<u16>,
-    data: &MarketData,
-    i: usize,
-    months: i64,
-) -> i64 {
-    let (calendar_time, offset) = match (data.trading_day.get(i).copied(), day_end) {
-        (Some(trading_day), _) => (trading_day, 0),
-        (None, Some(day_end)) => {
-            let day = pinewasm_tz::covered_day(&data.exchange_zone(), day_end, data.time_at(i));
-            (day.saturating_mul(DAY_MS), 0)
-        }
-        (None, None) => {
-            let close = data.time_close_at(i).saturating_sub(1);
-            (close, data.exchange_offset_at(close))
-        }
-    };
-    month_bucket_of_instant(calendar_time, offset, months)
+/// `months >= 1` and `dates` from [`BarDates::in_months`].
+fn calendar_month_bucket_id(dates: BarDates, data: &MarketData, i: usize, months: i64) -> i64 {
+    month_bucket_of_instant(dates.of(data, i).saturating_mul(DAY_MS), 0, months)
 }
 
 /// Calendar identity of a resolved request, distinct from nominal seconds.
@@ -883,24 +907,8 @@ pub(crate) fn host_timeframe_key(tf: &str) -> Option<(i64, CalendarAlignment)> {
 /// is grouped by the year that contains its Monday. Host trading days are UTC date
 /// identities. The fallback uses the last covered instant in exchange time.
 pub fn resample_calendar_weeks(data: &MarketData, weeks: u32) -> Resampled {
-    let weeks = i64::from(weeks.max(1));
-    resample_by_bucket(data, |i| calendar_week_bucket_id(data, i, weeks))
-}
-
-/// The bucket id [`resample_calendar_weeks`] gives chart bar `i`, for
-/// `weeks >= 1`, on the exchange's clock at the bar's close. It reads only
-/// bar `i`, so [`BucketOpens`] can group one appended bar at a time.
-pub(crate) fn calendar_week_bucket_id(data: &MarketData, i: usize, weeks: i64) -> i64 {
-    let day = match data.trading_day.get(i).copied() {
-        Some(day) => day.div_euclid(DAY_MS),
-        None => {
-            let close = data.time_close_at(i).saturating_sub(1);
-            close
-                .saturating_add(data.exchange_offset_at(close).saturating_mul(1000))
-                .div_euclid(DAY_MS)
-        }
-    };
-    week_bucket_of_day(day, weeks)
+    let (weeks, dates) = (i64::from(weeks.max(1)), BarDates::in_weeks(data));
+    resample_by_bucket(data, |i| week_bucket_of_day(dates.of(data, i), weeks))
 }
 
 impl MarketData {
@@ -998,11 +1006,11 @@ impl MarketData {
                 self.syminfo.timezone
             ));
         }
-        let shape = crate::session::session_shape(&self.syminfo.session_hours)?;
+        let shape = self.session_shape();
         let utc = matches!(self.exchange_zone(), pinewasm_tz::TimeZone::Fixed(0));
         let lane = !self.trading_day.is_empty();
         use SessionShape as S;
-        let continuous = matches!(shape, S::Continuous) || (shape == S::Absent && utc);
+        let continuous = matches!(shape, S::Continuous(_)) || (shape == S::Absent && utc);
         let grouped = match calendar {
             CalendarAlignment::Months(_) | CalendarAlignment::Weeks(_) => {
                 continuous || lane || shape.within_one_day()
@@ -1044,7 +1052,7 @@ impl MarketData {
     /// The exchange's session, when it is one period within one local day:
     /// its intraday buckets start at the session's open.
     pub(crate) fn day_session(&self) -> Option<DaySession> {
-        match crate::session::session_shape(&self.syminfo.session_hours)? {
+        match self.session_shape() {
             SessionShape::SinglePeriod(session) => Some(session),
             _ => None,
         }
@@ -1213,9 +1221,9 @@ enum TimeframeBuckets {
     /// ([`resample_day_session`]).
     Session { session: DaySession, width_ms: i64 },
     /// Calendar months ([`resample_calendar_months`]).
-    Months { months: i64, day_end: Option<u16> },
+    Months { months: i64, dates: BarDates },
     /// Calendar weeks ([`resample_calendar_weeks`]).
-    Weeks { weeks: i64 },
+    Weeks { weeks: i64, dates: BarDates },
 }
 
 impl TimeframeBuckets {
@@ -1235,10 +1243,11 @@ impl TimeframeBuckets {
         match calendar {
             CalendarAlignment::Months(count) => Self::Months {
                 months: i64::from(count.max(1)),
-                day_end: month_day_end(data),
+                dates: BarDates::in_months(data),
             },
             CalendarAlignment::Weeks(count) => Self::Weeks {
                 weeks: i64::from(count.max(1)),
+                dates: BarDates::in_weeks(data),
             },
             CalendarAlignment::Fixed => {
                 let step_ms = fixed_step_ms(seconds);
@@ -1264,8 +1273,8 @@ impl TimeframeBuckets {
                 fixed_bucket_id(data.local_time_at(i), data.local_time_at(0), step_ms, 0)
             }
             Self::Session { session, width_ms } => session_bucket_open(data, session, width_ms, i),
-            Self::Months { months, day_end } => calendar_month_bucket_id(day_end, data, i, months),
-            Self::Weeks { weeks } => calendar_week_bucket_id(data, i, weeks),
+            Self::Months { months, dates } => calendar_month_bucket_id(dates, data, i, months),
+            Self::Weeks { weeks, dates } => week_bucket_of_day(dates.of(data, i), weeks),
         }
     }
 }
@@ -1502,7 +1511,7 @@ impl BucketOpens {
     fn trading_day_after(&self, session: DaySession, day: i64, steps: i64) -> i64 {
         let (Some(&first), Some(&last)) = (self.trading_days.first(), self.trading_days.last())
         else {
-            return session.trading_day_after(day, steps);
+            return session.hours().after(day, steps);
         };
         // Places in `trading_days`, which go on past both of its ends.
         let last_place = self.trading_days.len() as i64 - 1;
@@ -1513,10 +1522,10 @@ impl BucketOpens {
         };
         let place = place.saturating_add(steps);
         match usize::try_from(place) {
-            Err(_) => session.trading_day_after(first, place),
+            Err(_) => session.hours().after(first, place),
             Ok(place) => match self.trading_days.get(place) {
                 Some(&traded) => traded,
-                None => session.trading_day_after(last, place as i64 - last_place),
+                None => session.hours().after(last, place as i64 - last_place),
             },
         }
     }

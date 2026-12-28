@@ -1996,29 +1996,28 @@ fn calendar_buckets(
     check_nominal_closes(exchange.chart.seconds, bars, lane_addr)?;
     let zone = exchange.calendar_grouping(calendar)?;
     let chart_seconds = exchange.chart.seconds;
-    // In months, a daily bar has the day of the session that it covers
-    // (`month_day_end` in the interpreter's resampler).
+    // What dates a bar (`BarDates` in the interpreter's resampler).
     let by_day = chart_seconds == 86_400 && matches!(calendar, Calendar::Months(_));
-    let day_end = exchange.session.day_end().filter(|_| by_day);
+    let covered = exchange.session.daily_hours().filter(|_| by_day);
+    let period = exchange.calendar_period();
     for bar in 0..bars {
         let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
-        let (instant, offset) = if let Some(day_end) = day_end {
-            let day = pinewasm_tz::covered_day(&zone, day_end, open);
-            (day.saturating_mul(86_400_000), 0)
+        let dated = |day: i64| (day.saturating_mul(86_400_000), 0);
+        let (instant, offset) = if let Some(hours) = covered {
+            dated(hours.date_of(&zone, open))
         } else {
-            // The exchange's offset at the bar's close
-            // (`calendar_month_bucket_id`, `calendar_week_bucket_id`).
             let width = chart_seconds.saturating_mul(1000);
-            let Some(close) =
-                exchange
-                    .session
-                    .chart_close(&zone, open, width, exchange.chart_period())
-            else {
+            let Some(close) = exchange.session.chart_close(&zone, open, width, period) else {
                 set_err(&[b"timeframe close time exceeds the i64 timestamp range"]);
                 return Err(SecurityError::Request);
             };
-            let close = close.saturating_sub(1);
-            (close, i64::from(zone.offset_at(close.div_euclid(1000))))
+            if let Some(period) = period {
+                dated(exchange.session.last_date(&zone, open, period))
+            } else {
+                // The exchange's offset at the bar's close.
+                let close = close.saturating_sub(1);
+                (close, i64::from(zone.offset_at(close.div_euclid(1000))))
+            }
         };
         store_i64(
             lane_addr(out, bar),
@@ -2136,14 +2135,16 @@ struct Exchange {
 }
 
 impl Exchange {
-    fn chart_period(self) -> pinewasm_tz::ChartPeriod {
-        use pinewasm_tz::ChartPeriod;
+    /// The weeks or months of the chart, `None` for bars of a fixed width
+    /// (`MarketData::calendar_period`).
+    fn calendar_period(self) -> Option<pinewasm_tz::CalendarPeriod> {
+        use pinewasm_tz::CalendarPeriod;
         if self.chart.flags & timeframe_flag::MONTHLY != 0 {
-            ChartPeriod::Months(self.chart.multiplier)
+            Some(CalendarPeriod::Months(self.chart.multiplier))
         } else if self.chart.flags & timeframe_flag::WEEKLY != 0 {
-            ChartPeriod::Weeks(self.chart.multiplier)
+            Some(CalendarPeriod::Weeks(self.chart.multiplier))
         } else {
-            ChartPeriod::Fixed
+            None
         }
     }
 
@@ -2184,7 +2185,7 @@ impl Exchange {
         if intraday && clock_changes(&zone, bars, time_at) {
             return Err(SecurityError::Status(status::SECURITY_CLOCK_CHANGE));
         }
-        let continuous = self.session == S::Continuous
+        let continuous = matches!(self.session, S::Continuous(_))
             || (self.session == S::Absent && zone == pinewasm_tz::TimeZone::Fixed(0));
         if continuous || (seconds == 86_400 && self.session.within_one_day()) {
             Ok(Rule::Local { zone, step_ms })
@@ -2233,7 +2234,7 @@ impl Exchange {
                     && self.chart.multiplier == i64::from(months)
             }
         };
-        let continuous = self.session == S::Continuous
+        let continuous = matches!(self.session, S::Continuous(_))
             || (self.session == S::Absent && zone == pinewasm_tz::TimeZone::Fixed(0));
         if own || continuous || self.session.within_one_day() {
             Ok(zone)
@@ -2492,12 +2493,12 @@ pub unsafe extern "C" fn standalone_wasm_fill_chart_close(
     let Ok(exchange) = read_exchange(text, zones, false) else {
         return -1;
     };
-    let period = exchange.chart_period();
+    let period = exchange.calendar_period();
     // A fixed bar outside a single intraday session only needs its width.
     // A missing zone must never turn an exchange date into a UTC date.
     let zone = match exchange.zone {
         Some(zone) => zone,
-        None if matches!(period, pinewasm_tz::ChartPeriod::Fixed)
+        None if period.is_none()
             && (exchange.chart.seconds >= 86_400
                 || !matches!(exchange.session, pinewasm_tz::SessionShape::SinglePeriod(_))) =>
         {

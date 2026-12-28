@@ -2303,6 +2303,42 @@ fn chart_close_and_timenow_follow_the_exchange_week_or_month_in_both_module_type
     }
 }
 
+/// Monthly bars stamped at 00:00 UTC, which is 09:00 in Tokyo and 01:00 in
+/// London's summer. The module groups them by the month that they are of.
+#[test]
+fn a_quarter_holds_its_own_months_east_of_greenwich() {
+    const SOURCE: &str = concat!(
+        "indicator(\"Quarters\")\n",
+        "plot(request.security(syminfo.tickerid, \"1M\", close))\n",
+        "plot(request.security(syminfo.tickerid, \"3M\", close))\n",
+    );
+    let wasm = build_as(SOURCE, StandaloneWasmModuleType::Indicator).expect("quarters");
+    let mut bars = walk(12, JAN_2024, DAY);
+    for (bar, month) in bars.iter_mut().zip(1..) {
+        bar.time = pinewasm_tz::days_from_civil(2024, month, 1) * DAY;
+    }
+    for zone in ["Asia/Tokyo", "Europe/London", "UTC", "America/New_York"] {
+        for session in ["24x7", "0900-1700:23456"] {
+            let fields = format!(
+                "\"timeframe\":\"M\",\"timezone\":\"{zone}\",\"session_hours\":\"{session}\",\"include_results\":true,"
+            );
+            let out = evaluate(&wasm, request(&bars, &fields).as_bytes()).expect("quarters");
+            let result: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            for (bar, own) in bars.iter().enumerate() {
+                let quarter = ((bar + 1) / 3 * 3).checked_sub(1);
+                let label = format!("{zone}, {session}, month {bar}");
+                assert_eq!(result["plots"][0][bar].as_f64(), Some(own.close), "{label}");
+                assert_eq!(
+                    result["plots"][1][bar].as_f64(),
+                    quarter.map(|end| bars[end].close),
+                    "{label}"
+                );
+            }
+            assert_matches_interpreter_on(SOURCE, &wasm, &bars, "M", zone, session);
+        }
+    }
+}
+
 #[test]
 fn malformed_timeframe_options_never_become_daily_values() {
     for read in [

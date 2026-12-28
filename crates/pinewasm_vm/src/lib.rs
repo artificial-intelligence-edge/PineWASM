@@ -1290,29 +1290,25 @@ impl MarketData {
     }
 
     fn chart_close(&self, open: i64, width: i64) -> Option<i64> {
-        let shape = session::session_shape(&self.syminfo.session_hours)
-            .unwrap_or(pinewasm_tz::SessionShape::Absent);
-        self.chart_close_in(shape, &self.exchange_zone(), open, width)
+        self.session_shape()
+            .chart_close(&self.exchange_zone(), open, width, self.calendar_period())
     }
 
-    /// [`Self::chart_close`], with the feed's own session and zone resolved.
-    fn chart_close_in(
-        &self,
-        shape: pinewasm_tz::SessionShape,
-        zone: &pinewasm_tz::TimeZone<'_>,
-        open: i64,
-        width: i64,
-    ) -> Option<i64> {
-        use pinewasm_tz::ChartPeriod;
-        let period = match session::timeframe_parts(&self.timeframe) {
-            (count, Some('M')) => ChartPeriod::Months(count),
-            (count, Some('W')) => ChartPeriod::Weeks(count),
-            _ if width >= MS_PER_DAY || self.syminfo.session_hours.is_empty() => {
-                return open.checked_add(width);
-            }
-            _ => ChartPeriod::Fixed,
-        };
-        shape.chart_close(zone, open, width, period)
+    /// The weeks or months of the chart, `None` for bars of a fixed width.
+    pub(crate) fn calendar_period(&self) -> Option<pinewasm_tz::CalendarPeriod> {
+        use pinewasm_tz::CalendarPeriod;
+        match session::timeframe_parts(&self.timeframe) {
+            (count, Some('M')) => Some(CalendarPeriod::Months(count)),
+            (count, Some('W')) => Some(CalendarPeriod::Weeks(count)),
+            _ => None,
+        }
+    }
+
+    /// The shape of `syminfo.session_hours`. [`Self::validate`] refuses text
+    /// that is not a session.
+    pub(crate) fn session_shape(&self) -> pinewasm_tz::SessionShape {
+        session::session_shape(&self.syminfo.session_hours)
+            .unwrap_or(pinewasm_tz::SessionShape::Absent)
     }
 
     /// The exchange timezone, `syminfo.timezone`. [`Self::validate`], which
@@ -9015,9 +9011,8 @@ impl Vm {
                 let count = self.projected_chart_steps(offset);
                 self.charge_projection(budget, count, pc)?;
                 let grid = resample::ChartGrid::new(&self.data, chart_step_ms);
-                let projected = grid.and_then(|grid| {
-                    (0..count).try_fold(self.data.time_at(last), |open, _| grid.next_open(open))
-                });
+                let projected =
+                    (0..count).try_fold(self.data.time_at(last), |open, _| grid.next_open(open));
                 open = projected.unwrap_or(open);
             }
             // `7D` is as long as `1W` but not the same period: a fixed width
