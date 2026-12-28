@@ -698,6 +698,41 @@ fn requested_close_needs_a_clock_for_a_week_with_days_off() {
     assert_eq!(values(&p, &data), vec![vec![Some(end as f64)]]);
 }
 
+/// Asking for the close does not change the months or weeks of the chart's own
+/// bars. In Tokyo 00:00 UTC is 09:00, so a monthly bar closes in the next month.
+#[test]
+fn reading_the_close_time_does_not_change_the_date_of_a_bar() {
+    // The first days of 2026 and the days from one month to the next.
+    let mut months = vec![20_454_i64];
+    for days in [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30] {
+        months.push(months.last().expect("a month") + days);
+    }
+    let weeks = (0..12).map(|week| SEPTEMBER_21 + 7 * week).collect();
+    for (days, timeframe, period) in [(months, "1M", "3M"), (weeks, "1W", "2W")] {
+        for timezone in ["Asia/Tokyo", "Europe/London", "UTC", "America/New_York"] {
+            let times = days.iter().map(|day: &i64| day * DAY).collect();
+            let data = feed(times, timeframe, timezone, "24x7");
+            let p = program(&format!(
+                "a = time(\"{period}\")\n[b, c, d] = request.security(syminfo.tickerid, \"\", [time(\"{period}\"), time_close > 0 ? time(\"{period}\") : na, time_close])\nplot(a)\nplot(b)\nplot(c)\nplot(d)\nplot(time_close)"
+            ));
+            let rows = values(&p, &data);
+            for (bar, row) in rows.iter().enumerate() {
+                let label = format!("{timezone}, {timeframe}, bar {bar}");
+                assert_eq!(row[1], row[0], "{label}");
+                assert_eq!(row[2], row[0], "{label}");
+                assert_eq!(row[3], row[4], "{label}");
+            }
+            if timeframe == "1M" {
+                let quarter = |bar: usize| Some((days[bar / 3 * 3] * DAY) as f64);
+                assert!(
+                    (0..12).all(|bar| rows[bar][0] == quarter(bar)),
+                    "{timezone}"
+                );
+            }
+        }
+    }
+}
+
 /// Asking for the close of a requested bar does not move its prices.
 #[test]
 fn reading_the_close_time_does_not_change_when_a_price_appears() {

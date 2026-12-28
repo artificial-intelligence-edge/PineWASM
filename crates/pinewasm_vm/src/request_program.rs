@@ -457,14 +457,12 @@ impl Requested {
         } else {
             resample::supplied_closes(feed, seconds, calendar, &buckets)
         };
-        if reads_close && closes.is_empty() {
-            if chart_relative {
-                closes = (0..bars).map(|i| feed.time_close_at(i)).collect();
-            } else if let Some(ends) = continuous_closes(feed, seconds, calendar, &buckets) {
-                // Only the timestamps: when a value appears is the same
-                // whether or not the expression reads its bar's close.
-                closes = ends;
-            }
+        // The chart's own bars have no lane without the host's: a lane counts as
+        // supplied, and the requested feed works out the same closes itself.
+        if reads_close && !chart_relative && closes.is_empty() {
+            // Only the timestamps: when a value appears is the same
+            // whether or not the expression reads its bar's close.
+            closes = continuous_closes(feed, seconds, calendar, &buckets).unwrap_or_default();
         }
         let of = &buckets.bucket_of;
         let (trading_day, undated) = match trading_days(feed, &buckets, seconds) {
@@ -851,7 +849,9 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<Box<RequestProgramRun>, RuntimeError> {
-        if requested.closes.len() != requested.bars()
+        let (_, _, chart_relative) = read.timeframe;
+        if !chart_relative
+            && requested.closes.len() != requested.bars()
             && self.request_program(read.program).reads_close
         {
             return Err(self.fail(

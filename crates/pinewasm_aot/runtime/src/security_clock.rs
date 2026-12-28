@@ -4,7 +4,7 @@
 //!
 //! The arithmetic mirrors the interpreter's resampler
 //! (`crates/pinewasm_vm/src/resample.rs`: `fixed_bucket_id`,
-//! `calendar_week_bucket_id`, `calendar_month_bucket_id` and
+//! `BarDates`, `calendar_month_bucket_id` and
 //! `month_bucket_id`), because this crate builds outside the workspace and
 //! cannot link the VM. A request carries no `timeClose` or `tradingDay`
 //! lane, so the runtime supplies the date from the shared chart clock.

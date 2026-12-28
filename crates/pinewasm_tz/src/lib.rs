@@ -1179,7 +1179,7 @@ pub fn session_shape(hours: &str) -> Option<SessionShape> {
 }
 
 /// The bucket of epoch day `day` in blocks of `weeks` Monday-based weeks
-/// (`calendar_week_bucket_id` after its date is read).
+/// (after the date of the bar is read, `BarDates` in the interpreter).
 pub fn week_bucket_of_day(day: i64, weeks: i64) -> i64 {
     const FIRST_MONDAY: i64 = 4;
     let weeks = weeks.max(1);

@@ -717,7 +717,7 @@ alike. The module then answers these reads itself:
   `timeframe.in_seconds(timeframe.main_period)` written out;
 - `time_close`, computed on the exchange clock, and `timenow`, the last
   bar's `time_close`. Weekly and monthly bars end with their period's last
-  trading session, or at the following local midnight on a continuous feed.
+  session, or where the next bar opens around the clock and without a session.
   Fixed widths such as `30D` keep their elapsed length. An intraday bar in
   a single daytime session ends no later than that session. Only a VM-backed
   chart accepts a host's explicit `timeClose` lane.
@@ -865,9 +865,10 @@ acted on only when a site reading it executes, as in the interpreter:
 #### Calendar weeks and months
 
 A same-symbol request for `W`, `nW`, `M` or `nM` groups bars by calendar
-date. A request carries neither `timeClose` nor `tradingDay`. Each bar is
-dated by its calculated close minus one millisecond on the exchange clock,
-using the same calendar as the interpreter. In months, a daily bar is dated by the day
+date. A request carries neither `timeClose` nor `tradingDay`. A bar of a weekly or
+monthly chart has the date of its last session. Any other bar is dated by its
+calculated close minus one millisecond on the exchange clock, using the same
+calendar as the interpreter. In months, a daily bar is dated by the day
 that it covers instead, when the session lies within one local day (see
 [Exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
 A week starts on Monday; `n` weeks are
@@ -883,7 +884,7 @@ The literal or option must be an optional count without a sign or a leading
 zero, then `W` or `M` in either case, with surrounding spaces allowed: at most
 5228 weeks or 1220 months, the counts whose nominal length stays within the
 interpreter's hundred-year ceiling. The interpreter also reads `"+2W"` and
-`"02W"` as two weeks and `"0W"` as one week; the module refuses those rather
+`"02W"` as two weeks; the module refuses those rather
 than risk reading them differently: a literal at build, an option with status
 13 when it is selected. A month literal is read from the count the front end passes, so any
 spelling of it is served when its nominal length is that many 30-day months.

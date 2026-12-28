@@ -663,7 +663,10 @@ A weekly bar starts on Monday, or on the first day of the session's own week:
 with `1000-1500:12345`, on Sunday. Where every day trades, a bar that opens on a
 Saturday or a Sunday starts its week there. A bar of several weeks that starts one
 of the blocks of a week timeframe ends with that block, which is short at the end of
-a year. One that starts with another week lasts its full weeks. Projected bars use
+a year. One that starts with another week lasts its full weeks. A single bar cannot
+show that it starts late, inside its period, as the first bar of a new listing can.
+It is taken for the start of a period, and can close after the next bar opens; a
+`timeClose` or a `tradingDay` avoids that. Projected bars use
 the same calendar. A fixed `30D` bar always lasts thirty full days (**verified**:
 `a_calendar_bar_ends_with_the_last_session_of_its_period` and
 `every_calendar_bar_closes_between_its_open_and_the_next_one` in

@@ -19,11 +19,10 @@
 //!
 //! Fixed-width timeframes follow the exchange clock: widths under a day walk
 //! from local midnight every day, longer ones from the first bar's local
-//! midnight (`fixed_bucket_id`). Week and month units are calendar-aligned using the chart bar's trading
-//! date, either the supplied 00:00 UTC identity or the last covered
-//! instant read in the exchange timezone. In months, a daily bar has the day of
-//! the session that it covers instead (`BarDates`). This preserves the semantic
-//! distinction between `1W`/`1M` and fixed-width `7D`/`30D`.
+//! midnight (`fixed_bucket_id`). Week and month units are calendar-aligned using the
+//! chart bar's trading date: the supplied 00:00 UTC identity, or the date that
+//! `BarDates` works out. This preserves the semantic distinction between
+//! `1W`/`1M` and fixed-width `7D`/`30D`.
 
 use pinewasm_tz::{
     week_bucket_of_day, CalendarPeriod, DaySession, SessionBucket, SessionMiss, SessionShape,
@@ -905,7 +904,7 @@ pub(crate) fn host_timeframe_key(tf: &str) -> Option<(i64, CalendarAlignment)> {
 /// Monday-based calendar weeks, with multiweek blocks restarted at the first
 /// Monday of the year containing that week's Monday. A week crossing New Year
 /// is grouped by the year that contains its Monday. Host trading days are UTC date
-/// identities. The fallback uses the last covered instant in exchange time.
+/// identities. Without them, [`BarDates`] dates a bar.
 pub fn resample_calendar_weeks(data: &MarketData, weeks: u32) -> Resampled {
     let (weeks, dates) = (i64::from(weeks.max(1)), BarDates::in_weeks(data));
     resample_by_bucket(data, |i| week_bucket_of_day(dates.of(data, i), weeks))
