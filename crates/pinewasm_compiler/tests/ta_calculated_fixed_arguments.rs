@@ -1103,3 +1103,172 @@ fn max_bars_back_accepts_a_calculated_length() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0].code.as_deref(), Some("E0206"), "{errors:?}");
 }
+
+#[test]
+fn a_series_parameter_cannot_freeze_the_previous_bars_length() {
+    for inner in ["g(v)", "h(v)"] {
+        for name in [
+            "highest", "lowest", "median", "mode", "range", "wma", "sma", "vwma", "ema", "rsi",
+            "stdev",
+        ] {
+            let source = format!(
+                "g(series int q) => ta.{name}(close, q)\nh(series int r) => g(r)\n\
+                 f() =>\n    var int v = 3\n    x = {inner}\n    if bar_index == 9\n        v := 6\n    x\nplot(f())\n"
+            );
+            if matches!(name, "ema" | "rsi" | "stdev") {
+                assert_single_error(&script(&source), None, "E0252", &[name, "length"]);
+            } else {
+                assert_pairs_equal(
+                    &script(&format!(
+                        "{source}plot(ta.{name}(close, bar_index < 10 ? 3 : 6))"
+                    )),
+                    None,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_simple_annotation_preserves_a_known_numeric_initializer() {
+    for (extra, factor, mult, start, offset) in [
+        ("", "3.0", "1.5", "0.02", "0.85"),
+        (" / 2", "1.5", "0.75", "0.01", "0.425"),
+    ] {
+        assert_pairs_equal(
+            &script(&format!(
+                "simple float k = 3.0\nsimple float m = 1.5\nsimple float a = 0.02\nsimple float o = 0.85\n\
+                 [st1, d1] = ta.supertrend(k{extra}, 10)\n[st2, d2] = ta.supertrend({factor}, 10)\n\
+                 plot(st1)\nplot(st2)\nplot(d1)\nplot(d2)\n\
+                 [_, u1, _] = ta.kc(close, 10, m{extra})\n[_, u2, _] = ta.kc(close, 10, {mult})\n\
+                 plot(u1)\nplot(u2)\nplot(ta.sar(a{extra}, 0.02, 0.2))\nplot(ta.sar({start}, 0.02, 0.2))\n\
+                 plot(ta.alma(close, 9, o{extra}, 6))\nplot(ta.alma(close, 9, {offset}, 6))"
+            )),
+            None,
+        );
+    }
+}
+
+#[test]
+fn a_skipped_reset_does_not_make_a_persistent_length_fixed() {
+    for (activation, changes_at) in [
+        ("    once\n        first := true", 2),
+        ("    var float started = if true\n        first := true\n        1.0\n    else\n        0.0", 2),
+        ("    for i = 0 to 1\n        first := false\n        break\n        first := true", 1),
+        ("    for i = 0 to 1\n        first := false\n        continue\n        first := true", 1),
+    ] {
+        for name in ["sma", "wma", "rsi", "ema", "stdev"] {
+            let source = format!(
+                "f() =>\n    var int n = 2\n    x = ta.{name}(close, n)\n    first = false\n{activation}\n    if not first\n        n := 5\n    x\nplot(f())\n"
+            );
+            if matches!(name, "sma" | "wma") {
+                let reference = format!("plot(ta.{name}(close, bar_index < {changes_at} ? 2 : 5))");
+                assert_pairs_equal(&script(&format!("{source}{reference}")), None);
+            } else {
+                assert_single_error(&script(&source), None, "E0252", &[name, "length"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_library_global_length_uses_the_value_on_the_current_bar() {
+    let library = |name: &str| {
+        format!(
+            "var int n = 3\nx = ta.{name}(close, n)\nif bar_index == 9\n    n := 6\nexport read() => x"
+        )
+    };
+    let plot = "plot(c.read())";
+    assert_pairs_equal(
+        &importer(&format!(
+            "{plot}\nplot(ta.wma(close, bar_index < 10 ? 3 : 6))"
+        )),
+        Some(&library("wma")),
+    );
+    assert_single_error(
+        &importer(plot),
+        Some(&library("ema")),
+        "E0252",
+        &["ema", "length"],
+    );
+    assert_pairs_equal(
+        &script("f(change) =>\n    var int n = 3\n    x = ta.ema(close, n)\n    if change\n        n := 6\n    x\nplot(f(false))\nplot(ta.ema(close, 3))"),
+        None,
+    );
+}
+
+#[test]
+fn simple_numeric_initializers_keep_their_helper_scope() {
+    assert_pairs_equal(
+        &script(
+            "f(simple float k) =>\n    simple float x = k\n    ta.alma(close, 9, x / 2, 6)\n\
+             simple float x = 0.85\nplot(f(x))\nplot(ta.alma(close, 9, 0.425, 6))\n\
+             plot(f(0.4))\nplot(ta.alma(close, 9, 0.2, 6))\n\
+             plot(ta.alma(close, 9, x, 6))\nplot(ta.alma(close, 9, 0.85, 6))",
+        ),
+        None,
+    );
+    assert_pairs_equal(
+        &importer("simple float o = 0.85\nplot(c.smooth(close, o))\nplot(ta.alma(close, 9, 0.425, 6))"),
+        Some("export smooth(series float s, simple float k) =>\n    simple float o = k\n    ta.alma(s, 9, o / 2, 6)\n"),
+    );
+}
+
+#[test]
+fn simple_numeric_initializers_do_not_survive_mutation() {
+    for body in [
+        "simple float o = 0.85\no := 0.4\nplot(ta.alma(close, 9, o, 6))",
+        "simple float o = 0.85\no /= 2\nplot(ta.alma(close, 9, o, 6))",
+        "f() =>\n    simple float o = 0.85\n    o := 0.4\n    ta.alma(close, 9, o, 6)\nplot(f())",
+        "var simple float o = 0.85\nplot(ta.alma(close, 9, o, 6))\no := 0.4",
+        "f() =>\n    var simple float o = 0.85\n    v = ta.alma(close, 9, o, 6)\n    o := 0.4\n    v\nplot(f())",
+        "var simple float o = 0.85\nf() => ta.alma(close, 9, o, 6)\nplot(f())\no := 0.4",
+        "varip simple float o = 0.85\nplot(ta.alma(close, 9, o, 6))",
+        "series float o = 0.85\nplot(ta.alma(close, 9, o, 6))",
+        "simple float o = syminfo.mintick\nplot(ta.alma(close, 9, o, 6))",
+    ] {
+        assert_not_fixed(&script(body));
+    }
+    assert_single_error(
+        &script("simple float k = 0.0\nplot(ta.sar(k, 0.02, 0.2))"),
+        None,
+        "E0219",
+        &["start", "must be greater than zero"],
+    );
+}
+
+#[test]
+fn a_simple_numeric_initializer_does_not_change_qualifiers_or_input_selection() {
+    assert_single_error(
+        &script("simple float o = 0.85\nconst float c = o\nplot(close)"),
+        None,
+        "E0226",
+        &["const", "simple"],
+    );
+    assert_pairs_equal(
+        &script("simple float o = 0.85\nbefore = o\no := 0.4\nplot(ta.alma(close, 9, before, 6))\nplot(ta.alma(close, 9, 0.85, 6))"),
+        None,
+    );
+    let source = script(
+        "simple float k = input.float(0.85)\nplot(ta.alma(close, 9, k, 6))\nplot(ta.alma(close, 9, 0.4, 6))",
+    );
+    let mut options = RunOptions::default();
+    options
+        .inputs
+        .insert(0, pinewasm_hir::InputValue::Float(0.4));
+    let result = compile_and_run_with_libraries(
+        &source,
+        &[],
+        &market(),
+        CompileOptions::default(),
+        &options,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert!(
+        result.runtime_errors.is_empty(),
+        "{:?}",
+        result.runtime_errors
+    );
+    assert_eq!(result.plots[0].values, result.plots[1].values);
+    assert!(result.plots[0].values.iter().any(|v| !v.is_na()));
+}

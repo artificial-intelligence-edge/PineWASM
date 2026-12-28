@@ -1,4 +1,4 @@
-//! Where the statements that a `while` condition needs run.
+//! Where the statements that a `while` condition or `for` end bound needs run.
 //!
 //! A condition that calls a user function hoists statements: the stores of the
 //! arguments and the function's inlined body. They are part of the test, so
@@ -10,31 +10,34 @@
 //! `timeframe.change`) must be such an exception, because its per-call-site
 //! state may advance only once per bar. Otherwise it is `E0222`.
 //!
-//! A condition left with no statement inside the loop keeps the plain form. A
+//! A `while` condition left with no statement inside the loop keeps the plain form. A
 //! `ta.*` call that is part of such a condition, because the condition hoists
 //! nothing or a test may skip the call, still runs at every test.
-//!
-//! The end of a `for` is evaluated again before every pass too, but the
-//! statements that it hoists stay ahead of the loop
-//! ([`Analyzer::check_end_bound`]).
+//! A counted loop never duplicates a stateful call to choose its direction.
 use crate::temporal_fixedness::{
     expr_children, expr_children_mut, loop_written_symbols, statement_exprs_mut, visit_expr,
 };
 use crate::*;
-use pinewasm_hir::TaInputTarget;
 
 /// Why an engine call cannot run again within a bar.
 const STATE_ADVANCES: &str = "per-call-site state assumes once-per-bar execution";
-/// Why a call with an input length cannot stand in the end of a `for`.
-const INPUT_LENGTH: &str = "its length follows an input, which works in one place of the program \
-    only, and the end of a `for` is worked out in two";
 /// What to do about such a call, said at the end of the `for`.
 pub(crate) const STORE_AHEAD: &str =
     "store the value in a variable ahead of this loop, and use the variable here";
 /// What that value does not do.
 pub(crate) const DOES_NOT_FOLLOW: &str = "the stored value does not follow what the loop changes";
 
-/// The statements a `while` condition hoisted, by where they run.
+#[derive(Clone, Copy)]
+pub(crate) enum LoopTest<'a> {
+    While,
+    ForEnd {
+        span: Span,
+        before_step: &'a [HirStmt],
+        step: &'a HirExpr,
+    },
+}
+
+/// The statements a loop test hoisted, by where they run.
 #[derive(Default)]
 pub(crate) struct ConditionStatements {
     /// Once, ahead of the loop.
@@ -48,6 +51,7 @@ impl Analyzer<'_> {
     /// around `body`. `cond` is tested after them.
     pub(crate) fn place_condition_statements(
         &mut self,
+        test: LoopTest<'_>,
         hoisted: Vec<HirStmt>,
         cond: &mut HirExpr,
         body: &[HirStmt],
@@ -60,7 +64,23 @@ impl Analyzer<'_> {
         }
         self.capture_stateful(cond);
         let mut hoisted = std::mem::replace(&mut self.pending_stmts, saved);
-        let settled = self.settled_statements(&mut hoisted, body);
+        let settled = if hoisted.is_empty() {
+            Vec::new()
+        } else {
+            let mut changing = loop_written_symbols(body);
+            let fields_fixed = match test {
+                LoopTest::While => false,
+                LoopTest::ForEnd {
+                    before_step, step, ..
+                } => {
+                    // The step runs after the first end check and before all
+                    // later ones. Include its writes in the same proof.
+                    changing.extend(loop_written_symbols(before_step));
+                    !request_program::writes_fields(&[&hoisted, before_step, body], &[cond, step])
+                }
+            };
+            self.settled_statements(&mut hoisted, changing, fields_fixed)
+        };
         let mut ahead = Vec::new();
         let mut every_test = Vec::new();
         for (statement, settled) in hoisted.into_iter().zip(settled) {
@@ -70,75 +90,38 @@ impl Analyzer<'_> {
                 every_test.push(statement);
             }
         }
-        if !every_test.is_empty() {
+        // Even when it needs no statements, MIR uses an ordinary counted
+        // loop's end twice, for the direction and for the stopping test.
+        if matches!(test, LoopTest::ForEnd { .. }) || !every_test.is_empty() {
             for span in self.stateful_spans(&mut every_test, cond) {
-                self.reject_stateful_test(span);
+                self.reject_stateful_test(test, span);
             }
         }
         ConditionStatements { ahead, every_test }
     }
 
-    /// Report the calls in `end`, the end of a `for`, that cannot stand there. The loop
-    /// evaluates `end` before the first pass and again before every other one, in two
-    /// places of the program. An engine call has its state for one place, and a `ta.sma`
-    /// or `ta.change` the length that follows an input. What a function in the end stores
-    /// is evaluated once, ahead of the loop, and may hold such a call. `span` is where the
-    /// end stands.
-    ///
-    /// A `ta.ema` with a run-time length and `ta.pivot_point_levels` are let through,
-    /// although they go on each time that they run.
-    pub(crate) fn check_end_bound(&mut self, end: &HirExpr, span: Span) {
-        let mut calls = Vec::new();
-        visit_expr(end, &mut |expr| match &expr.kind {
-            HirExprKind::CallTaState { .. } => calls.push((expr.span, STATE_ADVANCES)),
-            HirExprKind::TaCall { slot, .. } if self.length_follows_an_input(*slot) => {
-                calls.push((expr.span, INPUT_LENGTH));
-            }
-            _ => {}
-        });
-        for (call, why) in calls {
-            if let Some(error) = self.repeated(call, "before every pass of a `for`", why) {
-                let error = error.with_label(span, STORE_AHEAD);
-                self.diagnostics.push(error.with_note(DOES_NOT_FOLLOW));
-            }
-        }
-    }
-
-    /// Whether an input sets the length of the `ta.sma` or `ta.change` with the hidden
-    /// `slot`.
-    fn length_follows_an_input(&self, slot: SeriesSlot) -> bool {
-        let mut bindings = self.ta_input_bindings.iter();
-        bindings.any(|binding| match binding.target {
-            TaInputTarget::Sma { slot: bound } | TaInputTarget::Change { slot: bound } => {
-                bound == slot.0
-            }
-            TaInputTarget::State { .. } => false,
-        })
-    }
-
-    /// Report a stateful construct that every test would run again.
-    fn reject_stateful_test(&mut self, span: Span) {
-        let again = "for every check of a `while` condition";
-        if let Some(error) = self.repeated(span, again, STATE_ADVANCES) {
-            self.diagnostics.push(
-                error.with_note(
-                    "store its value in a variable before the loop and test that variable",
-                ),
-            );
-        }
-    }
-
-    /// The error for the stateful construct at `span`, which a loop would have to run
-    /// again: `again` says when. `None` where a loop inside the function that this one
-    /// calls has reported it already.
-    fn repeated(&mut self, span: Span, again: &str, why: &str) -> Option<Diagnostic> {
+    /// Report a stateful construct that every test would run again. A
+    /// condition inside the function that this one calls may have reported it
+    /// already.
+    fn reject_stateful_test(&mut self, test: LoopTest<'_>, span: Span) {
         let what = match self.stateful_sites.insert(span, None) {
-            Some(None) => return None,
+            Some(None) => return,
             Some(Some(what)) => what,
             None => "a stateful call".to_string(),
         };
-        let error = Diagnostic::error(codes::E0222, format!("{what} cannot run again {again}"));
-        Some(error.with_label(span, why))
+        let when = match test {
+            LoopTest::While => "for every check of a `while` condition",
+            LoopTest::ForEnd { .. } => "before every pass of a `for`",
+        };
+        let error = Diagnostic::error(codes::E0222, format!("{what} cannot run again {when}"))
+            .with_label(span, STATE_ADVANCES);
+        self.diagnostics.push(match test {
+            LoopTest::While => error
+                .with_note("store its value in a variable before the loop and test that variable"),
+            LoopTest::ForEnd { span, .. } => error
+                .with_label(span, STORE_AHEAD)
+                .with_note(DOES_NOT_FOLLOW),
+        });
     }
 
     /// Append `statement` to the pending statements, after a statement of its
@@ -203,8 +186,8 @@ impl Analyzer<'_> {
                 ..
             }
             | HirExprKind::Ternary { cond: first, .. } => self.capture_stateful(first),
-            // The result of a sequence only reads its bindings. They become
-            // statements, so that each call in them is placed by itself.
+            // Make each binding a statement so that its stateful calls
+            // can be scheduled independently of the result.
             HirExprKind::EvalSequence { .. } => {
                 if self.stateful_spans(&mut [], expr).is_empty() {
                     return;
@@ -243,8 +226,12 @@ impl Analyzer<'_> {
     /// Which of a condition's statements do the same at every test, so that
     /// running them once ahead of the loop, and of the statements that stay in
     /// it, changes nothing.
-    fn settled_statements(&self, statements: &mut [HirStmt], body: &[HirStmt]) -> Vec<bool> {
-        let mut changing = loop_written_symbols(body);
+    fn settled_statements(
+        &self,
+        statements: &mut [HirStmt],
+        mut changing: HashSet<SymbolId>,
+        fields_fixed: bool,
+    ) -> Vec<bool> {
         let mut writes = vec![HashSet::new(); statements.len()];
         // The variables that a statement reads and a later one stores.
         let mut early_reads = writes.clone();
@@ -273,7 +260,7 @@ impl Analyzer<'_> {
             for (index, statement) in statements.iter().enumerate() {
                 if !settled[index]
                     || (writes[index].is_disjoint(&changing)
-                        && statement_is_fixed(statement, &changing))
+                        && statement_is_fixed(statement, &changing, fields_fixed))
                 {
                     continue;
                 }
@@ -310,9 +297,9 @@ impl Analyzer<'_> {
         let mut spans = Vec::new();
         let mut collect = |expr: &mut HirExpr| {
             visit_expr(expr, &mut |expr| {
-                let last_bucket = matches!(expr.kind, HirExprKind::ReadVar { symbol, .. }
+                let timeframe_state = matches!(expr.kind, HirExprKind::ReadVar { symbol, .. }
                     if self.holds_timeframe_state(symbol));
-                if last_bucket || keeps_state(&expr.kind) {
+                if timeframe_state || keeps_state(&expr.kind) {
                     spans.push(expr.span);
                 }
             });
@@ -327,9 +314,8 @@ impl Analyzer<'_> {
     }
 }
 
-/// Whether this expression keeps per-call-site state: the kinds that
-/// `reject_stateful_in_loop` guards, and `ta.pivot_point_levels`, which
-/// collects its period as it runs.
+/// Whether this expression keeps per-call-site state guarded by
+/// `reject_stateful_in_loop`.
 fn keeps_state(kind: &HirExprKind) -> bool {
     matches!(
         kind,
@@ -449,12 +435,16 @@ fn own_exprs_mut(statement: &mut HirStmt, visitor: &mut dyn FnMut(&mut HirExpr))
 /// Whether `statement` stores the same values, and does nothing else, each time
 /// it runs on one bar while only the variables in `changing` change. A kind of
 /// statement that is not listed may do something else.
-fn statement_is_fixed(statement: &HirStmt, changing: &HashSet<SymbolId>) -> bool {
-    let fixed = |expr: &HirExpr| expr_is_fixed(expr, changing);
+fn statement_is_fixed(
+    statement: &HirStmt,
+    changing: &HashSet<SymbolId>,
+    fields_fixed: bool,
+) -> bool {
+    let fixed = |expr: &HirExpr| expr_is_fixed(expr, changing, fields_fixed);
     let block = |statements: &[HirStmt]| {
         statements
             .iter()
-            .all(|statement| statement_is_fixed(statement, changing))
+            .all(|statement| statement_is_fixed(statement, changing, fields_fixed))
     };
     match statement {
         HirStmt::Assign { value, .. } | HirStmt::Destructure { value, .. } => fixed(value),
@@ -477,19 +467,36 @@ fn statement_is_fixed(statement: &HirStmt, changing: &HashSet<SymbolId>) -> bool
     }
 }
 
+/// Whether `ty` is an object of a type that the script declares. A drawing is
+/// an object too, but automatic collection can remove it at any time.
+fn is_script_object(ty: &Type) -> bool {
+    matches!(ty, Type::Object(name)
+        if !DrawKind::all().iter().any(|kind| kind.type_name() == name))
+}
+
 /// Whether `expr` gives the same value each time it runs on one bar while only
 /// the variables in `changing` change. A stateful call is judged by its
 /// operands. A kind that is not listed may differ, and so may a read of a
-/// collection or an object, whose contents can change without an assignment,
-/// and a call that asks the broker, which can close a trade within the bar.
-fn expr_is_fixed(expr: &HirExpr, changing: &HashSet<SymbolId>) -> bool {
+/// collection, whose contents can change without an assignment, and a call
+/// that asks the broker, which can close a trade within the bar. The same goes
+/// for an object, unless nothing in the loop writes a field (`fields_fixed`).
+fn expr_is_fixed(expr: &HirExpr, changing: &HashSet<SymbolId>, fields_fixed: bool) -> bool {
     let mut fixed = match &expr.kind {
+        // Only a scalar field of an object that a variable holds. A function
+        // in the test reads its parameter, which is such a variable.
+        HirExprKind::GetField { obj, .. } if fields_fixed => {
+            return is_script_object(&obj.ty)
+                && !matches!(expr.ty, Type::Object(_))
+                && !expr.ty.is_collection()
+                && matches!(obj.kind, HirExprKind::ReadVar { symbol, offset: 0 }
+                    if !changing.contains(&symbol));
+        }
         kind @ (HirExprKind::ReadVar { .. } | HirExprKind::ReadVarDynamic { .. }) => {
             read_symbol(kind).is_none_or(|symbol| !changing.contains(&symbol))
-                && !matches!(
-                    expr.ty,
-                    Type::Array(_) | Type::Matrix(_) | Type::Map(..) | Type::Object(_)
-                )
+                && match &expr.ty {
+                    Type::Object(_) => fields_fixed && is_script_object(&expr.ty),
+                    ty => !ty.is_collection(),
+                }
         }
         HirExprKind::CallPure { func, .. } => !matches!(
             func,
@@ -528,7 +535,7 @@ fn expr_is_fixed(expr: &HirExpr, changing: &HashSet<SymbolId>) -> bool {
         _ => false,
     };
     expr_children(expr, &mut |child| {
-        fixed = fixed && expr_is_fixed(child, changing);
+        fixed = fixed && expr_is_fixed(child, changing, fields_fixed);
     });
     fixed
 }

@@ -3139,6 +3139,28 @@ pub struct HirExpr {
     pub span: Span,
 }
 
+/// Both forms of a counted loop report the same runtime step error.
+pub const LOOP_STEP_ERROR: &str = "'step' in loop must be greater than zero.";
+
+/// A positive literal step needs no runtime guard, whether the loop stays
+/// a `For` or uses a `While` to run its end's statements at each check.
+pub fn positive_literal_step(expr: &HirExpr) -> bool {
+    literal_step_value(expr).is_some_and(|value| value > 0.0)
+}
+
+fn literal_step_value(expr: &HirExpr) -> Option<f64> {
+    match &expr.kind {
+        HirExprKind::ConstInt(value) => Some(*value as f64),
+        HirExprKind::ConstFloat(value) => Some(*value),
+        HirExprKind::IntToFloat(inner) => literal_step_value(inner),
+        HirExprKind::Unary {
+            op: UnOp::Neg,
+            operand,
+        } => literal_step_value(operand).map(|value| -value),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HirExprKind {
     ConstInt(i64),

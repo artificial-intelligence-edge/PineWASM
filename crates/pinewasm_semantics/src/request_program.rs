@@ -23,8 +23,8 @@
 //! on something that a loop around the call changes. `request_names.rs` finds the
 //! variables among them, and [`Slice::check_loops`] and [`Slice::keep_changes`]
 //! whatever the code of the program itself shows, such as a change to an array. The
-//! end of a `for` is evaluated in its loop, but what it stores and runs stands before
-//! the loop, so no such call can stand there ([`Analyzer::refuse_in_end_bound`]).
+//! end of a `for` is checked on each pass. A request in it uses its inputs
+//! from before the loop ([`Analyzer::refuse_in_end_bound`]).
 //!
 //! The held block is no code of the chart. It must not change how the code around
 //! the call is built ([`Analyzer::has_chart_code`]).
@@ -193,10 +193,9 @@ impl Analyzer<'_> {
     /// Refuse `end`, the end of a `for`, where it holds a request or a pivot which published
     /// versions do not take everywhere, one of those noted since `noted`.
     ///
-    /// The loop works its end out again before every pass. But what a function in it stores
-    /// and runs, and a constant that a length or a timeframe takes, is what it was before
-    /// the loop. A request has the same value on every pass, so it can always stand ahead of
-    /// the loop. An end whose calls published versions accept keeps running as it did.
+    /// A request keeps the values of its inputs from before the loop, even
+    /// when the loop changes them. It can stand ahead of the loop while the
+    /// surrounding expression runs again before every pass.
     /// Returns whether it refused `end`.
     pub(crate) fn refuse_in_end_bound(&mut self, noted: usize, end: Span) -> bool {
         let Some(&newer) = self.newer_calls.get(noted) else {
@@ -1161,6 +1160,27 @@ fn written(statement: &HirStmt, visit: &mut dyn FnMut(SymbolId)) {
     });
 }
 
+/// A direct field read can be stable even when another name refers to
+/// the object, provided that no statement writes a field through any alias.
+pub(crate) fn writes_fields(sections: &[&[HirStmt]], values: &[&HirExpr]) -> bool {
+    fn writes(statements: &[HirStmt]) -> bool {
+        statements.iter().any(|statement| {
+            let mut fields = false;
+            changed(statement, &mut |obj, _| {
+                fields |= matches!(obj.ty, Type::Object(_));
+            });
+            fields || blocks(statement).into_iter().any(writes)
+        })
+    }
+    let mut fields = false;
+    for value in values {
+        changed_in(value, &mut |obj, _| {
+            fields |= matches!(obj.ty, Type::Object(_));
+        });
+    }
+    fields || sections.iter().copied().any(writes)
+}
+
 /// The collections, objects and drawings that a statement may change, without its
 /// nested blocks, each with whether the change shows only in the drawing
 /// ([`Change::drawn`]).
@@ -1428,7 +1448,7 @@ fn makes_new(func: CollectionFunc) -> bool {
 /// Whether a collection function leaves its arguments as they are. Any other
 /// changes its receiver, except the compiler's own scan, which may change any
 /// argument ([`changed_arguments`]).
-fn only_reads(func: CollectionFunc) -> bool {
+pub(super) fn only_reads(func: CollectionFunc) -> bool {
     use CollectionFunc as F;
     makes_new(func)
         || matches!(

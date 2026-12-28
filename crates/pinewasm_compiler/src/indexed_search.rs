@@ -472,6 +472,71 @@ fn observed_outside(body: &[S], omitted: &S, hidden: &BTreeSet<SymbolId>) -> boo
     })
 }
 
+/// What to run in place of `s`, a scan that [`recognize`] knows and whose
+/// variables nothing else in `root` reads. This is apart from [`collect`] to
+/// keep the frames of its recursion small: a `switch` nests one level for each
+/// of its labels.
+fn indexed_scan(s: &S, root: &[S], symbols: &[pinewasm_hir::Symbol]) -> Option<S> {
+    let scan = recognize(s)?;
+    let every_bar = scan
+        .hidden
+        .iter()
+        .chain(std::iter::once(&scan.threshold))
+        .all(|id| {
+            symbols
+                .get(id.0 as usize)
+                .is_some_and(|s| !s.persistent && !s.varip)
+        });
+    if !every_bar || observed_outside(root, s, &scan.hidden) {
+        return None;
+    }
+    let call = |func, ty| E {
+        kind: K::CallCollection {
+            func,
+            args: scan.args.clone(),
+        },
+        ty,
+        qualifier: Qualifier::Series,
+        span: s.span(),
+    };
+    let mut guard_args = scan.args.clone();
+    for position in [2, 8] {
+        let field = match &scan.args[position].kind {
+            K::GetField { obj, field_idx } => {
+                guard_args[position] = obj.as_ref().clone();
+                i64::from(*field_idx)
+            }
+            _ => -1,
+        };
+        guard_args.push(E {
+            kind: K::ConstInt(field),
+            ty: Type::Int,
+            qualifier: Qualifier::Const,
+            span: s.span(),
+        });
+    }
+    let guard = E {
+        kind: K::CallCollection {
+            func: C::InternalDistanceScanEligible,
+            args: guard_args,
+        },
+        ty: Type::Bool,
+        qualifier: Qualifier::Series,
+        span: s.span(),
+    };
+    Some(S::If {
+        cond: guard,
+        then_branch: vec![S::Assign {
+            symbol: scan.threshold,
+            value: call(C::InternalDistanceScan, Type::Float),
+            init: false,
+            span: s.span(),
+        }],
+        else_branch: vec![s.clone()],
+        span: s.span(),
+    })
+}
+
 fn collect(
     body: &[S],
     root: &[S],
@@ -479,68 +544,11 @@ fn collect(
     replacements: &mut BTreeMap<SymbolId, S>,
 ) {
     for s in body {
-        if let Some(scan) = recognize(s) {
-            if scan
-                .hidden
-                .iter()
-                .chain(std::iter::once(&scan.threshold))
-                .all(|id| {
-                    symbols
-                        .get(id.0 as usize)
-                        .is_some_and(|s| !s.persistent && !s.varip)
-                })
-                && !observed_outside(root, s, &scan.hidden)
-            {
-                let call = |func, ty| E {
-                    kind: K::CallCollection {
-                        func,
-                        args: scan.args.clone(),
-                    },
-                    ty,
-                    qualifier: Qualifier::Series,
-                    span: s.span(),
-                };
-                let mut guard_args = scan.args.clone();
-                for position in [2, 8] {
-                    let field = match &scan.args[position].kind {
-                        K::GetField { obj, field_idx } => {
-                            guard_args[position] = obj.as_ref().clone();
-                            i64::from(*field_idx)
-                        }
-                        _ => -1,
-                    };
-                    guard_args.push(E {
-                        kind: K::ConstInt(field),
-                        ty: Type::Int,
-                        qualifier: Qualifier::Const,
-                        span: s.span(),
-                    });
-                }
-                let guard = E {
-                    kind: K::CallCollection {
-                        func: C::InternalDistanceScanEligible,
-                        args: guard_args,
-                    },
-                    ty: Type::Bool,
-                    qualifier: Qualifier::Series,
-                    span: s.span(),
-                };
-                let replacement = S::If {
-                    cond: guard,
-                    then_branch: vec![S::Assign {
-                        symbol: scan.threshold,
-                        value: call(C::InternalDistanceScan, Type::Float),
-                        init: false,
-                        span: s.span(),
-                    }],
-                    else_branch: vec![s.clone()],
-                    span: s.span(),
-                };
-                if let S::For { counter, .. } = s {
-                    replacements.insert(*counter, replacement);
-                }
-                continue;
+        if let Some(replacement) = indexed_scan(s, root, symbols) {
+            if let S::For { counter, .. } = s {
+                replacements.insert(*counter, replacement);
             }
+            continue;
         }
         match s {
             S::If {

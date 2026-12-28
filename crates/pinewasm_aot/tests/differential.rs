@@ -16221,6 +16221,25 @@ fn held_text_input_budget_sweep_matches_interpreter() {
 }
 
 #[test]
+fn persistent_initializer_captures_the_size_before_the_pop() {
+    let data = synthetic_data(5);
+    for keyword in ["var", "varip"] {
+        let source = format!(
+            "//@version=6\nindicator(\"Initializer order\")\n\
+             pop(array<float> z) =>\n    x = z.pop()\n    x\n\
+             {keyword} a = array.new_float(100, 1.0)\n\
+             {keyword} x = a.size() * 1000 + nz(pop(a))\n\
+             plot(x)\nplot(a.size())\n"
+        );
+        let program = compile_csil(&source);
+        compile_program(&program).expect("native initializer");
+        let outcome = differential_program(&program, &data, keyword);
+        assert_eq!(outcome.plots[0].values, vec![Value::Float(100001.0); 5]);
+        assert_eq!(outcome.plots[1].values, vec![Value::Float(99.0); 5]);
+    }
+}
+
+#[test]
 fn var_initializer_guard_differential() {
     // The hoisted part of a `var`/`varip` initializer runs under a hidden
     // persistent flag; both engines run it once, while the plot handle's
@@ -16244,4 +16263,94 @@ fn var_initializer_guard_differential() {
             .map(|close| Value::Float(*close))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn a_switch_runs_only_the_tests_needed_to_choose_an_arm() {
+    let data = synthetic_data(6);
+    let cases = [
+        (
+            r"first(array<float> a) =>
+    v = a.get(0)
+    v
+var kept = array.new_float()
+kind = switch
+    kept.size() == 0 => 0
+    first(kept) > 100 => 1
+    => 2
+if bar_index == 2
+    kept.push(110)
+plot(kind)",
+            [0, 0, 0, 1, 1, 1],
+        ),
+        (
+            r"labelFor(array<int> a) =>
+    a.push(1)
+    1
+var calls = array.new_int()
+kind = switch bar_index % 2
+    0 => 0
+    labelFor(calls) => 1
+    => 2
+plot(calls.size())",
+            [0, 1, 1, 2, 2, 3],
+        ),
+        (
+            r"count() =>
+    var int calls = 0
+    calls += 1
+    calls == 2
+int result = 0
+switch
+    bar_index % 2 == 0 => result := 1
+    count() => result := 2
+    => result := 3
+plot(result)",
+            [1, 3, 1, 2, 1, 3],
+        ),
+        (
+            r"add(array<int> a) =>
+    a.push(1)
+    true
+var calls = array.new_int()
+[x, y] = switch
+    bar_index < 2 => [0, 1]
+    bar_index < 4 => [2, 3]
+    add(calls) => [4, 5]
+    => [6, 7]
+plot(calls.size() + x + y)",
+            [1, 1, 5, 5, 10, 11],
+        ),
+    ];
+    for (body, expected) in cases {
+        let program = compile_csil(&format!("//@version=6\nindicator(\"Choice\")\n{body}\n"));
+        let outcome = differential_program(&program, &data, body);
+        for (value, want) in outcome.plots[0].values.iter().zip(expected) {
+            assert!(
+                *value == Value::Int(i64::from(want)) || *value == Value::Float(f64::from(want)),
+                "{body}: expected {want}, got {value:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ordered_collection_helpers_in_loop_headers_match_the_interpreter() {
+    let data = synthetic_data(8);
+    for (header, count) in [
+        ("a.size() + grow(a) to 5", 4.0),
+        ("0 to 5 by a.size() + grow(a)", 3.0),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"Header order\")\n\
+             grow(array<int> z) =>\n    z.push(1)\n    0\n\
+             a = array.from(1, 2)\nn = 0\nfor i = {header}\n    n += 1\n\
+             plot(n)\nplot(a.size())\n"
+        );
+        let program = compile_csil(&source);
+        compile_program(&program).expect("native header");
+        let outcome = differential_program(&program, &data, header);
+        assert_eq!(outcome.plots[0].values, vec![Value::Float(count); 8]);
+        assert_eq!(outcome.plots[1].values, vec![Value::Float(3.0); 8]);
+    }
 }

@@ -1019,6 +1019,108 @@ plot(n + date * 0 + generic)
 }
 
 #[test]
+fn input_defaults_reject_user_function_results_even_through_const_aliases() {
+    let definitions = "//@version=6\nindicator(\"Defaults\")\nf(x) =>\n    y = x * 2\n    y\n\
+        short(x) => x * 2\nliteral() => 6\n";
+    for (setup, callee, default) in [
+        ("", "input.bool", "f(-3) > 0"),
+        ("", "input.int", "f(3)"),
+        ("", "input.bool", "short(-3) > 0"),
+        ("", "input.bool", "false or f(-3) > 0"),
+        ("", "input.bool", "true and f(3) > 0"),
+        ("", "input.bool", "f(3) > 0 or true"),
+        ("const bool g = f(-3) > 0\n", "input.bool", "false or g"),
+        ("g = f(-3) > 0\n", "input.bool", "false or g"),
+        ("g = false or f(3) > 0\nh = not g\n", "input.bool", "h"),
+        ("", "input", "literal()"),
+        ("g = f(3)\nh = g + 1\n", "input", "math.max(1, h)"),
+        ("g = f(3)\n", "input.int", "true ? g : 1"),
+        ("g = f(3)\n", "input.int", "false ? 1 : g"),
+        ("g = f(3)\n", "input.int", "g > 0 ? 1 : 2"),
+    ] {
+        for prefix in ["", "title = \"Value\", defval = "] {
+            let start = format!("{definitions}{setup}x = {callee}({prefix}");
+            let source = format!("{start}{default})\nplot(close)\n");
+            let result = compile(&source, CompileOptions::default());
+            assert!(!result.success, "accepted {source}");
+            assert!(
+                result.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code.as_deref() == Some("E0230")
+                        && diagnostic.message.contains("user-defined function")
+                        && diagnostic.labels.iter().any(|label| {
+                            label.span.start as usize == start.len()
+                                && label.span.end as usize == start.len() + default.len()
+                        })
+                }),
+                "{source}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn ordinary_constants_and_input_activity_can_still_use_user_function_results() {
+    let program = compile_ok(
+        r#"//@version=6
+indicator("Defaults")
+f(x) =>
+    y = x * 2
+    y
+const bool c = f(3) > 0
+const bool g = 3 > 0
+use = input.bool(false)
+row() => "settings"
+first = input.bool(false or 3 > 0, active = use and f(3) > 0, inline = row())
+second = input.bool(false or g, active = use or c)
+third = input(math.max(1, 2))
+fourth = input.bool(g ? true : c)
+selected = not g ? c : false
+fifth = input(selected)
+// The left side decides these alone.
+sixth = input.bool(true or f(3) > 0)
+seventh = input.bool(false and c)
+skipped = g or f(3) > 0
+eighth = input(skipped)
+plot(c ? third : 0)
+"#,
+    );
+    assert_eq!(program.inputs[1].defval, InputValue::Bool(true));
+    assert!(!program.inputs[1].active.default);
+    assert_eq!(program.inputs[1].inline.as_deref(), Some("settings"));
+    assert_eq!(program.inputs[2].defval, InputValue::Bool(true));
+    assert!(program.inputs[2].active.default);
+    assert_eq!(program.inputs[3].defval, InputValue::Int(2));
+    assert_eq!(program.inputs[4].defval, InputValue::Bool(true));
+    assert_eq!(program.inputs[5].defval, InputValue::Bool(false));
+    assert_eq!(program.inputs[6].defval, InputValue::Bool(true));
+    assert_eq!(program.inputs[7].defval, InputValue::Bool(false));
+    assert_eq!(program.inputs[8].defval, InputValue::Bool(true));
+}
+
+#[test]
+fn input_defaults_follow_the_bound_parameter_at_each_call() {
+    let definitions = "indicator(\"Parameters\")\nf(x) => x * 2\nn = f(3)\n\
+        setting(n, other) => input.int(n)\n";
+    let program = compile_ok(&format!(
+        "{definitions}x = setting(3, n)\ny = setting(7, f(3))\nplot(x + y)\n"
+    ));
+    assert_eq!(program.inputs[0].defval, InputValue::Int(3));
+    assert_eq!(program.inputs[1].defval, InputValue::Int(7));
+    for call in [
+        "setting(n, 3)",
+        "setting(f(3), 7)",
+        "setting(other = 1, n = f(3))",
+    ] {
+        expect_error_code(&format!("{definitions}x = {call}\nplot(x)\n"), "E0230");
+    }
+    expect_error_code(
+        &format!("{definitions}x = input(f(3), defval = 6)\nplot(x)\n"),
+        "E0228",
+    );
+}
+
+#[test]
 fn input_const_arguments_do_not_accept_weaker_qualifiers() {
     for source in [
         "indicator(\"t\")\ntitle = input.string(\"x\")\nn = input.int(1, title)\nplot(n)\n",

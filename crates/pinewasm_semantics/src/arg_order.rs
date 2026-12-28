@@ -26,15 +26,15 @@
 //! rendering metadata is unchanged.
 //!
 //! Captures run only where the pending statements run exactly as often as the
-//! expression itself, immediately before it. They are suppressed in a
-//! `var`/`varip` initializer (first bar only), `for` bounds (tested every
-//! iteration), a `switch` arm condition (tested only when the earlier arms
-//! fail), and the arguments of calls that evaluate an argument in another
-//! context or read it as metadata (`request.*`, `input.*` and similar).
+//! expression itself, immediately before it. A `var`/`varip` initializer's
+//! guard includes the captures, and a `switch` test keeps them under the
+//! same guard as its condition. Calls that evaluate an argument in another
+//! context or read it as metadata (`request.*`, `input.*` and similar)
+//! suppress captures.
 //! Statements nested in a block (a function body, a branch) drain their own
 //! pending statements just before themselves, so captures are enabled again
-//! there. So are the ones of a `while` condition, which run inside the loop
-//! before every test (see `Analyzer::analyze_while`).
+//! there. So are the ones of a `while` condition or a `for` end bound,
+//! which run inside the loop before every test.
 use crate::*;
 
 /// The direct arguments of one call (or the operands of one eager binary
@@ -327,11 +327,14 @@ impl<'r> Analyzer<'r> {
         if self.object_type_name(prefix).is_some() {
             return matches!(method, "new" | "copy");
         }
+        // Like an explicit MethodCall, a dotted field receiver is bound
+        // before its arguments. The call can be a builtin on that field.
+        if prefix.contains('.') {
+            return true;
+        }
         // `receiver.method(...)` on a variable: a builtin collection or
         // drawing method, unless a user method of that name applies.
-        !prefix.contains('.')
-            && self.lookup_variable(prefix).is_some()
-            && !self.calls_user_method(prefix, method)
+        self.lookup_variable(prefix).is_some() && !self.calls_user_method(prefix, method)
     }
 
     /// `prefix.method(...)` names a user-defined method on a variable.
@@ -518,7 +521,7 @@ fn placeholder(span: Span) -> HirExpr {
 /// belongs to its call site alone). Everything else (collection calls, field
 /// reads, a `ta.*` call over one of those, requests, drawings, history
 /// materialization) is order-sensitive.
-fn order_insensitive(expr: &HirExpr) -> bool {
+pub(super) fn order_insensitive(expr: &HirExpr) -> bool {
     match &expr.kind {
         HirExprKind::ConstInt(_)
         | HirExprKind::ConstFloat(_)

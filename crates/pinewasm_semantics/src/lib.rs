@@ -16,6 +16,7 @@ mod collections;
 mod const_color_accessors;
 mod drawings;
 mod exprs;
+mod for_bound;
 mod inputs;
 mod outputs;
 mod persistent_writes;
@@ -353,6 +354,13 @@ struct Analyzer<'r> {
     /// arguments must be able to see through aliases without weakening the
     /// qualifier requirement to input/simple/series.
     const_input_values: HashMap<SymbolId, InputValue>,
+    /// A user function result can be const but cannot supply an input default.
+    /// Count resolved calls and reads of their aliases during analysis, before
+    /// inlining and short-circuit lowering erase them. Each initializer and
+    /// default compares against its own starting count.
+    user_function_values: usize,
+    /// The subset of `const_input_values` derived from user function results.
+    consts_from_user_functions: HashSet<SymbolId>,
     /// Symbols that have no value in `const_input_values` only because
     /// constant strings are too long to join (`lacks_long_const_string`), so
     /// that a use that needs the value can say why it is missing.
@@ -420,6 +428,9 @@ struct Analyzer<'r> {
     /// The loops around what is being analyzed, outermost first. A loop is around the
     /// condition of a `while` too, which it evaluates before every pass.
     loops_around: Vec<request_names::LoopAround>,
+    /// Counted loops whose ends are being analyzed. A read in the end
+    /// can see a later assignment from the body on the next check.
+    for_ends: Vec<HashSet<SymbolId>>,
     /// Arguments that already carry a `W0010`. An inlined helper is analyzed
     /// once per call, and each call would repeat the same warning.
     input_default_warnings: ReportedOnce,
@@ -885,6 +896,20 @@ const MAX_INLINE_DEPTH: usize = 64;
 /// Exceeding it is a structured `E0224`.
 const MAX_ANALYSIS_NESTING: u32 = 200;
 
+/// How many labels of a `switch` cost one unit of [`MAX_ANALYSIS_NESTING`].
+///
+/// The analyzer walks the arms of a `switch` in a loop, but the `if`s that they
+/// become nest one level for each label, and later passes recurse through them.
+/// Such a level takes about a third of the stack that a unit stands for: the
+/// 1 MiB stack of the browser package ends between 890 and 990 labels. Three
+/// labels to a unit keep the longest `switch` near two-thirds of that stack, and
+/// a table of a few hundred labels still compiles.
+///
+/// This is measured on optimized builds. A debug build copies nested statements
+/// with much larger frames: a `switch` over an enum or inside several function
+/// calls needs more than a 2 MiB thread from about 330 labels on.
+const SWITCH_LABELS_PER_UNIT: usize = 3;
+
 /// How deeply the tree of a `request.security` expression may nest once the
 /// variables it reads are replaced by their values.
 ///
@@ -1167,6 +1192,8 @@ impl<'r> Analyzer<'r> {
             input_color_property_transparencies: HashMap::new(),
             const_input_property_transparencies: HashMap::new(),
             const_input_values: HashMap::new(),
+            user_function_values: 0,
+            consts_from_user_functions: HashSet::new(),
             long_const_strings: HashSet::new(),
             long_const_string_reported: false,
             ints_from_input_defaults: HashSet::new(),
@@ -1189,6 +1216,7 @@ impl<'r> Analyzer<'r> {
             inside_request: false,
             names: request_names::NamesFound::default(),
             loops_around: Vec::new(),
+            for_ends: Vec::new(),
             input_default_warnings: ReportedOnce::default(),
             held_input_display_bits: HashMap::new(),
             default_display_masks: HashMap::new(),
@@ -1279,6 +1307,16 @@ impl<'r> Analyzer<'r> {
     /// caller must then not recurse. A `true` result is paired with
     /// [`Self::leave_nesting`].
     fn enter_nesting(&mut self, cost: u32, span: Span) -> bool {
+        self.enter_nesting_with(
+            cost,
+            span,
+            "assign part of the expression to a variable, or flatten the nested \
+             blocks or function calls",
+        )
+    }
+
+    /// [`Self::enter_nesting`], with the `advice` that fits the construct.
+    fn enter_nesting_with(&mut self, cost: u32, span: Span, advice: &str) -> bool {
         if self.nesting + cost > MAX_ANALYSIS_NESTING {
             if !std::mem::replace(&mut self.nesting_reported, true) {
                 let through_calls = if self.call_stack.is_empty() {
@@ -1295,10 +1333,7 @@ impl<'r> Analyzer<'r> {
                                  {MAX_ANALYSIS_NESTING}-level limit here{through_calls}"
                             ),
                         )
-                        .with_note(
-                            "assign part of the expression to a variable, or flatten the nested \
-                             blocks or function calls",
-                        ),
+                        .with_note(advice),
                 );
             }
             return false;

@@ -194,6 +194,46 @@ fn input_kind_qualifier(kind: InputKind) -> Qualifier {
 }
 
 impl<'r> Analyzer<'r> {
+    /// The constant folder takes only the selected arm of a ternary. Both
+    /// arms were type-checked, but only that arm and the condition contribute
+    /// to an input default. Drop the other arm's function result reads.
+    pub(crate) fn keep_selected_default_origin(
+        &mut self,
+        condition: &HirExpr,
+        else_first: bool,
+        before_first: usize,
+        before_second: usize,
+    ) {
+        if self.user_function_values == before_first {
+            return;
+        }
+        if let Some(InputValue::Bool(take_then)) = self.const_input_value_from_hir(condition) {
+            if take_then != else_first {
+                self.user_function_values = before_second;
+            } else {
+                self.user_function_values -= before_second - before_first;
+            }
+        }
+    }
+
+    /// A constant left side can decide `and` or `or` alone. The constant
+    /// folder then skips the right side, so drop its function result reads.
+    #[inline(never)]
+    pub(crate) fn drop_skipped_default_origin(
+        &mut self,
+        op: ast::BinaryOp,
+        lhs: &HirExpr,
+        before_rhs: usize,
+    ) {
+        if self.user_function_values == before_rhs {
+            return;
+        }
+        let deciding = op == ast::BinaryOp::Or;
+        if self.const_input_value_from_hir(lhs) == Some(InputValue::Bool(deciding)) {
+            self.user_function_values = before_rhs;
+        }
+    }
+
     /// Analyze the generic `input(defval, ...)` overload. Dispatches on the
     /// `defval` literal's type to the matching namespaced input kind, then
     /// reuses the shared `input.*` machinery (a semantics-level desugar; the
@@ -226,16 +266,15 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         };
         // `input.source` is the one generic overload whose default is
-        // deliberately series-qualified. Every scalar overload accepts any
-        // expression whose *result* is const, including const aliases and
-        // const-returning pure calls; classify that evaluated value rather
-        // than matching a handful of literal AST shapes.
+        // deliberately series-qualified. Infer scalar types from the folded
+        // value. Keep its origin for the same default check as input.*.
         let source = match Self::ungroup_expr(defval_arg) {
             ast::Expr::Ident(ident) => self
                 .resolve_input_source_ident(ident)
                 .map(InputValue::Source),
             _ => None,
         };
+        let functions_before = self.user_function_values;
         let evaluated = source.or_else(|| self.eval_const_input_expr(defval_arg));
         let target: Option<&'static str> = match &evaluated {
             Some(InputValue::Int(_)) => Some("input.int"),
@@ -273,7 +312,8 @@ impl<'r> Analyzer<'r> {
         // Generic `input()` has its own parameter lists: it does not
         // accept `confirm`, and its source overload places `tooltip` after
         // `inline` and `group`. Do not bind it through the namespaced target.
-        self.analyze_input_call_impl("input", kind, args, span, true, evaluated)
+        let default = evaluated.map(|value| (value, self.user_function_values != functions_before));
+        self.analyze_input_call_impl("input", kind, args, span, default)
     }
 
     /// Analyze an `input.*(...)` declaration. Binds arguments (positional +
@@ -289,7 +329,7 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
-        self.analyze_input_call_impl(func.name, kind, args, span, false, None)
+        self.analyze_input_call_impl(func.name, kind, args, span, None)
     }
 
     fn analyze_input_call_impl(
@@ -298,9 +338,9 @@ impl<'r> Analyzer<'r> {
         kind: InputKind,
         args: &[ast::CallArg],
         span: Span,
-        generic: bool,
-        precomputed_defval: Option<InputValue>,
+        generic_default: Option<(InputValue, bool)>,
     ) -> HirExpr {
+        let generic = generic_default.is_some();
         // Several input widgets return the same `input string` runtime type.
         // Keep that source-level widget identity independent of `InputKind`
         // so that no VM or qualifier behavior changes.
@@ -366,11 +406,24 @@ impl<'r> Analyzer<'r> {
 
         // Evaluate the default and the title (shared by every kind).
         let defval_arg = bound[0].expect("defval presence checked above");
-        let Some(defval) = precomputed_defval
-            .or_else(|| self.eval_input_value(callee, "defval", kind, defval_arg))
-        else {
+        let Some((defval, from_user_function)) = generic_default.or_else(|| {
+            let functions_before = self.user_function_values;
+            let value = self.eval_input_value(callee, "defval", kind, defval_arg)?;
+            Some((value, self.user_function_values != functions_before))
+        }) else {
             return self.error_expr(span);
         };
+        // Only the default has this extra restriction. A function result
+        // can still be const elsewhere, including in an `active` expression.
+        if from_user_function {
+            self.error(
+                codes::E0230,
+                format!("`{callee}` cannot use a user-defined function result as its `defval`"),
+                defval_arg.span(),
+                "use a constant computed without a user-defined function",
+            );
+            return self.error_expr(span);
+        }
         let title = match bound.get(1).copied().flatten() {
             None => None,
             Some(arg) => match self.eval_const_string(callee, "title", arg) {

@@ -1716,6 +1716,20 @@ impl<'s> Parser<'s> {
     /// one statement, plus any further ones joined by the `,` separator
     /// (`f(x) => y = x * 2, y + 1`). The last statement is the body's value.
     fn parse_inline_stmts(&mut self) -> Option<Vec<Stmt>> {
+        // An inline switch arm can itself start a switch. Count the body
+        // just as we would if its statements started on the next line.
+        if self.block_depth >= MAX_BLOCK_DEPTH {
+            self.error(self.peek().span, "block is nested too deeply");
+            self.synchronize();
+            return None;
+        }
+        self.block_depth += 1;
+        let body = self.parse_inline_body();
+        self.block_depth -= 1;
+        body
+    }
+
+    fn parse_inline_body(&mut self) -> Option<Vec<Stmt>> {
         let mut body = vec![self.parse_stmt()?];
         while std::mem::take(&mut self.stmt_continues_on_line) {
             body.push(self.parse_stmt()?);
