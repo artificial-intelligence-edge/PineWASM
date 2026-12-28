@@ -7916,13 +7916,15 @@ impl Vm {
     }
 
     /// Stop the run when the feed's bars cannot be grouped into `seconds`
-    /// buckets yet ([`MarketData::bucket_refusal`]).
+    /// buckets yet ([`MarketData::bucket_refusal`]). `scan` remembers which
+    /// bars of the whole feed the checks have read.
     fn refuse_unsettled_buckets(
         &self,
         what: &str,
         seconds: i64,
         calendar: resample::CalendarAlignment,
         host_feeds: bool,
+        scan: &mut resample::FeedScan,
         pc: usize,
     ) -> Result<(), RuntimeError> {
         // Non-relative requests prefer the matching host feed. Its final
@@ -7951,7 +7953,8 @@ impl Vm {
             };
             run.bucket_refusal(seconds, calendar, host_feeds)
         } else {
-            self.data.bucket_refusal(seconds, calendar, host_feeds)
+            self.data
+                .bucket_refusal_with(seconds, calendar, host_feeds, scan)
         };
         match refusal {
             Some(reason) => Err(self.fail(
@@ -8016,7 +8019,14 @@ impl Vm {
         }
         if !self.security_memo.contains_key(&key) {
             if !chart_relative {
-                self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
+                self.refuse_unsettled_buckets(
+                    "request.security",
+                    htf_seconds,
+                    calendar,
+                    true,
+                    &mut resample::FeedScan::default(),
+                    pc,
+                )?;
             }
             self.charge_extra_work(budget, self.bars as u64, pc)?;
             self.charge_extra_work(
@@ -8090,7 +8100,14 @@ impl Vm {
         }
         if !self.security_expr_memo.contains_key(&key) {
             if !chart_relative {
-                self.refuse_unsettled_buckets("request.security", htf_seconds, calendar, true, pc)?;
+                self.refuse_unsettled_buckets(
+                    "request.security",
+                    htf_seconds,
+                    calendar,
+                    true,
+                    &mut resample::FeedScan::default(),
+                    pc,
+                )?;
             }
             self.charge_extra_work(
                 budget,
@@ -8971,6 +8988,7 @@ impl Vm {
                 anchor_seconds,
                 resample::CalendarAlignment::Fixed,
                 false,
+                &mut resample::FeedScan::default(),
                 pc,
             )?;
             self.charge_extra_work(budget, self.bars as u64, pc)?;

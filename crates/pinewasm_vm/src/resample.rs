@@ -33,8 +33,7 @@ mod time_offsets;
 pub(crate) use time_offsets::{calendar_bucket_end, ChartGrid};
 
 use crate::{
-    session::{civil_from_epoch_ms, timeframe_parts},
-    timeframe_in_seconds, MarketData,
+    chart_calendar_alignment, session::civil_from_epoch_ms, timeframe_in_seconds, MarketData,
 };
 
 /// Why a requested `request.security` timeframe is invalid for resampling.
@@ -668,12 +667,7 @@ pub fn resample(data: &MarketData, htf_seconds: i64) -> Resampled {
     if let Some(session) = intraday_session(data, htf_seconds) {
         return resample_day_session(data, session, fixed_step_ms(htf_seconds));
     }
-    // A bucket no longer than the chart's period groups on its own grid, so
-    // on an off-grid feed two chart bars can share one; a chart-relative
-    // request reads the chart's own bars instead of these buckets. Read
-    // on the first bar's offset, so a repeated wall-clock hour (clocks going
-    // back) cannot merge two bars into one bucket.
-    let (bars, bucket_of) = if htf_seconds <= timeframe_in_seconds(&data.timeframe) {
+    let (bars, bucket_of) = if keeps_first_offset(data, htf_seconds) {
         let offset_ms = match data.bars() {
             0 => 0,
             _ => data
@@ -685,6 +679,28 @@ pub fn resample(data: &MarketData, htf_seconds: i64) -> Resampled {
         resample_fixed_kernel(&LocalAxis(data), &OhlcvSource(data), htf_seconds, 0)
     };
     Resampled { bars, bucket_of }
+}
+
+/// Whether buckets of `seconds` follow the exchange's offset at the first bar
+/// through every clock change. One no longer than the chart's period does: it
+/// groups on its own grid, so on an off-grid feed two chart bars can share one,
+/// but a repeated wall-clock hour (clocks going back) must not merge two. A
+/// chart-relative request reads the chart's own bars instead of these buckets.
+fn keeps_first_offset(data: &MarketData, seconds: i64) -> bool {
+    seconds <= timeframe_in_seconds(&data.timeframe)
+}
+
+/// The fixed-width bucket of `time`, a bar of `data` or one after its last.
+/// `first_offset` is what [`keeps_first_offset`] says of the width.
+fn fixed_id_at(data: &MarketData, time: i64, step_ms: i64, first_offset: bool) -> i64 {
+    let first = data.time_at(0);
+    let offset_ms = |at| data.exchange_offset_at(at).saturating_mul(1000);
+    if first_offset {
+        fixed_bucket_id(time, first, step_ms, offset_ms(first))
+    } else {
+        let local = |at: i64| at.saturating_add(offset_ms(at));
+        fixed_bucket_id(local(time), local(first), step_ms, 0)
+    }
 }
 
 /// The session whose opens start the buckets of `seconds`: a day session, for
@@ -966,16 +982,9 @@ impl MarketData {
         {
             return None;
         }
-        let (chart_multiplier, chart_unit) = timeframe_parts(&self.timeframe);
-        let chart_count = u32::try_from(chart_multiplier).unwrap_or(u32::MAX).max(1);
-        let chart_calendar = match chart_unit {
-            Some('M') => CalendarAlignment::Months(chart_count),
-            Some('W') => CalendarAlignment::Weeks(chart_count),
-            _ => CalendarAlignment::Fixed,
-        };
         let own_or_lower = match calendar {
             CalendarAlignment::Fixed => seconds <= timeframe_in_seconds(&self.timeframe),
-            _ => calendar == chart_calendar,
+            _ => calendar == chart_calendar_alignment(&self.timeframe),
         };
         if own_or_lower {
             return None;
@@ -1162,28 +1171,19 @@ impl MarketData {
         timeframe: &str,
         scan: &mut FeedScan,
     ) -> Option<String> {
-        let (multiplier, unit) = timeframe_parts(timeframe);
-        let count = u32::try_from(multiplier).unwrap_or(u32::MAX);
-        let calendar = match unit {
-            Some('M') => CalendarAlignment::Months(count),
-            Some('W') => CalendarAlignment::Weeks(count),
-            _ => CalendarAlignment::Fixed,
-        };
-        self.bucket_refusal_with(timeframe_in_seconds(timeframe), calendar, false, scan)
+        // `time` groups the chart's own bars (`BucketOpens`); it never reads
+        // a host-supplied requested feed.
+        self.bucket_refusal_with(
+            timeframe_in_seconds(timeframe),
+            chart_calendar_alignment(timeframe),
+            false,
+            scan,
+        )
     }
 
     /// [`Self::bucket_refusal`] for a timeframe string.
     pub(crate) fn timeframe_bucket_refusal(&self, timeframe: &str) -> Option<String> {
-        let (multiplier, unit) = timeframe_parts(timeframe);
-        let count = u32::try_from(multiplier).unwrap_or(u32::MAX);
-        let calendar = match unit {
-            Some('M') => CalendarAlignment::Months(count),
-            Some('W') => CalendarAlignment::Weeks(count),
-            _ => CalendarAlignment::Fixed,
-        };
-        // `time` groups the chart's own bars (`BucketOpens`); it never reads
-        // a host-supplied requested feed.
-        self.bucket_refusal(timeframe_in_seconds(timeframe), calendar, false)
+        self.timeframe_bucket_refusal_incremental(timeframe, &mut FeedScan::default())
     }
 }
 
@@ -1198,24 +1198,24 @@ pub(crate) fn resample_days_or_fixed(data: &MarketData, seconds: i64) -> Resampl
 
 /// Resample a timeframe while preserving calendar week/month identity.
 pub fn resample_timeframe(data: &MarketData, timeframe: &str) -> Resampled {
-    let (multiplier, unit) = timeframe_parts(timeframe);
-    let count = u32::try_from(multiplier).unwrap_or(u32::MAX);
-    match unit {
-        Some('M') => resample_calendar_months(data, count),
-        Some('W') => resample_calendar_weeks(data, count),
-        _ => resample(data, timeframe_in_seconds(timeframe)),
+    match chart_calendar_alignment(timeframe) {
+        CalendarAlignment::Months(count) => resample_calendar_months(data, count),
+        CalendarAlignment::Weeks(count) => resample_calendar_weeks(data, count),
+        CalendarAlignment::Fixed => resample(data, timeframe_in_seconds(timeframe)),
     }
 }
 
 /// How [`resample_timeframe`] assigns one chart bar to a bucket, resolved
-/// once per timeframe. A bar's bucket id reads only that bar (and, for a
-/// fixed width of a day or more, the first bar's open), so appending bars never moves an
-/// earlier bar to another bucket unless the append also brings the
-/// trading-day lane that calendar buckets read ([`BucketOpens`]).
+/// once per timeframe. A bar's bucket id reads only that bar and, for a fixed
+/// width that is at least a day or no longer than the chart's, the first bar's
+/// open. So appending bars never moves an earlier bar to another bucket unless
+/// the append also brings the trading-day lane that calendar buckets read
+/// ([`BucketOpens`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TimeframeBuckets {
-    /// Fixed-width buckets on the exchange clock ([`resample`]).
-    Fixed { step_ms: i64 },
+    /// Fixed-width buckets on the exchange clock ([`resample`]), or on the
+    /// clock of the first bar's offset ([`keeps_first_offset`]).
+    Fixed { step_ms: i64, first_offset: bool },
     /// Intraday buckets that start at a day session's open
     /// ([`resample_day_session`]).
     Session { session: DaySession, width_ms: i64 },
@@ -1228,14 +1228,11 @@ enum TimeframeBuckets {
 impl TimeframeBuckets {
     /// The grouping [`resample_timeframe`] selects for `timeframe` on `data`.
     fn new(data: &MarketData, timeframe: &str) -> Self {
-        let (multiplier, unit) = timeframe_parts(timeframe);
-        let count = u32::try_from(multiplier).unwrap_or(u32::MAX);
-        let calendar = match unit {
-            Some('M') => CalendarAlignment::Months(count),
-            Some('W') => CalendarAlignment::Weeks(count),
-            _ => CalendarAlignment::Fixed,
-        };
-        Self::resolved(data, timeframe_in_seconds(timeframe), calendar)
+        Self::resolved(
+            data,
+            timeframe_in_seconds(timeframe),
+            chart_calendar_alignment(timeframe),
+        )
     }
 
     fn resolved(data: &MarketData, seconds: i64, calendar: CalendarAlignment) -> Self {
@@ -1255,7 +1252,10 @@ impl TimeframeBuckets {
                         session,
                         width_ms: step_ms,
                     },
-                    None => Self::Fixed { step_ms },
+                    None => Self::Fixed {
+                        step_ms,
+                        first_offset: keeps_first_offset(data, seconds),
+                    },
                 }
             }
         }
@@ -1265,12 +1265,13 @@ impl TimeframeBuckets {
     /// lane settles which day a bar belongs to.
     fn bucket_id(self, data: &MarketData, i: usize) -> i64 {
         match self {
-            Self::Fixed { step_ms } if step_ms == DAY_MS && !data.trading_day.is_empty() => {
+            Self::Fixed { step_ms, .. } if step_ms == DAY_MS && !data.trading_day.is_empty() => {
                 data.trading_day[i]
             }
-            Self::Fixed { step_ms } => {
-                fixed_bucket_id(data.local_time_at(i), data.local_time_at(0), step_ms, 0)
-            }
+            Self::Fixed {
+                step_ms,
+                first_offset,
+            } => fixed_id_at(data, data.time_at(i), step_ms, first_offset),
             Self::Session { session, width_ms } => session_bucket_open(data, session, width_ms, i),
             Self::Months { months, dates } => calendar_month_bucket_id(dates, data, i, months),
             Self::Weeks { weeks, dates } => week_bucket_of_day(dates.of(data, i), weeks),
@@ -1305,19 +1306,12 @@ impl LiveBuckets {
     pub(crate) fn refresh(&mut self, data: &MarketData, timeframe: crate::SecurityTimeframe) {
         let (seconds, calendar, relative) = timeframe;
         let grouping = TimeframeBuckets::resolved(data, seconds, calendar);
-        let id = |i| match grouping {
-            _ if relative => i as i64,
-            // Like resample(), a literal of at most the chart width keeps
-            // the first bar's offset across exchange clock changes.
-            TimeframeBuckets::Fixed { step_ms }
-                if seconds <= timeframe_in_seconds(&data.timeframe)
-                    && (step_ms != DAY_MS || data.trading_day.is_empty()) =>
-            {
-                let first = data.time_at(0);
-                let offset = data.exchange_offset_at(first).saturating_mul(1000);
-                fixed_bucket_id(data.time_at(i), first, step_ms, offset)
+        let id = |i| {
+            if relative {
+                i as i64
+            } else {
+                grouping.bucket_id(data, i)
             }
-            _ => grouping.bucket_id(data, i),
         };
         let from = self.first_changed();
         if self.bars.pop().is_some() {
@@ -1457,7 +1451,7 @@ impl BucketOpens {
     fn regroups(&self, data: &MarketData) -> bool {
         // Calendar buckets, and days, read the lane.
         let calendar = match self.buckets {
-            TimeframeBuckets::Fixed { step_ms } => step_ms == DAY_MS,
+            TimeframeBuckets::Fixed { step_ms, .. } => step_ms == DAY_MS,
             TimeframeBuckets::Session { .. } => false,
             TimeframeBuckets::Months { .. } | TimeframeBuckets::Weeks { .. } => true,
         };
@@ -4281,8 +4275,10 @@ mod bucket_opens_tests {
     /// Whether `timeframe`'s buckets read the trading-day lane: weeks,
     /// months and single days.
     fn is_calendar(timeframe: &str) -> bool {
-        matches!(timeframe_parts(timeframe).1, Some('W' | 'M'))
-            || timeframe_in_seconds(timeframe) == 86_400
+        matches!(
+            crate::session::timeframe_parts(timeframe).1,
+            Some('W' | 'M')
+        ) || timeframe_in_seconds(timeframe) == 86_400
     }
 
     #[test]

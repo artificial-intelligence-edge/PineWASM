@@ -1,4 +1,7 @@
-"""Names and fixed locations of system tools, shared by the identity scripts."""
+"""Names and fixed locations of system tools, shared by the identity scripts.
+
+They import this module from their own folder, so `python3 -I` cannot run them.
+"""
 
 import os
 from pathlib import Path

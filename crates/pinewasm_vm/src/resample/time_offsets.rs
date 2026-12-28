@@ -23,7 +23,11 @@ impl TimeframeBuckets {
     pub(super) fn uses_calendar(self) -> bool {
         matches!(
             self,
-            Self::Fixed { step_ms: DAY_MS } | Self::Weeks { .. } | Self::Months { .. }
+            Self::Fixed {
+                step_ms: DAY_MS,
+                ..
+            } | Self::Weeks { .. }
+                | Self::Months { .. }
         )
     }
 
@@ -31,7 +35,9 @@ impl TimeframeBuckets {
     /// multiple weeks stops at the first Monday of the following year.
     fn dates(self, id: i64) -> Option<Dates> {
         match self {
-            Self::Fixed { step_ms: DAY_MS } => Some(Dates {
+            Self::Fixed {
+                step_ms: DAY_MS, ..
+            } => Some(Dates {
                 start: id,
                 end: id + 1,
             }),
@@ -54,7 +60,10 @@ impl TimeframeBuckets {
     /// The key used by the resampler. For daily offsets, use the date
     /// itself in place of its distance from the feed's first midnight.
     fn key(self, data: &MarketData, bar: usize) -> i64 {
-        if let Self::Fixed { step_ms: DAY_MS } = self {
+        if let Self::Fixed {
+            step_ms: DAY_MS, ..
+        } = self
+        {
             data.trading_day_at(bar).div_euclid(DAY_MS)
         } else {
             self.bucket_id(data, bar)
@@ -63,7 +72,9 @@ impl TimeframeBuckets {
 
     fn shifted(self, period: Dates, steps: i64, shape: SessionShape) -> Option<Dates> {
         match self {
-            Self::Fixed { step_ms: DAY_MS } => self.dates(match shape.trading_day() {
+            Self::Fixed {
+                step_ms: DAY_MS, ..
+            } => self.dates(match shape.trading_day() {
                 Some(hours) => hours.after(period.start, steps),
                 None => period.start + steps,
             }),
@@ -281,11 +292,15 @@ impl TimeframeBuckets {
         let (shape, width) = (*shape, *width);
         let local = grid.local(open);
         let own_day = local.div_euclid(DAY_MS);
-        if let Self::Fixed { step_ms } = self {
+        if let Self::Fixed {
+            step_ms,
+            first_offset,
+        } = self
+        {
             return Some(if step_ms == DAY_MS {
                 own_day
             } else {
-                super::fixed_bucket_id(local, data.local_time_at(0), step_ms, 0)
+                super::fixed_id_at(data, open, step_ms, first_offset)
             });
         }
         let day = if !data.trading_day.is_empty() {
@@ -372,7 +387,7 @@ impl BucketOpens {
             let dates = self.buckets.shifted(target, steps, grid.shape)?;
             return dates.times(grid.shape, &grid.zone, (steps == 0).then_some(open));
         }
-        let TimeframeBuckets::Fixed { step_ms } = self.buckets else {
+        let TimeframeBuckets::Fixed { step_ms, .. } = self.buckets else {
             return None;
         };
         Some(data.fixed_bucket_times(open, step_ms, steps))

@@ -21,7 +21,7 @@ use pinewasm_mir::{heap::Heap, Value};
 use pinewasm_tz::{DaySession, SessionShape};
 
 use crate::{
-    resample::{self, CalendarAlignment, Gaps, HtfBar, Lookahead, Resampled},
+    resample::{self, CalendarAlignment, FeedScan, Gaps, HtfBar, Lookahead, Resampled},
     session::{timeframe_from_seconds, timeframe_in_seconds},
     value_as_f64, GcThresholds, MarketData, RunOptions, RuntimeError, RuntimeErrorKind,
     SecurityTimeframe, StateSnapshot, Vm, RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
@@ -159,9 +159,9 @@ struct KeptRun {
 
 #[cfg(test)]
 impl KeptRuns {
-    pub(crate) fn len(&self) -> usize {
-        // Check the incremental totals and both directions of the chain
-        // against the actual engines, including after collection and eviction.
+    /// How many engines are kept, after checking the incremental totals and
+    /// both directions of the chain against them.
+    pub(crate) fn checked_len(&self) -> usize {
         let mut newer = None;
         let mut next = self.newest;
         let mut checked = false;
@@ -746,7 +746,14 @@ impl Vm {
     ) -> Result<RequestProgramSeries, RuntimeError> {
         let (seconds, calendar, chart_relative) = read.timeframe;
         if !chart_relative {
-            self.refuse_unsettled_buckets("request.security", seconds, calendar, true, pc)?;
+            self.refuse_unsettled_buckets(
+                "request.security",
+                seconds,
+                calendar,
+                true,
+                &mut FeedScan::default(),
+                pc,
+            )?;
         }
         let outputs = self.program.request_programs[read.program as usize]
             .outputs
