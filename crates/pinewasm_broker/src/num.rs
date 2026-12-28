@@ -24,14 +24,15 @@
 //! `impl BrokerNum for f64` against the shipped broker through its public API
 //! where the kernel is reachable (FIFO close and plan, counters, `compute`,
 //! quantization), against verbatim copies of the shipped code, and against
-//! literal expected values (the sign, the FIFO cleanup constants).
+//! literal expected values (the sign, the FIFO loop's whole-step
+//! rounding).
 //!
 //! Numeric contract: the broker's contract is the shipped binary64 operation
 //! order. The Lean package proves the twins at an exact-integer instance of
 //! [`BrokerNum`] only. Those theorems do not transfer to the `f64` instance
-//! (FIFO roundoff cleanup and pro-rata commission have no integer
-//! counterpart), and nothing here makes a decimal or error-bound claim about
-//! `f64`.
+//! (whole-step rounding is the identity on integers, and pro-rata commission
+//! has no integer counterpart), and nothing here makes a decimal or
+//! error-bound claim about `f64`.
 
 /// The numeric operations the broker kernels use. `impl BrokerNum for f64`
 /// is the shipped reading (each method is the primitive `f64` expression the
@@ -53,14 +54,10 @@ pub trait BrokerNum: Copy {
     fn eq_zero(a: Self) -> bool;
     fn eq(a: Self, b: Self) -> bool;
     fn lt(a: Self, b: Self) -> bool;
-    fn le(a: Self, b: Self) -> bool;
-    /// The FIFO loop's "something left to close" test (`> 1e-12` in `f64`).
-    fn above_eps(a: Self) -> bool;
-    /// The FIFO loop's dust bound for a lot of `lot_qty` at increment
-    /// `mincontract`: a remainder at or below it removes the lot.
-    fn roundoff(lot_qty: Self, mincontract: Self) -> Self;
-    /// `floor_to_increment(qty, increment)`: quantity quantization.
-    fn quantize(qty: Self, increment: Self) -> Self;
+    /// `whole_steps(qty, increment)`: a sum or difference of whole-step
+    /// quantities without its binary rounding. The identity in exact
+    /// arithmetic.
+    fn whole_steps(qty: Self, increment: Self) -> Self;
 }
 
 /// The `f64` primitives behind `impl BrokerNum for f64`, one per method: the
@@ -116,31 +113,11 @@ mod f64_ops {
     pub(super) fn lt(a: f64, b: f64) -> bool {
         a < b
     }
-    pub(super) fn le(a: f64, b: f64) -> bool {
-        a <= b
-    }
-    pub(super) fn above_eps(a: f64) -> bool {
-        a > 1e-12
-    }
-    pub(super) fn roundoff(lot_qty: f64, mincontract: f64) -> f64 {
-        (lot_qty * f64::EPSILON * 8.0)
-            .max(1e-12)
-            .min(mincontract * 0.5)
-    }
-    /// A verbatim copy of `broker.rs`'s private `floor_to_increment`.
-    pub(super) fn quantize(qty: f64, increment: f64) -> f64 {
-        if !qty.is_finite() || qty <= 0.0 || !increment.is_finite() || increment <= 0.0 {
-            return 0.0;
-        }
-        let units = qty / increment;
-        if !units.is_finite() {
-            return qty;
-        }
-        // `units` is finite and positive here. Advancing its IEEE-754 bits is the
-        // MSRV-compatible equivalent of `f64::next_up()` for this domain.
-        let quantized = libm::floor(f64::from_bits(units.to_bits() + 1)) * increment;
-        if quantized.is_finite() {
-            quantized.max(0.0)
+    /// A verbatim copy of `broker.rs`'s private `whole_steps`.
+    pub(super) fn whole_steps(qty: f64, increment: f64) -> f64 {
+        let steps = libm::rint(qty / increment);
+        if steps.abs() < 2_251_799_813_685_248.0 {
+            steps * increment
         } else {
             qty
         }
@@ -196,17 +173,8 @@ impl BrokerNum for f64 {
     fn lt(a: Self, b: Self) -> bool {
         f64_ops::lt(a, b)
     }
-    fn le(a: Self, b: Self) -> bool {
-        f64_ops::le(a, b)
-    }
-    fn above_eps(a: Self) -> bool {
-        f64_ops::above_eps(a)
-    }
-    fn roundoff(lot_qty: Self, mincontract: Self) -> Self {
-        f64_ops::roundoff(lot_qty, mincontract)
-    }
-    fn quantize(qty: Self, increment: Self) -> Self {
-        f64_ops::quantize(qty, increment)
+    fn whole_steps(qty: Self, increment: Self) -> Self {
+        f64_ops::whole_steps(qty, increment)
     }
 }
 
@@ -257,9 +225,9 @@ mod twins {
     }
 
     impl<Q: BrokerNum> QtyCtx<Q> {
-        /// `Broker::quantize_qty`.
-        pub fn quantize_qty(&self, qty: Q) -> Q {
-            Q::quantize(qty, self.mincontract)
+        /// `Broker::whole_steps`.
+        pub fn whole_steps(&self, qty: Q) -> Q {
+            Q::whole_steps(qty, self.mincontract)
         }
     }
 
@@ -293,7 +261,7 @@ mod twins {
         } else if order.is_entry {
             base_requested
         } else {
-            ctx.quantize_qty(Q::max0(Q::sub(base_requested, close_qty)))
+            Q::max0(ctx.whole_steps(Q::sub(base_requested, close_qty)))
         };
         (closing_capacity, close_qty, open_qty)
     }
@@ -327,7 +295,7 @@ mod twins {
         let mut filled_qty = Q::zero();
         if Q::gt_zero(close_qty) {
             let mut to_close = close_qty;
-            while Q::above_eps(to_close) && !lots.is_empty() {
+            while Q::gt_zero(to_close) && !lots.is_empty() {
                 let lot_index = 0;
                 let (lot_qty, dir) = {
                     let lot = &lots[lot_index];
@@ -339,16 +307,13 @@ mod twins {
                     lot: lots[lot_index].id,
                     qty: closed,
                 });
-                // Always clear a remainder that is indistinguishable from
-                // roundoff even when the request covers the whole position.
-                let new_qty = Q::sub(lot_qty, closed);
-                let qty_roundoff = Q::roundoff(lot_qty, ctx.mincontract);
-                if Q::le(new_qty, qty_roundoff) {
+                let new_qty = ctx.whole_steps(Q::sub(lot_qty, closed));
+                if !Q::gt_zero(new_qty) {
                     lots.remove(lot_index);
                 } else {
                     lots[lot_index].qty = Q::mul(new_qty, dir);
                 }
-                to_close = Q::sub(to_close, closed);
+                to_close = ctx.whole_steps(Q::sub(to_close, closed));
             }
         }
         filled_qty
@@ -479,12 +444,31 @@ mod twins {
 
 #[cfg(test)]
 mod tests {
-    use super::f64_ops::quantize as floor_to_increment;
+    use super::f64_ops::whole_steps;
     use super::*;
     use crate::{Broker, BrokerConfig, OrderMetadata};
     use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
+
+    /// A verbatim copy of `broker.rs`'s private `floor_to_increment`.
+    fn floor_to_increment(qty: f64, increment: f64) -> f64 {
+        if !qty.is_finite() || qty <= 0.0 || !increment.is_finite() || increment <= 0.0 {
+            return 0.0;
+        }
+        let units = qty / increment;
+        if !units.is_finite() {
+            return qty;
+        }
+        // `units` is finite and positive here. Advancing its IEEE-754 bits is the
+        // MSRV-compatible equivalent of `f64::next_up()` for this domain.
+        let quantized = libm::floor(f64::from_bits(units.to_bits() + 1)) * increment;
+        if quantized.is_finite() {
+            quantized.max(0.0)
+        } else {
+            qty
+        }
+    }
 
     /// Random-case count: the full count natively, a small one under Miri,
     /// whose soft-float interpreter is orders of magnitude slower.
@@ -604,8 +588,8 @@ mod tests {
         }
     }
 
-    /// The `execute_fill` plan, verbatim (with `quantize_qty`
-    /// inlined as `floor_to_increment(.., mincontract)`).
+    /// The `execute_fill` plan, verbatim (with `whole_steps`
+    /// called with `mincontract`).
     #[allow(clippy::float_cmp)]
     fn reference_plan(
         mincontract: f64,
@@ -634,7 +618,7 @@ mod tests {
         } else if is_entry {
             base_requested
         } else {
-            floor_to_increment((base_requested - close_qty).max(0.0), mincontract)
+            whole_steps(base_requested - close_qty, mincontract).max(0.0)
         };
         (closing_capacity, close_qty, open_qty)
     }
@@ -676,7 +660,7 @@ mod tests {
         let mut filled_qty = 0.0;
         if close_qty > 0.0 {
             let mut to_close = close_qty;
-            while to_close > 1e-12 && !lots.is_empty() {
+            while to_close > 0.0 && !lots.is_empty() {
                 let lot_index = 0;
                 let (lot_qty, dir) = {
                     let lot = &lots[lot_index];
@@ -688,16 +672,13 @@ mod tests {
                     lot: lots[lot_index].id,
                     qty: closed,
                 });
-                let new_qty = lot_qty - closed;
-                let qty_roundoff = (lot_qty * f64::EPSILON * 8.0)
-                    .max(1e-12)
-                    .min(mincontract * 0.5);
-                if new_qty <= qty_roundoff {
+                let new_qty = whole_steps(lot_qty - closed, mincontract);
+                if new_qty <= 0.0 {
                     lots.remove(lot_index);
                 } else {
                     lots[lot_index].qty = new_qty * dir;
                 }
-                to_close -= closed;
+                to_close = whole_steps(to_close - closed, mincontract);
             }
         }
         filled_qty
@@ -733,55 +714,47 @@ mod tests {
         }
     }
 
-    /// One long lot of `lot`, closed by `lot - remainder` at `mincontract`,
-    /// through the `f64` twin. Returns the surviving lot quantities.
-    fn fifo_remainder(lot: f64, remainder: f64, mincontract: f64) -> Vec<f64> {
-        let close = lot - remainder;
-        // The cases below pick remainders that `lot - close` reproduces exactly.
-        assert_eq!((lot - close).to_bits(), remainder.to_bits());
-        let mut lots = alloc::vec![QtyLot { id: 0, qty: lot }];
-        let mut rows = Vec::new();
-        let filled =
-            fifo_close_generic::<f64>(&QtyCtx { mincontract }, &mut lots, close, &mut rows);
-        assert_eq!(filled.to_bits(), close.to_bits());
-        assert_eq!(rows, [ClosedQty { lot: 0, qty: close }]);
-        lots.iter().map(|lot| lot.qty).collect()
-    }
-
-    /// The FIFO dust bound `(lot * EPSILON * 8).max(1e-12).min(mincontract / 2)`
-    /// and its inclusive comparison, pinned by literal outcomes, so a
-    /// change to the `f64` instance's constants cannot hide behind a reference
-    /// copy that changed with it.
+    /// The whole-step rounding of the FIFO loop, pinned by literal outcomes, so
+    /// a change to the `f64` instance cannot hide behind a reference copy that
+    /// changed with it.
     #[test]
     #[allow(clippy::float_cmp)]
-    fn fifo_roundoff_cleanup_constants_are_pinned() {
-        // Exact powers of two. `powi` is not correctly rounded by contract,
-        // and Miri perturbs it on purpose.
-        let two = |e: i64| f64::from_bits(((1023 + e) as u64) << 52);
-        // Absolute floor 1e-12: a small lot's relative bound (1.8e-15) is
-        // below it. A remainder in (1e-12, 1e-9] is a real remainder and
-        // stays; one at or below 1e-12 is dust and goes.
-        assert_eq!(fifo_remainder(1.0, two(-31), 1.0), [two(-31)]); // 4.7e-10
-        assert_eq!(fifo_remainder(1.0, two(-33), 1.0), [two(-33)]); // 1.2e-10
-        assert_eq!(fifo_remainder(1.0, two(-39), 1.0), [two(-39)]); // 1.8e-12
-        assert_eq!(fifo_remainder(1.0, two(-40), 1.0), [0.0; 0]); // 9.1e-13
-                                                                  // Relative bound, factor 8: for a lot of 2^20 it is exactly 2^-29
-                                                                  // (2^-30 with factor 4). A remainder strictly between the two is dust.
-        let lot = two(20);
-        assert_eq!(fifo_remainder(lot, 1.5 * two(-30), 1.0), [0.0; 0]);
-        // Inclusive comparison: a remainder exactly at the bound is dust; the
-        // next representable remainder above it stays.
-        assert_eq!(fifo_remainder(lot, two(-29), 1.0), [0.0; 0]);
-        let above = two(-29) + two(-33);
-        assert_eq!(fifo_remainder(lot, above, 1.0), [above]);
-        // Half-`mincontract` cap: with `mincontract = 2^-31` the bound drops
-        // to 2^-32, so the same 1.5 * 2^-30 remainder is real and stays, and
-        // a remainder exactly at the cap is dust.
+    fn fifo_whole_step_rounding_is_pinned() {
+        let close = |lots: &[f64], close: f64, mincontract: f64| {
+            let mut lots: Vec<QtyLot<f64>> = lots
+                .iter()
+                .zip(0..)
+                .map(|(&qty, id)| QtyLot { id, qty })
+                .collect();
+            let mut rows = Vec::new();
+            let ctx = QtyCtx { mincontract };
+            fifo_close_generic::<f64>(&ctx, &mut lots, close, &mut rows);
+            let left: Vec<f64> = lots.iter().map(|lot| lot.qty).collect();
+            let closed: Vec<f64> = rows.iter().map(|row| row.qty).collect();
+            (closed, left)
+        };
+        let three = 3.0 * 0.1;
+        // A lot's remainder: plain subtraction leaves a few units in the last
+        // place too much, or a remainder where nothing is left.
+        assert_eq!(close(&[three], 0.2, 0.1), ([0.2].into(), [0.1].into()));
+        assert_eq!(close(&[three], 0.3, 0.1), ([0.3].into(), Vec::new()));
+        // The request's remainder: 0.7 - 0.6 is just under 0.1, but takes all
+        // of a step from the next lot, and 0.3 of a lot of 0.3 takes nothing.
         assert_eq!(
-            fifo_remainder(lot, 1.5 * two(-30), two(-31)),
-            [1.5 * two(-30)]
+            close(&[0.6, 0.2], 0.7, 0.1),
+            ([0.6, 0.1].into(), [0.1].into())
         );
-        assert_eq!(fifo_remainder(lot, two(-32), two(-31)), [0.0; 0]);
+        assert_eq!(close(&[0.3, 0.2], three, 0.1), ([0.3].into(), [0.2].into()));
+        // One step stays, however large the lot.
+        let large = 1e15;
+        assert_eq!(
+            close(&[large], large - 1.0, 1.0),
+            ([large - 1.0].into(), [1.0].into())
+        );
+        // From 2^51 steps on, a quantity keeps its own value.
+        let limit = 2_251_799_813_685_248.0;
+        assert_eq!(f64::whole_steps(limit - 0.75, 1.0), limit - 1.0);
+        assert_eq!(f64::whole_steps(limit + 0.5, 1.0), limit + 0.5);
     }
 
     /// `strategy_metrics::compute`, verbatim, over bare P&L.
@@ -1008,7 +981,13 @@ mod tests {
             is_entry: false,
             reduce_only: false,
         };
-        let base = floor_to_increment(close, mincontract);
+        // An order for the whole position takes its exact quantity; any other
+        // is rounded down to the increment.
+        let base = if (close - position).abs() <= position * f64::EPSILON * 8.0 {
+            position
+        } else {
+            floor_to_increment(close, mincontract)
+        };
         let (_, close_qty, open_qty) = fill_plan_generic(&ctx, order, position, -1.0, base);
         let mut lots: Vec<QtyLot<f64>> = before
             .iter()
@@ -1084,7 +1063,7 @@ mod tests {
 
     #[test]
     fn quantize_copy_matches_the_shipped_order_sizing() {
-        // `f64_ops::quantize` is a copy of the private `floor_to_increment`.
+        // `floor_to_increment` here is a copy of the broker's private function.
         // The shipped broker sizes an explicit `strategy.order` quantity with
         // that function, so the filled position is its observable value.
         let mut rng = Rng(0x0fa7_71c3_0000_0001);

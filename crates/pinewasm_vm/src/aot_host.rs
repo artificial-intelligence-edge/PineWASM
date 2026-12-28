@@ -192,6 +192,9 @@ pub struct SiteSpec {
 /// definition, per instruction.
 pub struct VmHost {
     core: HostCore<VmRuntime>,
+    /// Cached on the first imported color input read. The program is
+    /// immutable across resets, so the proof applies to every run.
+    pack_color_inputs: Option<bool>,
     /// The decoded operands of the call in progress; kept so a call does
     /// not allocate a vector for them.
     operands: Vec<Value>,
@@ -203,7 +206,7 @@ pub struct VmHost {
 /// The cell state of a host linked into its module.
 struct Linked {
     /// The handle of each run string: equal strings share one.
-    strings: std::collections::HashMap<String, u32>,
+    strings: std::collections::HashMap<Box<str>, u32>,
     /// Full colors, which a packed cell cannot hold.
     colors: color_cells::ColorCells,
 }
@@ -331,6 +334,7 @@ impl VmHost {
     ) -> VmHost {
         VmHost {
             core: fresh_host(Arc::new(program), data, Arc::new(options), bars, sites),
+            pack_color_inputs: None,
             operands: Vec::new(),
             linked: None,
         }
@@ -350,7 +354,8 @@ impl VmHost {
     /// A color that a packed cell cannot hold (a fractional transparency, a
     /// color read from a color input) gets a handle into a run-local table
     /// instead of failing the call. A module that imports its host has no
-    /// such handles: there the same color still ends the native run.
+    /// such handles. It can pack a color input only when the program
+    /// cannot observe its identity and its transparency is representable.
     #[must_use]
     pub fn linked(mut self) -> VmHost {
         self.linked = Some(Linked::new(&self.core.strings));
@@ -383,23 +388,28 @@ impl VmHost {
         }
     }
 
-    fn encode(&mut self, value: &Value, tag: u8) -> Result<i64, String> {
+    fn encode(&mut self, value: Value, tag: u8) -> Result<i64, String> {
+        use std::collections::hash_map::Entry;
+
         match (&mut self.linked, tag, value) {
-            (Some(linked), tag::COLOR, _) => linked.colors.encode(value),
+            (Some(linked), tag::COLOR, value) => linked.colors.encode(&value),
             (Some(linked), tag::STR, Value::String(text)) => {
-                if let Some(&handle) = linked.strings.get(text) {
-                    return Ok(i64::from(handle));
-                }
+                // Keep the result as the lookup key. Boxed strings discard
+                // any spare capacity left by the operation that made them.
+                let entry = match linked.strings.entry(text.into_boxed_str()) {
+                    Entry::Occupied(found) => return Ok(i64::from(*found.get())),
+                    Entry::Vacant(entry) => entry,
+                };
                 // A handle travels in a cell as a non-negative `i32`.
                 let handle = i32::try_from(self.core.strings.len())
                     .ok()
                     .and_then(|handle| u32::try_from(handle).ok())
                     .ok_or_else(|| "string table overflow".to_string())?;
-                self.core.strings.push(text.clone());
-                linked.strings.insert(text.clone(), handle);
+                self.core.strings.push(entry.key().as_ref().to_owned());
+                entry.insert(handle);
                 Ok(i64::from(handle))
             }
-            _ => encode_cell(value, tag, &mut self.core.strings),
+            (_, _, value) => encode_cell(&value, tag, &mut self.core.strings),
         }
     }
 
@@ -428,7 +438,7 @@ impl VmHost {
             .enter(&self.core.program, &self.core.options, self.core.bars, 0)
             .resolve_input(input, 0)
             .map_err(|error| error.message)?;
-        self.encode(&value, tag).map(Some)
+        self.encode(value, tag).map(Some)
     }
 
     /// Decode a complete color lane and select its palette entries through
@@ -1014,11 +1024,11 @@ impl VmHost {
 
 /// The handle of each string of `strings`: the first entry holding a text
 /// names it, as a constant pool that repeats a text would have it.
-fn string_index(strings: &[String]) -> std::collections::HashMap<String, u32> {
+fn string_index(strings: &[String]) -> std::collections::HashMap<Box<str>, u32> {
     let mut index = std::collections::HashMap::with_capacity(strings.len());
     for (handle, text) in strings.iter().enumerate() {
         if let Ok(handle) = u32::try_from(handle) {
-            index.entry(text.clone()).or_insert(handle);
+            index.entry(Box::from(text.as_str())).or_insert(handle);
         }
     }
     index
@@ -1199,11 +1209,31 @@ impl CallEffects for CallCtx<'_> {
 
     fn encode_result(&mut self, site: u32) -> Option<i64> {
         let t = self.host.core.sites[site as usize].ret?;
-        let Some(value) = self.result.take() else {
+        let Some(mut value) = self.result.take() else {
             self.host.core.mismatch = Some(format!("site {site} produced no result"));
             return None;
         };
-        match self.host.encode(&value, t) {
+        // Do not relax encode_cell for arbitrary colors. Only the original
+        // input read may drop an unobservable origin. Fractional overrides
+        // still trigger an ABI mismatch and a replay on the interpreter.
+        if let (None, tag::COLOR, Value::Color { input_origin, .. }) =
+            (&self.host.linked, t, &mut value)
+        {
+            let core = &self.host.core;
+            let pc = core.sites[site as usize].pc as usize;
+            let input_read = matches!(
+                core.program.main().code.get(pc),
+                Some(pinewasm_csil::CsilInstr::ReadInput { input }) if *input_origin == Some(*input)
+            );
+            if input_read
+                && *self.host.pack_color_inputs.get_or_insert_with(|| {
+                    pinewasm_csil::flow::color_input_identity_unobserved(&core.program)
+                })
+            {
+                *input_origin = None;
+            }
+        }
+        match self.host.encode(value, t) {
             Ok(cell) => Some(cell),
             Err(why) => {
                 self.host.core.mismatch = Some(format!("site {site} result: {why}"));
@@ -2016,6 +2046,71 @@ mod tests {
         host.reset();
         assert_eq!(host.core.strings.len(), constants.len());
         assert_eq!(concat(&mut host, b, a), constants.len() as i64);
+    }
+
+    #[test]
+    fn linked_string_results_keep_one_handle_through_table_growth() {
+        let source = "//@version=6\nindicator(\"t\")\nx = \"a\" + \"b\"\nplot(str.length(x))\n";
+        let mut host = concat_host(source).linked();
+        let initial = host.core.strings.len();
+        for i in 0..512 {
+            let mut text = String::with_capacity(1024);
+            text.push_str(&format!("αβ{i}"));
+            let id = host.encode(Value::String(text), tag::STR).unwrap();
+            assert_eq!(id as usize, initial + i);
+        }
+        for i in (0..512).rev() {
+            let text = format!("αβ{i}");
+            let id = host.encode(Value::String(text.clone()), tag::STR).unwrap();
+            assert_eq!(id as usize, initial + i);
+            assert_eq!(host.string(id), Some(text.as_str()));
+            assert_eq!(host.core.strings[id as usize].capacity(), text.len());
+        }
+        assert_eq!(host.core.strings.len(), initial + 512);
+        assert!(host.strings_are_distinct());
+        assert_eq!(host.encode(Value::Na, tag::STR), Ok(-1));
+    }
+
+    #[test]
+    fn repeated_max_length_concatenations_charge_every_hit() {
+        let source = "//@version=6\nindicator(\"t\")\nx = \"a\" + \"b\"\nplot(str.length(x))\n";
+        let mut host = concat_host(source).linked();
+        let bytes = crate::MAX_STRING_LEN;
+        let half = "λ".repeat(bytes / 4);
+        assert_eq!(half.len() * 2, bytes);
+        let operand = host.encode(Value::String(half), tag::STR).unwrap();
+        let result = host.core.strings.len();
+        host.core.options = std::sync::Arc::new(RunOptions {
+            max_string_bytes_per_run: 8 * bytes,
+            ..RunOptions::default()
+        });
+        for left in (0..8).rev() {
+            let mut cells = [bytes as i64 - 1, operand, operand];
+            let room = host.string_room();
+            assert_eq!(
+                host.vm_call_metered(0, 0, &mut cells, room),
+                left * bytes as i64
+            );
+            assert_eq!(cells[0], 0, "one instruction unit per additional byte");
+            assert_eq!(cells[1], result as i64);
+            assert_eq!(host.core.strings.len(), result + 1);
+            assert_eq!(host.core.strings[result].capacity(), bytes);
+        }
+        // Over the single-string limit, return na without a reservation.
+        let mut too_large = [0, operand, result as i64];
+        assert_eq!(host.vm_call_metered(0, 0, &mut too_large, 0), 0);
+        assert_eq!(too_large[1], -1);
+        // A repeated result at the limit still needs fresh string budget.
+        let mut cells = [bytes as i64 - 1, operand, operand];
+        assert_eq!(
+            host.vm_call_metered(0, 0, &mut cells, 0),
+            -i64::from(vm_status::HOST_ERROR)
+        );
+        assert_eq!(
+            host.take_error().unwrap().kind,
+            RuntimeErrorKind::StringLimitExceeded
+        );
+        assert_eq!(host.core.strings.len(), result + 1);
     }
 
     /// The program of `source` with `reference` as whether it carries its

@@ -132,6 +132,9 @@ struct Scan<'r, 'p> {
     loop_written: &'r HashSet<Span>,
     unresolved_control: u32,
     dynamic_control: u32,
+    /// A short-circuited operand participates in type checking, but its
+    /// writes and unknown call effects cannot change later control flow.
+    skipped_operand: bool,
     #[cfg(test)]
     operation_counts: OperationCounts,
 }
@@ -324,6 +327,7 @@ impl<'r, 'p> Scan<'r, 'p> {
             complete: true,
             unresolved_control: 0,
             dynamic_control: 0,
+            skipped_operand: false,
             #[cfg(test)]
             operation_counts: OperationCounts::default(),
         }
@@ -535,6 +539,9 @@ impl<'r, 'p> Scan<'r, 'p> {
     }
 
     fn unknown_effect(&mut self) {
+        if self.skipped_operand {
+            return;
+        }
         let epoch = self.tick();
         for index in 0..self.active_scopes.len() {
             let scope_id = self.active_scopes[index];
@@ -548,6 +555,9 @@ impl<'r, 'p> Scan<'r, 'p> {
     }
 
     fn clear_nonfixed(&mut self) {
+        if self.skipped_operand {
+            return;
+        }
         let epoch = self.tick();
         for index in 0..self.active_scopes.len() {
             let scope_id = self.active_scopes[index];
@@ -806,6 +816,10 @@ impl<'r, 'p> Scan<'r, 'p> {
             ast::Stmt::Reassign { name, value, .. } => {
                 // A compound assignment's desugared RHS includes its read.
                 self.expr(value);
+                if self.skipped_operand {
+                    self.depth -= 1;
+                    return;
+                }
                 let closed = self.closed_value(value, 0);
                 let dynamic = self.dynamic_expr(value, 0) || self.dynamic_control > 0;
                 if name.name.contains('.') {
@@ -960,7 +974,11 @@ impl<'r, 'p> Scan<'r, 'p> {
                     (op, known),
                     (ast::BinaryOp::And, Some(false)) | (ast::BinaryOp::Or, Some(true))
                 );
-                if !skipped {
+                if skipped {
+                    let outer = std::mem::replace(&mut self.skipped_operand, true);
+                    self.expr(rhs);
+                    self.skipped_operand = outer;
+                } else {
                     let conditional =
                         matches!(op, ast::BinaryOp::And | ast::BinaryOp::Or) && known.is_none();
                     let dynamic = conditional && self.dynamic_expr(lhs, 0);

@@ -237,7 +237,7 @@ fn agree_phases(
 /// the colors a packed cell cannot hold.
 fn linked_chart_mode(program: &Program) -> InferenceMode {
     let packed = color_precision::require_representable_transparency(program)
-        .and_then(|()| color_precision::require_representable_identity(program));
+        .and_then(|()| color_precision::require_representable_identity(program, true));
     InferenceMode {
         broker: StrategyBroker::Host,
         linked_host: true,

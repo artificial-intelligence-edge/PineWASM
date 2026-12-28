@@ -1,13 +1,12 @@
 """Offline tests for bounded record framing and transport."""
 
 import base64
-import copy
 import hashlib
 import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
 import tempfile
@@ -119,11 +118,17 @@ class OwnedRecordControls(unittest.TestCase):
         }
 
     def tool_record(self):
-        root = "/installed/rustup/toolchains/1.97.1-test-host"
+        drive = PureWindowsPath("C:/") if owned.WINDOWS else Path("/")
+        suffix = ".exe" if owned.WINDOWS else ""
+        checkout = drive / "checkout"
+        default = checkout / "rust-toolchain.toml"
+        proxy = drive / "installed/cargo/bin"
+        home = drive / "installed/rustup"
+        root = home / "toolchains/1.97.1-test-host"
         tools = {}
         for tool in ("cargo", "rustc", "rustdoc"):
             tools[tool] = {
-                "path": root + "/bin/" + tool,
+                "path": str(root / "bin" / (tool + suffix)),
                 "sha256": "1" * 64,
                 "release": "1.97.1",
                 "stdout": tool + " 1.97.1 (abcdef123 2026-07-14)\nrelease: 1.97.1\n",
@@ -134,12 +139,12 @@ class OwnedRecordControls(unittest.TestCase):
             "kind": "parent-and-cargo-child-toolchain-identity",
             "requestedToolchain": "1.97.1",
             "proxies": {
-                "directory": "/installed/cargo/bin",
-                "rustup": "/installed/cargo/bin/rustup",
+                "directory": str(proxy),
+                "rustup": str(proxy / ("rustup" + suffix)),
                 "rustupSha256": "2" * 64,
                 "aliases": {
                     tool: {
-                        "path": "/installed/cargo/bin/" + tool,
+                        "path": str(proxy / (tool + suffix)),
                         "relation": "same-file-rustup-alias",
                         "sha256": "2" * 64,
                     }
@@ -149,7 +154,7 @@ class OwnedRecordControls(unittest.TestCase):
             "parent": {
                 "pin": "1.97.1",
                 "selector": {"kind": "release", "release": "1.97.1"},
-                "toolchainRoot": root,
+                "toolchainRoot": str(root),
                 "tools": tools,
                 "rustupVersion": {"stdout": "rustup authored fixture\n", "stderr": ""},
                 "proxyVersions": {
@@ -157,7 +162,7 @@ class OwnedRecordControls(unittest.TestCase):
                     for tool, data in tools.items()
                 },
                 "channelManifest": {
-                    "path": root + "/lib/rustlib/multirust-channel-manifest.toml",
+                    "path": str(root / "lib/rustlib/multirust-channel-manifest.toml"),
                     "sha256": "3" * 64,
                     "date": "2026-07-16",
                 },
@@ -167,7 +172,7 @@ class OwnedRecordControls(unittest.TestCase):
                     tool: {"path": data["path"], "stdout": data["stdout"]}
                     for tool, data in tools.items()
                 },
-                "rustcSysroot": root,
+                "rustcSysroot": str(root),
                 "invocations": [
                     {
                         "tool": tool,
@@ -177,7 +182,7 @@ class OwnedRecordControls(unittest.TestCase):
                     for tool in ("rustc", "rustdoc")
                 ],
                 "cargoCommand": [
-                    "/installed/cargo/bin/cargo",
+                    str(proxy / ("cargo" + suffix)),
                     "+1.97.1",
                     "doc",
                     "--offline",
@@ -193,17 +198,17 @@ class OwnedRecordControls(unittest.TestCase):
             },
             "callerCargoConfiguration": [
                 {
-                    "path": "/checkout/.cargo/config.toml",
+                    "path": str(checkout / ".cargo/config.toml"),
                     "sha256": "5" * 64,
                     "keys": ["alias", "alias.xtask"],
                 }
             ],
             "callerToolchainSelection": {
-                "cwd": "/checkout",
-                "rustupHome": "/installed/rustup",
+                "cwd": str(checkout),
+                "rustupHome": str(home),
                 "repositoryDefault": {
-                    "path": "/checkout/rust-toolchain.toml",
-                    "repositoryRoot": "/checkout",
+                    "path": str(default),
+                    "repositoryRoot": str(checkout),
                     "repositoryRevision": self.checkout["commit"],
                     "repositoryRelativePath": "rust-toolchain.toml",
                     "sha256": "9" * 64,
@@ -211,7 +216,7 @@ class OwnedRecordControls(unittest.TestCase):
                 },
                 "activeToolchain": {
                     "name": "1.97.1-test-host",
-                    "stdout": "1.97.1-test-host (overridden by '/checkout/rust-toolchain.toml')\n",
+                    "stdout": f"1.97.1-test-host (overridden by '{default}')\n",
                     "stderr": "",
                 },
                 "defaultTools": {
@@ -434,9 +439,12 @@ class OwnedRecordControls(unittest.TestCase):
             ("nightly-2026-08-15", "1.99.0-nightly"),
         ):
             record = self.tool_record()
-            root = "/installed/rustup/toolchains/" + pin + "-test-host"
+            root = owned.Path(record["parent"]["toolchainRoot"]).with_name(
+                pin + "-test-host"
+            )
             record["requestedToolchain"] = record["parent"]["pin"] = pin
-            record["parent"]["toolchainRoot"] = record["child"]["rustcSysroot"] = root
+            record["parent"]["toolchainRoot"] = str(root)
+            record["child"]["rustcSysroot"] = str(root)
             record["parent"]["selector"] = (
                 {"kind": "dated-nightly", "date": pin[8:]}
                 if pin.startswith("nightly-")
@@ -445,7 +453,7 @@ class OwnedRecordControls(unittest.TestCase):
             for tool in ("cargo", "rustc", "rustdoc"):
                 actual = record["parent"]["tools"][tool]
                 actual["release"] = release
-                actual["path"] = root + "/bin/" + tool
+                actual["path"] = str(root / "bin" / owned.tool_name(tool))
                 actual["stdout"] = actual["stdout"].replace("1.97.1", release)
                 record["child"]["tools"][tool] = {
                     "path": actual["path"],
@@ -453,10 +461,11 @@ class OwnedRecordControls(unittest.TestCase):
                 }
                 record["parent"]["proxyVersions"][tool]["stdout"] = actual["stdout"]
             for invocation in record["child"]["invocations"]:
-                invocation["executable"] = root + "/bin/" + invocation["tool"]
+                tool = invocation["tool"]
+                invocation["executable"] = record["parent"]["tools"][tool]["path"]
             record["child"]["cargoCommand"][1] = "+" + pin
-            record["parent"]["channelManifest"]["path"] = (
-                root + "/lib/rustlib/multirust-channel-manifest.toml"
+            record["parent"]["channelManifest"]["path"] = str(
+                root / "lib/rustlib/multirust-channel-manifest.toml"
             )
             if pin.startswith("nightly-"):
                 record["parent"]["channelManifest"]["date"] = pin[8:]
@@ -507,6 +516,75 @@ class OwnedRecordControls(unittest.TestCase):
             with self.subTest(missing=key), self.assertRaises(ValueError):
                 owned.context(environment, "Linux", "x86_64")
 
+    def test_windows_receipt_requires_native_x64_and_the_matching_lane(self):
+        environment = {**self.environment, "RUNNER_OS": "Windows"}
+        current = owned.context(environment, "Windows", "AMD64")
+        receipt = {**self.ci, "lane": "rust-windows-x64"}
+        owned.validate_ci(receipt, current, self.checkout)
+        for system, machine in [
+            ("Windows", "ARM64"),
+            ("Linux", "x86_64"),
+            ("Windows", "x86"),
+        ]:
+            with (
+                self.subTest(system=system, machine=machine),
+                self.assertRaises(ValueError),
+            ):
+                owned.context(environment, system, machine)
+        for key, value in [
+            ("ACTUAL_RUNNER_ENVIRONMENT", "self-hosted"),
+            ("RUNNER_ARCH", "ARM64"),
+            ("GITHUB_REPOSITORY_ID", "1"),
+            ("GITHUB_JOB", "wasm"),
+        ]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                owned.context({**environment, key: value}, "Windows", "AMD64")
+        for lane in ["rust-linux-x64", "wasm"]:
+            with (
+                self.subTest(lane=lane),
+                self.assertRaisesRegex(ValueError, "native lane"),
+            ):
+                owned.validate_ci({**self.ci, "lane": lane}, current, self.checkout)
+
+    @mock.patch.object(owned, "WINDOWS", True)
+    def test_windows_system_git_cannot_fall_back_to_path_or_an_alias(self):
+        expected = r"C:\Program Files\Git\cmd\git.exe"
+        with (
+            mock.patch.object(owned, "Path") as path,
+            mock.patch.object(owned.shutil, "which") as search,
+        ):
+            candidate = path.return_value
+            candidate.is_file.return_value = False
+            self.assertIsNone(owned.system_git())
+            candidate.is_file.return_value = True
+            candidate.resolve.return_value = PureWindowsPath(r"C:\temp\git.exe")
+            self.assertIsNone(owned.system_git())
+            candidate.resolve.return_value = candidate
+            candidate.__str__.return_value = expected
+            self.assertEqual(owned.system_git(), expected)
+            path.assert_called_with(expected)
+            search.assert_not_called()
+
+    @mock.patch.object(owned, "WINDOWS", True)
+    @mock.patch.object(owned, "Path", PureWindowsPath)
+    def test_windows_toolchain_requires_exact_native_executable_paths(self):
+        record = self.tool_record()
+        caller = record["callerToolchainSelection"]
+        owned.validate_toolchain(record)
+        for target, key in [
+            (record["proxies"], "rustup"),
+            (record["proxies"]["aliases"]["cargo"], "path"),
+            (record["parent"]["tools"]["rustc"], "path"),
+            (caller["defaultTools"]["rustdoc"], "path"),
+            (record["child"]["invocations"][0], "executable"),
+        ]:
+            with (
+                self.subTest(path=target[key]),
+                mock.patch.dict(target, {key: target[key].removesuffix(".exe")}),
+                self.assertRaises(ValueError),
+            ):
+                owned.validate_toolchain(record)
+
     def test_wrong_runner_environment_platform_arch_or_name_fails(self):
         for key, value in (
             ("ACTUAL_RUNNER_ENVIRONMENT", "self-hosted"),
@@ -540,10 +618,14 @@ class OwnedRecordControls(unittest.TestCase):
         with self.assertRaises(ValueError):
             owned.read_record(self.path, 16384)
         alias.unlink()
-        fifo = self.root / "fifo"
-        os.mkfifo(fifo)
-        with self.assertRaises(ValueError):
-            owned.read_record(fifo, 16384)
+        # Windows has no filesystem FIFOs. A directory also exercises
+        # rejection of non-regular files before any read.
+        non_regular = self.root
+        if hasattr(os, "mkfifo"):
+            non_regular = self.root / "fifo"
+            os.mkfifo(non_regular)
+        with self.assertRaisesRegex(ValueError, "unaliased regular file"):
+            owned.read_record(non_regular, 16384)
         directory_alias = self.root / "linked-directory"
         directory_alias.symlink_to(self.root, target_is_directory=True)
         with self.assertRaises(ValueError):
@@ -692,8 +774,14 @@ class OwnedRecordControls(unittest.TestCase):
                     "GIT_TERMINAL_PROMPT",
                     "GIT_OPTIONAL_LOCKS",
                     "GIT_NO_REPLACE_OBJECTS",
-                },
+                }
+                | ({"SYSTEMROOT", "WINDIR", "USERPROFILE"} if owned.WINDOWS else set()),
             )
+            if owned.WINDOWS:
+                self.assertEqual(environment["USERPROFILE"], environment["HOME"])
+                self.assertEqual(environment["SYSTEMROOT"], r"C:\Windows")
+                self.assertEqual(environment["WINDIR"], r"C:\Windows")
+                self.assertEqual(environment["PATH"], r"C:\Windows\System32;C:\Windows")
             self.assertEqual(environment["GIT_CONFIG_GLOBAL"], os.devnull)
             self.assertNotEqual(environment["HOME"], str(self.root))
             self.assertEqual(kwargs["cwd"], self.root)
@@ -785,7 +873,8 @@ class OwnedRecordControls(unittest.TestCase):
 
     def test_real_cli_uses_test_owned_git_checkout_and_keeps_failures_bounded(self):
         # Local temporary fixture, deleted on exit.
-        git = "/usr/bin/git"
+        git = owned.system_git()
+        self.assertIsNotNone(git)
         private = self.root / "cli-home"
         private.mkdir()
         clean = {
@@ -797,6 +886,16 @@ class OwnedRecordControls(unittest.TestCase):
             "LC_ALL": "C",
             "TMPDIR": str(private),
         }
+
+        if owned.WINDOWS:
+            clean.update(
+                PATH=r"C:\Windows\System32;C:\Windows",
+                SYSTEMROOT=r"C:\Windows",
+                WINDIR=r"C:\Windows",
+                USERPROFILE=str(private),
+                TMP=str(private),
+                TEMP=str(private),
+            )
 
         def git_command(*arguments):
             return (
@@ -835,13 +934,14 @@ class OwnedRecordControls(unittest.TestCase):
             ("Linux", "aarch64"): ("Linux", "ARM64"),
             ("Linux", "arm64"): ("Linux", "ARM64"),
             ("Linux", "x86_64"): ("Linux", "X64"),
+            ("Windows", "AMD64"): ("Windows", "X64"),
         }[native]
         environment = {
             **clean,
             **self.environment,
             "GITHUB_RUN_ID": "1",
             "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_JOB": "msrv",
+            "GITHUB_JOB": "rust" if owned.WINDOWS else "msrv",
             "GITHUB_SHA": head,
             "GITHUB_WORKFLOW_SHA": head,
             "CI_HEAD_SHA": head,
@@ -851,7 +951,7 @@ class OwnedRecordControls(unittest.TestCase):
         raw = self.raw(
             {
                 **self.ci,
-                "lane": "msrv",
+                "lane": "rust-windows-x64" if owned.WINDOWS else "msrv",
                 "run_id": "1",
                 "run_attempt": "1",
                 "head_sha": head,

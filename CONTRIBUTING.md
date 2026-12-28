@@ -33,10 +33,10 @@ cargo xtask check     # run the compiler/runtime quality bar
 
 The setup and release toolchain supports Linux and macOS. GitHub Actions
 exercises the complete packaging path on a GitHub-hosted Linux ARM64 runner.
-Windows is not a packaging host, and its CI workspace-test job is opt-in and
-currently off. Use a Linux or macOS host for `cargo xtask setup`, Wasm
-packaging, and the complete release sweep. See
-[`docs/platform-support.md`](docs/platform-support.md) for the exact matrix.
+Windows has no CI job. To run the workspace tests locally on Windows, see
+[host operating systems](docs/platform-support.md#host-operating-systems).
+Use Linux or macOS for `cargo xtask setup`, Wasm packaging, and the complete
+release sweep.
 
 Run `cargo xtask help` for the complete command list. The Rust-native
 `pinewasm_xtask` binary is the source of truth for reproducible local builds;
