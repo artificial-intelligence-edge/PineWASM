@@ -524,9 +524,10 @@ impl CsilProgram {
     ///   does not pay for it: slots of such programs keep only the minimum ring.
     /// * literal `ReadUserSlot { offset }`, which is not checked at runtime
     ///   because the offset is a compile-time constant.
-    /// * `WindowMean { length }`, which scans `length` cells ending at the
-    ///   current bar, i.e. reaches `length - 1` back; runtime-length windows
-    ///   reach [`MAX_DYNAMIC_WINDOW_DEPTH`].
+    /// * `WindowMean { length }` reserves `length - 1` past cells. Runtime
+    ///   means, medians, modes and ranges reserve [`MAX_DYNAMIC_WINDOW_DEPTH`].
+    ///   Runtime weighted means, extrema and pivots keep their own windows
+    ///   and need only the current slot cell.
     /// * [`MIN_HISTORY_DEPTH`] (one bar): the bar preamble carries a
     ///   `var` slot forward from the previous bar's cell, and re-running the
     ///   last committed bar in realtime must find that cell distinct from the
@@ -909,8 +910,9 @@ pub enum CsilInstr {
     WindowMeanDynamic {
         slot: u32,
     },
-    /// Pop a runtime length and push the highest or lowest value in the
-    /// current window of a user series slot.
+    /// Pop a runtime length and push the highest or lowest of up to that
+    /// many recent present values, or `na` while fewer bars have elapsed.
+    /// The site reads the current cell of `slot` and keeps its own ring.
     WindowExtremumDynamic {
         slot: u32,
         highest: bool,
@@ -925,9 +927,10 @@ pub enum CsilInstr {
         func: TaFunc,
     },
     /// Pop a run-time `rightbars`, then a `leftbars` (both ints), and push the
-    /// pivot high (`high`) or low over a per-site ring of the values stored in
-    /// user series slot `slot` on the executions of the instruction, as the
-    /// fixed pivot state keeps them. Reads only the current cell of the slot.
+    /// pivot high (`high`) or low. The per-site ring keeps present values of
+    /// `slot` with their bar numbers. The window counts observations, and
+    /// `rightbars` measures the distance to the winning observation in bars.
+    /// Reads only the current cell of the slot.
     WindowPivotDynamic {
         slot: u32,
         high: bool,

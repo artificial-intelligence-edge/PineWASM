@@ -1300,7 +1300,9 @@ pub fn cells_for(decl: &Decl) -> u32 {
         | TaFunc::Falling
         | TaFunc::Cmo
         | TaFunc::PercentRank => length.saturating_add(1),
-        TaFunc::Highest | TaFunc::Lowest | TaFunc::HighestBars | TaFunc::LowestBars => length,
+        TaFunc::Highest | TaFunc::Lowest => length,
+        // Offsets and pivots need the bar index of each retained observation.
+        TaFunc::HighestBars | TaFunc::LowestBars => length.saturating_mul(2),
         TaFunc::Swma => 4,
         TaFunc::Vwma | TaFunc::Correlation | TaFunc::Stoch | TaFunc::Mfi => {
             length.saturating_mul(2)
@@ -1318,7 +1320,8 @@ pub fn cells_for(decl: &Decl) -> u32 {
         }
         TaFunc::PivotHigh | TaFunc::PivotLow => param_clamped(decl, 0, 1)
             .saturating_add(param_clamped(decl, 1, 1))
-            .saturating_add(1),
+            .saturating_add(1)
+            .saturating_mul(2),
         _ => 0,
     }
 }

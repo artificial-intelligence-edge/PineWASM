@@ -7,17 +7,16 @@
 //! warm-up/na rules are the same expressions in the same sequence, because
 //! the compiled artifact and the interpreter have to agree in every bit.
 //!
-//! Warm-up/na rules (unchanged from `docs/language-support.md`):
-//! - window functions return na until `length` values have been received at
-//!   the site, and an na input inside the window poisons it — except
-//!   `ta.mom`/`ta.roc`, which only need the two endpoint values;
+//! Warm-up/na rules (see `docs/language-support.md`):
+//! - extrema and pivots keep present observations and measure warm-up and
+//!   offsets in chart bars;
+//! - most other windows require a full window without holes.
+//!   `ta.mom`/`ta.roc` only need the two endpoint values;
 //! - recursive functions seed with the mean of the first `length` non-na
 //!   inputs, then recurse; an na input yields na that bar but does **not**
 //!   reset the state.
 
-use crate::arena::{
-    select_pair_total, select_total, sort_total, tie_block, window_extremum_arm, Ring,
-};
+use crate::arena::{select_pair_total, select_total, sort_total, tie_block, Ring};
 #[cfg(feature = "aeneas")]
 use crate::arena::{sort_total_generic, tie_block_generic, PairRing};
 #[cfg(feature = "aeneas")]
@@ -1313,54 +1312,128 @@ macro_rules! valuewhen_arm {
     }};
 }
 
-/// The `State::Pivot` arm (`ta.pivothigh` / `ta.pivotlow`): push the source;
-/// once the window is ready, the cell `$left` from the oldest is the output
-/// when no older cell lies beyond it and every newer cell lies strictly
-/// inside it (`$is_high` picks the side).
-macro_rules! pivot_arm {
-    (
-        $op:ident, $push:ident, $ready:ident, $get:ident, $ring:expr, $cells:expr, $x:expr,
-        $left:expr, $is_high:expr
-    ) => {{
-        $ring.$push($cells, $x);
-        let left = $left;
-        if $ring.$ready($cells) {
-            // The candidate sits `rightbars` cells back. An older neighbor
-            // may equal it and a newer one may not, so of equal extremes at
-            // most `rightbars` cells apart only the last can be a pivot.
-            let center = $ring.$get($cells, left);
-            let mut is_pivot = true;
-            let mut i = 0u32;
-            while i < $ring.cap() {
-                if i != left {
-                    let x = $ring.$get($cells, i);
-                    let ok = if i < left {
-                        if $is_high {
-                            $op!(ge center, x)
-                        } else {
-                            $op!(le center, x)
-                        }
-                    } else if $is_high {
-                        $op!(gt center, x)
-                    } else {
-                        $op!(lt center, x)
-                    };
-                    if !ok {
-                        is_pivot = false;
-                        break;
-                    }
+/// Which result to read from a window of present observations.
+#[derive(Clone, Copy)]
+enum ExtremeResult {
+    Value,
+    Offset,
+}
+
+/// One clock for observations, another for the offset. An absent sample or
+/// a skipped invocation does not evict a value. Recording the bar in a
+/// parallel lane avoids an unbounded scan across gaps. All u32 indices and
+/// their differences are exact in a double.
+macro_rules! extreme_result {
+    ($op:ident, $get:ident, $ring:expr, $cells:expr, $bar:expr, $best:expr, $kind:expr) => {{
+        let ring = $ring;
+        if $bar < ring.cap() - 1 || ring.len() == 0 {
+            $op!(nan)
+        } else if let Some(best) = $best {
+            let value = ring.$get($cells, best);
+            match $kind {
+                ExtremeResult::Value => $op!(norm $op!(canon_zero value)),
+                ExtremeResult::Offset => {
+                    let at = ring.bar_indices().$get($cells, best);
+                    $op!(neg $op!(sub $op!(from_u32 $bar), at))
+                }
+            }
+        } else {
+            $op!(nan)
+        }
+    }};
+}
+
+/// A short extremum. The latest observation wins a tie.
+macro_rules! short_extreme {
+    ($op:ident, $push:ident, $get:ident, $ring:expr, $cells:expr, $x:expr, $bar:expr, $high:expr, $kind:expr) => {{
+        let kind = $kind;
+        if !$op!(is_nan $x) {
+            if !matches!(kind, ExtremeResult::Value) {
+                $ring.bar_indices().$push($cells, $op!(from_u32 $bar));
+            }
+            $ring.$push($cells, $x);
+        }
+        extreme_result!($op, $get, *$ring, $cells, $bar, {
+            let mut best = 0;
+            let mut value = $ring.$get($cells, 0);
+            let mut i = 1;
+            while i < $ring.len() {
+                let x = $ring.$get($cells, i);
+                if if $high { $op!(ge x, value) } else { $op!(le x, value) } {
+                    best = i;
+                    value = x;
                 }
                 i += 1;
             }
-            if is_pivot {
-                $op!(norm center)
+            Some(best)
+        }, kind)
+    }};
+}
+
+/// A pivot: the newest extreme of the window, if it is the observation of the
+/// chart bar exactly `right` bars back. Observed bars ascend, so bisection
+/// finds that observation, and most bars stop at its first better neighbour
+/// instead of scanning the whole window.
+macro_rules! pivot_extreme {
+    ($op:ident, $push:ident, $get:ident, $ring:expr, $cells:expr, $x:expr, $bar:expr, $high:expr, $right:expr) => {{
+        if !$op!(is_nan $x) {
+            $ring.bar_indices().$push($cells, $op!(from_u32 $bar));
+            $ring.$push($cells, $x);
+        }
+        let ring = *$ring;
+        let right = $right;
+        if $bar < ring.cap() - 1 || right > $bar {
+            $op!(nan)
+        } else {
+            let target = $op!(from_u32 $bar - right);
+            let mut at = 0u32;
+            let mut end = ring.len();
+            while at < end {
+                let middle = at + (end - at) / 2;
+                if $op!(lt ring.bar_indices().$get($cells, middle), target) {
+                    at = middle + 1;
+                } else {
+                    end = middle;
+                }
+            }
+            let mut wins =
+                at < ring.len() && $op!(feq ring.bar_indices().$get($cells, at), target);
+            let value = ring.$get($cells, at);
+            // A newer observation wins a tie, an older one does not.
+            let mut i = at + 1;
+            while wins && i < ring.len() {
+                let x = ring.$get($cells, i);
+                wins = if $high { $op!(gt value, x) } else { $op!(lt value, x) };
+                i += 1;
+            }
+            i = at;
+            while wins && i > 0 {
+                i -= 1;
+                let x = ring.$get($cells, i);
+                wins = if $high { $op!(ge value, x) } else { $op!(le value, x) };
+            }
+            if wins {
+                $op!(norm value)
             } else {
                 $op!(nan)
             }
-        } else {
-            // Warm-up, or an na cell anywhere in the window.
-            $op!(nan)
         }
+    }};
+}
+
+/// Long windows keep the same observation and index lanes. Their monotonic
+/// queue finds the winning cell without scanning the window on each bar.
+macro_rules! queued_extreme {
+    ($op:ident, $push:ident, $get:ident, $window_push:ident, $window:expr, $cells:expr, $x:expr, $bar:expr, $high:expr, $bars:expr) => {{
+        let bars = $bars;
+        if !$op!(is_nan $x) {
+            if bars {
+                $window.ring.bar_indices().$push($cells, $op!(from_u32 $bar));
+            }
+            $window.$window_push($cells, $x, $high);
+        }
+        let kind = if bars { ExtremeResult::Offset } else { ExtremeResult::Value };
+        extreme_result!($op, $get, $window.ring, $cells, $bar, $window.best_index(), kind)
     }};
 }
 
@@ -1495,26 +1568,26 @@ pub(crate) fn valuewhen_arm_generic<F: FloatOps>(
     valuewhen_arm!(generic_op, push_generic, get_generic, vals, cells, cond, x)
 }
 
-/// `pivot_arm!` over `generic_op`: the extracted `ta.pivothigh` (`is_high`)
-/// and `ta.pivotlow` arm; `left` is the clamped leftbars parameter.
+/// Generic twin of the fixed pivot arm.
 #[cfg(feature = "aeneas")]
 pub(crate) fn pivot_arm_generic<F: FloatOps>(
     ring: &mut Ring,
     cells: &mut [F],
     x: F,
-    left: u32,
+    right: u32,
     is_high: bool,
+    bar: u32,
 ) -> F {
-    pivot_arm!(
+    pivot_extreme!(
         generic_op,
         push_generic,
-        window_ready_generic,
         get_generic,
         ring,
         cells,
         x,
-        left,
-        is_high
+        bar,
+        is_high,
+        right
     )
 }
 
@@ -2757,12 +2830,19 @@ macro_rules! percent_rank_arm {
         // (the window holds length + 1 cells).
         let last = $count - 1;
         let current = $ring.$get($cells, last);
+        // Compare the prior values in time order across the ring boundary.
+        let Some((first, second)) = $ring.history_slices($cells) else {
+            return $op!(nan);
+        };
         let mut hits = 0u32;
-        let mut i = 0u32;
-        while i < last {
-            if $op!(le $ring.$get($cells, i), current) {
-                hits += 1;
-            }
+        let mut i = 0usize;
+        while let Some(&value) = first.get(i) {
+            hits += u32::from($op!(le value, current));
+            i += 1;
+        }
+        i = 0;
+        while let Some(&value) = second.get(i) {
+            hits += u32::from($op!(le value, current));
             i += 1;
         }
         $op!(norm $op!(div $op!(mul $op!(hundred), $op!(from_u32 hits)), $op!(from_u32 last)))
@@ -3341,166 +3421,49 @@ pub(crate) fn percentile_nearest_rank_arm_generic<F: FloatOps>(
     )
 }
 
-/// The scalar `ta.highest`/`ta.lowest` fold of `window_value` over an
-/// operation dictionary: na until the window is full or when the newest
-/// cell is na; otherwise the ordered (oldest to newest) extremum of the
-/// present cells, earlier na cells skipped. `have` says whether `best`
-/// holds a cell yet. A zero extremum is returned as `+0.0` whatever the
-/// signs of the window's zeros: `f64::max`/`f64::min` leave the sign of a
-/// zero result to the target, and window extrema never return `-0.0`.
-/// `$get`/`$last` are the ring reads the dictionary pairs with.
-macro_rules! extremum_fold_fn {
-    (
-        $op:ident, $f:ty, $get:ident, $last:ident,
-        $(#[$m:meta])* $vis:vis fn $name:ident [$($g:tt)*]
-    ) => {
-        $(#[$m])*
-        $vis fn $name<$($g)*>(ring: Ring, cells: &[$f], highest: bool) -> $f {
-            if !ring.full() || $op!(is_nan ring.$last(cells)) {
-                return $op!(nan);
-            }
-            let mut have = false;
-            let mut best = $op!(nan);
-            let mut i = 0u32;
-            while i < ring.cap() {
-                let value = ring.$get(cells, i);
-                if !$op!(is_nan value) {
-                    best = if !have {
-                        value
-                    } else if highest {
-                        $op!(max_raw best, value)
-                    } else {
-                        $op!(min_raw best, value)
-                    };
-                    have = true;
-                }
-                i += 1;
-            }
-            if have {
-                // Window extrema never return `-0.0`: a zero extremum is
-                // `+0.0` on every target.
-                $op!(norm $op!(canon_zero best))
-            } else {
-                $op!(nan)
-            }
-        }
-    };
-}
-
-/// What the `State::WindowExtremum` arm returns for a zero extremum:
-/// `+0.0`. Window extrema never return `-0.0`, so the cache's answer needs
-/// no ordered fold behind it.
-#[inline]
-#[allow(unused_variables)]
-fn long_window_zero(ring: Ring, cells: &[f64], highest: bool) -> f64 {
-    0.0
-}
-
-extremum_fold_fn!(
-    f64_op,
-    f64,
-    get,
-    last,
-    /// The scalar `ta.highest` (`highest`) / `ta.lowest` fold.
-    #[inline]
-    fn extremum_fold[]
-);
-
-#[cfg(feature = "aeneas")]
-extremum_fold_fn!(
-    generic_op,
-    F,
-    get_generic,
-    last_generic,
-    /// `extremum_fold_fn!` over `generic_op`.
-    pub(crate) fn extremum_fold_generic[F: FloatOps]
-);
-
-/// The `ta.highestbars`/`ta.lowestbars` case of `window_value` once the
-/// window is ready (`count` cells) over an operation dictionary: the offset
-/// (≤ 0) of the best bar, ties resolving to the most recent. `best_value`
-/// is always the cell at `best`; cell 0 is the first incumbent, so the scan
-/// starts at cell 1. `$get` is the ring read the dictionary pairs with.
-macro_rules! extremum_bars_fn {
-    ($op:ident, $f:ty, $get:ident, $(#[$m:meta])* $vis:vis fn $name:ident [$($g:tt)*]) => {
-        $(#[$m])*
-        $vis fn $name<$($g)*>(ring: Ring, cells: &[$f], count: u32, highest: bool) -> $f {
-            let mut best = 0u32;
-            let mut best_value = ring.$get(cells, 0);
-            let mut i = 1u32;
-            while i < count {
-                let x = ring.$get(cells, i);
-                let better = if highest {
-                    $op!(ge x, best_value)
-                } else {
-                    $op!(le x, best_value)
-                };
-                if better {
-                    best = i;
-                    best_value = x;
-                }
-                i += 1;
-            }
-            $op!(neg $op!(from_u32 count - 1 - best))
-        }
-    };
-}
-
-extremum_bars_fn!(
-    f64_op,
-    f64,
-    get,
-    /// The `ta.highestbars` (`highest`) / `ta.lowestbars` offset.
-    #[inline]
-    fn extremum_bars[]
-);
-
-#[cfg(feature = "aeneas")]
-extremum_bars_fn!(
-    generic_op,
-    F,
-    get_generic,
-    /// `extremum_bars_fn!` over `generic_op`.
-    pub(crate) fn extremum_bars_generic[F: FloatOps]
-);
-
-/// `extremum_fold_fn!` over `generic_op`, with the `State::Window` push in
-/// front: the extracted short-window `ta.highest` (`highest`) / `ta.lowest`
-/// arm.
+/// Generic twins of the scalar and offset windows, for the extraction.
 #[cfg(feature = "aeneas")]
 pub(crate) fn extremum_short_arm_generic<F: FloatOps>(
     ring: &mut Ring,
     cells: &mut [F],
     x: F,
     highest: bool,
+    bar: u32,
 ) -> F {
-    ring.push_generic(cells, x);
-    extremum_fold_generic(*ring, cells, highest)
+    short_extreme!(
+        generic_op,
+        push_generic,
+        get_generic,
+        ring,
+        cells,
+        x,
+        bar,
+        highest,
+        ExtremeResult::Value
+    )
 }
 
-/// `extremum_bars_fn!` over `generic_op`, with the `State::Window` push and
-/// the readiness check of `window_value` in front: the extracted
-/// short-window `ta.highestbars` (`highest`) / `ta.lowestbars` arm.
 #[cfg(feature = "aeneas")]
 pub(crate) fn extremum_bars_short_arm_generic<F: FloatOps>(
     ring: &mut Ring,
     cells: &mut [F],
     x: F,
     highest: bool,
+    bar: u32,
 ) -> F {
-    ring.push_generic(cells, x);
-    let ring = *ring;
-    let cells: &[F] = cells;
-    if !ring.window_ready_generic(cells) {
-        return F::nan();
-    }
-    extremum_bars_generic(ring, cells, ring.cap(), highest)
+    short_extreme!(
+        generic_op,
+        push_generic,
+        get_generic,
+        ring,
+        cells,
+        x,
+        bar,
+        highest,
+        ExtremeResult::Offset
+    )
 }
 
-/// `window_extremum_arm!` over `generic_op` with the zero-extremum fallback
-/// in place (`extremum_fold_generic` over the window's ring, evaluated only
-/// in that branch): the extracted long-window `ta.highest` / `ta.lowest` /
-/// `ta.highestbars` / `ta.lowestbars` arm.
 #[cfg(feature = "aeneas")]
 pub(crate) fn window_extremum_arm_generic<F: FloatOps>(
     window: &mut crate::arena::ExtremumWindow,
@@ -3508,21 +3471,19 @@ pub(crate) fn window_extremum_arm_generic<F: FloatOps>(
     x: F,
     highest: bool,
     bars: bool,
+    bar: u32,
 ) -> F {
-    window_extremum_arm!(
+    queued_extreme!(
         generic_op,
+        push_generic,
+        get_generic,
+        push_generic,
         window,
         cells,
         x,
+        bar,
         highest,
-        bars,
-        // A zero extremum is `+0.0` (window extrema never return `-0.0`),
-        // so the cache's answer needs no ordered fold behind it.
-        F::zero(),
-        push_generic,
-        best_generic,
-        best_present_generic,
-        offset_generic
+        bars
     )
 }
 
@@ -3709,23 +3670,42 @@ fn advance_state<L: Lanes>(
 
         State::Fixnan { last } => fixnan_arm!(f64_op, last, arg(0)),
 
-        State::Window { ring } => {
-            ring.push(cells, arg(0));
-            window_value(func, decl, *ring, cells, scratch)
-        }
+        State::Window { ring } => match func {
+            TaFunc::Highest | TaFunc::Lowest | TaFunc::HighestBars | TaFunc::LowestBars => {
+                let kind = if matches!(func, TaFunc::HighestBars | TaFunc::LowestBars) {
+                    ExtremeResult::Offset
+                } else {
+                    ExtremeResult::Value
+                };
+                short_extreme!(
+                    f64_op,
+                    push,
+                    get,
+                    ring,
+                    cells,
+                    arg(0),
+                    bar,
+                    matches!(func, TaFunc::Highest | TaFunc::HighestBars),
+                    kind
+                )
+            }
+            _ => {
+                ring.push(cells, arg(0));
+                window_value(func, decl, *ring, cells, scratch)
+            }
+        },
 
-        State::WindowExtremum { window } => window_extremum_arm!(
+        State::WindowExtremum { window } => queued_extreme!(
             f64_op,
+            push,
+            get,
+            push,
             window,
             cells,
             arg(0),
+            bar,
             matches!(func, TaFunc::Highest | TaFunc::HighestBars),
-            matches!(func, TaFunc::HighestBars | TaFunc::LowestBars),
-            long_window_zero(window.ring, cells, func == TaFunc::Highest),
-            push,
-            best,
-            best_present,
-            offset
+            matches!(func, TaFunc::HighestBars | TaFunc::LowestBars)
         ),
 
         State::WindowPair { ring } => vwma_arm!(
@@ -3964,16 +3944,16 @@ fn advance_state<L: Lanes>(
             bar_span(lanes, bar, decl.param(2).unwrap_or(1) != 0),
         ),
 
-        State::Pivot { ring } => pivot_arm!(
+        State::Pivot { ring } => pivot_extreme!(
             f64_op,
             push,
-            window_ready,
             get,
             ring,
             cells,
             arg(0),
-            decl.param(0).unwrap_or(1).clamp(0, 100_000) as u32,
-            func == TaFunc::PivotHigh
+            bar,
+            func == TaFunc::PivotHigh,
+            decl.param(1).unwrap_or(1).clamp(0, 100_000) as u32
         ),
 
         // ------------------------------------------------------------------
@@ -4209,12 +4189,6 @@ fn window_value(func: TaFunc, decl: &Decl, ring: Ring, cells: &[f64], scratch: &
         );
     }
 
-    // Scalar extrema ignore earlier missing values once a full bar window
-    // exists, while a missing current source still yields `na`.
-    if matches!(func, TaFunc::Highest | TaFunc::Lowest) {
-        return extremum_fold(ring, cells, func == TaFunc::Highest);
-    }
-
     if !ring.window_ready(cells) {
         return f64::NAN;
     }
@@ -4247,9 +4221,6 @@ fn window_value(func: TaFunc, decl: &Decl, ring: Ring, cells: &[f64], scratch: &
             func == TaFunc::Variance,
             decl.param(1).unwrap_or(1) != 0
         ),
-        TaFunc::HighestBars | TaFunc::LowestBars => {
-            extremum_bars(ring, cells, count, func == TaFunc::HighestBars)
-        }
         TaFunc::Linreg => linreg_arm!(
             f64_op,
             get,

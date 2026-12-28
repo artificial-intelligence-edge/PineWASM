@@ -264,11 +264,12 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Whether a length takes the run-time window of `ta.highest`, `ta.lowest`,
-    /// `ta.median`, `ta.mode` or `ta.range`. The two windows of an extremum
-    /// differ on bars that skip the call, and those of a statistic over `na`
-    /// cells. So a length known only through a `math.max`, `math.min` or `nz`
-    /// call, which had no compile-time value before those were read, keeps the
-    /// run-time window and its values. The secondary context of a request does not
+    /// `ta.median`, `ta.mode` or `ta.range`. The fixed and the run-time window
+    /// of a statistic differ over `na` cells, and only the run-time window of
+    /// an extremum can run again within a bar, as in the condition of a
+    /// `while`. So a length known only through a `math.max`, `math.min` or
+    /// `nz` call, which had no compile-time value before those were read,
+    /// keeps the run-time window and its values. The secondary context of a request does not
     /// evaluate these functions.
     fn takes_runtime_window(&self, length: &ast::Expr) -> bool {
         self.ast_reads_name(length, &|symbol| self.symbol_is_temporal(symbol))

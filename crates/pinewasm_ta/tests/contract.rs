@@ -195,8 +195,8 @@ fn the_region_plan_covers_every_ring() {
     let layout = Layout::plan(&decls);
     assert_eq!(layout.states, decls.len() as u32);
     // sum (50) + vwma pairs (40) + median (33) + hma (14 + floor(sqrt 14) = 3)
-    // + pivot (3 + 4 + 1) = 148; the scratch is the widest sorted window.
-    assert_eq!(layout.cells, 50 + 40 + 33 + 17 + 8);
+    // + (3 + 4 + 1) pivot value/index pairs. Scratch is the widest sorted window.
+    assert_eq!(layout.cells, 50 + 40 + 33 + 17 + 2 * 8);
     assert_eq!(layout.scratch, 33);
     let (states, cells, scratch) = layout.offsets();
     assert_eq!(states, decls.len() as u32 * Decl::SIZE as u32);
@@ -241,6 +241,50 @@ fn a_second_init_is_a_fresh_run() {
         first, second,
         "a reset run must reproduce the first exactly"
     );
+}
+
+#[test]
+fn percent_rank_counts_only_the_previous_values_in_its_own_window() {
+    let lengths: &[u32] = if cfg!(miri) {
+        &[1, 2, 3, 17]
+    } else {
+        &[1, 2, 3, 17, 256, 2_190]
+    };
+    for &length in lengths {
+        let decls = [
+            Decl::new(TaFunc::PercentRank, &[2]).unwrap(),
+            Decl::new(TaFunc::PercentRank, &[i64::from(length)]).unwrap(),
+        ];
+        let layout = Layout::plan(&decls);
+        let mut states = [State::Invalid; 2];
+        let mut cells = vec![f64::NAN; layout.cells as usize];
+        let mut engine = Engine::init(&decls, &mut states, &mut cells, &mut []);
+        let mut inputs = Vec::<f64>::new();
+        for bar in 0..4 * length + 64 {
+            // Repeated ties, both signs of zero, a hole and enough good
+            // values to evict the hole and cross the physical end again.
+            let x = if bar == 2 * length + 7 {
+                f64::NAN
+            } else {
+                [1.0, -0.0, -2.0, 1.0, 2.0, 0.0, 1.0][bar as usize % 7]
+            };
+            engine.advance(0, [f64::MAX; 3], &FLAT, bar).unwrap();
+            let actual = engine.advance(1, [x; 3], &FLAT, bar).unwrap().value;
+            let previous = &inputs[inputs.len().saturating_sub(length as usize)..];
+            if bar < length || x.is_nan() || previous.iter().any(|v| v.is_nan()) {
+                assert!(actual.is_nan(), "length {length}, bar {bar}");
+            } else {
+                let hits = previous.iter().filter(|&&v| v <= x).count();
+                let expected = 100.0 * hits as f64 / f64::from(length);
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "length {length}, bar {bar}"
+                );
+            }
+            inputs.push(x);
+        }
+    }
 }
 
 #[test]
@@ -307,56 +351,35 @@ fn an_unknown_declaration_is_not_advanceable() {
     assert!(engine.advance(7, [1.0; 3], &FLAT, 0).is_none());
 }
 
-// Expected values come from a direct ordered scan of the window. Scalar
-// extrema require the current source but skip earlier missing cells; offset
-// extrema use the full-window readiness rule.
+// Independent scan from newest to oldest. A gap increases the distance
+// without spending one of the window's observations. Keep the first tie.
 fn scan_extremum(func: TaFunc, length: usize, inputs: &[f64]) -> f64 {
     if inputs.len() < length {
         return f64::NAN;
     }
-    let window = &inputs[inputs.len() - length..];
-    if window.last().is_some_and(|x| x.is_nan())
-        || (matches!(func, TaFunc::HighestBars | TaFunc::LowestBars)
-            && window.iter().any(|x| x.is_nan()))
-    {
-        return f64::NAN;
-    }
-    let value = match func {
-        TaFunc::Highest | TaFunc::Lowest => window
-            .iter()
-            .copied()
-            .filter(|x| !x.is_nan())
-            .reduce(|best, value| {
-                if func == TaFunc::Highest {
-                    best.max(value)
-                } else {
-                    best.min(value)
-                }
-            })
-            // Window extrema never return `-0.0`: `f64::max`/`f64::min`
-            // leave the sign of a zero result to the target, and the engine
-            // returns `+0.0` on every one.
-            .map_or(
-                f64::NAN,
-                |extremum| if extremum == 0.0 { 0.0 } else { extremum },
-            ),
-        TaFunc::HighestBars | TaFunc::LowestBars => {
-            let mut best = 0;
-            for i in 0..length {
-                if if func == TaFunc::HighestBars {
-                    window[i] >= window[best]
-                } else {
-                    window[i] <= window[best]
-                } {
-                    best = i;
-                }
+    let highest = matches!(func, TaFunc::Highest | TaFunc::HighestBars);
+    let Some((distance, value)) = inputs
+        .iter()
+        .rev()
+        .copied()
+        .enumerate()
+        .filter(|(_, x)| !x.is_nan())
+        .take(length)
+        .reduce(|best, x| {
+            let better = if highest { x.1 > best.1 } else { x.1 < best.1 };
+            if better {
+                x
+            } else {
+                best
             }
-            -((length - 1 - best) as f64)
-        }
-        _ => unreachable!(),
+        })
+    else {
+        return f64::NAN;
     };
-    if value.is_finite() {
-        value
+    if matches!(func, TaFunc::HighestBars | TaFunc::LowestBars) {
+        -(distance as f64)
+    } else if value.is_finite() {
+        value + 0.0
     } else {
         f64::NAN
     }
@@ -450,7 +473,7 @@ fn extrema_restore_and_reset_keep_site_local_call_history() {
     for &length in lengths {
         let decls = funcs.map(|func| Decl::new(func, &[length]).unwrap());
         let layout = Layout::plan(&decls);
-        assert_eq!(layout.cells, 4 * length as u32);
+        assert_eq!(layout.cells, 6 * length as u32);
         let mut states = [State::Invalid; 4];
         let mut cells = vec![f64::NAN; layout.cells as usize];
         let mut scratch = [];
@@ -489,6 +512,7 @@ fn extrema_restore_and_reset_keep_site_local_call_history() {
                     } else {
                         ((bar * 13) % 23) as f64
                     };
+                    history[site].resize(bar, f64::NAN);
                     history[site].push(x);
                     let actual = Engine::bind(&decls, &mut states, &mut cells, &mut scratch)
                         .advance(site as u32, [x, f64::NAN, f64::NAN], &FLAT, bar as u32)
@@ -559,7 +583,7 @@ fn extrema_cache_overflow_keeps_omitted_candidates_until_refill_or_domination() 
 }
 
 #[test]
-fn extrema_preserve_the_existing_memory_layout_at_all_lengths() {
+fn only_offset_extrema_reserve_a_lane_for_bar_indices() {
     assert_eq!(pinewasm_ta::STATE_BYTES, 128);
     assert!(std::mem::size_of::<State>() <= 128);
     for func in [
@@ -570,7 +594,12 @@ fn extrema_preserve_the_existing_memory_layout_at_all_lengths() {
     ] {
         for length in [1, 31, 32, 33, 1000, 100_000] {
             let layout = Layout::plan(&[Decl::new(func, &[length]).unwrap()]);
-            assert_eq!(layout.cells, length as u32);
+            let lanes = if matches!(func, TaFunc::HighestBars | TaFunc::LowestBars) {
+                2
+            } else {
+                1
+            };
+            assert_eq!(layout.cells, lanes * length as u32);
             assert_eq!(layout.scratch, 0);
             assert_eq!(layout.states, 1);
         }

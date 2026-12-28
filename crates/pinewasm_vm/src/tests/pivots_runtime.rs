@@ -1,8 +1,7 @@
 //! `ta.pivothigh` and `ta.pivotlow` whose `leftbars` or `rightbars` has no
 //! value before the run (`WINDOW_PIVOTHIGH_DYNAMIC` / `WINDOW_PIVOTLOW_DYNAMIC`).
-//! Each execution records the source in the call site's own ring and decides
-//! from the newest `leftbars + rightbars + 1` values with its own lengths, by
-//! the rule of the fixed pivot state.
+//! Each execution records a present source with its bar in the site's ring.
+//! The window counts observations, but the confirmation distance counts bars.
 use super::{compile, data_from_close, floats, run, tick};
 use crate::{IncrementalSession, MarketData, RunOptions, RuntimeErrorKind, Vm};
 use pinewasm_hir::InputValue;
@@ -33,6 +32,63 @@ fn bits(values: &[Value]) -> Vec<Option<u64>> {
             other => panic!("unexpected plot value {other:?}"),
         })
         .collect()
+}
+
+/// A periodic source and guard from a `TradingView` comparison. Counting
+/// executions instead of bars for the final offset would give 593 pivots
+/// on the first plot. Evaluating the call on skipped bars would give 394.
+#[test]
+fn sparse_pivots_confirm_at_a_bar_distance() {
+    let program = compile(
+        "indicator(\"Sparse pivots\")\nn = bar_index < 0 ? 0 : 3\n\
+         float x = na\nfloat y = na\nfloat z = na\nif bar_index % 3 != 1\n    \
+         x := ta.pivothigh(close, 2 + bar_index % 3, 1)\n    \
+         y := ta.pivothigh(close, n, 2)\n    z := ta.pivothigh(close, n - 1, 0)\n\
+         plot(x)\nplot(y)\nplot(z)\n",
+    );
+    let values: Vec<f64> = (0..5_000)
+        .map(|i| f64::from((i * 7919 + 13) % 101 % 5))
+        .collect();
+    let outcome = run(&program, &data_from_close(&values), &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    for (plot, expected) in outcome.plots.iter().zip([197, 396, 2_144]) {
+        assert_eq!(floats(&plot.values).into_iter().flatten().count(), expected);
+    }
+    let weighted: f64 = floats(&outcome.plots[0].values)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.map(|x| (i % 97 + 1) as f64 * x))
+        .sum();
+    assert_eq!(weighted, 38_520.0);
+}
+
+#[test]
+fn sparse_pivots_skip_holes_but_keep_the_original_bar_number() {
+    let program = compile(
+        "indicator(\"Holes\")\nn = bar_index < 0 ? 0 : 1\n\
+         plot(ta.pivothigh(close, n, 1))\nplot(ta.pivotlow(-close, 1, n))\n\
+         plot(ta.pivothigh(close, n, 2))\n",
+    );
+    let prices = [4.0, 6.0, f64::NAN, 2.0, 3.0, 1.0, 5.0, 5.0, 2.0];
+    let outcome = run(&program, &data_from_close(&prices), &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let expected = [
+        None,
+        None,
+        Some(6.0),
+        None,
+        None,
+        Some(3.0),
+        None,
+        None,
+        Some(5.0),
+    ];
+    assert_eq!(floats(&outcome.plots[0].values), expected);
+    assert_eq!(
+        floats(&outcome.plots[1].values),
+        expected.map(|x| x.map(|v| -v))
+    );
+    assert_eq!(floats(&outcome.plots[2].values)[3], Some(6.0));
 }
 
 /// For every pair of lengths, a length worked out on every bar gives the
@@ -366,6 +422,26 @@ fn many_call_sites_fit_in_the_default_memory() {
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
 }
 
+/// Only the pivot needs an extra lane of bar indices. Both the working and
+/// rollback copies are reserved before a session grows its rings.
+#[test]
+fn pivot_positions_and_extremum_values_are_in_the_growth_budget() {
+    let program = compile(
+        "indicator(\"Window budgets\")\nn = bar_index % 2 + 1\n\
+         plot(ta.pivothigh(close, n, 1))\nplot(ta.highest(close, n))\n\
+         plot(ta.lowest(close, n))\n",
+    );
+    let bytes = |capacity| {
+        crate::sma::States::allocation_bytes(&program, &std::collections::HashMap::new(), capacity)
+            .expect("bounded window")
+    };
+    let per_cell = 3 * size_of::<f64>() + size_of::<usize>();
+    assert_eq!(bytes(8) - bytes(4), 2 * 4 * per_cell);
+    let data = data_from_close(&[1., 2., 3., 4.]);
+    let vm = Vm::new(&program, &data, &RunOptions::default()).expect("admitted");
+    assert_eq!(vm.run_sized_growth_bytes(), Some(bytes(8) - bytes(4)));
+}
+
 /// The call site's ring holds the window, so the slot of its source keeps the
 /// two-cell minimum ring beside an unrelated read 100 bars back, and that read
 /// does not change the values.
@@ -626,4 +702,33 @@ fn every_check_of_a_while_condition_sees_the_same_pivot() {
     let chart = floats(&outcome.plots[0].values);
     assert!(chart.contains(&Some(3.0)) && chart.contains(&Some(0.0)));
     assert_eq!(floats(&outcome.plots[1].values), chart);
+}
+
+/// The chart's own history is bounded separately from a site's dense
+/// observations. A gap can span many more bars than the current length.
+#[test]
+fn runtime_extrema_keep_present_values_across_gaps_and_skipped_calls() {
+    let program = compile(
+        "indicator(\"Sparse extrema\")\nn = bar_index % 2 + 2\n\
+         x = bar_index > 1 and bar_index < 100 ? na : close\n\
+         plot(ta.highest(x, n))\nplot(ta.lowest(x, n))\n\
+         float h = na\nfloat l = na\nif not na(x)\n    \
+         h := ta.highest(close, n)\n    l := ta.lowest(close, n)\nplot(h)\nplot(l)\n",
+    );
+    let mut prices = vec![500.0; 103];
+    prices[..2].copy_from_slice(&[50.0, 20.0]);
+    prices[100..].copy_from_slice(&[5.0, 4.0, 3.0]);
+    let data = data_from_close(&prices);
+    let vm = Vm::new(&program, &data, &RunOptions::default()).expect("admitted");
+    assert_eq!(program.history_depth(), pinewasm_csil::MIN_HISTORY_DEPTH);
+    assert_eq!(vm.sma.ring_cells().iter().sum::<usize>(), 4 * 128);
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let plot = |i: usize| floats(&outcome.plots[i].values);
+    assert_eq!(plot(0)[98], Some(50.0));
+    assert_eq!(plot(1)[98], Some(20.0));
+    for i in [0, 2] {
+        assert_eq!(&plot(i)[100..], &[Some(20.0), Some(20.0), Some(4.0)]);
+        assert_eq!(&plot(i + 1)[100..], &[Some(5.0), Some(4.0), Some(3.0)]);
+    }
 }

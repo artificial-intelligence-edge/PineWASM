@@ -24,6 +24,8 @@
 //! where the pinned libm result differs by one ULP: a binary64 evaluation with
 //! a proven error bound decides almost every input, and a shared integer
 //! interval kernel decides the few that lie near a rounding boundary.
+//! The decimal logarithm scales the same approximation before rounding,
+//! using the 192-bit kernel when the result is close to a midpoint.
 //!
 //! The rest of the float surface needs no such pinning and deliberately does
 //! not appear here: `sqrt`, `floor`, `ceil`, `round`, `trunc`, `abs`, and
@@ -59,7 +61,7 @@ pub mod raw {
         super::ln::rounded_log(x)
     }
     pub fn log10(x: f64) -> f64 {
-        libm::log10(x)
+        super::ln::decimal::log10(x)
     }
     pub fn sin(x: f64) -> f64 {
         libm::sin(x)

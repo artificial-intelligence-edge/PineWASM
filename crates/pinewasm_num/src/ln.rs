@@ -128,6 +128,8 @@
 //! 118-bit worst-case accuracy requirement for binary64 logarithms.
 //! See <https://www.numdam.org/item/10.1051/ita%3A2007003.pdf>.
 
+pub(crate) mod decimal;
+
 // floor(ln(2) * 2^192), least significant limb first.
 const LN_2: [u64; 3] = [0x40f343267298b62d, 0xc9e3b39803f2f6af, 0xb17217f7d1cf79ab];
 
@@ -506,7 +508,11 @@ fn approximate_log(significand: u64, exponent: i32) -> Approximation {
 /// bound reaches a rounding boundary.
 #[inline]
 fn fast_log(significand: u64, exponent: i32) -> Option<f64> {
-    let Approximation { sum, tail, bound } = approximate_log(significand, exponent);
+    unique_rounding(approximate_log(significand, exponent))
+}
+
+#[inline]
+fn unique_rounding(Approximation { sum, tail, bound }: Approximation) -> Option<f64> {
     let magnitude = sum.to_bits() & !SIGN;
     // Half a unit in the last place of |sum|: 2^(exponent of sum - 53).
     let mut limit = f64::from_bits((magnitude & EXPONENT) - (53 << 52));
