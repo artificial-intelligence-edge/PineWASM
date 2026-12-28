@@ -41,47 +41,52 @@ fn compose_occurrence(
     children: &[(HirExpr, HirExpr)],
     used: &mut [bool],
 ) -> HirExpr {
-    fn replace(expr: &HirExpr, children: &[(HirExpr, HirExpr)], used: &mut [bool]) -> HirExpr {
-        if let Some((index, (_, shadow))) = children
-            .iter()
-            .enumerate()
-            .find(|(index, (real, _))| !used[*index] && same(real, expr))
-        {
-            used[index] = true;
-            return shadow.clone();
-        }
-        let mut result = expr.clone();
-        match &mut result.kind {
-            HirExprKind::Unary { operand, .. } | HirExprKind::IntToFloat(operand) => {
-                **operand = replace(operand, children, used);
-            }
-            HirExprKind::Binary { lhs, rhs, .. } => {
-                **lhs = replace(lhs, children, used);
-                **rhs = replace(rhs, children, used);
-            }
-            HirExprKind::Ternary {
-                cond,
-                then_e,
-                else_e,
-            } => {
-                **cond = replace(cond, children, used);
-                **then_e = replace(then_e, children, used);
-                **else_e = replace(else_e, children, used);
-            }
-            HirExprKind::CallPure { args, .. } | HirExprKind::Tuple { elements: args } => {
-                for arg in args {
-                    *arg = replace(arg, children, used);
-                }
-            }
-            HirExprKind::MaterializeHistory { expr, .. }
-            | HirExprKind::MaterializeHistoryDynamic { expr, .. } => {
-                **expr = replace(expr, children, used);
-            }
-            _ => {}
-        }
-        result
+    let mut result = expr.clone();
+    replace_occurrences(&mut result, children, used);
+    result
+}
+
+/// Replace, in evaluation order, each expression that equals an unused child.
+/// `expr` is the caller's own copy: copying at every level would take time and
+/// memory with the square of the depth, and a long `switch` is a deep chain.
+fn replace_occurrences(expr: &mut HirExpr, children: &[(HirExpr, HirExpr)], used: &mut [bool]) {
+    if let Some((index, (_, shadow))) = children
+        .iter()
+        .enumerate()
+        .find(|(index, (real, _))| !used[*index] && same(real, expr))
+    {
+        used[index] = true;
+        *expr = shadow.clone();
+        return;
     }
-    replace(expr, children, used)
+    match &mut expr.kind {
+        HirExprKind::Unary { operand, .. } | HirExprKind::IntToFloat(operand) => {
+            replace_occurrences(operand, children, used);
+        }
+        HirExprKind::Binary { lhs, rhs, .. } => {
+            replace_occurrences(lhs, children, used);
+            replace_occurrences(rhs, children, used);
+        }
+        HirExprKind::Ternary {
+            cond,
+            then_e,
+            else_e,
+        } => {
+            replace_occurrences(cond, children, used);
+            replace_occurrences(then_e, children, used);
+            replace_occurrences(else_e, children, used);
+        }
+        HirExprKind::CallPure { args, .. } | HirExprKind::Tuple { elements: args } => {
+            for arg in args {
+                replace_occurrences(arg, children, used);
+            }
+        }
+        HirExprKind::MaterializeHistory { expr, .. }
+        | HirExprKind::MaterializeHistoryDynamic { expr, .. } => {
+            replace_occurrences(expr, children, used);
+        }
+        _ => {}
+    }
 }
 
 fn statement_anchor(stmt: &HirStmt) -> Option<Anchor> {
@@ -100,40 +105,47 @@ fn compose_statement(
     used: &mut [bool],
 ) -> HirStmt {
     let mut result = stmt.clone();
-    match &mut result {
-        HirStmt::Assign { value, .. } => {
-            *value = compose_occurrence(value, children, used);
-        }
+    replace_in_statement(&mut result, children, used);
+    result
+}
+
+fn replace_in_statement(stmt: &mut HirStmt, children: &[(HirExpr, HirExpr)], used: &mut [bool]) {
+    match stmt {
+        HirStmt::Assign { value, .. } => replace_occurrences(value, children, used),
         HirStmt::If {
             cond,
             then_branch,
             else_branch,
             ..
         } => {
-            *cond = compose_occurrence(cond, children, used);
+            replace_occurrences(cond, children, used);
             for child in then_branch.iter_mut().chain(else_branch) {
-                *child = compose_statement(child, children, used);
+                replace_in_statement(child, children, used);
             }
         }
         HirStmt::For { body, .. } | HirStmt::While { body, .. } => {
             for child in body {
-                *child = compose_statement(child, children, used);
+                replace_in_statement(child, children, used);
             }
         }
         _ => {}
     }
-    result
 }
 
 fn unknown_statement(stmt: &HirStmt) -> HirStmt {
+    let mut result = stmt.clone();
+    forget_statement(&mut result);
+    result
+}
+
+fn forget_statement(stmt: &mut HirStmt) {
     fn unknown(expr: &mut HirExpr) {
         expr.kind = HirExprKind::ReadVar {
             symbol: SymbolId(u32::MAX),
             offset: 0,
         };
     }
-    let mut result = stmt.clone();
-    match &mut result {
+    match stmt {
         HirStmt::Assign { value, .. } => unknown(value),
         HirStmt::If {
             cond,
@@ -143,17 +155,16 @@ fn unknown_statement(stmt: &HirStmt) -> HirStmt {
         } => {
             unknown(cond);
             for child in then_branch.iter_mut().chain(else_branch) {
-                *child = unknown_statement(child);
+                forget_statement(child);
             }
         }
         HirStmt::For { body, .. } | HirStmt::While { body, .. } => {
             for child in body {
-                *child = unknown_statement(child);
+                forget_statement(child);
             }
         }
         _ => {}
     }
-    result
 }
 
 impl InlineProvenance {

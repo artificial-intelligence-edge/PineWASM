@@ -1925,8 +1925,8 @@ fn guarded_fixed_arguments_follow_in_a_call_that_can_be_skipped() {
     }
 }
 
-/// The end bound of a `for` is evaluated again before each iteration, so it
-/// cannot hold a fixed window.
+/// A guarded length that stays fixed as the loop runs can supply the
+/// window of a call in its end.
 #[test]
 fn a_guarded_length_in_a_for_end_bound_still_compiles() {
     for function in [

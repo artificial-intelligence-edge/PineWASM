@@ -444,6 +444,48 @@ fn moderate_nesting_spread_over_function_calls_still_compiles() {
 }
 
 #[test]
+fn switch_links_count_along_each_path_and_release_the_budget_afterward() {
+    let labels = "    0 => 1\n".repeat(594);
+    let two = format!(
+        "x = switch bar_index\n{labels}    => 2\ny = switch bar_index\n{labels}    => 3\nplot(x + y)"
+    );
+    assert_eq!(plotted("separate switches", &two), "[2.0,5.0]");
+
+    // A function call in the first arm can use the remaining budget. The
+    // same call in the default sits below all the generated links.
+    let labels = "    0 => 1\n".repeat(330);
+    let helper = format!("f() => switch bar_index\n{labels}    => 2\n");
+    let first = format!("{helper}x = switch bar_index\n    0 => f()\n{labels}    => 3\nplot(x)");
+    assert_eq!(plotted("early call", &first), "[1.0,3.0]");
+    let last = format!("{helper}x = switch bar_index\n{labels}    => f()\nplot(x)");
+    assert_refused("call below switch links", &last);
+}
+
+#[test]
+fn long_switches_are_refused_in_statement_and_value_positions() {
+    let statement = format!(
+        "x = 0\nswitch\n{}plot(x)",
+        "    false => x := 1\n".repeat(3000)
+    );
+    let value = format!(
+        "x = switch bar_index\n{}plot(x)",
+        "    0 => 1\n".repeat(595)
+    );
+    for source in [statement, value] {
+        let result = compile_script(&source);
+        assert!(!result.success);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0224") && d.message.contains(TOO_DEEP)),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
 fn flat_else_if_chains_keep_the_block_limit_they_had_before_the_budget() {
     // `else if` is stored as an else block holding one `if`. The parser caps
     // that chain with its block-nesting limit (200), as it did before the

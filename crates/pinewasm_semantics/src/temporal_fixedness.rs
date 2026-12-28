@@ -288,9 +288,20 @@ impl Analyzer<'_> {
         parameter: &str,
         span: Span,
     ) {
-        if expr.qualifier > Qualifier::Simple {
-            return;
+        if expr.qualifier <= Qualifier::Simple {
+            self.defer_baked_value_at(expr, call, parameter, span);
         }
+    }
+
+    /// A numeric TA argument can carry a cached initial value even through
+    /// a parameter declared series. Check the dependencies of that value too.
+    pub(crate) fn defer_baked_value_at(
+        &self,
+        expr: &HirExpr,
+        call: &str,
+        parameter: &str,
+        span: Span,
+    ) {
         let mut book = self.temporal_fixedness.borrow_mut();
         let roots = book.dependencies(expr);
         if roots.is_empty() {
@@ -510,6 +521,10 @@ impl Analyzer<'_> {
                         if !init {
                             facts.record_write(*symbol, *span);
                         }
+                    } else if *init && self.symbols[symbol.0 as usize].synthetic {
+                        // The activation flag of 'once' or a hoisted initializer
+                        // can already be set from a preceding execution.
+                        facts.remove_value(*symbol);
                     } else if let Some(value) = self.temporal_source_value(
                         value,
                         &facts.values,
@@ -572,26 +587,50 @@ impl Analyzer<'_> {
                     if self.temporal_source_value(cond, &facts.values, false)
                         != Some(InputValue::Bool(false))
                     {
-                        let writes = loop_written_symbols(body);
-                        let before = facts.loop_values_before(&writes);
-                        for symbol in &writes {
-                            facts.remove_value(*symbol);
-                        }
-                        self.temporal_writes(body, roots, trusted, facts);
-                        facts.retain_loop_values(before);
+                        self.temporal_loop(body, roots, trusted, facts);
                     }
                 }
                 HirStmt::For { body, .. } => {
-                    let writes = loop_written_symbols(body);
-                    let before = facts.loop_values_before(&writes);
-                    for symbol in &writes {
-                        facts.remove_value(*symbol);
-                    }
-                    self.temporal_writes(body, roots, trusted, facts);
-                    facts.retain_loop_values(before);
+                    self.temporal_loop(body, roots, trusted, facts);
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn temporal_loop(
+        &self,
+        body: &[HirStmt],
+        roots: &HashMap<SymbolId, Span>,
+        trusted: &HashSet<(SymbolId, Span)>,
+        facts: &mut Facts,
+    ) {
+        fn may_leave_early(body: &[HirStmt]) -> bool {
+            body.iter().any(|stmt| match stmt {
+                HirStmt::Break { .. } | HirStmt::Continue { .. } => true,
+                HirStmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => may_leave_early(then_branch) || may_leave_early(else_branch),
+                // A nested loop owns its own exits.
+                _ => false,
+            })
+        }
+        let writes = loop_written_symbols(body);
+        let before = facts.loop_values_before(&writes);
+        for symbol in &writes {
+            facts.remove_value(*symbol);
+        }
+        self.temporal_writes(body, roots, trusted, facts);
+        if may_leave_early(body) {
+            // A later assignment can restore the entry value without
+            // executing on every path that leaves the loop.
+            for symbol in writes {
+                facts.remove_value(symbol);
+            }
+        } else {
+            facts.retain_loop_values(before);
         }
     }
 

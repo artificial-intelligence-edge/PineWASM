@@ -1412,7 +1412,7 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
     }
 
     fn positive_literal_step(&self, expr: &HirExpr) -> bool {
-        matches!(literal_step_sign(expr), Some(true))
+        pinewasm_hir::positive_literal_step(expr)
     }
 
     fn lower_other_expr(&self, st: &mut LowerState, expr: &HirExpr) -> ValueId {
@@ -1763,25 +1763,7 @@ fn zero_value(is_int: bool) -> Value {
 /// Built here, beside `zero_value`, so the lowering kernel never constructs a
 /// `Value` itself (the Aeneas extraction keeps `Value` opaque).
 fn loop_step_error_value() -> Value {
-    Value::String("'step' in loop must be greater than zero.".into())
-}
-
-/// Recognize positive literal loop-step magnitudes without evaluating inputs.
-fn literal_step_sign(expr: &HirExpr) -> Option<bool> {
-    literal_step_value(expr).map(|value| value > 0.0)
-}
-
-fn literal_step_value(expr: &HirExpr) -> Option<f64> {
-    match &expr.kind {
-        HirExprKind::ConstInt(value) => Some(*value as f64),
-        HirExprKind::ConstFloat(value) => Some(*value),
-        HirExprKind::IntToFloat(inner) => literal_step_value(inner),
-        HirExprKind::Unary {
-            op: UnOp::Neg,
-            operand,
-        } => literal_step_value(operand).map(|value| -value),
-        _ => None,
-    }
+    Value::String(pinewasm_hir::LOOP_STEP_ERROR.into())
 }
 
 #[cfg(test)]
