@@ -41,17 +41,18 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use pinewasm_hir::{
-    CollectionFunc, HirExpr, HirExprKind, HirProgram, HirStmt, InputActive, InputDecl, Lane,
-    PlotInfo, PlotSlot, PureFunc, Qualifier, RequestProgram, SeriesSlot, Symbol, SymbolId,
+    CollectionFunc, HirExpr, HirExprKind, HirProgram, HirStmt, HtfExpr, InputActive, InputDecl,
+    Lane, PlotInfo, PlotSlot, PureFunc, Qualifier, RequestProgram, SeriesSlot, Symbol, SymbolId,
     TaFormulaOp, TaInputTarget, Type,
 };
 use pinewasm_span::{codes, Diagnostic, Span};
 
 use crate::{
+    inputs::declaration_size,
     request_names::IN_A_LOOP,
     temporal_fixedness::{expr_children_mut, visit_expr},
     while_condition::{DOES_NOT_FOLLOW, STORE_AHEAD},
-    Analyzer,
+    Analyzer, MAX_REQUEST_STEPS_PER_SCRIPT,
 };
 
 /// The most expression nodes that the request programs of one script may hold
@@ -72,6 +73,9 @@ pub(crate) struct HeldRequest {
     /// Where the block stores each value of the expression.
     outputs: Vec<SymbolId>,
     expression: Span,
+    /// Whether it came after the steps of the script were spent
+    /// ([`MAX_REQUEST_STEPS_PER_SCRIPT`]), so that it could only be a program.
+    after_steps: bool,
     /// What the script changes ahead of the call, in the statements that are being
     /// analyzed ([`Analyzer::note_changes`]).
     earlier: Vec<HirExpr>,
@@ -84,8 +88,8 @@ pub(crate) struct HeldRequest {
 /// What a call has that published versions do not take everywhere.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Newer {
-    /// A requested expression.
-    Expression(Span),
+    /// A requested expression. For `after_steps` see [`HeldRequest`].
+    Expression { span: Span, after_steps: bool },
     /// A requested price with a merge mode.
     Merged(Span),
     /// The symbol or timeframe of a request, which the run works out: the name of the
@@ -111,6 +115,16 @@ pub(crate) struct Refusal {
 /// Why a loop refuses a price with a merge mode where it takes the price without one.
 pub(crate) const MERGED: &str = "the reason is `gaps` or `lookahead`, which published versions \
     do not take for a price of a symbol that the run works out";
+
+/// The note where an expression is refused that could only be a program because the
+/// script had no steps left for it.
+pub(crate) fn program_after_steps() -> String {
+    format!(
+        "the script's `request.security` expressions take more than \
+         {MAX_REQUEST_STEPS_PER_SCRIPT} steps to replace their variables by their values, \
+         so this one would have to run as a program of its own"
+    )
+}
 
 /// How a refusal tells of something that a chart changes only once.
 const ONCE: &str = "changes once, in a `once` block or the initializer of a `var` around the call";
@@ -142,9 +156,10 @@ impl Analyzer<'_> {
         values: Vec<HirExpr>,
         expression: Span,
     ) -> Option<u32> {
+        let after_steps = self.request_expansion.script_is_spent();
         if let Some(value) = values.iter().find(|value| output_lane(&value.ty).is_none()) {
             let refusal = Refusal::new(typed("a result", &value.ty), value.span);
-            self.refuse_request_program(expression, &refusal);
+            self.refuse_request_program(expression, &refusal, after_steps);
             return None;
         }
         let assign = |symbol, value: HirExpr| HirStmt::Assign {
@@ -180,6 +195,7 @@ impl Analyzer<'_> {
             marker,
             outputs,
             expression,
+            after_steps,
             earlier: if followed {
                 self.earlier_changes.clone()
             } else {
@@ -217,7 +233,11 @@ impl Analyzer<'_> {
             request(error.with_label(span, "requested here"))
         };
         let error = match newer {
-            Newer::Expression(span) => expression(span),
+            Newer::Expression {
+                span,
+                after_steps: false,
+            } => expression(span),
+            Newer::Expression { span, .. } => expression(span).with_note(program_after_steps()),
             Newer::Merged(span) => expression(span).with_note(MERGED),
             Newer::WorkedOut(name, span) => {
                 let error = Diagnostic::error(
@@ -369,7 +389,14 @@ impl Analyzer<'_> {
         Refusal::new(uses, declared(variable).decl_span)
     }
 
-    pub(crate) fn refuse_request_program(&mut self, expression: Span, refusal: &Refusal) {
+    /// Refuse the requested `expression`, `after_steps` if it could only be a program
+    /// because the script had no steps left for it.
+    pub(crate) fn refuse_request_program(
+        &mut self,
+        expression: Span,
+        refusal: &Refusal,
+        after_steps: bool,
+    ) {
         let mut diagnostic = Diagnostic::error(
             codes::E0244,
             format!(
@@ -380,6 +407,9 @@ impl Analyzer<'_> {
         .with_label(expression, "the requested expression");
         if refusal.span != expression {
             diagnostic = diagnostic.with_label(refusal.span, refusal.label);
+        }
+        if after_steps {
+            diagnostic = diagnostic.with_note(program_after_steps());
         }
         self.diagnostics.push(diagnostic);
     }
@@ -411,14 +441,14 @@ impl Analyzer<'_> {
                     numbers.insert(request as u32, programs.len() as u32);
                     programs.push(program);
                 }
-                Err(refusal) => refusals.push((held[request].expression, refusal)),
+                Err(refusal) => refusals.push((&held[request], refusal)),
             }
         }
         let own = self.symbols_of_blocks(&statements);
         // Every read has its program unless the script failed.
         let complete = clean && refusals.is_empty();
-        for (expression, refusal) in refusals {
-            self.refuse_request_program(expression, &refusal);
+        for (held, refusal) in refusals {
+            self.refuse_request_program(held.expression, &refusal, held.after_steps);
         }
         let markers = held.iter().map(|held| held.marker).collect();
         cut_blocks(body, &markers, &numbers, complete);
@@ -548,6 +578,11 @@ impl Analyzer<'_> {
         let ta_states = states.map(|&state| self.ta_states[state as usize].clone());
         let ta_states = ta_states.collect();
         let (ta_input_bindings, ta_input_formulas) = self.request_inputs(&mut own);
+        let inputs = own.inputs.order.iter();
+        let declared = inputs.map(|&input| declaration_size(&self.inputs[input as usize]));
+        if !self.make_const_text(declared.sum()) {
+            return Err(statements.copies_too_much(block));
+        }
         let inputs = own
             .inputs
             .order
@@ -595,7 +630,7 @@ impl Analyzer<'_> {
         Vec<pinewasm_hir::TaInputFormula>,
     ) {
         let mut bindings = Vec::new();
-        for binding in &self.ta_input_bindings {
+        for binding in self.ta_input_bindings.iter() {
             if let Some(target) = own.target(binding.target) {
                 bindings.push(pinewasm_hir::TaInputBinding {
                     input: own.inputs.number(binding.input),
@@ -605,7 +640,7 @@ impl Analyzer<'_> {
             }
         }
         let mut formulas = Vec::new();
-        for formula in &self.ta_input_formulas {
+        for formula in self.ta_input_formulas.iter() {
             if let Some(target) = own.target(formula.target) {
                 let ops = formula.ops.iter().map(|op| match *op {
                     TaFormulaOp::Input(input) => TaFormulaOp::Input(own.inputs.number(input)),
@@ -633,10 +668,45 @@ impl Analyzer<'_> {
 
     /// Drop the input rows of states that the script itself no longer has.
     fn forget_inputs_of(&mut self, own: &Renumbered) {
-        self.ta_input_bindings
-            .retain(|binding| own.target(binding.target).is_none());
-        self.ta_input_formulas
-            .retain(|formula| own.target(formula.target).is_none());
+        let kept = |target| own.target(target).is_none();
+        self.ta_input_bindings.retain_from(0, kept);
+        self.ta_input_formulas.retain_from(0, kept);
+    }
+
+    /// Drop the input rows of the `ta.sma` and `ta.change` calls that a request leaves
+    /// out: `statements` and `values` are what it was analyzed from, `trees` what it
+    /// became, and `rows` the numbers of bindings and formulas before it.
+    ///
+    /// Such a call has no state that could hold its length. Its row stands for the call
+    /// itself, so without one that reads it the program is invalid. The calls that
+    /// `trees` still read keep their rows, and so does a call outside the request, such
+    /// as in the globals of a library that the request is the first to use.
+    pub(crate) fn forget_inputs_of_dropped_calls<'t>(
+        &mut self,
+        rows: (usize, usize),
+        statements: Range<usize>,
+        values: &[HirExpr],
+        trees: impl Iterator<Item = &'t HtfExpr>,
+    ) {
+        let mut own = Renumbered::default();
+        let mut pending: Vec<&HirStmt> = self.pending_stmts[statements].iter().collect();
+        while let Some(statement) = pending.pop() {
+            own_expressions(statement, &mut |expr| {
+                visit_expr(expr, &mut |expr| own.note(expr));
+            });
+            pending.extend(blocks(statement).into_iter().flatten());
+        }
+        for value in values {
+            visit_expr(value, &mut |expr| own.note(expr));
+        }
+        let read: HashSet<TaInputTarget> = trees.flat_map(HtfExpr::ta_input_targets).collect();
+        let kept = |target: TaInputTarget| {
+            matches!(target, TaInputTarget::State { .. })
+                || read.contains(&target)
+                || own.target(target).is_none()
+        };
+        self.ta_input_bindings.retain_from(rows.0, kept);
+        self.ta_input_formulas.retain_from(rows.1, kept);
     }
 
     fn check_request_statement(&self, statement: &HirStmt) -> Result<(), Refusal> {
@@ -940,6 +1010,15 @@ impl<'a> Statements<'a> {
     /// The program of `block` is one too many ([`MAX_NODES`]).
     fn repeats_too_much(&self, block: usize) -> Refusal {
         let uses = "more code than one script may repeat for its requests";
+        Refusal::new(uses, self.nodes[block].statement.span())
+    }
+
+    /// The text of the program of `block` does not fit any more.
+    fn copies_too_much(&self, block: usize) -> Refusal {
+        let uses = format!(
+            "more text than the {} bytes that the compiler can join and copy for one script",
+            crate::MAX_CONST_TEXT_PER_SCRIPT
+        );
         Refusal::new(uses, self.nodes[block].statement.span())
     }
 
@@ -1782,13 +1861,22 @@ impl<'s, 'a> Slice<'s, 'a> {
         let inside = self.block + 1..statements.nodes[self.block].end;
         let all = self.kept.iter().chain(&self.conditions).copied();
         let all = all.chain(inside);
+        let mut text_fits = true;
         for node in all {
             own_expressions(statements.nodes[node].statement, &mut |expr| {
-                visit_expr(expr, &mut |_| *room = room.saturating_sub(1));
+                visit_expr(expr, &mut |expr| {
+                    *room = room.saturating_sub(1);
+                    if let HirExprKind::ConstString(text) = &expr.kind {
+                        text_fits &= self.analyzer.make_const_text(text.as_str().len());
+                    }
+                });
             });
         }
         if *room == 0 {
             return Err(statements.repeats_too_much(self.block));
+        }
+        if !text_fits {
+            return Err(statements.copies_too_much(self.block));
         }
         let mut body = Vec::with_capacity(first.len());
         for node in first {

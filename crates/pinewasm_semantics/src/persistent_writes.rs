@@ -8,7 +8,7 @@
 //! bodies remain opaque rather than becoming execution sites.
 
 use crate::{
-    ast, is_cast_name, BuiltinFunctionKind, BuiltinRegistry, PureFunc, Qualifier, Span,
+    ast, is_cast_name, BuiltinFunctionKind, BuiltinRegistry, PureFunc, Qualifier, Span, Text,
     MAX_ANALYSIS_NESTING,
 };
 use std::collections::{HashMap, HashSet};
@@ -18,7 +18,8 @@ enum Closed {
     Bool(bool),
     Int(i64),
     Float(f64),
-    String(String),
+    /// Shared by all names for it.
+    String(Text),
 }
 
 #[derive(Clone, Copy)]
@@ -1295,7 +1296,7 @@ impl<'r, 'p> Scan<'r, 'p> {
             ast::Expr::Bool { value, .. } => Some(Closed::Bool(*value)),
             ast::Expr::Int { value, .. } => Some(Closed::Int(*value)),
             ast::Expr::Float { value, .. } if value.is_finite() => Some(Closed::Float(*value)),
-            ast::Expr::Str { value, .. } => Some(Closed::String(value.clone())),
+            ast::Expr::Str { value, .. } => Some(Closed::String(value.as_str().into())),
             ast::Expr::Ident(ident) => self.lookup(&ident.name).and_then(|id| self.closed_now(id)),
             ast::Expr::Group { inner, .. } => self.closed_value(inner, depth + 1),
             ast::Expr::Unary {
@@ -1352,7 +1353,7 @@ fn closed_compare(op: ast::BinaryOp, lhs: &Closed, rhs: &Closed) -> Option<bool>
     let ordering = match (lhs, rhs) {
         (Closed::Bool(a), Closed::Bool(b)) => Some(a.cmp(b)),
         (Closed::Int(a), Closed::Int(b)) => Some(a.cmp(b)),
-        (Closed::String(a), Closed::String(b)) => Some(a.cmp(b)),
+        (Closed::String(a), Closed::String(b)) => Some(a.as_str().cmp(b.as_str())),
         _ => None,
     }?;
     Some(match op {

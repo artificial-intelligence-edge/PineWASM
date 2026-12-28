@@ -2383,7 +2383,7 @@ impl<'r> Analyzer<'r> {
     /// A const string HIR expression (materialized optional string default).
     pub(crate) fn const_string_expr(value: &str, span: Span) -> HirExpr {
         HirExpr {
-            kind: HirExprKind::ConstString(value.to_string()),
+            kind: HirExprKind::ConstString(value.into()),
             ty: Type::String,
             qualifier: Qualifier::Const,
             span,

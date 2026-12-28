@@ -164,15 +164,8 @@ impl Analyzer<'_> {
         if self.current_feed_symbol_for_expr(symbol).is_some() {
             return Ok(RequestSymbol::Chart);
         }
-        let constant = match &symbol.kind {
-            HirExprKind::ConstString(name) => Some(name.clone()),
-            _ => match self.const_input_value_from_hir(symbol) {
-                Some(InputValue::String(name)) => Some(name),
-                _ => None,
-            },
-        };
-        if let Some(name) = constant {
-            return Ok(RequestSymbol::Named(name));
+        if let Some(name) = self.constant_request_text(symbol) {
+            return Ok(RequestSymbol::Named(name.to_string()));
         }
         let input = self
             .input_origin_for_expr(symbol)

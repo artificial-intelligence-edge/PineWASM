@@ -482,8 +482,7 @@ impl<'r> Analyzer<'r> {
         target: pinewasm_hir::TaInputTarget,
     ) -> Option<&[pinewasm_hir::TaFormulaOp]> {
         self.ta_input_formulas
-            .iter()
-            .find(|formula| formula.target == target)
+            .find(target)
             .map(|formula| formula.ops.as_slice())
     }
 
@@ -2268,7 +2267,10 @@ impl<'r> Analyzer<'r> {
                     (BinOp::Div, [InputValue::Int(lhs), InputValue::Int(rhs)]) => {
                         pine_int_div(*lhs, *rhs)
                     }
-                    _ => Self::fold_const_binary(*op, values[0].clone(), values[1].clone()),
+                    _ => {
+                        let [lhs, rhs] = [&values[0], &values[1]].map(ConstValue::from_number);
+                        Self::fold_const_binary(*op, lhs?, rhs?)?.into_number()
+                    }
                 })
             }
             // A known number is never `na`.

@@ -1392,7 +1392,7 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
             // The `na` literal: its type lives in HIR only; at runtime it
             // is the ordinary na value.
             HirExprKind::ConstNa => Value::Na,
-            HirExprKind::ConstString(v) => Value::String(v.clone()),
+            HirExprKind::ConstString(v) => Value::String(v.to_string()),
             HirExprKind::ConstColor { r, g, b, t } => Value::Color {
                 r: *r,
                 g: *g,

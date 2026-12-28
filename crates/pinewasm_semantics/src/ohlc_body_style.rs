@@ -67,8 +67,8 @@ impl Analyzer<'_> {
                 then_e,
                 else_e,
             } => match self.arrow_scalar(cond, &flow.values) {
-                Scalar::Value(InputValue::Bool(true)) => self.ohlc_missing_origin(then_e, flow),
-                Scalar::Value(InputValue::Bool(false)) => self.ohlc_missing_origin(else_e, flow),
+                Scalar::Value(ConstValue::Bool(true)) => self.ohlc_missing_origin(then_e, flow),
+                Scalar::Value(ConstValue::Bool(false)) => self.ohlc_missing_origin(else_e, flow),
                 _ => MissingColorOrigin::Unknown,
             },
             _ => MissingColorOrigin::Unknown,
@@ -114,10 +114,10 @@ impl Analyzer<'_> {
                 then_e,
                 else_e,
             } => match self.arrow_scalar(cond, &flow.values) {
-                Scalar::Value(InputValue::Bool(true)) => {
+                Scalar::Value(ConstValue::Bool(true)) => {
                     return self.ohlc_input_trace(then_e, flow)
                 }
-                Scalar::Value(InputValue::Bool(false)) => {
+                Scalar::Value(ConstValue::Bool(false)) => {
                     return self.ohlc_input_trace(else_e, flow)
                 }
                 _ => vec![cond, then_e, else_e],
@@ -149,7 +149,7 @@ impl Analyzer<'_> {
             runtime_colorer: false,
         };
         record.static_color = Some(match self.arrow_scalar(expr, &flow.values) {
-            Scalar::Value(InputValue::Color { r, g, b, t }) => OhlcBodyColor { r, g, b, t },
+            Scalar::Value(ConstValue::Color { r, g, b, t }) => OhlcBodyColor { r, g, b, t },
             Scalar::Missing => match self.ohlc_missing_origin(expr, flow) {
                 MissingColorOrigin::Alias => OhlcBodyColor {
                     r: 41,
@@ -351,14 +351,14 @@ impl Analyzer<'_> {
                         .expression(rendering_inline_provenance::Anchor::Condition(*span), cond),
                     &env.values,
                 ) {
-                    Scalar::Value(InputValue::Bool(true)) => self.ohlc_static_body(
+                    Scalar::Value(ConstValue::Bool(true)) => self.ohlc_static_body(
                         then_branch,
                         env,
                         mutable_persistent,
                         reachable_writes,
                         collect_only,
                     ),
-                    Scalar::Value(InputValue::Bool(false)) => self.ohlc_static_body(
+                    Scalar::Value(ConstValue::Bool(false)) => self.ohlc_static_body(
                         else_branch,
                         env,
                         mutable_persistent,
@@ -523,7 +523,7 @@ impl Analyzer<'_> {
             } => {
                 if matches!(
                     self.arrow_scalar(expr, &flow.values),
-                    Scalar::Value(InputValue::Bool(_))
+                    Scalar::Value(ConstValue::Bool(_))
                 ) {
                     Vec::new()
                 } else {
@@ -536,8 +536,8 @@ impl Analyzer<'_> {
                 then_e,
                 else_e,
             } => match self.arrow_scalar(cond, &flow.values) {
-                Scalar::Value(InputValue::Bool(true)) => vec![cond, then_e],
-                Scalar::Value(InputValue::Bool(false)) => vec![cond, else_e],
+                Scalar::Value(ConstValue::Bool(true)) => vec![cond, then_e],
+                Scalar::Value(ConstValue::Bool(false)) => vec![cond, else_e],
                 _ => vec![cond, then_e, else_e],
             },
             HirExprKind::IntToFloat(expr)
@@ -717,10 +717,10 @@ impl Analyzer<'_> {
                     flow,
                     mutable,
                 ) {
-                    Scalar::Value(InputValue::Bool(true)) => {
+                    Scalar::Value(ConstValue::Bool(true)) => {
                         self.ohlc_colorer_body(then_branch, flow, mutable, changed, collect_only);
                     }
-                    Scalar::Value(InputValue::Bool(false)) => {
+                    Scalar::Value(ConstValue::Bool(false)) => {
                         self.ohlc_colorer_body(else_branch, flow, mutable, changed, collect_only);
                     }
                     condition => {

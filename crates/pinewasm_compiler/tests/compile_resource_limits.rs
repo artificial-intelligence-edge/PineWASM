@@ -13,6 +13,7 @@ use pinewasm_compiler::{
     compile, compile_and_run, CompileOptions, CompileResult, MarketData, RunOptions, RunResult,
     Value,
 };
+use pinewasm_hir::StyleColorSource;
 
 /// Rust's default stack for a spawned thread, stated so that `RUST_MIN_STACK`
 /// cannot hide a regression.
@@ -30,6 +31,11 @@ const TOO_LONG: &str = "constant string is longer than the 65536 bytes the compi
 
 const TOO_MANY_NODES: &str = "the script's `request.security` expressions are too large together: more than 1048576 nodes once expanded";
 
+const TOO_MANY_STEPS: &str = "the script's `request.security` expressions take too much work together: more than 8388608 steps to replace their variables by their values";
+
+const TOO_MUCH_TEXT: &str =
+    "the script needs more than the 16777216 bytes of text that the compiler can join and copy";
+
 fn script(body: &str) -> String {
     format!("//@version=6\nindicator(\"Limits\")\n{body}\n")
 }
@@ -41,15 +47,20 @@ fn compile_script(body: &str) -> CompileResult {
 
 #[track_caller]
 fn compile_source(source: String) -> CompileResult {
+    within_limits(move || compile(&source, CompileOptions::default()))
+}
+
+#[track_caller]
+fn within_limits<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let (sender, receiver) = mpsc::channel();
-    // Not joined: a compile that does not finish must still fail the test.
+    // Not joined: work that does not finish must still fail the test.
     std::thread::Builder::new()
         .stack_size(STACK_BYTES)
         .spawn(move || {
             // The receiver is gone only after a timeout already failed the test.
-            let _ = sender.send(compile(&source, CompileOptions::default()));
+            let _ = sender.send(work());
         })
-        .expect("spawn the compile thread");
+        .expect("spawn the thread");
     receiver
         .recv_timeout(TIME_LIMIT)
         .expect("the compile finishes in time")
@@ -219,6 +230,20 @@ fn a_constant_that_depends_on_a_longer_string_is_not_dropped() {
     }
 }
 
+/// The values of the plots of `body` over two bars that close at 1 and at 2.
+#[track_caller]
+fn values_over_two_bars(body: &str) -> Vec<Vec<Value>> {
+    let run = run_over_two_bars(body);
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert!(!run.plots.is_empty(), "{:?}", run.diagnostics);
+    run.plots.into_iter().map(|plot| plot.values).collect()
+}
+
+/// A plot of an int may hold it as a float.
+fn is_number(value: &Value, expected: i64) -> bool {
+    *value == Value::Int(expected) || *value == Value::Float(expected as f64)
+}
+
 fn run_over_two_bars(body: &str) -> RunResult {
     let bars = vec![1.0, 2.0];
     let data = MarketData {
@@ -243,18 +268,124 @@ fn run_over_two_bars(body: &str) -> RunResult {
 fn a_longer_constant_string_is_joined_at_run_time() {
     let links = LONGEST_DOUBLING + 2;
     let long = chain("v", "\"ab\"", links, |v| format!("{v} + {v}"));
-    let run = run_over_two_bars(&format!(
+    let plots = values_over_two_bars(&format!(
         "{long}plot(str.length(v{links}))\nplot(v{links} == \"\" ? 1 : 2, linewidth=v{links} == \"\" ? 1 : 2)"
     ));
-    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
     let length = 2_i64 << links;
     for (plot, expected) in [(0, length), (1, 2)] {
-        for value in &run.plots[plot].values {
-            assert!(
-                *value == Value::Int(expected) || *value == Value::Float(expected as f64),
-                "{value:?}"
-            );
+        for value in &plots[plot] {
+            assert!(is_number(value, expected), "{value:?}");
         }
+    }
+}
+
+/// A name for a string costs nothing, but each string that the compiler makes
+/// counts toward a limit for the script. After that the run makes them.
+#[test]
+fn all_constant_strings_of_a_script_share_one_limit() {
+    let links = LONGEST_DOUBLING - 1;
+    let long = chain("v", "\"ab\"", links, |v| format!("{v} + {v}"));
+    // Two strings of 32,768 bytes and a few more, and 900 names for the first.
+    let few = format!(
+        "{long}s0 = v{links} + \"0\"\ns1 = v{links} + \"1\"\n{}",
+        chain("n", "s0", 900, str::to_owned)
+    );
+    let result = compile_script(&format!("{few}plot(close, title=n900 == s0 ? s1 : \"\")"));
+    assert_eq!(errors(&result), []);
+    let title = result.program.expect("a program").plots[0].title.clone();
+    assert_eq!(title.expect("a title").len(), 32_769);
+
+    // 600 of them.
+    let many = (0..600)
+        .map(|n| format!("s{n} = v{links} + \"{n}\"\n"))
+        .collect::<String>();
+    let many = format!("{long}{many}");
+    let plots = values_over_two_bars(&format!(
+        "{many}plot(str.length(s599))\nplot(s599 == s598 ? 1 : 2)"
+    ));
+    for (plot, expected) in [(0, 32_771), (1, 2)] {
+        for value in &plots[plot] {
+            assert!(is_number(value, expected), "{value:?}");
+        }
+    }
+    let choice =
+        "enum E\n    a\n    b\ne = close > open ? E.a : E.b\nplot(str.length(str.tostring(e)))";
+    for use_ in [
+        choice,
+        "plot(close, title=s599)",
+        "plot(input.int(s599 == s598 ? 1 : 2))",
+        "plot(request.security(syminfo.tickerid, s599 == s598 ? \"D\" : \"W\", close))",
+        // A title is a copy, so it counts as well.
+        "plot(close, title=s0)",
+    ] {
+        let result = compile_script(&format!("{many}{use_}"));
+        assert_eq!(errors(&result), [("E0205", TOO_MUCH_TEXT)], "{use_}");
+    }
+
+    // Short strings are no more than the expressions they come from. They stay
+    // free, and with them what depends on them, such as the color of an arrow. Only
+    // a choice among the titles of an enum counts for more than its text.
+    let outputs = |before: &str| {
+        let result = compile_script(&format!(
+            "enum E\n    a = \"first\"\n    b\n{before}c = \"ab\" == \"cd\" ? color.red : color.blue\nplotarrow(close, colorup=c, title=\"a\" + \"b\")\nplotcandle(open, high, low, close, color=c)\nplot(close, title=str.tostring(E.a))"
+        ));
+        assert_eq!(errors(&result), []);
+        let plots = result.program.expect("a program").plots;
+        let described = plots.into_iter().map(|plot| (plot.title, plot.style));
+        described.collect::<Vec<_>>()
+    };
+    assert_eq!(outputs(&many), outputs(""));
+
+    // Telling two strings of one length apart reads them, so that counts too.
+    let again = chain("w", "\"ab\"", links, |w| format!("{w} + {w}"));
+    let compared = (0..600)
+        .map(|n| format!("same{n} = v{links} == w{links}\n"))
+        .collect::<String>();
+    let compared = format!("{long}{again}{compared}");
+    let plots = values_over_two_bars(&format!("{compared}plot(same599 ? 1 : 2)"));
+    for value in &plots[0] {
+        assert!(is_number(value, 1), "{value:?}");
+    }
+    let result = compile_script(&format!("{compared}plot(input.int(same599 ? 1 : 2))"));
+    assert_eq!(errors(&result), [("E0205", TOO_MUCH_TEXT)]);
+}
+
+/// The first copy of a text over the limit is an error. What reads that text or a
+/// later one still gets the right value, so nothing else is reported.
+#[test]
+fn a_copy_over_the_text_limit_is_the_only_error() {
+    let long = "x".repeat(60_000);
+    let times = |line: &str| {
+        let lines = (0..300).map(|n| line.replace('#', &n.to_string()) + "\n");
+        lines.collect::<String>()
+    };
+    let title = format!("enum E\n    a = \"{long}\"\n    b\ne = close > open ? E.a : E.b\n");
+    for body in [
+        format!(
+            "f() =>\n    a = \"{long}\"\n    b = input.string(\"{long}\", \"t\")\n    c = input.int(1, tooltip=\"{long}\")\n    c\n{}",
+            times("x# = f() + 1")
+        ),
+        format!(
+            "type T\n    string s = \"{long}\"\n    int n = 1\n{}",
+            times("t# = T.new()\nx# = t#.n + str.length(t#.s)")
+        ),
+        title.clone() + &times("s# = str.tostring(e)\nx# = str.length(s#) + 1"),
+        title.clone() + &times("x# = switch str.tostring(e)\n    \"b\" => 1\n    => 2"),
+        title + &times("x# = switch str.tostring(E.a)\n    \"b\" => 1\n    => 2"),
+        format!(
+            "s = input.string(\"{long}\")\n{}",
+            times("r# = request.security(s, \"D\", close)\nx# = r# + 1")
+        ),
+        format!(
+            "s = \"{long}\"\n{}",
+            times(
+                "r# = request.security_lower_tf(syminfo.tickerid, s, close)\nx# = array.size(r#) + 1"
+            )
+        ),
+    ] {
+        let result = compile_script(&format!("{body}plot(x299)"));
+        let found = errors(&result);
+        assert_eq!(found, [("E0205", TOO_MUCH_TEXT)], "{}", &body[body.len() - 80..]);
     }
 }
 
@@ -370,4 +501,108 @@ fn a_refused_request_inside_another_one_keeps_its_error() {
             );
         }
     }
+}
+
+/// A helper with `locals` lines that its result does not use, each of which
+/// reads a value of `2^(doublings + 1) - 1` nodes.
+fn idle_helper(doublings: usize, locals: usize) -> String {
+    let mut lines = String::from("f() =>\n    x0 = close\n");
+    for link in 1..=doublings {
+        lines.push_str(&format!("    x{link} = x{0} + x{0}\n", link - 1));
+    }
+    for local in 0..locals {
+        lines.push_str(&format!("    idle{local} = x{doublings}\n"));
+    }
+    lines + "    close\n"
+}
+
+/// Each line of a helper is expanded for each request, also one that no result
+/// reads, so the work has a limit of its own.
+#[test]
+fn all_requests_of_a_script_share_one_limit_of_work() {
+    // 200 lines that each take 16,381 steps, so two requests fit.
+    let helper = idle_helper(12, 200);
+    let own = many_requests(&helper, "syminfo.tickerid", 10, "f()");
+    let run = within_limits(move || run_over_two_bars(&own));
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    let result = run.compile.expect("a compiled script");
+    assert_eq!(errors(&result), []);
+    let program = result.program.expect("a program");
+    assert_eq!(program.request_programs.len(), 8);
+    // The first one is a tree, the last one a program.
+    assert_eq!(run.plots[0].values, run.plots[1].values);
+
+    // Without steps, the last one would run as a program, which a loop cannot hold.
+    // A symbol that the run works out can be another one, so it has no program either.
+    for symbol in ["\"NASDAQ:AAPL\"", "input.symbol(\"NASDAQ:AAPL\")"] {
+        let other = many_requests(&helper, symbol, 10, "f()");
+        let result = compile_script(&format!(
+            "{other}\nx = close\ns = 0.0\nfor i = 1 to 3\n    s += request.security(syminfo.tickerid, \"D\", x + 1)\n    x := open"
+        ));
+        let changes = "`request.security` cannot evaluate this expression on the requested bars: it uses `x`, which changes in the loop around the call";
+        assert_eq!(
+            errors(&result),
+            [("E0244", TOO_MANY_STEPS), ("E0244", changes)],
+            "{symbol}"
+        );
+        let notes = &result.diagnostics.last().expect("the last error").notes;
+        assert!(notes[0].contains("more than 8388608 steps"), "{notes:?}");
+    }
+
+    // Steps that later requests take are not why an earlier one is refused.
+    let own = many_requests(&helper, "syminfo.tickerid", 10, "f()");
+    let result = compile_script(&format!(
+        "var a = array.new<float>()\nq = request.security(syminfo.tickerid, \"D\", a.pop())\n{own}"
+    ));
+    let changes = "`request.security` cannot evaluate this expression on the requested bars: it may change the `array<float>` that the script holds in `a`, and a request can only change objects that it makes itself";
+    assert_eq!(errors(&result), [("E0244", changes)]);
+    let notes = &result.diagnostics.last().expect("the last error").notes;
+    assert!(
+        !notes.iter().any(|note| note.contains("steps")),
+        "{notes:?}"
+    );
+}
+
+/// The description of a `switch` for the host was once built with a level of the
+/// stack for each arm. More labels than these are refused.
+#[test]
+fn a_long_switch_on_an_input_does_not_overflow_the_stack() {
+    let arms: String = (0..594).map(|n| format!("    {n} => {n}\n")).collect();
+    let result = compile_script(&format!(
+        "n = input.int(7)\nx = switch n\n{arms}    => 0\nplot(x)"
+    ));
+    assert_eq!(errors(&result), []);
+}
+
+/// An output can have thousands of colors. The check of the finished program
+/// for repeated ones once compared each with all the others: with this many, it
+/// takes many times the time limit.
+#[test]
+fn a_palette_of_thousands_of_colors_is_checked_in_linear_time() {
+    let result = compile_script("plot(close, color=close > open ? #000001 : #000002)");
+    assert_eq!(errors(&result), []);
+    let mut program = result.program.expect("a program");
+    let palette = &mut program.plots[0].style.color_palette;
+    assert_eq!(palette.len(), 2);
+
+    let first = palette[0].clone();
+    palette.extend((3_u32..1_000_000).map(|n| {
+        let [_, r, g, b] = n.to_be_bytes();
+        let mut entry = first.clone();
+        entry.source = StyleColorSource::Constant { r, g, b, t: 0.0 };
+        entry
+    }));
+    // The two zeros are one transparency.
+    let mut repeated = program.clone();
+    let mut same = first;
+    same.source = StyleColorSource::Constant {
+        r: 0,
+        g: 0,
+        b: 1,
+        t: -0.0,
+    };
+    repeated.plots[0].style.color_palette.push(same);
+    let check = |program| within_limits(move || pinewasm_csil::validate(&program));
+    assert_eq!(check(program), Ok(()));
+    assert_eq!(check(repeated).map_err(|errors| errors.len()), Err(1));
 }

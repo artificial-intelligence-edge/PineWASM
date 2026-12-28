@@ -704,7 +704,7 @@ fn validate_rendering_bindings(program: &CsilProgram, errors: &mut Vec<Validatio
         .chain(program.fills.iter().map(|fill| (&fill.style, true, false)))
     {
         let mut seen = std::collections::HashSet::new();
-        let mut color_sources = Vec::new();
+        let mut color_sources = std::collections::HashSet::new();
         if !fill && style.fill_color_mode.is_some() {
             errors.push(ValidationError::Metadata(
                 "fill color mode belongs only to fill outputs".into(),
@@ -784,20 +784,23 @@ fn validate_rendering_bindings(program: &CsilProgram, errors: &mut Vec<Validatio
             } else {
                 style.kind.color_roles()
             };
+            // A compiled source never carries a resolved color, so one that
+            // does is invalid by itself and repeats nothing.
+            let repeated = entry.resolved_color.is_none()
+                && !color_sources.insert((entry.role, entry.source.key()));
             if !allowed.contains(&entry.role)
                 || matches!(
                     entry.role,
                     pinewasm_hir::PlotColorRole::TopValue
                         | pinewasm_hir::PlotColorRole::BottomValue
                 )
-                || color_sources.contains(&entry)
+                || repeated
                 || entry.resolved_color.is_some()
             {
                 errors.push(ValidationError::Metadata(
                     "invalid or duplicate automatic color source role".into(),
                 ));
             }
-            color_sources.push(entry);
             let valid = match entry.source {
                 pinewasm_hir::StyleColorSource::Constant { t, .. } => {
                     t.is_finite() && (0.0..=100.0).contains(&t)

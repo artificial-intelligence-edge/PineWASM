@@ -618,6 +618,111 @@ fn external_symbol_helper_prefix_formula_is_dropped_and_warns() {
     pinewasm_csil::validate(program).expect("valid program");
 }
 
+/// A request leaves out what its result does not read. A call that it leaves
+/// out needs no length, so it must not hold the program to one.
+#[test]
+fn a_requested_helper_may_have_an_unused_call_with_an_input_length() {
+    for call in [
+        "ta.sma(p, n)",
+        "ta.sma(p, n + 1)",
+        "ta.change(p, n)",
+        "ta.change(p, math.max(n, 2))",
+        "ta.ema(p, n)",
+        "g(p)",
+    ] {
+        for (result, request) in [
+            ("p + 1", "plot(request.security(SYMBOL, \"1D\", f(close)))"),
+            (
+                "ta.sma(p, n)",
+                "plot(request.security(SYMBOL, \"1D\", f(close)))",
+            ),
+            (
+                "[p, p * 2]",
+                "[a, b] = request.security(SYMBOL, \"1D\", f(close))\nplot(a + b)",
+            ),
+        ] {
+            let source = |line: &str, symbol: &str| {
+                script(
+                    &format!("g(p) =>\n    ta.sma(p, n)\nf(p) =>\n{line}    {result}\n"),
+                    &request.replace("SYMBOL", symbol),
+                )
+            };
+            let line = format!("    unused = {call}\n");
+            let own = "syminfo.tickerid";
+            for selected in [&[][..], &[(0, 20)][..]] {
+                let values = plots(&run(&source(&line, own), selected));
+                assert!(has_values(&values[0]), "{call}, {result}");
+                let without = plots(&run(&source("", own), selected));
+                assert_eq!(values, without, "{call}, {result}");
+            }
+            // A request for another symbol cannot use an input length, but a call
+            // that it leaves out does not count as a use. A symbol that the run works
+            // out can be another one. Here it turns out to be the chart's.
+            let worked_out = "input.symbol(\"\")";
+            for symbol in ["\"MARKET:ACME\"", worked_out] {
+                let other = compiled(&source(&line, symbol));
+                let without = compiled(&source("", symbol));
+                let accepted = result != "ta.sma(p, n)";
+                assert_eq!(other.success, accepted, "{symbol}, {call}, {result}");
+                assert_eq!(without.success, accepted, "{symbol}, {result}");
+                if accepted {
+                    assert_eq!(selectors(&other), selectors(&without), "{call}, {result}");
+                }
+                if accepted && symbol == worked_out {
+                    let values = plots(&run(&source(&line, symbol), &[]));
+                    assert!(has_values(&values[0]), "{call}, {result}");
+                    assert_eq!(values, plots(&run(&source("", own), &[])), "{call}");
+                }
+            }
+        }
+    }
+}
+
+/// The same holds for a request that reads its symbol or timeframe each time that
+/// it runs, and that can only give a price.
+#[test]
+fn a_price_of_a_changing_feed_may_come_from_a_helper_with_an_unused_input_length() {
+    let day = "close > open ? \"1D\" : \"1W\"";
+    let feed = "bar_index % 2 == 0 ? \"MARKET:ACME\" : syminfo.tickerid";
+    for call in ["ta.sma(p, n)", "ta.sma(p, n + 1)", "ta.change(p, n)"] {
+        for (symbol, timeframe) in [("syminfo.tickerid", day), (feed, "\"1D\""), (feed, day)] {
+            let source = |line: &str| {
+                script(
+                    &format!("f(p) =>\n{line}    p\n"),
+                    &format!("plot(request.security({symbol}, {timeframe}, f(close)))"),
+                )
+            };
+            let result = plots(&run(&source(&format!("    unused = {call}\n")), &[]));
+            // The market has no bars of the other symbol.
+            assert!(has_values(&result[0]) || symbol == feed, "{call}");
+            let without = plots(&run(&source(""), &[]));
+            assert_eq!(result, without, "{call}, {symbol}, {timeframe}");
+        }
+    }
+}
+
+/// The variables of a library are the chart's own code. A request that is the
+/// first to use the library leaves out no call of theirs.
+#[test]
+fn a_library_that_a_request_uses_first_keeps_its_input_lengths() {
+    let library = "//@version=6\nlibrary(\"CalcLib\")\nn = input.int(3, minval=1)\nfloat mean = ta.sma(close, n)\nexport level() => mean\nexport twice(float p) =>\n    unused = ta.sma(p, n)\n    p * 2\n";
+    let libraries = vec![("me/CalcLib/1".to_string(), library.to_string())];
+    let source = |first: &str| {
+        format!(
+            "//@version=6\nindicator(\"library first\")\nimport me/CalcLib/1 as L\nx = {first}\nplot(L.level())\n"
+        )
+    };
+    let requested = source("request.security(syminfo.tickerid, \"1D\", L.twice(close))");
+    let mut found = Vec::new();
+    for selected in [&[][..], &[(0, 9)][..]] {
+        let values = plots(&run_with(&requested, &libraries, selected));
+        let expected = plots(&run_with(&source("0"), &libraries, selected));
+        assert_eq!(values, expected);
+        found.push(values);
+    }
+    assert_ne!(found[0], found[1]);
+}
+
 /// A chart call and a request for another symbol reach one target through
 /// an alias or a helper parameter: the chart call follows the selected
 /// input, the request keeps the default, its selector and `W0010`.

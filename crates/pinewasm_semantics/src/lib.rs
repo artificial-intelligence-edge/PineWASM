@@ -30,6 +30,7 @@ mod requests;
 mod stmts;
 mod suggestions;
 mod ta;
+mod ta_input_rows;
 
 pub use registry::{
     generic_input_source_params, BuiltinConstant, BuiltinFunction, BuiltinFunctionKind,
@@ -40,7 +41,10 @@ pub use registry::{
     VWAP_PARAM_NAMES,
 };
 
-use inputs::{ActiveOrigin, DescriptionSize, HostDescription, MAX_REQUEST_SELECTOR_BYTES};
+use inputs::{
+    ActiveOrigin, ConstValue, DescriptionSize, HostDescription, Unfolded,
+    MAX_REQUEST_SELECTOR_BYTES,
+};
 use pinewasm_hir::drawing::{CellAttr, DrawDefault, DrawKind};
 use pinewasm_hir::{
     input_active_call_is_supported, BinOp, BoundStyleScalar, BuiltinSeries, CollectionFunc,
@@ -50,7 +54,7 @@ use pinewasm_hir::{
     InputDisplay, InputKind, InputValue, InputWidget, LogLevel, MarkerLocation, MarkerShape,
     MarkerSize, ObjectTypeDecl, OhlcField, OrderKind, PlotColorRole, PlotDisplay, PlotInfo,
     PlotLineStyle, PlotSlot, PlotStyleKind, PureFunc, Qualifier, RequestFunc, SeriesSlot,
-    StrategyInfo, Symbol, SymbolId, TaFunc, TaStateDecl, Type, UnOp, UnsupportedVisualOption,
+    StrategyInfo, Symbol, SymbolId, TaFunc, TaStateDecl, Text, Type, UnOp, UnsupportedVisualOption,
     VisualInfo, VisualSlot, MAX_INPUT_ACTIVE_STRING_BYTES, STRATEGY_DECL_PARAMS,
     STR_FORMAT_MAX_ARGS,
 };
@@ -58,6 +62,7 @@ use pinewasm_span::{codes, Diagnostic, Diagnostics, Span};
 use pinewasm_syntax as ast;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use ta_input_rows::TaInputRows;
 mod arrow_runtime_colorers;
 mod arrow_static_colors;
 mod automatic_colors;
@@ -153,8 +158,8 @@ fn analyze_into(
             visuals: analyzer.visuals,
             fills: analyzer.fills,
             ta_states: analyzer.ta_states,
-            ta_input_bindings: analyzer.ta_input_bindings,
-            ta_input_formulas: analyzer.ta_input_formulas,
+            ta_input_bindings: analyzer.ta_input_bindings.into_rows(),
+            ta_input_formulas: analyzer.ta_input_formulas.into_rows(),
             inputs: analyzer.inputs,
             object_types: analyzer.object_types,
             request_programs,
@@ -325,9 +330,9 @@ struct Analyzer<'r> {
     /// Engine-backed stateful call sites declared so far, in syntactic
     /// order; each successful site allocates the next `TaStateId`.
     ta_states: Vec<TaStateDecl>,
-    ta_input_bindings: Vec<pinewasm_hir::TaInputBinding>,
+    ta_input_bindings: TaInputRows<pinewasm_hir::TaInputBinding>,
     /// Calculated integer TA parameters; each target also has a binding row.
-    ta_input_formulas: Vec<pinewasm_hir::TaInputFormula>,
+    ta_input_formulas: TaInputRows<pinewasm_hir::TaInputFormula>,
     /// Where each input-bound TA parameter was written, for a `W0010` when a
     /// request for another symbol keeps its default.
     ta_input_sites: HashMap<pinewasm_hir::TaInputTarget, TaInputSite>,
@@ -353,7 +358,7 @@ struct Analyzer<'r> {
     /// symbol. Input metadata is compile-time data, so documented const
     /// arguments must be able to see through aliases without weakening the
     /// qualifier requirement to input/simple/series.
-    const_input_values: HashMap<SymbolId, InputValue>,
+    const_input_values: HashMap<SymbolId, ConstValue>,
     /// A user function result can be const but cannot supply an input default.
     /// Count resolved calls and reads of their aliases during analysis, before
     /// inlining and short-circuit lowering erase them. Each initializer and
@@ -362,9 +367,14 @@ struct Analyzer<'r> {
     /// The subset of `const_input_values` derived from user function results.
     consts_from_user_functions: HashSet<SymbolId>,
     /// Symbols that have no value in `const_input_values` only because
-    /// constant strings are too long to join (`lacks_long_const_string`), so
+    /// constant strings are too long to join ([`Unfolded::LongString`]), so
     /// that a use that needs the value can say why it is missing.
     long_const_strings: HashSet<SymbolId>,
+    /// The bytes of constant text handled so far ([`MAX_CONST_TEXT_PER_SCRIPT`]).
+    const_text: std::cell::Cell<usize>,
+    /// The nodes of the large descriptions built so far
+    /// ([`inputs::MAX_DESCRIBED_NODES_PER_SCRIPT`]).
+    described_nodes: std::cell::Cell<usize>,
     /// The constant argument evaluated last was refused for a long constant
     /// string, so its caller has nothing to add.
     long_const_string_reported: bool,
@@ -396,8 +406,9 @@ struct Analyzer<'r> {
     /// Nodes in the trees of the `request.security` calls so far
     /// ([`MAX_REQUEST_NODES_PER_SCRIPT`]).
     request_nodes: usize,
-    /// A request that cannot be a program went over that limit and said so.
-    request_nodes_reported: bool,
+    /// A request that cannot be a program went over that limit, or over the one on steps,
+    /// and said so.
+    request_limit_reported: bool,
     /// Whether a requested expression is being analyzed for the secondary
     /// context or for the host. TA inside it retains the request ABI's eager
     /// bindings, and has no run-time window. An expression that becomes a
@@ -853,9 +864,26 @@ struct EnumInfo {
 }
 
 struct EnumVariantInfo {
-    name: String,
+    name: Text,
     /// The optional source `= "title"`; `None` means display the member name.
-    title: Option<String>,
+    title: Option<Text>,
+}
+
+impl EnumVariantInfo {
+    /// What `str.tostring` gives for the member.
+    fn shown(&self) -> &Text {
+        self.title.as_ref().unwrap_or(&self.name)
+    }
+
+    /// The member at `index` of the enum `enum_name`, as the value of an input.
+    fn input_value(&self, enum_name: &str, index: u32) -> InputValue {
+        InputValue::Enum {
+            name: enum_name.to_owned(),
+            index,
+            member: self.name.to_string(),
+            title: self.title.as_ref().map(Text::to_string),
+        }
+    }
 }
 
 impl EnumInfo {
@@ -864,7 +892,7 @@ impl EnumInfo {
     fn variant_index(&self, member: &str) -> Option<usize> {
         self.variants
             .iter()
-            .position(|variant| variant.name == member)
+            .position(|variant| variant.name.as_str() == member)
     }
 }
 
@@ -873,6 +901,35 @@ impl EnumInfo {
 /// blow-up (`f0` calls `f1` twice, `f1` calls `f2` twice, ...) from hanging
 /// or exhausting memory; exceeding it is a structured `E0224` diagnostic.
 const MAX_EXPANSION_NODES: usize = 10_000;
+
+/// How many bytes of text the compiler may handle for the constant strings of one
+/// script, apart from those that its source has: the strings that it joins, those
+/// that it compares, and the copies that it puts into the program. It copies the
+/// literals of a function for each call, the default of a field for each new object,
+/// the text of a title, and the options of an input, which count for more than their
+/// text because a list of numbers takes room too. The host has a description of its
+/// own for each `active` condition and each argument of an output. A request holds
+/// its symbol and timeframe, and one that is a program of its own has copies of the
+/// literals that its code needs and of the declarations of its inputs.
+///
+/// A long string is a few lines of source, since `b = a + a` doubles it, and each
+/// use of its name or of a function is a few bytes more. Names share the text of
+/// one string, but a function that joins another string in each call, or has a
+/// long literal, reached gigabytes, and one that compares two of them took
+/// seconds. A string that is over the limit is treated like one that is too long to
+/// join ([`MAX_INPUT_ACTIVE_STRING_BYTES`]).
+const MAX_CONST_TEXT_PER_SCRIPT: usize = 1 << 24;
+
+/// A text of up to this many bytes takes no more than the expression that has it as
+/// its value, so it is always made and never counts toward
+/// [`MAX_CONST_TEXT_PER_SCRIPT`]. What limits the expressions limits those.
+const SMALL_CONST_TEXT: usize = 64;
+
+/// What each title counts for besides its text where `str.tostring` of an enum chooses
+/// among all of them. Such a choice is a branch of the program, which takes several
+/// times this while it is compiled, and there is one for each member in each call: a
+/// 12 KB script with 100 calls for an enum of 1,000 short names took a gigabyte.
+const ENUM_CHOICE_BYTES: usize = 1 << 10;
 
 /// Maximum depth of inlined user-function calls. A deep acyclic chain slips
 /// under [`MAX_EXPANSION_NODES`] (few statements total) while recursing once
@@ -947,6 +1004,19 @@ const MAX_REQUEST_EXPANSION_NODES: u32 = 65_536;
 /// the chart's own symbol, and is a structured `E0244` for another one and for
 /// one that the run works out. The latter has two trees, and both count.
 const MAX_REQUEST_NODES_PER_SCRIPT: usize = 1 << 20;
+
+/// How many steps the expansions of all `request.security` calls of a script
+/// may take together: the nodes they visit, and those that the bounded loops
+/// of a helper copy.
+///
+/// [`MAX_REQUEST_NODES_PER_SCRIPT`] counts only the trees that a request keeps.
+/// Every line of a helper is expanded to find out whether a tree can hold it,
+/// again for each request, and also when no result reads it: 900 lines that
+/// each read a value doubled 13 times took a second per request. Eight times the
+/// nodes that a script may keep, because a read costs a step of its own, and each
+/// value of a helper is expanded for its own line, for the lines that read it and
+/// for the result. A request over it is treated like one over that limit.
+const MAX_REQUEST_STEPS_PER_SCRIPT: usize = 1 << 23;
 
 /// The default history ceiling: how far back a history offset computed at run
 /// time may reach in a script that asks for nothing more. A script raises it,
@@ -1181,8 +1251,8 @@ impl<'r> Analyzer<'r> {
             timeframe_change_counter: 0,
             method_recv_counter: 0,
             ta_states: Vec::new(),
-            ta_input_bindings: Vec::new(),
-            ta_input_formulas: Vec::new(),
+            ta_input_bindings: TaInputRows::default(),
+            ta_input_formulas: TaInputRows::default(),
             ta_input_sites: HashMap::new(),
             ta_int_inputs: HashMap::new(),
             ta_int_formulas: HashMap::new(),
@@ -1195,6 +1265,8 @@ impl<'r> Analyzer<'r> {
             user_function_values: 0,
             consts_from_user_functions: HashSet::new(),
             long_const_strings: HashSet::new(),
+            const_text: std::cell::Cell::new(0),
+            described_nodes: std::cell::Cell::new(0),
             long_const_string_reported: false,
             ints_from_input_defaults: HashSet::new(),
             ints_folded_through_calls: HashSet::new(),
@@ -1205,7 +1277,7 @@ impl<'r> Analyzer<'r> {
             request_large_int: std::cell::Cell::default(),
             request_expansion: requests::RequestExpansion::default(),
             request_nodes: 0,
-            request_nodes_reported: false,
+            request_limit_reported: false,
             in_request_expression: false,
             held_requests: Vec::new(),
             newer_calls: Vec::new(),
@@ -2117,7 +2189,7 @@ fn is_numeric(ty: &Type) -> bool {
 
 fn const_string_hir(expr: &HirExpr) -> Option<String> {
     match &expr.kind {
-        HirExprKind::ConstString(value) => Some(value.clone()),
+        HirExprKind::ConstString(value) => Some(value.to_string()),
         _ => None,
     }
 }
@@ -2308,7 +2380,7 @@ fn is_const_style_expr(expr: &HirExpr) -> bool {
 
 /// Turns a checked style argument into a host-resolvable input expression, or
 /// `None` when it genuinely varies per bar. This is
-/// [`Analyzer::input_active_expr_from_hir`] passed as a closure, because the
+/// [`Analyzer::bind_style_value`] passed as a closure, because the
 /// style helpers below are free functions shared by `plot` and the whole
 /// display family.
 type StyleBinder<'a> = dyn Fn(&HirExpr) -> Option<InputActiveExpr> + 'a;
@@ -2432,13 +2504,9 @@ fn bind_dynamic_style(
     if is_const_style_expr(expr) {
         return;
     }
-    // A binding larger than the protocol accepts is not bound: the engine
-    // resolves the value after the run instead (`bind_runtime_style_fallbacks`).
-    // Display arithmetic can multiply a few input choices into such a tree.
     let bound = (expr.qualifier <= Qualifier::Input)
         .then(|| bind(expr))
-        .flatten()
-        .filter(fits_binding_protocol_limits);
+        .flatten();
     match bound {
         Some(expression) => push_bound_scalar(style, field, expression),
         None => push_unsupported(
@@ -2692,7 +2760,7 @@ fn display_style_for_call(
                 if let HirExprKind::ConstString(value) = &expr.kind {
                     // Input strings retain their bound value for the
                     // renderer's separate runtime glyph selection.
-                    return Some(plotchar_literal_glyph(value));
+                    return Some(plotchar_literal_glyph(value.as_str()));
                 }
                 if expr.qualifier == Qualifier::Const {
                     if let Some(InputActiveExpr::Value {

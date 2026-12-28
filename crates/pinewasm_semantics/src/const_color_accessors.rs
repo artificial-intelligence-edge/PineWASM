@@ -1,5 +1,5 @@
 //! Const numeric accessor values are separate from the stored raw color value.
-use super::{Analyzer, HirExpr, HirExprKind, InputValue, PureFunc, Qualifier};
+use super::{Analyzer, ConstValue, HirExpr, HirExprKind, PureFunc, Qualifier};
 
 /// RGB construction first quantizes opacity to the stored alpha byte, then
 /// numeric const accessors return a whole transparency percent computed from
@@ -61,9 +61,9 @@ impl Analyzer<'_> {
         if !self.const_accessor_expr_is_stable(expr) {
             return None;
         }
-        let numeric = |expr: &HirExpr| match self.const_input_value_from_hir(expr)? {
-            InputValue::Int(value) => Some(value as f64),
-            InputValue::Float(value) => Some(value),
+        let numeric = |expr: &HirExpr| match self.fold_const(expr) {
+            Ok(ConstValue::Int(value)) => Some(value as f64),
+            Ok(ConstValue::Float(value)) => Some(value),
             _ => None,
         };
         let whole = match &expr.kind {
@@ -78,9 +78,9 @@ impl Analyzer<'_> {
                 then_e,
                 else_e,
             } => {
-                return match self.const_input_value_from_hir(cond)? {
-                    InputValue::Bool(true) => self.const_color_transparency(then_e),
-                    InputValue::Bool(false) => self.const_color_transparency(else_e),
+                return match self.fold_const(cond) {
+                    Ok(ConstValue::Bool(true)) => self.const_color_transparency(then_e),
+                    Ok(ConstValue::Bool(false)) => self.const_color_transparency(else_e),
                     _ => None,
                 };
             }
@@ -92,10 +92,7 @@ impl Analyzer<'_> {
                 func: PureFunc::ColorNew,
                 args,
             } => {
-                if !matches!(
-                    self.const_input_value_from_hir(args.first()?)?,
-                    InputValue::Color { .. }
-                ) {
+                if !matches!(self.fold_const(args.first()?), Ok(ConstValue::Color { .. })) {
                     return None;
                 }
                 numeric(args.get(1)?)?.clamp(0.0, 100.0).trunc()
@@ -104,10 +101,7 @@ impl Analyzer<'_> {
                 func: PureFunc::ColorRgb,
                 args,
             } => {
-                if !matches!(
-                    self.const_input_value_from_hir(expr)?,
-                    InputValue::Color { .. }
-                ) {
+                if !matches!(self.fold_const(expr), Ok(ConstValue::Color { .. })) {
                     return None;
                 }
                 rgb_const_transparency(numeric(args.get(3)?)?)?
