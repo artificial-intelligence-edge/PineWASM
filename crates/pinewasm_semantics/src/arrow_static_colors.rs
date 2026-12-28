@@ -3,6 +3,15 @@
 use crate::*;
 use pinewasm_hir::{ArrowStaticColorOrigin as Origin, ArrowStaticRoleColor};
 
+/// How much work the search for the `var`s that a script changes may take, in
+/// expression nodes that it walks and values that it copies.
+///
+/// The search walks the whole script again for each `var` that a condition on another
+/// one leads to, and copies what is known about all variables twice at each `if`. In a
+/// script of 5 KB with a candle plot that took over a minute. Over the limit no
+/// variable is followed (see [`Analyzer::finalize_inline_colors`]).
+pub(crate) const MAX_COLOR_SEARCH: usize = 1 << 22;
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Scalar {
     Value(ConstValue),
@@ -455,6 +464,9 @@ impl Analyzer<'_> {
                         collect_only,
                     ),
                     condition => {
+                        if !self.color_search_affords(2 * env.len()) {
+                            return;
+                        }
                         let uncertain = !matches!(condition, Scalar::Dynamic);
                         let mut left = env.clone();
                         let mut right = env.clone();
@@ -498,6 +510,9 @@ impl Analyzer<'_> {
                 },
 
                 HirStmt::For { body, .. } | HirStmt::While { body, .. } => {
+                    if !self.color_search_affords(env.len()) {
+                        return;
+                    }
                     let mut candidates = HashSet::new();
                     writes(body, &mut candidates);
                     // Loop-written conditions can change on later iterations.
@@ -526,7 +541,11 @@ impl Analyzer<'_> {
         }
     }
 
-    pub(crate) fn finalize_arrow_static_colors(&mut self, body: &[HirStmt]) {
+    pub(crate) fn finalize_arrow_static_colors(
+        &mut self,
+        body: &[HirStmt],
+        mutable_persistent: &HashSet<SymbolId>,
+    ) {
         if !self
             .plots
             .iter()
@@ -534,20 +553,28 @@ impl Analyzer<'_> {
         {
             return;
         }
-        let mutable_persistent = self.mutable_arrow_persistent_symbols(body);
         self.arrow_body(
             body,
             &mut Environment::new(),
-            &mutable_persistent,
+            mutable_persistent,
             &mut HashSet::new(),
             false,
         );
     }
 
+    /// Whether the search in [`Self::mutable_arrow_persistent_symbols`] may take
+    /// `work` more. Outside of it there is no limit.
+    fn color_search_affords(&mut self, work: usize) -> bool {
+        self.color_search_left = self.color_search_left.saturating_sub(work + 1);
+        self.color_search_left > 0
+    }
+
+    /// The `var`s that a statement which can run writes to after their initializer.
+    /// `None` over [`MAX_COLOR_SEARCH`].
     pub(super) fn mutable_arrow_persistent_symbols(
         &mut self,
         body: &[HirStmt],
-    ) -> HashSet<SymbolId> {
+    ) -> Option<HashSet<SymbolId>> {
         // Reachability may change on later bars when a persistent condition is
         // written after its first read. Grow the mutation set to a fixed point;
         // a literal dead branch remains dead throughout this analysis.
@@ -558,7 +585,9 @@ impl Analyzer<'_> {
             .map(|s| s.id)
             .collect();
         let mut mutable_persistent = HashSet::new();
-        loop {
+        self.color_search_left = MAX_COLOR_SEARCH;
+        let own = rendering_inline_provenance::statement_nodes(body);
+        while self.color_search_affords(own) {
             let mut reachable_writes = HashSet::new();
             self.arrow_body(
                 body,
@@ -573,6 +602,7 @@ impl Analyzer<'_> {
                 break;
             }
         }
-        mutable_persistent
+        let left = std::mem::replace(&mut self.color_search_left, usize::MAX);
+        (left > 0).then_some(mutable_persistent)
     }
 }

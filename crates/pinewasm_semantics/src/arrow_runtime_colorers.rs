@@ -293,7 +293,11 @@ impl Analyzer<'_> {
         }
     }
 
-    pub(crate) fn finalize_arrow_runtime_colorers(&mut self, body: &[HirStmt]) {
+    pub(crate) fn finalize_arrow_runtime_colorers(
+        &mut self,
+        body: &[HirStmt],
+        mutable: &HashSet<SymbolId>,
+    ) {
         if !self
             .plots
             .iter()
@@ -301,11 +305,10 @@ impl Analyzer<'_> {
         {
             return;
         }
-        let mutable = self.mutable_arrow_persistent_symbols(body);
         self.arrow_colorer_body(
             body,
             &mut Flow::default(),
-            &mutable,
+            mutable,
             &mut HashSet::new(),
             false,
         );

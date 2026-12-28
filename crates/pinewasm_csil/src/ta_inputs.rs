@@ -1,7 +1,9 @@
 //! Run-constant TA input bindings shared by the interpreter and AOT emitter.
 
+use crate::history_binding_walk::TaTargetRead;
 use crate::{CsilProgram, InputValue, MAX_WINDOW_LENGTH};
 use pinewasm_hir::{HtfExpr, InputDecl, TaFormulaOp, TaInputBinding, TaInputTarget, TaParamRule};
+use std::collections::{HashMap, HashSet};
 
 impl CsilProgram {
     /// The engine rule for a TA input's declaration parameter. Slot-backed
@@ -124,72 +126,60 @@ impl CsilProgram {
     }
 }
 
-/// Whether a secondary-context tree has a `TaInput`/`TaFormula` for `target`.
-fn htf_tree_reads(expr: &HtfExpr, target: TaInputTarget) -> bool {
-    match expr {
-        HtfExpr::TaInput {
-            binding_target,
-            source,
-            ..
-        } => *binding_target == target || htf_tree_reads(source, target),
-        HtfExpr::TaFormula {
-            binding_target,
-            source,
-            ..
-        } => *binding_target == Some(target) || htf_tree_reads(source, target),
-        HtfExpr::Ta { source, .. }
-        | HtfExpr::History { source, .. }
-        | HtfExpr::HistoryInput { source, .. }
-        | HtfExpr::HistoryRealtime { source, .. }
-        | HtfExpr::Neg(source)
-        | HtfExpr::BoolResult(source) => htf_tree_reads(source, target),
-        HtfExpr::Binary { lhs, rhs, .. } => {
-            htf_tree_reads(lhs, target) || htf_tree_reads(rhs, target)
-        }
-        HtfExpr::EnumSelect {
-            when_equal,
-            otherwise,
-            ..
-        } => {
-            htf_tree_reads(when_equal, target)
-                || otherwise
-                    .as_ref()
-                    .is_some_and(|otherwise| htf_tree_reads(otherwise, target))
-        }
-        HtfExpr::Const(_)
-        | HtfExpr::Source(_)
-        | HtfExpr::InputSource { .. }
-        | HtfExpr::BarstateIslast
-        | HtfExpr::BarstateIsRealtime => false,
-    }
-}
-
-/// Whether `functions[].code` reads `target`, through a chart instruction or
-/// a secondary-context `TaInput`/`TaFormula`. `budget_reference.code` is
+/// What `functions[].code` reads, through a chart instruction or a
+/// secondary-context `TaInput`/`TaFormula`. `budget_reference.code` is
 /// deliberately not scanned: a use that survives only there was removed by
 /// the optimization passes and never runs in a normal bar.
-pub(crate) fn ta_target_is_used(program: &CsilProgram, target: TaInputTarget) -> bool {
-    let mut f = 0;
-    while f < program.functions.len() {
-        let code = &program.functions[f].code;
-        let mut i = 0;
-        while i < code.len() {
-            let instr = &code[i];
-            if crate::history_binding_walk::ta_target_read(instr)
-                .is_some_and(|read| read.reads(target))
-            {
-                return true;
+///
+/// One pass over the code gathers the targets, so asking about each row of a
+/// program costs the rows plus the code. A search of the code for each row costs
+/// their product: calls of nested functions make thousands of both from a script
+/// of 2 KB.
+#[derive(Default)]
+pub(crate) struct ReadTargets {
+    sma: HashSet<u32>,
+    change: HashSet<u32>,
+    /// The states that a `CallTa` runs. It reads all their parameters.
+    states: HashSet<u32>,
+    /// The targets that secondary-context trees name.
+    secondary: HashSet<TaInputTarget>,
+}
+
+impl ReadTargets {
+    pub(crate) fn of(program: &CsilProgram) -> Self {
+        let mut read = Self::default();
+        for instr in program.functions.iter().flat_map(|f| &f.code) {
+            match crate::history_binding_walk::ta_target_read(instr) {
+                Some(TaTargetRead::Sma { slot }) => {
+                    read.sma.insert(slot);
+                }
+                Some(TaTargetRead::Change { slot }) => {
+                    read.change.insert(slot);
+                }
+                Some(TaTargetRead::StateUser { state }) => {
+                    read.states.insert(state);
+                }
+                None => {}
             }
             if let crate::CsilInstr::ReadSecurityExpr { expr, .. } = instr {
-                if htf_tree_reads(expr, target) {
-                    return true;
-                }
+                read.secondary.extend(expr.ta_input_targets());
             }
-            i += 1;
         }
-        f += 1;
+        read
     }
-    false
+
+    /// Whether a chart instruction reads `target`.
+    pub(crate) fn on_chart(&self, target: TaInputTarget) -> bool {
+        match target {
+            TaInputTarget::Sma { slot } => self.sma.contains(&slot),
+            TaInputTarget::Change { slot } => self.change.contains(&slot),
+            TaInputTarget::State { state, .. } => self.states.contains(&state),
+        }
+    }
+
+    pub(crate) fn contains(&self, target: TaInputTarget) -> bool {
+        self.on_chart(target) || self.secondary.contains(&target)
+    }
 }
 
 /// Drop the formula rows, and their binding rows, of calculated TA
@@ -198,7 +188,11 @@ pub(crate) fn ta_target_is_used(program: &CsilProgram, target: TaInputTarget) ->
 /// another symbol, which keeps the default. Direct bindings are never
 /// dropped. Run before the program's runtime ABI is chosen.
 pub(crate) fn drop_unused_formula_targets(program: &mut CsilProgram) {
-    drop_unused_formula_targets_with(program, ta_target_is_used);
+    if program.ta_input_formulas.is_empty() {
+        return;
+    }
+    let read = ReadTargets::of(program);
+    drop_unused_formula_targets_with(program, |target| read.contains(target));
 }
 
 /// Drop the rows of the window lengths that nothing in `program` reads. Such a
@@ -206,12 +200,13 @@ pub(crate) fn drop_unused_formula_targets(program: &mut CsilProgram) {
 /// when a pass erases them; every new program has the reader. A direct binding of
 /// a `ta_states` parameter needs no reader and stays.
 pub(crate) fn drop_unread_window_targets(program: &mut CsilProgram) {
-    let unread: Vec<TaInputTarget> = program
+    let read = ReadTargets::of(program);
+    let unread: HashSet<TaInputTarget> = program
         .ta_input_bindings
         .iter()
         .map(|binding| binding.target)
         .filter(|target| !matches!(target, TaInputTarget::State { .. }))
-        .filter(|target| !ta_target_is_used(program, *target))
+        .filter(|target| !read.contains(*target))
         .collect();
     program
         .ta_input_formulas
@@ -225,26 +220,19 @@ pub(crate) fn drop_unread_window_targets(program: &mut CsilProgram) {
 /// can show that the post-drop check catches a scan that misses a use.
 pub(crate) fn drop_unused_formula_targets_with(
     program: &mut CsilProgram,
-    is_used: impl Fn(&CsilProgram, TaInputTarget) -> bool,
+    is_used: impl Fn(TaInputTarget) -> bool,
 ) {
-    if program.ta_input_formulas.is_empty() {
-        return;
-    }
-    let before: Vec<(TaInputTarget, bool)> = program
-        .ta_input_bindings
-        .iter()
-        .map(|binding| {
-            (
-                binding.target,
-                program.ta_input_formula(binding.target).is_some(),
-            )
-        })
-        .collect();
-    let unused: Vec<TaInputTarget> = program
+    // Only the check below reads this, and it runs in debug builds alone.
+    let before = if cfg!(debug_assertions) {
+        TargetRows::of(program)
+    } else {
+        TargetRows::default()
+    };
+    let unused: HashSet<TaInputTarget> = program
         .ta_input_formulas
         .iter()
         .map(|formula| formula.target)
-        .filter(|target| !is_used(program, *target))
+        .filter(|target| !is_used(*target))
         .collect();
     program
         .ta_input_formulas
@@ -258,48 +246,64 @@ pub(crate) fn drop_unused_formula_targets_with(
     );
 }
 
+/// The targets of a program's binding rows, and of its formula rows.
+#[derive(Default)]
+struct TargetRows {
+    bindings: HashSet<TaInputTarget>,
+    formulas: HashSet<TaInputTarget>,
+}
+
+impl TargetRows {
+    fn of(program: &CsilProgram) -> Self {
+        Self {
+            bindings: program.ta_input_bindings.iter().map(|b| b.target).collect(),
+            formulas: program.ta_input_formulas.iter().map(|f| f.target).collect(),
+        }
+    }
+
+    /// Whether `target` still has each row in `self` that it had in `before`.
+    fn kept(&self, before: &Self, target: TaInputTarget) -> bool {
+        !before.bindings.contains(&target)
+            || (self.bindings.contains(&target)
+                && (!before.formulas.contains(&target) || self.formulas.contains(&target)))
+    }
+}
+
 /// Independent check of the drop: every target that had a binding row
 /// before the drop and is still read by `functions[].code` (an instruction
 /// or a secondary-context tree) keeps its binding row, and its formula row
 /// if it had one. Iterates instructions and looks rows up, the opposite
 /// direction of the drop.
-pub(crate) fn formula_drop_kept_every_read(
-    before: &[(TaInputTarget, bool)],
-    program: &CsilProgram,
-) -> bool {
-    let has_rows = |target: TaInputTarget, had_formula: bool| {
-        program
-            .ta_input_bindings
-            .iter()
-            .any(|binding| binding.target == target)
-            && (!had_formula || program.ta_input_formula(target).is_some())
-    };
-    let mut f = 0;
-    while f < program.functions.len() {
-        let code = &program.functions[f].code;
-        let mut i = 0;
-        while i < code.len() {
-            let read = crate::history_binding_walk::ta_target_read(&code[i]);
-            let mut t = 0;
-            while t < before.len() {
-                let (target, had_formula) = before[t];
-                let read_here = read.is_some_and(|read| read.reads(target))
-                    || match &code[i] {
-                        crate::CsilInstr::ReadSecurityExpr { expr, .. } => {
-                            htf_tree_reads(expr, target)
-                        }
-                        _ => false,
-                    };
-                if read_here && !has_rows(target, had_formula) {
-                    return false;
-                }
-                t += 1;
-            }
-            i += 1;
+fn formula_drop_kept_every_read(before: &TargetRows, program: &CsilProgram) -> bool {
+    let after = TargetRows::of(program);
+    let mut states: HashMap<u32, Vec<TaInputTarget>> = HashMap::new();
+    for target in &before.bindings {
+        if let TaInputTarget::State { state, .. } = target {
+            states.entry(*state).or_default().push(*target);
         }
-        f += 1;
     }
-    true
+    let mut code = program.functions.iter().flat_map(|f| &f.code);
+    code.all(|instr| {
+        let on_chart = match crate::history_binding_walk::ta_target_read(instr) {
+            Some(TaTargetRead::Sma { slot }) => after.kept(before, TaInputTarget::Sma { slot }),
+            Some(TaTargetRead::Change { slot }) => {
+                after.kept(before, TaInputTarget::Change { slot })
+            }
+            // Each state is checked where its first user is.
+            Some(TaTargetRead::StateUser { state }) => states
+                .remove(&state)
+                .is_none_or(|targets| targets.iter().all(|target| after.kept(before, *target))),
+            None => true,
+        };
+        on_chart
+            && match instr {
+                crate::CsilInstr::ReadSecurityExpr { expr, .. } => expr
+                    .ta_input_targets()
+                    .into_iter()
+                    .all(|target| after.kept(before, target)),
+                _ => true,
+            }
+    })
 }
 
 /// Selected numeric payload, before the caller's integer-to-float conversion.

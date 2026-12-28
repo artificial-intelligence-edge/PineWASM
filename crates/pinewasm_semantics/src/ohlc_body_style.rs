@@ -464,7 +464,11 @@ impl Analyzer<'_> {
         }
     }
 
-    pub(crate) fn finalize_ohlc_body_style(&mut self, body: &[HirStmt]) {
+    pub(crate) fn finalize_ohlc_body_style(
+        &mut self,
+        body: &[HirStmt],
+        mutable: &HashSet<SymbolId>,
+    ) {
         if !self.plots.iter().any(|plot| {
             matches!(
                 plot.style.kind,
@@ -473,7 +477,6 @@ impl Analyzer<'_> {
         }) {
             return;
         }
-        let mutable = self.mutable_arrow_persistent_symbols(body);
         let mut reassigned = HashSet::new();
         // Discover effective writes in source order. Literal-dead If branches
         // do not turn a direct input default into an absent OHLC body property;
@@ -481,7 +484,7 @@ impl Analyzer<'_> {
         self.ohlc_static_body(
             body,
             &mut OhlcStaticFlow::default(),
-            &mutable,
+            mutable,
             &mut reassigned,
             true,
         );
@@ -489,11 +492,11 @@ impl Analyzer<'_> {
             reassigned,
             ..OhlcStaticFlow::default()
         };
-        self.ohlc_static_body(body, &mut static_flow, &mutable, &mut HashSet::new(), false);
+        self.ohlc_static_body(body, &mut static_flow, mutable, &mut HashSet::new(), false);
         self.ohlc_colorer_body(
             body,
             &mut OhlcRuntimeFlow::default(),
-            &mutable,
+            mutable,
             &mut HashSet::new(),
             false,
         );
