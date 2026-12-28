@@ -454,9 +454,9 @@ impl<'a> Script<'a> {
     /// folds none that a `:=` above the call has changed, and a `while`
     /// condition is analyzed after the body of its loop. So only a `:=` below
     /// the call matters. A `var` takes it to the next bar. Any other variable
-    /// is declared again before the call runs again. The end of a `for` is the
-    /// exception: a function in it runs once, ahead of the loop, and keeps every
-    /// constant from there, a width of a pivot like the length of `ta.sma`.
+    /// is declared again before the call runs again. A read in a `for` end
+    /// bound that its loop can change is excluded from the fold beforehand
+    /// ([`Analyzer::changes_during_for_end`]).
     fn settled(&self, never: &[bool]) -> Vec<bool> {
         let mut settled = vec![false; self.stores.len()];
         // A declaration reads what was declared before it, so one pass is

@@ -438,9 +438,8 @@ fn for_its_widths(call: &str, why: &str, end: &str) -> Report {
     )
 }
 
-/// The end of a `for` is worked out again before every pass, but a function in it stores
-/// its values once, before the loop. A pivot whose widths are not fixed is refused in it,
-/// however the end reaches it.
+/// The end of a `for` is worked out again before every pass. A pivot whose widths
+/// are not fixed is refused in it, however the end reaches it.
 #[test]
 fn a_pivot_that_reads_its_widths_is_refused_in_the_end_of_a_for() {
     const LIBRARY: &str = "export top(int left) => ta.pivothigh(close, left, 1)";
@@ -551,12 +550,12 @@ fn a_pivot_that_reads_its_widths_is_refused_in_the_end_of_a_for() {
 }
 
 /// Published versions take a float as a width only where it is known to hold an int, such as
-/// `n` or `n + 1` after `float n = 2`. In a function of the end of a `for` a width keeps its
-/// value from before the loop, so an end holds no other float.
+/// `n` or `n + 1` after `float n = 2`. Check this separately from a width that
+/// the loop body can change.
 #[test]
 fn a_float_width_in_the_end_of_a_for_is_one_that_holds_an_int() {
     let script = |parameter: &str, width: &str, declaration: &str, before: &str, end: &str| {
-        format!("top({parameter} left) =>\n    x = ta.pivothigh(close, {width}, 1)\n    int(nz(x)) % 4\n{declaration}\nx = 0\n{before}for i = 0 to {end}\n    n := 5\n    x := x * 3 + i + 1\nplot(x)")
+        format!("top({parameter} left) =>\n    x = ta.pivothigh(close, {width}, 1)\n    int(nz(x)) % 4\n{declaration}\nx = 0\n{before}for i = 0 to {end}\n    x := x * 3 + i + 1\nn := 5\nplot(x)")
     };
     for (parameter, width, declaration) in [
         ("float", "left", "float n = 1.5"),
@@ -618,47 +617,53 @@ fn a_width_out_of_range_is_one_error_in_the_end_of_a_for() {
     }
 }
 
-/// Some calls can run only once per bar: an engine call, and `ta.sma` or `ta.change`
-/// with a length that follows an input. Written in the end of a `for`, also as the whole
-/// of a function, they would run before every pass.
+/// A counted loop uses the result of one call for both the direction and the
+/// comparisons, including where the length follows an input. A changing source
+/// would make that call run again.
 #[test]
-fn a_call_that_runs_once_per_bar_is_e0222_in_the_end_of_a_for() {
-    const STATE: &str = "per-call-site state assumes once-per-bar execution";
-    const LENGTH: &str = "its length follows an input, which works in one place of the program only, and the end of a `for` is worked out in two";
-    for (call, why) in [
-        ("ta.pivothigh(close, 2, 1)", STATE),
-        ("ta.pivotlow(low, width, 1)", STATE),
-        ("ta.ema(close, 3)", STATE),
-        ("ta.obv", STATE),
-        ("ta.sma(close, width)", LENGTH),
-        ("ta.change(close, width + 1)", LENGTH),
+fn an_invariant_call_runs_once_per_bar_in_the_end_of_a_for() {
+    for call in [
+        "ta.pivothigh(close, 2, 1)",
+        "ta.pivotlow(low, width, 1)",
+        "ta.ema(close, 3)",
+        "ta.obv",
+        "ta.sma(close, width)",
+        "ta.change(close, width + 1)",
     ] {
         for (function, end) in [
             (String::new(), format!("nz({call}) % 4")),
             (format!("now() => nz({call})"), "now() % 4".to_string()),
         ] {
-            let script = format!(
-                "width = input.int(2)\n{function}\nx = 0\nfor i = 0 to {end}\n    x += 1\nplot(x)"
+            let run = |before: &str, end: &str| {
+                let script = format!(
+                    "width = input.int(2)\n{function}\nx = 0\n{before}for i = 0 to {end}\n    x += 1\nplot(x)"
+                );
+                pivots(&[], &script).0
+            };
+            assert_eq!(
+                run("", &end),
+                run(&format!("stored = {end}\n"), "stored"),
+                "{call}"
             );
-            let expected = once_per_bar(call, why, &end);
-            assert_eq!(refusal(&[], &script), expected, "{script}");
         }
     }
     // The error says which loop it is about, also for a call in a library.
-    let library = [("L", "export now() => ta.rsi(close, 14)".to_string())];
-    let ends = ["(L.now() > 50 ? 3 : 1)", "(L.now() > 50 ? 2 : 1)"];
-    let looped = |end: &str| format!("for i = 0 to {end}\n    x += 1\n");
-    let expected = |end: &str| once_per_bar("ta.rsi(close, 14)", STATE, end);
-    let import = "import me/L/1 as L\nx = 0\n";
+    const STATE: &str = "per-call-site state assumes once-per-bar execution";
+    let library = [(
+        "L",
+        "export now(float source) => ta.rsi(source, 14)".to_string(),
+    )];
+    let ends = ["(L.now(s) > 50 ? 3 : 1)", "(L.now(s) > 50 ? 2 : 1)"];
+    let looped = |end: &str| format!("for i = 0 to {end}\n    s := open\n    x += 1\n");
+    let expected = |end: &str| once_per_bar("ta.rsi(source, 14)", STATE, end);
+    let import = "import me/L/1 as L\nx = 0\ns = close\n";
     for end in ends {
         let script = format!("{import}{}plot(x)", looped(end));
         assert_eq!(refusal(&library, &script), expected(end), "{script}");
     }
     let both = format!("{import}{}plot(x)", ends.map(looped).concat());
     assert_eq!(reports(&library, &both), ends.map(expected));
-    // With a constant length or one that is read on each run, an average and a change may
-    // run again. The average of the open has a length that follows an input, and is
-    // another call.
+    // Check constant and run-time lengths alongside a separate input binding.
     for call in [
         "ta.sma(close, 3)",
         "ta.change(close)",
@@ -687,7 +692,7 @@ fn the_error_says_that_a_stored_value_does_not_follow_the_loop() {
     for (function, end) in [
         ("", "nz(ta.pivothigh(s, 2, 1))"),
         ("", "nz(ta.pivothigh(s, bar_index % 3, 1))"),
-        ("", "nz(ta.sma(close, width))"),
+        ("", "nz(ta.sma(s, width))"),
         // The calls stand at one place, which is reported once.
         (
             "now(float source) => nz(ta.rsi(source, 14))",
@@ -728,25 +733,31 @@ fn a_width_that_stays_fixed_works_in_a_function_of_the_end() {
     if not na(x)
         total += left
     total % 4";
-    for (function, end, body, after) in [
+    for (function, end, body, after, width) in [
         // The `:=` stands below the loop, or in the function below the call.
-        (SWINGS, "swings(w)", "s := open", "w := w * 2"),
-        (SWINGS, "swings(w + 1) + 1", "s := open", "w := bar_index"),
-        (COUNT, "count(w)", "s := open", "w := w * 2"),
+        (SWINGS, "swings(w)", "s := open", "w := w * 2", 1),
+        (
+            SWINGS,
+            "swings(w + 1) + 1",
+            "s := open",
+            "w := bar_index",
+            2,
+        ),
+        (COUNT, "count(w)", "s := open", "w := w * 2", 1),
         // The width keeps the value that another variable had before the loop.
-        (SWINGS, "swings(v)", "w := w % 3 + 1", "w := 0"),
-        (SWINGS, "swings(v % 2 + 1)", "w := w % 3 + 1", "v := 0"),
+        (SWINGS, "swings(v)", "w := w % 3 + 1", "w := 0", 2),
+        (SWINGS, "swings(v % 2 + 1)", "w := w % 3 + 1", "v := 0", 1),
         // The `:=` in the loop never runs.
-        (SWINGS, "swings(w)", "if off\n        w := 3", "w := 0"),
+        (SWINGS, "swings(w)", "if off\n        w := 3", "w := 0", 1),
     ] {
         // The loop stands in the script, or in a function that another loop calls.
         for frame in [
             "w = 1\nv = w + 1\ns = close\nx = 0\nLOOP\nplot(x)\nAFTER",
-            "passes(int first) =>\n    w = first\n    v = w + 1\n    s = close\n    x = 0\n    LOOP\n    AFTER\n    x\ny = 0\nfor k = 0 to passes(1) % 5\n    y := y * 3 + k + 1\nplot(y)",
+            "passes(simple int first) =>\n    w = first\n    v = w + 1\n    s = close\n    x = 0\n    LOOP\n    AFTER\n    x\ny = 0\nfor k = 0 to passes(1) % 5\n    y := y * 3 + k + 1\nplot(y)",
         ] {
-            let run = |before: &str, end: &str| {
+            let run = |function: &str| {
                 let text = format!(
-                    "{before}for i = 0 to {end}\n    {body}\n    x := x * 3 + i + 1"
+                    "for i = 0 to {end}\n    {body}\n    x := x * 3 + i + 1"
                 );
                 let indent = if frame.contains("    LOOP") { "\n    " } else { "\n" };
                 let script = frame
@@ -754,18 +765,20 @@ fn a_width_that_stays_fixed_works_in_a_function_of_the_end() {
                     .replace("AFTER", after);
                 pivots(&[], &format!("off = false\n{function}\n{script}"))
             };
-            let (found, at_run_time) = run("", end);
+            let (found, at_run_time) = run(function);
             assert!(!at_run_time, "{function}\n{end}\n{body}\n{after}\n{frame}");
-            let (stored, _) = run(&format!("stored = {end}\n"), "stored");
-            assert_eq!(found, stored, "{function}\n{end}\n{body}\n{after}\n{frame}");
+            // Store the pivot only. The helper's counter or array advances on
+            // every check, including the final check that exits the loop.
+            let held = format!("held = ta.pivothigh(close, {width}, 1)\n{}", function.replace("ta.pivothigh(close, left, 1)", "held"));
+            let (reference, _) = run(&held);
+            assert_eq!(found, reference, "{function}\n{end}\n{body}\n{after}\n{frame}");
             assert!(found.iter().any(|passes| *passes != found[0]), "{end}");
         }
     }
 }
 
-/// In a function of the end that stores its value, a pivot with fixed widths runs once,
-/// ahead of the loop, whatever else the function reads or does. So a constant width keeps
-/// the value from before the loop, as the length of `ta.sma` does.
+/// A function in the end can read a changing variable beside a fixed pivot.
+/// Only the pivot needs to run once.
 #[test]
 fn a_pivot_with_fixed_widths_runs_once_in_a_function_of_the_end() {
     for (function, end) in [
@@ -780,14 +793,6 @@ fn a_pivot_with_fixed_widths_runs_once_in_a_function_of_the_end() {
         (
             "type Settings\n    float source\nsettings = Settings.new(close)\nlevel(int left) =>\n    x = ta.pivothigh(settings.source, left, 1)\n    nz(x)",
             "int(level(2)) % 4",
-        ),
-        (
-            "swings(int left) =>\n    var found = array.new_float()\n    x = ta.pivothigh(close, left, 1)\n    if not na(x)\n        found.push(x)\n    found.size() % 4",
-            "swings(2)",
-        ),
-        (
-            "level(int left) =>\n    x = ta.pivothigh(close, left, 1)\n    nz(x)",
-            "int(level(w)) % 4",
         ),
     ] {
         let run = |before: &str, end: &str| {
@@ -804,6 +809,30 @@ fn a_pivot_with_fixed_widths_runs_once_in_a_function_of_the_end() {
     }
 }
 
+#[test]
+fn a_pivot_width_or_source_changed_by_the_loop_is_refused() {
+    for (parameter, declaration) in [
+        ("float", "float w = 1.5"),
+        ("float", "float w = 2"),
+        ("int", "int w = 2"),
+    ] {
+        let call = "ta.pivothigh(close, left, 1)";
+        let end = "int(level(w)) % 4";
+        let script = format!("{declaration}\nlevel({parameter} left) =>\n    x = {call}\n    nz(x)\nx = 0\nfor i = 0 to {end}\n    w := w % 3 + 1\n    x += 1\nplot(x)");
+        let expected = for_its_widths(call, "is read each time that it runs", end);
+        assert_eq!(refusal(&[], &script), expected, "{script}");
+    }
+    let call = "ta.pivothigh(settings.source, left, 1)";
+    let end = "int(level(2)) % 4";
+    let script = format!("type Settings\n    float source\nsettings = Settings.new(close)\nother = settings\nlevel(int left) =>\n    x = {call}\n    nz(x)\nx = 0\nfor i = 0 to {end}\n    other.source := open\n    x += 1\nplot(x)");
+    let expected = once_per_bar(
+        call,
+        "per-call-site state assumes once-per-bar execution",
+        end,
+    );
+    assert_eq!(refusal(&[], &script), expected, "{script}");
+}
+
 /// A library is analyzed where it is first used, but its own code runs ahead of the
 /// script. A pivot there is none of the end that uses the library first.
 #[test]
@@ -815,13 +844,15 @@ if bar_index % 5 == 4
 export level() => nz(x)";
     let run = |before: &str| {
         let libraries = [("L", library.to_string())];
-        // The end keeps the length of `ta.change` from before the loop.
+        // The body assigns exactly the same length to `n` on every pass.
         let script = format!(
             "import me/L/1 as L\n{before}n = 3\nk = 0\nfor i = 0 to L.level() % 7 + (nz(ta.change(close, n)) > 0 ? input.int(1, \"bound\") : 0)\n    n := 3\n    k += input.int(2, \"body\")\nplot(k)"
         );
         let (source, sources) = sources(&libraries, &script);
         let compiled = compile_with_libraries(&source, &sources, CompileOptions::default());
-        let program = compiled.program.expect("program");
+        let program = compiled
+            .program
+            .unwrap_or_else(|| panic!("{:?}", compiled.diagnostics));
         let titles = program.inputs.iter().map(|input| input.title.clone());
         (pivots(&libraries, &script).0, titles.collect::<Vec<_>>())
     };

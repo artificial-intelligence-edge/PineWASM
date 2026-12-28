@@ -80,9 +80,9 @@ pub(crate) struct LoopAround {
     /// How many variables there were before it.
     variables: usize,
     /// The names that its source assigns to with `:=`.
-    assigned: HashSet<String>,
+    pub(crate) assigned: HashSet<String>,
     /// The variables from before the loop among them.
-    changed: HashSet<SymbolId>,
+    pub(crate) changed: HashSet<SymbolId>,
     /// Its counter, which is declared after the bounds are analyzed.
     counter: Option<SymbolId>,
 }
@@ -105,6 +105,38 @@ impl LoopAround {
 }
 
 impl Analyzer<'_> {
+    /// A read before a later assignment in the loop can see the value
+    /// from the previous pass. Follow aliases and inlined parameters made
+    /// inside the loop. An alias made before it keeps its original value.
+    pub(crate) fn loop_changes_value(&self, value: &HirExpr) -> bool {
+        if self.loops_around.is_empty() {
+            return false;
+        }
+        let mut reads = Vec::new();
+        visit_expr(value, &mut |expr| {
+            if let HirExprKind::ReadVar { symbol, offset: 0 } = expr.kind {
+                reads.push(symbol);
+            }
+        });
+        self.loops_around.iter().any(|around| {
+            if around.changed.is_empty() {
+                return false;
+            }
+            let mut pending = reads.clone();
+            let mut seen = HashSet::new();
+            while let Some(symbol) = pending.pop() {
+                if (symbol.0 as usize) < around.variables {
+                    if around.changed.contains(&symbol) {
+                        return true;
+                    }
+                } else if seen.insert(symbol) {
+                    pending.extend(self.names.sources.get(&symbol).into_iter().flatten());
+                }
+            }
+            false
+        })
+    }
+
     /// Where the names of the next value or expression start.
     pub(crate) fn names_found(&self) -> usize {
         self.names.found.borrow().len()
@@ -291,7 +323,7 @@ impl Analyzer<'_> {
 }
 
 /// Call `visit` on the name to the left of each `:=` in `statement`, at any depth.
-fn assignments(statement: &ast::Stmt, visit: &mut dyn FnMut(&ast::Ident)) {
+pub(crate) fn assignments(statement: &ast::Stmt, visit: &mut dyn FnMut(&ast::Ident)) {
     match statement {
         ast::Stmt::Reassign { name, value, .. } => {
             visit(name);
@@ -330,7 +362,7 @@ fn assignments(statement: &ast::Stmt, visit: &mut dyn FnMut(&ast::Ident)) {
     }
 }
 
-fn assignments_of<'s>(
+pub(crate) fn assignments_of<'s>(
     statements: impl IntoIterator<Item = &'s ast::Stmt>,
     visit: &mut dyn FnMut(&ast::Ident),
 ) {
@@ -349,7 +381,7 @@ fn assignments_of_switch(switch: &ast::SwitchStmt, visit: &mut dyn FnMut(&ast::I
 
 /// [`assignments`], for the blocks that an expression holds: an `if`, a `switch` or a
 /// loop that gives a value.
-fn assignments_in(expression: &ast::Expr, visit: &mut dyn FnMut(&ast::Ident)) {
+pub(crate) fn assignments_in(expression: &ast::Expr, visit: &mut dyn FnMut(&ast::Ident)) {
     match expression {
         ast::Expr::Int { .. }
         | ast::Expr::Float { .. }

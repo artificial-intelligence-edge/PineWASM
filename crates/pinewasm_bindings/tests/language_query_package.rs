@@ -323,6 +323,18 @@ const libraryVarResult = compileAndRunWithLibraries(
 assert.equal(libraryVarResult.compile.success, true, JSON.stringify(libraryVarResult.diagnostics));
 assert.deepEqual(libraryVarResult.runtimeErrors, []);
 
+// Refusal and recovery must use the same WebAssembly instance.
+{
+  const { compile } = await import(packageUrl);
+  const header = '//@version=6\nindicator("Nesting")\n';
+  const labels = Array.from({ length: 3000 }, (_, i) => `    ${i} => ${i}\n`).join('');
+  const body = `x = switch bar_index\n${labels}    => 0\nplot(x)\n`;
+  const refused = compile(header + body);
+  assert.equal(refused.success, false);
+  assert.ok(refused.diagnostics.some(d => d.code === 'E0224'));
+  assert.equal(compile(header + 'plot(close)\n').success, true);
+}
+
 assert.equal(version().sourceRevision, expectedRevision);
 console.log(`Passed ${fixtures.length} native/Wasm parity fixtures, exact capability/identity, input boundary checks, compile/runtime smoke, and imported HTF helper/tuple parity.`);
 "#;

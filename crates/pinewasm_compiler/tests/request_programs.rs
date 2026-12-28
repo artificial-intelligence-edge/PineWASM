@@ -689,6 +689,10 @@ fn a_request_in_a_library_cannot_depend_on_what_a_loop_changes() {
 /// expression, in the end of a loop or beside a change to an array.
 #[test]
 fn a_library_that_a_request_uses_first_keeps_its_own_code() {
+    // A growing array would keep the counter in range forever. Limit the
+    // end to three so it rises from two, then stays still.
+    const GROWING: &str =
+        "for i = 0 to math.min(3, int(a.copy().size() + lib.twice(0)))\n    a.push(1)\n    n += 1";
     let library = "//@version=6
 library(\"lib\")
 last(array<float> x) =>
@@ -728,6 +732,10 @@ export grow(array<float> levels) =>
             "{first}\n{:?}",
             run.runtime_errors
         );
+        if first == GROWING {
+            let passes = &run.plots.last().unwrap().values;
+            assert_eq!(passes, &vec![Value::Float(4.0); 40 * HOUR]);
+        }
         run.plots[run.plots.len() - 2]
             .values
             .iter()
@@ -740,7 +748,7 @@ export grow(array<float> levels) =>
         "plot(R(lib.twice(close)))",
         "plot(R(nz(lib.twice(close))))",
         "plot(request.security(\"X:Y\", \"60\", lib.twice(close)))",
-        "for i = 0 to int(a.copy().size() + lib.twice(0))\n    a.push(1)\n    n += 1",
+        GROWING,
         "n := int(nz(a.pop()) + lib.twice(1))",
         "for i = 0 to 1\n    n += int(nz(R(lib.twice(close))))",
         // The chart works out what stands to the left of an offset first.
@@ -828,10 +836,9 @@ fn passes(code: &str) -> Vec<Option<f64>> {
     plots(&script(code, &[]), &chart(), &RunOptions::default()).swap_remove(0)
 }
 
-/// A loop works its end out again before every pass, but what a function in it stores and
-/// runs is what it was before the loop, and so is a constant that the loop changes. An end
-/// therefore holds only what published versions take there. A request has the same value on
-/// every pass, so what the error advises runs as often as the loop written out.
+/// A loop works its end out again before every pass. Requests in that end
+/// retain their earlier restrictions and use the same value on every pass.
+/// Moving the request ahead of the loop preserves that value.
 #[test]
 fn the_end_of_a_for_holds_no_newer_request() {
     const BEFORE: &str = "on = true
@@ -1149,22 +1156,22 @@ fn older_requests_keep_the_values_from_before_the_loop() {
     }
     let bound = "int w = 1\nint n = 0\nfor i = 0 to (nz(R(ta.sma(close, w))) > 100 ? 2 : 0)\n    w := 3\n    n += 1\nplot(n)";
     gives(bound, "plot(close > 100 ? 3 : 1)");
-    // A function in the end, and a condition around it, run once. Published versions accept
-    // that with these requests, so every pass has what the first one had.
-    let once = "f(string tf) => nz(request.security(syminfo.tickerid, tf, close))\nbool first = true\nint n = 0\nfor i = 0 to (first ? (f(\"60\") >= 0 ? 2 : 1) : 5)\n    first := false\n    n += 1\nplot(n)";
-    gives(once, "plot(3)");
+    // The request has the same value on every pass, but its surrounding
+    // condition runs again and selects the other arm after the first pass.
+    let changing = "f(string tf) => nz(request.security(syminfo.tickerid, tf, close))\nbool first = true\nint n = 0\nfor i = 0 to (first ? (f(\"60\") >= 0 ? 2 : 1) : 5)\n    first := false\n    n += 1\nplot(n)";
+    gives(changing, "plot(6)");
     // An indicator in the request makes no difference there, and neither does another loop
     // around this one without it.
     gives(
-        &once.replace("tf, close", "tf, ta.sma(close, 2)"),
-        "plot(3)",
+        &changing.replace("tf, close", "tf, ta.sma(close, 2)"),
+        "plot(6)",
     );
-    let (before, looped) = once.split_once("for ").expect("a loop");
+    let (before, looped) = changing.split_once("for ").expect("a loop");
     let looped = looped
         .replace('\n', "\n    ")
         .replace("\n    plot", "\nplot");
     let inner = format!("{before}for j = 0 to 0\n    for {looped}");
-    gives(&inner, "plot(3)");
+    gives(&inner, "plot(6)");
     // The timeframe and the symbol of every request do the same in a body and in an end.
     for (before, call, change) in [
         ("string tf = \"60\"", "syminfo.tickerid, tf", "tf := \"15\""),
@@ -2512,6 +2519,13 @@ fn a_change_to_the_left_of_the_call_counts_or_is_refused() {
         assert_eq!(plain[0], Some(899.0), "{body}");
         assert_eq!(values(body, &own("a.size()")), plain, "{body}");
     }
+    // A later switch test now runs inside the preceding else branch.
+    // Its request must see the pop from the first test on every bar.
+    let later = "y = switch\n    a.pop() < 0 => 1\n    @ == 899 - bar_index => 2\n    => 3";
+    assert_eq!(
+        values(later, &own("a.size()")),
+        vec![Some(2.0); chart().bars()]
+    );
     // A change does not count to the right of the call, or in another operand that
     // does not run with it.
     for body in [
@@ -2562,9 +2576,8 @@ fn a_change_to_the_left_of_the_call_counts_or_is_refused() {
         "float y = 0\nif a.pop() * 0 + @ > 97\n    y := 1",
         // Where the chart evaluates operands in place, or in another order.
         "var y = a.pop() * 0 + @",
-        "var y = a.pop() * 0 + pick(1, @)",
         "float y = 0\nfor i = int(a.pop()) to 3 by int(@)\n    y += 1",
-        "y = switch\n    a.pop() < 0 => 1\n    @ > 97 => 2\n    => 3",
+        "y = switch\n    a.pop() + @ < 0 => 1\n    => 3",
         "y = one(a)[@ > 0 ? 1 : 0]",
         "y = pop(a)[@ > 0 ? 1 : 0]",
         "y = (pick(a.pop(), 1) + 1)[@ > 0 ? 1 : 0]",
@@ -2677,6 +2690,10 @@ fn state_that_the_chart_changes_once_is_refused() {
     let change = format!("`c`, which {once}");
     for (body, uses) in [
         ("var y = pop(a) * 0 + R(a.size())", &array),
+        // The capture before the inlined pick runs under the initializer's
+        // guard, exactly like the statement in the body of pop above.
+        ("var y = a.pop() * 0 + pick(1, R(a.size()))", &array),
+        ("varip y = a.pop() * 0 + pick(1, R(a.size()))", &array),
         (
             "float y = 0\nif bar_index > 24\n    var x = pop(a) * 0 + R(a.size())\n    y := x",
             &array,

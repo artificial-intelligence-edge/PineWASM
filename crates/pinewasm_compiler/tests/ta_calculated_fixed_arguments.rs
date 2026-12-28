@@ -1105,6 +1105,31 @@ fn max_bars_back_accepts_a_calculated_length() {
 }
 
 #[test]
+fn a_series_parameter_cannot_freeze_the_previous_bars_length() {
+    for inner in ["g(v)", "h(v)"] {
+        for name in [
+            "highest", "lowest", "median", "mode", "range", "wma", "sma", "vwma", "ema", "rsi",
+            "stdev",
+        ] {
+            let source = format!(
+                "g(series int q) => ta.{name}(close, q)\nh(series int r) => g(r)\n\
+                 f() =>\n    var int v = 3\n    x = {inner}\n    if bar_index == 9\n        v := 6\n    x\nplot(f())\n"
+            );
+            if matches!(name, "ema" | "rsi" | "stdev") {
+                assert_single_error(&script(&source), None, "E0252", &[name, "length"]);
+            } else {
+                assert_pairs_equal(
+                    &script(&format!(
+                        "{source}plot(ta.{name}(close, bar_index < 10 ? 3 : 6))"
+                    )),
+                    None,
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_simple_annotation_preserves_a_known_numeric_initializer() {
     for (extra, factor, mult, start, offset) in [
         ("", "3.0", "1.5", "0.02", "0.85"),
@@ -1122,6 +1147,54 @@ fn a_simple_annotation_preserves_a_known_numeric_initializer() {
             None,
         );
     }
+}
+
+#[test]
+fn a_skipped_reset_does_not_make_a_persistent_length_fixed() {
+    for (activation, changes_at) in [
+        ("    once\n        first := true", 2),
+        ("    var float started = if true\n        first := true\n        1.0\n    else\n        0.0", 2),
+        ("    for i = 0 to 1\n        first := false\n        break\n        first := true", 1),
+        ("    for i = 0 to 1\n        first := false\n        continue\n        first := true", 1),
+    ] {
+        for name in ["sma", "wma", "rsi", "ema", "stdev"] {
+            let source = format!(
+                "f() =>\n    var int n = 2\n    x = ta.{name}(close, n)\n    first = false\n{activation}\n    if not first\n        n := 5\n    x\nplot(f())\n"
+            );
+            if matches!(name, "sma" | "wma") {
+                let reference = format!("plot(ta.{name}(close, bar_index < {changes_at} ? 2 : 5))");
+                assert_pairs_equal(&script(&format!("{source}{reference}")), None);
+            } else {
+                assert_single_error(&script(&source), None, "E0252", &[name, "length"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_library_global_length_uses_the_value_on_the_current_bar() {
+    let library = |name: &str| {
+        format!(
+            "var int n = 3\nx = ta.{name}(close, n)\nif bar_index == 9\n    n := 6\nexport read() => x"
+        )
+    };
+    let plot = "plot(c.read())";
+    assert_pairs_equal(
+        &importer(&format!(
+            "{plot}\nplot(ta.wma(close, bar_index < 10 ? 3 : 6))"
+        )),
+        Some(&library("wma")),
+    );
+    assert_single_error(
+        &importer(plot),
+        Some(&library("ema")),
+        "E0252",
+        &["ema", "length"],
+    );
+    assert_pairs_equal(
+        &script("f(change) =>\n    var int n = 3\n    x = ta.ema(close, n)\n    if change\n        n := 6\n    x\nplot(f(false))\nplot(ta.ema(close, 3))"),
+        None,
+    );
 }
 
 #[test]

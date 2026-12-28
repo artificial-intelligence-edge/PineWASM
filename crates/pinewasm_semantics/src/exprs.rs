@@ -455,7 +455,7 @@ impl<'r> Analyzer<'r> {
                 self.user_function_values += 1;
             }
             let symbol = &self.symbols[symbol_id.0 as usize];
-            let (ty, qualifier) = if offset > 0 {
+            let (ty, qualifier) = if offset > 0 || self.changes_during_for_end(symbol_id) {
                 (symbol.ty.clone(), Qualifier::Series)
             } else {
                 (symbol.ty.clone(), symbol.qualifier)
@@ -1724,28 +1724,69 @@ impl<'r> Analyzer<'r> {
         then_e: &'e ast::Expr,
         else_e: &'e ast::Expr,
     ) -> Option<&'e ast::Expr> {
-        let guarded_valuewhen = matches!(
-            else_e,
-            ast::Expr::Call { callee, .. } if callee.name == "ta.valuewhen"
-        );
-        match cond {
-            ast::Expr::Binary { op, lhs, rhs, .. }
-                if guarded_valuewhen
-                    && cond_hir.qualifier == Qualifier::Const
-                    && matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne) =>
-            {
-                self.ast_const_int(lhs)
-                    .zip(self.ast_const_int(rhs))
-                    .map(|(lhs, rhs)| {
-                        let equal = lhs == rhs;
-                        if equal == (*op == ast::BinaryOp::Eq) {
-                            then_e
-                        } else {
-                            else_e
-                        }
+        let ast::Expr::Call { callee, args, .. } = else_e else {
+            return None;
+        };
+        let ast::Expr::Binary { op, lhs, rhs, .. } = cond else {
+            return None;
+        };
+        if callee.name != "ta.valuewhen"
+            || cond_hir.qualifier != Qualifier::Const
+            || !matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
+        {
+            return None;
+        }
+        let equal = self.ast_const_int(lhs)? == self.ast_const_int(rhs)?;
+        let take_then = equal == (*op == ast::BinaryOp::Eq);
+        if self.temporal_dependencies(cond_hir) {
+            // Normally both arms must remain executable: a later write can
+            // change the decision on the next bar. An invalid occurrence
+            // may stay unreachable only if the completed program proves
+            // the write cannot run. Never freeze an input at its default:
+            // the normal argument resolver checks formulas on each call.
+            let occurrence = args
+                .iter()
+                .find(|arg| {
+                    arg.name
+                        .as_ref()
+                        .is_some_and(|name| name.name == "occurrence")
+                })
+                .or_else(|| args.get(2).filter(|arg| arg.name.is_none()))?;
+            if !take_then {
+                return None;
+            }
+            if !self.occurrence_is_invalid(&callee.name, &occurrence.value) {
+                return None;
+            }
+            self.defer_temporal_fixedness_at(
+                cond_hir,
+                "ta.valuewhen",
+                "occurrence",
+                occurrence.value.span(),
+            );
+        }
+        Some(if take_then { then_e } else { else_e })
+    }
+
+    /// Whether `occurrence` can never be the occurrence of a `ta.valuewhen`
+    /// call: a constant out of range, or a built-in series.
+    fn occurrence_is_invalid(&self, function: &str, occurrence: &ast::Expr) -> bool {
+        match self.ast_known_int(occurrence) {
+            Some((value, false)) => {
+                let engine = self.registry.lookup_function(function);
+                let params = engine.and_then(|function| function.ta_engine.as_ref());
+                params
+                    .and_then(|params| params.get(2))
+                    .is_some_and(|occurrence| {
+                        matches!(occurrence.kind, TaParamKind::ConstInt { min, max, .. }
+                            if !(min..=max).contains(&value))
                     })
             }
-            _ => None,
+            // An input is checked with the value that the run selects.
+            Some((_, true)) => false,
+            None => matches!(Self::unwrap_const_literal(occurrence).1, ast::Expr::Ident(ident)
+                if self.lookup_variable(&ident.name).is_none()
+                    && self.registry.lookup_series(&ident.name).is_some()),
         }
     }
 
@@ -2354,6 +2395,7 @@ impl<'r> Analyzer<'r> {
         // Analyze each arm: condition (or default) + value block. Track which
         // arm bodies are `na`-literal so the unified type can be adopted.
         struct ArmData {
+            before: Vec<HirStmt>,
             cond: Option<HirExpr>,
             is_default: bool,
             block: Vec<HirStmt>,
@@ -2369,16 +2411,21 @@ impl<'r> Analyzer<'r> {
             subject_slot.as_ref().map(|(_, _, qualifier)| *qualifier),
         );
         let mut request_control = false;
+        let mut links = 0;
         for (index, arm) in switch.arms.iter().enumerate() {
+            if !self.enter_switch_link(index, arm, &mut links) {
+                ok = false;
+                break;
+            }
             let is_default = arm.label.is_none();
-            // An arm condition is tested only when the earlier arms fail; its
-            // pending statements run before the whole switch.
-            let later = u32::from(index > 0);
-            self.conditional_operand_depth += later;
-            let cond = self.without_arg_order_captures(|this| {
-                this.switch_arm_condition(subject_slot.clone(), arm, &mut seen_default)
-            });
-            self.conditional_operand_depth -= later;
+            let (before, cond) = self.switch_test(
+                subject_slot.clone(),
+                arm,
+                &mut seen_default,
+                index != 0,
+                control_qualifier,
+                request_control,
+            );
             if is_default {
                 has_default = true;
             } else if cond.is_none() {
@@ -2414,6 +2461,7 @@ impl<'r> Analyzer<'r> {
                 continue;
             };
             arms.push(ArmData {
+                before,
                 cond,
                 is_default,
                 block,
@@ -2421,6 +2469,7 @@ impl<'r> Analyzer<'r> {
                 is_na,
             });
         }
+        self.leave_nesting(links);
         if !ok {
             return self.error_expr(span);
         }
@@ -2439,7 +2488,7 @@ impl<'r> Analyzer<'r> {
                 } else {
                     let cond = arm.cond.expect("labeled arm has a condition");
                     qualifier = qualifier.join(cond.qualifier);
-                    conds.push(cond);
+                    conds.push((arm.before, cond));
                     branches.push((arm.block, arm.value));
                 }
             }
@@ -2519,7 +2568,7 @@ impl<'r> Analyzer<'r> {
         let slot_symbol = SymbolId(slot.0);
         let mut qualifier = Qualifier::Const;
 
-        let mut conds: Vec<HirExpr> = Vec::new();
+        let mut conds = Vec::new();
         let mut bodies: Vec<Vec<HirStmt>> = Vec::new();
         let mut tail_else: Vec<HirStmt> = Vec::new();
         // The conditions and values of the arms, for the host's description of
@@ -2534,7 +2583,7 @@ impl<'r> Analyzer<'r> {
                 self.temporal_binding(slot_symbol, condition);
             }
             qualifier = qualifier.join(value.qualifier);
-            plain &= arm.block.is_empty();
+            plain &= arm.block.is_empty() && arm.before.is_empty();
             match &arm.cond {
                 Some(cond) if !arm.is_default => selected.push((cond.clone(), value.clone())),
                 _ => {
@@ -2555,7 +2604,7 @@ impl<'r> Analyzer<'r> {
             } else {
                 let cond = arm.cond.expect("labeled arm has a condition");
                 qualifier = qualifier.join(cond.qualifier);
-                conds.push(cond);
+                conds.push((arm.before, cond));
                 bodies.push(block);
             }
         }

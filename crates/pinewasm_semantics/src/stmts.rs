@@ -3,7 +3,7 @@
 //! variable declarations and (re)assignment, tuple destructuring, expression
 //! statements, and the `if`/`switch`/`for`/`while` statement forms.
 
-use crate::while_condition::ConditionStatements;
+use crate::while_condition::{ConditionStatements, LoopTest};
 use crate::*;
 
 /// The scalar type a `const` declaration argument must have (see
@@ -1726,17 +1726,9 @@ impl<'r> Analyzer<'r> {
         let hoisted_start = self.pending_stmts.len();
         let outputs_before = self.initializer_outputs;
         let functions_before = self.user_function_values;
-        // Keep a `var`/`varip` initializer's arguments inline (see
-        // `arg_order.rs`). Its hoisted statements run under the initializer's
-        // run-once guard, or on every bar when it emits a plot handle. Inline
-        // arguments keep initializers that hoist nothing free of a guard.
-        let value_hir = if is_var || is_varip {
-            self.without_arg_order_captures(|this| {
-                this.analyze_expr_expecting(value, annotated_ty.as_ref())
-            })
-        } else {
-            self.analyze_expr_expecting(value, annotated_ty.as_ref())
-        };
+        // Capture earlier operands before a later helper can change them.
+        // The initializer guard below covers both the captures and the helper.
+        let value_hir = self.analyze_expr_expecting(value, annotated_ty.as_ref());
         self.in_var_initializer = outer_var_initializer;
         // An initializer that contains a `plot`/`hline` handle call (`var p =
         // plot(...)`, or one passed to a helper) stays unguarded as a whole,
@@ -3362,6 +3354,35 @@ impl<'r> Analyzer<'r> {
         })
     }
 
+    /// The first test always runs. Keep its setup after the subject, and
+    /// place each later test's setup inside the preceding arm's else branch.
+    pub(crate) fn switch_test(
+        &mut self,
+        subject: Option<(SeriesSlot, Type, Qualifier)>,
+        arm: &ast::SwitchArm,
+        seen_default: &mut bool,
+        later: bool,
+        control: Qualifier,
+        request_control: bool,
+    ) -> (Vec<HirStmt>, Option<HirExpr>) {
+        let start = self.pending_stmts.len();
+        let series = u32::from(later && control == Qualifier::Series);
+        let request = u32::from(later && request_control);
+        self.conditional_operand_depth += u32::from(later);
+        self.branch_depth += series;
+        self.request_branch_depth += request;
+        let cond = self.switch_arm_condition(subject, arm, seen_default);
+        self.request_branch_depth -= request;
+        self.branch_depth -= series;
+        self.conditional_operand_depth -= u32::from(later);
+        let before = if later {
+            self.pending_stmts.split_off(start)
+        } else {
+            Vec::new()
+        };
+        (before, cond)
+    }
+
     /// The condition series for one `switch` arm, plus a flag marking the
     /// `default` arm (which has no condition and always matches).
     pub(crate) fn switch_arm_condition(
@@ -3530,6 +3551,28 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The switch itself covers the first `if`. Each further label adds
+    /// one `else if` in `fold_switch_chain`, and every third of them costs
+    /// one unit ([`SWITCH_LABELS_PER_UNIT`]). Keep these links charged
+    /// through the remaining arms, including the default and any inlined
+    /// calls. Earlier arms never pay for links below their own branch.
+    pub(crate) fn enter_switch_link(
+        &mut self,
+        index: usize,
+        arm: &ast::SwitchArm,
+        links: &mut u32,
+    ) -> bool {
+        if index > 0 && index % SWITCH_LABELS_PER_UNIT == 0 && arm.label.is_some() {
+            let advice = "every label of a `switch` counts toward this limit: split the \
+                          `switch`, or move it out of the blocks around it";
+            if !self.enter_nesting_with(1, arm.span, advice) {
+                return false;
+            }
+            *links += 1;
+        }
+        true
+    }
+
     /// `switch ...` in **statement** position. Desugars to an if/else-if chain
     /// of `HirStmt::If`; the subject (when present) is evaluated once into a
     /// hidden slot (stored via a pending statement). Arm bodies are ordinary
@@ -3551,7 +3594,7 @@ impl<'r> Analyzer<'r> {
         // final default arm's body for the tail else. Malformed arm order is
         // diagnosed by `switch_arm_condition`; its blocks are still analyzed
         // in source order to surface their inner errors.
-        let mut conds: Vec<HirExpr> = Vec::new();
+        let mut conds = Vec::new();
         let mut bodies: Vec<Vec<HirStmt>> = Vec::new();
         let mut tail_else: Vec<HirStmt> = Vec::new();
         let mut seen_default = false;
@@ -3561,15 +3604,20 @@ impl<'r> Analyzer<'r> {
             subject_slot.as_ref().map(|(_, _, qualifier)| *qualifier),
         );
         let mut request_control = false;
+        let mut links = 0;
         for (index, arm) in switch.arms.iter().enumerate() {
-            // An arm condition is tested only when the earlier arms fail; its
-            // pending statements run before the whole switch.
-            let later = u32::from(index > 0);
-            self.conditional_operand_depth += later;
-            let cond = self.without_arg_order_captures(|this| {
-                this.switch_arm_condition(subject_slot.clone(), arm, &mut seen_default)
-            });
-            self.conditional_operand_depth -= later;
+            if !self.enter_switch_link(index, arm, &mut links) {
+                ok = false;
+                break;
+            }
+            let (before, cond) = self.switch_test(
+                subject_slot.clone(),
+                arm,
+                &mut seen_default,
+                index != 0,
+                control_qualifier,
+                request_control,
+            );
             if let Some(condition) = &cond {
                 control_qualifier = control_qualifier.join(condition.qualifier);
                 request_control |= self.unresolved_request_control(condition);
@@ -3577,7 +3625,7 @@ impl<'r> Analyzer<'r> {
             let body = self.analyze_block(&arm.body, control_qualifier, request_control);
             match cond {
                 Some(cond) => {
-                    conds.push(cond);
+                    conds.push((before, cond));
                     bodies.push(body);
                 }
                 // `None` from a labelless arm is the `default`; from a labeled
@@ -3590,6 +3638,7 @@ impl<'r> Analyzer<'r> {
                 None => ok = false,
             }
         }
+        self.leave_nesting(links);
         if !ok {
             return None;
         }
@@ -3617,7 +3666,7 @@ impl<'r> Analyzer<'r> {
     /// arm's body, or empty). Arms are tested in order. Always returns a
     /// single statement; an arm-less switch becomes an empty always-false if.
     pub(crate) fn fold_switch_chain(
-        conds: Vec<HirExpr>,
+        conds: Vec<(Vec<HirStmt>, HirExpr)>,
         bodies: Vec<Vec<HirStmt>>,
         tail_else: Vec<HirStmt>,
         span: Span,
@@ -3625,16 +3674,15 @@ impl<'r> Analyzer<'r> {
         // Build from the last conditional arm inward: each arm's else is the
         // chain built so far (initially the default/tail else).
         let mut else_branch = tail_else;
-        let mut pairs: Vec<(HirExpr, Vec<HirStmt>)> = conds.into_iter().zip(bodies).collect();
-        // The innermost (last) arm first.
-        while let Some((cond, then_branch)) = pairs.pop() {
-            let node = HirStmt::If {
+        debug_assert_eq!(conds.len(), bodies.len());
+        for ((mut before, cond), then_branch) in conds.into_iter().zip(bodies).rev() {
+            before.push(HirStmt::If {
                 cond,
                 then_branch,
-                else_branch: std::mem::take(&mut else_branch),
+                else_branch,
                 span,
-            };
-            else_branch = vec![node];
+            });
+            else_branch = before;
         }
         match else_branch.pop() {
             // The chain reduced to a single top-level `if`.
@@ -3716,10 +3764,8 @@ impl<'r> Analyzer<'r> {
         for_stmt: &ast::ForStmt,
         return_value: bool,
     ) -> Option<(HirStmt, Option<HirExpr>)> {
-        // Bounds are ordinary expressions evaluated at loop entry, in the
-        // enclosing scope (the counter is not yet in scope).
-        // The loop bounds are re-evaluated as the loop runs, while their
-        // pending statements run once before it: keep them inline.
+        // The counter is not in scope for any of the three operands.
+        // Separate their statements so that the end's can run at each test.
         let names = self.names_found();
         let around = self.loop_around(for_stmt.span, &for_stmt.end, &for_stmt.body);
         // What a request in the loop is worked out from is checked below. The start and
@@ -3728,20 +3774,21 @@ impl<'r> Analyzer<'r> {
         let looped = self.looped_arguments.len();
         let symbols = self.symbols.len();
         let hoisted = self.pending_stmts.len();
-        let (start, end, step) = self.without_arg_order_captures(|this| {
+        let (start, end, step, end_at, step_at, refused) = self.with_arg_order_captures(|this| {
             let start = this.analyze_expr(&for_stmt.start);
+            let end_at = this.pending_stmts.len() - hoisted;
             let noted = this.newer_calls.len();
             let worked_out = this.looped_arguments.len();
+            this.for_ends.push(this.for_end_changes(for_stmt, &around));
             this.repeated_operand_depth += 1;
             let end = this.analyze_expr(&for_stmt.end);
             this.repeated_operand_depth -= 1;
-            let bound = for_stmt.end.span();
-            if !this.refuse_in_end_bound(noted, bound) {
-                this.check_end_bound(&end, bound);
-            }
+            this.for_ends.pop().expect("analyzing this loop's end");
+            let refused = this.refuse_in_end_bound(noted, for_stmt.end.span());
             this.looped_arguments.truncate(worked_out);
+            let step_at = this.pending_stmts.len() - hoisted;
             let step = for_stmt.step.as_ref().map(|s| this.analyze_expr(s));
-            (start, end, step)
+            (start, end, step, end_at, step_at, refused)
         });
 
         // Each bound must be numeric (int or float).
@@ -3799,7 +3846,7 @@ impl<'r> Analyzer<'r> {
 
         // A float counter widens integer bounds. An int counter keeps a float
         // end bound for its termination comparisons.
-        let (start, end, step) = if is_int {
+        let (mut start, mut end, step) = if is_int {
             (start, end, step)
         } else {
             (
@@ -3867,9 +3914,33 @@ impl<'r> Analyzer<'r> {
         self.branch_depth -= 1;
         self.loop_depth -= 1;
         self.scopes.pop();
-        let bounds = self.pending_stmts.split_off(hoisted);
+        let mut bounds = self.pending_stmts.split_off(hoisted);
         self.refuse_looped_arguments(looped, symbols, &[&body, &bounds]);
+        let before_step = bounds.split_off(step_at);
+        let before_end = bounds.split_off(end_at);
         self.pending_stmts.extend(bounds);
+        let placed = if refused || end.ty.is_error() {
+            // Keep the argument stores for the pivot width analysis. Losing
+            // them here would change a fixed width into an unknown one on
+            // the second pass, replacing the original diagnostic.
+            self.pending_stmts.extend(before_end);
+            ConditionStatements::default()
+        } else {
+            self.place_condition_statements(
+                LoopTest::ForEnd {
+                    span: for_stmt.end.span(),
+                    before_step: &before_step,
+                    step: &step,
+                },
+                before_end,
+                &mut end,
+                &body,
+            )
+        };
+        if !placed.ahead.is_empty() && !arg_order::order_insensitive(&start) {
+            start = self.capture_into_slot(start);
+        }
+        self.pending_stmts.extend(placed.ahead);
 
         let result = if return_value {
             let tail = match body.last() {
@@ -3916,21 +3987,20 @@ impl<'r> Analyzer<'r> {
         if !ok {
             return None;
         }
-        Some((
-            HirStmt::For {
-                counter: counter_id,
-                start,
-                end,
-                step,
-                end_slot,
-                step_slot,
-                is_int,
-                implicit_step,
-                body,
-                span: for_stmt.span,
-            },
-            result,
-        ))
+        let counted = HirStmt::For {
+            counter: counter_id,
+            start,
+            end,
+            step,
+            end_slot,
+            step_slot,
+            is_int,
+            implicit_step,
+            body,
+            span: for_stmt.span,
+        };
+        let statement = self.counted_loop(counted, placed.every_test, before_step);
+        Some((statement, result))
     }
 
     /// `for … in` iteration:
@@ -4542,7 +4612,7 @@ impl<'r> Analyzer<'r> {
         let placed = if cond.ty.is_error() {
             ConditionStatements::default()
         } else if self.has_chart_code(&hoisted) {
-            self.place_condition_statements(hoisted, &mut cond, &body)
+            self.place_condition_statements(LoopTest::While, hoisted, &mut cond, &body)
         } else {
             // A requested expression stays in the loop that tests its value.
             body.splice(0..0, hoisted);
