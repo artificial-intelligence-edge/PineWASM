@@ -422,6 +422,14 @@ pub struct MarketData {
     /// chart bars are sparse or omit entire requested periods.
     #[serde(default, rename = "requestBars")]
     pub request_bars: std::collections::HashMap<String, RequestTimeframeBars>,
+    /// Named host bars for per-execution prices, keyed by exact symbol then timeframe.
+    #[serde(
+        default,
+        rename = "requestFeeds",
+        skip_serializing_if = "std::collections::HashMap::is_empty"
+    )]
+    pub request_feeds:
+        std::collections::HashMap<String, std::collections::HashMap<String, RequestTimeframeBars>>,
     /// Host-supplied trading-day identity for each bar, expressed as the
     /// epoch-millisecond start of that symbol trading day. Empty uses the
     /// deterministic exchange-timezone calendar fallback. A supplied lane
@@ -882,7 +890,7 @@ mod chart_request_tests;
 /// object, which the caller's `Map` cannot do by itself, and JSON has no
 /// spelling for an infinite primary sample, so `"Infinity"` and
 /// `"-Infinity"` stand in for it. A NaN sample is written as `null`. The
-/// auxiliary lanes (`requestData`, `requestBars`, `securityLowerTfData`, `bid`,
+/// auxiliary lanes (`requestData`, `requestFeeds`, `requestBars`, `securityLowerTfData`, `bid`,
 /// `ask`, and the footprint fields) take
 /// no token, so a non-finite value there makes the loader decline the run
 /// with a reason; the caller then runs the interpreter.
@@ -950,6 +958,7 @@ impl Default for MarketData {
             time_close: Vec::new(),
             request_time_close: std::collections::HashMap::new(),
             request_bars: std::collections::HashMap::new(),
+            request_feeds: std::collections::HashMap::new(),
             trading_day: Vec::new(),
             timeframe: default_timeframe(),
             syminfo: SymInfo::default(),
@@ -997,6 +1006,51 @@ pub struct RequestTimeframeBars {
 const SYNTHETIC_EPOCH_MS: i64 = 18_262 * MS_PER_DAY;
 /// One calendar day in milliseconds (the synthetic step).
 const MS_PER_DAY: i64 = 86_400_000;
+
+/// Whether the bars of `label`, a table entry of the host, can be read: arrays
+/// of one length with finite prices, in order and without overlap.
+fn validate_request_bars(label: &str, feed: &RequestTimeframeBars) -> Result<(), RuntimeError> {
+    let malformed = |message: String| RuntimeError {
+        kind: RuntimeErrorKind::MalformedMarketData,
+        message,
+        span: None,
+        bar_index: None,
+        instruction_offset: None,
+    };
+    let count = feed.time.len();
+    if count == 0
+        || [
+            feed.time_close.len(),
+            feed.open.len(),
+            feed.high.len(),
+            feed.low.len(),
+            feed.close.len(),
+            feed.volume.len(),
+        ]
+        .iter()
+        .any(|&len| len != count)
+    {
+        return Err(malformed(format!(
+            "{label} arrays must have one equal, nonzero length"
+        )));
+    }
+    for index in 0..count {
+        if feed.time_close[index] <= feed.time[index]
+            || (index > 0 && feed.time[index] <= feed.time[index - 1])
+            || (index > 0 && feed.time[index] < feed.time_close[index - 1])
+            || !feed.open[index].is_finite()
+            || !feed.high[index].is_finite()
+            || !feed.low[index].is_finite()
+            || !feed.close[index].is_finite()
+            || !feed.volume[index].is_finite()
+        {
+            return Err(malformed(format!(
+                "{label} has invalid timestamps or nonfinite OHLCV at index {index}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 impl MarketData {
     /// Number of chart bars, defined by the close-price lane.
@@ -1198,35 +1252,15 @@ impl MarketData {
                     "requestBars timeframe `{tf}` is below the chart timeframe"
                 )));
             }
-            let count = feed.time.len();
-            if count == 0
-                || [
-                    feed.time_close.len(),
-                    feed.open.len(),
-                    feed.high.len(),
-                    feed.low.len(),
-                    feed.close.len(),
-                    feed.volume.len(),
-                ]
-                .iter()
-                .any(|&len| len != count)
+            validate_request_bars(&format!("requestBars `{tf}`"), feed)?;
+            let bars = self.bars();
+            if bars > 0
+                && (feed.time[0] > self.time_at(0)
+                    || feed.time_close[feed.time_close.len() - 1] <= self.time_at(bars - 1))
             {
                 return Err(malformed(format!(
-                    "requestBars `{tf}` arrays must have one equal, nonzero length"
+                    "requestBars `{tf}` must cover the complete chart time range"
                 )));
-            }
-            for index in 0..count {
-                if feed.time_close[index] <= feed.time[index]
-                    || (index > 0 && feed.time[index] <= feed.time[index - 1])
-                    || (index > 0 && feed.time[index] < feed.time_close[index - 1])
-                    || !feed.open[index].is_finite()
-                    || !feed.high[index].is_finite()
-                    || !feed.low[index].is_finite()
-                    || !feed.close[index].is_finite()
-                    || !feed.volume[index].is_finite()
-                {
-                    return Err(malformed(format!("requestBars `{tf}` has invalid timestamps or nonfinite OHLCV at index {index}")));
-                }
             }
             if let Some((clock_tf, lane)) = self
                 .request_time_close
@@ -1244,13 +1278,24 @@ impl MarketData {
                     }
                 }
             }
-            if n > 0
-                && (feed.time[0] > self.time_at(0)
-                    || feed.time_close[count - 1] <= self.time_at(n - 1))
-            {
-                return Err(malformed(format!(
-                    "requestBars `{tf}` must cover the complete chart time range"
-                )));
+        }
+        for (symbol, periods) in &self.request_feeds {
+            if symbol.is_empty() {
+                return Err(malformed(
+                    "requestFeeds must name an external symbol".into(),
+                ));
+            }
+            for (tf, feed) in periods {
+                let label = format!("requestFeeds `{symbol}` `{tf}`");
+                let Some(key) = resample::host_timeframe_key(tf) else {
+                    return Err(malformed(format!("{label} is not a timeframe")));
+                };
+                if key.0 < timeframe_in_seconds(&self.timeframe) {
+                    return Err(malformed(format!("{label} is below the chart timeframe")));
+                }
+                // Another symbol can start later than the chart, end earlier
+                // or be closed at either end, so its bars need not cover it.
+                validate_request_bars(&label, feed)?;
             }
         }
         Ok(())
@@ -2452,9 +2497,28 @@ impl ProfileCounters {
     }
 }
 
+/// One symbol and timeframe selected by a per-execution price request.
+///
+/// A host can supply missing bars in [`MarketData::request_feeds`] and rerun
+/// the program to discover selections that depend on those prices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestedFeed {
+    /// Selected symbol, or the chart ticker ID for the chart or an empty symbol.
+    pub symbol: String,
+    /// Selected period, or the chart timeframe for a chart-relative request.
+    pub timeframe: String,
+    /// True if every requested price resolved to chart or host data.
+    /// An individual bar can still have an `na` sample.
+    pub supplied: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunOutcome {
+    /// Unique per-bar request contexts in historical first-use order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_feeds: Vec<RequestedFeed>,
     /// Numeric plot outputs in compiled slot order.
     pub plots: Vec<PlotSeries>,
     /// Color-only chart outputs in compiled slot order.
@@ -2877,6 +2941,7 @@ fn session_limit_error(attempted_bars: usize) -> RuntimeError {
 
 fn empty_outcome(error: RuntimeError) -> RunOutcome {
     RunOutcome {
+        requested_feeds: Vec::new(),
         plots: Vec::new(),
         visuals: Vec::new(),
         fills: Vec::new(),
@@ -5729,18 +5794,37 @@ fn vm_preallocation_bytes_for_rings(
         bytes = bytes.checked_add(key.len())?;
         add_product(&mut bytes, lane.len(), size_of::<i64>())?;
     }
+    fn account_bars(
+        bytes: &mut usize,
+        table: &std::collections::HashMap<String, RequestTimeframeBars>,
+    ) -> Option<()> {
+        add_product(
+            bytes,
+            table.len(),
+            size_of::<(String, RequestTimeframeBars)>(),
+        )?;
+        for (key, feed) in table {
+            *bytes = bytes.checked_add(key.len())?;
+            for lane in [&feed.open, &feed.high, &feed.low, &feed.close, &feed.volume] {
+                add_product(bytes, lane.len(), size_of::<f64>())?;
+            }
+            add_product(bytes, feed.time.len(), size_of::<i64>())?;
+            add_product(bytes, feed.time_close.len(), size_of::<i64>())?;
+        }
+        Some(())
+    }
+    account_bars(&mut bytes, &data.request_bars)?;
     add_product(
         &mut bytes,
-        data.request_bars.len(),
-        size_of::<(String, RequestTimeframeBars)>(),
+        data.request_feeds.len(),
+        size_of::<(
+            String,
+            std::collections::HashMap<String, RequestTimeframeBars>,
+        )>(),
     )?;
-    for (key, feed) in &data.request_bars {
-        bytes = bytes.checked_add(key.len())?;
-        for lane in [&feed.open, &feed.high, &feed.low, &feed.close, &feed.volume] {
-            add_product(&mut bytes, lane.len(), size_of::<f64>())?;
-        }
-        add_product(&mut bytes, feed.time.len(), size_of::<i64>())?;
-        add_product(&mut bytes, feed.time_close.len(), size_of::<i64>())?;
+    for (symbol, periods) in &data.request_feeds {
+        bytes = bytes.checked_add(symbol.len())?;
+        account_bars(&mut bytes, periods)?;
     }
     add_product(
         &mut bytes,
@@ -6516,6 +6600,7 @@ impl Vm {
         });
 
         RunOutcome {
+            requested_feeds: self.request_feeds.discovered.clone(),
             plots,
             visuals,
             fills,
@@ -15196,6 +15281,9 @@ impl Vm {
                 let value = self.resolve_input(*input, pc)?;
                 self.push(value, pc)?;
             }
+            CsilInstr::ReadDynamicSecurity { spec } => {
+                self.exec_dynamic_security(*spec, pc, budget)?;
+            }
             CsilInstr::ReadSecurity {
                 selector,
                 symbol_input,
@@ -16908,10 +16996,11 @@ impl Vm {
         if !self.data.time_close.is_empty()
             || !self.data.request_time_close.is_empty()
             || !self.data.request_bars.is_empty()
+            || !self.data.request_feeds.is_empty()
         {
             return Err(RuntimeError {
                 kind: RuntimeErrorKind::MalformedMarketData,
-                message: "closing-time arrays require a complete history snapshot; rebuild before appending realtime bars".into(),
+                message: "timeClose, requestTimeClose, requestBars and requestFeeds require a complete history snapshot; rebuild before appending realtime bars".into(),
                 bar_index: Some(self.bars as u32),
                 instruction_offset: None,
                 span: None,

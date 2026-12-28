@@ -276,31 +276,25 @@ fn ticker_results_from_constant_arguments_are_simple_not_const() {
 }
 
 #[test]
-fn series_ticker_ids_are_refused_as_request_symbols() {
-    // A request's symbol selector is resolved when the script compiles (a
-    // constant, an input or the chart feed), so a symbol that changes
-    // mid-history cannot be honoured. It must fail to compile, never run
-    // against one of its values.
+fn series_ticker_ids_require_dynamic_security() {
     let prelude = "//@version=6\nindicator(\"t\")\ns = bar_index < 3 ? \"AAA\" : \"BBB\"\nf(x) => ticker.new(\"X\", x)\nstring held = ticker.new(\"X\", s)\n";
+    for symbol in [
+        "ticker.new('X', s)",
+        "ticker.heikinashi(s)",
+        "ticker.linebreak('X', bar_index + 1)",
+        "syminfo.prefix(s) + ':Y'",
+        "held",
+        "f(s)",
+    ] {
+        let source = format!("{prelude}plot(request.security({symbol}, '1D', close))\n");
+        let result = compile(&source, CompileOptions::default());
+        assert!(result.success, "{source} {:?}", result.diagnostics);
+        rejected_with(
+            &source.replace("indicator(\"t\")", "indicator('t', dynamic_requests=false)"),
+            "E0242",
+        );
+    }
     for (body, code) in [
-        (
-            "plot(request.security(ticker.new(\"X\", s), \"1D\", close))",
-            "E0242",
-        ),
-        (
-            "plot(request.security(ticker.heikinashi(s), \"1D\", close))",
-            "E0242",
-        ),
-        (
-            "plot(request.security(ticker.linebreak(\"X\", bar_index + 1), \"1D\", close))",
-            "E0242",
-        ),
-        (
-            "plot(request.security(syminfo.prefix(s) + \":Y\", \"1D\", close))",
-            "E0242",
-        ),
-        ("plot(request.security(held, \"1D\", close))", "E0242"),
-        ("plot(request.security(f(s), \"1D\", close))", "E0242"),
         (
             "plot(array.size(request.security_lower_tf(ticker.new(\"X\", s), \"1\", close)))",
             "E0246",

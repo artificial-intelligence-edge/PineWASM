@@ -1194,10 +1194,22 @@ fn older_requests_keep_the_values_from_before_the_loop() {
             &looped(&format!("for i = 0 to (nz({older}) > 100 ? 2 : 1)")),
             "plot(nz(ta.sma(close, 3)) > 100 ? 3 : 2)",
         );
-        // The condition of a `while` is read after the body. It takes no such string.
-        let tested = errors(&looped(&format!("while n < 3 and nz({request}) > 100")));
+        // A while condition reads the selector again after the body. The
+        // selector can change, but the request must read a single price.
+        let condition = |call: &str| looped(&format!("while n < 3 and nz({call}) > 100"));
+        let price = request.replace("nz(ta.sma(close, 3))", "close");
+        assert!(errors(&condition(&price)).is_empty());
+        let tested = errors(&condition(&request));
         assert_eq!(tested.len(), 1, "{tested:?}");
-        assert_eq!(tested[0].0, "E0242", "{tested:?}");
+        assert_eq!(tested[0].0, "E0244", "{tested:?}");
+        let average = errors(&condition(&older));
+        assert_eq!(
+            average,
+            [(
+                "E0244".to_owned(),
+                "`request.security` can only read a price when its symbol or timeframe is read each time the call runs".to_owned()
+            )]
+        );
     }
     // For another symbol the host is asked for the series that it is asked for ahead of
     // the loop.

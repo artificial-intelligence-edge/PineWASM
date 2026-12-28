@@ -77,6 +77,7 @@ pub(crate) enum CallKind {
     RegisterDrawing(DrawKind),
     /// `DeleteDrawing`: argument 0 is the drawing id.
     DeleteDrawing(DrawKind),
+    ReadDynamicSecurity(pinewasm_hir::DynamicSecurity),
     /// The remaining kinds read external data and take no argument.
     ReadSecurity {
         selector: Option<String>,
@@ -500,6 +501,12 @@ fn call_instr(kind: CallKind, dst: ValueId, args: Vec<ValueId>, span: Span) -> M
             span,
         },
         CallKind::CallPivotPointLevels => MirInstr::CallPivotPointLevels { dst, args, span },
+        CallKind::ReadDynamicSecurity(spec) => MirInstr::ReadDynamicSecurity {
+            dst,
+            spec,
+            args,
+            span,
+        },
         CallKind::ReadSecurity {
             selector,
             symbol_input,

@@ -116,6 +116,9 @@ pub const REQUEST_PROGRAM_ABI_VERSION: u32 = 5;
 /// version and stays valid.
 pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 
+/// Per-bar price selectors need two operands and a per-call-site context cache.
+pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
     pub magic: String,
@@ -1199,6 +1202,11 @@ pub enum CsilInstr {
 
     /// End of the per-bar program.
     Return,
+
+    /// Pop timeframe, then symbol. Push the requested series float.
+    ReadDynamicSecurity {
+        spec: pinewasm_hir::DynamicSecurity,
+    },
 }
 
 // Each instruction of a program takes the room of the largest one, and the limits on
@@ -1285,9 +1293,9 @@ impl CsilInstr {
             CsilInstr::WindowMeanDynamic { .. }
             | CsilInstr::WindowExtremumDynamic { .. }
             | CsilInstr::WindowStatisticDynamic { .. } => Fixed { pops: 1, pushes: 1 },
-            CsilInstr::EmaSimpleDynamic { .. } | CsilInstr::WindowPivotDynamic { .. } => {
-                Fixed { pops: 2, pushes: 1 }
-            }
+            CsilInstr::ReadDynamicSecurity { .. }
+            | CsilInstr::EmaSimpleDynamic { .. }
+            | CsilInstr::WindowPivotDynamic { .. } => Fixed { pops: 2, pushes: 1 },
             CsilInstr::Dup => Fixed { pops: 1, pushes: 2 },
             CsilInstr::Pop
             | CsilInstr::StoreUserSlotCurrent { .. }

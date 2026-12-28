@@ -501,7 +501,9 @@ pub fn lane_pushes(
                 Tag::Top(Why::Host)
             }]
         }
-        CsilInstr::ReadSecurity { .. } | CsilInstr::ReadRequest { .. } => vec![Tag::Is(Lane::F64)],
+        CsilInstr::ReadDynamicSecurity { .. }
+        | CsilInstr::ReadSecurity { .. }
+        | CsilInstr::ReadRequest { .. } => vec![Tag::Is(Lane::F64)],
         CsilInstr::ReadSecurityExpr { expr, .. } => vec![if expr.result_is_bool() {
             Tag::Is(Lane::Bool)
         } else {

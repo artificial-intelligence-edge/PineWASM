@@ -9441,6 +9441,7 @@ mod chart_relative_requests;
 mod collection_sizes;
 #[path = "tests/day_session_buckets.rs"]
 mod day_session_buckets;
+mod dynamic_requests;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
 #[path = "tests/pivots_runtime.rs"]
@@ -21394,15 +21395,15 @@ fn security_input_selected_symbol_tracks_host_override() {
 #[test]
 fn reassigned_input_selected_symbol_is_not_static_request_symbol() {
     let codes = security_error_codes(
-        "//@version=6\nindicator('S')\nchoice = input.string('AAPL')\nsymbol = choice == 'AAPL' ? 'NASDAQ:AAPL' : 'NASDAQ:MSFT'\nsymbol := 'NASDAQ:GOOG'\nplot(request.security(symbol, timeframe.period, close))\n",
+        "//@version=6\nindicator('S', dynamic_requests=false)\nchoice = input.string('AAPL')\nsymbol = choice == 'AAPL' ? 'NASDAQ:AAPL' : 'NASDAQ:MSFT'\nsymbol := 'NASDAQ:GOOG'\nplot(request.security(symbol, timeframe.period, close))\n",
     );
     assert!(codes.iter().any(|code| code == "E0242"), "got {codes:?}");
     let codes = security_error_codes(
-        "//@version=6\nindicator('S')\nchoice = input.string('AAPL')\nvar symbol = choice == 'AAPL' ? 'NASDAQ:AAPL' : 'NASDAQ:MSFT'\nplot(request.security(symbol, timeframe.period, close))\n",
+        "//@version=6\nindicator('S', dynamic_requests=false)\nchoice = input.string('AAPL')\nvar symbol = choice == 'AAPL' ? 'NASDAQ:AAPL' : 'NASDAQ:MSFT'\nplot(request.security(symbol, timeframe.period, close))\n",
     );
     assert!(codes.iter().any(|code| code == "E0242"), "got {codes:?}");
     let codes = security_error_codes(
-        "//@version=6\nindicator('S')\nsymbol = close > open ? 'NASDAQ:AAPL' : 'NASDAQ:MSFT'\nplot(request.security(symbol, timeframe.period, close))\n",
+        "//@version=6\nindicator('S', dynamic_requests=false)\nsymbol = close > open ? 'NASDAQ:AAPL' : 'NASDAQ:MSFT'\nplot(request.security(symbol, timeframe.period, close))\n",
     );
     assert!(codes.iter().any(|code| code == "E0242"), "got {codes:?}");
 }
@@ -21410,12 +21411,12 @@ fn reassigned_input_selected_symbol_is_not_static_request_symbol() {
 #[test]
 fn reassigned_chart_basecurrency_alias_is_not_static_request_symbol() {
     let codes = security_error_codes(
-        "//@version=6\nindicator('S')\nbase = syminfo.basecurrency\nbase := 'EUR'\nplot(request.security(base + 'USD', timeframe.period, close))\n",
+        "//@version=6\nindicator('S', dynamic_requests=false)\nbase = syminfo.basecurrency\nbase := 'EUR'\nplot(request.security(base + 'USD', timeframe.period, close))\n",
     );
     assert!(codes.iter().any(|code| code == "E0242"), "got {codes:?}");
 
     let codes = security_error_codes(
-        "//@version=6\nindicator('S')\nvar base = syminfo.basecurrency\nplot(request.security(base + 'USD', timeframe.period, close))\nbase := 'EUR'\n",
+        "//@version=6\nindicator('S', dynamic_requests=false)\nvar base = syminfo.basecurrency\nplot(request.security(base + 'USD', timeframe.period, close))\nbase := 'EUR'\n",
     );
     assert!(codes.iter().any(|code| code == "E0242"), "got {codes:?}");
 }
@@ -21732,7 +21733,7 @@ fn security_literal_at_chart_is_not_reinterpreted_as_chart_timeframe() {
 #[test]
 fn security_persistent_reassignable_timeframe_is_not_assumed_to_be_chart_period() {
     let codes = security_error_codes(
-        "//@version=6\nindicator(\"S\")\nvar tf = timeframe.period\nplot(request.security(syminfo.tickerid, tf, close))\ntf := \"1W\"\n",
+        "//@version=6\nindicator(\"S\", dynamic_requests=false)\nvar tf = timeframe.period\nplot(request.security(syminfo.tickerid, tf, close))\ntf := \"1W\"\n",
     );
     assert!(codes.iter().any(|code| code == "E0242"), "got {codes:?}");
 }
@@ -21929,8 +21930,8 @@ fn security_input_timeframe_and_requested_last_bar_compose() {
 #[test]
 fn security_timeframe_stringification_rejects_float_and_series_inputs() {
     for source in [
-        "//@version=6\nindicator(\"S\")\nn = input.float(2.0)\ntf = str.tostring(n) + \"D\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
-        "//@version=6\nindicator(\"S\")\ntf = str.tostring(close) + \"D\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
+        "//@version=6\nindicator(\"S\", dynamic_requests=false)\nn = input.float(2.0)\ntf = str.tostring(n) + \"D\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
+        "//@version=6\nindicator(\"S\", dynamic_requests=false)\ntf = str.tostring(close) + \"D\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
     ] {
         let codes = security_error_codes(source);
         assert!(codes.iter().any(|code| code == "E0242"), "got {codes:?}");
@@ -21983,9 +21984,9 @@ fn security_input_selected_timeframe_tracks_both_choices_and_overrides() {
 #[test]
 fn security_input_selected_timeframe_rejects_reassigned_and_bar_varying_selectors() {
     for source in [
-        "//@version=6\nindicator(\"S\")\nchoice = input.bool(true)\ntf = choice ? \"1W\" : \"1M\"\ntf := \"2W\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
-        "//@version=6\nindicator(\"S\")\nchoice = input.bool(true)\nvar tf = choice ? \"1W\" : \"1M\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
-        "//@version=6\nindicator(\"S\")\ntf = close > open ? \"1W\" : \"1M\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
+        "//@version=6\nindicator(\"S\", dynamic_requests=false)\nchoice = input.bool(true)\ntf = choice ? \"1W\" : \"1M\"\ntf := \"2W\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
+        "//@version=6\nindicator(\"S\", dynamic_requests=false)\nchoice = input.bool(true)\nvar tf = choice ? \"1W\" : \"1M\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
+        "//@version=6\nindicator(\"S\", dynamic_requests=false)\ntf = close > open ? \"1W\" : \"1M\"\nplot(request.security(syminfo.tickerid, tf, close))\n",
     ] {
         let codes = security_error_codes(source);
         assert!(codes.iter().any(|code| code == "E0242"), "got {codes:?}");
@@ -22489,7 +22490,7 @@ fn a_resolved_host_selector_is_charged_to_the_vm_memory_limit_once() {
 #[test]
 fn security_reassignable_input_timeframe_is_not_frozen_through_function() {
     let codes = security_error_codes(
-        "//@version=6\nindicator(\"S\")\nvar tf = input.timeframe(\"1W\")\nfetch(x) => request.security(syminfo.tickerid, x, close)\nplot(fetch(tf))\ntf := \"2W\"\n",
+        "//@version=6\nindicator(\"S\", dynamic_requests=false)\nvar tf = input.timeframe(\"1W\")\nfetch(x) => request.security(syminfo.tickerid, x, close)\nplot(fetch(tf))\ntf := \"2W\"\n",
     );
     assert!(codes.iter().any(|code| code == "E0242"), "got {codes:?}");
 }
@@ -27524,13 +27525,13 @@ fn security_nested_helper_does_not_freeze_persistent_or_chart_reactive_arguments
         ("var tf = \"1W\"", "tf", "E0242"),
         ("tf = close > open ? \"1W\" : \"2W\"", "tf", "E0242"),
     ] {
-        let source = format!("//@version=6\nindicator(\"S\")\n{declaration}\nf(tf, src) => request.security(syminfo.tickerid, tf, src)\ng(tf, src) => f(tf, src)\nplot(g({argument}, close))\n");
+        let source = format!("//@version=6\nindicator(\"S\", dynamic_requests=false)\n{declaration}\nf(tf, src) => request.security(syminfo.tickerid, tf, src)\ng(tf, src) => f(tf, src)\nplot(g({argument}, close))\n");
         let codes = security_error_codes(&source);
         assert!(codes.iter().any(|c| c == code), "{source}: {codes:?}");
     }
     // A persistent source is set up again on the requested bars: it keeps the
     // first weekly close, not the chart's first close.
-    let values = security_expr_plot("//@version=6\nindicator(\"S\")\nvar price = close\nf(src) => request.security(syminfo.tickerid, \"1W\", src)\ng(src) => f(src)\nplot(g(price))\n");
+    let values = security_expr_plot("//@version=6\nindicator(\"S\", dynamic_requests=false)\nvar price = close\nf(src) => request.security(syminfo.tickerid, \"1W\", src)\ng(src) => f(src)\nplot(g(price))\n");
     assert_eq!(values[5], None);
     assert_eq!(values[6..], [Some(106.0); 13]);
 }

@@ -228,6 +228,7 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::FillColor { .. }
         | CsilInstr::RuntimeError
         | CsilInstr::FootprintRowByPrice
+        | CsilInstr::ReadDynamicSecurity { .. }
         | CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::CopyObject { .. }
         | CsilInstr::GetField { .. }
