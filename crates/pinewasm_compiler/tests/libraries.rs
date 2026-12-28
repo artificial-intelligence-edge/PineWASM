@@ -387,6 +387,19 @@ fn library_exports_cannot_depend_on_global_reference_values() {
         "a = array.new<int>()\nn = 0\nif a.size() > 0\n    n := 1\nexport size() => n",
         "a = array.new<int>()\nn = 0\nif true\n    k = a.size()\n    n := k\nexport size() => n",
         "a = array.from(1, 2)\nn = 0\nfor value in a\n    n := 1\nexport size() => n",
+        "a = line.new(0, 1.0, 1, 2.0)\nline.set_y1(a, 5.0)\nexport size() => line.get_y1(a)",
+        // The object only decides whether a scalar is written: through a
+        // `switch` subject and a later arm, an early exit from a loop, a
+        // helper with a condition of its own, a branch that gives a value,
+        // and a variable that gets its value further down.
+        "a = array.new<int>()\nn = 0\nswitch a.size()\n    1 => n := 7\n    => n := 3\nexport size() => n",
+        "a = array.new<int>()\nn = 0\nswitch\n    close < 0 => n := 9\n    a.size() > 0 => n := 1\nexport size() => n",
+        "a = array.new<int>()\nn = 0\nfor i = 1 to 5\n    if a.size() > 0\n        break\n    n := i\nexport size() => n",
+        "a = array.new<int>()\nn = 0\nfor i = 1 to 5\n    if a.size() > 0\n        continue\n    n := i\nexport size() => n",
+        "a = array.new<int>()\nhas() =>\n    r = false\n    if a.size() > 0\n        r := true\n    r\nn = 0\nif has()\n    n := 1\nexport size() => n",
+        "a = array.new<int>()\nhas() =>\n    r = false\n    if a.size() > 0\n        r := true\n    r\nn = 0\nwhile has() and n < 3\n    n += 1\nexport size() => n",
+        "a = array.new<int>()\nn = 0\nx = if a.size() > 0\n    n := 1\n    2\nelse\n    3\nexport size() => n + 0 * x",
+        "a = array.new<int>()\nvar m = 0\nn = 0\nif m > 0\n    n := 1\nm := a.size()\nexport size() => n",
     ] {
         let library = format!("//@version=6\nlibrary(\"L\")\n{body}\n");
         let libraries = [("me/L/1".to_owned(), library.clone())];
@@ -408,7 +421,65 @@ fn library_exports_cannot_depend_on_global_reference_values() {
                 "{body}: {error:?}"
             );
         }
+        let call = main.find("lib.size()").expect("the call") as u32;
+        assert!(
+            error.labels.iter().any(|label| {
+                label.span.source == SourceId(0)
+                    && (label.span.start..label.span.end).contains(&call)
+            }),
+            "{body}: {error:?}"
+        );
     }
+}
+
+/// The library's own code can call such an export. Only a call through an
+/// import reads the object that the importer never fills.
+#[test]
+fn an_export_that_the_script_does_not_call_is_not_checked() {
+    let library = r#"//@version=6
+library("L")
+a = array.new<int>()
+a.push(1)
+export g() => a.size()
+n = g()
+export f() => n
+export other() => 1
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = |call| format!("indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.{call}())\n");
+    assert_eq!(first_plot(&main("other"), &libraries), Value::Float(1.0));
+    for call in ["f", "g"] {
+        let result = compile_with_libraries(&main(call), &libraries, CompileOptions::default());
+        let errors: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("E0243"))
+            .collect();
+        assert_eq!(errors.len(), 1, "{call}: {:?}", result.diagnostics);
+        assert!(errors[0].message.contains(&format!("`{call}`")));
+    }
+}
+
+/// Conditions that do not read an object keep a library's scalars usable.
+#[test]
+fn scalar_library_globals_with_control_flow_stay_accepted() {
+    let library = r#"//@version=6
+library("L")
+threshold = 3
+n = 0
+switch threshold
+    3 => n := 7
+    => n := 1
+m = 0
+for i = 1 to 5
+    if i > threshold
+        break
+    m := i
+export both() => n * 10 + m
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.both())\n";
+    assert_eq!(first_plot(main, &libraries), Value::Float(73.0));
 }
 
 #[test]

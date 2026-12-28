@@ -1580,7 +1580,6 @@ impl<'r> Analyzer<'r> {
         // Record origins before any later statement can flatten them.
         self.observe_temporal_pending(&self.pending_stmts);
         if let Some(statement) = &produced {
-            self.note_library_control(statement);
             self.observe_temporal_pending(std::slice::from_ref(statement));
         }
         // Drain the desugared control flow first, then the statement itself.

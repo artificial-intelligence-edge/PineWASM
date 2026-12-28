@@ -890,6 +890,7 @@ impl<'r> Analyzer<'r> {
         for stmt in &globals {
             self.analyze_stmt_into(stmt, &mut stmts);
         }
+        self.note_library_flow(&stmts);
         self.lib_ctx.pop();
         let scope = std::mem::replace(&mut self.scopes, saved_scopes)
             .pop()
@@ -1856,6 +1857,7 @@ impl<'r> Analyzer<'r> {
         // Count the resolved call before inlining can turn its result into
         // a literal. Local functions, imports and methods share this path.
         self.user_function_values += 1;
+        let imported = lib.is_some();
         let discard_result = self.discarded_call == Some(span);
         if discard_result {
             // Consume only this call's marker; argument calls still need values.
@@ -1977,7 +1979,9 @@ impl<'r> Analyzer<'r> {
                 None
             };
             if let Some(caller_scopes) = caller_scopes {
-                self.check_exported_globals(def, names);
+                if imported {
+                    self.check_exported_globals(def, names, span);
+                }
                 self.leave_definition_scope(caller_scopes);
             }
             let rendering_value = self.rendering_inline.last(&value);
@@ -2275,7 +2279,9 @@ impl<'r> Analyzer<'r> {
             self.allow_tuple_expr = true;
             self.analyze_value_block(&def.body, def.span, None)
         };
-        self.check_exported_globals(def, body_names);
+        if imported {
+            self.check_exported_globals(def, body_names, span);
+        }
         self.call_stack.pop();
         self.leave_definition_scope(caller_scopes);
         for (_, id) in &bindings {
@@ -2294,11 +2300,13 @@ impl<'r> Analyzer<'r> {
         value
     }
 
-    /// Check in the library's global scope, before restoring the caller.
-    /// A bare mutation in the library's demonstration code does not run
-    /// when the library is imported.
-    fn check_exported_globals(&mut self, def: &ast::FuncDef, since: usize) {
-        if !def.exported || self.lib_ctx.is_empty() {
+    /// Check an export at a `call` through an import. The library can still
+    /// call the same function itself, for example in code that only its own
+    /// chart runs. Run this in the library's global scope, before restoring
+    /// the caller. A bare mutation in the library's demonstration code does
+    /// not run when the library is imported.
+    fn check_exported_globals(&mut self, def: &ast::FuncDef, since: usize, call: Span) {
+        if !def.exported {
             return;
         }
         if let Some(id) = self.export_global_object_since(since) {
@@ -2311,6 +2319,7 @@ impl<'r> Analyzer<'r> {
                         def.name.name, object.name
                     ),
                 )
+                .with_label(call, "called here")
                 .with_label(def.name.span, "exported here")
                 .with_label(object.decl_span, "global object declared here")
                 .with_note("pass the object as a parameter or create it inside the function"),

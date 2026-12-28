@@ -62,9 +62,11 @@ helpers. It drops unrelated globals and bare top-level expressions such
 as plot calls.
 
 When PineWASM expands an imported function or method, it reports `E0243`
-if the export depends on a library-global array, map, matrix, or object.
-This check includes private helper calls, omitted parameter defaults, and
-scalars whose values depend on the object. For example, a top-level
+if the export depends on a library-global array, map, matrix, drawing or
+object. This check includes private helper calls, omitted parameter
+defaults, and scalars whose values depend on the object, also when the
+object only decides whether a scalar is assigned. Exports that the importer
+does not call are not checked. For example, a top-level
 `a.push(1)` in a library does not run in the importer. An export that
 returns `a.size()` would therefore see the wrong size. Pass the array as
 a parameter or create it inside the function.

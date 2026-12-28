@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use pinewasm_hir::{HirExprKind, HirStmt, SymbolId, Type};
+use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, SymbolId, Type};
 use pinewasm_span::Span;
 use pinewasm_syntax as ast;
 
@@ -45,6 +45,9 @@ pub(crate) struct NamesFound {
     found: RefCell<Vec<SymbolId>>,
     /// For each variable that has a name, those that were looked up for its value.
     sources: HashMap<SymbolId, Vec<SymbolId>>,
+    /// For each variable that a library's own code writes, what the lowered value
+    /// and the conditions around the write read.
+    library_flow: HashMap<SymbolId, Vec<SymbolId>>,
     /// The names of the parameters, whose variables are hidden.
     parameters: HashMap<SymbolId, String>,
 }
@@ -149,7 +152,15 @@ impl Analyzer<'_> {
             {
                 return Some(id);
             }
-            for &source in self.names.sources.get(&id).into_iter().flatten() {
+            let flow = self.names.library_flow.get(&id).into_iter().flatten();
+            for &source in self
+                .names
+                .sources
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .chain(flow)
+            {
                 if seen.insert(source) {
                     pending.push_back(source);
                 }
@@ -158,37 +169,19 @@ impl Analyzer<'_> {
         None
     }
 
-    /// A global scalar assigned a literal under a guard such as
-    /// `if a.size() > 0` still depends on the object in the guard.
-    pub(crate) fn note_library_control(&mut self, statement: &HirStmt) {
-        if self.lib_ctx.is_empty() || !self.function_scope_bases.is_empty() {
-            return;
-        }
-        let mut reads = Vec::new();
-        let mut read = |expr| {
-            visit_expr(expr, &mut |child| {
-                if let HirExprKind::ReadVar { symbol, .. }
-                | HirExprKind::ReadVarDynamic { symbol, .. } = child.kind
-                {
-                    reads.push(symbol);
-                }
-            });
-        };
-        match statement {
-            HirStmt::If { cond, .. } | HirStmt::While { cond, .. } => read(cond),
-            HirStmt::For {
-                start, end, step, ..
-            } => {
-                for value in [start, end, step] {
-                    read(value);
-                }
-            }
-            _ => return,
-        }
-        if let Some(object) = self.global_object_in(reads.into_iter()) {
-            for variable in loop_written_symbols(std::slice::from_ref(statement)) {
-                self.names.sources.entry(variable).or_default().push(object);
-            }
+    /// Add what the lowered code of a library's own variables says about where
+    /// their values come from. A value can depend on the condition that its
+    /// assignment runs under, or on what decides how often a loop runs, and
+    /// lowering can hold such a condition in a hidden variable.
+    pub(crate) fn note_library_flow(&mut self, statements: &[HirStmt]) {
+        let mut flow = Vec::new();
+        library_flow(statements, &mut Vec::new(), &mut flow);
+        for (variable, sources) in flow {
+            self.names
+                .library_flow
+                .entry(variable)
+                .or_default()
+                .extend(sources);
         }
     }
 
@@ -412,5 +405,86 @@ fn assignments_in(expression: &ast::Expr, visit: &mut dyn FnMut(&ast::Ident)) {
                 assignments_in(element, visit);
             }
         }
+    }
+}
+
+fn note_reads(expr: &HirExpr, reads: &mut Vec<SymbolId>) {
+    visit_expr(expr, &mut |child| {
+        if let HirExprKind::ReadVar { symbol, .. } | HirExprKind::ReadVarDynamic { symbol, .. } =
+            child.kind
+        {
+            reads.push(symbol);
+        }
+    });
+}
+
+/// For each variable that `statements` write, what the value and `guards`, the
+/// conditions around it, read. Returns what decides whether they leave the loop
+/// that they are in.
+fn library_flow(
+    statements: &[HirStmt],
+    guards: &mut Vec<SymbolId>,
+    flow: &mut Vec<(SymbolId, Vec<SymbolId>)>,
+) -> Vec<SymbolId> {
+    let outside = guards.len();
+    let mut exits = Vec::new();
+    for statement in statements {
+        match statement {
+            HirStmt::Assign { symbol, value, .. } => {
+                let mut sources = guards.clone();
+                note_reads(value, &mut sources);
+                flow.push((*symbol, sources));
+            }
+            HirStmt::Destructure { targets, value, .. } => {
+                let mut sources = guards.clone();
+                note_reads(value, &mut sources);
+                flow.extend(targets.iter().map(|target| (*target, sources.clone())));
+            }
+            HirStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                note_reads(cond, guards);
+                exits.extend(library_flow(then_branch, guards, flow));
+                exits.extend(library_flow(else_branch, guards, flow));
+                guards.truncate(outside);
+            }
+            HirStmt::While { cond, body, .. } => {
+                note_reads(cond, guards);
+                loop_flow(body, guards, flow);
+                guards.truncate(outside);
+            }
+            HirStmt::For {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                for bound in [start, end, step] {
+                    note_reads(bound, guards);
+                }
+                loop_flow(body, guards, flow);
+                guards.truncate(outside);
+            }
+            HirStmt::Break { .. } | HirStmt::Continue { .. } => exits.extend_from_slice(guards),
+            _ => {}
+        }
+    }
+    exits
+}
+
+/// A `break` or a `continue` decides about every write of its loop.
+fn loop_flow(
+    body: &[HirStmt],
+    guards: &mut Vec<SymbolId>,
+    flow: &mut Vec<(SymbolId, Vec<SymbolId>)>,
+) {
+    let exits = library_flow(body, guards, flow);
+    if !exits.is_empty() {
+        let written = loop_written_symbols(body).into_iter();
+        flow.extend(written.map(|variable| (variable, exits.clone())));
     }
 }
