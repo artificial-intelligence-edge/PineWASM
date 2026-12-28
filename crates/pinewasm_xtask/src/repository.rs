@@ -1,7 +1,7 @@
 use crate::command::{
     output, output_allow_failure, pinned_cargo, pinned_toolchain, reject_untrusted_cargo_sources,
-    reject_untrusted_cargo_sources_at, remove_cargo_build_overrides, repo_root, run, temp_dir,
-    TempDir,
+    reject_untrusted_cargo_sources_at, remove_cargo_build_overrides, repo_root, run,
+    set_test_target, temp_dir, TempDir,
 };
 use crate::{
     aot, artifact_notice, boundary, coverage, installers, licenses, package, policy,
@@ -350,18 +350,33 @@ fn configure_adversarial_command(command: &mut Command) {
     command.env("PINEWASM_ADVERSARIAL_CASES", ADVERSARIAL_SMOKE_CASES);
 }
 
+/// Cargo for the test suites. The workspace's tests build xtask again, so on
+/// Windows they get a directory of their own, which stays between runs.
+fn workspace_test_cargo(root: &Path) -> TaskResult<Command> {
+    let mut command = pinned_cargo(root)?;
+    set_test_target(
+        &mut command,
+        workspace_test_target(cfg!(windows), root).as_deref(),
+    );
+    Ok(command)
+}
+
+fn workspace_test_target(windows: bool, root: &Path) -> Option<PathBuf> {
+    windows.then(|| root.join("target").join("xtask-tests"))
+}
+
 pub(crate) fn test(args: &[String]) -> TaskResult {
     no_args("test", args)?;
     let root = repo_root()?;
     // Like CI's default test stage, run the default-feature suite and the
     // embedding example with per-pass translation validation on, so a pass
     // the validator rejects fails here rather than first on CI.
-    let mut tests = pinned_cargo(&root)?;
+    let mut tests = workspace_test_cargo(&root)?;
     run(tests
         .env("PINEWASM_VALIDATE_PASSES", "1")
         .args(["test", "--workspace", "--locked"]))?;
 
-    let mut embedding = pinned_cargo(&root)?;
+    let mut embedding = workspace_test_cargo(&root)?;
     run(embedding.env("PINEWASM_VALIDATE_PASSES", "1").args([
         "run",
         "--locked",
@@ -379,10 +394,10 @@ pub(crate) fn feature_test(args: &[String]) -> TaskResult {
     no_args("feature-test", args)?;
     let root = repo_root()?;
     require_minimal_feature_inventory(&root)?;
-    let mut command = pinned_cargo(&root)?;
+    let mut command = workspace_test_cargo(&root)?;
     run(command.args(["test", "--workspace", "--all-features", "--locked"]))?;
     for (package, target_args) in MINIMAL_FEATURE_TESTS {
-        let mut command = pinned_cargo(&root)?;
+        let mut command = workspace_test_cargo(&root)?;
         command.args(["test", "--package", package]);
         command.args(target_args);
         run(command.args(["--no-default-features", "--locked"]))?;
@@ -4348,9 +4363,9 @@ mod tests {
         require_unique_adversarial_tests, supported_facade_root_items_from_source,
         supported_reexports_from_source, trusted_macro_providers_from_metadata,
         validate_minimal_feature_inventory, workspace_libraries_from_metadata,
-        workspace_package_names_from_metadata, IsolatedCargo, MemberDocDebt, SourceMemberInventory,
-        ADVERSARIAL_SMOKE_CASES, ADVERSARIAL_TESTS, CRATES_IO_REGISTRY_SOURCE,
-        MINIMAL_FEATURE_PACKAGES, PROPTEST_ENVIRONMENT,
+        workspace_package_names_from_metadata, workspace_test_target, IsolatedCargo, MemberDocDebt,
+        SourceMemberInventory, ADVERSARIAL_SMOKE_CASES, ADVERSARIAL_TESTS,
+        CRATES_IO_REGISTRY_SOURCE, MINIMAL_FEATURE_PACKAGES, PROPTEST_ENVIRONMENT,
     };
     use crate::command::{
         pinned_fixture_cargo, pinned_toolchain, reject_untrusted_cargo_sources,
@@ -5618,6 +5633,15 @@ pub use pinewasm_vm::MarketData;
             .expect("test-only source");
         crate_inherent_member_inventories(&library, &library)
             .expect("test-only modules remain skipped");
+    }
+
+    #[test]
+    fn only_windows_test_suites_build_outside_the_directory_of_the_running_xtask() {
+        let root = std::path::Path::new("checkout");
+        assert_eq!(workspace_test_target(false, root), None);
+        let target = workspace_test_target(true, root).expect("a directory of their own");
+        assert!(target.starts_with(root.join("target")));
+        assert!(!target.starts_with(root.join("target/debug")));
     }
 
     #[test]

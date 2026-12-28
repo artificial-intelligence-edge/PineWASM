@@ -54,7 +54,9 @@ To test locally on Windows, use a clean checkout and the pinned Rust toolchain.
 Make sure `node` is on `PATH`. The default suite runs an
 [AOT comparison test](../crates/pinewasm_aot/tests/cross_comparison_policy.rs)
 that starts Node.js. From the repository root, run
-`cargo test --workspace --locked`.
+`cargo test --workspace --locked` or `cargo xtask test`. Windows cannot replace a
+running program, so `cargo xtask test` and `cargo xtask feature-test` build in
+`target/xtask-tests` there.
 
 Artifact builds must also satisfy the stable-filesystem prerequisites in the
 [release guide](releasing.md#2-run-the-complete-release-gate). When a personal

@@ -798,6 +798,20 @@ pub(crate) fn pinned_cargo(root: &Path) -> TaskResult<Command> {
     Ok(pinned_cargo_command(root, &toolchain))
 }
 
+/// Build in `target` instead of the directory that holds this program.
+///
+/// Cargo builds a normal binary for integration tests, even for `--list`, and
+/// on Windows it cannot replace the running xtask.
+pub(crate) fn set_test_target(command: &mut Command, target: Option<&Path>) {
+    if let Some(directory) = target {
+        // Keep intermediate binaries separate even when Cargo has a
+        // build directory configured independently of its target directory.
+        command
+            .env("CARGO_TARGET_DIR", directory)
+            .env("CARGO_BUILD_BUILD_DIR", directory);
+    }
+}
+
 /// Reject Cargo inputs that can preserve a crates.io package identity while
 /// substituting different source bytes.
 ///
