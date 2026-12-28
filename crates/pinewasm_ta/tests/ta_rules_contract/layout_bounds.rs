@@ -107,10 +107,14 @@ fn nonpositive_lengths_behave_as_length_one() {
     assert!(run(decl(TaFunc::Sma, i64::MIN), 3)
         .iter()
         .all(Option::is_none));
-    // The length-1 highest is the current value itself, na included.
+    // The length-1 highest is the most recent present value.
     let highest = run(decl(TaFunc::Highest, -1), 20);
     for (bar, out) in highest.iter().enumerate() {
-        let want = source(bar as u32);
+        let want = (0..=bar as u32)
+            .rev()
+            .map(source)
+            .find(|x| !x.is_nan())
+            .unwrap_or(f64::NAN);
         let got = f64::from_bits(out.expect("advanceable")[0]);
         assert!(
             got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),

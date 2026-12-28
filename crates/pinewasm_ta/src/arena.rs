@@ -141,6 +141,15 @@ impl Ring {
         }
     }
 
+    /// Parallel storage for an indexed window. Only the value ring advances
+    /// its cursor. Its copy addresses the same slot in the following lane.
+    pub(crate) fn bar_indices(self) -> Self {
+        Self {
+            base: self.base.saturating_add(self.cap),
+            ..self
+        }
+    }
+
     pub(crate) fn cap(self) -> u32 {
         self.cap
     }
@@ -151,6 +160,27 @@ impl Ring {
 
     pub(crate) fn full(self) -> bool {
         self.len == self.cap
+    }
+
+    /// The previous values of a full ring in chronological order,
+    /// excluding its newest cell. The second slice is empty when all
+    /// history precedes the newest value in physical storage.
+    pub(crate) fn history_slices<T>(self, cells: &[T]) -> Option<(&[T], &[T])> {
+        if !self.full() || self.cap == 0 {
+            return None;
+        }
+        let base = self.base as usize;
+        let oldest = base + self.head as usize;
+        let end = base + self.cap as usize;
+        let (first_end, second_end) = if self.head == 0 {
+            (end - 1, base)
+        } else {
+            (end, oldest - 1)
+        };
+        match (cells.get(oldest..first_end), cells.get(base..second_end)) {
+            (Some(first), Some(second)) => Some((first, second)),
+            _ => None,
+        }
     }
 
     /// Wrap `head + i` into the ring without a division.
@@ -228,6 +258,7 @@ impl Ring {
 #[cfg(any(test, feature = "aeneas"))]
 impl Ring {
     ring_push_fn!(generic_op, push_generic, F: FloatOps; F);
+    #[cfg(feature = "aeneas")]
     ring_window_ready_fn!(window_ready_generic, F; F);
 }
 
@@ -364,79 +395,6 @@ macro_rules! extremum_push_fn {
     };
 }
 
-/// `ExtremumWindow::best`'s body over an operation dictionary.
-macro_rules! extremum_best_fn {
-    ($op:ident, $name:ident, $window_ready:ident, $value:ident $(, $g:ident: $bound:path)?; $f:ty) => {
-        pub(crate) fn $name $(<$g: $bound>)? (&self, cells: &[$f]) -> $f {
-            if self.len == 0 || !self.ring.$window_ready(cells) {
-                return $op!(nan);
-            }
-            self.$value(cells, self.candidate(0))
-        }
-    };
-}
-
-/// Scalar extrema require a full bar window and a present current source,
-/// but skip earlier missing cells. Offset extrema retain the strict window.
-macro_rules! extremum_best_present_fn {
-    ($op:ident, $name:ident, $value:ident $(, $g:ident: $bound:path)?; $f:ty) => {
-        pub(crate) fn $name $(<$g: $bound>)? (&self, cells: &[$f]) -> $f {
-            let end = self.ring.base.saturating_add(self.ring.cap);
-            if self.len == 0
-                || !self.ring.full()
-                || cells.get(self.ring.base as usize..end as usize).is_none()
-            {
-                return $op!(nan);
-            }
-            let newest = self.ring.base + self.ring.wrap(self.ring.len - 1);
-            match cells.get(newest as usize) {
-                Some(value) if !$op!(is_nan *value) => self.$value(cells, self.candidate(0)),
-                _ => $op!(nan),
-            }
-        }
-    };
-}
-
-/// `ExtremumWindow::offset`'s body over an operation dictionary.
-macro_rules! extremum_offset_fn {
-    ($op:ident, $name:ident $(, $g:ident: $bound:path)?; $f:ty) => {
-        pub(crate) fn $name $(<$g: $bound>)? (&self) -> $f {
-            $op!(neg $op!(from_u32 self.offset_distance()))
-        }
-    };
-}
-
-/// The engine's `State::WindowExtremum` arm (`ta.highest`, `ta.lowest`,
-/// `ta.highestbars`, `ta.lowestbars`) over an operation dictionary. `$bars`
-/// selects the offset output; `$fallback` is what the arm returns on a
-/// zero extremum (the engine passes `+0.0`; evaluated only in that branch). `$best` checks offsets' strict window, while
-/// `$best_present` implements scalar extrema's missing-value rule.
-macro_rules! window_extremum_arm {
-    ($op:ident, $window:expr, $cells:expr, $x:expr, $highest:expr, $bars:expr, $fallback:expr,
-        $push:ident, $best:ident, $best_present:ident, $offset:ident) => {{
-        let highest = $highest;
-        $window.$push($cells, $x, highest);
-        let best = if $bars {
-            $window.$best($cells)
-        } else {
-            $window.$best_present($cells)
-        };
-        if $op!(is_nan best) {
-            $op!(nan)
-        } else if $bars {
-            $window.$offset()
-        } else if $op!(eq_zero best) {
-            // The cache holds one candidate per value, so the sign of its
-            // zero is an accident of the window's order. The caller supplies
-            // the zero extremum (the engine: always `+0.0`).
-            $fallback
-        } else {
-            $op!(norm best)
-        }
-    }};
-}
-pub(crate) use window_extremum_arm;
-
 /// A window plus a bounded monotonic cache of candidate cell indices. The
 /// cache fits inside the existing reserved state stride; the window still
 /// needs exactly `cap` cells. If there are more candidates than fit, retain
@@ -539,12 +497,15 @@ impl ExtremumWindow {
     extremum_value_fn!(f64_op, value; f64);
     extremum_append_fn!(f64_op, append, value; f64);
     extremum_push_fn!(f64_op, push, push, append, value; f64);
-    extremum_best_fn!(f64_op, best, window_ready, value; f64);
-    extremum_best_present_fn!(f64_op, best_present, value; f64);
-    extremum_offset_fn!(f64_op, offset; f64);
 
-    /// Bars from the front candidate to the newest cell, walking forward
-    /// around the ring: the integer half of [`ExtremumWindow::offset`].
+    /// Position of the most recent extreme, counting from the oldest
+    /// retained observation, also when the queue is still filling.
+    pub(crate) fn best_index(&self) -> Option<u32> {
+        (self.len != 0).then(|| self.ring.len - 1 - self.offset_distance())
+    }
+
+    /// Observations from the front candidate to the newest cell, walking forward
+    /// around the ring.
     /// Requires `ring.len > 0` and `len > 0`.
     #[inline]
     fn offset_distance(&self) -> u32 {
@@ -558,44 +519,14 @@ impl ExtremumWindow {
     }
 }
 
-/// The extracted generic twins of the `f64` methods of [`ExtremumWindow`]
-/// and of the engine's `State::WindowExtremum` arm.
+/// The extracted generic twins of the `f64` methods of [`ExtremumWindow`].
+/// The engine's `State::WindowExtremum` arm has its twin in `engine.rs`.
 #[cfg(any(test, feature = "aeneas"))]
 impl ExtremumWindow {
     extremum_value_fn!(generic_op, value_generic, F: FloatOps; F);
     extremum_append_fn!(generic_op, append_generic, value_generic, F: FloatOps; F);
     extremum_push_fn!(generic_op, push_generic, push_generic, append_generic, value_generic,
         F: FloatOps; F);
-    extremum_best_fn!(generic_op, best_generic, window_ready_generic, value_generic,
-        F: FloatOps; F);
-    extremum_best_present_fn!(generic_op, best_present_generic, value_generic,
-        F: FloatOps; F);
-    extremum_offset_fn!(generic_op, offset_generic, F: FloatOps; F);
-
-    /// `window_extremum_arm!` over `generic_op`: the engine arm with the
-    /// zero-extremum fold passed in as `zero_fold`.
-    pub(crate) fn advance_generic<F: FloatOps>(
-        &mut self,
-        cells: &mut [F],
-        x: F,
-        highest: bool,
-        bars: bool,
-        zero_fold: F,
-    ) -> F {
-        window_extremum_arm!(
-            generic_op,
-            self,
-            cells,
-            x,
-            highest,
-            bars,
-            zero_fold,
-            push_generic,
-            best_generic,
-            best_present_generic,
-            offset_generic
-        )
-    }
 }
 
 /// A ring of `(a, b)` pairs — `ta.vwma`, `ta.correlation`, `ta.stoch` and
@@ -1054,18 +985,9 @@ mod tests {
     extern crate std;
 
     use super::{ExtremumWindow, PairRing, Ring};
-    use crate::state::f64_op;
     use std::{format, vec, vec::Vec};
 
     /// The engine's `norm` (non-finite becomes na), for the arm expansion.
-    fn norm(v: f64) -> f64 {
-        if v.is_finite() {
-            v
-        } else {
-            f64::NAN
-        }
-    }
-
     fn inputs() -> [f64; 512] {
         let mut values = [0.0; 512];
         for (i, value) in values.iter_mut().enumerate() {
@@ -1617,61 +1539,6 @@ mod tests {
                 append(w, cells, slot, v, highest);
             }
         }
-
-        pub(super) fn best(w: &ExtremumWindow, cells: &[f64]) -> f64 {
-            if w.len == 0 || !w.ring.window_ready(cells) {
-                return f64::NAN;
-            }
-            value(w, cells, candidate(w, 0))
-        }
-
-        pub(super) fn best_present(w: &ExtremumWindow, cells: &[f64]) -> f64 {
-            let end = w.ring.base.saturating_add(w.ring.cap);
-            if w.len == 0
-                || !w.ring.full()
-                || cells.get(w.ring.base as usize..end as usize).is_none()
-                || w.ring.last(cells).is_nan()
-            {
-                return f64::NAN;
-            }
-            value(w, cells, candidate(w, 0))
-        }
-
-        /// The scalar missing-value rule plus the original offset and signed
-        /// zero behavior, with `window_value` given as `fold`.
-        pub(super) fn arm(
-            w: &ExtremumWindow,
-            cells: &[f64],
-            _highest: bool,
-            bars: bool,
-            fold: f64,
-        ) -> f64 {
-            let best = if bars {
-                best(w, cells)
-            } else {
-                best_present(w, cells)
-            };
-            if best.is_nan() {
-                f64::NAN
-            } else if bars {
-                offset(w)
-            } else if best == 0.0 {
-                fold
-            } else {
-                super::norm(best)
-            }
-        }
-
-        pub(super) fn offset(w: &ExtremumWindow) -> f64 {
-            let newest = w.ring.wrap(w.ring.len - 1);
-            let best = candidate(w, 0);
-            let distance = if newest >= best {
-                newest - best
-            } else {
-                newest + w.ring.cap - best
-            };
-            -f64::from(distance)
-        }
     }
 
     /// A plain version of `PairRing::push` and `PairRing::get`, kept in tests.
@@ -1747,11 +1614,9 @@ mod tests {
                         for mode in 0..4u64 {
                             let mut new_w = ExtremumWindow::new(base, cap);
                             let mut old_w = new_w;
-                            let mut arm_w = new_w;
                             let mut gen_w = new_w;
                             let mut new_cells = vec![3.25; storage];
                             let mut old_cells = new_cells.clone();
-                            let mut arm_cells = new_cells.clone();
                             let mut gen_cells = new_cells.clone();
                             let mut trend = 0.0f64;
                             for step in 0..400 {
@@ -1802,53 +1667,9 @@ mod tests {
                                 );
                                 assert_eq!(new_w, old_w, "{ctx}");
                                 assert_eq!(bits(&new_cells), bits(&old_cells), "{ctx}");
-                                let best = new_w.best(&new_cells);
-                                assert_eq!(
-                                    best.to_bits(),
-                                    reference_extremum::best(&old_w, &old_cells).to_bits(),
-                                    "{ctx}"
-                                );
-                                if !best.is_nan() {
-                                    assert_eq!(
-                                        new_w.offset().to_bits(),
-                                        reference_extremum::offset(&old_w).to_bits(),
-                                        "{ctx}"
-                                    );
-                                }
-                                // The engine arm: the plain arm on the plain
-                                // window, the shipped `f64_op` expansion, and the generic
-                                // twin at `f64` agree bit for bit.
-                                let bars = r % 2 == 0;
-                                let fold = 12_345.5;
-                                let want = reference_extremum::arm(
-                                    &old_w, &old_cells, highest, bars, fold,
-                                );
-                                let shipped = window_extremum_arm!(
-                                    f64_op,
-                                    arm_w,
-                                    &mut arm_cells,
-                                    value,
-                                    highest,
-                                    bars,
-                                    fold,
-                                    push,
-                                    best,
-                                    best_present,
-                                    offset
-                                );
-                                let generic = gen_w.advance_generic(
-                                    &mut gen_cells,
-                                    value,
-                                    highest,
-                                    bars,
-                                    fold,
-                                );
-                                assert_eq!(arm_w, old_w, "{ctx}");
+                                gen_w.push_generic(&mut gen_cells, value, highest);
                                 assert_eq!(gen_w, old_w, "{ctx}");
-                                assert_eq!(bits(&arm_cells), bits(&old_cells), "{ctx}");
                                 assert_eq!(bits(&gen_cells), bits(&old_cells), "{ctx}");
-                                assert_eq!(shipped.to_bits(), want.to_bits(), "{ctx}");
-                                assert_eq!(generic.to_bits(), want.to_bits(), "{ctx}");
                             }
                         }
                     }

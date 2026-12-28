@@ -93,10 +93,10 @@ The reviewed runtime checksums for this source revision are:
 
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
-| `pinewasm_aot_runtime.wasm` | `d044afc79acd193fbe71d0fc177bfea52c0a1ab72c7f4968b475e6431fba2249` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `a056e691460759096c85f5d44a2fe63000f8de5064de169247747aaedb77914b` |
-| `pinewasm_aot_runtime_broker.wasm` | `d0904c4e72f69ee4d0aca0f49c78e95e66a4f68ba8cfccb903b9192edc5d1758` |
-| `pinewasm_aot_runtime_ta.wasm` | `2dfd7955bb25c5589e5e01a9f1961120912a018cb09d5dca7a15a8ff7174d210` |
+| `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `e1baadf7f56cd8768b1ba099cfe19ee8c0cf1c539e10c275919db1d42d8ccf8f` |
+| `pinewasm_aot_runtime_broker.wasm` | `221b398c8771e69fc1d430d6fbe30ff2ad39df1dafb2b827c4a37e5accfcb432` |
+| `pinewasm_aot_runtime_ta.wasm` | `5abdd21dcc6951ff7e1660c3ff43d28db269588d7de7ad3ae1c6e0c52c7971ee` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
 dedicated hosted-CI reproducibility job then reject any byte difference from
@@ -598,9 +598,9 @@ layout choice: the header's `ring_mask` still publishes the deepest ring, and
 the standalone WebAssembly exports, JSON protocol, parameter bounds, and
 256 MiB memory maximum are unchanged.
 
-A `ta.sma`, `ta.vwma` or `ta.wma` whose length is read on each bar keeps a
-separate observation window (two for `ta.vwma`). The slot itself needs
-only its current value. Each window normally reserves 131,072 cells, or
+A `ta.sma`, `ta.vwma`, `ta.wma`, `ta.highest` or `ta.lowest` whose length is
+read on each bar keeps a separate observation window (two for `ta.vwma`). The
+slot itself needs only its current value. Each window normally reserves 131,072 cells, or
 1 MiB, to cover the maximum length of 100,000.
 
 At 250 full-sized windows the six builtin lanes and the windows alone would
