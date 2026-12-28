@@ -21,13 +21,14 @@ impl<'r> Analyzer<'r> {
         expr: &ast::Expr,
         expected: Option<&Type>,
     ) -> HirExpr {
+        self.analyzed_expressions += 1;
         self.rendering_inline.begin();
         let pending_start = self.pending_stmts.len();
         let order = self.arg_order_enter(expr);
         let value = self.analyze_expr_expecting_inner(expr, expected);
         // An argument followed by one that hoists statements is captured
         // here, before the rendering metadata frame closes over it.
-        let value = self.arg_order_leave(expr.span(), order, value);
+        let value = self.arg_order_leave(expr, order, value);
         if matches!(
             expr,
             ast::Expr::Call { .. } | ast::Expr::MethodCall { .. } | ast::Expr::Ternary { .. }

@@ -1618,7 +1618,14 @@ impl<'r> Analyzer<'r> {
         evaluator: Evaluator,
         older: bool,
     ) -> Option<RequestedExpression> {
+        let in_a_loop = !self.inside_request && !self.loops_around.is_empty();
+        if in_a_loop && self.refused_expressions > MAX_REFUSED_EXPRESSIONS {
+            self.refuse_request_unseen(expression_arg.span());
+            return None;
+        }
         let before = self.request_checkpoint();
+        let analyzed = self.analyzed_expressions;
+        let refused = self.refused_expressions;
         let (names, variables) = (self.names_found(), self.symbols.len());
         let stateful = self.stateful_constructs;
         // A request inside another one is refused whatever it holds, so one
@@ -1647,6 +1654,9 @@ impl<'r> Analyzer<'r> {
             requested
         } else {
             self.rewind_request(&before);
+            // A library that is first used here has its requests analyzed again, and the
+            // errors of those that a loop refused are gone.
+            self.refused_expressions = refused;
             self.program_sites.insert(site);
             self.analyze_requested_program(expression_arg, span, shape)
         };
@@ -1666,6 +1676,7 @@ impl<'r> Analyzer<'r> {
             let mut errors = self.diagnostics.kept_since_mut(before.diagnostics).to_vec();
             errors.retain(|error| error.is_error() && !changed.contains(&error.code.as_deref()));
             self.rewind_request(&before);
+            self.refused_expressions += self.analyzed_expressions - analyzed;
             self.diagnostics.extend(errors);
             let after_steps = self.request_expansion.script_is_spent();
             self.refuse_request_program(expression_arg.span(), refusal, after_steps);
@@ -1680,6 +1691,18 @@ impl<'r> Analyzer<'r> {
         }
         requested.changed = changed;
         Some(requested)
+    }
+
+    /// Refuse a request in a loop over [`MAX_REFUSED_EXPRESSIONS`].
+    fn refuse_request_unseen(&mut self, expression: Span) {
+        self.diagnostics.push(
+            Diagnostic::error(
+                codes::E0244,
+                "`request.security` was not checked: requests before it depend on what the loops around them change, and it took too much work to find that out",
+            )
+            .with_label(expression, "the requested expression")
+            .with_note("correct the requests that the errors before this one name, then compile again"),
+        );
     }
 
     fn request_checkpoint(&self) -> RequestCheckpoint {
@@ -3827,5 +3850,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The errors of a script that analyzed `refused` expressions for requests that a
+    /// loop refused already, and how many it analyzed itself.
+    fn after_refusals(refused: usize, body: &str) -> (Vec<String>, usize) {
+        let source = format!("//@version=6\nindicator(\"t\")\n{body}\n");
+        let parsed = pinewasm_parse::parse(&source);
+        let mut analyzer = Analyzer::new(
+            BuiltinRegistry::standard_ref(),
+            ImportedLibraries::default(),
+        );
+        analyzer.refused_expressions = refused;
+        analyzer.analyze_program(&parsed.program);
+        let found = analyzer.diagnostics.finish().into_iter();
+        let errors = found.filter(Diagnostic::is_error);
+        let errors = errors.map(|diagnostic| diagnostic.message).collect();
+        (errors, analyzer.analyzed_expressions)
+    }
+
+    /// A refused request gives back what it used of the limit for inlined functions, so
+    /// many of them could each use all of it.
+    #[test]
+    fn requests_that_a_loop_refuses_have_a_limit_of_work() {
+        let sum = |term: &str, terms: usize| vec![term; terms].join(" + ");
+        let functions = format!(
+            "p(x) => x\nq(x) => {}\nu(x) => {}\nv(x) => {}\n",
+            sum("p(x)", 30),
+            sum("q(x)", 30),
+            sum("u(x)", 10)
+        );
+        let request = "    request.security(\"\", \"D\", v(i))\n";
+        let body = format!(
+            "{functions}for i = 0 to 1\n{}plot(close)",
+            request.repeat(30)
+        );
+        let (errors, analyzed) = after_refusals(0, &body);
+        assert_eq!(errors.len(), 30);
+        assert!(errors[0].contains("it uses `i`, which changes in the loop"));
+        assert!(errors[29].contains("was not checked"), "{}", errors[29]);
+        // Without the limit it is 1.7 million.
+        assert!(analyzed < 2 * MAX_REFUSED_EXPRESSIONS, "{analyzed}");
+    }
+
+    #[test]
+    fn only_requests_in_a_loop_count_toward_the_limit_of_refused_ones() {
+        let after = |body: &str| after_refusals(MAX_REFUSED_EXPRESSIONS + 1, body).0;
+        assert_eq!(
+            after("f(x) => x + 1\nplot(request.security(\"\", \"D\", f(close)))"),
+            [""; 0]
+        );
+        let looped = after(
+            "s = 0.0\nfor i = 0 to 1\n    s += request.security(\"\", \"D\", close)\nplot(s)",
+        );
+        assert_eq!(looped.len(), 1, "{looped:?}");
+        assert!(looped[0].contains("was not checked"), "{looped:?}");
     }
 }

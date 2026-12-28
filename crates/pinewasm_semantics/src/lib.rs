@@ -144,9 +144,7 @@ fn analyze_into(
         analyzer.report_request_default_lengths();
     }
     analyzer.finalize_automatic_colors(&body);
-    analyzer.finalize_arrow_static_colors(&body);
-    analyzer.finalize_arrow_runtime_colorers(&body);
-    analyzer.finalize_ohlc_body_style(&body);
+    analyzer.finalize_inline_colors(&body);
     AnalysisResult {
         hir: HirProgram {
             indicator: analyzer.indicator,
@@ -565,6 +563,17 @@ struct Analyzer<'r> {
     arg_order_depth: u32,
     /// True where captures must not run (see `arg_order.rs`).
     arg_order_suppressed: bool,
+    /// What `arg_order.rs` knows about the value of the last expression that was
+    /// analyzed and is no direct argument.
+    arg_order_settled: arg_order::Settled,
+    /// What the search for the `var`s that a script changes may still take
+    /// ([`arrow_static_colors::MAX_COLOR_SEARCH`]). Nothing else has this limit.
+    color_search_left: usize,
+    /// The expressions analyzed so far, those of helpers once for each call.
+    analyzed_expressions: usize,
+    /// How many of them were for requests that a loop refused
+    /// ([`MAX_REFUSED_EXPRESSIONS`]).
+    refused_expressions: usize,
     /// User-defined functions, keyed by name. Each name holds its overloads
     /// in declaration order (Pine lets definitions share a name when their
     /// parameter counts or types differ); a call picks one with
@@ -1018,6 +1027,17 @@ const MAX_REQUEST_NODES_PER_SCRIPT: usize = 1 << 20;
 /// for the result. A request over it is treated like one over that limit.
 const MAX_REQUEST_STEPS_PER_SCRIPT: usize = 1 << 23;
 
+/// How many expressions a script may analyze for requests that a loop then refuses.
+///
+/// Whether a loop changes what a request depends on is known only after its
+/// expression is analyzed, helpers included. A refusal takes that analysis back,
+/// and with it what it used of [`MAX_EXPANSION_NODES`], so that what follows is
+/// checked as if the request were not there. So each of 200 refused requests, a
+/// line of 36 bytes, could use the whole of that limit again. No refusal gives back
+/// what this one counts. Over it, a request in a loop is refused without a look at
+/// its expression. Only a script that has such an error already can reach it.
+const MAX_REFUSED_EXPRESSIONS: usize = 1 << 18;
+
 /// The default history ceiling: how far back a history offset computed at run
 /// time may reach in a script that asks for nothing more. A script raises it,
 /// up to [`MAX_BARS_BACK_LIMIT`], with `indicator(max_bars_back=N)`, a
@@ -1321,6 +1341,10 @@ impl<'r> Analyzer<'r> {
             arg_order_frames: Vec::new(),
             arg_order_depth: 0,
             arg_order_suppressed: false,
+            arg_order_settled: arg_order::Settled::Unknown,
+            color_search_left: usize::MAX,
+            analyzed_expressions: 0,
+            refused_expressions: 0,
             functions: HashMap::new(),
             evaluated_defaults: HashSet::new(),
             call_stack: Vec::new(),
@@ -1801,6 +1825,9 @@ impl<'r> Analyzer<'r> {
 
     /// Analyze a whole script, with its libraries, into its finished body.
     fn analyze_script(&mut self, program: &ast::Program) -> Vec<HirStmt> {
+        if self.draws_with_inline_colors(program) {
+            self.rendering_inline.keep_shadows();
+        }
         self.seed_drawing_types();
         self.seed_footprint_types();
         // After seeding (so built-in object receivers such as `line` resolve)
@@ -1819,6 +1846,30 @@ impl<'r> Analyzer<'r> {
             body = prefixed;
         }
         body
+    }
+
+    /// Whether `program` draws an output whose static colors are worked out from
+    /// the values of inlined calls. Such a call is a statement of the global scope:
+    /// anywhere else it is an error, and nothing is drawn.
+    fn draws_with_inline_colors(&self, program: &ast::Program) -> bool {
+        program.items.iter().any(|item| {
+            let ast::Item::Stmt(ast::Stmt::Expr {
+                expr: ast::Expr::Call { callee, .. },
+                ..
+            }) = item
+            else {
+                return false;
+            };
+            let function = self.registry.lookup_function(&callee.name);
+            function.is_some_and(|function| {
+                matches!(
+                    function.kind,
+                    BuiltinFunctionKind::Display(
+                        DisplayKind::PlotArrow | DisplayKind::PlotCandle | DisplayKind::PlotBar
+                    )
+                )
+            })
+        })
     }
 
     fn analyze_program(&mut self, program: &ast::Program) -> Vec<HirStmt> {

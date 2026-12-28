@@ -1123,7 +1123,7 @@ impl Made {
 }
 
 /// The nested blocks of a statement.
-fn blocks(statement: &HirStmt) -> [&[HirStmt]; 2] {
+pub(crate) fn blocks(statement: &HirStmt) -> [&[HirStmt]; 2] {
     match statement {
         HirStmt::If {
             then_branch,
@@ -1136,7 +1136,7 @@ fn blocks(statement: &HirStmt) -> [&[HirStmt]; 2] {
 }
 
 /// The expressions of a statement, without those of its nested blocks.
-fn own_expressions(statement: &HirStmt, visit: &mut dyn FnMut(&HirExpr)) {
+pub(crate) fn own_expressions(statement: &HirStmt, visit: &mut dyn FnMut(&HirExpr)) {
     match statement {
         HirStmt::Assign { value, .. }
         | HirStmt::Destructure { value, .. }

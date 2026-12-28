@@ -38,6 +38,7 @@ pub(crate) enum TaTargetRead {
 
 impl TaTargetRead {
     /// Whether this read uses `target`.
+    #[cfg(test)]
     pub(crate) fn reads(self, target: TaInputTarget) -> bool {
         match (self, target) {
             (TaTargetRead::Sma { slot }, TaInputTarget::Sma { slot: target }) => slot == target,

@@ -37,6 +37,56 @@
 //! which run inside the loop before every test.
 use crate::*;
 
+/// What is known about the parts of an analyzed value.
+///
+/// In `f(x) + f(x) + f(x)` each `+` has the ones before it for its left operand,
+/// which is captured as a whole. Without this, a long sum of calls was walked again
+/// for each of its terms, and what the calls hold can be large.
+#[derive(Default)]
+pub(crate) enum Settled {
+    /// Nothing yet.
+    #[default]
+    Unknown,
+    /// No part is order-sensitive (see [`order_insensitive`]), so there is nothing
+    /// left to capture in it.
+    Whole,
+    /// What is known about the operands, in their order, of the eager binary operator
+    /// or the pure builtin that the value is, or is a conversion of.
+    Operands(Vec<Settled>),
+}
+
+impl Settled {
+    fn of_operands(operands: Vec<Settled>) -> Self {
+        if operands.iter().all(Settled::is_whole) {
+            Settled::Whole
+        } else {
+            Settled::Operands(operands)
+        }
+    }
+
+    /// What is known about each of `count` operands.
+    fn into_operands(self, count: usize) -> Vec<Settled> {
+        let mut operands = match self {
+            Settled::Operands(operands) => operands,
+            _ => Vec::new(),
+        };
+        operands.resize_with(count, Settled::default);
+        operands
+    }
+
+    fn whole_if(whole: bool) -> Self {
+        if whole {
+            Settled::Whole
+        } else {
+            Settled::Unknown
+        }
+    }
+
+    fn is_whole(&self) -> bool {
+        matches!(self, Settled::Whole)
+    }
+}
+
 /// The direct arguments of one call (or the operands of one eager binary
 /// operator, or the elements of one tuple) while it is being analyzed.
 pub(crate) struct ArgOrderFrame {
@@ -54,6 +104,8 @@ struct Sibling {
     may_hoist: bool,
     /// The argument has been analyzed (at least once).
     done: bool,
+    /// What is known about its value.
+    settled: Settled,
 }
 
 impl<'r> Analyzer<'r> {
@@ -84,34 +136,38 @@ impl<'r> Analyzer<'r> {
     /// hoist statements, its order-sensitive parts are captured now.
     pub(crate) fn arg_order_leave(
         &mut self,
-        span: Span,
+        expr: &ast::Expr,
         (depth, pushed, saved_suppressed): (u32, bool, bool),
-        value: HirExpr,
+        mut value: HirExpr,
     ) -> HirExpr {
-        if pushed {
-            self.arg_order_frames.pop();
-        }
+        let own_frame = pushed.then(|| self.arg_order_frames.pop()).flatten();
+        let inner = std::mem::take(&mut self.arg_order_settled);
         self.arg_order_suppressed = saved_suppressed;
         self.arg_order_depth -= 1;
         if self.arg_order_suppressed {
             return value;
         }
-        let Some(frame) = self.arg_order_frames.last_mut() else {
-            return value;
-        };
-        if frame.child_depth != depth {
-            return value;
-        }
-        let Some(index) = frame.siblings.iter().position(|s| s.span == span) else {
+        let settled = self.settled_by_parts(expr, &value, own_frame, inner);
+        let span = expr.span();
+        let found = self
+            .arg_order_frames
+            .last_mut()
+            .filter(|frame| frame.child_depth == depth)
+            .and_then(|frame| {
+                let index = frame.siblings.iter().position(|s| s.span == span)?;
+                Some((frame, index))
+            });
+        let Some((frame, index)) = found else {
+            self.arg_order_settled = settled;
             return value;
         };
         frame.siblings[index].done = true;
         let later_may_hoist = frame
             .siblings
             .iter()
-            .enumerate()
-            .any(|(i, sibling)| i != index && !sibling.done && sibling.may_hoist);
+            .any(|sibling| !sibling.done && sibling.may_hoist);
         if !later_may_hoist || value.ty.is_error() {
+            frame.siblings[index].settled = settled;
             return value;
         }
         let returns_nothing =
@@ -127,7 +183,50 @@ impl<'r> Analyzer<'r> {
                 span,
             };
         }
-        self.capture_order_sensitive(value)
+        let settled = self.capture_order_sensitive(&mut value, settled);
+        if let Some(frame) = self.arg_order_frames.last_mut() {
+            frame.siblings[index].settled = settled;
+        }
+        value
+    }
+
+    /// What the parts of `expr` say about its `value`: `frame` is the one of its direct
+    /// arguments, `inner` what is known about the last expression in it that is none.
+    fn settled_by_parts(
+        &self,
+        expr: &ast::Expr,
+        value: &HirExpr,
+        frame: Option<ArgOrderFrame>,
+        inner: Settled,
+    ) -> Settled {
+        let operands_in_order = match (expr, &value.kind) {
+            // Its value is the one of the expression in it.
+            (ast::Expr::Group { .. }, _) => return inner,
+            // `finish_binary` makes this node of the two operands, each at most
+            // converted to float.
+            (ast::Expr::Binary { .. }, HirExprKind::Binary { op, .. }) => {
+                !matches!(op, BinOp::And | BinOp::Or)
+            }
+            // `analyze_pure_call` makes this node of the arguments, each at most
+            // converted to float, and then the defaults of the others. Not so for
+            // `nz`, and a script can have a function of its own with such a name,
+            // but not with one in a namespace.
+            (ast::Expr::Call { callee, args, .. }, HirExprKind::CallPure { func, .. }) => {
+                let kind = self.registry.lookup_function(&callee.name).map(|f| f.kind);
+                *func != PureFunc::MathRandom
+                    && callee.name.contains('.')
+                    && kind == Some(BuiltinFunctionKind::Pure(*func))
+                    && args.iter().all(|arg| arg.name.is_none())
+            }
+            _ => false,
+        };
+        match frame {
+            Some(frame) if operands_in_order => {
+                let settled = frame.siblings.into_iter().map(|sibling| sibling.settled);
+                Settled::of_operands(settled.collect())
+            }
+            _ => Settled::Unknown,
+        }
     }
 
     /// Run `analyze` for a statement-level call (`plot(...)`, `label.new` as
@@ -214,6 +313,7 @@ impl<'r> Analyzer<'r> {
                 span: arg.span(),
                 may_hoist: self.ast_may_hoist(arg),
                 done: false,
+                settled: Settled::Unknown,
             })
             .collect();
         // Nothing to order unless some argument may hoist and another
@@ -430,49 +530,73 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Store the parts of `value` that a later sibling's hoisted statements
-    /// could reorder into hidden slots, now, and return `value` reading them.
+    /// could reorder into hidden slots, now, and leave `value` reading them.
     /// Operators and pure builtins are walked so their order-insensitive
     /// parts stay inline; lazily evaluated parts (an `and`/`or` right
     /// operand, ternary arms) are never pulled out of their guard: such a
     /// node is captured whole.
-    fn capture_order_sensitive(&mut self, mut value: HirExpr) -> HirExpr {
-        if order_insensitive(&value) {
-            return value;
+    ///
+    /// Each part is visited once, and none of those that `settled` says are
+    /// done. Returns what is known about `value` now.
+    fn capture_order_sensitive(&mut self, value: &mut HirExpr, settled: Settled) -> Settled {
+        if settled.is_whole() {
+            #[cfg(test)]
+            tests::assert_settled(value);
+            return settled;
         }
-        match &mut value.kind {
-            HirExprKind::Unary { operand, .. } | HirExprKind::IntToFloat(operand) => {
-                self.capture_boxed(operand);
+        let whole = match &mut value.kind {
+            HirExprKind::IntToFloat(operand) => {
+                return self.capture_order_sensitive(operand, settled);
             }
             HirExprKind::Binary { op, lhs, rhs } if !matches!(op, BinOp::And | BinOp::Or) => {
-                self.capture_boxed(lhs);
-                self.capture_boxed(rhs);
+                return self.capture_operands([&mut **lhs, &mut **rhs], settled);
             }
+            HirExprKind::CallPure { func, args } if *func != PureFunc::MathRandom => {
+                return self.capture_operands(args, settled);
+            }
+            HirExprKind::Unary { operand, .. } => self.captures_all_of(operand),
             HirExprKind::Binary { lhs, rhs, .. } if order_insensitive(rhs) => {
-                self.capture_boxed(lhs);
+                self.captures_all_of(lhs)
             }
             HirExprKind::Ternary {
                 cond,
                 then_e,
                 else_e,
             } if order_insensitive(then_e) && order_insensitive(else_e) => {
-                self.capture_boxed(cond);
+                self.captures_all_of(cond)
             }
-            HirExprKind::CallPure { func, args } if *func != PureFunc::MathRandom => {
-                for arg in args.iter_mut() {
-                    let span = arg.span;
-                    let inner = std::mem::replace(arg, placeholder(span));
-                    *arg = self.capture_order_sensitive(inner);
+            _ => {
+                if order_insensitive(value) {
+                    return Settled::Whole;
                 }
+                let span = value.span;
+                let inner = std::mem::replace(value, placeholder(span));
+                *value = self.capture_into_slot(inner);
+                // A value that no slot can hold stays as it is.
+                matches!(value.kind, HirExprKind::ReadVar { .. })
             }
-            _ => return self.capture_into_slot(value),
-        }
-        value
+        };
+        Settled::whole_if(whole)
     }
 
-    fn capture_boxed(&mut self, slot: &mut Box<HirExpr>) {
-        let span = slot.span;
-        let inner = std::mem::replace(&mut **slot, placeholder(span));
-        **slot = self.capture_order_sensitive(inner);
+    fn capture_operands<'e>(
+        &mut self,
+        operands: impl IntoIterator<Item = &'e mut HirExpr, IntoIter: ExactSizeIterator>,
+        settled: Settled,
+    ) -> Settled {
+        let operands = operands.into_iter();
+        let settled = settled.into_operands(operands.len());
+        let captured = operands
+            .zip(settled)
+            .map(|(operand, settled)| self.capture_order_sensitive(operand, settled));
+        Settled::of_operands(captured.collect())
+    }
+
+    /// Whether no part of `value` is order-sensitive after the ones that a slot can
+    /// hold are captured.
+    fn captures_all_of(&mut self, value: &mut HirExpr) -> bool {
+        self.capture_order_sensitive(value, Settled::Unknown)
+            .is_whole()
     }
 
     pub(crate) fn capture_into_slot(&mut self, value: HirExpr) -> HirExpr {
@@ -522,6 +646,8 @@ fn placeholder(span: Span) -> HirExpr {
 /// reads, a `ta.*` call over one of those, requests, drawings, history
 /// materialization) is order-sensitive.
 pub(super) fn order_insensitive(expr: &HirExpr) -> bool {
+    #[cfg(test)]
+    tests::VISITS.set(tests::VISITS.get() + 1);
     match &expr.kind {
         HirExprKind::ConstInt(_)
         | HirExprKind::ConstFloat(_)
@@ -562,5 +688,66 @@ pub(super) fn order_insensitive(expr: &HirExpr) -> bool {
         } => order_insensitive(source) && order_insensitive(left) && order_insensitive(right),
         HirExprKind::CallTaState { args, .. } => args.iter().all(order_insensitive),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The nodes that [`order_insensitive`] has visited.
+        pub(super) static VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// What is taken for settled is.
+    pub(super) fn assert_settled(value: &HirExpr) {
+        let visits = VISITS.get();
+        assert!(order_insensitive(value), "{value:?}");
+        VISITS.set(visits);
+    }
+
+    /// `body` analyzed, and the nodes visited for it.
+    fn analyzed(body: &str) -> (Vec<HirStmt>, usize) {
+        let source = format!("//@version=6\nindicator(\"t\")\n{body}\n");
+        let parsed = pinewasm_parse::parse(&source);
+        let mut analyzer = Analyzer::new(
+            BuiltinRegistry::standard_ref(),
+            ImportedLibraries::default(),
+        );
+        VISITS.set(0);
+        let statements = analyzer.analyze_program(&parsed.program);
+        assert!(analyzer.diagnostics.finish().is_empty(), "{body}");
+        (statements, VISITS.get())
+    }
+
+    fn sum(term: &str, terms: usize) -> String {
+        vec![term; terms].join(" + ")
+    }
+
+    /// Each term of a sum used to be walked once for every later one. The value of
+    /// `q` has 2,800 nodes.
+    #[test]
+    fn a_long_chain_of_operators_is_walked_once() {
+        let helpers = format!("p(x) => {}\nq(x) => {}", sum("x", 40), sum("p(x)", 35));
+        for chain in [
+            sum("q(close)", 35),
+            sum("(q(close) + 1)", 35),
+            sum("q(close) + close", 35),
+            sum("q(close) + array.first(a) + array.last(a)", 35),
+            sum("q(close) + (q(close) + array.first(a))", 17),
+            format!("{}q(close){}", "(".repeat(34), " * q(close))".repeat(34)),
+            format!(
+                "{}q(close){}",
+                "math.max(".repeat(34),
+                ", q(close))".repeat(34)
+            ),
+        ] {
+            let (_, visits) = analyzed(&format!(
+                "{helpers}\na = array.new<float>(3, 1.0)\nplot({chain})"
+            ));
+            assert!(visits < 35 * 2_800 * 2, "{visits} visits: {chain}");
+        }
     }
 }

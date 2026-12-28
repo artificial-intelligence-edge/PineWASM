@@ -10,8 +10,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use pinewasm_compiler::{
-    compile, compile_and_run, CompileOptions, CompileResult, MarketData, RunOptions, RunResult,
-    Value,
+    compile, compile_and_run, compile_with_libraries, CompileOptions, CompileResult, MarketData,
+    RunOptions, RunResult, Value,
 };
 use pinewasm_hir::StyleColorSource;
 
@@ -572,6 +572,140 @@ fn a_long_switch_on_an_input_does_not_overflow_the_stack() {
         "n = input.int(7)\nx = switch n\n{arms}    => 0\nplot(x)"
     ));
     assert_eq!(errors(&result), []);
+}
+
+/// `term + term + ...`
+fn sum(term: &str, terms: usize) -> String {
+    vec![term; terms].join(" + ")
+}
+
+/// A sum of `100 * inner * outer` calls of `ta`, from functions that call each other.
+fn thousands_of_calls(ta: &str, inner: usize, outer: usize) -> String {
+    format!(
+        "n = input.int(5)\np(x) => {}\nq(x) => {}\nu = {}\n",
+        sum(ta, 100),
+        sum("p(x)", inner),
+        sum("q(close)", outer)
+    )
+}
+
+/// Each calculated length has a formula row, a binding row and an instruction. The
+/// compiler looked for the reader of each row in all of the code, and for the rows of
+/// each other among all rows.
+#[test]
+fn thousands_of_calculated_lengths_compile_in_linear_time() {
+    let body = thousands_of_calls("ta.rsi(x, n * 2)", 20, 40) + "plot(u)";
+    let result = compile_script(&body);
+    assert_eq!(errors(&result), []);
+    let program = result.program.expect("a program");
+    assert_eq!(program.ta_input_formulas.len(), 80_000);
+    assert_eq!(program.ta_input_bindings.len(), 80_000);
+}
+
+/// Each `ta.sma` in the tree of a request looked for its row among all rows.
+#[test]
+fn requests_after_thousands_of_calculated_lengths_compile_in_linear_time() {
+    let request = "r := request.security(\"\", \"D\", m12)\n".repeat(200);
+    let body = format!(
+        "{}{}r = close\n{request}plot(u + r)",
+        thousands_of_calls("ta.sma(x, n * 2)", 20, 20),
+        chain("m", "ta.sma(close, n * 2)", 12, |previous| format!(
+            "{previous} + {previous}"
+        )),
+    );
+    let result = compile_script(&body);
+    assert_eq!(errors(&result), []);
+    let program = result.program.expect("a program");
+    assert_eq!(program.ta_input_formulas.len(), 40_001);
+}
+
+/// The requests of a library that a loop refuses are analyzed twice where a request of
+/// the script is the first to use the library, and only the errors of the second time
+/// are shown. They name what to correct, also where the limit of refused work is reached.
+#[test]
+fn a_library_that_a_request_uses_first_names_the_requests_to_correct() {
+    let request = "        s += nz(request.security(syminfo.tickerid, \"D\", v(i)))\n";
+    let library = format!(
+        "//@version=6\nlibrary(\"lib\")\np(x) => x\nq(x) => {}\nu(x) => {}\nv(x) => {}\nf() =>\n    float s = 0\n    for i = 0 to 1\n{}    s\nfloat level = f()\nexport last() => level\nexport scaled(float k) => close * k\n",
+        sum("p(x)", 30),
+        sum("q(x)", 30),
+        sum("u(x)", 10),
+        request.repeat(8)
+    );
+    let source = "//@version=6\nindicator(\"Limits\")\nimport user/lib/1 as lib\nplot(request.security(syminfo.tickerid, \"60\", lib.scaled(2)))\n";
+    let result = within_limits(move || {
+        let libraries = [("user/lib/1".to_owned(), library)];
+        compile_with_libraries(source, &libraries, CompileOptions::default())
+    });
+    let found = errors(&result);
+    assert_eq!(found.len(), 8, "{found:?}");
+    assert!(found.iter().all(|(code, _)| *code == "E0244"), "{found:?}");
+    assert!(found[0]
+        .1
+        .contains("it uses `i`, which changes in the loop"));
+    assert!(found[7].1.contains("was not checked"), "{found:?}");
+}
+
+/// To know which `var`s a script changes, the compiler walked it again for each one that
+/// a condition on another one leads to, and copied all variables at each `if`.
+#[test]
+fn conditions_on_a_chain_of_variables_compile_in_bounded_time_with_a_candle() {
+    let declared: String = (0..=100)
+        .map(|n| format!("var bool b{n} = false\n"))
+        .collect();
+    let chained: String = (1..=100)
+        .map(|n| format!("if b{n}\n    b{} := true\n", n - 1))
+        .collect();
+    let script = |chained: &str| {
+        format!(
+            "f(color x) =>\n    r = x\n{}    r\ng(color x) =>\n    a = f(x)\n{}    a\nv = color.blue\n{}{declared}{chained}if close > open\n    b100 := true\nplotcandle(open, high, low, close, color = b0 ? v : color.red)",
+            "    if close > open\n        r := color.red\n".repeat(10),
+            "    a := f(a)\n".repeat(9),
+            "v := g(v)\n".repeat(8),
+        )
+    };
+    // One walk is within the limit, so what the color can be is known.
+    for (chained, followed) in [("", true), (&*chained, false)] {
+        let result = compile_script(&script(chained));
+        assert_eq!(errors(&result), []);
+        let program = result.program.expect("a program");
+        for plot in &program.plots {
+            assert_eq!(plot.style.ohlc_body_style.is_some(), followed);
+            assert_eq!(plot.style.unsupported.is_empty(), followed);
+        }
+    }
+}
+
+/// The operands of a chain run in their order, whether they are stored, stay in place
+/// or were settled by an operator before. The statement in each function runs ahead of
+/// the whole output, so an operand before it that is not stored would run too late.
+#[test]
+fn the_operands_of_a_chain_of_operators_run_in_their_order() {
+    let digits = "array.clear(a)\nfor i = 9 to 1\n    array.push(a, i)\n";
+    let body = format!(
+        "\
+var a = array.new<float>()
+next() =>
+    v = array.pop(a)
+    v
+zero() =>
+    z = 0
+    z
+{digits}c = (next() * 10 + array.pop(a)) * 10 + next()
+c := math.max((c * 10 + array.pop(a)) * 10 + next(), next() * 0) * 10 + array.pop(a)
+plot(c)
+{digits}plot((((array.pop(a) * 10 + next()) * 10 + array.pop(a)) * 10 + array.pop(a)) * 10 + next())
+{digits}plot(math.pow(exponent = zero() + array.pop(a), base = 1 + array.pop(a)) * 10 + next())"
+    );
+    let plots = within_limits(move || values_over_two_bars(&body));
+    // The arguments of a call run in the order of its parameters: (1 + 1) to the power
+    // of 2, times 10, and 3.
+    for (plot, expected) in plots.iter().zip([123_457, 12_345, 43]) {
+        for value in plot {
+            assert!(is_number(value, expected), "{value:?}, not {expected}");
+        }
+    }
+    assert_eq!(plots.len(), 3);
 }
 
 /// An output can have thousands of colors. The check of the finished program
