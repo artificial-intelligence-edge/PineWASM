@@ -619,7 +619,7 @@ fn input_activity_reads_the_value_of_an_if() {
 
 /// Only `active` reads the description of an `if`, or of a `switch` whose
 /// blocks have statements. A style still takes the value from the run, and a
-/// request timeframe chosen so stays refused.
+/// request reads a timeframe chosen so each time that it runs.
 #[test]
 fn the_value_of_an_if_reaches_no_style_or_request() {
     for choice in [
@@ -644,12 +644,19 @@ fn the_value_of_an_if_reaches_no_style_or_request() {
         assert_eq!(style.runtime_scalars.len(), 1, "{choice}");
         let active = &program.inputs[1].active;
         assert!(!active.default && active.expression.is_some(), "{choice}");
-        let (codes, _) = last_active(&script(
-            "\"1W\"",
-            "\"1M\"",
-            "plot(request.security(syminfo.tickerid, chosen, close))\n",
+        let program = compile_ok(&format!(
+            "indicator(\"t\")\n{}",
+            script(
+                "\"1W\"",
+                "\"1M\"",
+                "plot(request.security(syminfo.tickerid, chosen, close))\n",
+            )
         ));
-        assert_eq!(codes, ["E0242"], "{choice}");
+        assert_eq!(
+            program.header.runtime_abi_version,
+            pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION,
+            "{choice}"
+        );
     }
 }
 

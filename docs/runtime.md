@@ -2343,8 +2343,9 @@ an arm of `?:` as well (`a_function_stands_for_its_value_in_an_arm_of_a_choice`)
 A `switch` is followed when each arm is a single value and it holds only
 constants and inputs, with operators, `math.max` and `math.min`
 (`a_switch_is_followed_when_it_holds_only_constants_and_inputs`). An `if` value is
-not. Write any other choice with `?:`. A fixed selector outside this grammar
-is `E0242`. An expression that nests more than
+not. Write any other choice with `?:`. A string outside these forms is
+[read each time the call runs](#prices-selected-on-each-execution), which
+allows only a price, and is `E0242` with `dynamic_requests = false`. An expression that nests more than
 127 levels deep in the compiled program, or takes more than 64 KiB there, is
 `E0242` as well.
 

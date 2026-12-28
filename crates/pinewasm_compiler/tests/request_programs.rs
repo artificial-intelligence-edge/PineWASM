@@ -1167,7 +1167,7 @@ fn older_requests_keep_the_values_from_before_the_loop() {
             average,
             [(
                 "E0244".to_owned(),
-                "a per-bar request needs a single price source".to_owned()
+                "`request.security` can only read a price when its symbol or timeframe is read each time the call runs".to_owned()
             )]
         );
     }
