@@ -253,12 +253,15 @@ explicit. Lowering is infallible: it requires an error-free
   loop can affect run once instead, ahead of it. A stateful call must be one
   of those, so that its per-call-site state advances once per bar; otherwise
   it is `E0222`. A `for i = start to end [by step]` evaluates
-  `start` and `step` once, and reevaluates `end` before each iteration. The
-  statements that `end` hoists, such as those of an inlined user function, run once,
-  ahead of the loop. `end` is lowered twice, so it cannot hold a `CALL_TA` or an
-  instruction whose length has a TA input binding (`E0222`). A pivot with run-time
-  lengths, or with a float as a length, is refused in both (`E0222`). The initial `end` is used only to choose the
-  direction of an implicit step. These values use hidden non-persistent slots; the loop stores
+  `start` and `step` once and reevaluates `end` before each iteration.
+  The analyzer moves stable stateful calls ahead of the loop and rejects
+  calls that would have to advance again (`E0222`). Where the end needs
+  statements or has effects, the analyzer builds a `while true` loop.
+  The first check captures the end before evaluating the step and choosing
+  the direction. Later checks reevaluate the end, advance the counter and
+  test it against that bound. A failed comparison exits with `break`.
+  This gives the end one evaluation site, including after `continue`.
+  The compact counted form uses hidden non-persistent slots. It stores
   `start` into the counter's slot and signs a positive explicit `by` magnitude
   according to the initial bounds. A nonpositive explicit step branches to the existing
   `runtime.error` instruction before entering the loop body. The header

@@ -2812,10 +2812,9 @@ for i = 1 to 3
   (`the_end_of_a_for_holds_no_newer_request`), and one of a price with `gaps` or `lookahead`
   whose symbol the run works out. So is one with [a symbol or a timeframe that
   only the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) (`E0242`),
-  unless published versions accept that string. The loop works its end out again before every
-  pass, but part of the end is what it was before the loop: what a function stores and runs,
-  and a constant that the loop changes. So the loop could run too few or too many passes. A
-  request has the same value on every pass. Make it ahead of the loop, and use its result in
+  unless published versions accept that string. A function in the end is
+  evaluated again at each check. A request still has the same value on every
+  pass. You can make that explicit by storing its result before the loop and using it in
   the end:
 
   ```pine

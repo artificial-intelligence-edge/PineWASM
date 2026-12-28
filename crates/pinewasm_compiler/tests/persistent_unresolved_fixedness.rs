@@ -738,3 +738,194 @@ fn many_closed_helper_locals_remain_analyzable_under_the_source_bound() {
         result.diagnostics
     );
 }
+
+#[test]
+fn a_valuewhen_guard_cannot_stay_at_a_persistent_initial_value() {
+    for op in ["== 1", "!= 2"] {
+        let source = format!("//@version=6\nindicator(\"guard\")\ngate() => 1 + 1 == 2\nvar int n = 1\na = n {op} ? close : ta.valuewhen(true, open, 0)\nif gate()\n    n := 2\nplot(a, title=\"guarded\")\n");
+        values(
+            &run(&source, &RunOptions::default()),
+            "guarded",
+            &[2.0, 2.0, 1.0, 2.0],
+        );
+    }
+}
+
+#[test]
+fn an_invalid_occurrence_stays_unreachable_only_when_the_write_cannot_run() {
+    for occurrence in [
+        "n - 1",
+        "occurrence = n - 1",
+        "100001",
+        "occurrence = n + 100001",
+        "bar_index",
+        "occurrence = (time)",
+    ] {
+        let source = |arg: &str| {
+            format!(
+            "//@version=6\nindicator(\"guard\")\nf(change) =>\n    var int n = 0\n    x = n == 0 ? close : ta.valuewhen(true, open, {occurrence})\n    if change\n        n := 1\n    x\nplot(f({arg}), title=\"guarded\")\n"
+        )
+        };
+        values(
+            &run(&source("false"), &RunOptions::default()),
+            "guarded",
+            &[2., 1., 2., 1.],
+        );
+        let live = compile(&source("bar_index == 1"), options());
+        assert!(!live.success && live.diagnostics.iter().any(|d| d.code.as_deref() == Some("E0252") && d.message.contains("occurrence")), "{:?}", live.diagnostics);
+    }
+}
+
+#[test]
+fn a_changing_enum_title_uses_the_current_member_in_a_method() {
+    let source = r#"//@version=6
+indicator("enum titles")
+enum Side
+    a = "A"
+    b = "Long"
+method read(int change) =>
+    var Side side = Side.a
+    title = str.tostring(side)
+    if bar_index == change
+        side := Side.b
+    str.length(title)
+n = 1
+plot(n.read(), title="length")
+"#;
+    values(
+        &run(source, &RunOptions::default()),
+        "length",
+        &[1., 1., 4., 4.],
+    );
+}
+
+#[test]
+fn a_changing_timeframe_in_a_function_or_library_follows_its_assignments() {
+    let times = (0..20)
+        .map(|i| 1_704_067_200_000 + i * 3_600_000_i64)
+        .collect();
+    let data = MarketData {
+        open: vec![1.; 20],
+        high: vec![2.; 20],
+        low: vec![0.; 20],
+        close: vec![1.; 20],
+        volume: vec![1.; 20],
+        time: times,
+        timeframe: "60".into(),
+        ..Default::default()
+    };
+    let body =
+        "var string tf = \"60\"\nx = timeframe.change(tf)\nif bar_index == 9\n    tf := \"240\"";
+    let reference = "plot(timeframe.change(bar_index < 10 ? \"60\" : \"240\") ? 1 : 0)";
+    let function = format!("f() =>\n    {}\n    x", body.replace('\n', "\n    "));
+    let library = format!("//@version=6\nlibrary(\"L\")\n{body}\nexport read() => x\n");
+    let script = format!("//@version=6\nindicator(\"change\")\nimport u/L/1 as L\n{function}\nplot(f() ? 1 : 0)\nplot(L.read() ? 1 : 0)\n{reference}");
+    let run = pinewasm_compiler::compile_and_run_with_libraries(
+        &script,
+        &[("u/L/1".to_owned(), library)],
+        &data,
+        options(),
+        &RunOptions::default(),
+    );
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(run.plots.len(), 3, "{:?}", run.diagnostics);
+    let expected = &run.plots[2].values;
+    assert_ne!(expected[11], expected[12]);
+    assert_eq!(&run.plots[0].values, expected);
+    assert_eq!(&run.plots[1].values, expected);
+}
+
+#[test]
+fn empty_request_symbols_and_sort_fields_stay_fixed_only_for_dead_writes() {
+    let matrix = "type Row\n    float a\n    float b\n";
+    for (setup, call, value, replacement, arg) in [
+        ("", "x = request.security(choice, \"1D\", close)", "", "X:Y", "symbol"),
+        ("", "x = array.size(request.security_lower_tf(choice, \"15\", close))", "", "X:Y", "symbol"),
+        (matrix, "m = matrix.new<Row>(1, 1, Row.new(1, 2))\n    matrix.sort(m, 0, order.ascending, choice)\n    x = close", "a", "b", "sort_field"),
+    ] {
+        let script = |condition: &str| format!(
+            "//@version=6\nindicator(\"Selector\")\n{setup}f(change) =>\n    var string choice = \"{value}\"\n    {call}\n    if change\n        choice := \"{replacement}\"\n    x\nplot(f({condition}))\n"
+        );
+        let dead = compile(&script("false"), options());
+        assert!(dead.success, "{arg}: {:?}", dead.diagnostics);
+        let live = compile(&script("bar_index == 1"), options());
+        assert!(
+            !live.success && live.diagnostics.iter().any(|d| {
+                d.code.as_deref() == Some("E0252") && d.message.contains(arg)
+            }),
+            "{arg}: {:?}",
+            live.diagnostics
+        );
+    }
+}
+
+fn assert_loop_plots(body: &str, expected: &[f64]) {
+    let source = format!("//@version=6\nindicator(\"loop\")\n{body}");
+    let result = run(&source, &RunOptions::default());
+    assert_eq!(result.plots.len(), expected.len());
+    for (plot, value) in result.plots.iter().zip(expected) {
+        assert_eq!(plot.values, vec![Value::Float(*value); 4], "{source}");
+    }
+}
+
+#[test]
+fn a_guarded_occurrence_uses_the_overridden_input_on_the_first_active_call() {
+    let source = "//@version=6\nindicator(\"occurrence formula\")\ncount = input.int(0)\nf(change) =>\n    var int n = 0\n    x = n == 0 ? close : ta.valuewhen(true, open, count - 1)\n    if change\n        n := 1\n    x\nplot(f(true), title=\"guarded\")\n";
+    let mut overrides = RunOptions::default();
+    overrides.inputs.insert(0, InputValue::Int(1));
+    values(&run(source, &overrides), "guarded", &[2., 2., 1., 2.]);
+    let defaults = compile_and_run(source, &market(), options(), &RunOptions::default());
+    assert!(defaults.compile.as_ref().unwrap().success);
+    assert_eq!(defaults.runtime_errors.len(), 1);
+    assert_eq!(defaults.bars_executed, 1);
+    for occurrence in ["0", "100000", "int(0)", "count + 100001"] {
+        let valid = compile(&source.replace("count - 1", occurrence), options());
+        assert!(valid.success, "{occurrence}: {:?}", valid.diagnostics);
+    }
+}
+
+#[test]
+fn a_later_write_in_a_loop_changes_the_next_transparency_and_enum_title() {
+    for header in [
+        "for i = 0 to 1",
+        "for i in array.from(0, 1)",
+        "int i = 0\nwhile i < 2\n    i += 1",
+    ] {
+        for (color, title) in [
+            ("color.t(c)", "str.tostring(e)"),
+            ("transparency(cc)", "nameOf(ee)"),
+        ] {
+            let body = format!(
+                r#"enum Side
+    a = "A"
+    b = "Long"
+transparency(color shade) => color.t(shade)
+nameOf(Side side) => str.tostring(side)
+color c = color.new(color.red, 10)
+Side e = Side.a
+float s = 0
+int t = 0
+{header}
+    cc = c
+    ee = e
+    s := s * 100 + {color}
+    t := t * 100 + str.length({title})
+    c := color.new(color.red, 50)
+    e := Side.b
+plot(s)
+plot(t)"#
+            );
+            assert_loop_plots(&body, &[1050.0, 104.0]);
+        }
+    }
+}
+
+#[test]
+fn a_color_copied_before_the_loop_keeps_its_constant_transparency() {
+    // Const color.new truncates a fractional transparency. A reassignment
+    // of the original color in a nested loop does not change the copy.
+    assert_loop_plots(
+        "color c = color.new(color.red, 10.75)\nsaved = c\nfloat s = 0\nfor i = 0 to 1\n    s := s * 100 + color.t(saved)\n    for j = 0 to 0\n        c := color.new(color.red, 50)\nplot(s)",
+        &[1010.0],
+    );
+}

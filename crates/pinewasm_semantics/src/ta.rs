@@ -180,10 +180,13 @@ impl<'r> Analyzer<'r> {
             } => self
                 .ast_ta_input(operand)
                 .map(|(input, negated)| (input, !negated)),
-            ast::Expr::Ident(name) => self
-                .ta_int_inputs
-                .get(&self.lookup_variable(&name.name)?)
-                .copied(),
+            ast::Expr::Ident(name) => {
+                let symbol = self.lookup_variable(&name.name)?;
+                if self.changes_during_for_end(symbol) {
+                    return None;
+                }
+                self.ta_int_inputs.get(&symbol).copied()
+            }
             _ => None,
         }
     }
@@ -251,13 +254,13 @@ impl<'r> Analyzer<'r> {
             })
     }
 
-    /// Whether a length takes the run-time route of a function that has its
-    /// own: it is no direct input, and either has no compile-time value or
-    /// [keeps](Self::keeps_runtime_length) that route.
+    /// A persistent length can change after the call, even if its initial
+    /// value is a direct input. Other lengths keep their existing route.
     fn takes_runtime_length(&self, length: &ast::Expr) -> bool {
-        self.ast_ta_input(length).is_none()
-            && (self.ast_const_int(length).is_none()
-                || self.keeps_runtime_length(length, TA_LENGTH_RANGE))
+        self.ast_reads_name(length, &|symbol| self.symbol_is_temporal(symbol))
+            || (self.ast_ta_input(length).is_none()
+                && (self.ast_const_int(length).is_none()
+                    || self.keeps_runtime_length(length, TA_LENGTH_RANGE)))
     }
 
     /// Whether a length takes the run-time window of `ta.highest`, `ta.lowest`,
@@ -269,8 +272,9 @@ impl<'r> Analyzer<'r> {
     /// keeps the run-time window and its values. The secondary context of a request does not
     /// evaluate these functions.
     fn takes_runtime_window(&self, length: &ast::Expr) -> bool {
-        self.ast_ta_input(length).is_none()
-            && (self.ast_const_int(length).is_none() || self.ast_folds_through_call(length))
+        self.ast_reads_name(length, &|symbol| self.symbol_is_temporal(symbol))
+            || (self.ast_ta_input(length).is_none()
+                && (self.ast_const_int(length).is_none() || self.ast_folds_through_call(length)))
     }
 
     /// Whether the call being analyzed sits in an `if` or `switch` branch, a
@@ -732,7 +736,7 @@ impl<'r> Analyzer<'r> {
                     return None;
                 }
                 if !allow_dynamic {
-                    self.defer_temporal_fixedness_at(&hir, func.name, param.name, arg.span());
+                    self.defer_baked_value_at(&hir, func.name, param.name, arg.span());
                 }
                 // A parameter of an inlined function bound to a literal
                 // argument carries that value (`Symbol::const_int`), so a
@@ -1115,11 +1119,12 @@ impl<'r> Analyzer<'r> {
             // or a const-folding concatenation) is known at compile time:
             // validate it as the literal would be, and pass it as one.
             let folded = match &tf_stmt {
-                Some(HirStmt::Assign { value, .. }) => match self.const_input_value_from_hir(value)
-                {
-                    Some(InputValue::String(literal)) => Some(literal),
-                    _ => None,
-                },
+                Some(HirStmt::Assign { value, .. }) if !self.temporal_dependencies(value) => {
+                    match self.const_input_value_from_hir(value) {
+                        Some(InputValue::String(literal)) => Some(literal),
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             if let Some(literal) = folded {
@@ -2264,6 +2269,9 @@ impl<'r> Analyzer<'r> {
 
     /// The value a variable read contributes to [`Self::ta_known_number`].
     fn known_variable_number(&self, symbol: SymbolId) -> Option<KnownNumber> {
+        if self.changes_during_for_end(symbol) {
+            return None;
+        }
         if let Some(known) = self.known_numbers.get(&symbol) {
             return Some(known.clone());
         }
@@ -2531,7 +2539,11 @@ impl<'r> Analyzer<'r> {
                 // route the use is recorded only for a fixed or rejected
                 // value, in the same order as without one.
                 if !allow_runtime && !mode.pivot_width {
-                    self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
+                    self.defer_baked_value_at(&hir, func_name, param_name, arg.span());
+                } else if allow_runtime && hir.ty == Type::Int && self.temporal_dependencies(&hir) {
+                    // Inlining can give even a series parameter an integer
+                    // stamp. Its initial value cannot size a fixed window.
+                    return IntArgument::Runtime(Self::signed_length(hir, negated, arg.span()));
                 }
                 let binding = if bind_input {
                     self.ast_ta_input(arg).or_else(|| {

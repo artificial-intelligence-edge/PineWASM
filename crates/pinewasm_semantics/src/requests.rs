@@ -792,6 +792,20 @@ impl<'r> Analyzer<'r> {
         span: Span,
         shape: RequestShape,
     ) -> HirExpr {
+        // Older requests in an end use the values from before the loop.
+        // A counted loop inside the request still rechecks its own end.
+        let ends = std::mem::take(&mut self.for_ends);
+        let result = self.analyze_security_operands(args, span, shape);
+        self.for_ends = ends;
+        result
+    }
+
+    fn analyze_security_operands(
+        &mut self,
+        args: &[ast::CallArg],
+        span: Span,
+        shape: RequestShape,
+    ) -> HirExpr {
         // Bind by position then name, keeping the sparse layout: the optional
         // `gaps`/`lookahead` can be supplied by name independently (a named
         // `lookahead=` must NOT force `gaps` to be present), unlike the dense
@@ -825,16 +839,15 @@ impl<'r> Analyzer<'r> {
         let expression_arg = bound[2].unwrap();
 
         // --- symbol: own feed or host-provided external selector -------------
-        let symbol_hir = {
-            let symbol = self.analyze_expr(symbol_arg);
-            self.chart_symbol_for_empty(symbol)
-        };
+        // Normalizing an empty selector erases the read of its source.
+        let symbol_hir = self.analyze_expr(symbol_arg);
         self.defer_temporal_fixedness_at(
             &symbol_hir,
             "request.security",
             "symbol",
             symbol_arg.span(),
         );
+        let symbol_hir = self.chart_symbol_for_empty(symbol_hir);
         let mut ok = !symbol_hir.ty.is_error();
         let mut external_symbol: Option<String> = None;
         let mut symbol_input = None;
@@ -2837,16 +2850,15 @@ impl<'r> Analyzer<'r> {
 
         let mut ok = true;
         // --- symbol: must name the chart's own feed --------------------------
-        let symbol_hir = {
-            let symbol = self.analyze_expr(symbol_arg);
-            self.chart_symbol_for_empty(symbol)
-        };
+        // Normalizing an empty selector erases the read of its source.
+        let symbol_hir = self.analyze_expr(symbol_arg);
         self.defer_temporal_fixedness_at(
             &symbol_hir,
             "request.security_lower_tf",
             "symbol",
             symbol_arg.span(),
         );
+        let symbol_hir = self.chart_symbol_for_empty(symbol_hir);
         let symbol = match self.current_feed_symbol_for_expr(&symbol_hir) {
             Some(series) => series.name().to_string(),
             None => {
@@ -3070,8 +3082,9 @@ impl<'r> Analyzer<'r> {
         if !ok {
             return self.error_expr(span);
         }
-        self.stateful_sites
-            .insert(span, Some("stateful `ta.pivot_point_levels`".to_string()));
+        if self.reject_stateful_in_loop("stateful `ta.pivot_point_levels`", span) {
+            return self.error_expr(span);
+        }
         HirExpr {
             kind: HirExprKind::CallPivotPointLevels {
                 args: vec![type_hir, anchor_hir, developing_hir],

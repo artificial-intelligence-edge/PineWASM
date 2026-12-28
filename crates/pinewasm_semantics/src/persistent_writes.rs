@@ -609,11 +609,21 @@ impl<'r, 'p> Scan<'r, 'p> {
             source_known
         };
         let dynamic = activation_guard || (known.is_none() && self.dynamic_expr(cond, 0));
+        self.alternatives(known, dynamic, &|scan| scan.block(then_branch), else_branch);
+    }
+
+    fn alternatives(
+        &mut self,
+        known: Option<bool>,
+        dynamic: bool,
+        taken: &dyn Fn(&mut Self),
+        else_branch: Option<&[ast::Stmt]>,
+    ) {
         let unresolved = known.is_none() && !dynamic;
         self.unresolved_control += u32::from(unresolved);
         self.dynamic_control += u32::from(dynamic);
         match known {
-            Some(true) => self.block(then_branch),
+            Some(true) => taken(self),
             Some(false) => {
                 if let Some(body) = else_branch {
                     self.block(body);
@@ -632,7 +642,7 @@ impl<'r, 'p> Scan<'r, 'p> {
                 let closed_mark = self.closed_undo.len();
                 let clear_mark = self.clear_undo.len();
                 self.branch_depth += 1;
-                self.block(then_branch);
+                taken(self);
                 let left = self.observe_branch(closed_mark, &parent_scopes);
                 self.restore_closed(closed_mark);
                 self.restore_clear_epochs(clear_mark);
@@ -766,8 +776,14 @@ impl<'r, 'p> Scan<'r, 'p> {
             } => {
                 // An initializer resolves the surrounding scope before its
                 // own declaration shadows an outer name.
-                self.expr(value);
                 let persistent = *is_var || *is_varip;
+                if persistent {
+                    // Statements in the initializer run only on activation.
+                    // A write there cannot fix a guard on every later bar.
+                    self.alternatives(None, true, &|scan| scan.expr(value), None);
+                } else {
+                    self.expr(value);
+                }
                 let qualifier = annotation.as_ref().and_then(|a| a.qualifier);
                 let fixed = self.readonly.contains(&name.span)
                     || annotation

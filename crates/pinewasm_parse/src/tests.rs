@@ -325,6 +325,21 @@ fn parse_deep_block_nesting_is_rejected_not_crashed() {
 }
 
 #[test]
+fn inline_switch_bodies_share_the_block_depth_limit() {
+    let mut source = String::from("switch\n");
+    for i in 1..=300 {
+        source.push_str(&"    ".repeat(i));
+        source.push_str("=> switch\n");
+    }
+    source.push_str(&"    ".repeat(301));
+    source.push_str("=> 0\nplot(close)\n");
+    let result = parse(&source);
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].message, "block is nested too deeply");
+    assert_eq!(result.program.items.len(), 2);
+}
+
+#[test]
 fn parse_deep_else_if_chain_is_rejected_not_crashed() {
     // A long `if / else if / else if / ...` CHAIN is flat (all at column 0),
     // so it recurses through `parse_if_expr`'s else-branch, NOT `parse_block`.

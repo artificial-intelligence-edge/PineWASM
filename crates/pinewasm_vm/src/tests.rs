@@ -6155,7 +6155,8 @@ fn a_loop_that_ends_a_block_works_out_its_header_after_the_statements_above_it()
         let source = format!("//@version=6\nindicator(\"Header\")\n{twice}f(int n) =>\n    k = n + 1\n    for i = {header}\n        i\nplot(f(2))\n");
         assert_eq!(run_close(&source, &[1.0])[0], [Some(last)], "{header}");
     }
-    let grow = "grow(array<float> z) =>\n    z.push(1)\n    z.size()\nvar a = array.new<float>()\n";
+    // Cap the end so the pushes at each test cannot keep extending the loop.
+    let grow = "grow(array<float> z) =>\n    z.push(1)\n    math.min(z.size(), 2)\nvar a = array.new<float>()\n";
     for branch in [
         "x = if bar_index == 1\n    a.push(5)\n    for i = 1 to grow(a)\n        i\nelse\n    0\n",
         "x = switch\n    bar_index == 1 =>\n        a.push(5)\n        for i = 1 to grow(a)\n            i\n    => 0\n",
@@ -6165,7 +6166,8 @@ fn a_loop_that_ends_a_block_works_out_its_header_after_the_statements_above_it()
         );
         let plots = run_close(&source, &[1.0, 2.0, 3.0]);
         assert_eq!(plots[0], [Some(0.0), Some(2.0), Some(0.0)], "{branch}");
-        assert_eq!(plots[1], [Some(0.0), Some(2.0), Some(2.0)], "{branch}");
+        // The push before the loop and one for each test at i = 1, 2, 3.
+        assert_eq!(plots[1], [Some(0.0), Some(4.0), Some(4.0)], "{branch}");
     }
 }
 
