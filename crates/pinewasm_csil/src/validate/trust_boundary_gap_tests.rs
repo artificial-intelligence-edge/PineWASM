@@ -241,11 +241,8 @@ fn preflight_reports_exact_payloads_and_visit_order() {
     assert_eq!(error.kind, HeightErrKind::ComplexityLimit);
     assert_eq!(
         height_error("f", error, 0),
-        ValidationError::Structure {
+        ValidationError::TooLarge {
             function: "f".to_string(),
-            message: format!(
-                "abstract stack analysis exceeds the {MAX_VALIDATION_ABSTRACT_CELLS}-cell complexity limit"
-            ),
         }
     );
     assert_eq!(
@@ -853,4 +850,67 @@ fn self_reference_is_not_a_prior_input() {
     p.inputs[1].active.expression = Some(InputActiveExpr::Input { input: 0 });
     p.inputs[1].active.dependencies = vec![0];
     assert_eq!(input_diagnostics_after_prefix(&p), sink_prefix());
+}
+
+fn requested(program: u32, output: u32, fraction: bool) -> CsilInstr {
+    CsilInstr::ReadRequestProgram {
+        program,
+        output,
+        fraction,
+        htf_seconds: 86_400,
+        timeframe_expr: None,
+        calendar_months: None,
+        gaps_on: false,
+        lookahead_on: false,
+    }
+}
+
+/// A read has to say of each output whether it may hold a fraction. An output or a
+/// program that is not there, and a program that was refused, is reported elsewhere.
+#[test]
+fn a_read_that_misreads_a_request_program_names_that_program() {
+    let fractional = [
+        Some(vec![true, false]),
+        None,
+        Some(vec![false]),
+        Some(vec![true]),
+    ];
+    let misread = |code: &[CsilInstr]| -> Vec<usize> {
+        misread_programs(code.iter(), &fractional)
+            .into_iter()
+            .collect()
+    };
+    let right = [
+        requested(0, 0, true),
+        requested(0, 1, false),
+        requested(2, 0, false),
+        requested(3, 0, true),
+        CsilInstr::Return,
+    ];
+    assert!(misread(&right).is_empty());
+    let elsewhere = [
+        requested(1, 0, true),
+        requested(0, 2, true),
+        requested(4, 0, true),
+    ];
+    assert!(misread(&elsewhere).is_empty());
+    let wrong = [
+        requested(3, 0, false),
+        requested(0, 1, true),
+        requested(2, 0, false),
+        requested(0, 0, false),
+    ];
+    assert_eq!(misread(&wrong), [0, 3]);
+}
+
+/// A look at all of the code for each request does not end in the time of a test.
+#[test]
+fn many_reads_of_many_request_programs_are_checked_in_one_pass() {
+    let programs = 100_000;
+    let fractional: Vec<_> = (0..programs).map(|n| Some(vec![n % 2 == 0])).collect();
+    let read = |n: u32| requested(n, 0, n % 2 == 0);
+    let mut code: Vec<CsilInstr> = (0..programs).cycle().take(400_000).map(read).collect();
+    code.push(requested(99_999, 0, true));
+    let misread = misread_programs(code.iter(), &fractional);
+    assert_eq!(misread.into_iter().collect::<Vec<_>>(), [99_999]);
 }

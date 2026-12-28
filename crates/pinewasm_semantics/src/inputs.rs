@@ -3,29 +3,122 @@
 
 use crate::*;
 
-/// Whether two constant strings are left to the run to join. Every name for a
-/// folded string keeps a copy of it, and `b = a + a` doubles the length with
-/// each line. The program still joins them, under the run's own string budget.
-fn joins_too_long(lhs: &InputValue, rhs: &InputValue) -> bool {
-    matches!(
-        (lhs, rhs),
-        (InputValue::String(lhs), InputValue::String(rhs))
-            if lhs.len().saturating_add(rhs.len()) > MAX_INPUT_ACTIVE_STRING_BYTES
-    )
+/// A value that is known at compile time.
+///
+/// Its text is shared: a name for a constant string costs what a name for a
+/// number does, in every table that says what is known about a variable.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ConstValue {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    String(Text),
+    Color {
+        r: u8,
+        g: u8,
+        b: u8,
+        t: f64,
+    },
+    /// The member `index` of the enum `name`.
+    Enum {
+        name: String,
+        index: u32,
+    },
+}
+
+/// Why an expression has no compile-time value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unfolded {
+    /// Only because the compiler does not join so much text. With shorter
+    /// strings it would have one.
+    LongString,
+    Other,
 }
 
 /// The number a folded int or float holds.
-fn numeric(value: &InputValue) -> Option<f64> {
+fn numeric(value: &ConstValue) -> Option<f64> {
     match value {
-        InputValue::Int(value) => Some(*value as f64),
-        InputValue::Float(value) => Some(*value),
+        ConstValue::Int(value) => Some(*value as f64),
+        ConstValue::Float(value) => Some(*value),
         _ => None,
     }
 }
 
+impl ConstValue {
+    /// The int or float `value`; `None` for any other value.
+    pub(crate) fn from_number(value: &InputValue) -> Option<Self> {
+        match value {
+            InputValue::Int(value) => Some(Self::Int(*value)),
+            InputValue::Float(value) => Some(Self::Float(*value)),
+            _ => None,
+        }
+    }
+
+    /// The reverse of [`Self::from_number`].
+    pub(crate) fn into_number(self) -> Option<InputValue> {
+        match self {
+            Self::Int(value) => Some(InputValue::Int(value)),
+            Self::Float(value) => Some(InputValue::Float(value)),
+            _ => None,
+        }
+    }
+}
+
+/// The bytes of text that an [`InputValue`] for a member of the enum `name`
+/// holds.
+fn enum_member_text(name: &str, member: &EnumVariantInfo) -> usize {
+    let title = member.title.as_ref().map_or("", Text::as_str);
+    name.len() + member.name.as_str().len() + title.len()
+}
+
+/// The bytes that one more copy of the declaration `input` takes: its texts, and
+/// the list of its options.
+pub(crate) fn declaration_size(input: &InputDecl) -> usize {
+    let shown = [&input.title, &input.tooltip, &input.inline, &input.group];
+    let shown: usize = shown.into_iter().flatten().map(String::len).sum();
+    let options = &input.constraints.options;
+    let listed: usize = options.iter().map(input_value_text).sum();
+    shown + input_value_text(&input.defval) + listed + std::mem::size_of_val(options.as_slice())
+}
+
+/// The bytes of text that `value` holds.
+fn input_value_text(value: &InputValue) -> usize {
+    match value {
+        InputValue::String(text) => text.len(),
+        InputValue::Enum {
+            name,
+            member,
+            title,
+            ..
+        } => name.len() + member.len() + title.as_ref().map_or(0, String::len),
+        _ => 0,
+    }
+}
+
+/// The bytes that one more copy of `expression` takes: its nodes and their texts.
+fn description_size(expression: &InputActiveExpr) -> usize {
+    let parts = match expression {
+        InputActiveExpr::Value { value } => input_value_text(value),
+        InputActiveExpr::Na | InputActiveExpr::Input { .. } => 0,
+        InputActiveExpr::Unary { operand, .. } => description_size(operand),
+        InputActiveExpr::Binary { lhs, rhs, .. } => description_size(lhs) + description_size(rhs),
+        InputActiveExpr::Ternary {
+            condition,
+            when_true,
+            when_false,
+        } => {
+            description_size(condition) + description_size(when_true) + description_size(when_false)
+        }
+        InputActiveExpr::Call { function, args } => {
+            function.len() + args.iter().map(description_size).sum::<usize>()
+        }
+    };
+    std::mem::size_of::<InputActiveExpr>() + parts
+}
+
 /// A folded float, or `None` when `value` is not finite.
-fn finite_float(value: f64) -> Option<InputValue> {
-    value.is_finite().then_some(InputValue::Float(value))
+fn finite_float(value: f64) -> Option<ConstValue> {
+    value.is_finite().then_some(ConstValue::Float(value))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +148,18 @@ pub(crate) const MAX_DESCRIBED_NODES: usize = MAX_REQUEST_SELECTOR_BYTES / 24;
 /// The bytes of text that count as one more node of a description.
 const DESCRIBED_TEXT_BYTES_PER_NODE: usize = 32;
 
+/// How many nodes the descriptions of all values of a script may have together,
+/// apart from those of at most [`SMALL_DESCRIPTION`] nodes.
+///
+/// [`MAX_DESCRIBED_NODES`] holds for one variable, and a function has its
+/// variables again in each call: 90 of them in 95 calls held over a gigabyte. A
+/// larger description after that is treated like one over the limit for one.
+pub(crate) const MAX_DESCRIBED_NODES_PER_SCRIPT: usize = 1 << 20;
+
+/// A description of this many nodes takes no more memory than the variable that
+/// it is for, so it is always made and does not count for the script.
+const SMALL_DESCRIPTION: usize = 64;
+
 /// The description of a value for the host, with its number of nodes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DescribedValue {
@@ -75,8 +180,8 @@ pub(crate) struct DescribedValue {
 pub(crate) enum HostDescription {
     /// Yes, by this expression. Variables that only copy a value share it.
     Complete(Rc<DescribedValue>),
-    /// Yes, but the expression has more than [`MAX_DESCRIBED_NODES`] nodes and
-    /// is not kept.
+    /// Yes, but the expression is over [`MAX_DESCRIBED_NODES`] or
+    /// [`MAX_DESCRIBED_NODES_PER_SCRIPT`] and is not kept.
     TooLarge,
     /// No: a part of it has no form in the host's expression language.
     Unsupported,
@@ -101,9 +206,10 @@ impl ActiveOrigin {
 }
 
 /// The size of a description while it is built.
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) struct DescriptionSize {
     nodes: usize,
+    limit: usize,
     /// The limit was passed. The rest of the value is still visited, to tell
     /// a value that is only too large from one that cannot be described, but
     /// no other description is copied into the result, which is dropped.
@@ -118,7 +224,7 @@ impl DescriptionSize {
     /// Count `nodes` more; whether the description still fits.
     pub(crate) fn add(&mut self, nodes: usize) -> bool {
         self.nodes = self.nodes.saturating_add(nodes);
-        self.too_large |= self.nodes > MAX_DESCRIBED_NODES;
+        self.too_large |= self.nodes > self.limit;
         !self.too_large
     }
 
@@ -130,7 +236,7 @@ impl DescriptionSize {
     }
 
     /// The result of building `expression` with this size.
-    pub(crate) fn describe(&self, expression: Option<InputActiveExpr>) -> HostDescription {
+    fn describe(&self, expression: Option<InputActiveExpr>) -> HostDescription {
         match expression {
             None => HostDescription::Unsupported,
             // `active =` refuses what is too large, but only warns about what
@@ -207,7 +313,7 @@ impl<'r> Analyzer<'r> {
         if self.user_function_values == before_first {
             return;
         }
-        if let Some(InputValue::Bool(take_then)) = self.const_input_value_from_hir(condition) {
+        if let Ok(ConstValue::Bool(take_then)) = self.fold_const(condition) {
             if take_then != else_first {
                 self.user_function_values = before_second;
             } else {
@@ -229,7 +335,7 @@ impl<'r> Analyzer<'r> {
             return;
         }
         let deciding = op == ast::BinaryOp::Or;
-        if self.const_input_value_from_hir(lhs) == Some(InputValue::Bool(deciding)) {
+        if self.fold_const(lhs) == Ok(ConstValue::Bool(deciding)) {
             self.user_function_values = before_rhs;
         }
     }
@@ -545,22 +651,17 @@ impl<'r> Analyzer<'r> {
                 // With no explicit `options`, the input lists every member of
                 // the declaring enum. Materialize that complete list in the
                 // manifest so a host does not need access to source ASTs.
-                constraints.options = self
-                    .enums
-                    .get(name)
-                    .map(|info| {
-                        info.variants
-                            .iter()
-                            .enumerate()
-                            .map(|(index, variant)| InputValue::Enum {
-                                name: name.clone(),
-                                index: index as u32,
-                                member: variant.name.clone(),
-                                title: variant.title.clone(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let members = self.enum_members(name).iter();
+                let options = members.map(|member| {
+                    std::mem::size_of::<InputValue>() + enum_member_text(name, member)
+                });
+                if !self.copy_const_text(options.sum(), span) {
+                    return self.error_expr(span);
+                }
+                let members = self.enum_members(name).iter().zip(0..);
+                constraints.options = members
+                    .map(|(member, index)| member.input_value(name, index))
+                    .collect();
             }
         }
 
@@ -760,7 +861,7 @@ impl<'r> Analyzer<'r> {
                 if !self.symbols[symbol.0 as usize].ty.is_plot_display() {
                     return None;
                 }
-                let InputValue::String(token) = self.const_input_values.get(&symbol)? else {
+                let ConstValue::String(token) = self.const_input_values.get(&symbol)? else {
                     return None;
                 };
                 // A const alias keeps the inline verdict of its initializer,
@@ -774,7 +875,7 @@ impl<'r> Analyzer<'r> {
                 // such as `display.pane + display.price_scale`, is ambiguous,
                 // so it is rejected; sets without them, and `display.all`, are
                 // not.
-                match pinewasm_hir::display_set::mask(token)? {
+                match pinewasm_hir::display_set::mask(token.as_str())? {
                     pinewasm_hir::display_set::ALL_MASK => Some(3),
                     mask if mask & 0b1_0011 != 0 => None,
                     mask => Some(u8::from(mask & 8 != 0) | (u8::from(mask & 4 != 0) << 1)),
@@ -832,21 +933,33 @@ impl<'r> Analyzer<'r> {
                 Some(described.expression.clone())
             }
             HostDescription::Complete(described) if described.active_only => None,
-            HostDescription::Complete(_) | HostDescription::TooLarge => {
+            description @ (HostDescription::Complete(_) | HostDescription::TooLarge) => {
+                let script =
+                    description == HostDescription::TooLarge && self.descriptions_are_spent();
                 self.error(
                     codes::E0230,
                     format!("`{callee}` argument `active` is too large for the host"),
                     arg.span(),
-                    format!(
-                        "with the variables it reads replaced by their values, this has more than {} parts or {} nested levels",
-                        pinewasm_hir::MAX_INPUT_ACTIVE_EXPRESSION_NODES,
-                        pinewasm_hir::MAX_INPUT_ACTIVE_EXPRESSION_DEPTH
-                    ),
+                    if script {
+                        format!("the values that the script works out from inputs and constants have more than {MAX_DESCRIBED_NODES_PER_SCRIPT} parts together")
+                    } else {
+                        format!(
+                            "with the variables it reads replaced by their values, this has more than {} parts or {} nested levels",
+                            pinewasm_hir::MAX_INPUT_ACTIVE_EXPRESSION_NODES,
+                            pinewasm_hir::MAX_INPUT_ACTIVE_EXPRESSION_DEPTH
+                        )
+                    },
                 );
                 return None;
             }
             HostDescription::Unsupported => None,
         };
+        // Each input has its own copy, also where many of them read one variable.
+        let bytes = expression.as_ref().map_or(0, description_size)
+            + std::mem::size_of_val(dependencies.as_slice());
+        if !self.copy_const_text(bytes, arg.span()) {
+            return None;
+        }
         let direct = self.input_origin_for_expr(&hir);
         if let Some(direct) = direct {
             if !dependencies.contains(&direct.input) {
@@ -890,12 +1003,27 @@ impl<'r> Analyzer<'r> {
 
     /// What is known for the host about the value of `expr` here.
     pub(crate) fn active_origin(&self, expr: &HirExpr) -> ActiveOrigin {
-        let description = self.describe_for_host(expr);
+        self.active_origin_of_selection(&[], expr)
+    }
+
+    /// [`Self::active_origin`] for the value of the first condition in
+    /// `selected` that holds, or else `otherwise`. A `switch` can have more
+    /// arms than an expression may nest, so they are not made into one.
+    pub(crate) fn active_origin_of_selection(
+        &self,
+        selected: &[(HirExpr, HirExpr)],
+        otherwise: &HirExpr,
+    ) -> ActiveOrigin {
+        let description = self.describe_selection(selected, otherwise);
         let mut inputs = Vec::new();
         if let HostDescription::Complete(described) = &description {
             Self::collect_active_expr_dependencies(&described.expression, &mut inputs);
         } else {
-            self.collect_active_dependencies(expr, &mut inputs);
+            for (condition, value) in selected {
+                self.collect_active_dependencies(condition, &mut inputs);
+                self.collect_active_dependencies(value, &mut inputs);
+            }
+            self.collect_active_dependencies(otherwise, &mut inputs);
         }
         inputs.sort_unstable();
         inputs.dedup();
@@ -939,15 +1067,31 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// The expression that describes `expr` for styles and requests, unless it
-    /// has none, is over [`MAX_DESCRIBED_NODES`] or is for `active =` only.
-    pub(crate) fn input_active_expr_from_hir(&self, expr: &HirExpr) -> Option<InputActiveExpr> {
+    /// The description of `expr` for styles and requests, unless it has none, is
+    /// over [`MAX_DESCRIBED_NODES`] or is for `active =` only.
+    pub(crate) fn host_description(&self, expr: &HirExpr) -> Option<Rc<DescribedValue>> {
         match self.describe_for_host(expr) {
-            HostDescription::Complete(described) if !described.active_only => {
-                Some(described.expression.clone())
-            }
+            HostDescription::Complete(described) if !described.active_only => Some(described),
             _ => None,
         }
+    }
+
+    /// The expression that the host works the style argument `expr` out from, for
+    /// each of `outputs` outputs to keep. `None` also where it is larger than the
+    /// protocol accepts, since display arithmetic can multiply a few input choices
+    /// into such a tree, or where the script has no text left for the copies
+    /// ([`crate::MAX_CONST_TEXT_PER_SCRIPT`]). The run then gives the value instead
+    /// (`bind_runtime_style_fallbacks`).
+    pub(crate) fn bind_style_value(
+        &self,
+        expr: &HirExpr,
+        outputs: usize,
+    ) -> Option<InputActiveExpr> {
+        let described = self.host_description(expr)?;
+        let expression = &described.expression;
+        let fits = fits_binding_protocol_limits(expression)
+            && self.make_const_text(outputs * description_size(expression));
+        fits.then(|| expression.clone())
     }
 
     pub(crate) fn describe_for_host(&self, expr: &HirExpr) -> HostDescription {
@@ -959,9 +1103,104 @@ impl<'r> Analyzer<'r> {
                     origin.description.clone()
                 });
         }
-        let mut size = DescriptionSize::default();
+        let mut size = self.new_description();
         let expression = self.build_active_expr(expr, &mut size);
+        self.finish_description(size, expression)
+    }
+
+    /// The size of a description that is about to be built.
+    pub(crate) fn new_description(&self) -> DescriptionSize {
+        DescriptionSize {
+            nodes: 0,
+            limit: if self.descriptions_are_spent() {
+                SMALL_DESCRIPTION
+            } else {
+                MAX_DESCRIBED_NODES
+            },
+            too_large: false,
+            active_only: false,
+            arm_statements: false,
+        }
+    }
+
+    /// The result of building `expression` with `size`, counted for the script.
+    pub(crate) fn finish_description(
+        &self,
+        size: DescriptionSize,
+        expression: Option<InputActiveExpr>,
+    ) -> HostDescription {
+        if size.nodes > SMALL_DESCRIPTION {
+            // What is over the limit was visited, but not built.
+            let nodes = size.nodes.min(size.limit);
+            self.described_nodes.set(self.described_nodes.get() + nodes);
+        }
         size.describe(expression)
+    }
+
+    /// Whether the script has no large descriptions left
+    /// ([`MAX_DESCRIBED_NODES_PER_SCRIPT`]).
+    fn descriptions_are_spent(&self) -> bool {
+        self.described_nodes.get() > MAX_DESCRIBED_NODES_PER_SCRIPT
+    }
+
+    /// [`Self::describe_for_host`] for a selection (see
+    /// [`Self::active_origin_of_selection`]).
+    fn describe_selection(
+        &self,
+        selected: &[(HirExpr, HirExpr)],
+        otherwise: &HirExpr,
+    ) -> HostDescription {
+        if selected.is_empty() {
+            return self.describe_for_host(otherwise);
+        }
+        let mut size = self.new_description();
+        let expression = self.build_active_selection(selected, otherwise, &mut size);
+        self.finish_description(size, expression)
+    }
+
+    /// [`Self::build_active_expr`] for a selection: nested ternaries, built
+    /// without recursion. A description that is too large is not built at all.
+    fn build_active_selection(
+        &self,
+        selected: &[(HirExpr, HirExpr)],
+        otherwise: &HirExpr,
+        size: &mut DescriptionSize,
+    ) -> Option<InputActiveExpr> {
+        let mut choices = Vec::new();
+        let mut otherwise = otherwise;
+        for (condition, value) in selected {
+            size.add(1);
+            match self.source_constant_condition(condition) {
+                Some(true) => {
+                    otherwise = value;
+                    break;
+                }
+                Some(false) => {}
+                None => {
+                    let condition = self.build_active_expr(condition, size)?;
+                    let value = self.build_active_expr(value, size)?;
+                    if size.too_large {
+                        choices.clear();
+                    } else {
+                        choices.push((condition, value));
+                    }
+                }
+            }
+        }
+        let otherwise = self.build_active_expr(otherwise, size)?;
+        if size.too_large {
+            return Some(InputActiveExpr::Na);
+        }
+        let choices = choices.into_iter().rev();
+        Some(
+            choices.fold(otherwise, |when_false, (condition, when_true)| {
+                InputActiveExpr::Ternary {
+                    condition: Box::new(condition),
+                    when_true: Box::new(when_true),
+                    when_false: Box::new(when_false),
+                }
+            }),
+        )
     }
 
     /// [`Self::describe_for_host`] for a part of a value: the expression, or
@@ -1003,14 +1242,18 @@ impl<'r> Analyzer<'r> {
             // the host binding reads, never as our canonical wire token.
             HirExprKind::ConstString(string) if expr.ty.is_plot_display() => {
                 let set = pinewasm_hir::display_set::binding_expr(
-                    pinewasm_hir::display_set::mask(string)?,
+                    pinewasm_hir::display_set::mask(string.as_str())?,
                 )?;
                 size.add(active_expr_nodes(&set) - 1);
                 Some(set)
             }
-            HirExprKind::ConstString(string) if string.len() <= MAX_INPUT_ACTIVE_STRING_BYTES => {
-                size.add(string.len() / DESCRIBED_TEXT_BYTES_PER_NODE);
-                value(InputValue::String(string.clone()))
+            HirExprKind::ConstString(string)
+                if string.as_str().len() <= MAX_INPUT_ACTIVE_STRING_BYTES =>
+            {
+                if !size.add(string.as_str().len() / DESCRIBED_TEXT_BYTES_PER_NODE) {
+                    return Some(InputActiveExpr::Na);
+                }
+                value(InputValue::String(string.to_string()))
             }
             HirExprKind::ConstColor { r, g, b, t } => value(InputValue::Color {
                 r: *r,
@@ -1099,8 +1342,21 @@ impl<'r> Analyzer<'r> {
     /// every leaf is a source literal, and the expression language of the host
     /// can hold the value, whatever its size.
     pub(crate) fn source_closed_active_expr_is_proven(&self, expr: &HirExpr) -> bool {
-        self.source_closed_active_leaves_are_proven(expr)
-            && self.describe_for_host(expr) != HostDescription::Unsupported
+        self.source_closed_selection_is_proven(&[], expr)
+    }
+
+    /// [`Self::source_closed_active_expr_is_proven`] for a selection (see
+    /// [`Self::active_origin_of_selection`]).
+    pub(crate) fn source_closed_selection_is_proven(
+        &self,
+        selected: &[(HirExpr, HirExpr)],
+        otherwise: &HirExpr,
+    ) -> bool {
+        selected.iter().all(|(condition, value)| {
+            self.source_closed_active_leaves_are_proven(condition)
+                && self.source_closed_active_leaves_are_proven(value)
+        }) && self.source_closed_active_leaves_are_proven(otherwise)
+            && self.describe_selection(selected, otherwise) != HostDescription::Unsupported
     }
 
     fn source_closed_active_leaves_are_proven(&self, expr: &HirExpr) -> bool {
@@ -1466,8 +1722,8 @@ impl<'r> Analyzer<'r> {
         if self.temporal_dependencies(expr) {
             return None;
         }
-        match self.const_input_value_from_hir(expr)? {
-            InputValue::Bool(value) => Some(value),
+        match self.fold_const(expr) {
+            Ok(ConstValue::Bool(value)) => Some(value),
             _ => None,
         }
     }
@@ -1479,7 +1735,7 @@ impl<'r> Analyzer<'r> {
         if self.temporal_dependencies(expr) {
             return None;
         }
-        match self.input_active_expr_from_hir(expr)? {
+        match self.host_description(expr)?.expression {
             InputActiveExpr::Input { input } => Some(input),
             _ => None,
         }
@@ -1556,8 +1812,8 @@ impl<'r> Analyzer<'r> {
         if !expr.ty.is_plot_display() || self.temporal_dependencies(expr) {
             return None;
         }
-        if let Some(InputValue::String(token)) = self.const_input_value_from_hir(expr) {
-            return display_set::mask(&token);
+        if let Ok(ConstValue::String(token)) = self.fold_const(expr) {
+            return display_set::mask(token.as_str());
         }
         if let HirExprKind::ReadVar { symbol, offset: 0 } = &expr.kind {
             if let Some(mask) = self.default_display_masks.get(symbol) {
@@ -1573,7 +1829,7 @@ impl<'r> Analyzer<'r> {
             let rhs = self.default_display_mask(rhs)?;
             return Some(if union { lhs | rhs } else { lhs & !rhs });
         }
-        evaluate_binding(self, &self.input_active_expr_from_hir(expr)?)
+        evaluate_binding(self, &self.host_description(expr)?.expression)
     }
 
     fn eval_active_scalar(&self, expr: &HirExpr) -> Option<ActiveScalar> {
@@ -1591,8 +1847,10 @@ impl<'r> Analyzer<'r> {
             },
             HirExprKind::ConstFloat(value) => Some(ActiveScalar::Float(*value)),
             HirExprKind::ConstBool(value) => Some(ActiveScalar::Bool(*value)),
-            HirExprKind::ConstString(value) if value.len() <= MAX_INPUT_ACTIVE_STRING_BYTES => {
-                Some(ActiveScalar::String(value.clone()))
+            HirExprKind::ConstString(value)
+                if value.as_str().len() <= MAX_INPUT_ACTIVE_STRING_BYTES =>
+            {
+                Some(ActiveScalar::String(value.to_string()))
             }
             HirExprKind::ConstColor { r, g, b, t } => Some(ActiveScalar::Color(*r, *g, *b, *t)),
             HirExprKind::ReadInput { input } => input_value(*input),
@@ -1859,76 +2117,42 @@ impl<'r> Analyzer<'r> {
     /// Remember the compile-time value of `value` for later reads of
     /// `symbol`, or that only a long constant string keeps it from having one.
     pub(crate) fn keep_const_input_value(&mut self, symbol: SymbolId, value: &HirExpr) {
-        if let Some(constant) = self.const_input_value_from_hir(value) {
-            self.const_input_values.insert(symbol, constant);
-        } else if self.lacks_long_const_string(value) {
-            self.long_const_strings.insert(symbol);
-        }
+        let value = self.fold_const(value);
+        self.keep_folded(symbol, value);
     }
 
-    /// Whether `expr` has no compile-time value only because constant strings
-    /// are too long to join ([`joins_too_long`]), in it or in a variable that
-    /// it reads. With shorter strings it would have one.
-    pub(crate) fn lacks_long_const_string(&self, expr: &HirExpr) -> bool {
-        if expr.qualifier != Qualifier::Const {
-            return false;
-        }
-        let value = |expr| self.const_input_value_from_hir(expr);
-        match &expr.kind {
-            HirExprKind::ReadVar { symbol, offset: 0 } => self.long_const_strings.contains(symbol),
-            HirExprKind::IntToFloat(operand) | HirExprKind::Unary { operand, .. } => {
-                self.lacks_long_const_string(operand)
+    /// [`Self::keep_const_input_value`] for a value that is already folded.
+    pub(crate) fn keep_folded(&mut self, symbol: SymbolId, value: Result<ConstValue, Unfolded>) {
+        match value {
+            Ok(value) => {
+                self.const_input_values.insert(symbol, value);
             }
-            HirExprKind::Binary { op, lhs, rhs } => match (value(lhs), value(rhs)) {
-                (Some(lhs), Some(rhs)) => *op == BinOp::Add && joins_too_long(&lhs, &rhs),
-                (lhs_value, rhs_value) => {
-                    (lhs_value.is_some() || self.lacks_long_const_string(lhs))
-                        && (rhs_value.is_some() || self.lacks_long_const_string(rhs))
-                }
-            },
-            HirExprKind::Ternary {
-                cond,
-                then_e,
-                else_e,
-            } => match value(cond) {
-                Some(InputValue::Bool(true)) => self.lacks_long_const_string(then_e),
-                Some(InputValue::Bool(false)) => self.lacks_long_const_string(else_e),
-                Some(_) => false,
-                // Either branch could be the one.
-                None => {
-                    self.lacks_long_const_string(cond)
-                        && [then_e, else_e].into_iter().any(|branch| {
-                            value(branch).is_some() || self.lacks_long_const_string(branch)
-                        })
-                }
-            },
-            HirExprKind::CallPure { func, args } => {
-                // `color.t` of a constant color was refused where it is called.
-                let mut lacks_one = false;
-                Self::folds_pure_call(*func)
-                    && *func != PureFunc::ColorTFloat
-                    && args.iter().all(|arg| {
-                        value(arg).is_some() || {
-                            lacks_one = self.lacks_long_const_string(arg);
-                            lacks_one
-                        }
-                    })
-                    && lacks_one
+            Err(Unfolded::LongString) => {
+                self.long_const_strings.insert(symbol);
             }
-            _ => false,
+            Err(Unfolded::Other) => {}
         }
     }
 
     /// Report a value that is needed at compile time and lacks a long constant
     /// string. Returns whether it reported.
     pub(crate) fn report_long_const_string(&mut self, expr: &HirExpr, span: Span) -> bool {
-        let long = self.lacks_long_const_string(expr);
-        if long {
+        let long = match self.fold_const(expr) {
+            Err(why) => why == Unfolded::LongString,
+            // It is known, but its text could not be copied.
+            Ok(value) => {
+                self.const_text_is_spent() && self.text_to_copy(expr, &value) > SMALL_CONST_TEXT
+            }
+        };
+        if long && self.const_text_is_spent() {
+            self.error_for_spent_const_text(
+                span,
+                "this value must be known at compile time; use fewer or shorter strings",
+            );
+        } else if long {
             self.error(
                 codes::E0205,
-                format!(
-                    "constant string is longer than the {MAX_INPUT_ACTIVE_STRING_BYTES} bytes the compiler can join"
-                ),
+                format!("constant string is longer than the {MAX_INPUT_ACTIVE_STRING_BYTES} bytes the compiler can join"),
                 span,
                 "this value must be known at compile time; use a shorter string",
             );
@@ -1936,113 +2160,294 @@ impl<'r> Analyzer<'r> {
         long
     }
 
-    /// Fold a const-qualified HIR expression to the manifest value domain.
-    /// This also powers propagation through ordinary `=` aliases. Keeping the
-    /// fold on typed HIR means Pine's normal type/qualifier rules run first and
-    /// prevents accidental widening from const to input/simple/series.
+    fn error_for_spent_const_text(&mut self, span: Span, label: &str) {
+        self.error(
+            codes::E0205,
+            format!("the script needs more than the {MAX_CONST_TEXT_PER_SCRIPT} bytes of text that the compiler can join and copy"),
+            span,
+            label,
+        );
+    }
+
+    /// Count `bytes` of constant text that the compiler is about to make
+    /// ([`MAX_CONST_TEXT_PER_SCRIPT`]). Returns whether it may: after the first
+    /// text that does not fit, it makes only small ones.
+    pub(crate) fn make_const_text(&self, bytes: usize) -> bool {
+        if bytes <= SMALL_CONST_TEXT {
+            return true;
+        }
+        self.const_text
+            .set(self.const_text.get().saturating_add(bytes));
+        !self.const_text_is_spent()
+    }
+
+    /// Count a copy of `bytes` of text that the program needs for the expression
+    /// at `span`. Returns whether it may have it. The first one that it may not have
+    /// is an error, and stops the expansion of functions as too many statements do:
+    /// each further call would want its copies too. A caller that can go on with
+    /// the text does, because without it other code would be reported as well.
+    pub(crate) fn copy_const_text(&mut self, bytes: usize, span: Span) -> bool {
+        let label = "the program needs one more copy of a text or a list of options for this; use fewer or shorter ones";
+        self.copy_text(bytes, span, label)
+    }
+
+    /// [`Self::copy_const_text`] for what each value of a request holds: its symbol and
+    /// timeframe, by name or as the tree that the run works them out from.
+    pub(crate) fn copy_request_text(&mut self, bytes: usize, span: Span) -> bool {
+        let label = "each requested value holds the symbol and the timeframe, or how the run works them out; request fewer values, or choose among fewer symbols";
+        self.copy_text(bytes, span, label)
+    }
+
+    /// [`Self::copy_const_text`] for the titles that `str.tostring` chooses among.
+    pub(crate) fn copy_enum_choices(&mut self, bytes: usize, span: Span) -> bool {
+        let label = format!("each title of the enum is a branch of the program here and counts for {ENUM_CHOICE_BYTES} bytes besides its text; convert fewer values, or use an enum with fewer members");
+        self.copy_text(bytes, span, &label)
+    }
+
+    fn copy_text(&mut self, bytes: usize, span: Span, label: &str) -> bool {
+        let fits = self.make_const_text(bytes);
+        if !fits && !std::mem::replace(&mut self.expansion_aborted, true) {
+            self.error_for_spent_const_text(span, label);
+        }
+        fits
+    }
+
+    fn const_text_is_spent(&self) -> bool {
+        self.const_text.get() > MAX_CONST_TEXT_PER_SCRIPT
+    }
+
+    /// The bytes of text that a copy of `value`, the value of `expr`, takes in
+    /// the program. A literal counts nothing: the source bounds those.
+    fn text_to_copy(&self, expr: &HirExpr, value: &ConstValue) -> usize {
+        match value {
+            ConstValue::String(_) if matches!(expr.kind, HirExprKind::ConstString(_)) => 0,
+            ConstValue::String(text) => text.as_str().len(),
+            ConstValue::Enum { name, index } => {
+                let members = self.enum_members(name);
+                members
+                    .get(*index as usize)
+                    .map_or(0, |member| enum_member_text(name, member))
+            }
+            _ => 0,
+        }
+    }
+
+    /// The members of the enum `name`, in their order.
+    pub(crate) fn enum_members(&self, name: &str) -> &[EnumVariantInfo] {
+        self.enums.get(name).map_or(&[], |info| &info.variants)
+    }
+
+    /// The compile-time value of `expr` for the program, which holds a copy of
+    /// its text. Without one for that copy it is unknown, as a string that is
+    /// too long to join is ([`Self::report_long_const_string`]).
     pub(crate) fn const_input_value_from_hir(&self, expr: &HirExpr) -> Option<InputValue> {
-        if expr.qualifier != Qualifier::Const {
+        let value = self.fold_const(expr).ok()?;
+        if !self.make_const_text(self.text_to_copy(expr, &value)) {
             return None;
         }
-        match &expr.kind {
+        Some(match value {
+            ConstValue::Int(value) => InputValue::Int(value),
+            ConstValue::Float(value) => InputValue::Float(value),
+            ConstValue::Bool(value) => InputValue::Bool(value),
+            ConstValue::String(text) => InputValue::String(text.to_string()),
+            ConstValue::Color { r, g, b, t } => InputValue::Color { r, g, b, t },
+            ConstValue::Enum { name, index } => {
+                let member = self.enum_members(&name).get(index as usize)?;
+                member.input_value(&name, index)
+            }
+        })
+    }
+
+    /// Fold a const-qualified HIR expression to its compile-time value, or tell
+    /// why it has none. This also powers propagation through ordinary `=`
+    /// aliases. Keeping the fold on typed HIR means Pine's normal type/qualifier
+    /// rules run first and prevents accidental widening from const to
+    /// input/simple/series.
+    pub(crate) fn fold_const(&self, expr: &HirExpr) -> Result<ConstValue, Unfolded> {
+        use Unfolded::{LongString, Other};
+        if expr.qualifier != Qualifier::Const {
+            return Err(Other);
+        }
+        let value = match &expr.kind {
             HirExprKind::ConstInt(value) => {
                 if let Type::Enum(name) = &expr.ty {
-                    let index = usize::try_from(*value).ok()?;
-                    let variant = self.enums.get(name)?.variants.get(index)?;
-                    Some(InputValue::Enum {
-                        name: name.clone(),
-                        index: index as u32,
-                        member: variant.name.clone(),
-                        title: variant.title.clone(),
-                    })
+                    let index = usize::try_from(*value).map_err(|_| Other)?;
+                    self.enum_members(name)
+                        .get(index)
+                        .map(|_| ConstValue::Enum {
+                            name: name.clone(),
+                            index: index as u32,
+                        })
                 } else {
-                    Some(InputValue::Int(*value))
+                    Some(ConstValue::Int(*value))
                 }
             }
             HirExprKind::ConstFloat(value) => finite_float(*value),
-            HirExprKind::ConstBool(value) => Some(InputValue::Bool(*value)),
-            HirExprKind::ConstString(value) => Some(InputValue::String(value.clone())),
-            HirExprKind::ConstColor { r, g, b, t } => Some(InputValue::Color {
+            HirExprKind::ConstBool(value) => Some(ConstValue::Bool(*value)),
+            HirExprKind::ConstString(text) => Some(ConstValue::String(text.clone())),
+            HirExprKind::ConstColor { r, g, b, t } => Some(ConstValue::Color {
                 r: *r,
                 g: *g,
                 b: *b,
                 t: *t,
             }),
             HirExprKind::ReadVar { symbol, offset: 0 } => {
-                self.const_input_values.get(symbol).cloned()
+                let value = self.const_input_values.get(symbol);
+                if value.is_none() && self.long_const_strings.contains(symbol) {
+                    return Err(LongString);
+                }
+                value.cloned()
             }
             HirExprKind::IntToFloat(inner) => {
-                let value = self.const_input_value_from_hir(inner)?;
-                finite_float(numeric(&value)?)
+                numeric(&self.fold_const(inner)?).and_then(finite_float)
             }
-            HirExprKind::Unary { op, operand } => {
-                let value = self.const_input_value_from_hir(operand)?;
-                match (op, value) {
-                    (UnOp::Neg, InputValue::Int(value)) => value.checked_neg().map(InputValue::Int),
-                    (UnOp::Neg, InputValue::Float(value)) => finite_float(-value),
-                    (UnOp::Not, InputValue::Bool(value)) => Some(InputValue::Bool(!value)),
-                    _ => None,
-                }
+            HirExprKind::Unary { op, operand } => match (op, self.fold_const(operand)?) {
+                (UnOp::Neg, ConstValue::Int(value)) => value.checked_neg().map(ConstValue::Int),
+                (UnOp::Neg, ConstValue::Float(value)) => finite_float(-value),
+                (UnOp::Not, ConstValue::Bool(value)) => Some(ConstValue::Bool(!value)),
+                _ => None,
+            },
+            HirExprKind::Binary { op: BinOp::Add, .. } if expr.ty == Type::String => {
+                return self.fold_const_join(expr);
             }
             HirExprKind::Binary { op, lhs, rhs } => {
-                let lhs = self.const_input_value_from_hir(lhs)?;
-                let rhs = self.const_input_value_from_hir(rhs)?;
-                Self::fold_const_binary(*op, lhs, rhs)
+                let lhs = self.fold_const(lhs);
+                if lhs == Err(Other) {
+                    return Err(Other);
+                }
+                match (lhs, self.fold_const(rhs)) {
+                    (Ok(lhs), Ok(rhs)) if !self.may_compare(&lhs, &rhs) => {
+                        return Err(LongString);
+                    }
+                    (Ok(lhs), Ok(rhs)) => Self::fold_const_binary(*op, lhs, rhs),
+                    (_, Err(Other)) => None,
+                    _ => return Err(LongString),
+                }
             }
             HirExprKind::Ternary {
                 cond,
                 then_e,
                 else_e,
-            } => match self.const_input_value_from_hir(cond)? {
-                InputValue::Bool(true) => self.const_input_value_from_hir(then_e),
-                InputValue::Bool(false) => self.const_input_value_from_hir(else_e),
-                _ => None,
-            },
-            HirExprKind::CallPure { func, args } => {
-                if *func == PureFunc::ColorTFloat {
-                    return finite_float(self.const_color_transparency(args.first()?)?);
+            } => match self.fold_const(cond) {
+                Ok(ConstValue::Bool(true)) => return self.fold_const(then_e),
+                Ok(ConstValue::Bool(false)) => return self.fold_const(else_e),
+                Ok(_) | Err(Other) => None,
+                // Either branch could be the one.
+                Err(LongString) => {
+                    let mut branches = [then_e, else_e].into_iter();
+                    if branches.any(|branch| self.fold_const(branch) != Err(Other)) {
+                        return Err(LongString);
+                    }
+                    None
                 }
-                let values = args
-                    .iter()
-                    .map(|arg| self.const_input_value_from_hir(arg))
-                    .collect::<Option<Vec<_>>>()?;
-                Self::fold_const_pure_call(*func, &values)
-            }
+            },
+            HirExprKind::CallPure { func, args } => return self.fold_const_call(*func, args),
             _ => None,
+        };
+        value.ok_or(Other)
+    }
+
+    /// Whether the compiler may tell the two values apart. That reads both texts
+    /// where they are of one length, so it counts like making one.
+    fn may_compare(&self, lhs: &ConstValue, rhs: &ConstValue) -> bool {
+        match (lhs, rhs) {
+            (ConstValue::String(lhs), ConstValue::String(rhs)) if !lhs.is_shared_with(rhs) => {
+                let bytes = lhs.as_str().len();
+                bytes != rhs.as_str().len() || self.make_const_text(bytes)
+            }
+            _ => true,
         }
+    }
+
+    /// The text of a chain of `+`, joined at once: each step would copy all that
+    /// is to its left again.
+    #[inline(never)]
+    fn fold_const_join(&self, expr: &HirExpr) -> Result<ConstValue, Unfolded> {
+        let mut terms = Vec::new();
+        let mut rest = expr;
+        while let HirExprKind::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } = &rest.kind
+        {
+            terms.push(&**rhs);
+            rest = lhs;
+        }
+        terms.push(rest);
+        let mut texts = Vec::with_capacity(terms.len());
+        let mut long = false;
+        for term in terms.into_iter().rev() {
+            match self.fold_const(term) {
+                Ok(ConstValue::String(text)) => texts.push(text),
+                Err(Unfolded::LongString) => long = true,
+                Ok(_) | Err(Unfolded::Other) => return Err(Unfolded::Other),
+            }
+        }
+        // `b = a + a` doubles the length with each line. A longer string is left
+        // to the run, under the run's own string budget.
+        let bytes: usize = texts.iter().map(|text| text.as_str().len()).sum();
+        if long || bytes > MAX_INPUT_ACTIVE_STRING_BYTES || !self.make_const_text(bytes) {
+            return Err(Unfolded::LongString);
+        }
+        let mut joined = String::with_capacity(bytes);
+        joined.extend(texts.iter().map(Text::as_str));
+        Ok(ConstValue::String(joined.into()))
+    }
+
+    /// [`Self::fold_const`] for a call of a pure built-in function.
+    #[inline(never)]
+    fn fold_const_call(&self, func: PureFunc, args: &[HirExpr]) -> Result<ConstValue, Unfolded> {
+        if func == PureFunc::ColorTFloat {
+            // `color.t` of a constant color was refused where it is called.
+            let color = args.first().ok_or(Unfolded::Other)?;
+            let transparency = self.const_color_transparency(color);
+            return transparency.and_then(finite_float).ok_or(Unfolded::Other);
+        }
+        if !Self::folds_pure_call(func) {
+            return Err(Unfolded::Other);
+        }
+        let mut values = Vec::with_capacity(args.len());
+        let mut long = false;
+        for arg in args {
+            match self.fold_const(arg) {
+                Ok(value) => values.push(value),
+                Err(Unfolded::LongString) => long = true,
+                Err(Unfolded::Other) => return Err(Unfolded::Other),
+            }
+        }
+        if long {
+            return Err(Unfolded::LongString);
+        }
+        Self::fold_const_pure_call(func, &values).ok_or(Unfolded::Other)
     }
 
     /// Fold a binary operation over two folded operands.
     ///
-    /// Kept out of `const_input_value_from_hir`, which recurses once per
-    /// level of the expression: only the operands are held across that
-    /// recursion.
+    /// Kept out of [`Self::fold_const`], which recurses once per level of the
+    /// expression: only the operands are held across that recursion.
     #[inline(never)]
     pub(crate) fn fold_const_binary(
         op: BinOp,
-        lhs: InputValue,
-        rhs: InputValue,
-    ) -> Option<InputValue> {
+        lhs: ConstValue,
+        rhs: ConstValue,
+    ) -> Option<ConstValue> {
         match op {
-            BinOp::Add if joins_too_long(&lhs, &rhs) => None,
             BinOp::Add => match (&lhs, &rhs) {
-                (InputValue::Int(lhs), InputValue::Int(rhs)) => {
-                    lhs.checked_add(*rhs).map(InputValue::Int)
-                }
-                (InputValue::String(lhs), InputValue::String(rhs)) => {
-                    Some(InputValue::String(format!("{lhs}{rhs}")))
+                (ConstValue::Int(lhs), ConstValue::Int(rhs)) => {
+                    lhs.checked_add(*rhs).map(ConstValue::Int)
                 }
                 _ => finite_float(numeric(&lhs)? + numeric(&rhs)?),
             },
             BinOp::Sub => match (&lhs, &rhs) {
-                (InputValue::Int(lhs), InputValue::Int(rhs)) => {
-                    lhs.checked_sub(*rhs).map(InputValue::Int)
+                (ConstValue::Int(lhs), ConstValue::Int(rhs)) => {
+                    lhs.checked_sub(*rhs).map(ConstValue::Int)
                 }
                 _ => finite_float(numeric(&lhs)? - numeric(&rhs)?),
             },
             BinOp::Mul => match (&lhs, &rhs) {
-                (InputValue::Int(lhs), InputValue::Int(rhs)) => {
-                    lhs.checked_mul(*rhs).map(InputValue::Int)
+                (ConstValue::Int(lhs), ConstValue::Int(rhs)) => {
+                    lhs.checked_mul(*rhs).map(ConstValue::Int)
                 }
                 _ => finite_float(numeric(&lhs)? * numeric(&rhs)?),
             },
@@ -2050,8 +2455,8 @@ impl<'r> Analyzer<'r> {
             // division (the analyzer types it float).
             BinOp::Div => finite_float(numeric(&lhs)? / numeric(&rhs)?),
             BinOp::Rem => match (&lhs, &rhs) {
-                (InputValue::Int(lhs), InputValue::Int(rhs)) => {
-                    lhs.checked_rem(*rhs).map(InputValue::Int)
+                (ConstValue::Int(lhs), ConstValue::Int(rhs)) => {
+                    lhs.checked_rem(*rhs).map(ConstValue::Int)
                 }
                 _ => finite_float(numeric(&lhs)? % numeric(&rhs)?),
             },
@@ -2060,17 +2465,17 @@ impl<'r> Analyzer<'r> {
             // can hold a float (`7 / 2 * 2` is `7.0`).
             BinOp::Eq | BinOp::Ne => {
                 let equal = match (&lhs, &rhs) {
-                    (InputValue::Int(_) | InputValue::Float(_), InputValue::Float(_))
-                    | (InputValue::Float(_), InputValue::Int(_)) => {
+                    (ConstValue::Int(_) | ConstValue::Float(_), ConstValue::Float(_))
+                    | (ConstValue::Float(_), ConstValue::Int(_)) => {
                         pinewasm_num::comparison::eq(numeric(&lhs)?, numeric(&rhs)?)
                     }
                     _ => lhs == rhs,
                 };
-                Some(InputValue::Bool(equal == (op == BinOp::Eq)))
+                Some(ConstValue::Bool(equal == (op == BinOp::Eq)))
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let result = match (&lhs, &rhs) {
-                    (InputValue::Int(lhs), InputValue::Int(rhs)) => match op {
+                    (ConstValue::Int(lhs), ConstValue::Int(rhs)) => match op {
                         BinOp::Lt => lhs < rhs,
                         BinOp::Le => lhs <= rhs,
                         BinOp::Gt => lhs > rhs,
@@ -2089,11 +2494,11 @@ impl<'r> Analyzer<'r> {
                         }
                     }
                 };
-                Some(InputValue::Bool(result))
+                Some(ConstValue::Bool(result))
             }
             BinOp::And | BinOp::Or => match (lhs, rhs) {
-                (InputValue::Bool(lhs), InputValue::Bool(rhs)) => {
-                    Some(InputValue::Bool(if op == BinOp::And {
+                (ConstValue::Bool(lhs), ConstValue::Bool(rhs)) => {
+                    Some(ConstValue::Bool(if op == BinOp::And {
                         lhs && rhs
                     } else {
                         lhs || rhs
@@ -2105,31 +2510,30 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Fold a pure built-in call over its folded arguments, for
-    /// `const_input_value_from_hir`; `None` for a function that is not folded.
-    /// Kept out of that function for the same reason as `fold_const_binary`.
+    /// [`Self::fold_const_call`]; `None` for a function that is not folded.
     #[inline(never)]
-    fn fold_const_pure_call(func: PureFunc, values: &[InputValue]) -> Option<InputValue> {
+    fn fold_const_pure_call(func: PureFunc, values: &[ConstValue]) -> Option<ConstValue> {
         if !Self::folds_pure_call(func) {
             return None;
         }
         match func {
             PureFunc::MathAbs => match values.first()? {
-                InputValue::Int(value) => value.checked_abs().map(InputValue::Int),
+                ConstValue::Int(value) => value.checked_abs().map(ConstValue::Int),
                 value => finite_float(numeric(value)?.abs()),
             },
             PureFunc::MathMax
                 if values
                     .iter()
-                    .all(|value| matches!(value, InputValue::Int(_))) =>
+                    .all(|value| matches!(value, ConstValue::Int(_))) =>
             {
                 values
                     .iter()
                     .filter_map(|value| match value {
-                        InputValue::Int(value) => Some(*value),
+                        ConstValue::Int(value) => Some(*value),
                         _ => None,
                     })
                     .max()
-                    .map(InputValue::Int)
+                    .map(ConstValue::Int)
             }
             PureFunc::MathMax => {
                 let numbers = values.iter().map(numeric).collect::<Option<Vec<_>>>()?;
@@ -2138,11 +2542,11 @@ impl<'r> Analyzer<'r> {
             PureFunc::MathSqrt => finite_float(numeric(values.first()?)?.sqrt()),
             PureFunc::MathSin => finite_float(pinewasm_num::raw::sin(numeric(values.first()?)?)),
             PureFunc::ColorNew => {
-                let InputValue::Color { r, g, b, .. } = values.first()? else {
+                let ConstValue::Color { r, g, b, .. } = values.first()? else {
                     return None;
                 };
                 let transparency = numeric(values.get(1)?)?.clamp(0.0, 100.0);
-                Some(InputValue::Color {
+                Some(ConstValue::Color {
                     r: *r,
                     g: *g,
                     b: *b,
@@ -2153,7 +2557,7 @@ impl<'r> Analyzer<'r> {
                 let channel = |index: usize, max: f64| {
                     Some(numeric(values.get(index)?)?.round().clamp(0.0, max) as u8)
                 };
-                Some(InputValue::Color {
+                Some(ConstValue::Color {
                     r: channel(0, 255.0)?,
                     g: channel(1, 255.0)?,
                     b: channel(2, 255.0)?,
@@ -2165,7 +2569,7 @@ impl<'r> Analyzer<'r> {
                 let bottom_value = numeric(values.get(1)?)?;
                 let top_value = numeric(values.get(2)?)?;
                 let rgba = |index: usize| match values.get(index)? {
-                    InputValue::Color { r, g, b, t } => Some((*r, *g, *b, *t)),
+                    ConstValue::Color { r, g, b, t } => Some((*r, *g, *b, *t)),
                     _ => None,
                 };
                 let bottom = rgba(3)?;
@@ -2178,7 +2582,7 @@ impl<'r> Analyzer<'r> {
                 let interpolate = |from: u8, to: u8| {
                     (f64::from(from) + (f64::from(to) - f64::from(from)) * fraction).round() as u8
                 };
-                Some(InputValue::Color {
+                Some(ConstValue::Color {
                     r: interpolate(bottom.0, top.0),
                     g: interpolate(bottom.1, top.1),
                     b: interpolate(bottom.2, top.2),
@@ -2189,7 +2593,7 @@ impl<'r> Analyzer<'r> {
             | PureFunc::ColorGFloat
             | PureFunc::ColorBFloat
             | PureFunc::ColorTFloat => {
-                let InputValue::Color { r, g, b, t } = values.first()? else {
+                let ConstValue::Color { r, g, b, t } = values.first()? else {
                     return None;
                 };
                 finite_float(match func {
@@ -2201,35 +2605,35 @@ impl<'r> Analyzer<'r> {
             }
             PureFunc::Timestamp => Self::const_timestamp(values, 0),
             PureFunc::TimestampTz => {
-                let InputValue::String(timezone) = values.first()? else {
+                let ConstValue::String(timezone) = values.first()? else {
                     return None;
                 };
                 // A timezone PineWASM does not know is not folded;
                 // the interpreter stops on it.
-                let InputValue::Int(local) = Self::const_timestamp(values.get(1..7)?, 0)? else {
+                let ConstValue::Int(local) = Self::const_timestamp(values.get(1..7)?, 0)? else {
                     return None;
                 };
                 const MARGIN: i64 = 2 * 86_400_000;
                 if local <= i64::MIN + MARGIN || local >= i64::MAX - MARGIN {
                     return None;
                 }
-                let zone = pinewasm_tz::resolve(timezone)?;
-                Some(InputValue::Int(Self::utc_from_local_ms(&zone, local)))
+                let zone = pinewasm_tz::resolve(timezone.as_str())?;
+                Some(ConstValue::Int(Self::utc_from_local_ms(&zone, local)))
             }
             PureFunc::CastInt => match values.first()? {
-                InputValue::Int(value) => Some(InputValue::Int(*value)),
-                InputValue::Float(value) => Some(InputValue::Int(*value as i64)),
+                ConstValue::Int(value) => Some(ConstValue::Int(*value)),
+                ConstValue::Float(value) => Some(ConstValue::Int(*value as i64)),
                 _ => None,
             },
             PureFunc::CastFloat => finite_float(numeric(values.first()?)?),
             PureFunc::CastBool => match values.first()? {
-                InputValue::Bool(value) => Some(InputValue::Bool(*value)),
-                InputValue::Int(value) => Some(InputValue::Bool(*value != 0)),
-                InputValue::Float(value) => Some(InputValue::Bool(*value != 0.0)),
+                ConstValue::Bool(value) => Some(ConstValue::Bool(*value)),
+                ConstValue::Int(value) => Some(ConstValue::Bool(*value != 0)),
+                ConstValue::Float(value) => Some(ConstValue::Bool(*value != 0.0)),
                 _ => None,
             },
             PureFunc::CastColor => match values.first()? {
-                value @ InputValue::Color { .. } => Some(value.clone()),
+                value @ ConstValue::Color { .. } => Some(value.clone()),
                 _ => None,
             },
             _ => None,
@@ -2262,18 +2666,18 @@ impl<'r> Analyzer<'r> {
         )
     }
 
-    fn const_timestamp(values: &[InputValue], timezone_offset_seconds: i64) -> Option<InputValue> {
+    fn const_timestamp(values: &[ConstValue], timezone_offset_seconds: i64) -> Option<ConstValue> {
         if values.len() != 6 {
             return None;
         }
         let mut fields = [0i64; 6];
         for (field, value) in fields.iter_mut().zip(values) {
-            let InputValue::Int(value) = value else {
+            let ConstValue::Int(value) = value else {
                 return None;
             };
             *field = *value;
         }
-        Self::epoch_ms_from_civil(fields, timezone_offset_seconds).map(InputValue::Int)
+        Self::epoch_ms_from_civil(fields, timezone_offset_seconds).map(ConstValue::Int)
     }
 
     pub(crate) fn epoch_ms_from_civil(
@@ -2506,8 +2910,14 @@ impl<'r> Analyzer<'r> {
                 Some(v) => values.push(v),
                 None => ok = false,
             }
+            // Each of the others would lack its text too, with an error of its own.
+            if !ok && self.const_text_is_spent() {
+                break;
+            }
         }
-        ok.then_some(values)
+        // A function repeats the list for each call, and a number takes room too.
+        let bytes = std::mem::size_of_val(values.as_slice());
+        (ok && self.copy_const_text(bytes, arg.span())).then_some(values)
     }
 
     /// A const string argument (`title`, tooltip/layout fields). `E0230` on a
@@ -2703,6 +3113,48 @@ mod description_limit_tests {
         assert_eq!(analyzer.active_origin(&both(large, unknown)).inputs, [7]);
     }
 
+    /// Each variable has a description of its own, so the large ones of a script
+    /// have a limit together. A small one takes no more than its variable does.
+    #[test]
+    fn the_large_descriptions_of_a_script_share_one_limit() {
+        let mut analyzer = Analyzer::new(
+            BuiltinRegistry::standard_ref(),
+            ImportedLibraries::default(),
+        );
+        let input = HirExpr {
+            kind: HirExprKind::ReadInput { input: 7 },
+            ..read(SymbolId(0))
+        };
+        let origin = analyzer.active_origin(&input);
+        analyzer.record_active_origin(SymbolId(0), origin, false);
+        for step in 1..=9 {
+            let previous = read(SymbolId(step - 1));
+            let origin = analyzer.active_origin(&both(previous.clone(), previous));
+            analyzer.record_active_origin(SymbolId(step), origin, false);
+        }
+        let is_complete = |expr: &HirExpr| {
+            matches!(
+                analyzer.describe_for_host(expr),
+                HostDescription::Complete(_)
+            )
+        };
+        // 2,047 nodes each time, after 1,916 for the large ones of the chain.
+        let large = both(read(SymbolId(9)), read(SymbolId(9)));
+        let described = (0..1_000).take_while(|_| is_complete(&large)).count();
+        assert_eq!(
+            described,
+            (MAX_DESCRIBED_NODES_PER_SCRIPT - 1_916) / 2_047 + 1
+        );
+        assert_eq!(
+            analyzer.describe_for_host(&large),
+            HostDescription::TooLarge
+        );
+        // What was described before stays, and so does what is small.
+        assert!(is_complete(&read(SymbolId(9))));
+        assert!(is_complete(&both(read(SymbolId(4)), read(SymbolId(4)))));
+        assert!(!is_complete(&both(read(SymbolId(5)), read(SymbolId(5)))));
+    }
+
     /// Text counts by its length, so a chain cannot pile up long strings.
     #[test]
     fn long_text_counts_toward_the_limit() {
@@ -2711,7 +3163,7 @@ mod description_limit_tests {
             ImportedLibraries::default(),
         );
         let text = |bytes: usize| HirExpr {
-            kind: HirExprKind::ConstString("x".repeat(bytes)),
+            kind: HirExprKind::ConstString("x".repeat(bytes).into()),
             ty: Type::String,
             ..read(SymbolId(0))
         };

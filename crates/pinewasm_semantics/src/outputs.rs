@@ -14,7 +14,7 @@ impl<'r> Analyzer<'r> {
         if expr.qualifier != Qualifier::Const || expr.ty != Type::Int {
             return;
         }
-        if let Some(InputValue::Int(value)) = self.const_input_value_from_hir(expr) {
+        if let Ok(ConstValue::Int(value)) = self.fold_const(expr) {
             if !(0..=16).contains(&value) {
                 self.error(
                     codes::E0219,
@@ -32,7 +32,7 @@ impl<'r> Analyzer<'r> {
         if expr.qualifier != Qualifier::Const || expr.ty != Type::Int {
             return;
         }
-        let Some(InputValue::Int(value)) = self.const_input_value_from_hir(expr) else {
+        let Ok(ConstValue::Int(value)) = self.fold_const(expr) else {
             return;
         };
         if value < 1 {
@@ -184,7 +184,7 @@ impl<'r> Analyzer<'r> {
             },
         };
 
-        let bind: &StyleBinder<'_> = &|expr| self.input_active_expr_from_hir(expr);
+        let bind: &StyleBinder<'_> = &|expr| self.bind_style_value(expr, 1);
         let mut style = DisplayStyle::default();
         style.source_order =
             Some((self.plots.len() + self.visuals.len() + self.fills.len()) as u32);
@@ -512,7 +512,7 @@ impl<'r> Analyzer<'r> {
             }
             return None;
         }
-        let message = self.analyze_expr_expecting(&args[0], Some(&Type::String));
+        let message = self.analyze_expr_expecting(args[0], Some(&Type::String));
         if !message.ty.is_error() && message.ty != Type::String {
             self.error(
                 codes::E0205,
@@ -526,7 +526,7 @@ impl<'r> Analyzer<'r> {
         }
         let freq = match args.get(1) {
             None => HirExpr {
-                kind: HirExprKind::ConstString("alert.freq_once_per_bar".to_string()),
+                kind: HirExprKind::ConstString("alert.freq_once_per_bar".into()),
                 ty: Type::String,
                 qualifier: Qualifier::Const,
                 span,
@@ -594,7 +594,7 @@ impl<'r> Analyzer<'r> {
         let str_or_default = |this: &mut Self, arg: Option<&ast::Expr>, default: &str| -> HirExpr {
             match arg {
                 None => HirExpr {
-                    kind: HirExprKind::ConstString(default.to_string()),
+                    kind: HirExprKind::ConstString(default.into()),
                     ty: Type::String,
                     qualifier: Qualifier::Const,
                     span,
@@ -616,8 +616,8 @@ impl<'r> Analyzer<'r> {
                 }
             }
         };
-        let title = str_or_default(self, bound[1].as_ref(), "");
-        let message = str_or_default(self, bound[2].as_ref(), "");
+        let title = str_or_default(self, bound[1], "");
+        let message = str_or_default(self, bound[2], "");
         self.add_plot_counts(1, span);
         Some(HirStmt::AlertCondition {
             condition,
@@ -837,8 +837,13 @@ impl<'r> Analyzer<'r> {
             checked.push(Some(checked_arg));
         }
 
+        // Each of the four values of a candle or a bar is an output with the style.
+        let outputs = match kind {
+            DisplayKind::PlotCandle | DisplayKind::PlotBar => 4,
+            _ => 1,
+        };
         let mut style = display_style_for_call(kind, param_names, &bound, &checked, &|expr| {
-            self.input_active_expr_from_hir(expr)
+            self.bind_style_value(expr, outputs)
         });
         self.bind_runtime_style_fallbacks(&mut style, param_names, &checked);
         style.source_order =
@@ -885,7 +890,7 @@ impl<'r> Analyzer<'r> {
                 let Some((_, Some(id))) = end else {
                     continue;
                 };
-                let arg_span = bound[index].as_ref().map_or(span, ast::Expr::span);
+                let arg_span = bound[index].map_or(span, ast::Expr::span);
                 for root in self.plot_handle_persistent_roots(id) {
                     self.persistent_fill_endpoints.push(PersistentFillEndpoint {
                         root,
@@ -918,7 +923,7 @@ impl<'r> Analyzer<'r> {
                                 "`fill` argument `{}` does not name one `{call}` call",
                                 param_names[index]
                             ),
-                            bound[index].as_ref().map_or(span, ast::Expr::span),
+                            bound[index].map_or(span, ast::Expr::span),
                             format!(
                                 "pass a variable that holds one `{call}` result and is not reassigned"
                             ),
@@ -1290,9 +1295,8 @@ impl<'r> Analyzer<'r> {
                 mask != pinewasm_hir::display_set::ALL_MASK
                     && mask & pinewasm_hir::display_set::PINE_SCREENER_MASK != 0
             }) || self
-                .input_active_expr_from_hir(&hir)
-                .as_ref()
-                .is_some_and(has_explicit_pine_screener))
+                .host_description(&hir)
+                .is_some_and(|described| has_explicit_pine_screener(&described.expression)))
         {
             self.error(
                 codes::E0205,
@@ -1351,7 +1355,7 @@ impl<'r> Analyzer<'r> {
             }
             return None;
         }
-        let message = self.analyze_expr_expecting(&args[0], Some(&Type::String));
+        let message = self.analyze_expr_expecting(args[0], Some(&Type::String));
         if !message.ty.is_error() && message.ty != Type::String {
             self.error(
                 codes::E0205,
@@ -1450,7 +1454,7 @@ impl<'r> Analyzer<'r> {
             span,
         };
         let const_string = |value: &str, span: Span| HirExpr {
-            kind: HirExprKind::ConstString(value.to_string()),
+            kind: HirExprKind::ConstString(value.into()),
             ty: Type::String,
             qualifier: Qualifier::Const,
             span,
@@ -1542,9 +1546,7 @@ impl<'r> Analyzer<'r> {
                 {
                     match arg {
                         None => HirExpr {
-                            kind: HirExprKind::ConstString(
-                                "strategy.percent_of_equity".to_string(),
-                            ),
+                            kind: HirExprKind::ConstString("strategy.percent_of_equity".into()),
                             ty: Type::String,
                             qualifier: Qualifier::Const,
                             span,
@@ -1772,7 +1774,7 @@ impl<'r> Analyzer<'r> {
             "expected a strategy_direction value",
         );
         HirExpr {
-            kind: HirExprKind::ConstString(String::new()),
+            kind: HirExprKind::ConstString("".into()),
             ty: Type::Error,
             qualifier: h.qualifier,
             span,
@@ -1898,7 +1900,7 @@ impl<'r> Analyzer<'r> {
     pub(crate) fn check_call_args(
         &mut self,
         func: &BuiltinFunction,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         callee_span: Span,
         call_span: Span,
     ) -> Option<Vec<HirExpr>> {

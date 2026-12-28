@@ -71,6 +71,10 @@ pub enum ValidationError {
     Metadata(String),
     #[error("function `{function}`: {message}")]
     Structure { function: String, message: String },
+    /// The program may be right, but it is too large to check
+    /// ([`MAX_VALIDATION_ABSTRACT_CELLS`]).
+    #[error("function `{function}`: abstract stack analysis exceeds the {MAX_VALIDATION_ABSTRACT_CELLS}-cell complexity limit")]
+    TooLarge { function: String },
     #[error("function `{function}` at {offset:04}: {message}")]
     AtInstruction {
         function: String,
@@ -704,7 +708,7 @@ fn validate_rendering_bindings(program: &CsilProgram, errors: &mut Vec<Validatio
         .chain(program.fills.iter().map(|fill| (&fill.style, true, false)))
     {
         let mut seen = std::collections::HashSet::new();
-        let mut color_sources = Vec::new();
+        let mut color_sources = std::collections::HashSet::new();
         if !fill && style.fill_color_mode.is_some() {
             errors.push(ValidationError::Metadata(
                 "fill color mode belongs only to fill outputs".into(),
@@ -784,20 +788,23 @@ fn validate_rendering_bindings(program: &CsilProgram, errors: &mut Vec<Validatio
             } else {
                 style.kind.color_roles()
             };
+            // A compiled source never carries a resolved color, so one that
+            // does is invalid by itself and repeats nothing.
+            let repeated = entry.resolved_color.is_none()
+                && !color_sources.insert((entry.role, entry.source.key()));
             if !allowed.contains(&entry.role)
                 || matches!(
                     entry.role,
                     pinewasm_hir::PlotColorRole::TopValue
                         | pinewasm_hir::PlotColorRole::BottomValue
                 )
-                || color_sources.contains(&entry)
+                || repeated
                 || entry.resolved_color.is_some()
             {
                 errors.push(ValidationError::Metadata(
                     "invalid or duplicate automatic color source role".into(),
                 ));
             }
-            color_sources.push(entry);
             let valid = match entry.source {
                 pinewasm_hir::StyleColorSource::Constant { t, .. } => {
                     t.is_finite() && (0.0..=100.0).contains(&t)
@@ -1109,6 +1116,8 @@ fn validate_rendering_ownership(program: &CsilProgram, errors: &mut Vec<Validati
 /// may hold no request program, read no request, and have no effect but its
 /// plots, and its inputs must be inputs of `program`.
 fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
+    // Which outputs of each program may hold a fraction, where the program is right.
+    let mut fractional = vec![None; program.request_programs.len()];
     for (index, request) in program.request_programs.iter().enumerate() {
         let before = errors.len();
         let child = &request.program;
@@ -1157,11 +1166,12 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
             continue;
         }
         if let Err(own) = validate_program(child) {
-            errors.extend(
-                own.into_iter().map(|error| {
-                    ValidationError::Header(format!("request program {index}: {error}"))
-                }),
-            );
+            errors.extend(own.into_iter().map(|error| match error {
+                ValidationError::TooLarge { function } => ValidationError::TooLarge {
+                    function: format!("{function} (request program {index})"),
+                },
+                error => ValidationError::Header(format!("request program {index}: {error}")),
+            }));
             continue;
         }
         if let Some(output) = mistyped_output(request) {
@@ -1170,19 +1180,40 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
             )));
             continue;
         }
-        // A read that hides a fraction would lose it in a compiled module.
-        let fractional = crate::fraction::fractional_outputs(request);
-        let mut code = program.functions.iter().flat_map(|function| &function.code);
-        if code.any(|instr| {
-            matches!(instr, CsilInstr::ReadRequestProgram { program, output, fraction, .. }
-                if *program as usize == index
-                    && fractional.get(*output as usize).is_some_and(|own| own != fraction))
-        }) {
-            errors.push(ValidationError::Header(format!(
-                "request program {index}: a read does not say whether its output may hold a fraction"
-            )));
-        }
+        fractional[index] = Some(crate::fraction::fractional_outputs(request));
     }
+    // A read that hides a fraction would lose it in a compiled module.
+    let code = program.functions.iter().flat_map(|function| &function.code);
+    for index in misread_programs(code, &fractional) {
+        errors.push(ValidationError::Header(format!(
+            "request program {index}: a read does not say whether its output may hold a fraction"
+        )));
+    }
+}
+
+/// The request programs that some read in `code` says something else about than
+/// `fractional` does, which has the outputs of each of them that may hold a fraction.
+/// One pass, because a script can have thousands of requests and hundreds of thousands
+/// of instructions.
+fn misread_programs<'a>(
+    code: impl Iterator<Item = &'a CsilInstr>,
+    fractional: &[Option<Vec<bool>>],
+) -> std::collections::BTreeSet<usize> {
+    let misread = |instr: &CsilInstr| {
+        let CsilInstr::ReadRequestProgram {
+            program,
+            output,
+            fraction,
+            ..
+        } = instr
+        else {
+            return None;
+        };
+        let index = *program as usize;
+        let own = fractional.get(index)?.as_ref()?.get(*output as usize)?;
+        (own != fraction).then_some(index)
+    };
+    code.filter_map(misread).collect()
 }
 
 /// The first int or bool output of a request program whose plot may take
@@ -3109,11 +3140,8 @@ pub(crate) fn ta_binding_default<S: TaStateFacts, I: InputDefaultFacts>(
 fn height_error(name: &str, error: HeightErr, state_count: usize) -> ValidationError {
     let message = match error.kind {
         HeightErrKind::ComplexityLimit => {
-            return ValidationError::Structure {
+            return ValidationError::TooLarge {
                 function: name.to_string(),
-                message: format!(
-                    "abstract stack analysis exceeds the {MAX_VALIDATION_ABSTRACT_CELLS}-cell complexity limit"
-                ),
             };
         }
         HeightErrKind::Underflow { pops, height } => {
@@ -3764,23 +3792,35 @@ pub(crate) fn ta_formula_default(
 /// carries the [placeholder](CsilProgram::ta_call_input_placeholder).
 fn expected_binding_default(
     program: &CsilProgram,
+    formulas: &FormulaRows<'_>,
     binding: &pinewasm_hir::TaInputBinding,
 ) -> Option<i64> {
-    legal_binding_default(program, binding).or_else(|| program.ta_call_input_placeholder(binding))
+    legal_binding_default(program, formulas, binding)
+        .or_else(|| program.ta_call_input_placeholder(binding))
+}
+
+/// The first formula row of each target. A script of 2 KB can have thousands of
+/// rows, so what is asked for each of them must not search all of them.
+type FormulaRows<'a> =
+    std::collections::HashMap<pinewasm_hir::TaInputTarget, &'a [pinewasm_hir::TaFormulaOp]>;
+
+fn formula_rows(program: &CsilProgram) -> FormulaRows<'_> {
+    let mut rows = FormulaRows::new();
+    for formula in &program.ta_input_formulas {
+        rows.entry(formula.target).or_insert(&formula.ops);
+    }
+    rows
 }
 
 /// The legal value the input defaults give a binding's target, if any.
 fn legal_binding_default(
     program: &CsilProgram,
+    formulas: &FormulaRows<'_>,
     binding: &pinewasm_hir::TaInputBinding,
 ) -> Option<i64> {
-    match program
-        .ta_input_formulas
-        .iter()
-        .find(|formula| formula.target == binding.target)
-    {
-        Some(formula) => {
-            let value = ta_formula_default(&formula.ops, &program.inputs)?;
+    match formulas.get(&binding.target) {
+        Some(ops) => {
+            let value = ta_formula_default(ops, &program.inputs)?;
             let (min, max) = program.ta_input_bounds(binding)?;
             (min <= value && value <= max).then_some(value)
         }
@@ -3848,7 +3888,11 @@ fn collect_input_targets(program: &CsilProgram) -> Vec<pinewasm_hir::TaInputTarg
 /// equal their table row, a `TaInput` must not read only the first input of
 /// a formula target, a `State` formula target needs a user, and a program
 /// declares the ABI required by its formulas and call-validated lengths.
-fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
+fn validate_ta_input_formulas(
+    program: &CsilProgram,
+    formulas: &FormulaRows<'_>,
+    errors: &mut Vec<ValidationError>,
+) {
     let bad = |errors: &mut Vec<ValidationError>, detail: String| {
         errors.push(ValidationError::Header(format!(
             "invalid TA input formula: {detail}"
@@ -3905,6 +3949,17 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
         }
         _ => {}
     }
+    // The first binding of each target, and whether it is the only one.
+    let mut bindings = std::collections::HashMap::new();
+    for binding in &program.ta_input_bindings {
+        bindings
+            .entry(binding.target)
+            .and_modify(|(_, only)| *only = false)
+            .or_insert((binding, true));
+    }
+    let read = (!formulas.is_empty()).then(|| crate::ta_inputs::ReadTargets::of(program));
+    let inline_targets: std::collections::HashSet<_> =
+        inline.iter().filter_map(|(target, _)| *target).collect();
     let mut targets = std::collections::HashSet::new();
     for formula in &program.ta_input_formulas {
         if !targets.insert(formula.target) {
@@ -3915,35 +3970,25 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
             continue;
         }
         let first = pinewasm_hir::ta_formula_first_input(&formula.ops);
-        let mut bindings = program
-            .ta_input_bindings
-            .iter()
-            .filter(|binding| binding.target == formula.target);
-        let binding = bindings.next();
-        if bindings.next().is_some()
-            || !binding.is_some_and(|binding| Some(binding.input) == first && !binding.negated)
-        {
-            bad(
-                errors,
-                "target needs exactly one binding to the formula's first input".into(),
-            );
-            continue;
-        }
-        let binding = binding.expect("checked above");
+        let binding = match bindings.get(&formula.target) {
+            Some((binding, true)) if Some(binding.input) == first && !binding.negated => *binding,
+            _ => {
+                bad(
+                    errors,
+                    "target needs exactly one binding to the formula's first input".into(),
+                );
+                continue;
+            }
+        };
         if program.ta_input_bounds(binding).is_none() {
             bad(errors, "target is not an integer TA parameter".into());
             continue;
         }
         if let pinewasm_hir::TaInputTarget::State { state, .. } = formula.target {
-            let chart_user = program.functions.iter().any(|function| {
-                function.code.iter().any(|instr| {
-                    crate::history_binding_walk::ta_target_read(instr)
-                        .is_some_and(|read| read.reads(formula.target))
-                })
-            });
-            let request_user = inline
-                .iter()
-                .any(|(target, _)| *target == Some(formula.target));
+            let chart_user = read
+                .as_ref()
+                .is_some_and(|read| read.on_chart(formula.target));
+            let request_user = inline_targets.contains(&formula.target);
             if !chart_user && !request_user {
                 bad(
                     errors,
@@ -3954,11 +3999,7 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
     }
     for (target, ops) in &inline {
         if let Some(target) = target {
-            let row = program
-                .ta_input_formulas
-                .iter()
-                .find(|formula| formula.target == *target);
-            if !row.is_some_and(|row| row.ops == *ops) {
+            if formulas.get(target) != Some(ops) {
                 bad(
                     errors,
                     "secondary-context formula differs from its table row".into(),
@@ -4018,6 +4059,15 @@ fn invalid_call_binding(
 
 struct BindingContext<'a> {
     program: &'a CsilProgram,
+    formulas: FormulaRows<'a>,
+}
+impl<'a> BindingContext<'a> {
+    fn new(program: &'a CsilProgram) -> Self {
+        Self {
+            program,
+            formulas: formula_rows(program),
+        }
+    }
 }
 impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<ValidationError>>
     for BindingContext<'_>
@@ -4107,13 +4157,16 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
         global_scan::secondary(self.program, Secondary(map)).0
     }
     fn finish_secondary(&self, secondary: &SecondaryMap, errors: &mut Vec<ValidationError>) {
-        let program = self.program;
+        if secondary.is_empty() {
+            return;
+        }
+        let bindings = self.program.ta_input_bindings.iter();
+        let bound: std::collections::HashSet<_> = bindings
+            .filter(|binding| !binding.negated)
+            .map(|binding| (binding.target, binding.input))
+            .collect();
         for (target, (input, _, count)) in secondary {
-            if *count == usize::MAX
-                || !program.ta_input_bindings.iter().any(|binding| {
-                    binding.target == *target && binding.input == *input && !binding.negated
-                })
-            {
+            if *count == usize::MAX || !bound.contains(&(*target, *input)) {
                 errors.push(ValidationError::Header(
                     "secondary-context TA input has no matching binding".into(),
                 ));
@@ -4213,7 +4266,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
         let default = if float_rule {
             program.resolve_ta_input(binding, None)
         } else {
-            expected_binding_default(program, binding)
+            expected_binding_default(program, &self.formulas, binding)
         };
         let Some(default) = default else {
             bad(errors, "invalid TA parameter or default");
@@ -4250,8 +4303,9 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
     }
 }
 fn validate_ta_input_bindings(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
-    binding_state::run(&BindingContext { program }, errors);
-    validate_ta_input_formulas(program, errors);
+    let context = BindingContext::new(program);
+    binding_state::run(&context, errors);
+    validate_ta_input_formulas(program, &context.formulas, errors);
 }
 
 #[cfg(test)]
@@ -4432,13 +4486,13 @@ mod binding_state_diff_tests {
         p.ta_input_bindings.push(malformed);
         assert_eq!(binding_state::count(&p), 2);
         assert_eq!(
-            binding_state::Stages::binding_count(&BindingContext { program: &p }),
+            binding_state::Stages::binding_count(&BindingContext::new(&p)),
             2
         );
         p.ta_input_bindings.clear();
         assert_eq!(binding_state::count(&p), 0);
         assert_eq!(
-            binding_state::Stages::binding_count(&BindingContext { program: &p }),
+            binding_state::Stages::binding_count(&BindingContext::new(&p)),
             0
         );
     }
@@ -4463,7 +4517,7 @@ mod binding_native_empty_tests {
     fn actual_empty_stages_preserve_existing_diagnostics() {
         let p = compile("//@version=6\nindicator(\"empty\")\nplot(close)");
         assert!(p.ta_input_bindings.is_empty());
-        let context = BindingContext { program: &p };
+        let context = BindingContext::new(&p);
         let secondary = context.new_secondary();
         assert!(secondary.is_empty());
         assert!(context.scan_secondary(secondary).is_empty());
@@ -4494,7 +4548,7 @@ mod binding_native_empty_tests {
         let mut additional = p.functions[0].clone();
         additional.name = "unreachable-extra".into();
         p.functions.push(additional);
-        let context = BindingContext { program: &p };
+        let context = BindingContext::new(&p);
         let secondary = SecondaryMap::from([(target, (19, 23, 2))]);
         let slots = SlotsMap::from([(target, (3, 29))]);
         assert_eq!(context.scan_secondary(secondary.clone()), secondary);
@@ -4505,7 +4559,7 @@ mod binding_native_empty_tests {
         let mut p = bound_program();
         let target = p.ta_input_bindings[0].target;
         p.ta_input_bindings.clear();
-        let context = BindingContext { program: &p };
+        let context = BindingContext::new(&p);
         let secondary = SecondaryMap::from([(target, (0, 3, 1))]);
         let mut errors = vec![ValidationError::Header("prefix".into())];
         context.finish_secondary(&secondary, &mut errors);
@@ -4534,7 +4588,7 @@ mod binding_native_empty_tests {
             function.code = vec![CsilInstr::Return];
         }
         p.functions[0].code.push(window);
-        let context = BindingContext { program: &p };
+        let context = BindingContext::new(&p);
         let slots = context.scan_slots(context.collect_slots());
         assert_eq!(slots[&target], (1, 3));
 
@@ -4550,7 +4604,7 @@ mod binding_native_empty_tests {
             function.code = vec![CsilInstr::Return];
         }
         security.functions[0].code.push(row);
-        let context = BindingContext { program: &security };
+        let context = BindingContext::new(&security);
         assert!(!context.scan_secondary(context.new_secondary()).is_empty());
     }
 }

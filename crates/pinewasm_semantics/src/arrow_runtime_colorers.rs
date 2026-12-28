@@ -23,7 +23,7 @@ impl Analyzer<'_> {
             } => {
                 if matches!(
                     self.arrow_scalar(expr, &flow.values),
-                    Scalar::Value(InputValue::Bool(_))
+                    Scalar::Value(ConstValue::Bool(_))
                 ) {
                     Vec::new()
                 } else {
@@ -36,8 +36,8 @@ impl Analyzer<'_> {
                 then_e,
                 else_e,
             } => match self.arrow_scalar(cond, &flow.values) {
-                Scalar::Value(InputValue::Bool(true)) => vec![cond, then_e],
-                Scalar::Value(InputValue::Bool(false)) => vec![cond, else_e],
+                Scalar::Value(ConstValue::Bool(true)) => vec![cond, then_e],
+                Scalar::Value(ConstValue::Bool(false)) => vec![cond, else_e],
                 _ => vec![cond, then_e, else_e],
             },
             HirExprKind::IntToFloat(expr)
@@ -215,10 +215,10 @@ impl Analyzer<'_> {
                     flow,
                     mutable,
                 ) {
-                    Scalar::Value(InputValue::Bool(true)) => {
+                    Scalar::Value(ConstValue::Bool(true)) => {
                         self.arrow_colorer_body(then_branch, flow, mutable, changed, collect_only);
                     }
-                    Scalar::Value(InputValue::Bool(false)) => {
+                    Scalar::Value(ConstValue::Bool(false)) => {
                         self.arrow_colorer_body(else_branch, flow, mutable, changed, collect_only);
                     }
                     condition => {
@@ -293,7 +293,11 @@ impl Analyzer<'_> {
         }
     }
 
-    pub(crate) fn finalize_arrow_runtime_colorers(&mut self, body: &[HirStmt]) {
+    pub(crate) fn finalize_arrow_runtime_colorers(
+        &mut self,
+        body: &[HirStmt],
+        mutable: &HashSet<SymbolId>,
+    ) {
         if !self
             .plots
             .iter()
@@ -301,11 +305,10 @@ impl Analyzer<'_> {
         {
             return;
         }
-        let mutable = self.mutable_arrow_persistent_symbols(body);
         self.arrow_colorer_body(
             body,
             &mut Flow::default(),
-            &mutable,
+            mutable,
             &mut HashSet::new(),
             false,
         );

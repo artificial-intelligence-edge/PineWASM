@@ -1136,7 +1136,7 @@ impl<'r> Analyzer<'r> {
             self.functions
                 .entry(def.name.name.clone())
                 .or_default()
-                .push(def.clone());
+                .push(Rc::new(def.clone()));
         }
     }
 
@@ -1215,7 +1215,7 @@ impl<'r> Analyzer<'r> {
             );
             return;
         }
-        overloads.push(def.clone());
+        overloads.push(Rc::new(def.clone()));
     }
 
     /// The canonical receiver-type key for a method's declared receiver, or
@@ -1307,18 +1307,13 @@ impl<'r> Analyzer<'r> {
                 } else {
                     seen.insert(variant.name.name.as_str(), variant.name.span);
                     variants.push(EnumVariantInfo {
-                        name: variant.name.name.clone(),
-                        title: variant.title.clone(),
+                        name: variant.name.name.as_str().into(),
+                        title: variant.title.as_deref().map(Text::from),
                     });
                 }
             }
-            self.enums.insert(
-                enum_name,
-                EnumInfo {
-                    variants,
-                    name_span: decl.name.span,
-                },
-            );
+            self.enums
+                .insert(enum_name, EnumInfo::new(variants, decl.name.span));
         }
     }
 
@@ -1406,14 +1401,8 @@ impl<'r> Analyzer<'r> {
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
             });
-            self.types.insert(
-                type_name,
-                TypeInfo {
-                    type_id,
-                    fields,
-                    name_span: decl.name.span,
-                },
-            );
+            self.types
+                .insert(type_name, TypeInfo::new(type_id, fields, decl.name.span));
         }
     }
 
@@ -2077,12 +2066,10 @@ impl<'r> Analyzer<'r> {
         // changes it; such aliases are accepted for `group`/`inline`.
         // Reassignment clears this stamp below. Keep `varip` excluded because
         // it may change during intrabar execution.
-        let (const_input_value, long_const_string) = if !is_varip && !known_carried_scalar {
-            let value = self.const_input_value_from_hir(&value_hir);
-            let too_long = value.is_none() && self.lacks_long_const_string(&value_hir);
-            (value, too_long)
+        let const_value = if !is_varip && !known_carried_scalar {
+            self.fold_const(&value_hir)
         } else {
-            (None, false)
+            Err(Unfolded::Other)
         };
         // A held display set loses how it was written, and the inline input
         // rule depends on that (see `input_display_bits`). Keep the inline
@@ -2092,8 +2079,8 @@ impl<'r> Analyzer<'r> {
         } else {
             None
         };
-        let held_input_display_bits = match &const_input_value {
-            Some(_) if declared_ty.is_plot_display() => self.input_display_bits(value),
+        let held_input_display_bits = match &const_value {
+            Ok(_) if declared_ty.is_plot_display() => self.input_display_bits(value),
             _ => None,
         };
         let const_accessor_stable =
@@ -2132,7 +2119,7 @@ impl<'r> Analyzer<'r> {
         };
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
-        self.symbols.push(Symbol {
+        self.add_symbol(Symbol {
             id,
             name: name.name.clone(),
             ty: declared_ty,
@@ -2178,12 +2165,7 @@ impl<'r> Analyzer<'r> {
         if !plot_handle_roots.is_empty() {
             self.plot_handle_roots.insert(id, plot_handle_roots);
         }
-        if let Some(value) = const_input_value {
-            self.const_input_values.insert(id, value);
-        }
-        if long_const_string {
-            self.long_const_strings.insert(id);
-        }
+        self.keep_folded(id, const_value);
         if let Some(mask) = default_display_mask {
             self.default_display_masks.insert(id, mask);
         }
@@ -2918,7 +2900,7 @@ impl<'r> Analyzer<'r> {
         }
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
-        self.symbols.push(Symbol {
+        self.add_symbol(Symbol {
             id,
             name: name.name.clone(),
             ty,
@@ -3883,7 +3865,7 @@ impl<'r> Analyzer<'r> {
         self.scopes.push(HashMap::new());
         let counter_id = SymbolId(self.symbols.len() as u32);
         let counter_slot = SeriesSlot(counter_id.0);
-        self.symbols.push(Symbol {
+        self.add_symbol(Symbol {
             id: counter_id,
             name: for_stmt.counter.name.clone(),
             ty: counter_ty,

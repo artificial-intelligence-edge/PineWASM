@@ -15,6 +15,7 @@ mod calls;
 mod collections;
 mod const_color_accessors;
 mod drawings;
+mod expansion_size;
 mod exprs;
 mod for_bound;
 mod inputs;
@@ -30,6 +31,7 @@ mod requests;
 mod stmts;
 mod suggestions;
 mod ta;
+mod ta_input_rows;
 
 pub use registry::{
     generic_input_source_params, BuiltinConstant, BuiltinFunction, BuiltinFunctionKind,
@@ -40,7 +42,10 @@ pub use registry::{
     VWAP_PARAM_NAMES,
 };
 
-use inputs::{ActiveOrigin, DescriptionSize, HostDescription, MAX_REQUEST_SELECTOR_BYTES};
+use inputs::{
+    ActiveOrigin, ConstValue, DescriptionSize, HostDescription, Unfolded,
+    MAX_REQUEST_SELECTOR_BYTES,
+};
 use pinewasm_hir::drawing::{CellAttr, DrawDefault, DrawKind};
 use pinewasm_hir::{
     input_active_call_is_supported, BinOp, BoundStyleScalar, BuiltinSeries, CollectionFunc,
@@ -50,7 +55,7 @@ use pinewasm_hir::{
     InputDisplay, InputKind, InputValue, InputWidget, LogLevel, MarkerLocation, MarkerShape,
     MarkerSize, ObjectTypeDecl, OhlcField, OrderKind, PlotColorRole, PlotDisplay, PlotInfo,
     PlotLineStyle, PlotSlot, PlotStyleKind, PureFunc, Qualifier, RequestFunc, SeriesSlot,
-    StrategyInfo, Symbol, SymbolId, TaFunc, TaStateDecl, Type, UnOp, UnsupportedVisualOption,
+    StrategyInfo, Symbol, SymbolId, TaFunc, TaStateDecl, Text, Type, UnOp, UnsupportedVisualOption,
     VisualInfo, VisualSlot, MAX_INPUT_ACTIVE_STRING_BYTES, STRATEGY_DECL_PARAMS,
     STR_FORMAT_MAX_ARGS,
 };
@@ -58,6 +63,7 @@ use pinewasm_span::{codes, Diagnostic, Diagnostics, Span};
 use pinewasm_syntax as ast;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use ta_input_rows::TaInputRows;
 mod arrow_runtime_colorers;
 mod arrow_static_colors;
 mod automatic_colors;
@@ -139,9 +145,7 @@ fn analyze_into(
         analyzer.report_request_default_lengths();
     }
     analyzer.finalize_automatic_colors(&body);
-    analyzer.finalize_arrow_static_colors(&body);
-    analyzer.finalize_arrow_runtime_colorers(&body);
-    analyzer.finalize_ohlc_body_style(&body);
+    analyzer.finalize_inline_colors(&body);
     AnalysisResult {
         hir: HirProgram {
             indicator: analyzer.indicator,
@@ -153,8 +157,8 @@ fn analyze_into(
             visuals: analyzer.visuals,
             fills: analyzer.fills,
             ta_states: analyzer.ta_states,
-            ta_input_bindings: analyzer.ta_input_bindings,
-            ta_input_formulas: analyzer.ta_input_formulas,
+            ta_input_bindings: analyzer.ta_input_bindings.into_rows(),
+            ta_input_formulas: analyzer.ta_input_formulas.into_rows(),
             inputs: analyzer.inputs,
             object_types: analyzer.object_types,
             request_programs,
@@ -325,9 +329,9 @@ struct Analyzer<'r> {
     /// Engine-backed stateful call sites declared so far, in syntactic
     /// order; each successful site allocates the next `TaStateId`.
     ta_states: Vec<TaStateDecl>,
-    ta_input_bindings: Vec<pinewasm_hir::TaInputBinding>,
+    ta_input_bindings: TaInputRows<pinewasm_hir::TaInputBinding>,
     /// Calculated integer TA parameters; each target also has a binding row.
-    ta_input_formulas: Vec<pinewasm_hir::TaInputFormula>,
+    ta_input_formulas: TaInputRows<pinewasm_hir::TaInputFormula>,
     /// Where each input-bound TA parameter was written, for a `W0010` when a
     /// request for another symbol keeps its default.
     ta_input_sites: HashMap<pinewasm_hir::TaInputTarget, TaInputSite>,
@@ -353,7 +357,7 @@ struct Analyzer<'r> {
     /// symbol. Input metadata is compile-time data, so documented const
     /// arguments must be able to see through aliases without weakening the
     /// qualifier requirement to input/simple/series.
-    const_input_values: HashMap<SymbolId, InputValue>,
+    const_input_values: HashMap<SymbolId, ConstValue>,
     /// A user function result can be const but cannot supply an input default.
     /// Count resolved calls and reads of their aliases during analysis, before
     /// inlining and short-circuit lowering erase them. Each initializer and
@@ -362,9 +366,14 @@ struct Analyzer<'r> {
     /// The subset of `const_input_values` derived from user function results.
     consts_from_user_functions: HashSet<SymbolId>,
     /// Symbols that have no value in `const_input_values` only because
-    /// constant strings are too long to join (`lacks_long_const_string`), so
+    /// constant strings are too long to join ([`Unfolded::LongString`]), so
     /// that a use that needs the value can say why it is missing.
     long_const_strings: HashSet<SymbolId>,
+    /// The bytes of constant text handled so far ([`MAX_CONST_TEXT_PER_SCRIPT`]).
+    const_text: std::cell::Cell<usize>,
+    /// The nodes of the large descriptions built so far
+    /// ([`inputs::MAX_DESCRIBED_NODES_PER_SCRIPT`]).
+    described_nodes: std::cell::Cell<usize>,
     /// The constant argument evaluated last was refused for a long constant
     /// string, so its caller has nothing to add.
     long_const_string_reported: bool,
@@ -396,8 +405,9 @@ struct Analyzer<'r> {
     /// Nodes in the trees of the `request.security` calls so far
     /// ([`MAX_REQUEST_NODES_PER_SCRIPT`]).
     request_nodes: usize,
-    /// A request that cannot be a program went over that limit and said so.
-    request_nodes_reported: bool,
+    /// A request that cannot be a program went over that limit, or over the one on steps,
+    /// and said so.
+    request_limit_reported: bool,
     /// Whether a requested expression is being analyzed for the secondary
     /// context or for the host. TA inside it retains the request ABI's eager
     /// bindings, and has no run-time window. An expression that becomes a
@@ -554,6 +564,20 @@ struct Analyzer<'r> {
     arg_order_depth: u32,
     /// True where captures must not run (see `arg_order.rs`).
     arg_order_suppressed: bool,
+    /// Which parts of the expressions under analysis may hoist statements,
+    /// innermost expression last (see `arg_order.rs`).
+    arg_order_hoisting: Vec<arg_order::HoistingParts>,
+    /// What `arg_order.rs` knows about the value of the last expression that was
+    /// analyzed and is no direct argument.
+    arg_order_settled: arg_order::Settled,
+    /// What the search for the `var`s that a script changes may still take
+    /// ([`arrow_static_colors::MAX_COLOR_SEARCH`]). Nothing else has this limit.
+    color_search_left: usize,
+    /// The expressions analyzed so far, those of helpers once for each call.
+    analyzed_expressions: usize,
+    /// How many of them were for requests that a loop refused
+    /// ([`MAX_REFUSED_EXPRESSIONS`]).
+    refused_expressions: usize,
     /// User-defined functions, keyed by name. Each name holds its overloads
     /// in declaration order (Pine lets definitions share a name when their
     /// parameter counts or types differ); a call picks one with
@@ -562,7 +586,7 @@ struct Analyzer<'r> {
     /// defined later in the source. Each call site monomorphizes (inlines) the
     /// stored AST template afresh (per-call-site instantiation), so no function
     /// or call frame survives into HIR.
-    functions: HashMap<String, Vec<ast::FuncDef>>,
+    functions: FunctionTable,
     /// The spans of the typed parameter defaults that a call has reached
     /// because it omitted the argument. That call holds the default to the
     /// declared type; [`Self::check_unevaluated_defaults`] does it for the
@@ -583,7 +607,9 @@ struct Analyzer<'r> {
     /// the function. Bases are recorded after library scope swaps and
     /// suspended while separately initializing library globals.
     function_scope_bases: Vec<FunctionBoundary>,
-    /// Count of body statements expanded across all call-site instantiations.
+    /// The size of each function that was called ([`expansion_size::definition_nodes`]).
+    definition_sizes: HashMap<Span, usize>,
+    /// The size of the code that all calls expanded to so far.
     /// A hard cap (`MAX_EXPANSION_NODES`) turns a blow-up bomb (deep or
     /// fan-out call chains) into a structured diagnostic instead of a hang or
     /// OOM.
@@ -698,11 +724,15 @@ struct Analyzer<'r> {
     /// per-call-site machinery). Several methods may share a key when they
     /// differ in their other parameters (overloads); a call picks one with
     /// [`Self::select_overload`].
-    methods: HashMap<(String, String), Vec<ast::FuncDef>>,
+    methods: HashMap<(String, String), Overloads>,
+    /// Each library unit's functions, indexed like [`ImportedLibraries::units`].
+    /// Built once from [`LibUnit::functions`] when the analyzer starts, after the
+    /// types in their signatures have been resolved.
+    lib_functions: Vec<FunctionTable>,
     /// Each library unit's methods, indexed like [`ImportedLibraries::units`]
     /// and keyed like [`Self::methods`]. Built once from [`LibUnit::methods`]
     /// when the analyzer starts, after library types have been registered.
-    lib_methods: Vec<HashMap<(String, String), Vec<ast::FuncDef>>>,
+    lib_methods: Vec<HashMap<(String, String), Overloads>>,
     /// The `library(...)` declaration span, when the script declared one.
     /// Mutually exclusive with `indicator`/`strategy` (`E0240`). A library
     /// script is the only kind in which a definition may carry `export`.
@@ -750,6 +780,14 @@ struct FunctionBoundary {
 /// The calls that inline a place of the source, outermost first, and then the place itself.
 /// It names the same place each time that the code is analyzed.
 type Site = Vec<Span>;
+
+/// The definitions that share a name, in declaration order. They are shared, not
+/// copied, because every call takes them out of their table, also one that is over
+/// the limit on expanded code.
+type Overloads = Vec<Rc<ast::FuncDef>>;
+
+/// The functions of one namespace, by name.
+type FunctionTable = HashMap<String, Overloads>;
 
 /// One active library-namespace frame. While it is on
 /// [`Analyzer::lib_ctx`], name/function/import resolution targets `unit` instead
@@ -819,6 +857,9 @@ struct TypeInfo {
     /// This type's `type_id`, its index into [`HirProgram::object_types`].
     type_id: u32,
     fields: Vec<FieldInfo>,
+    /// The index of each field by its name. A type can have thousands of fields, and
+    /// each use of one in each call of a function looks for it.
+    places: HashMap<String, usize>,
     /// Span of the type name, for "first defined here" labels.
     name_span: Span,
 }
@@ -835,12 +876,23 @@ struct FieldInfo {
 }
 
 impl TypeInfo {
+    /// A type with `fields`, whose names are all different.
+    fn new(type_id: u32, fields: Vec<FieldInfo>, name_span: Span) -> Self {
+        let names = fields.iter().map(|field| field.name.clone());
+        let places: HashMap<String, usize> = names.zip(0..).collect();
+        debug_assert_eq!(places.len(), fields.len());
+        TypeInfo {
+            type_id,
+            fields,
+            places,
+            name_span,
+        }
+    }
+
     /// The index and info of `field`, or `None` if this type has no such field.
     fn field(&self, field: &str) -> Option<(usize, &FieldInfo)> {
-        self.fields
-            .iter()
-            .enumerate()
-            .find(|(_, f)| f.name == field)
+        let place = *self.places.get(field)?;
+        Some((place, &self.fields[place]))
     }
 }
 
@@ -848,31 +900,130 @@ impl TypeInfo {
 /// is the runtime variant tag) and the declaration span for diagnostics.
 struct EnumInfo {
     variants: Vec<EnumVariantInfo>,
+    /// The index of each member by its name ([`TypeInfo::places`]).
+    places: HashMap<String, usize>,
     /// Span of the enum name, for "first defined here" labels.
     name_span: Span,
 }
 
 struct EnumVariantInfo {
-    name: String,
+    name: Text,
     /// The optional source `= "title"`; `None` means display the member name.
-    title: Option<String>,
+    title: Option<Text>,
 }
 
-impl EnumInfo {
-    /// The variant index for `member`, or `None` if this enum has no such
-    /// member.
-    fn variant_index(&self, member: &str) -> Option<usize> {
-        self.variants
-            .iter()
-            .position(|variant| variant.name == member)
+impl EnumVariantInfo {
+    /// What `str.tostring` gives for the member.
+    fn shown(&self) -> &Text {
+        self.title.as_ref().unwrap_or(&self.name)
+    }
+
+    /// The member at `index` of the enum `enum_name`, as the value of an input.
+    fn input_value(&self, enum_name: &str, index: u32) -> InputValue {
+        InputValue::Enum {
+            name: enum_name.to_owned(),
+            index,
+            member: self.name.to_string(),
+            title: self.title.as_ref().map(Text::to_string),
+        }
     }
 }
 
-/// Hard cap on the total number of function-body statements expanded across
-/// all call-site instantiations in one program. Prevents an exponential
-/// blow-up (`f0` calls `f1` twice, `f1` calls `f2` twice, ...) from hanging
-/// or exhausting memory; exceeding it is a structured `E0224` diagnostic.
-const MAX_EXPANSION_NODES: usize = 10_000;
+/// The length of the names that a copy of `ty` copies.
+fn type_name_bytes(ty: &Type) -> usize {
+    match ty {
+        Type::Object(name) | Type::Enum(name) => name.len(),
+        Type::Array(element) | Type::Matrix(element) => type_name_bytes(element),
+        Type::Map(key, value) => type_name_bytes(key) + type_name_bytes(value),
+        _ => 0,
+    }
+}
+
+impl EnumInfo {
+    /// An enum with `variants`, whose names are all different.
+    fn new(variants: Vec<EnumVariantInfo>, name_span: Span) -> Self {
+        let names = variants.iter().map(|variant| variant.name.as_str());
+        let places: HashMap<String, usize> = names.map(str::to_owned).zip(0..).collect();
+        debug_assert_eq!(places.len(), variants.len());
+        EnumInfo {
+            variants,
+            places,
+            name_span,
+        }
+    }
+
+    /// The variant index for `member`, or `None` if this enum has no such
+    /// member.
+    fn variant_index(&self, member: &str) -> Option<usize> {
+        self.places.get(member).copied()
+    }
+}
+
+/// Hard cap on the size of the code that all calls of user functions and all new objects
+/// in one program may expand to together. Prevents an exponential blow-up (`f0` calls `f1` twice, `f1`
+/// calls `f2` twice, ...) and a long function with many calls from hanging or
+/// exhausting memory; exceeding it is a structured `E0224` diagnostic.
+///
+/// Everything in a function counts, however deep it is nested
+/// ([`expansion_size::definition_nodes`]), and so does what the compiler adds: its
+/// hidden variables, the fields of a new object, and the overloads that it compares for
+/// a call. An earlier limit counted only the statements at the top of a function, and a
+/// few kilobytes of script took gigabytes.
+///
+/// The weights follow the memory that the parts take at the peak of a compile. With
+/// them, each of 800 statements, calls and blocks takes 90 to 950 bytes for each node
+/// that it counts, and half of them less than 400. So a program at the limit takes about
+/// 400 MB, and at most about 1.1 GB, for the arms of a `switch`.
+///
+/// Of 14,584 real scripts, 10,771 compile without a limit. All but three of them expand
+/// to at most 111,000 nodes, and one in a thousand to more than 64,000. The others are a
+/// published indicator with 575,000, a library with 1,235,000, and a test of the limit.
+const MAX_EXPANSION_NODES: usize = 1 << 20;
+
+/// What each statement of a function counts for, besides the expressions in it.
+const STATEMENT_NODES: usize = 3;
+
+/// What each `?:` counts for, besides its three operands. Two of them are blocks of the
+/// program, and a chain of them has no statement that counts.
+const TERNARY_NODES: usize = 4;
+
+/// What each variable of a function counts for, whether the script declares it or the
+/// compiler needs it to hold a value. A `for ... in` needs five.
+const VARIABLE_NODES: usize = 8;
+
+/// How many bytes of a name count for one node. The compiler copies the name of a
+/// variable for each call, and the name of a type for each value that has it. A usual
+/// name is too short to count.
+const NAME_BYTES_PER_NODE: usize = 64;
+
+/// How many bytes of text the compiler may handle for the constant strings of one
+/// script, apart from those that its source has: the strings that it joins, those
+/// that it compares, and the copies that it puts into the program. It copies the
+/// literals of a function for each call, the default of a field for each new object,
+/// the text of a title, and the options of an input, which count for more than their
+/// text because a list of numbers takes room too. The host has a description of its
+/// own for each `active` condition and each argument of an output. A request holds
+/// its symbol and timeframe, and one that is a program of its own has copies of the
+/// literals that its code needs and of the declarations of its inputs.
+///
+/// A long string is a few lines of source, since `b = a + a` doubles it, and each
+/// use of its name or of a function is a few bytes more. Names share the text of
+/// one string, but a function that joins another string in each call, or has a
+/// long literal, reached gigabytes, and one that compares two of them took
+/// seconds. A string that is over the limit is treated like one that is too long to
+/// join ([`MAX_INPUT_ACTIVE_STRING_BYTES`]).
+const MAX_CONST_TEXT_PER_SCRIPT: usize = 1 << 24;
+
+/// A text of up to this many bytes takes no more than the expression that has it as
+/// its value, so it is always made and never counts toward
+/// [`MAX_CONST_TEXT_PER_SCRIPT`]. What limits the expressions limits those.
+const SMALL_CONST_TEXT: usize = 64;
+
+/// What each title counts for besides its text where `str.tostring` of an enum chooses
+/// among all of them. Such a choice is a branch of the program, which takes several
+/// times this while it is compiled, and there is one for each member in each call: a
+/// 12 KB script with 100 calls for an enum of 1,000 short names took a gigabyte.
+const ENUM_CHOICE_BYTES: usize = 1 << 10;
 
 /// Maximum depth of inlined user-function calls. A deep acyclic chain slips
 /// under [`MAX_EXPANSION_NODES`] (few statements total) while recursing once
@@ -947,6 +1098,30 @@ const MAX_REQUEST_EXPANSION_NODES: u32 = 65_536;
 /// the chart's own symbol, and is a structured `E0244` for another one and for
 /// one that the run works out. The latter has two trees, and both count.
 const MAX_REQUEST_NODES_PER_SCRIPT: usize = 1 << 20;
+
+/// How many steps the expansions of all `request.security` calls of a script
+/// may take together: the nodes they visit, and those that the bounded loops
+/// of a helper copy.
+///
+/// [`MAX_REQUEST_NODES_PER_SCRIPT`] counts only the trees that a request keeps.
+/// Every line of a helper is expanded to find out whether a tree can hold it,
+/// again for each request, and also when no result reads it: 900 lines that
+/// each read a value doubled 13 times took a second per request. Eight times the
+/// nodes that a script may keep, because a read costs a step of its own, and each
+/// value of a helper is expanded for its own line, for the lines that read it and
+/// for the result. A request over it is treated like one over that limit.
+const MAX_REQUEST_STEPS_PER_SCRIPT: usize = 1 << 23;
+
+/// How many expressions a script may analyze for requests that a loop then refuses.
+///
+/// Whether a loop changes what a request depends on is known only after its
+/// expression is analyzed, helpers included. A refusal takes that analysis back,
+/// and with it what it used of [`MAX_EXPANSION_NODES`], so that what follows is
+/// checked as if the request were not there. So each of 200 refused requests, a
+/// line of 36 bytes, could use the whole of that limit again. No refusal gives back
+/// what this one counts. Over it, a request in a loop is refused without a look at
+/// its expression. Only a script that has such an error already can reach it.
+const MAX_REFUSED_EXPRESSIONS: usize = 1 << 18;
 
 /// The default history ceiling: how far back a history offset computed at run
 /// time may reach in a script that asks for nothing more. A script raises it,
@@ -1181,8 +1356,8 @@ impl<'r> Analyzer<'r> {
             timeframe_change_counter: 0,
             method_recv_counter: 0,
             ta_states: Vec::new(),
-            ta_input_bindings: Vec::new(),
-            ta_input_formulas: Vec::new(),
+            ta_input_bindings: TaInputRows::default(),
+            ta_input_formulas: TaInputRows::default(),
             ta_input_sites: HashMap::new(),
             ta_int_inputs: HashMap::new(),
             ta_int_formulas: HashMap::new(),
@@ -1195,6 +1370,8 @@ impl<'r> Analyzer<'r> {
             user_function_values: 0,
             consts_from_user_functions: HashSet::new(),
             long_const_strings: HashSet::new(),
+            const_text: std::cell::Cell::new(0),
+            described_nodes: std::cell::Cell::new(0),
             long_const_string_reported: false,
             ints_from_input_defaults: HashSet::new(),
             ints_folded_through_calls: HashSet::new(),
@@ -1205,7 +1382,7 @@ impl<'r> Analyzer<'r> {
             request_large_int: std::cell::Cell::default(),
             request_expansion: requests::RequestExpansion::default(),
             request_nodes: 0,
-            request_nodes_reported: false,
+            request_limit_reported: false,
             in_request_expression: false,
             held_requests: Vec::new(),
             newer_calls: Vec::new(),
@@ -1249,10 +1426,16 @@ impl<'r> Analyzer<'r> {
             arg_order_frames: Vec::new(),
             arg_order_depth: 0,
             arg_order_suppressed: false,
+            arg_order_hoisting: Vec::new(),
+            arg_order_settled: arg_order::Settled::Unknown,
+            color_search_left: usize::MAX,
+            analyzed_expressions: 0,
+            refused_expressions: 0,
             functions: HashMap::new(),
             evaluated_defaults: HashSet::new(),
             call_stack: Vec::new(),
             function_scope_bases: Vec::new(),
+            definition_sizes: HashMap::new(),
             expansion_nodes: 0,
             expansion_aborted: false,
             nesting: 0,
@@ -1280,6 +1463,7 @@ impl<'r> Analyzer<'r> {
             types: HashMap::new(),
             object_types: Vec::new(),
             methods: HashMap::new(),
+            lib_functions: Vec::new(),
             lib_methods: Vec::new(),
             library: None,
             declared_dynamic_requests: None,
@@ -1288,6 +1472,60 @@ impl<'r> Analyzer<'r> {
             lib_globals: HashMap::new(),
             lib_global_stmts: Vec::new(),
         }
+    }
+
+    fn add_symbol(&mut self, symbol: Symbol) {
+        let names = symbol.name.len() + type_name_bytes(&symbol.ty);
+        self.count_in_function(VARIABLE_NODES + names / NAME_BYTES_PER_NODE);
+        self.symbols.push(symbol);
+    }
+
+    /// Count code that the compiler adds to a function toward [`MAX_EXPANSION_NODES`].
+    /// The next call finds out whether that is over the limit. Outside of functions
+    /// nothing counts, because there it is done once for each place in the source.
+    fn count_in_function(&mut self, nodes: usize) {
+        if !self.function_scope_bases.is_empty() {
+            self.expansion_nodes = self.expansion_nodes.saturating_add(nodes);
+        }
+    }
+
+    /// Count the fields of a new object, which the source does not have to name. So they
+    /// count outside of functions too, and the limit is checked for each object: a type
+    /// can have hundreds of them. An object that does not fit has no fields, but it has
+    /// its type, so that nothing else is reported for it.
+    fn count_object(&mut self, type_name: &str, fields: usize, span: Span) -> Option<HirExpr> {
+        self.expansion_nodes = self.expansion_nodes.saturating_add(fields);
+        if self.expansion_nodes <= MAX_EXPANSION_NODES {
+            return None;
+        }
+        if !std::mem::replace(&mut self.expansion_aborted, true) {
+            self.report_expansion_limit(span);
+        }
+        Some(HirExpr {
+            kind: HirExprKind::ConstNa,
+            ty: Type::Object(type_name.to_owned()),
+            qualifier: Qualifier::Simple,
+            span,
+        })
+    }
+
+    /// Report that the call or the object at `span` is over [`MAX_EXPANSION_NODES`].
+    fn report_expansion_limit(&mut self, span: Span) {
+        // It may be deep in functions, or in a library. What the script can change is
+        // the call outside of all functions that led there.
+        let outermost = self.function_scope_bases.first();
+        let place = outermost.map_or(span, |function| function.call);
+        let mut error = Diagnostic::error(
+            codes::E0224,
+            format!("code expansion exceeded the {MAX_EXPANSION_NODES}-node limit"),
+        )
+        .with_label(place, "the code up to here expands to too much");
+        if place != span {
+            error = error.with_label(span, "this is over the limit");
+        }
+        self.diagnostics.push(error.with_note(
+            "each call adds all the code of the function, with the functions that it calls, and each new object all its fields: use fewer of them, or move what is the same in each call out of the function",
+        ));
     }
 
     fn error(
@@ -1558,13 +1796,13 @@ impl<'r> Analyzer<'r> {
     /// `None` after reporting a binding (`E0228`) or gap (`E0204`) error.
     ///
     /// `callee_span` is used for the missing-argument label.
-    fn bind_positional(
+    fn bind_positional<'a>(
         &mut self,
         callee_name: &str,
         param_names: &[&str],
-        args: &[ast::CallArg],
+        args: &'a [ast::CallArg],
         callee_span: Span,
-    ) -> Option<Vec<ast::Expr>> {
+    ) -> Option<Vec<&'a ast::Expr>> {
         self.bind_positional_with_defaults(callee_name, param_names, &[], args, callee_span)
     }
 
@@ -1572,17 +1810,14 @@ impl<'r> Analyzer<'r> {
     /// defaults for gaps introduced by named arguments. Display calls use the
     /// sparse result so `plot(close, color = color.red)` retains the built-in
     /// signature instead of incorrectly reporting the omitted `title`.
-    // The `arg.cloned()` closure below cannot become `Option::cloned`: the
-    // `&T` and `&mut T` impls are both in scope, so the path form is E0034.
-    #[allow(clippy::redundant_closure_for_method_calls)]
-    fn bind_optional_args(
+    fn bind_optional_args<'a>(
         &mut self,
         callee_name: &str,
         param_names: &[&str],
         required: usize,
-        args: &[ast::CallArg],
+        args: &'a [ast::CallArg],
         span: Span,
-    ) -> Option<Vec<Option<ast::Expr>>> {
+    ) -> Option<Vec<Option<&'a ast::Expr>>> {
         let (bound, overflow) = self.bind_call_args(callee_name, param_names, args)?;
         let mut ok = true;
         if !overflow.is_empty() {
@@ -1609,12 +1844,7 @@ impl<'r> Analyzer<'r> {
                 ok = false;
             }
         }
-        ok.then(|| {
-            bound
-                .into_iter()
-                .map(|arg| arg.cloned())
-                .collect::<Vec<_>>()
-        })
+        ok.then_some(bound)
     }
 
     /// Like [`Self::bind_positional`], but `defaults[i]` supplies the AST
@@ -1626,15 +1856,15 @@ impl<'r> Analyzer<'r> {
     /// missing required argument.
     ///
     /// The index-level decision is [`binder::bind`]; this wrapper only resolves
-    /// names and turns its result into cloned expressions and diagnostics.
-    fn bind_positional_with_defaults(
+    /// names and turns its result into expressions and diagnostics.
+    fn bind_positional_with_defaults<'a>(
         &mut self,
         callee_name: &str,
         param_names: &[&str],
-        defaults: &[Option<&ast::Expr>],
-        args: &[ast::CallArg],
+        defaults: &[Option<&'a ast::Expr>],
+        args: &'a [ast::CallArg],
         callee_span: Span,
-    ) -> Option<Vec<ast::Expr>> {
+    ) -> Option<Vec<&'a ast::Expr>> {
         let shapes = binder::arg_shapes(param_names, args);
         let has_default: Vec<bool> = defaults.iter().map(Option::is_some).collect();
         match binder::bind(param_names.len(), &shapes, &has_default) {
@@ -1650,20 +1880,20 @@ impl<'r> Analyzer<'r> {
     }
 
     /// The dense positional argument list for [`binder::bind`]'s choices:
-    /// each call argument or parameter default, cloned.
-    fn dense_exprs(
-        args: &[ast::CallArg],
-        defaults: &[Option<&ast::Expr>],
+    /// each call argument or parameter default. They are not copied, because
+    /// calls nest: each would copy all the calls in its arguments again.
+    fn dense_exprs<'a>(
+        args: &'a [ast::CallArg],
+        defaults: &[Option<&'a ast::Expr>],
         choices: &[binder::Choice],
-    ) -> Vec<ast::Expr> {
+    ) -> Vec<&'a ast::Expr> {
         choices
             .iter()
             .map(|choice| match *choice {
-                binder::Choice::Arg(j) => args[j].value.clone(),
-                binder::Choice::Default(i) => (*defaults[i]
-                    .as_ref()
-                    .expect("the binder only chooses a default that exists"))
-                .clone(),
+                binder::Choice::Arg(j) => &args[j].value,
+                binder::Choice::Default(i) => {
+                    defaults[i].expect("the binder only chooses a default that exists")
+                }
             })
             .collect()
     }
@@ -1729,14 +1959,22 @@ impl<'r> Analyzer<'r> {
 
     /// Analyze a whole script, with its libraries, into its finished body.
     fn analyze_script(&mut self, program: &ast::Program) -> Vec<HirStmt> {
+        if self.draws_with_inline_colors(program) {
+            self.rendering_inline.keep_shadows();
+        }
         self.seed_drawing_types();
         self.seed_footprint_types();
+        // The default of a field may be the name of a function, so the functions
+        // are there before the types, and again once their signatures are resolved.
+        self.collect_library_functions();
         // After seeding (so built-in object receivers such as `line` resolve)
         // and before the main script's own types are collected.
         self.collect_library_types();
         self.qualify_library_signatures();
+        self.collect_library_functions();
         self.collect_library_methods();
         let mut body = self.analyze_program(program);
+        debug_assert!(self.arg_order_hoisting.is_empty());
         self.check_unevaluated_defaults();
         // Prepend every used library's global-init statements so a
         // library-scoped global's slot is initialized before any call site — in
@@ -1747,6 +1985,30 @@ impl<'r> Analyzer<'r> {
             body = prefixed;
         }
         body
+    }
+
+    /// Whether `program` draws an output whose static colors are worked out from
+    /// the values of inlined calls. Such a call is a statement of the global scope:
+    /// anywhere else it is an error, and nothing is drawn.
+    fn draws_with_inline_colors(&self, program: &ast::Program) -> bool {
+        program.items.iter().any(|item| {
+            let ast::Item::Stmt(ast::Stmt::Expr {
+                expr: ast::Expr::Call { callee, .. },
+                ..
+            }) = item
+            else {
+                return false;
+            };
+            let function = self.registry.lookup_function(&callee.name);
+            function.is_some_and(|function| {
+                matches!(
+                    function.kind,
+                    BuiltinFunctionKind::Display(
+                        DisplayKind::PlotArrow | DisplayKind::PlotCandle | DisplayKind::PlotBar
+                    )
+                )
+            })
+        })
     }
 
     fn analyze_program(&mut self, program: &ast::Program) -> Vec<HirStmt> {
@@ -2117,7 +2379,7 @@ fn is_numeric(ty: &Type) -> bool {
 
 fn const_string_hir(expr: &HirExpr) -> Option<String> {
     match &expr.kind {
-        HirExprKind::ConstString(value) => Some(value.clone()),
+        HirExprKind::ConstString(value) => Some(value.to_string()),
         _ => None,
     }
 }
@@ -2308,7 +2570,7 @@ fn is_const_style_expr(expr: &HirExpr) -> bool {
 
 /// Turns a checked style argument into a host-resolvable input expression, or
 /// `None` when it genuinely varies per bar. This is
-/// [`Analyzer::input_active_expr_from_hir`] passed as a closure, because the
+/// [`Analyzer::bind_style_value`] passed as a closure, because the
 /// style helpers below are free functions shared by `plot` and the whole
 /// display family.
 type StyleBinder<'a> = dyn Fn(&HirExpr) -> Option<InputActiveExpr> + 'a;
@@ -2432,13 +2694,9 @@ fn bind_dynamic_style(
     if is_const_style_expr(expr) {
         return;
     }
-    // A binding larger than the protocol accepts is not bound: the engine
-    // resolves the value after the run instead (`bind_runtime_style_fallbacks`).
-    // Display arithmetic can multiply a few input choices into such a tree.
     let bound = (expr.qualifier <= Qualifier::Input)
         .then(|| bind(expr))
-        .flatten()
-        .filter(fits_binding_protocol_limits);
+        .flatten();
     match bound {
         Some(expression) => push_bound_scalar(style, field, expression),
         None => push_unsupported(
@@ -2581,7 +2839,7 @@ fn plotchar_literal_glyph(value: &str) -> String {
 fn display_style_for_call(
     kind: DisplayKind,
     param_names: &[&str],
-    bound: &[Option<ast::Expr>],
+    bound: &[Option<&ast::Expr>],
     checked: &[Option<HirExpr>],
     bind: &StyleBinder<'_>,
 ) -> DisplayStyle {
@@ -2692,7 +2950,7 @@ fn display_style_for_call(
                 if let HirExprKind::ConstString(value) = &expr.kind {
                     // Input strings retain their bound value for the
                     // renderer's separate runtime glyph selection.
-                    return Some(plotchar_literal_glyph(value));
+                    return Some(plotchar_literal_glyph(value.as_str()));
                 }
                 if expr.qualifier == Qualifier::Const {
                     if let Some(InputActiveExpr::Value {
@@ -2705,7 +2963,7 @@ fn display_style_for_call(
                         return Some(plotchar_literal_glyph(&value));
                     }
                 }
-                let mut source = index("char").and_then(|i| bound[i].as_ref())?;
+                let mut source = index("char").and_then(|i| bound[i])?;
                 while let ast::Expr::Group { inner, .. } = source {
                     source = inner;
                 }

@@ -28,8 +28,15 @@ impl Expansion {
             return None;
         }
         self.remaining = self.remaining.checked_sub(1)?;
-        let mut out = expr.clone();
-        out.kind = match &expr.kind {
+        // Only a leaf is copied whole. A copy of every operand on the way down
+        // would cost the square of the depth.
+        let with_kind = |kind| HirExpr {
+            kind,
+            ty: expr.ty.clone(),
+            qualifier: expr.qualifier,
+            span: expr.span,
+        };
+        let kind = match &expr.kind {
             HirExprKind::ReadVar { symbol, offset: 0 } => {
                 let value = self.values.get(symbol).unwrap_or(expr);
                 // Count before cloning: repeated `x := x + x` must not build
@@ -39,6 +46,7 @@ impl Expansion {
                 while let Some((node, level)) = pending.pop() {
                     count = count.checked_add(1)?;
                     if count > self.remaining || level > MAX_DEPTH {
+                        self.remaining = self.remaining.saturating_sub(count);
                         return None;
                     }
                     match &node.kind {
@@ -62,14 +70,14 @@ impl Expansion {
             HirExprKind::ReadVar { symbol, .. } => {
                 // Loop-local mutable series history cannot be reconstructed
                 // by substituting its current iteration's accumulator.
-                return (!self.mutable.contains(symbol)).then_some(out);
+                return (!self.mutable.contains(symbol)).then(|| expr.clone());
             }
             HirExprKind::ReadBuiltin { .. }
             | HirExprKind::ReadInput { .. }
             | HirExprKind::ConstInt(_)
             | HirExprKind::ConstFloat(_)
             | HirExprKind::ConstBool(_)
-            | HirExprKind::ConstNa => return Some(out),
+            | HirExprKind::ConstNa => return Some(expr.clone()),
             HirExprKind::IntToFloat(inner) => {
                 let inner = self.expression(inner, depth + 1)?;
                 match number(&inner) {
@@ -95,7 +103,7 @@ impl Expansion {
                 let lhs = self.expression(lhs, depth + 1)?;
                 let rhs = self.expression(rhs, depth + 1)?;
                 if let Some(value) = fold_binary(*op, &lhs, &rhs) {
-                    return Some(HirExpr { kind: value, ..out });
+                    return Some(with_kind(value));
                 }
                 HirExprKind::Binary {
                     op: *op,
@@ -166,7 +174,7 @@ impl Expansion {
             }
             _ => return None,
         };
-        Some(out)
+        Some(with_kind(kind))
     }
 
     fn statements(&mut self, analyzer: &Analyzer<'_>, body: &[HirStmt]) -> Option<()> {
@@ -402,6 +410,10 @@ impl Analyzer<'_> {
     pub(crate) fn prepare_htf_prefix(&mut self, body: &[HirStmt]) -> Option<ReplacedOrigins> {
         // Admission checks run outside the request's own lowering.
         let () = debug_assert_eq!(self.request_lowering.get(), RequestLowering::Chart);
+        // Each way below starts with copies that nothing could use any more.
+        if self.request_expansion.script_is_spent() {
+            return None;
+        }
         // Retain all previously supported immutable helpers, including TA
         // origins with their own requested-context state slots.
         if body.iter().all(|stmt| {
@@ -442,7 +454,10 @@ impl Analyzer<'_> {
             remaining: MAX_EXPANSION,
             mutable,
         };
-        expansion.statements(self, body)?;
+        let expanded = expansion.statements(self, body);
+        self.request_expansion
+            .spend(MAX_EXPANSION - expansion.remaining);
+        expanded?;
         let mut replaced = ReplacedOrigins::default();
         for (symbol, value) in &expansion.values {
             if matches!(value.ty, Type::Int | Type::Float | Type::Bool) {

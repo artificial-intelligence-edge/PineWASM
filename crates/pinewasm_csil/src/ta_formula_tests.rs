@@ -2,7 +2,7 @@
 //! formula drop at assembly, and the formula rules of the validator.
 
 use crate::history_binding_walk::{ta_target_read, TaTargetRead};
-use crate::ta_inputs::{drop_unused_formula_targets_with, ta_target_is_used};
+use crate::ta_inputs::{drop_unused_formula_targets_with, ReadTargets};
 use crate::{lower_mir, validate, CsilInstr, CsilProgram, InputValue, ValidationError};
 use pinewasm_hir::{TaFormulaOp, TaInputTarget};
 use std::collections::HashMap;
@@ -83,8 +83,9 @@ fn ta_target_read_classifies_every_target_read() {
     ] {
         let program = compile(body);
         let mut rewritten = std::collections::BTreeSet::new();
+        let read = ReadTargets::of(&program);
         for binding in &program.ta_input_bindings {
-            assert!(ta_target_is_used(&program, binding.target), "{body}");
+            assert!(read.contains(binding.target), "{body}");
         }
         let mut specialized = program.clone();
         let values: HashMap<_, _> = program
@@ -182,11 +183,48 @@ fn a_chart_used_formula_target_survives_optimize_and_the_drop() {
     );
 }
 
+/// The answer of a search of the whole code for one target.
+fn found_by_search(program: &CsilProgram, target: TaInputTarget) -> bool {
+    program.functions.iter().any(|function| {
+        function.code.iter().any(|instr| {
+            ta_target_read(instr).is_some_and(|read| read.reads(target))
+                || matches!(instr, CsilInstr::ReadSecurityExpr { expr, .. }
+                    if expr.ta_input_targets().contains(&target))
+        })
+    })
+}
+
+#[test]
+fn the_gathered_targets_are_the_ones_a_search_finds() {
+    for body in [
+        "plot(ta.sma(close, n + 1))",
+        "plot(ta.change(close, n * 2))",
+        "x = ta.rsi(close, n + 1)\nplot(x)\nplot(request.security(\"MARKET:ACME\", \"1D\", x))",
+        "plot(request.security(syminfo.tickerid, \"1D\", ta.sma(close, n) + ta.sma(open, n + b)))",
+        "[a, c, d] = ta.macd(close, n, n + 9, b)\nplot(a + c + d)",
+        "plot(close)",
+    ] {
+        let program = compile(body);
+        let read = ReadTargets::of(&program);
+        let slots = program.series_slots.len() as u32 + 1;
+        let states = program.ta_states.len() as u32 + 1;
+        let windows = (0..slots)
+            .flat_map(|slot| [TaInputTarget::Sma { slot }, TaInputTarget::Change { slot }]);
+        let params = (0..states)
+            .flat_map(|state| (0..3).map(move |param| TaInputTarget::State { state, param }));
+        for target in windows.chain(params) {
+            let found = found_by_search(&program, target);
+            assert_eq!(read.contains(target), found, "{body}: {target:?}");
+        }
+    }
+}
+
 #[test]
 fn the_drop_keeps_every_row_with_a_correct_scan() {
     let mut program = compile("plot(ta.sma(close, n + 1))");
     let before = program.clone();
-    drop_unused_formula_targets_with(&mut program, ta_target_is_used);
+    let read = ReadTargets::of(&program);
+    drop_unused_formula_targets_with(&mut program, |target| read.contains(target));
     assert_eq!(program, before);
 }
 
@@ -332,7 +370,7 @@ fn a_program_is_refitted_to_the_code_that_is_left() {
 #[should_panic(expected = "removed a row whose target is still read")]
 fn formula_drop_debug_assertion_fires_on_a_missed_use() {
     let mut program = compile("plot(ta.sma(close, n + 1))");
-    drop_unused_formula_targets_with(&mut program, |_, _| false);
+    drop_unused_formula_targets_with(&mut program, |_| false);
 }
 
 #[test]

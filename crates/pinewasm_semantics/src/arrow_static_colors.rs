@@ -3,9 +3,18 @@
 use crate::*;
 use pinewasm_hir::{ArrowStaticColorOrigin as Origin, ArrowStaticRoleColor};
 
+/// How much work the search for the `var`s that a script changes may take, in
+/// expression nodes that it walks and values that it copies.
+///
+/// The search walks the whole script again for each `var` that a condition on another
+/// one leads to, and copies what is known about all variables twice at each `if`. In a
+/// script of 5 KB with a candle plot that took over a minute. Over the limit no
+/// variable is followed (see [`Analyzer::finalize_inline_colors`]).
+pub(crate) const MAX_COLOR_SEARCH: usize = 1 << 22;
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Scalar {
-    Value(InputValue),
+    Value(ConstValue),
     Missing,
     Dynamic,
     Unknown,
@@ -39,11 +48,11 @@ pub(super) fn writes(body: &[HirStmt], out: &mut HashSet<SymbolId>) {
 fn literal(value: &Scalar, template: &HirExpr) -> Option<HirExpr> {
     let kind = match value {
         Scalar::Missing => HirExprKind::ConstNa,
-        Scalar::Value(InputValue::Int(v)) => HirExprKind::ConstInt(*v),
-        Scalar::Value(InputValue::Float(v)) => HirExprKind::ConstFloat(*v),
-        Scalar::Value(InputValue::Bool(v)) => HirExprKind::ConstBool(*v),
-        Scalar::Value(InputValue::String(v)) => HirExprKind::ConstString(v.clone()),
-        Scalar::Value(InputValue::Color { r, g, b, t }) => HirExprKind::ConstColor {
+        Scalar::Value(ConstValue::Int(v)) => HirExprKind::ConstInt(*v),
+        Scalar::Value(ConstValue::Float(v)) => HirExprKind::ConstFloat(*v),
+        Scalar::Value(ConstValue::Bool(v)) => HirExprKind::ConstBool(*v),
+        Scalar::Value(ConstValue::String(v)) => HirExprKind::ConstString(v.clone()),
+        Scalar::Value(ConstValue::Color { r, g, b, t }) => HirExprKind::ConstColor {
             r: *r,
             g: *g,
             b: *b,
@@ -102,8 +111,8 @@ impl Analyzer<'_> {
                 else_e,
             } => {
                 return match self.arrow_scalar(cond, env) {
-                    Value(InputValue::Bool(true)) => self.arrow_scalar(then_e, env),
-                    Value(InputValue::Bool(false)) => self.arrow_scalar(else_e, env),
+                    Value(ConstValue::Bool(true)) => self.arrow_scalar(then_e, env),
+                    Value(ConstValue::Bool(false)) => self.arrow_scalar(else_e, env),
                     Dynamic => Dynamic,
                     _ => Unknown,
                 }
@@ -127,22 +136,22 @@ impl Analyzer<'_> {
                 let left = self.arrow_scalar(lhs, env);
                 if matches!(
                     (*op, &left),
-                    (BinOp::And, Value(InputValue::Bool(false)))
-                        | (BinOp::Or, Value(InputValue::Bool(true)))
+                    (BinOp::And, Value(ConstValue::Bool(false)))
+                        | (BinOp::Or, Value(ConstValue::Bool(true)))
                 ) {
                     return left;
                 }
                 let right = self.arrow_scalar(rhs, env);
                 if matches!(
                     (*op, &right),
-                    (BinOp::And, Value(InputValue::Bool(false)))
-                        | (BinOp::Or, Value(InputValue::Bool(true)))
+                    (BinOp::And, Value(ConstValue::Bool(false)))
+                        | (BinOp::Or, Value(ConstValue::Bool(true)))
                 ) {
                     return right;
                 }
                 return match (left, right) {
-                    (Value(InputValue::Bool(left)), Value(InputValue::Bool(right))) => {
-                        Value(InputValue::Bool(if *op == BinOp::And {
+                    (Value(ConstValue::Bool(left)), Value(ConstValue::Bool(right))) => {
+                        Value(ConstValue::Bool(if *op == BinOp::And {
                             left && right
                         } else {
                             left || right
@@ -198,7 +207,7 @@ impl Analyzer<'_> {
                     args,
                 } if values.as_slice() == [Missing] => match args.as_slice() {
                     [arg] if matches!(arg.kind, HirExprKind::ConstNa) => {
-                        Value(InputValue::Bool(false))
+                        Value(ConstValue::Bool(false))
                     }
                     [arg]
                         if matches!(arg.kind, HirExprKind::ReadVar { offset: 0, .. })
@@ -230,13 +239,13 @@ impl Analyzer<'_> {
             }
         ) {
             let value = match values.as_slice() {
-                [Value(InputValue::Int(value))] => *value as f64,
-                [Value(InputValue::Float(value))] if value.is_finite() => *value,
+                [Value(ConstValue::Int(value))] => *value as f64,
+                [Value(ConstValue::Float(value))] if value.is_finite() => *value,
                 _ => return Unknown,
             };
             let result = pinewasm_num::raw::cos(value);
             return if result.is_finite() {
-                Value(InputValue::Float(result))
+                Value(ConstValue::Float(result))
             } else {
                 Unknown
             };
@@ -261,8 +270,8 @@ impl Analyzer<'_> {
             // alpha. This normalization belongs to the static producer fold,
             // never the runtime fill lane.
             let value = match values.get(1) {
-                Some(Value(InputValue::Int(v))) => Some(*v as f64),
-                Some(Value(InputValue::Float(v))) => Some(*v),
+                Some(Value(ConstValue::Int(v))) => Some(*v as f64),
+                Some(Value(ConstValue::Float(v))) => Some(*v),
                 _ => None,
             };
             if let (Some(value), Some(arg)) = (value, constants.get_mut(1)) {
@@ -278,8 +287,8 @@ impl Analyzer<'_> {
             }
         ) {
             let transparency = match values.get(3) {
-                Some(Value(InputValue::Int(value))) => Some(*value as f64),
-                Some(Value(InputValue::Float(value))) => Some(*value),
+                Some(Value(ConstValue::Int(value))) => Some(*value as f64),
+                Some(Value(ConstValue::Float(value))) => Some(*value),
                 _ => None,
             };
             if let (Some(value), Some(argument)) = (transparency, constants.get_mut(3)) {
@@ -313,18 +322,18 @@ impl Analyzer<'_> {
             },
             _ => normalized.kind,
         };
-        match self.const_input_value_from_hir(&normalized) {
+        match self.fold_const(&normalized) {
             // RGB opacity is quantized above; hex already carries byte-derived
             // transparency. Successful numeric and static constant evaluations
             // quantize whole-percent T separately from the raw runtime lane.
-            Some(InputValue::Color { r, g, b, t }) => Value(InputValue::Color {
+            Ok(ConstValue::Color { r, g, b, t }) => Value(ConstValue::Color {
                 r,
                 g,
                 b,
                 t: t.round(),
             }),
-            Some(value) => Value(value),
-            None => Unknown,
+            Ok(value) => Value(value),
+            Err(_) => Unknown,
         }
     }
 
@@ -335,7 +344,7 @@ impl Analyzer<'_> {
         up: bool,
     ) -> Result<ArrowStaticRoleColor, ()> {
         let (origin, r, g, b, t) = match self.arrow_scalar(expr, env) {
-            Scalar::Value(InputValue::Color { r, g, b, t }) => (Origin::Constant, r, g, b, t),
+            Scalar::Value(ConstValue::Color { r, g, b, t }) => (Origin::Constant, r, g, b, t),
             Scalar::Missing => (Origin::Missing, 0, 0, 0, 100.0),
             Scalar::Dynamic => (
                 Origin::Dynamic,
@@ -440,14 +449,14 @@ impl Analyzer<'_> {
                         .expression(rendering_inline_provenance::Anchor::Condition(*span), cond),
                     env,
                 ) {
-                    Scalar::Value(InputValue::Bool(true)) => self.arrow_body(
+                    Scalar::Value(ConstValue::Bool(true)) => self.arrow_body(
                         then_branch,
                         env,
                         mutable_persistent,
                         reachable_writes,
                         collect_only,
                     ),
-                    Scalar::Value(InputValue::Bool(false)) => self.arrow_body(
+                    Scalar::Value(ConstValue::Bool(false)) => self.arrow_body(
                         else_branch,
                         env,
                         mutable_persistent,
@@ -455,6 +464,9 @@ impl Analyzer<'_> {
                         collect_only,
                     ),
                     condition => {
+                        if !self.color_search_affords(2 * env.len()) {
+                            return;
+                        }
                         let uncertain = !matches!(condition, Scalar::Dynamic);
                         let mut left = env.clone();
                         let mut right = env.clone();
@@ -498,6 +510,9 @@ impl Analyzer<'_> {
                 },
 
                 HirStmt::For { body, .. } | HirStmt::While { body, .. } => {
+                    if !self.color_search_affords(env.len()) {
+                        return;
+                    }
                     let mut candidates = HashSet::new();
                     writes(body, &mut candidates);
                     // Loop-written conditions can change on later iterations.
@@ -526,7 +541,11 @@ impl Analyzer<'_> {
         }
     }
 
-    pub(crate) fn finalize_arrow_static_colors(&mut self, body: &[HirStmt]) {
+    pub(crate) fn finalize_arrow_static_colors(
+        &mut self,
+        body: &[HirStmt],
+        mutable_persistent: &HashSet<SymbolId>,
+    ) {
         if !self
             .plots
             .iter()
@@ -534,20 +553,28 @@ impl Analyzer<'_> {
         {
             return;
         }
-        let mutable_persistent = self.mutable_arrow_persistent_symbols(body);
         self.arrow_body(
             body,
             &mut Environment::new(),
-            &mutable_persistent,
+            mutable_persistent,
             &mut HashSet::new(),
             false,
         );
     }
 
+    /// Whether the search in [`Self::mutable_arrow_persistent_symbols`] may take
+    /// `work` more. Outside of it there is no limit.
+    fn color_search_affords(&mut self, work: usize) -> bool {
+        self.color_search_left = self.color_search_left.saturating_sub(work + 1);
+        self.color_search_left > 0
+    }
+
+    /// The `var`s that a statement which can run writes to after their initializer.
+    /// `None` over [`MAX_COLOR_SEARCH`].
     pub(super) fn mutable_arrow_persistent_symbols(
         &mut self,
         body: &[HirStmt],
-    ) -> HashSet<SymbolId> {
+    ) -> Option<HashSet<SymbolId>> {
         // Reachability may change on later bars when a persistent condition is
         // written after its first read. Grow the mutation set to a fixed point;
         // a literal dead branch remains dead throughout this analysis.
@@ -558,7 +585,9 @@ impl Analyzer<'_> {
             .map(|s| s.id)
             .collect();
         let mut mutable_persistent = HashSet::new();
-        loop {
+        self.color_search_left = MAX_COLOR_SEARCH;
+        let own = rendering_inline_provenance::statement_nodes(body);
+        while self.color_search_affords(own) {
             let mut reachable_writes = HashSet::new();
             self.arrow_body(
                 body,
@@ -573,6 +602,7 @@ impl Analyzer<'_> {
                 break;
             }
         }
-        mutable_persistent
+        let left = std::mem::replace(&mut self.color_search_left, usize::MAX);
+        (left > 0).then_some(mutable_persistent)
     }
 }

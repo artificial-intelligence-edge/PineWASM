@@ -668,7 +668,8 @@ escape ::= "\n" | "\t" | "\"" | "\'" | "\\"
 **String operators and the `str.*` namespace.** The `+` operator
 concatenates two strings (series-capable, na-propagating; `string + number`
 is `E0207`). The compiler joins constant strings itself only up to 65,536
-bytes. A longer one is joined when the script runs, so a value that depends on
+bytes, and only within the text limit below. Any other is joined when the
+script runs, so a value that depends on
 it is an error where it must be known at compile time, such as `E0205` for a
 title or an input default. Equality (`==`/`!=`) works on strings, but strings have **no**
 lexicographic ordering, so `<`/`<=`/`>`/`>=` on strings are rejected
@@ -697,6 +698,33 @@ the run's length) and `Z` (`+HHmm`), plus single-quoted literal spans; other
 field letters pass through. The `format.mintick`,
 `format.percent`, `format.volume`, and `format.inherit` display constants are
 usable as `str.tostring`'s format argument.
+
+**Text limit.** The compiler handles at most 16,777,216 bytes of constant text
+for one script (`MAX_CONST_TEXT_PER_SCRIPT`), apart from the text of its source.
+Strings of up to 64 bytes do not count, and a name for a string needs no text of
+its own. These do:
+
+- The strings that the compiler joins, and two of one length that it compares.
+  What is over the limit is left to the run.
+- The copies that a program needs: a literal in a function for each call, the
+  default of a field for each new object, the options of an input, the symbol and
+  the timeframe of a request, and every title for `str.tostring` of an enum. An
+  option counts for a few bytes besides its text, so a list of numbers counts too.
+  The first copy over the limit is `E0205`.
+- What the host gets to work out a value from the inputs, for each `active`
+  condition and each argument of an output, with 80 bytes for each part of it. Over
+  the limit, a condition is `E0205`, and an argument takes its value from the run.
+- The literals in the code that a request depends on, and the declarations of its
+  inputs, when it runs as a program. Over the limit it is `E0244`.
+
+`str.tostring` of an enum value that is not known at compile time chooses among
+all titles of the enum. Each choice is code, so a title counts for 1,024 bytes
+more there, however short it is. About 16,000 of them fit in a script, such as 160
+calls for an enum of 100 members.
+
+Each value of a request holds the symbol and the timeframe, or how the run works
+them out. Where the symbol is a choice among 100 names, about 280 values fit with
+names of 64 characters, and about 370 with names of 11.
 
 **The `color.*` constructor/accessor functions.** Also on the pure-builtin
 engine, all operating on the `color` value type (runtime `Value::Color { r,
@@ -1565,13 +1593,51 @@ Other rules:
 - **Plot-family calls inside a function body are `E0254`; an
   `indicator(...)` declaration there is `E0214`.** Output declarations are
   global-scope-only, so use them at the top level.
-- **Instantiation-size guard.** A pathological call graph (a deep or
-  fan-out chain that inlines to a huge body) is cut by a hard cap on the total
-  number of expanded body statements
-  (`MAX_EXPANSION_NODES` = 10 000), reported once as a structured `E0224`
-  ("function expansion exceeded the …-node limit") — never a hang or OOM
-  (verified by
-  [`expansion_guard_reports_a_structured_error_on_a_bomb`](../crates/pinewasm_semantics/src/tests.rs)).
+- **Instantiation-size guard.** Each call adds the code of its function to the
+  script, so a deep or fan-out call chain, or many calls of a long function,
+  can inline to a huge program. A hard cap on the size of all expanded code
+  (`MAX_EXPANSION_NODES` = 1 048 576 nodes) cuts it, reported once as a structured
+  `E0224` ("code expansion exceeded the …-node limit"). The first place that the
+  error names is outside of all functions. For each call, these count:
+
+  | In the function | Nodes |
+  | --- | --- |
+  | the call, and each parameter | 1 |
+  | each statement, however deep it is nested | 3 |
+  | each `?:` | 4 |
+  | each other expression: a value, an operator, a call, … | 1 |
+  | each variable | 8 |
+  | each field of a new object or drawing | 1 |
+  | each overload, where a call has to choose among several | 1 |
+  | 64 bytes of names, of variables and of their types | 1 |
+
+  So `y += x * 2` counts 8 nodes: a statement and five expressions. The variables
+  include hidden ones, such as the counter of a `for ... in` and the parameters of a
+  function that is called in this one. The default of a parameter counts in the calls
+  that take it. Outside of functions only the fields of objects count. A script over
+  the limit has to call its large functions fewer times, or move what is the same in
+  each call out of them (verified by
+  [`the_weights_are_the_documented_ones`](../crates/pinewasm_semantics/src/expansion_size.rs),
+  [`expansion_guard_reports_a_structured_error_on_a_bomb`](../crates/pinewasm_semantics/src/tests.rs),
+  [`the_expansion_limit_counts_every_node`](../crates/pinewasm_semantics/src/tests.rs),
+  [`the_expansion_limit_names_the_outermost_call`](../crates/pinewasm_semantics/src/tests.rs),
+  [`the_expansion_limit_holds_for_objects`](../crates/pinewasm_semantics/src/tests.rs) and
+  [`nothing_in_a_function_is_free`](../crates/pinewasm_semantics/src/tests.rs)).
+  A script within the limit can still be too large to check, when many of its
+  instructions have many values at hand, as the fields of a large object. That is
+  `E0224` too ("the script expands to a program that is too large to check", verified by
+  [`a_program_too_large_to_check_is_not_a_compiler_bug`](../crates/pinewasm_compiler/tests/compile_resource_limits.rs)).
+- **Static colors in large scripts.** For `plotarrow`, `plotcandle` and `plotbar`
+  the compiler also works out which of their colors are the same on every bar. It
+  follows a color through variables and function calls, for at most 262,144
+  expression nodes of a script (`MAX_SHADOW_NODES`), and it takes at most 4,194,304
+  steps to find the `var`s that the script changes (`MAX_COLOR_SEARCH`). In a script
+  over one of these limits, an output with a color that comes from a variable or a
+  function call has no record of its static colors in the program. Its style names
+  the color in `unsupported` instead. No script is refused, and each bar keeps its
+  color (verified by
+  [`over_the_limit_only_a_color_that_needs_no_variable_is_proven`](../crates/pinewasm_semantics/src/rendering_inline_provenance.rs)
+  and [`compile_resource_limits.rs`](../crates/pinewasm_compiler/tests/compile_resource_limits.rs)).
 - **Nesting limits.** One expression's tree may be at most 200 levels tall
   (`MAX_EXPR_DEPTH`), counting every way of adding a level: parentheses,
   call arguments, prefix operators, ternaries, each further term of an
@@ -3211,7 +3277,7 @@ assignment.
 | E0202 | error | Unknown function |
 | E0203 | error | Called a name that is a value, not a function |
 | E0204 | error | Wrong argument count, including a missing required script-declaration title or too many positional arguments; also an `indicator()` `timeframe_gaps` argument without a `timeframe` argument |
-| E0205 | error | Argument type mismatch, including a script/output title that is not the required string literal, a value that is needed at compile time and depends on constant strings that join to more than 65,536 bytes, and a user-function parameter default that does not have the parameter's declared type |
+| E0205 | error | Argument type mismatch, including a script/output title that is not the required string literal, a value that is needed at compile time and depends on constant strings that join to more than 65,536 bytes or that take more than 16,777,216 bytes in the whole script, a copy of a string that the program needs after those bytes (a literal of a function that is called again, the default of a field, an option, the condition of an input, the title of an enum member, the symbol of a request), and a user-function parameter default that does not have the parameter's declared type |
 | E0206 | error | Argument qualifier too strong for the parameter (e.g. series value where const required) |
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
@@ -3230,13 +3296,13 @@ assignment.
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body, or among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as an EMA whose source changes in the loop or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
 | E0223 | error | `break` or `continue` outside of a loop (including inside an `if` that is not itself inside a loop); it is only valid inside a `for` or `while` body |
-| E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (a pathological call graph inlines to more than 10 000 statements), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
+| E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (all calls and objects together expand to more than 1 048 576 nodes, or to a program that is too large to check, see [Instantiation-size guard](#functions-user-defined)), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
 | E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used where a single value is needed |
 | E0226 | error | Type-annotated declaration mismatch: the initializer's type is incompatible with the declared annotation (`int n = 1.5`, `bool b = 1`, `string s = 3`). Only a `float` annotation may take an `int` initializer (coerced); a bare `na` adopts the annotation |
 | E0227 | error | A value-producing `if`/`switch` branch is empty or lacks a value-producing tail; this also applies when its trailing counted loop has no final expression or assignment |
 | E0228 | error | Named-argument binding error at a registry-bound built-in, declaration, scalar request interface, typed matrix constructor, or user-function call: an argument bound twice or an unknown parameter name (with a did-you-mean over the signature). A positional argument after a named one is a parse error; dedicated positional-only interfaces use their own diagnostic codes. |
 | E0229 | error | Color literal/value error. Currently emitted by the lexer for a malformed hex color literal — a `#` followed by anything other than exactly 6 (`#RRGGBB`) or 8 (`#RRGGBBAA`) hex digits. (Reserved for the remaining `color.*` function/value errors as they land.) |
-| E0230 | error | `input.*` declaration error: a non-constant argument (`input.int(close)`), a wrong-typed default (`input.int("x")`), a numeric default outside its declared `minval`/`maxval` or absent from its `options` list, `minval`/`maxval`/`step` combined with `options`, a malformed `options` list, a missing `defval`, too many arguments, an `input.source` default that does not name a builtin series, or an `active` condition with more than 256 parts or 64 nested levels once the variables it reads are replaced by their values. (Named-argument binding errors for `input.*` are `E0228`, shared with every other call.) |
+| E0230 | error | `input.*` declaration error: a non-constant argument (`input.int(close)`), a wrong-typed default (`input.int("x")`), a numeric default outside its declared `minval`/`maxval` or absent from its `options` list, `minval`/`maxval`/`step` combined with `options`, a malformed `options` list, a missing `defval`, too many arguments, an `input.source` default that does not name a builtin series, or an `active` condition with more than 256 parts or 64 nested levels once the variables it reads are replaced by their values. One with more than 64 parts is refused as well after such values have 1,048,576 parts together in one script. (Named-argument binding errors for `input.*` are `E0228`, shared with every other call.) |
 | E0231 | error | Reserved for deferred time-argument errors; never emitted |
 | E0232 | error | Reserved for deferred `request.*` argument errors; never emitted |
 | E0233 | error | A literal history offset exceeds 5000 bars, the most a history buffer holds. A literal offset within that limit needs no declaration: it raises the effective `max_bars_back` ceiling (500, or the declaration's `max_bars_back=N`; the largest top-level `max_bars_back(source, N)` call raises it too) to its own depth. An invalid `max_bars_back` argument itself is `E0219`; a too-deep dynamic offset is the structured runtime error `HistoryBufferLimitExceeded`. See [`runtime.md`](runtime.md). |
@@ -3250,7 +3316,7 @@ assignment.
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
 | E0242 | error | A request in local scope or under unresolved if/switch control, or a changing selector, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, a malformed or out-of-range constant timeframe, an invalid `barmerge.*` flag, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. |
 | E0243 | error | Library/import/export error: an unresolved `import` (path absent from the provided source map), an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, an imported export that depends on a library-global object, or a library source that fails to parse/oversized |
-| E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. A [changing selector](runtime.md#prices-selected-on-each-execution) accepts only one unmodified price source. With fixed selectors on the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a projected close, trading day or confirmation flag (`time_close(...)`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, another request, `ta.pivot_point_levels`, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
+| E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. A [changing selector](runtime.md#prices-selected-on-each-execution) accepts only one unmodified price source. With fixed selectors on the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a projected close, trading day or confirmation flag (`time_close(...)`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, another request, `ta.pivot_point_levels`, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes or the work to expand them over 8,388,608 steps, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). Once the compiler has analyzed over 262,144 expressions, those of functions once for each call, for requests that a loop then refused, each later request in a loop is E0244 without being checked. See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
 | E0245 | error | Order-flow footprint accessor error (`footprint.*` / `volume_row.*`): wrong arity, a receiver that is not the expected footprint/volume-row object, or named arguments where the interface is positional |
 | E0246 | error | Restriction on a chart-feed-only `request.*` interface. `request.footprint` is positional; `request.security_lower_tf` accepts its seven canonical positional/named parameters but requires the chart's own symbol, a constant timeframe, and a plain price-source expression. |
 | E0247 | error | `ta.pivot_point_levels` pivot-system argument error: the type argument is not a constant string literal, or names an unsupported pivot system |

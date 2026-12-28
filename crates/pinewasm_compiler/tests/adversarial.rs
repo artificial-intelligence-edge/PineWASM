@@ -25,6 +25,7 @@ const SOURCE_SEEDS: &[&str] = &[
     "//@version=6\nindicator(\"Length seed\")\nn = input.int(3)\nplot(ta.sma(close, math.max(math.min(n, 9) * 2 - 1, 2)))\n",
     "//@version=6\nindicator(\"Request seed\")\na = close[1]\nb = a[1] + a\nplot(request.security(syminfo.tickerid, \"D\", b[1] + b))\n",
     "//@version=6\nindicator(\"Folding seed\")\na = \"ab\" + \"ab\"\nb = close > open ? color.red : color.blue\nc = close > 1 ? b : b\nplot(close, title=a + a, color=c)\n",
+    "//@version=6\nindicator(\"Arms seed\")\nn = input.int(3)\nf(p) =>\n    u = ta.sma(p, n)\n    switch n\n        1 => p\n        2 => \"a\" == \"b\" ? p + 1 : p\n        => 0\nplot(request.security(syminfo.tickerid, \"D\", f(close)))\n",
     BUDGET_SOURCE,
 ];
 

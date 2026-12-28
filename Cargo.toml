@@ -60,7 +60,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(charon)', 'cfg(charon_glue
 # rather than an accident.
 pedantic = { level = "warn", priority = -1 }
 
-# Every crate forbids unsafe code at its root, including the wasm-bindgen adapter.
+# Every library crate forbids unsafe code at its root, including the wasm-bindgen
+# adapter.
 # Exact float equality is load-bearing, not an oversight. Deterministic numeric
 # baselines and cross-backend tests pin result bits; an epsilon comparison
 # would silently accept the regressions those tests exist to catch.

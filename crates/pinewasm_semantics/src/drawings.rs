@@ -204,14 +204,8 @@ impl<'r> Analyzer<'r> {
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
             });
-            self.types.insert(
-                name.clone(),
-                TypeInfo {
-                    type_id,
-                    fields,
-                    name_span: Span::dummy(),
-                },
-            );
+            self.types
+                .insert(name.clone(), TypeInfo::new(type_id, fields, Span::dummy()));
         }
     }
 
@@ -255,11 +249,7 @@ impl<'r> Analyzer<'r> {
             });
             self.types.insert(
                 name.to_string(),
-                TypeInfo {
-                    type_id,
-                    fields,
-                    name_span: Span::dummy(),
-                },
+                TypeInfo::new(type_id, fields, Span::dummy()),
             );
         }
     }
@@ -278,7 +268,7 @@ impl<'r> Analyzer<'r> {
             DrawDefault::Str(s) => HirExprKind::ConstString(
                 pinewasm_hir::drawing_options::pine_drawing_string(s)
                     .unwrap_or(s)
-                    .to_string(),
+                    .into(),
             ),
         };
         HirExpr {
@@ -579,6 +569,9 @@ impl<'r> Analyzer<'r> {
         // Start from the coordinate form's declared defaults, then overwrite the
         // slots this call supplies.
         let schema = kind.fields();
+        if let Some(too_much) = self.count_object(kind.type_name(), schema.len(), span) {
+            return Some(too_much);
+        }
         let mut values: Vec<HirExpr> = schema
             .iter()
             .map(|f| self.drawing_field_default(&f.default, &f.ty()))
@@ -808,10 +801,8 @@ impl<'r> Analyzer<'r> {
             let Type::Object(name) = ty else { return None };
             self.types
                 .get(&name)?
-                .fields
-                .iter()
-                .find(|f| f.name == field)
-                .map(|f| f.ty.clone())
+                .field(field)
+                .map(|(_, field)| field.ty.clone())
         };
         let collection_value = |ty: Type| match ty {
             Type::Array(value) | Type::Matrix(value) | Type::Map(_, value) => Some(*value),
@@ -995,7 +986,7 @@ impl<'r> Analyzer<'r> {
                 .map(|value| ast::CallArg {
                     span: value.span(),
                     name: None,
-                    value,
+                    value: value.clone(),
                 })
                 .collect(),
         ))
@@ -1211,11 +1202,11 @@ impl<'r> Analyzer<'r> {
         };
         let receiver_arg = ast::CallArg {
             name: None,
-            value: bound[0].as_ref().expect("required id").clone(),
+            value: bound[0].expect("required id").clone(),
             span,
         };
         let obj = self.analyze_drawing_receiver(kind, member, &receiver_arg, span);
-        let point_arg = bound[1].as_ref().expect("required point");
+        let point_arg = bound[1].expect("required point");
         let point = self.analyze_expr(point_arg);
         let point_ty = Type::Object("chart.point".to_string());
         if !point.ty.is_error() && point.ty != point_ty {
@@ -1759,7 +1750,7 @@ impl<'r> Analyzer<'r> {
                 match &hir.kind {
                     HirExprKind::ConstString(s) => {
                         selector.push('/');
-                        selector.push_str(s);
+                        selector.push_str(s.as_str());
                     }
                     _ => in_prefix = false,
                 }
@@ -1805,7 +1796,7 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        let obj = self.analyze_expr(&bound[0]);
+        let obj = self.analyze_expr(bound[0]);
         let expected = Type::Object(FOOTPRINT_TYPE.to_string());
         if !obj.ty.is_error() && obj.ty != expected {
             self.error(
@@ -1819,7 +1810,7 @@ impl<'r> Analyzer<'r> {
             );
             return self.error_expr(span);
         }
-        let price = self.analyze_expr_expecting(&bound[1], Some(&Type::Float));
+        let price = self.analyze_expr_expecting(bound[1], Some(&Type::Float));
         let price = match self.coerce_to_field(price, &Type::Float, bound[1].span(), span) {
             Some(p) => p,
             None => return self.error_expr(span),
@@ -2012,7 +2003,7 @@ impl<'r> Analyzer<'r> {
         let bound_args: Vec<_> = bound
             .iter()
             .map(|value| {
-                value.as_ref().map(|value| ast::CallArg {
+                value.map(|value| ast::CallArg {
                     name: None,
                     value: value.clone(),
                     span: value.span(),
@@ -2111,7 +2102,7 @@ impl<'r> Analyzer<'r> {
                 value.map(|value| ast::CallArg {
                     span: value.span(),
                     name: None,
-                    value,
+                    value: value.clone(),
                 })
             })
             .collect();
@@ -2259,6 +2250,12 @@ impl<'r> Analyzer<'r> {
             })
             .unwrap_or_else(|| vec![false; field_names.len()]);
 
+        let type_names: usize = field_types.iter().map(type_name_bytes).sum();
+        let fields = field_names.len() + type_names / NAME_BYTES_PER_NODE;
+        if let Some(too_much) = self.count_object(type_name, fields, span) {
+            return too_much;
+        }
+
         let name_refs: Vec<&str> = field_names.iter().map(String::as_str).collect();
         let Some((bound, overflow)) = self.bind_call_args(type_name, &name_refs, args) else {
             return self.error_expr(span);
@@ -2347,7 +2344,12 @@ impl<'r> Analyzer<'r> {
                     }
                 }
                 None => match &field_defaults[i] {
-                    Some(default) => default.clone(),
+                    Some(default) => {
+                        if let HirExprKind::ConstString(text) = &default.kind {
+                            self.copy_const_text(text.as_str().len(), span);
+                        }
+                        default.clone()
+                    }
                     // A bool field is never `na`, so an unset bool field is false.
                     None if *field_ty == Type::Bool => Self::const_bool_expr(false, span),
                     None => HirExpr {

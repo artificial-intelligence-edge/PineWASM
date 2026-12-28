@@ -21,13 +21,15 @@ impl<'r> Analyzer<'r> {
         expr: &ast::Expr,
         expected: Option<&Type>,
     ) -> HirExpr {
+        self.analyzed_expressions += 1;
         self.rendering_inline.begin();
         let pending_start = self.pending_stmts.len();
         let order = self.arg_order_enter(expr);
         let value = self.analyze_expr_expecting_inner(expr, expected);
+        self.count_in_function(type_name_bytes(&value.ty) / NAME_BYTES_PER_NODE);
         // An argument followed by one that hoists statements is captured
         // here, before the rendering metadata frame closes over it.
-        let value = self.arg_order_leave(expr.span(), order, value);
+        let value = self.arg_order_leave(expr, order, value);
         if matches!(
             expr,
             ast::Expr::Call { .. } | ast::Expr::MethodCall { .. } | ast::Expr::Ternary { .. }
@@ -107,12 +109,18 @@ impl<'r> Analyzer<'r> {
                 span: *span,
             },
             ast::Expr::Na { span } => self.analyze_na_literal(*span, expected),
-            ast::Expr::Str { value, span } => HirExpr {
-                kind: HirExprKind::ConstString(value.clone()),
-                ty: Type::String,
-                qualifier: Qualifier::Const,
-                span: *span,
-            },
+            ast::Expr::Str { value, span } => {
+                // Each call of a function has its own copy of the function's literals.
+                if !self.function_scope_bases.is_empty() {
+                    self.copy_const_text(value.len(), *span);
+                }
+                HirExpr {
+                    kind: HirExprKind::ConstString(value.as_str().into()),
+                    ty: Type::String,
+                    qualifier: Qualifier::Const,
+                    span: *span,
+                }
+            }
             ast::Expr::Color { r, g, b, t, span } => HirExpr {
                 kind: HirExprKind::ConstColor {
                     r: *r,
@@ -523,7 +531,7 @@ impl<'r> Analyzer<'r> {
                 constant.int_value,
                 constant.bool_value,
             ) {
-                (Some(s), _, _, _) => HirExprKind::ConstString(s.to_string()),
+                (Some(s), _, _, _) => HirExprKind::ConstString(s.into()),
                 (_, Some((r, g, b, t)), _, _) => HirExprKind::ConstColor {
                     r,
                     g,
@@ -780,7 +788,7 @@ impl<'r> Analyzer<'r> {
         let slot = SeriesSlot(id.0);
         let name = format!("%h{}", self.synthetic_slots);
         self.synthetic_slots += 1;
-        self.symbols.push(Symbol {
+        self.add_symbol(Symbol {
             id,
             name,
             ty,
@@ -897,8 +905,8 @@ impl<'r> Analyzer<'r> {
             if this.temporal_dependencies(expr) {
                 return None;
             }
-            match this.const_input_value_from_hir(expr) {
-                Some(InputValue::String(token)) => display_set::mask(&token),
+            match this.fold_const(expr) {
+                Ok(ConstValue::String(token)) => display_set::mask(token.as_str()),
                 _ => None,
             }
         };
@@ -910,7 +918,7 @@ impl<'r> Analyzer<'r> {
         let token = display_set::token(mask)
             .expect("a union or difference of display sets is a display set");
         HirExpr {
-            kind: HirExprKind::ConstString(token),
+            kind: HirExprKind::ConstString(token.into()),
             ty: Type::PlotDisplay,
             qualifier: Qualifier::Const,
             span,
@@ -1005,7 +1013,9 @@ impl<'r> Analyzer<'r> {
         };
         let token = |mask: u8| HirExpr {
             kind: HirExprKind::ConstString(
-                display_set::token(mask).expect("every destination set has a canonical token"),
+                display_set::token(mask)
+                    .expect("every destination set has a canonical token")
+                    .into(),
             ),
             ty: Type::PlotDisplay,
             qualifier: Qualifier::Const,
@@ -1156,17 +1166,14 @@ impl<'r> Analyzer<'r> {
         let ty = lhs.ty.clone();
         let qualifier = lhs.qualifier.join(rhs.qualifier);
         let fixed = !self.temporal_dependencies(&lhs) && !self.temporal_dependencies(&rhs);
-        if let (Some(InputValue::String(l)), Some(InputValue::String(r))) = (
-            fixed
-                .then(|| self.const_input_value_from_hir(&lhs))
-                .flatten(),
-            fixed
-                .then(|| self.const_input_value_from_hir(&rhs))
-                .flatten(),
-        ) {
-            if let Some(value) = text_format_union(&l, &r) {
+        let known = |expr| match self.fold_const(expr) {
+            Ok(ConstValue::String(value)) if fixed => Some(value),
+            _ => None,
+        };
+        if let (Some(l), Some(r)) = (known(&lhs), known(&rhs)) {
+            if let Some(value) = text_format_union(l.as_str(), r.as_str()) {
                 return HirExpr {
-                    kind: HirExprKind::ConstString(value.to_string()),
+                    kind: HirExprKind::ConstString(value.into()),
                     ty,
                     qualifier,
                     span,
@@ -1189,7 +1196,7 @@ impl<'r> Analyzer<'r> {
         let left = read(left_slot);
         let right = read(right_slot);
         let constant = |value: &str| HirExpr {
-            kind: HirExprKind::ConstString(value.to_string()),
+            kind: HirExprKind::ConstString(value.into()),
             ty: ty.clone(),
             qualifier: Qualifier::Const,
             span,
@@ -2334,8 +2341,8 @@ impl<'r> Analyzer<'r> {
         self.temporal_binding(slot_symbol, &cond_hir);
         self.temporal_binding(slot_symbol, &then_val);
         self.temporal_binding(slot_symbol, &else_val);
-        let whole = Self::select_expr(cond_hir.clone(), then_val.clone(), else_val.clone());
-        self.record_selected_value(slot_symbol, qualifier, &whole, true);
+        let selected = [(cond_hir.clone(), then_val.clone())];
+        self.record_selected_value(slot_symbol, qualifier, &selected, &else_val, true);
         let branches = crate::branch_prefixes::finish_branches(
             then_block,
             HirStmt::Assign {
@@ -2608,17 +2615,7 @@ impl<'r> Analyzer<'r> {
                 bodies.push(block);
             }
         }
-        // No default arm: bool stores false; other types store missing.
-        let missing = HirExpr {
-            kind: if result_ty == Type::Bool {
-                HirExprKind::ConstBool(false)
-            } else {
-                HirExprKind::ConstNa
-            },
-            ty: result_ty.clone(),
-            qualifier: Qualifier::Const,
-            span,
-        };
+        let missing = Self::missing_value(&result_ty, span);
         if !has_default {
             tail_else = vec![HirStmt::Assign {
                 symbol: slot_symbol,
@@ -2632,11 +2629,8 @@ impl<'r> Analyzer<'r> {
         self.observe_temporal_pending(std::slice::from_ref(&chain));
         self.pending_stmts.push(chain);
         self.symbols[slot_symbol.0 as usize].qualifier = qualifier;
-        let whole = selected.into_iter().rev().fold(
-            selected_default.unwrap_or(missing),
-            |when_false, (cond, when_true)| Self::select_expr(cond, when_true, when_false),
-        );
-        self.record_selected_value(slot_symbol, qualifier, &whole, !plain);
+        let otherwise = selected_default.unwrap_or(missing);
+        self.record_selected_value(slot_symbol, qualifier, &selected, &otherwise, !plain);
         HirExpr {
             kind: HirExprKind::ReadVar {
                 symbol: slot_symbol,
@@ -2665,12 +2659,28 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// What a path without a value gives: false for a bool, and `na` for any other
+    /// type.
+    fn missing_value(ty: &Type, span: Span) -> HirExpr {
+        HirExpr {
+            kind: if *ty == Type::Bool {
+                HirExprKind::ConstBool(false)
+            } else {
+                HirExprKind::ConstNa
+            },
+            ty: ty.clone(),
+            qualifier: Qualifier::Const,
+            span,
+        }
+    }
+
     /// Keep what is known for the host about the hidden slot that an `if` or
-    /// `switch` used as a value stores its result in. `whole` is the result
-    /// as nested ternaries. When it is fixed for the run
+    /// `switch` used as a value stores its result in: `selected` holds the
+    /// conditions in order, each with its value, and `otherwise` the value when
+    /// none of them holds. When the result is fixed for the run
     /// (`offset = switch alignInput => 0 => -1`), it gets the same
     /// host-resolvable origin a ternary has. A variable of a block that
-    /// `whole` reads has its own origin, which any later write clears.
+    /// a value reads has its own origin, which any later write clears.
     ///
     /// `active` arguments follow the inputs through every such origin. Style
     /// scalars and request timeframes bind only to the one of a `switch`
@@ -2682,22 +2692,24 @@ impl<'r> Analyzer<'r> {
         &mut self,
         slot: SymbolId,
         qualifier: Qualifier,
-        whole: &HirExpr,
+        selected: &[(HirExpr, HirExpr)],
+        otherwise: &HirExpr,
         active_only: bool,
     ) {
-        let source_closed = !active_only && self.source_closed_active_expr_is_proven(whole);
+        let source_closed =
+            !active_only && self.source_closed_selection_is_proven(selected, otherwise);
         if qualifier > Qualifier::Input && !(qualifier == Qualifier::Simple && source_closed) {
             return;
         }
-        let mut origin = self.active_origin(whole);
+        let mut origin = self.active_origin_of_selection(selected, otherwise);
         if let HostDescription::Complete(described) = &mut origin.description {
             Rc::make_mut(described).active_only |= active_only;
         }
         self.record_slot_origin(slot, origin, source_closed);
     }
 
-    /// The unmatched path supplies one missing value per tuple component.
-    /// A missing bool result is false, while other types retain `na`.
+    /// The unmatched path supplies one missing value per tuple component
+    /// ([`Self::missing_value`]).
     fn missing_tuple_value(value: &HirExpr, span: Span) -> HirExpr {
         let HirExprKind::Tuple { elements } = &value.kind else {
             unreachable!("tuple shape required")
@@ -2706,16 +2718,7 @@ impl<'r> Analyzer<'r> {
             kind: HirExprKind::Tuple {
                 elements: elements
                     .iter()
-                    .map(|element| HirExpr {
-                        kind: if element.ty == Type::Bool {
-                            HirExprKind::ConstBool(false)
-                        } else {
-                            HirExprKind::ConstNa
-                        },
-                        ty: element.ty.clone(),
-                        qualifier: Qualifier::Const,
-                        span,
-                    })
+                    .map(|element| Self::missing_value(&element.ty, span))
                     .collect(),
             },
             ty: Type::Void,

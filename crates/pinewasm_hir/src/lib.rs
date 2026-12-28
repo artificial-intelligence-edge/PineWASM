@@ -15,6 +15,7 @@
 use pinewasm_span::Span;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 mod signed_decimal;
 mod timeframe;
@@ -631,6 +632,36 @@ pub enum StyleColorSource {
     Input {
         input: u32,
     },
+}
+
+/// The identity of a [`StyleColorSource`] in a form that a set can hold.
+///
+/// An output can have thousands of color choices, so a check for repeated ones
+/// must not compare each with all the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StyleColorSourceKey {
+    input: Option<u32>,
+    rgb: [u8; 3],
+    transparency: u64,
+}
+
+impl StyleColorSource {
+    /// Two sources have one key when they compare equal: `-0.0` is `0.0`
+    /// (adding zero drops the sign).
+    pub fn key(&self) -> StyleColorSourceKey {
+        match *self {
+            Self::Constant { r, g, b, t } => StyleColorSourceKey {
+                input: None,
+                rgb: [r, g, b],
+                transparency: (t + 0.0).to_bits(),
+            },
+            Self::Input { input } => StyleColorSourceKey {
+                input: Some(input),
+                rgb: [0; 3],
+                transparency: 0,
+            },
+        }
+    }
 }
 
 /// Color used when a `plot()` color argument is omitted, independent of named constants.
@@ -2893,6 +2924,53 @@ impl HtfExpr {
         count
     }
 
+    /// The chart lengths whose input rows the tree reads.
+    pub fn ta_input_targets(&self) -> Vec<TaInputTarget> {
+        let mut targets = Vec::new();
+        let mut pending = vec![self];
+        while let Some(expr) = pending.pop() {
+            match expr {
+                HtfExpr::Const(_)
+                | HtfExpr::Source(_)
+                | HtfExpr::InputSource { .. }
+                | HtfExpr::BarstateIslast
+                | HtfExpr::BarstateIsRealtime => {}
+                HtfExpr::BoolResult(source)
+                | HtfExpr::Neg(source)
+                | HtfExpr::History { source, .. }
+                | HtfExpr::HistoryInput { source, .. }
+                | HtfExpr::HistoryRealtime { source, .. }
+                | HtfExpr::Ta { source, .. } => pending.push(source),
+                HtfExpr::TaInput {
+                    binding_target,
+                    source,
+                    ..
+                } => {
+                    targets.push(*binding_target);
+                    pending.push(source);
+                }
+                HtfExpr::TaFormula {
+                    binding_target,
+                    source,
+                    ..
+                } => {
+                    targets.extend(*binding_target);
+                    pending.push(source);
+                }
+                HtfExpr::Binary { lhs, rhs, .. } => pending.extend([&**lhs, &**rhs]),
+                HtfExpr::EnumSelect {
+                    when_equal,
+                    otherwise,
+                    ..
+                } => {
+                    pending.push(when_equal);
+                    pending.extend(otherwise.as_deref());
+                }
+            }
+        }
+        targets
+    }
+
     /// The number of independent `ta.*` state slots the secondary context needs
     /// (the max `ta_slot + 1` over the tree; `0` when there is no `ta.*`).
     pub fn ta_slot_count(&self) -> u32 {
@@ -3131,6 +3209,68 @@ impl HtfExpr {
     }
 }
 
+/// The text of a constant string.
+///
+/// Its copies share one allocation. A script can give one long string to
+/// thousands of variables, and what is known about a variable, or an expression
+/// that reads it, holds the text again.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Text(Arc<str>);
+
+impl Text {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether both are copies of one text, so that comparing them reads none
+    /// of it.
+    pub fn is_shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl PartialEq<str> for Text {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self(text.into())
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self(text.into())
+    }
+}
+
+impl std::fmt::Debug for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Text {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HirExpr {
     pub kind: HirExprKind,
@@ -3190,7 +3330,7 @@ pub enum HirExprKind {
     ConstInt(i64),
     ConstFloat(f64),
     ConstBool(bool),
-    ConstString(String),
+    ConstString(Text),
     /// A compile-time color: an `#RRGGBB`/`#RRGGBBAA` literal or a `color.*`
     /// named constant. `t` is transparency in `0..=100`.
     ConstColor {

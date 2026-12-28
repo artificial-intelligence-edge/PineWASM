@@ -62,7 +62,7 @@ impl Analyzer<'_> {
         &mut self,
         func: &BuiltinFunction,
         ta: TaFunc,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         span: Span,
     ) -> HirExpr {
         if !self.check_engine_call(func, args, span) {
@@ -506,16 +506,16 @@ impl Constant {
     /// What `op`, a comparison, `and` or `or`, gives for two constants.
     fn fold(op: BinOp, lhs: Self, rhs: Self) -> Option<Self> {
         let value = |constant| match constant {
-            Constant::Bool(value) => Some(InputValue::Bool(value)),
-            Constant::Int(value) => Some(InputValue::Int(value)),
-            Constant::Float(value) => Some(InputValue::Float(value)),
+            Constant::Bool(value) => Some(ConstValue::Bool(value)),
+            Constant::Int(value) => Some(ConstValue::Int(value)),
+            Constant::Float(value) => Some(ConstValue::Float(value)),
             Constant::Text(_) => None,
         };
         let result = match (op, lhs, rhs) {
             (BinOp::Eq, Constant::Text(lhs), Constant::Text(rhs)) => lhs == rhs,
             (BinOp::Ne, Constant::Text(lhs), Constant::Text(rhs)) => lhs != rhs,
             _ => match Analyzer::fold_const_binary(op, value(lhs)?, value(rhs)?)? {
-                InputValue::Bool(result) => result,
+                ConstValue::Bool(result) => result,
                 _ => return None,
             },
         };
@@ -533,7 +533,7 @@ fn constant<'a>(
 ) -> Option<Constant> {
     if let HirExprKind::ConstString(value) = &expr.kind {
         let next = texts.len() as u32;
-        return Some(Constant::Text(*texts.entry(value).or_insert(next)));
+        return Some(Constant::Text(*texts.entry(value.as_str()).or_insert(next)));
     }
     let mut of = |expr: &'a HirExpr| constant(expr, known, texts);
     match &expr.kind {

@@ -683,9 +683,9 @@ impl<'r> Analyzer<'r> {
     /// The function table of the *current* namespace: the active library
     /// unit's functions while inlining a library body, else the main script's
     /// functions.
-    pub(crate) fn current_functions(&self) -> &HashMap<String, Vec<ast::FuncDef>> {
+    pub(crate) fn current_functions(&self) -> &FunctionTable {
         match self.lib_ctx.last() {
-            Some(frame) => &self.libs.units[frame.unit].functions,
+            Some(frame) => &self.lib_functions[frame.unit],
             None => &self.functions,
         }
     }
@@ -722,13 +722,11 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
-        let functions = self.libs.units[unit]
-            .functions
+        let functions = self.lib_functions[unit]
             .get(fname)
             .cloned()
             .unwrap_or_default();
-        let candidates: Vec<ast::FuncDef> =
-            functions.iter().filter(|d| d.exported).cloned().collect();
+        let candidates: Overloads = functions.iter().filter(|d| d.exported).cloned().collect();
         let methods: Vec<bool> = self
             .lib_methods
             .get(unit)
@@ -812,7 +810,7 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         };
         let key = (Self::value_type_key(&recv_ty), fname.to_string());
-        let defs: Vec<ast::FuncDef> = self
+        let defs: Overloads = self
             .lib_methods
             .get(unit)
             .and_then(|table| table.get(&key))
@@ -961,7 +959,7 @@ impl<'r> Analyzer<'r> {
         &mut self,
         recv: &str,
         key: &(String, String),
-        found: (Vec<ast::FuncDef>, Option<usize>),
+        found: (Overloads, Option<usize>),
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
@@ -1037,10 +1035,7 @@ impl<'r> Analyzer<'r> {
     /// library's own methods), then the methods exported by the libraries it
     /// imports, in arena order. The unit is `Some` for an imported method,
     /// whose body must run in that library's namespace.
-    pub(crate) fn find_method(
-        &self,
-        key: &(String, String),
-    ) -> Option<(Vec<ast::FuncDef>, Option<usize>)> {
+    pub(crate) fn find_method(&self, key: &(String, String)) -> Option<(Overloads, Option<usize>)> {
         let own = match self.lib_ctx.last() {
             Some(frame) => self.lib_methods.get(frame.unit).and_then(|m| m.get(key)),
             None => self.methods.get(key),
@@ -1049,7 +1044,7 @@ impl<'r> Analyzer<'r> {
             return Some((defs.clone(), None));
         }
         self.imported_units().into_iter().find_map(|unit| {
-            let defs: Vec<ast::FuncDef> = self
+            let defs: Overloads = self
                 .lib_methods
                 .get(unit)?
                 .get(key)?
@@ -1130,13 +1125,15 @@ impl<'r> Analyzer<'r> {
     /// or remaining candidates that declare different types for an argument
     /// whose type is not known, is [`OverloadMiss::Ambiguous`].
     pub(crate) fn select_overload(
-        &self,
-        defs: &[ast::FuncDef],
+        &mut self,
+        defs: &[Rc<ast::FuncDef>],
         args: &[ast::CallArg],
     ) -> Result<usize, OverloadMiss> {
         if let Some(index) = singleton_overload_index(defs.len()) {
             return Ok(index);
         }
+        // Each of them is compared with the arguments, in each call.
+        self.count_in_function(defs.len());
         let fitting: Vec<usize> = (0..defs.len())
             .filter(|&i| accepts_call_args(&defs[i], args))
             .collect();
@@ -1294,6 +1291,18 @@ impl<'r> Analyzer<'r> {
         self.error_expr(span)
     }
 
+    /// Build [`Self::lib_functions`] from every library unit's functions.
+    pub(crate) fn collect_library_functions(&mut self) {
+        let shared = |defs: &Vec<ast::FuncDef>| defs.iter().cloned().map(Rc::new).collect();
+        let tables = self.libs.units.iter().map(|unit| {
+            let functions = unit.functions.iter();
+            functions
+                .map(|(name, defs)| (name.clone(), shared(defs)))
+                .collect()
+        });
+        self.lib_functions = tables.collect();
+    }
+
     /// Build [`Self::lib_methods`] from every library unit's methods, keyed by
     /// receiver like a main-script method. A method whose receiver is a type
     /// the analyzer does not know at this point (a type the library declares
@@ -1307,7 +1316,7 @@ impl<'r> Analyzer<'r> {
         for unit_index in 0..self.libs.units.len() {
             let unit = self.libs.units[unit_index].clone();
             self.lib_ctx.push(LibFrame { unit: unit_index });
-            let mut table: HashMap<(String, String), Vec<ast::FuncDef>> = HashMap::new();
+            let mut table: HashMap<(String, String), Overloads> = HashMap::new();
             for def in &unit.methods {
                 let Some(receiver) = &def.receiver else {
                     continue;
@@ -1331,7 +1340,7 @@ impl<'r> Analyzer<'r> {
                     );
                     continue;
                 }
-                overloads.push(def.clone());
+                overloads.push(Rc::new(def.clone()));
             }
             tables.push(table);
             self.lib_ctx.pop();
@@ -1419,15 +1428,15 @@ impl<'r> Analyzer<'r> {
                 .values()
                 .chain(self.methods.values())
                 .flatten()
+                .map(|def| &**def)
                 .collect(),
             &self.evaluated_defaults,
             &mut defaults,
         );
-        for (unit, library) in self.libs.units.iter().enumerate() {
+        for (unit, functions) in self.lib_functions.iter().enumerate() {
             unevaluated(
                 Some(unit),
-                library
-                    .functions
+                functions
                     .values()
                     .chain(
                         self.lib_methods
@@ -1436,6 +1445,7 @@ impl<'r> Analyzer<'r> {
                             .flat_map(HashMap::values),
                     )
                     .flatten()
+                    .map(|def| &**def)
                     .collect(),
                 &self.evaluated_defaults,
                 &mut defaults,
@@ -1885,23 +1895,21 @@ impl<'r> Analyzer<'r> {
         // expansion budget, never a hang or OOM. The order of these steps is
         // the generic `binder::expand_protocol`, which is extracted and
         // proved; the diagnostics are `ExpandCtx`'s.
-        let def_for_bind = def.clone();
-        let param_names: Vec<&str> = def_for_bind
-            .params
-            .iter()
-            .map(|param| param.name.name.as_str())
-            .collect();
-        let defaults: Vec<Option<&ast::Expr>> = def_for_bind
-            .params
-            .iter()
-            .map(|p| p.default.as_ref())
-            .collect();
-        let shapes = binder_param_shapes(&def_for_bind.params, args);
-        let has_default = binder_param_has_defaults(&def_for_bind.params);
+        let params = def.params.iter();
+        let param_names: Vec<&str> = params.map(|param| param.name.name.as_str()).collect();
+        let defaults: Vec<Option<&ast::Expr>> =
+            def.params.iter().map(|p| p.default.as_ref()).collect();
+        let shapes = binder_param_shapes(&def.params, args);
+        let has_default = binder_param_has_defaults(&def.params);
         // The call-stack frame names the definition, not just the name, so one
         // overload may call another of the same name while direct or mutual
         // recursion of one definition is still caught.
         let frame = format!("{name}@{:?}", def.span);
+        // A function is measured once. A call that is refused, for its arguments or
+        // over the limit, must not cost a look at the whole function.
+        let sizes = &mut self.definition_sizes;
+        let size = sizes.entry(def.span);
+        let nodes = *size.or_insert_with(|| expansion_size::definition_nodes(def));
         let mut ctx = ExpandCtx {
             an: self,
             name,
@@ -1916,7 +1924,7 @@ impl<'r> Analyzer<'r> {
             has_default.len(),
             &shapes,
             &has_default,
-            def.body.len(),
+            nodes,
         ) {
             binder::Expansion::Error => return self.error_expr(span),
             binder::Expansion::Inline(dense, plan) => (dense, plan),
@@ -1942,12 +1950,16 @@ impl<'r> Analyzer<'r> {
                 binder::ParamSource::Default => true,
             };
             let arg_expr: &ast::Expr = match selected {
-                binder::ParamSource::Arg(j) => &args[j],
+                binder::ParamSource::Arg(j) => args[j],
                 binder::ParamSource::Default => param
                     .default
                     .as_ref()
                     .expect("plan_def_args chooses a default only for a parameter that has one"),
             };
+            if from_default {
+                let nodes = expansion_size::expression_nodes(arg_expr);
+                self.expansion_nodes = self.expansion_nodes.saturating_add(nodes);
+            }
             if from_default && param.ty.is_some() {
                 // This call holds the default to the declared type below, or
                 // reports why it cannot, so `check_unevaluated_defaults`
@@ -2586,22 +2598,9 @@ impl<'r> Analyzer<'r> {
     /// the call selects among the titles, evaluating the value once; a const
     /// member folds to its title, and an `na` value gives "NaN".
     fn enum_member_title(&mut self, value: HirExpr, name: &str, span: Span) -> HirExpr {
-        let titles: Vec<String> = self
-            .enums
-            .get(name)
-            .map(|info| {
-                info.variants
-                    .iter()
-                    .map(|variant| {
-                        variant
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| variant.name.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let text = |text: String| HirExpr {
+        let members = self.enum_members(name).iter();
+        let titles: Vec<Text> = members.map(|member| member.shown().clone()).collect();
+        let text = |text: Text| HirExpr {
             kind: HirExprKind::ConstString(text),
             ty: Type::String,
             qualifier: Qualifier::Const,
@@ -2611,8 +2610,9 @@ impl<'r> Analyzer<'r> {
         // folds to its title.
         let repeated = self.loop_changes_value(&value);
         if !repeated && !self.temporal_dependencies(&value) {
-            if let Some(InputValue::Enum { index, .. }) = self.const_input_value_from_hir(&value) {
+            if let Ok(ConstValue::Enum { index, .. }) = self.fold_const(&value) {
                 if let Some(title) = titles.get(index as usize) {
+                    self.copy_const_text(title.as_str().len(), span);
                     return text(title.clone());
                 }
             }
@@ -2623,6 +2623,16 @@ impl<'r> Analyzer<'r> {
         } else {
             value.qualifier
         };
+        let choices = titles
+            .iter()
+            .map(|title| ENUM_CHOICE_BYTES + title.as_str().len());
+        if !self.copy_enum_choices(choices.sum(), span) {
+            // The script is refused, so only the type still counts.
+            return HirExpr {
+                qualifier,
+                ..text("".into())
+            };
+        }
         let slot = self.allocate_synthetic_slot(ty.clone(), value.span);
         self.temporal_binding(SymbolId(slot.0), &value);
         // A balanced selection on the member index: its depth grows with
@@ -2666,17 +2676,17 @@ impl<'r> Analyzer<'r> {
         fn select(
             lo: usize,
             hi: usize,
-            titles: &[String],
-            text: &dyn Fn(String) -> HirExpr,
+            titles: &[Text],
+            text: &dyn Fn(Text) -> HirExpr,
             compare: &dyn Fn(BinOp, usize) -> HirExpr,
             choose: &dyn Fn(HirExpr, HirExpr, HirExpr) -> HirExpr,
         ) -> HirExpr {
             match hi - lo {
-                0 => text("NaN".to_string()),
+                0 => text("NaN".into()),
                 1 => choose(
                     compare(BinOp::Eq, lo),
                     text(titles[lo].clone()),
-                    text("NaN".to_string()),
+                    text("NaN".into()),
                 ),
                 width => {
                     let mid = lo + width / 2;
@@ -2820,7 +2830,7 @@ impl<'r> Analyzer<'r> {
             let qualifier = h.qualifier;
             if matches!(h.kind, HirExprKind::ConstNa) {
                 return HirExpr {
-                    kind: HirExprKind::ConstString(String::new()),
+                    kind: HirExprKind::ConstString("".into()),
                     ty: Type::String,
                     qualifier,
                     span,
@@ -3120,8 +3130,8 @@ impl<'r> Analyzer<'r> {
             && checked[1].qualifier == Qualifier::Const
         {
             if let Some(p) = self
-                .ast_const_int(&args[1])
-                .filter(|_| !self.ast_folds_through_call(&args[1]))
+                .ast_const_int(args[1])
+                .filter(|_| !self.ast_folds_through_call(args[1]))
             {
                 if !(0..=100).contains(&p) {
                     self.error(
@@ -3417,15 +3427,14 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         };
-        let values: Vec<&ast::Expr> = bound.iter().collect();
         let first = match leading {
             Some(first) => first,
-            None => match values.first() {
+            None => match bound.first() {
                 Some(value) => self.analyze_expr(value),
                 None => return self.timestamp_without_fields(span),
             },
         };
-        self.timestamp_from_fields(first, &values, Some(form), span)
+        self.timestamp_from_fields(first, &bound, Some(form), span)
     }
 
     fn timestamp_without_fields(&mut self, span: Span) -> HirExpr {
@@ -3900,12 +3909,7 @@ impl binder::ExpandHost for ExpandCtx<'_, '_, '_> {
     }
 
     fn report_budget(&mut self) {
-        self.an.error(
-            codes::E0224,
-            format!("function expansion exceeded the {MAX_EXPANSION_NODES}-node limit"),
-            self.span,
-            "the call graph inlines to too many statements",
-        );
+        self.an.report_expansion_limit(self.span);
     }
 }
 
