@@ -1819,7 +1819,7 @@ fn weekly_and_monthly_bars_are_grouped_by_their_last_date_in_every_zone() {
                 };
                 let label = format!("{name}, {session}, local midnight: {local}");
                 let values = chart("M", &months);
-                for bar in 0..12 {
+                for bar in 0..12_usize {
                     let quarter = ((bar + 1) / 3 * 3).checked_sub(1).map(|end| end as f64);
                     assert_eq!(values[0][bar], Some(bar as f64), "{label}, month {bar}");
                     assert_eq!(values[1][bar], quarter, "{label}, month {bar}");
