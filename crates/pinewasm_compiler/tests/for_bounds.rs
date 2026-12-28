@@ -131,6 +131,50 @@ fn fixed_stateful_bounds_match_storing_the_call_before_the_loop() {
     }
 }
 
+/// A function in the end can read an object that the loop leaves alone. The
+/// second loop stores the call first, so both count the same passes.
+#[test]
+fn a_stateful_bound_reads_the_fields_of_an_object_that_the_loop_leaves_alone() {
+    let types = "type S\n    float v\ntype T\n    int q\n\
+                 g(S s) =>\n    e = ta.ema(s.v, 3)\n    e > 10 ? 3 : 1\n\
+                 method span(S s) =>\n    e = ta.ema(s.v, 3)\n    e > 10 ? 3 : 1\n\
+                 var s = S.new(0.0)\nvar other = s\nvar t = T.new(0)\ns.v := close\n";
+    for call in ["g(s)", "s.span()"] {
+        let measured = plots(&format!(
+            "{types}bound = {call}\nint n = 0\nint reference = 0\nfor i = 0 to {call}\n    n += 1\nfor i = 0 to bound\n    reference += 1\nplot(n)\nplot(reference)"
+        ));
+        assert_eq!(measured[0], measured[1], "{call}");
+        let differs = measured[0].iter().any(|passes| *passes != measured[0][0]);
+        assert!(differs, "{call} never reaches both results");
+        // The object itself, another name for it, any other object, or the
+        // variable that holds it.
+        for write in ["s.v += 1", "other.v += 1", "t.q := i", "s := S.new(1.0)"] {
+            refused(
+                &format!("{types}for i = 0 to {call}\n    {write}\nplot(s.v)"),
+                "E0222",
+                "stateful `ta.ema`",
+            );
+        }
+    }
+}
+
+/// The contents of a collection can change without an assignment, so a call
+/// that reads one is not known to be the same at every check.
+#[test]
+fn a_stateful_bound_over_a_collection_or_a_changing_persistent_value_is_refused() {
+    for (function, call) in [
+        ("g(a) =>\n    e = ta.ema(a.get(0), 3)\n    e > 10 ? 3 : 1", "g(a)"),
+        ("g() =>\n    b = array.from(close, open)\n    e = ta.ema(b.avg(), 3)\n    e > 10 ? 3 : 1", "g()"),
+        ("g() =>\n    var float m = 0\n    m := math.max(m, close)\n    e = ta.ema(m, 3)\n    e > 10 ? 3 : 1", "g()"),
+    ] {
+        refused(
+            &format!("{function}\na = array.from(close)\nint n = 0\nfor i = 0 to {call}\n    n += 1\nplot(n)"),
+            "E0222",
+            "stateful `ta.ema`",
+        );
+    }
+}
+
 #[test]
 fn a_stateful_bound_that_must_run_again_is_refused() {
     for bound in [

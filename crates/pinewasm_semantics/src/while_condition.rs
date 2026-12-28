@@ -467,18 +467,25 @@ fn statement_is_fixed(
     }
 }
 
+/// Whether `ty` is an object of a type that the script declares. A drawing is
+/// an object too, but automatic collection can remove it at any time.
+fn is_script_object(ty: &Type) -> bool {
+    matches!(ty, Type::Object(name)
+        if !DrawKind::all().iter().any(|kind| kind.type_name() == name))
+}
+
 /// Whether `expr` gives the same value each time it runs on one bar while only
 /// the variables in `changing` change. A stateful call is judged by its
 /// operands. A kind that is not listed may differ, and so may a read of a
-/// collection or an object, whose contents can change without an assignment,
-/// and a call that asks the broker, which can close a trade within the bar.
+/// collection, whose contents can change without an assignment, and a call
+/// that asks the broker, which can close a trade within the bar. The same goes
+/// for an object, unless nothing in the loop writes a field (`fields_fixed`).
 fn expr_is_fixed(expr: &HirExpr, changing: &HashSet<SymbolId>, fields_fixed: bool) -> bool {
     let mut fixed = match &expr.kind {
-        // A drawing can disappear during automatic collection. Restrict this
-        // proof to an ordinary object's scalar field and a direct receiver.
+        // Only a scalar field of an object that a variable holds. A function
+        // in the test reads its parameter, which is such a variable.
         HirExprKind::GetField { obj, .. } if fields_fixed => {
-            return matches!(&obj.ty, Type::Object(name)
-                if !DrawKind::all().iter().any(|kind| kind.type_name() == name))
+            return is_script_object(&obj.ty)
                 && !matches!(expr.ty, Type::Object(_))
                 && !expr.ty.is_collection()
                 && matches!(obj.kind, HirExprKind::ReadVar { symbol, offset: 0 }
@@ -486,10 +493,10 @@ fn expr_is_fixed(expr: &HirExpr, changing: &HashSet<SymbolId>, fields_fixed: boo
         }
         kind @ (HirExprKind::ReadVar { .. } | HirExprKind::ReadVarDynamic { .. }) => {
             read_symbol(kind).is_none_or(|symbol| !changing.contains(&symbol))
-                && !matches!(
-                    expr.ty,
-                    Type::Array(_) | Type::Matrix(_) | Type::Map(..) | Type::Object(_)
-                )
+                && match &expr.ty {
+                    Type::Object(_) => fields_fixed && is_script_object(&expr.ty),
+                    ty => !ty.is_collection(),
+                }
         }
         HirExprKind::CallPure { func, .. } => !matches!(
             func,

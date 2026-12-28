@@ -2,6 +2,9 @@
 //! Use the ordinary HIR loop and branches so that each check runs one copy
 //! of the end, including on entry and after a `continue`.
 
+use std::collections::HashSet;
+
+use crate::request_names::{assignments, assignments_in, assignments_of, LoopAround};
 use crate::temporal_fixedness::visit_expr;
 use crate::*;
 
@@ -27,6 +30,115 @@ fn needs_single_test(end: &HirExpr) -> bool {
 }
 
 impl Analyzer<'_> {
+    /// A variable already declared outside a counted loop and reassigned
+    /// in it cannot supply a constant to the loop's end, even though the
+    /// initial value is still known when the analyzer reaches that end.
+    pub(crate) fn changes_during_for_end(&self, symbol: SymbolId) -> bool {
+        self.for_ends
+            .iter()
+            .any(|changed| changed.contains(&symbol))
+    }
+
+    /// The variables that the end of `counted` cannot take as constants:
+    /// those that its end or step writes, and those that its body can write.
+    pub(crate) fn for_end_changes(
+        &self,
+        counted: &ast::ForStmt,
+        around: &LoopAround,
+    ) -> HashSet<SymbolId> {
+        let mut header = HashSet::new();
+        let mut note_header = |name: &ast::Ident| header.extend(self.assigned_variable(name));
+        assignments_in(&counted.end, &mut note_header);
+        if let Some(step) = &counted.step {
+            assignments_in(step, &mut note_header);
+        }
+        if around.changed.is_empty() {
+            return header;
+        }
+        let mut changed = self.reachable_writes(counted, around, &header);
+        changed.extend(header);
+        changed
+    }
+
+    /// The variables from before the loop that its body can change. A write
+    /// that restores the literal that the variable already holds does not
+    /// count, and neither does one in a branch that a constant rules out.
+    /// This looks only at the statements of the body itself: inside a nested
+    /// block, other than such a branch, every write counts.
+    fn reachable_writes(
+        &self,
+        counted: &ast::ForStmt,
+        around: &LoopAround,
+        header: &HashSet<SymbolId>,
+    ) -> HashSet<SymbolId> {
+        // Resolve only names from before the loop that neither it nor an
+        // enclosing loop can change. Never infer a guard from an input's default.
+        let constant = |name: &ast::Ident| {
+            let id = self.find_variable(&name.name)?;
+            if header.contains(&id)
+                || self.symbol_is_temporal(id)
+                || self.changes_during_for_end(id)
+                || self
+                    .loops_around
+                    .iter()
+                    .any(|outer| outer.changed.contains(&id))
+            {
+                return None;
+            }
+            self.const_input_values.get(&id)
+        };
+        let mut changed = HashSet::new();
+        let mut note = |name: &ast::Ident| changed.extend(self.assigned_variable(name));
+        let mut local = HashSet::from([&counted.counter.name]);
+        for statement in &counted.body {
+            match statement {
+                ast::Stmt::Assign { name, .. } => {
+                    local.insert(&name.name);
+                }
+                ast::Stmt::Destructure { targets, .. } => {
+                    local.extend(targets.iter().map(|name| &name.name));
+                }
+                ast::Stmt::Reassign {
+                    name,
+                    value: ast::Expr::Int { value, .. },
+                    ..
+                } if constant(name) == Some(&InputValue::Int(*value)) => continue,
+                ast::Stmt::If(branch) => {
+                    let guard = match &branch.cond {
+                        ast::Expr::Bool { value, .. } => Some(*value),
+                        ast::Expr::Ident(name)
+                            if !local.contains(&name.name)
+                                && !around.assigned.contains(&name.name) =>
+                        {
+                            match constant(name) {
+                                Some(InputValue::Bool(value)) => Some(*value),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(taken) = guard {
+                        if taken {
+                            assignments_of(&branch.then_branch, &mut note);
+                        } else {
+                            assignments_of(branch.else_branch.iter().flatten(), &mut note);
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            assignments(statement, &mut note);
+        }
+        changed
+    }
+
+    /// The variable that `name := ...` or `name.field := ...` assigns to.
+    fn assigned_variable(&self, name: &ast::Ident) -> Option<SymbolId> {
+        let variable = name.name.split('.').next().unwrap_or(&name.name);
+        self.find_variable(variable)
+    }
+
     /// `before_end` runs before every comparison. `before_step` runs only
     /// once, between the first end and the step. A zero in the signed step
     /// slot marks the first check: a valid magnitude is strictly positive.

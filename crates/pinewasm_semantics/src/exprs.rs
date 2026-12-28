@@ -1747,26 +1747,8 @@ impl<'r> Analyzer<'r> {
             if !take_then {
                 return None;
             }
-            match self.ast_known_int(&occurrence.value) {
-                Some((value, false)) => {
-                    let params = self
-                        .registry
-                        .lookup_function(&callee.name)?
-                        .ta_engine
-                        .as_ref()?;
-                    let TaParamKind::ConstInt { min, max, .. } = params.get(2)?.kind else {
-                        return None;
-                    };
-                    if (min..=max).contains(&value) {
-                        return None;
-                    }
-                }
-                None if matches!(Self::unwrap_const_literal(&occurrence.value).1,
-                    ast::Expr::Ident(ident)
-                        if self.lookup_variable(&ident.name).is_none()
-                            && self.registry.lookup_series(&ident.name).is_some()
-                ) => {}
-                _ => return None,
+            if !self.occurrence_is_invalid(&callee.name, &occurrence.value) {
+                return None;
             }
             self.defer_temporal_fixedness_at(
                 cond_hir,
@@ -1776,6 +1758,28 @@ impl<'r> Analyzer<'r> {
             );
         }
         Some(if take_then { then_e } else { else_e })
+    }
+
+    /// Whether `occurrence` can never be the occurrence of a `ta.valuewhen`
+    /// call: a constant out of range, or a built-in series.
+    fn occurrence_is_invalid(&self, function: &str, occurrence: &ast::Expr) -> bool {
+        match self.ast_known_int(occurrence) {
+            Some((value, false)) => {
+                let engine = self.registry.lookup_function(function);
+                let params = engine.and_then(|function| function.ta_engine.as_ref());
+                params
+                    .and_then(|params| params.get(2))
+                    .is_some_and(|occurrence| {
+                        matches!(occurrence.kind, TaParamKind::ConstInt { min, max, .. }
+                            if !(min..=max).contains(&value))
+                    })
+            }
+            // An input is checked with the value that the run selects.
+            Some((_, true)) => false,
+            None => matches!(Self::unwrap_const_literal(occurrence).1, ast::Expr::Ident(ident)
+                if self.lookup_variable(&ident.name).is_none()
+                    && self.registry.lookup_series(&ident.name).is_some()),
+        }
     }
 
     /// Analyze only the arm `ternary_selected_arm` chose; the ternary takes

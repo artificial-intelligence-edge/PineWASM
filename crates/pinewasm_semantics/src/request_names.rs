@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, InputValue, SymbolId};
+use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, SymbolId};
 use pinewasm_span::Span;
 use pinewasm_syntax as ast;
 
@@ -77,9 +77,9 @@ pub(crate) struct LoopAround {
     /// How many variables there were before it.
     variables: usize,
     /// The names that its source assigns to with `:=`.
-    assigned: HashSet<String>,
+    pub(crate) assigned: HashSet<String>,
     /// The variables from before the loop among them.
-    changed: HashSet<SymbolId>,
+    pub(crate) changed: HashSet<SymbolId>,
     /// Its counter, which is declared after the bounds are analyzed.
     counter: Option<SymbolId>,
 }
@@ -102,99 +102,6 @@ impl LoopAround {
 }
 
 impl Analyzer<'_> {
-    /// A variable already declared outside a counted loop and reassigned
-    /// in it cannot supply a constant to the loop's end, even though the
-    /// initial value is still known when the analyzer reaches that end.
-    pub(crate) fn changes_during_for_end(&self, symbol: SymbolId) -> bool {
-        self.for_ends
-            .iter()
-            .any(|changed| changed.contains(&symbol))
-    }
-
-    /// A counted loop can keep using a constant when its only writes either
-    /// restore that same literal or sit in an unreachable branch. Keep the
-    /// full set of syntactic assignments for request checks.
-    pub(crate) fn for_end_changes(
-        &self,
-        counted: &ast::ForStmt,
-        around: &LoopAround,
-    ) -> HashSet<SymbolId> {
-        let writes = |name: &ast::Ident| {
-            let variable = name.name.split('.').next().unwrap_or(&name.name);
-            self.find_variable(variable)
-        };
-        let mut header = HashSet::new();
-        let mut note_header = |name: &ast::Ident| header.extend(writes(name));
-        assignments_in(&counted.end, &mut note_header);
-        if let Some(step) = &counted.step {
-            assignments_in(step, &mut note_header);
-        }
-        if around.changed.is_empty() {
-            return header;
-        }
-        // Resolve only names from before the loop that neither it nor an
-        // enclosing loop can change. Never infer a guard from an input's default.
-        let constant = |name: &ast::Ident| {
-            let id = self.find_variable(&name.name)?;
-            if header.contains(&id)
-                || self.symbol_is_temporal(id)
-                || self.changes_during_for_end(id)
-                || self
-                    .loops_around
-                    .iter()
-                    .any(|outer| outer.changed.contains(&id))
-            {
-                return None;
-            }
-            self.const_input_values.get(&id)
-        };
-        let mut changed = HashSet::new();
-        let mut note = |name: &ast::Ident| changed.extend(writes(name));
-        let mut local = HashSet::from([&counted.counter.name]);
-        for statement in &counted.body {
-            match statement {
-                ast::Stmt::Assign { name, .. } => {
-                    local.insert(&name.name);
-                }
-                ast::Stmt::Destructure { targets, .. } => {
-                    local.extend(targets.iter().map(|name| &name.name));
-                }
-                ast::Stmt::Reassign {
-                    name,
-                    value: ast::Expr::Int { value, .. },
-                    ..
-                } if constant(name) == Some(&InputValue::Int(*value)) => continue,
-                ast::Stmt::If(branch) => {
-                    let guard = match &branch.cond {
-                        ast::Expr::Bool { value, .. } => Some(*value),
-                        ast::Expr::Ident(name)
-                            if !local.contains(&name.name)
-                                && !around.assigned.contains(&name.name) =>
-                        {
-                            match constant(name) {
-                                Some(InputValue::Bool(value)) => Some(*value),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(taken) = guard {
-                        if taken {
-                            assignments_of(&branch.then_branch, &mut note);
-                        } else {
-                            assignments_of(branch.else_branch.iter().flatten(), &mut note);
-                        }
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-            assignments(statement, &mut note);
-        }
-        changed.extend(header);
-        changed
-    }
-
     /// A read before a later assignment in the loop can see the value
     /// from the previous pass. Follow aliases and inlined parameters made
     /// inside the loop. An alias made before it keeps its original value.
@@ -350,7 +257,7 @@ impl Analyzer<'_> {
 }
 
 /// Call `visit` on the name to the left of each `:=` in `statement`, at any depth.
-fn assignments(statement: &ast::Stmt, visit: &mut dyn FnMut(&ast::Ident)) {
+pub(crate) fn assignments(statement: &ast::Stmt, visit: &mut dyn FnMut(&ast::Ident)) {
     match statement {
         ast::Stmt::Reassign { name, value, .. } => {
             visit(name);
@@ -389,7 +296,7 @@ fn assignments(statement: &ast::Stmt, visit: &mut dyn FnMut(&ast::Ident)) {
     }
 }
 
-fn assignments_of<'s>(
+pub(crate) fn assignments_of<'s>(
     statements: impl IntoIterator<Item = &'s ast::Stmt>,
     visit: &mut dyn FnMut(&ast::Ident),
 ) {
@@ -408,7 +315,7 @@ fn assignments_of_switch(switch: &ast::SwitchStmt, visit: &mut dyn FnMut(&ast::I
 
 /// [`assignments`], for the blocks that an expression holds: an `if`, a `switch` or a
 /// loop that gives a value.
-fn assignments_in(expression: &ast::Expr, visit: &mut dyn FnMut(&ast::Ident)) {
+pub(crate) fn assignments_in(expression: &ast::Expr, visit: &mut dyn FnMut(&ast::Ident)) {
     match expression {
         ast::Expr::Int { .. }
         | ast::Expr::Float { .. }

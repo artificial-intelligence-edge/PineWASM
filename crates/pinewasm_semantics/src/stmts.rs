@@ -3556,7 +3556,9 @@ impl<'r> Analyzer<'r> {
         links: &mut u32,
     ) -> bool {
         if index > 0 && index % SWITCH_LABELS_PER_UNIT == 0 && arm.label.is_some() {
-            if !self.enter_nesting(1, arm.span) {
+            let advice = "every label of a `switch` counts toward this limit: split the \
+                          `switch`, or move it out of the blocks around it";
+            if !self.enter_nesting_with(1, arm.span, advice) {
                 return false;
             }
             *links += 1;

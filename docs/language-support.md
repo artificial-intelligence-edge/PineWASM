@@ -1341,10 +1341,13 @@ loops; the compiler currently reports `E0250` because it does not lower them.
   `break` exits immediately. Changing a variable in the body can shorten
   or extend the loop. See the [function and effect tests](../crates/pinewasm_compiler/tests/for_bounds.rs).
 - **Stateful calls in the end.** A stateful call such as `ta.ema` or
-  `ta.pivot_point_levels` can run once before the loop when every check
-  would use the same value. This includes an EMA with a length computed
-  from an input. A call that would have to advance again in the loop
-  produces `E0222`. To use its initial value explicitly, store the result
+  `ta.pivot_point_levels` can run once before the loop when the compiler can
+  show that every check would use the same value. This includes an EMA with a
+  length computed from an input, and one of a field of an object, also in a
+  function or method, when nothing in the loop writes a field. Any other call
+  produces `E0222`. That includes one whose source or length the loop
+  changes, one that reads a collection, and one of a `var` that the function
+  itself updates. To use its initial value explicitly, store the result
   before the loop. The [pivot width restrictions](#calculated-fixed-arguments)
   also apply in helper functions called from the end. See the
   [pivot and length tests](../crates/pinewasm_compiler/tests/pivot_widths.rs).

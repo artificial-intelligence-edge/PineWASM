@@ -1298,6 +1298,16 @@ impl<'r> Analyzer<'r> {
     /// caller must then not recurse. A `true` result is paired with
     /// [`Self::leave_nesting`].
     fn enter_nesting(&mut self, cost: u32, span: Span) -> bool {
+        self.enter_nesting_with(
+            cost,
+            span,
+            "assign part of the expression to a variable, or flatten the nested \
+             blocks or function calls",
+        )
+    }
+
+    /// [`Self::enter_nesting`], with the `advice` that fits the construct.
+    fn enter_nesting_with(&mut self, cost: u32, span: Span, advice: &str) -> bool {
         if self.nesting + cost > MAX_ANALYSIS_NESTING {
             if !std::mem::replace(&mut self.nesting_reported, true) {
                 let through_calls = if self.call_stack.is_empty() {
@@ -1314,10 +1324,7 @@ impl<'r> Analyzer<'r> {
                                  {MAX_ANALYSIS_NESTING}-level limit here{through_calls}"
                             ),
                         )
-                        .with_note(
-                            "assign part of the expression to a variable, or flatten the nested \
-                             blocks or function calls",
-                        ),
+                        .with_note(advice),
                 );
             }
             return false;
