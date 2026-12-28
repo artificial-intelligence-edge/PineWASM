@@ -216,6 +216,24 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// A constant left side can decide `and` or `or` alone. The constant
+    /// folder then skips the right side, so drop its function result reads.
+    #[inline(never)]
+    pub(crate) fn drop_skipped_default_origin(
+        &mut self,
+        op: ast::BinaryOp,
+        lhs: &HirExpr,
+        before_rhs: usize,
+    ) {
+        if self.user_function_values == before_rhs {
+            return;
+        }
+        let deciding = op == ast::BinaryOp::Or;
+        if self.const_input_value_from_hir(lhs) == Some(InputValue::Bool(deciding)) {
+            self.user_function_values = before_rhs;
+        }
+    }
+
     /// Analyze the generic `input(defval, ...)` overload. Dispatches on the
     /// `defval` literal's type to the matching namespaced input kind, then
     /// reuses the shared `input.*` machinery (a semantics-level desugar; the

@@ -1027,6 +1027,8 @@ fn input_defaults_reject_user_function_results_even_through_const_aliases() {
         ("", "input.int", "f(3)"),
         ("", "input.bool", "short(-3) > 0"),
         ("", "input.bool", "false or f(-3) > 0"),
+        ("", "input.bool", "true and f(3) > 0"),
+        ("", "input.bool", "f(3) > 0 or true"),
         ("const bool g = f(-3) > 0\n", "input.bool", "false or g"),
         ("g = f(-3) > 0\n", "input.bool", "false or g"),
         ("g = false or f(3) > 0\nh = not g\n", "input.bool", "h"),
@@ -1075,6 +1077,11 @@ third = input(math.max(1, 2))
 fourth = input.bool(g ? true : c)
 selected = not g ? c : false
 fifth = input(selected)
+// The left side decides these alone.
+sixth = input.bool(true or f(3) > 0)
+seventh = input.bool(false and c)
+skipped = g or f(3) > 0
+eighth = input(skipped)
 plot(c ? third : 0)
 "#,
     );
@@ -1086,6 +1093,9 @@ plot(c ? third : 0)
     assert_eq!(program.inputs[3].defval, InputValue::Int(2));
     assert_eq!(program.inputs[4].defval, InputValue::Bool(true));
     assert_eq!(program.inputs[5].defval, InputValue::Bool(false));
+    assert_eq!(program.inputs[6].defval, InputValue::Bool(true));
+    assert_eq!(program.inputs[7].defval, InputValue::Bool(false));
+    assert_eq!(program.inputs[8].defval, InputValue::Bool(true));
 }
 
 #[test]

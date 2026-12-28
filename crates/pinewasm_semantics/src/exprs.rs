@@ -1316,6 +1316,7 @@ impl<'r> Analyzer<'r> {
             );
             self.request_branch_depth += request_control;
             let saved = std::mem::take(&mut self.pending_stmts);
+            let before_rhs = self.user_function_values;
             let rhs_hir = self.analyze_expr_in_conditional_context(
                 rhs,
                 Some(&Type::Bool),
@@ -1324,6 +1325,7 @@ impl<'r> Analyzer<'r> {
             );
             rhs_lazy_stmts = std::mem::replace(&mut self.pending_stmts, saved);
             self.request_branch_depth -= request_control;
+            self.drop_skipped_default_origin(op, &first, before_rhs);
             rhs_hir
         } else {
             let expected = (lhs_na != rhs_na).then(|| Self::operand_expectation(op, &first.ty));
