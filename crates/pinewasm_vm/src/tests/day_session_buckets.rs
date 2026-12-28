@@ -1806,9 +1806,12 @@ fn weekly_and_monthly_bars_are_grouped_by_their_last_date_in_every_zone() {
         for (session, week_ends) in [("24x7", 6), ("0000-0000:23456", 4), (STOCK, 4)] {
             for local in [false, true] {
                 let chart = |timeframe: &str, days: &[i64]| {
-                    let stamp = |&day: &i64| match local {
-                        true => zone.utc_from_local(day * DAY / 1000) * 1000,
-                        false => day * DAY,
+                    let stamp = |&day: &i64| {
+                        if local {
+                            zone.utc_from_local(day * DAY / 1000) * 1000
+                        } else {
+                            day * DAY
+                        }
                     };
                     let mut data = feed(timeframe, session, days.iter().map(stamp).collect());
                     data.syminfo.timezone = name.into();
@@ -1819,13 +1822,15 @@ fn weekly_and_monthly_bars_are_grouped_by_their_last_date_in_every_zone() {
                 };
                 let label = format!("{name}, {session}, local midnight: {local}");
                 let values = chart("M", &months);
-                for bar in 0..12_usize {
-                    let quarter = ((bar + 1) / 3 * 3).checked_sub(1).map(|end| end as f64);
-                    assert_eq!(values[0][bar], Some(bar as f64), "{label}, month {bar}");
-                    assert_eq!(values[1][bar], quarter, "{label}, month {bar}");
-                    let year = (bar == 11).then_some(11.0);
-                    assert_eq!(values[2][bar], year, "{label}, month {bar}");
-                }
+                let own = (0..12).map(|bar| Some(f64::from(bar)));
+                let quarters = (0..12).map(|bar| match (bar + 1) / 3 * 3 {
+                    0 => None,
+                    end => Some(f64::from(end - 1)),
+                });
+                let years = (0..12).map(|bar| (bar == 11).then_some(11.0));
+                assert_eq!(values[0], own.collect::<Vec<_>>(), "{label}, months");
+                assert_eq!(values[1], quarters.collect::<Vec<_>>(), "{label}, quarters");
+                assert_eq!(values[2], years.collect::<Vec<_>>(), "{label}, years");
                 let values = chart("W", &mondays);
                 let mut month = None;
                 for (bar, week) in mondays.windows(2).enumerate() {

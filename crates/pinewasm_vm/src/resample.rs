@@ -788,7 +788,7 @@ fn resample_day_session(data: &MarketData, session: DaySession, width_ms: i64) -
 /// localizing it a second time would shift a negative-offset symbol's
 /// first-of-month bar back a day and merge it into the previous bucket.
 ///
-/// Without a trading date the bar has the one that [`BarDates`] gives it.
+/// Without a trading date the bar has the one that `BarDates` gives it.
 pub fn resample_calendar_months(data: &MarketData, months: u32) -> Resampled {
     let (months, dates) = (i64::from(months.max(1)), BarDates::in_months(data));
     resample_by_bucket(data, |i| calendar_month_bucket_id(dates, data, i, months))
@@ -904,7 +904,7 @@ pub(crate) fn host_timeframe_key(tf: &str) -> Option<(i64, CalendarAlignment)> {
 /// Monday-based calendar weeks, with multiweek blocks restarted at the first
 /// Monday of the year containing that week's Monday. A week crossing New Year
 /// is grouped by the year that contains its Monday. Host trading days are UTC date
-/// identities. Without them, [`BarDates`] dates a bar.
+/// identities. Without them, `BarDates` dates a bar.
 pub fn resample_calendar_weeks(data: &MarketData, weeks: u32) -> Resampled {
     let (weeks, dates) = (i64::from(weeks.max(1)), BarDates::in_weeks(data));
     resample_by_bucket(data, |i| week_bucket_of_day(dates.of(data, i), weeks))
