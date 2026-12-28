@@ -156,7 +156,7 @@ mod tests {
     }
     #[test]
     fn generic_production_specialization_preserves_full_diagnostics_and_guards() {
-        use super::super::budget_observer::{Checks, ProductionChecks};
+        use super::super::budget_observer::{Checks, ProductionChecks, Verdict};
         struct TracedChecks {
             events: RefCell<Vec<&'static str>>,
         }
@@ -171,7 +171,7 @@ mod tests {
                 program: &crate::CsilProgram,
                 index: usize,
                 reference: &crate::BudgetReference,
-            ) -> (bool, Self::ReferenceProgram) {
+            ) -> (Verdict, Self::ReferenceProgram) {
                 self.events.borrow_mut().push("validate");
                 // This deliberately calls the production dictionary: recursive validation
                 // must not re-enter with this supplied checks dictionary.

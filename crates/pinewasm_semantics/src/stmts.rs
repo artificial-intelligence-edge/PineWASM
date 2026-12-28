@@ -1136,7 +1136,7 @@ impl<'r> Analyzer<'r> {
             self.functions
                 .entry(def.name.name.clone())
                 .or_default()
-                .push(def.clone());
+                .push(Rc::new(def.clone()));
         }
     }
 
@@ -1215,7 +1215,7 @@ impl<'r> Analyzer<'r> {
             );
             return;
         }
-        overloads.push(def.clone());
+        overloads.push(Rc::new(def.clone()));
     }
 
     /// The canonical receiver-type key for a method's declared receiver, or
@@ -1312,13 +1312,8 @@ impl<'r> Analyzer<'r> {
                     });
                 }
             }
-            self.enums.insert(
-                enum_name,
-                EnumInfo {
-                    variants,
-                    name_span: decl.name.span,
-                },
-            );
+            self.enums
+                .insert(enum_name, EnumInfo::new(variants, decl.name.span));
         }
     }
 
@@ -1406,14 +1401,8 @@ impl<'r> Analyzer<'r> {
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
             });
-            self.types.insert(
-                type_name,
-                TypeInfo {
-                    type_id,
-                    fields,
-                    name_span: decl.name.span,
-                },
-            );
+            self.types
+                .insert(type_name, TypeInfo::new(type_id, fields, decl.name.span));
         }
     }
 
@@ -2130,7 +2119,7 @@ impl<'r> Analyzer<'r> {
         };
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
-        self.symbols.push(Symbol {
+        self.add_symbol(Symbol {
             id,
             name: name.name.clone(),
             ty: declared_ty,
@@ -2911,7 +2900,7 @@ impl<'r> Analyzer<'r> {
         }
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
-        self.symbols.push(Symbol {
+        self.add_symbol(Symbol {
             id,
             name: name.name.clone(),
             ty,
@@ -3876,7 +3865,7 @@ impl<'r> Analyzer<'r> {
         self.scopes.push(HashMap::new());
         let counter_id = SymbolId(self.symbols.len() as u32);
         let counter_slot = SeriesSlot(counter_id.0);
-        self.symbols.push(Symbol {
+        self.add_symbol(Symbol {
             id: counter_id,
             name: for_stmt.counter.name.clone(),
             ty: counter_ty,

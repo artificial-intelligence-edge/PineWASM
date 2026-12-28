@@ -551,7 +551,7 @@ impl<'r> Analyzer<'r> {
         // Source: series numeric; ints are coerced to float so the hidden
         // slot always stores floats (an `na` source adopts float).
         let source_param = &func.params[0];
-        let source = self.analyze_expr_expecting(&args[0], Some(&Type::Float));
+        let source = self.analyze_expr_expecting(args[0], Some(&Type::Float));
         if source.ty.is_error() {
             // Still validate a present length so both problems surface.
             if let Some(arg) = args.get(1) {
@@ -621,7 +621,7 @@ impl<'r> Analyzer<'r> {
                     TaFunc::Change => pinewasm_hir::TaInputTarget::Change { slot: slot.0 },
                     _ => unreachable!("slot-based TA function"),
                 };
-                let arg_span = args.get(1).map_or(span, ast::Expr::span);
+                let arg_span = args.get(1).map_or(span, |arg| arg.span());
                 self.push_ta_param_input(
                     param_input,
                     target,
@@ -900,7 +900,8 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
-        let bound = match self.bind_ta_engine_args(func, args, span) {
+        let defaults = Self::ta_engine_defaults(func, span);
+        let bound = match self.bind_ta_engine_args(func, &defaults, args, span) {
             Some(a) => a,
             None => return self.error_expr(span),
         };
@@ -911,7 +912,7 @@ impl<'r> Analyzer<'r> {
         // Every timeframe, literal or not, is lowered onto `time(timeframe)`
         // (`analyze_timeframe_change`), which validates a literal one.
         if ta == TaFunc::TimeframeChange && args.len() == 1 {
-            return self.analyze_timeframe_change(func, &args[0], span);
+            return self.analyze_timeframe_change(func, args[0], span);
         }
         // The length's declared qualifier decides whether a length that has no
         // value before the first bar takes a run-time route, so the published
@@ -952,14 +953,14 @@ impl<'r> Analyzer<'r> {
         if series_length
             && ta == TaFunc::Vwma
             && args.len() == 2
-            && self.takes_runtime_length(&args[1])
+            && self.takes_runtime_length(args[1])
         {
             return self.analyze_dynamic_vwma(func, args, span);
         }
         if series_length
             && matches!(ta, TaFunc::Median | TaFunc::Mode | TaFunc::Range)
             && args.len() == 2
-            && self.takes_runtime_window(&args[1])
+            && self.takes_runtime_window(args[1])
         {
             return self.analyze_dynamic_statistic(func, ta, args, span);
         }
@@ -1239,7 +1240,7 @@ impl<'r> Analyzer<'r> {
         &mut self,
         func: &BuiltinFunction,
         ta: TaFunc,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         span: Span,
     ) -> HirExpr {
         if self.reject_stateful_in_loop(&format!("stateful `{}`", func.name), span) {
@@ -1249,7 +1250,7 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         }
         let source = if args.len() == 2 {
-            match self.ta_source_argument(func.name, "source", &args[0]) {
+            match self.ta_source_argument(func.name, "source", args[0]) {
                 Some((source, _)) => source,
                 None => return self.error_expr(span),
             }
@@ -1303,7 +1304,7 @@ impl<'r> Analyzer<'r> {
         &mut self,
         func: &BuiltinFunction,
         ta: TaFunc,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         span: Span,
     ) -> HirExpr {
         if self.reject_stateful_in_loop(&format!("stateful `{}`", func.name), span) {
@@ -1312,11 +1313,11 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        let Some((source, source_ty)) = self.ta_source_argument(func.name, "source", &args[0])
+        let Some((source, source_ty)) = self.ta_source_argument(func.name, "source", args[0])
         else {
             return self.error_expr(span);
         };
-        let length = self.analyze_expr(&args[1]);
+        let length = self.analyze_expr(args[1]);
         if length.ty.is_error() {
             return self.error_expr(span);
         }
@@ -1379,7 +1380,7 @@ impl<'r> Analyzer<'r> {
     fn analyze_simple_length_ema(
         &mut self,
         func: &BuiltinFunction,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         span: Span,
     ) -> HirExpr {
         if self.reject_stateful_in_loop("stateful `ta.ema`", span) {
@@ -1388,10 +1389,10 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        let Some((source, _)) = self.ta_source_argument(func.name, "source", &args[0]) else {
+        let Some((source, _)) = self.ta_source_argument(func.name, "source", args[0]) else {
             return self.error_expr(span);
         };
-        let length = self.analyze_expr(&args[1]);
+        let length = self.analyze_expr(args[1]);
         self.defer_temporal_fixedness_at(&length, func.name, "length", args[1].span());
         if length.ty.is_error() {
             return self.error_expr(span);
@@ -1411,9 +1412,9 @@ impl<'r> Analyzer<'r> {
         }
         self.warn_if_not_executed_every_bar("`ta.ema` call", "this call's series state", span);
         let slot = self.allocate_synthetic_slot(Type::Float, span);
-        if let Some((default_length, true)) = self.ast_known_int(&args[1]) {
+        if let Some((default_length, true)) = self.ast_known_int(args[1]) {
             self.input_default_ema_lengths.insert(slot, default_length);
-            if let Some(ops) = self.default_derived_formula(&args[1], default_length) {
+            if let Some(ops) = self.default_derived_formula(args[1], default_length) {
                 self.input_formula_ema_lengths.insert(slot, ops);
             }
         }
@@ -1437,7 +1438,7 @@ impl<'r> Analyzer<'r> {
     fn analyze_dynamic_vwma(
         &mut self,
         func: &BuiltinFunction,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         span: Span,
     ) -> HirExpr {
         if self.reject_stateful_in_loop("stateful `ta.vwma`", span) {
@@ -1446,10 +1447,10 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        let Some((source, _)) = self.ta_source_argument(func.name, "source", &args[0]) else {
+        let Some((source, _)) = self.ta_source_argument(func.name, "source", args[0]) else {
             return self.error_expr(span);
         };
-        let length = self.analyze_expr(&args[1]);
+        let length = self.analyze_expr(args[1]);
         if length.ty.is_error() {
             return self.error_expr(span);
         }
@@ -1576,7 +1577,8 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> TupleRhs {
-        let bound = match self.bind_ta_engine_args(func, args, span) {
+        let defaults = Self::ta_engine_defaults(func, span);
+        let bound = match self.bind_ta_engine_args(func, &defaults, args, span) {
             Some(a) => a,
             None => return TupleRhs::Error,
         };
@@ -1704,7 +1706,8 @@ impl<'r> Analyzer<'r> {
                         Self::ta_vwap_stdev_mult_param(),
                     ],
                 );
-                let bound = match self.bind_ta_engine_args(&func, args, span) {
+                let defaults = Self::ta_engine_defaults(&func, span);
+                let bound = match self.bind_ta_engine_args(&func, &defaults, args, span) {
                     Some(a) => a,
                     None => return self.error_expr(span),
                 };
@@ -1719,7 +1722,7 @@ impl<'r> Analyzer<'r> {
                     ),
                 );
                 for arg in bound {
-                    let _ = self.analyze_expr(&arg);
+                    let _ = self.analyze_expr(arg);
                 }
                 self.error_expr(span)
             }
@@ -1763,17 +1766,27 @@ impl<'r> Analyzer<'r> {
     /// Bind an engine-backed builtin's call arguments (positional + named) to
     /// its engine signature's parameter names, flattening to the dense
     /// positional list [`build_ta_engine_call`] consumes.
-    pub(crate) fn bind_ta_engine_args(
+    pub(crate) fn bind_ta_engine_args<'a>(
         &mut self,
         func: &BuiltinFunction,
-        args: &[ast::CallArg],
+        defaults: &'a [Option<ast::Expr>],
+        args: &'a [ast::CallArg],
         span: Span,
-    ) -> Option<Vec<ast::Expr>> {
-        let sig = func
-            .ta_engine
-            .as_ref()
-            .expect("engine ta functions declare a signature");
+    ) -> Option<Vec<&'a ast::Expr>> {
+        let sig = Self::ta_engine_signature(func);
         let param_names: Vec<&str> = sig.iter().map(|p| p.name).collect();
+        let defaults: Vec<Option<&ast::Expr>> = defaults.iter().map(Option::as_ref).collect();
+        self.bind_positional_with_defaults(func.name, &param_names, &defaults, args, span)
+    }
+
+    fn ta_engine_signature(func: &BuiltinFunction) -> &[TaParam] {
+        func.ta_engine
+            .as_ref()
+            .expect("engine ta functions declare a signature")
+    }
+
+    /// The defaults that [`Self::bind_ta_engine_args`] fills gaps with.
+    fn ta_engine_defaults(func: &BuiltinFunction, span: Span) -> Vec<Option<ast::Expr>> {
         // Engine signatures list their required parameters last only *after*
         // an optional leading `SourceDefaulted` source (`ta.pivothigh(source =
         // high, leftbars, rightbars)`). When a named argument binds a later
@@ -1783,7 +1796,7 @@ impl<'r> Analyzer<'r> {
         // identically to the omitted-source path in `build_ta_engine_call`.
         // Every other engine optional is trailing, so it has no fillable
         // default here.
-        let defaults: Vec<Option<ast::Expr>> = sig
+        Self::ta_engine_signature(func)
             .iter()
             .map(|p| match p.kind {
                 TaParamKind::SourceDefaulted(series) => Some(ast::Expr::Ident(ast::Ident {
@@ -1792,9 +1805,7 @@ impl<'r> Analyzer<'r> {
                 })),
                 _ => None,
             })
-            .collect();
-        let default_refs: Vec<Option<&ast::Expr>> = defaults.iter().map(|d| d.as_ref()).collect();
-        self.bind_positional_with_defaults(func.name, &param_names, &default_refs, args, span)
+            .collect()
     }
 
     /// Build the bare **variable** `ta.vwap` call site: a zero-operand
@@ -1830,7 +1841,7 @@ impl<'r> Analyzer<'r> {
     pub(crate) fn check_engine_call(
         &mut self,
         func: &BuiltinFunction,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         span: Span,
     ) -> bool {
         let sig = func
@@ -1878,7 +1889,7 @@ impl<'r> Analyzer<'r> {
         &mut self,
         func: &BuiltinFunction,
         ta: TaFunc,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         span: Span,
         allow_runtime_length: bool,
     ) -> Option<EngineCall> {

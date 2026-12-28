@@ -26,6 +26,7 @@ impl<'r> Analyzer<'r> {
         let pending_start = self.pending_stmts.len();
         let order = self.arg_order_enter(expr);
         let value = self.analyze_expr_expecting_inner(expr, expected);
+        self.count_in_function(type_name_bytes(&value.ty) / NAME_BYTES_PER_NODE);
         // An argument followed by one that hoists statements is captured
         // here, before the rendering metadata frame closes over it.
         let value = self.arg_order_leave(expr, order, value);
@@ -787,7 +788,7 @@ impl<'r> Analyzer<'r> {
         let slot = SeriesSlot(id.0);
         let name = format!("%h{}", self.synthetic_slots);
         self.synthetic_slots += 1;
-        self.symbols.push(Symbol {
+        self.add_symbol(Symbol {
             id,
             name,
             ty,

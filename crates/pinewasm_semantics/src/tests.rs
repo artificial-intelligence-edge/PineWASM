@@ -3623,6 +3623,137 @@ fn expansion_guard_reports_a_structured_error_on_a_bomb() {
     );
 }
 
+/// Calls may expand to exactly as many nodes as the limit says.
+#[test]
+fn the_expansion_limit_counts_every_node() {
+    let line = |terms: usize| format!("    {}\n", vec!["a"; terms].join(" + "));
+    // The call, its parameter, and for each line three nodes besides the terms and the
+    // operators between them.
+    let function = format!("f(a) =>\n{}{}{}", line(190), line(190), line(128));
+    let nodes = 2 + 3 * 3 + 2 * (190 + 190 + 128) - 3;
+    let calls = crate::MAX_EXPANSION_NODES / nodes;
+    assert_eq!(calls * nodes, crate::MAX_EXPANSION_NODES);
+    let errors = |calls: usize| {
+        let calls = "f(1)\n".repeat(calls);
+        let parsed = parse(&format!("indicator(\"x\")\n{function}{calls}"));
+        let errors = analyze(&parsed.program).diagnostics.into_iter();
+        errors.filter(Diagnostic::is_error).collect::<Vec<_>>()
+    };
+    assert!(errors(calls).is_empty());
+    let errors = errors(calls + 1);
+    let [error] = errors.as_slice() else {
+        panic!("one error: {errors:?}");
+    };
+    assert_eq!(error.code.as_deref(), Some("E0224"));
+    assert_eq!(
+        error.message,
+        "code expansion exceeded the 1048576-node limit"
+    );
+    assert_eq!(error.labels.len(), 1, "{error:?}");
+}
+
+/// The error names the call outside of all functions, which is the one that the script
+/// can leave out, and then the one that did not fit.
+#[test]
+fn the_expansion_limit_names_the_outermost_call() {
+    let line = format!("    {}\n", vec!["a"; 190].join(" + "));
+    let source = format!(
+        "indicator(\"x\")\nf(a) =>\n{}g(a) => f(a) + f(1)\nh() =>\n{}    1\nh()\ng(1)\nh()\n",
+        line.repeat(100),
+        "    g(1)\n".repeat(12)
+    );
+    let (_dump, diagnostics) = check(&source);
+    let errors = diagnostics.iter().filter(|found| found.is_error());
+    let [error] = errors.collect::<Vec<_>>()[..] else {
+        panic!("one error: {diagnostics:?}");
+    };
+    let labeled = |label: usize| {
+        let span = error.labels[label].span;
+        &source[span.start as usize..span.end as usize]
+    };
+    let last = source.rfind("h()").expect("the last line");
+    assert_eq!(labeled(0), "h()");
+    assert_eq!(error.labels[0].span.start as usize, last);
+    assert!(labeled(1).starts_with("f("), "{error:?}");
+}
+
+/// A type can have hundreds of fields that its objects do not name, so each object checks
+/// the limit, also the last one and one outside of functions.
+#[test]
+fn the_expansion_limit_holds_for_objects() {
+    let fields: String = (0..900).map(|n| format!("    int f{n}\n")).collect();
+    // What is done with an object that did not fit is no error of its own.
+    let object = |indent: &str| format!("{indent}t := T.new()\n{indent}t.f1 := t.f2 + 1\n");
+    let objects = |indent: &str| format!("{indent}t = T.new()\n") + &object(indent).repeat(1_200);
+    for script in [
+        objects(""),
+        format!("f() =>\n{}    1\nf()\n", objects("    ")),
+    ] {
+        let parsed = parse(&format!("indicator(\"x\")\ntype T\n{fields}{script}"));
+        let found = analyze(&parsed.program).diagnostics;
+        assert_eq!(error_codes(&found), ["E0224"], "{script:.20}");
+    }
+}
+
+/// A call that is refused, and one with many overloads to choose from, must not cost
+/// more than they count. This has no end in the time of a test if each refused call
+/// walks its function, or if the overloads are free.
+#[test]
+fn refused_calls_and_overloads_do_not_cost_more_than_they_count() {
+    let long = format!("    {}\n", vec!["1"; 190].join(" + ")).repeat(400);
+    let calls = vec!["f()"; 90].join(" + ");
+    let refused = format!(
+        "f(x) =>\n{long}\ng() =>\n{}    1\n{}",
+        format!("    {calls}\n").repeat(10),
+        "g()\n".repeat(400)
+    );
+    // Every call of `f` lacks an argument. Only the time is tested here.
+    let parsed = parse(&format!("indicator(\"x\")\n{refused}"));
+    assert!(has_errors(&analyze(&parsed.program).diagnostics));
+
+    let types: String = (0..40).map(|n| format!("type T{n}\n    int a\n")).collect();
+    let pairs = (0..40).flat_map(|a| (0..40).map(move |b| (a, b)));
+    let overloads: String = pairs
+        .map(|(a, b)| format!("f(T{a} x, T{b} y) => 0\n"))
+        .collect();
+    let calls = "    f(t, t)\n".repeat(200);
+    let overloaded = format!(
+        "{types}{overloads}g() =>\n    t = T0.new()\n{calls}    1\n{}",
+        "g()\n".repeat(200)
+    );
+    let parsed = parse(&format!("indicator(\"x\")\n{overloaded}"));
+    let found = analyze(&parsed.program).diagnostics;
+    assert_eq!(error_codes(&found), ["E0224"]);
+}
+
+/// Lines in a block of a function count like those outside of it, and so do the parts
+/// of an expression, the default of a parameter and the fields of an object.
+#[test]
+fn nothing_in_a_function_is_free() {
+    let sum = vec!["close"; 150].join(" + ");
+    let fields: String = (0..200).map(|n| format!("    int f{n}\n")).collect();
+    let block = |head: &str, line: &str| {
+        let lines = format!("        {line}\n").repeat(400);
+        format!(
+            "f(x) =>\n    y = x\n    {head}\n{lines}    y\n{}",
+            "f(1)\n".repeat(500)
+        )
+    };
+    for script in [
+        block("if x > 0", "y += 1"),
+        block("for i = 0 to 1", "y += 1"),
+        block("while y < 0", "y += 1"),
+        block("switch\n        x > 0 => y += 1\n        =>", "    y += 1"),
+        format!("f(x) => {sum}\n{}", "f(1)\n".repeat(4_000)),
+        format!("f(x, y = {sum}) => x\n{}", "f(1)\n".repeat(4_000)),
+        format!("type T\n{fields}{}", block("if x > 0", "T.new()")),
+    ] {
+        let parsed = parse(&format!("indicator(\"x\")\n{script}"));
+        let found = analyze(&parsed.program).diagnostics;
+        assert_eq!(error_codes(&found), ["E0224"], "{script:.200}");
+    }
+}
+
 #[test]
 fn deep_linear_call_chain_is_a_structured_error_not_a_stack_overflow() {
     // A deep acyclic chain f0→f1→…→fN (each calls the next ONCE) inlines to

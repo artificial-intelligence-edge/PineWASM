@@ -118,10 +118,26 @@ fn inlined_code_is_not_copied_for_each_expression_around_it() {
         options.join(", "),
         "r := request.security(\"\", \"D\", s == \"a\" ? ta.cum(close) : close)\n".repeat(100)
     );
+    let nested = |depth: usize| {
+        let line = format!(
+            "    y += {}x{}\n",
+            "math.max(x, ".repeat(depth),
+            ")".repeat(depth)
+        );
+        format!(
+            "f(x) =>\n    y = x\n{}    y\nplot(f(close))",
+            line.repeat(100)
+        )
+    };
+    let lines = "        y += x + 1 + 2 + 3 + 4\n".repeat(500);
+    let refused = format!(
+        "f(x) =>\n    y = x\n    if x > 1\n{lines}    y\n{}plot(close)",
+        "f(1)\n".repeat(800)
+    );
     // The most megabytes each may allocate: at least twice what it does, also when each
     // optimization pass is checked (`PINEWASM_VALIDATE_PASSES`), which copies programs.
-    // Before, the first took 700, and the next four 1,800 to 16,000.
-    let cases: [(&str, String, usize, &[&str]); 7] = [
+    // Before, the first took 700, the next four 1,800 to 16,000, and the last two 190 and 7,000.
+    let cases: [(&str, String, usize, &[&str]); 9] = [
         ("requests in helpers", nested_requests(11, 40), 550, &[]),
         (
             "requests in helpers, with a candle",
@@ -139,6 +155,13 @@ fn inlined_code_is_not_copied_for_each_expression_around_it() {
             &["E0205"],
         ),
         ("options of an input in programs", programs, 100, &["E0244"]),
+        ("calls in the arguments of calls", nested(90), 130, &[]),
+        (
+            "calls after the limit on expanded code",
+            refused,
+            500,
+            &["E0224"],
+        ),
     ];
     let mut wrong = Vec::new();
     for (name, body, limit, expected) in cases {

@@ -512,7 +512,7 @@ impl<'r> Analyzer<'r> {
             }
             return None;
         }
-        let message = self.analyze_expr_expecting(&args[0], Some(&Type::String));
+        let message = self.analyze_expr_expecting(args[0], Some(&Type::String));
         if !message.ty.is_error() && message.ty != Type::String {
             self.error(
                 codes::E0205,
@@ -616,8 +616,8 @@ impl<'r> Analyzer<'r> {
                 }
             }
         };
-        let title = str_or_default(self, bound[1].as_ref(), "");
-        let message = str_or_default(self, bound[2].as_ref(), "");
+        let title = str_or_default(self, bound[1], "");
+        let message = str_or_default(self, bound[2], "");
         self.add_plot_counts(1, span);
         Some(HirStmt::AlertCondition {
             condition,
@@ -890,7 +890,7 @@ impl<'r> Analyzer<'r> {
                 let Some((_, Some(id))) = end else {
                     continue;
                 };
-                let arg_span = bound[index].as_ref().map_or(span, ast::Expr::span);
+                let arg_span = bound[index].map_or(span, ast::Expr::span);
                 for root in self.plot_handle_persistent_roots(id) {
                     self.persistent_fill_endpoints.push(PersistentFillEndpoint {
                         root,
@@ -923,7 +923,7 @@ impl<'r> Analyzer<'r> {
                                 "`fill` argument `{}` does not name one `{call}` call",
                                 param_names[index]
                             ),
-                            bound[index].as_ref().map_or(span, ast::Expr::span),
+                            bound[index].map_or(span, ast::Expr::span),
                             format!(
                                 "pass a variable that holds one `{call}` result and is not reassigned"
                             ),
@@ -1355,7 +1355,7 @@ impl<'r> Analyzer<'r> {
             }
             return None;
         }
-        let message = self.analyze_expr_expecting(&args[0], Some(&Type::String));
+        let message = self.analyze_expr_expecting(args[0], Some(&Type::String));
         if !message.ty.is_error() && message.ty != Type::String {
             self.error(
                 codes::E0205,
@@ -1900,7 +1900,7 @@ impl<'r> Analyzer<'r> {
     pub(crate) fn check_call_args(
         &mut self,
         func: &BuiltinFunction,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         callee_span: Span,
         call_span: Span,
     ) -> Option<Vec<HirExpr>> {

@@ -197,7 +197,9 @@ pub fn builtin_catalog() -> serde_json::Value {
     builtin_catalog::builtin_catalog()
 }
 
-use pinewasm_csil::{dump_csil, lower_mir, lower_mir_validated, validate, validate_lowered};
+use pinewasm_csil::{
+    dump_csil, lower_mir, lower_mir_validated, validate, validate_lowered, ValidationError,
+};
 #[doc(inline)]
 pub use pinewasm_hir::builtins::{
     BuiltinSeries, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget,
@@ -585,12 +587,17 @@ fn compile_stages(
             .unwrap_or_else(|| pinewasm_semantics::BuiltinRegistry::standard_ref()),
         libs,
     );
+    // Each stage's tree is dropped as soon as the next stage has its own. The trees of
+    // a long program take most of the memory of a compile, so it matters that not all
+    // of them are there at once.
+    drop(parsed.program);
     sw.timings.semantics_ms = sw.lap();
     result.diagnostics.extend(analysis.diagnostics);
+    let hir = analysis.hir;
     if options.emit_hir {
         // Annotated: each line carries a `; span` source map for the browser's
         // line-linked IR view (the plain dump_hir is what snapshot tests pin).
-        result.hir_debug = Some(pinewasm_hir::dump_hir_annotated(&analysis.hir));
+        result.hir_debug = Some(pinewasm_hir::dump_hir_annotated(&hir));
         sw.timings.dumps_ms += sw.lap();
     }
     if has_errors(&result.diagnostics) {
@@ -599,11 +606,13 @@ fn compile_stages(
 
     // Lower to MIR.
     let optimized_hir = if options.disable_distance_scan_optimization {
-        std::borrow::Cow::Borrowed(&analysis.hir)
+        std::borrow::Cow::Borrowed(&hir)
     } else {
-        indexed_search::optimize(&analysis.hir)
+        indexed_search::optimize(&hir)
     };
     let (mir, mir_diagnostics) = pinewasm_mir::lower_with_diagnostics(&optimized_hir);
+    drop(optimized_hir);
+    drop(hir);
     sw.timings.mir_ms = sw.lap();
     result.diagnostics.extend(mir_diagnostics);
     if has_errors(&result.diagnostics) {
@@ -620,6 +629,7 @@ fn compile_stages(
     } else {
         lower_mir(&mir)
     };
+    drop(mir);
     let program = match lowered {
         Ok(p) => p,
         Err(e) => {
@@ -634,10 +644,17 @@ fn compile_stages(
     // Validate. The program came from the lowering above, so the two checks
     // that would only repeat that lowering are left out.
     if let Err(errors) = validate_lowered(&program) {
-        for e in errors {
+        // The function, its code before optimization and the programs of requests can
+        // all be too large. For the script that is one error.
+        let too_large = |error: &ValidationError| matches!(error, ValidationError::TooLarge { .. });
+        let (large, wrong): (Vec<_>, Vec<_>) = errors.into_iter().partition(too_large);
+        if !large.is_empty() {
+            result.diagnostics.push(program_too_large());
+        }
+        for error in wrong {
             result
                 .diagnostics
-                .push(internal_error(format!("CSIL validation failed: {e}")));
+                .push(internal_error(format!("CSIL validation failed: {error}")));
         }
         return result;
     }
@@ -697,6 +714,17 @@ fn validate_library_payload(libraries: &[(String, String)]) -> Option<Diagnostic
         }
     }
     None
+}
+
+/// The program is within the limit on expanded code, but its instructions have so many
+/// values at hand that it cannot be checked. A large object needs all its fields at hand,
+/// and each part of a nested expression needs those before it.
+fn program_too_large() -> Diagnostic {
+    Diagnostic::error(
+        codes::E0224,
+        "the script expands to a program that is too large to check",
+    )
+    .with_note("this comes from a function with large objects, calls with many arguments or deeply nested expressions that is called many times: call it fewer times, or assign parts of the expressions to variables")
 }
 
 fn internal_error(message: String) -> Diagnostic {

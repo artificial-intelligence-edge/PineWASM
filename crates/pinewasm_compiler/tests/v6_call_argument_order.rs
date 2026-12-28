@@ -643,3 +643,22 @@ fn each_loop_header_operand_reads_before_the_mutating_helper() {
         }
     }
 }
+
+/// `x.size()` is the built-in for an array of int and the method for one of float, which
+/// pushes. So the same line of `f` needs a slot for the popped value in its second call
+/// only, and what the first one found out must not be used for it.
+#[test]
+fn a_function_called_with_two_types_orders_its_arguments_for_each() {
+    let result = run("method size(array<float> this) =>
+    array.push(this, 1.0)
+    2
+f(x) =>
+    [m, u, l] = ta.bb(array.pop(x) * 10 + x.size(), 1, 2)
+    [m, u]
+[c, d] = f(array.from(1, 2, 3, 4))
+[e, g] = f(array.from(1.5, 2.5, 3.5))
+plot(c, \"int\")
+plot(e, \"float\")");
+    assert_eq!(plot_values(&result, "int"), [43.0; BARS]);
+    assert_eq!(plot_values(&result, "float"), [37.0; BARS]);
+}

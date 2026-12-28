@@ -1063,12 +1063,14 @@ impl<'r, 'p> Scan<'r, 'p> {
     /// Helper truth is usable only for an actual control. Scalar aliases keep
     /// the old closed facts, and `dynamic_expr` must not prune an initializer's
     /// dependency using a helper fact that the alias itself does not retain.
+    ///
+    /// An expression with a closed value has the same one as a control, and that follows
+    /// from its operands too. So the closed value is looked up only where there are none:
+    /// a look at each level walked an `and` chain as often as it is long, and that for
+    /// each of its operands.
     fn control_bool(&self, expr: &ast::Expr, depth: u32) -> Option<bool> {
-        if let Some(value) = self.closed_bool(expr) {
-            return Some(value);
-        }
         if depth >= MAX_ANALYSIS_NESTING {
-            return None;
+            return self.closed_bool(expr);
         }
         match expr {
             ast::Expr::Group { inner, .. } => self.control_bool(inner, depth + 1),
@@ -1103,7 +1105,7 @@ impl<'r, 'p> Scan<'r, 'p> {
                 HelperGuard::Bool(value) => Some(value),
                 HelperGuard::NonConst => None,
             },
-            _ => None,
+            _ => self.closed_bool(expr),
         }
     }
 
@@ -1243,11 +1245,12 @@ impl<'r, 'p> Scan<'r, 'p> {
                 else_e,
                 ..
             } => {
-                self.dynamic_expr(cond, depth + 1)
-                    || (self.closed_bool(cond) != Some(false)
-                        && self.dynamic_expr(then_e, depth + 1))
-                    || (self.closed_bool(cond) != Some(true)
-                        && self.dynamic_expr(else_e, depth + 1))
+                if self.dynamic_expr(cond, depth + 1) {
+                    return true;
+                }
+                let known = self.closed_bool(cond);
+                (known != Some(false) && self.dynamic_expr(then_e, depth + 1))
+                    || (known != Some(true) && self.dynamic_expr(else_e, depth + 1))
             }
             ast::Expr::Call { callee, args, .. } => {
                 let intrinsic =
@@ -1289,6 +1292,8 @@ impl<'r, 'p> Scan<'r, 'p> {
     /// defaults, series data, arithmetic and mutable persistent guards are
     /// deliberately not interpreted by this pass.
     fn closed_value(&self, expr: &ast::Expr, depth: u32) -> Option<Closed> {
+        #[cfg(test)]
+        tests::VISITS.set(tests::VISITS.get() + 1);
         if depth >= MAX_ANALYSIS_NESTING {
             return None;
         }
@@ -1371,6 +1376,12 @@ fn closed_compare(op: ast::BinaryOp, lhs: &Closed, rhs: &Closed) -> Option<bool>
 mod tests {
     use super::*;
     use pinewasm_parse::parse;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The nodes that [`Scan::closed_value`] has visited.
+        pub(super) static VISITS: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn summarize_source(source: &str) -> (ast::Program, Summary) {
         let parsed = parse(source);
@@ -1607,5 +1618,78 @@ if alias
         assert_eq!(small.operation_counts.conditional_binding_visits, 6);
         assert_eq!(small.operation_counts.conditional_log_records_scanned, 4);
         assert_eq!(small.operation_counts, large.operation_counts);
+    }
+
+    /// Each `and` asks for the value of all operands before it. That took the square of
+    /// their number, and so a chain the cube of its length, where no value is known.
+    #[test]
+    fn a_long_condition_is_not_walked_for_each_of_its_operands_again() {
+        let visits = |terms: usize| {
+            let chain = vec!["close > 1"; terms].join(" and ");
+            VISITS.set(0);
+            summarize_source(&format!("//@version=6\nindicator(\"t\")\nb = {chain}\n"));
+            VISITS.get()
+        };
+        let (short, long) = (visits(40), visits(160));
+        assert!(long < 20 * short, "{short} and {long} visits");
+    }
+
+    /// The two facts about a condition: its closed value, which an alias keeps, and its
+    /// value as a control, for which a helper is read too.
+    #[test]
+    fn a_control_knows_more_than_a_closed_value() {
+        let facts = |condition: &str| {
+            let source = format!(
+                "yes() => true\nno() => false\nnever = false\nvar kept = 1\nif {condition}\n    kept := 2\nother = {condition}\n"
+            );
+            let parsed = parse(&source);
+            let mut helpers = HelperDefinitions::new();
+            for item in &parsed.program.items {
+                if let ast::Item::FuncDef(def) = item {
+                    helpers.insert(def.name.name.as_str(), Some(def));
+                }
+            }
+            let none = HashSet::new();
+            let mut scan = Scan::new(BuiltinRegistry::standard_ref(), &helpers, &none, &none);
+            scan.program(&parsed.program);
+            let Some(ast::Item::Stmt(ast::Stmt::Assign { value, .. })) =
+                parsed.program.items.last()
+            else {
+                panic!("the last line is a declaration");
+            };
+            let closed = scan.closed_bool(value);
+            // Too deep to look at the parts, a control still has its closed value.
+            assert_eq!(scan.control_bool(value, MAX_ANALYSIS_NESTING), closed);
+            (closed, scan.control_bool(value, 0))
+        };
+        let (yes, no) = (Some(true), Some(false));
+        for (condition, expected) in [
+            ("true", (yes, yes)),
+            ("(false)", (no, no)),
+            ("not true", (no, no)),
+            ("1 > 2", (no, no)),
+            ("'a' == 'a'", (yes, yes)),
+            ("true and 1 < 2", (yes, yes)),
+            ("false and close > 1", (no, no)),
+            ("true or close > 1", (yes, yes)),
+            ("true and close > 1", (None, None)),
+            ("close > 1 and false", (None, None)),
+            ("true ? false : close > 1", (no, no)),
+            ("false ? close > 1 : true", (yes, yes)),
+            ("close > 1 ? true : true", (None, None)),
+            ("yes()", (None, yes)),
+            ("not yes()", (None, no)),
+            ("no() and close > 1", (None, no)),
+            ("yes() or close > 1", (None, yes)),
+            ("yes() and true", (None, yes)),
+            ("true and no()", (None, no)),
+            ("false or yes()", (None, yes)),
+            ("yes() and close > 1", (None, None)),
+            ("yes() ? false : close > 1", (None, no)),
+            ("true ? yes() : false", (None, yes)),
+            ("1 and true", (None, None)),
+        ] {
+            assert_eq!(facts(condition), expected, "{condition}");
+        }
     }
 }

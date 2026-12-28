@@ -1593,13 +1593,40 @@ Other rules:
 - **Plot-family calls inside a function body are `E0254`; an
   `indicator(...)` declaration there is `E0214`.** Output declarations are
   global-scope-only, so use them at the top level.
-- **Instantiation-size guard.** A pathological call graph (a deep or
-  fan-out chain that inlines to a huge body) is cut by a hard cap on the total
-  number of expanded body statements
-  (`MAX_EXPANSION_NODES` = 10 000), reported once as a structured `E0224`
-  ("function expansion exceeded the …-node limit") — never a hang or OOM
-  (verified by
-  [`expansion_guard_reports_a_structured_error_on_a_bomb`](../crates/pinewasm_semantics/src/tests.rs)).
+- **Instantiation-size guard.** Each call adds the code of its function to the
+  script, so a deep or fan-out call chain, or many calls of a long function,
+  can inline to a huge program. A hard cap on the size of all expanded code
+  (`MAX_EXPANSION_NODES` = 1 048 576 nodes) cuts it, reported once as a structured
+  `E0224` ("code expansion exceeded the …-node limit"). The first place that the
+  error names is outside of all functions. For each call, these count:
+
+  | In the function | Nodes |
+  | --- | --- |
+  | the call, and each parameter | 1 |
+  | each statement, however deep it is nested | 3 |
+  | each `?:` | 4 |
+  | each other expression: a value, an operator, a call, … | 1 |
+  | each variable | 8 |
+  | each field of a new object or drawing | 1 |
+  | each overload, where a call has to choose among several | 1 |
+  | 64 bytes of names, of variables and of their types | 1 |
+
+  So `y += x * 2` counts 8 nodes: a statement and five expressions. The variables
+  include hidden ones, such as the counter of a `for ... in` and the parameters of a
+  function that is called in this one. The default of a parameter counts in the calls
+  that take it. Outside of functions only the fields of objects count. A script over
+  the limit has to call its large functions fewer times, or move what is the same in
+  each call out of them (verified by
+  [`the_weights_are_the_documented_ones`](../crates/pinewasm_semantics/src/expansion_size.rs),
+  [`expansion_guard_reports_a_structured_error_on_a_bomb`](../crates/pinewasm_semantics/src/tests.rs),
+  [`the_expansion_limit_counts_every_node`](../crates/pinewasm_semantics/src/tests.rs),
+  [`the_expansion_limit_names_the_outermost_call`](../crates/pinewasm_semantics/src/tests.rs),
+  [`the_expansion_limit_holds_for_objects`](../crates/pinewasm_semantics/src/tests.rs) and
+  [`nothing_in_a_function_is_free`](../crates/pinewasm_semantics/src/tests.rs)).
+  A script within the limit can still be too large to check, when many of its
+  instructions have many values at hand, as the fields of a large object. That is
+  `E0224` too ("the script expands to a program that is too large to check", verified by
+  [`a_program_too_large_to_check_is_not_a_compiler_bug`](../crates/pinewasm_compiler/tests/compile_resource_limits.rs)).
 - **Static colors in large scripts.** For `plotarrow`, `plotcandle` and `plotbar`
   the compiler also works out which of their colors are the same on every bar. It
   follows a color through variables and function calls, for at most 262,144
@@ -3269,7 +3296,7 @@ assignment.
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body, or among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as an EMA whose source changes in the loop or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
 | E0223 | error | `break` or `continue` outside of a loop (including inside an `if` that is not itself inside a loop); it is only valid inside a `for` or `while` body |
-| E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (a pathological call graph inlines to more than 10 000 statements), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
+| E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (all calls and objects together expand to more than 1 048 576 nodes, or to a program that is too large to check, see [Instantiation-size guard](#functions-user-defined)), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
 | E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used where a single value is needed |
 | E0226 | error | Type-annotated declaration mismatch: the initializer's type is incompatible with the declared annotation (`int n = 1.5`, `bool b = 1`, `string s = 3`). Only a `float` annotation may take an `int` initializer (coerced); a bare `na` adopts the annotation |
 | E0227 | error | A value-producing `if`/`switch` branch is empty or lacks a value-producing tail; this also applies when its trailing counted loop has no final expression or assignment |

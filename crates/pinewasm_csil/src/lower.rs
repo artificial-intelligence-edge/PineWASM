@@ -16,6 +16,7 @@ use pinewasm_hir::PlotColorRole;
 use pinewasm_hir::{BinOp, UnOp};
 use pinewasm_mir::{MirBlock, MirBody, MirInstr, Terminator, Value, ValueId};
 use pinewasm_span::Span;
+use std::collections::HashMap;
 use thiserror::Error;
 
 /// Extraction roots for the Aeneas extraction. Built only with
@@ -23,6 +24,8 @@ use thiserror::Error;
 #[cfg(feature = "aeneas")]
 pub mod aeneas_roots_csil_stackify;
 
+#[cfg(test)]
+mod block_order_tests;
 #[cfg(test)]
 mod csil_lower_fix2_tests;
 mod flow_alias;
@@ -522,8 +525,8 @@ fn stackify(blocks: &[MirBlock]) -> Result<LowerCtx, LowerError> {
     // constant pool byte-for-byte stable.
     for instr in &mut reordered_code {
         if let CsilInstr::PushStr(index) = instr {
-            let value = &analysis.constants[*index as usize];
-            *index = intern_string(&mut ctx.constants, value);
+            let value = &analysis.constants.strings[*index as usize];
+            *index = ctx.constants.intern(value);
         }
     }
 
@@ -584,23 +587,30 @@ fn stackify_worklist(
     entries[0] = Some(Vec::new());
     guard_entries[0] = Some(Vec::new());
     let mut processed_count = 0;
+    // Which block is next must not cost a look at all of them, or a long program takes
+    // the square of their number. So the search goes on from where it was: how many
+    // blocks are ready, and one that has no ready block below it.
+    let mut ready_count = 1;
+    let mut first_ready = 0;
+    let mut roots = RootSearch::new(blocks);
     let mut analysis = LowerCtx::new(count);
 
     while processed_count < count {
-        let mut next_id = 0;
-        while next_id < count && (processed[next_id] || entries[next_id].is_none()) {
-            next_id += 1;
-        }
-
-        if next_id == count {
+        let mut next_id = first_ready;
+        if ready_count > 0 {
+            while next_id < count && (processed[next_id] || entries[next_id].is_none()) {
+                next_id += 1;
+            }
+        } else {
             // Preserve validation of dead MIR blocks too. Seed an unprocessed
             // source in the remaining graph with an empty stack. Prefer a
             // node without an unprocessed predecessor so block-id ordering
             // cannot seed a join before its incoming paths are examined; a
             // cycle with no source uses its lowest id as a deterministic root.
-            next_id = unprocessed_root(blocks, block_positions, &processed);
+            next_id = roots.next(&processed);
             entries[next_id] = Some(Vec::new());
             guard_entries[next_id] = Some(Vec::new());
+            ready_count = 1;
         }
 
         let block = &blocks[block_positions[next_id]];
@@ -618,6 +628,17 @@ fn stackify_worklist(
         code_ranges[next_id] = Some((code_start, analysis.code.len()));
         processed[next_id] = true;
         processed_count += 1;
+        ready_count -= 1;
+        first_ready = next_id + 1;
+        let (first, second) = successors(&block.terminator);
+        if becomes_ready(&entries, first) {
+            ready_count += 1;
+            first_ready = first_ready.min(first as usize);
+        }
+        if second != first && becomes_ready(&entries, second) {
+            ready_count += 1;
+            first_ready = first_ready.min(second as usize);
+        }
 
         let outgoing = analysis.sim_stack.clone();
         let outgoing_guards = analysis.pending_guards.clone();
@@ -653,54 +674,86 @@ fn stackify_worklist(
     Ok((analysis, code_ranges))
 }
 
-/// Choose a deterministic root for an as-yet-unreached part of the CFG.
+/// The search for a deterministic root of an as-yet-unreached part of the CFG.
+///
 /// Prefer a node with no predecessor among the remaining nodes; if the
-/// remaining graph is cyclic, choose its lowest block id.
-fn unprocessed_root(blocks: &[MirBlock], block_positions: &[usize], processed: &[bool]) -> usize {
-    let mut candidate = 0;
-    while candidate < processed.len() {
-        if !processed[candidate] {
-            let mut has_unprocessed_predecessor = false;
-            let mut source_id = 0;
-            while source_id < processed.len() && !has_unprocessed_predecessor {
-                if !processed[source_id] {
-                    let source = &blocks[block_positions[source_id]];
-                    has_unprocessed_predecessor =
-                        terminator_targets(&source.terminator, candidate as u32);
-                }
-                source_id += 1;
-            }
-            if !has_unprocessed_predecessor {
-                return candidate;
-            }
-        }
-        candidate += 1;
-    }
-
-    let mut first = 0;
-    while first < processed.len() && processed[first] {
-        first += 1;
-    }
-    first
+/// remaining graph is cyclic, choose its lowest block id. The search is needed only
+/// when no block is ready. Every block that a processed one jumps to is processed
+/// by then, so what jumps to a remaining block is a remaining block too, and "no
+/// predecessor among the remaining nodes" is "no predecessor".
+struct RootSearch {
+    /// Whether some block jumps to this one.
+    has_predecessor: Vec<bool>,
+    /// All blocks below this one are processed or have a predecessor.
+    first_source: usize,
+    /// All blocks below this one are processed.
+    first_left: usize,
 }
 
-fn terminator_targets(terminator: &Terminator, target: u32) -> bool {
+impl RootSearch {
+    fn new(blocks: &[MirBlock]) -> Self {
+        let mut has_predecessor = vec![false; blocks.len()];
+        let mut index = 0;
+        while index < blocks.len() {
+            let (first, second) = successors(&blocks[index].terminator);
+            // `lower_block` rejects a target that is out of range.
+            if (first as usize) < blocks.len() {
+                has_predecessor[first as usize] = true;
+            }
+            if (second as usize) < blocks.len() {
+                has_predecessor[second as usize] = true;
+            }
+            index += 1;
+        }
+        RootSearch {
+            has_predecessor,
+            first_source: 0,
+            first_left: 0,
+        }
+    }
+
+    /// The root, given that a block is left and none is ready.
+    fn next(&mut self, processed: &[bool]) -> usize {
+        while self.first_source < processed.len()
+            && (processed[self.first_source] || self.has_predecessor[self.first_source])
+        {
+            self.first_source += 1;
+        }
+        if self.first_source < processed.len() {
+            return self.first_source;
+        }
+        while processed[self.first_left] {
+            self.first_left += 1;
+        }
+        self.first_left
+    }
+}
+
+/// No block has this id: [`stackify_block_positions`] checks that each is below the
+/// number of blocks.
+const NO_BLOCK: u32 = u32::MAX;
+
+/// The blocks that `terminator` leads to, or [`NO_BLOCK`].
+fn successors(terminator: &Terminator) -> (u32, u32) {
     match terminator {
-        Terminator::Return { .. } => false,
-        Terminator::Jump {
-            target: successor, ..
-        } => successor.0 == target,
+        Terminator::Return { .. } => (NO_BLOCK, NO_BLOCK),
+        Terminator::Jump { target, .. } => (target.0, NO_BLOCK),
         Terminator::Branch {
             then_block,
             else_block,
             ..
-        } => then_block.0 == target || else_block.0 == target,
+        } => (then_block.0, else_block.0),
         Terminator::BranchIfSlotWritten {
             written_block,
             unwritten_block,
             ..
-        } => written_block.0 == target || unwritten_block.0 == target,
+        } => (written_block.0, unwritten_block.0),
     }
+}
+
+/// Whether a jump to `target` is the first to reach it.
+fn becomes_ready(entries: &[Option<Vec<ValueId>>], target: u32) -> bool {
+    (target as usize) < entries.len() && entries[target as usize].is_none()
 }
 
 fn propagate_stack_state(
@@ -780,7 +833,7 @@ impl crate::plot_table::PlotTableHost<pinewasm_hir::PlotInfo, CsilPlot> for Csil
 fn assemble_program(mir: &MirBody, ctx: LowerCtx) -> CsilProgram {
     let mut program = CsilProgram {
         header: CsilHeader::default(),
-        constants: ctx.constants,
+        constants: ctx.constants.strings,
         series_slots: mir.metadata.series_slots.clone(),
         ta_states: mir.metadata.ta_states.clone(),
         ta_input_bindings: mir.metadata.ta_input_bindings.clone(),
@@ -1405,7 +1458,7 @@ fn retain_kept<T>(items: &mut Vec<T>, keep: &[bool], capacity: usize) -> Vec<T> 
 pub struct LowerCtx {
     code: Vec<CsilInstr>,
     source_map: Vec<Span>,
-    constants: Vec<String>,
+    constants: ConstantPool,
     /// Which MIR register each stack cell corresponds to.
     sim_stack: Vec<ValueId>,
     max_stack: u32,
@@ -1422,17 +1475,30 @@ pub struct LowerCtx {
     pending_guards: Vec<(u32, ValueId)>,
 }
 
-/// Index of `s` in the constant pool, appending it when absent.
+/// The string constants of a program, in the order of their first use.
 ///
 /// The string boundary of stackification: it compares `String`s, which the
 /// Aeneas subset does not model, so extraction treats it (through
 /// [`const_instr`]) as an opaque kernel.
-fn intern_string(constants: &mut Vec<String>, s: &str) -> u32 {
-    if let Some(i) = constants.iter().position(|c| c == s) {
-        return i as u32;
+#[derive(Default)]
+struct ConstantPool {
+    strings: Vec<String>,
+    /// The place of each string. A search among the strings for each push took seconds
+    /// for a program with thousands of them.
+    places: HashMap<String, u32>,
+}
+
+impl ConstantPool {
+    /// Index of `s` in the pool, appending it when absent.
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(place) = self.places.get(s) {
+            return *place;
+        }
+        let place = self.strings.len() as u32;
+        self.strings.push(s.to_string());
+        self.places.insert(s.to_string(), place);
+        place
     }
-    constants.push(s.to_string());
-    (constants.len() - 1) as u32
 }
 
 /// The CSIL push instruction for a MIR constant, interning string payloads
@@ -1443,7 +1509,7 @@ fn intern_string(constants: &mut Vec<String>, s: &str) -> u32 {
 /// function (and the `Value` type) as opaque. Everything else in
 /// [`LowerCtx::lower_instr`] is extracted.
 fn const_instr(
-    constants: &mut Vec<String>,
+    constants: &mut ConstantPool,
     value: &Value,
     span: Span,
 ) -> Result<CsilInstr, LowerError> {
@@ -1452,7 +1518,7 @@ fn const_instr(
         Value::Bool(b) => CsilInstr::PushBool(*b),
         Value::Int(v) => CsilInstr::PushI64(*v),
         Value::Float(v) => CsilInstr::PushF64(F64Bits::new(*v)),
-        Value::String(s) => CsilInstr::PushStr(intern_string(constants, s)),
+        Value::String(s) => CsilInstr::PushStr(constants.intern(s)),
         Value::Color { r, g, b, t, .. } => CsilInstr::PushColor {
             r: *r,
             g: *g,
@@ -1472,7 +1538,7 @@ mod displaced_table_constant_tests {
     fn runtime_displacement_provenance_cannot_be_a_csil_constant() {
         assert!(matches!(
             const_instr(
-                &mut Vec::new(),
+                &mut ConstantPool::default(),
                 &Value::DisplacedTable(std::num::NonZeroU64::new(7).unwrap()),
                 Span::dummy()
             ),
@@ -1519,7 +1585,7 @@ impl LowerCtx {
         LowerCtx {
             code: Vec::new(),
             source_map: Vec::new(),
-            constants: Vec::new(),
+            constants: ConstantPool::default(),
             sim_stack: Vec::new(),
             max_stack: 0,
             block_starts: vec![u32::MAX; block_count],
