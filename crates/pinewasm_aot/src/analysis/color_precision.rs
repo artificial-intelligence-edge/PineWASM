@@ -200,10 +200,13 @@ fn whole(pc: usize, program: &CsilProgram, flow: &Flow, visiting: &mut BTreeSet<
     result
 }
 
-/// Packed native color cells preserve channels, but not the selected raw
-/// input identity. Universal artifacts retain the full Value through the
-/// interpreter-hosted tier rather than silently merging equal input colors.
-pub(super) fn require_representable_identity(program: &CsilProgram) -> Result<(), AotError> {
+/// The imported host can pack just the channels when no consumer observes
+/// the input's identity. A linked host always supplies handles for color
+/// inputs, so its module must still use the full-color operations.
+pub(super) fn require_representable_identity(
+    program: &CsilProgram,
+    linked_chart: bool,
+) -> Result<(), AotError> {
     if program
         .main()
         .code
@@ -215,6 +218,7 @@ pub(super) fn require_representable_identity(program: &CsilProgram) -> Result<()
                 .is_some_and(|decl| decl.kind == InputKind::Color),
             _ => false,
         })
+        && (linked_chart || !pinewasm_csil::flow::color_input_identity_unobserved(program))
     {
         return Err(AotError::UnsupportedOpcode("color input provenance".into()));
     }

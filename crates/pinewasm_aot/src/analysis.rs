@@ -129,7 +129,7 @@ fn is_plain_push(instr: Option<&CsilInstr>) -> bool {
 }
 
 /// Whether `pc` starts a basic block (`blocks` is in pc order).
-fn is_block_start(blocks: &[Block], pc: usize) -> bool {
+pub(crate) fn is_block_start(blocks: &[Block], pc: usize) -> bool {
     blocks
         .binary_search_by(|block| block.start.cmp(&pc))
         .is_ok()
@@ -1715,7 +1715,7 @@ fn analyze_mode(
     // A packed RGBT cell holds every color of a program that passes both
     // checks. A linked host keeps the colors of one that does not.
     let packed_colors = color_precision::require_representable_transparency(program)
-        .and_then(|()| color_precision::require_representable_identity(program));
+        .and_then(|()| color_precision::require_representable_identity(program, linked_chart));
     let host_colors = match packed_colors {
         Ok(()) => false,
         Err(_) if linked_chart => true,
@@ -2727,6 +2727,24 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                             }
                                             _ => Elem::Known(VTy::Ref),
                                         }
+                                    } else if matches!(
+                                        func,
+                                        pinewasm_csil::CollectionFunc::MatrixNew
+                                    ) {
+                                        // matrix.new<T> ends with the element type tag.
+                                        // A lone na(matrix.get(...)) does not otherwise
+                                        // demand a reference cell for a drawing id.
+                                        match code.get(pc.wrapping_sub(1)) {
+                                            Some(CsilInstr::PushI64(tag))
+                                                if *tag >= 1000
+                                                    && usize::try_from(*tag - 1000).is_ok_and(
+                                                        |id| id < program.object_types.len(),
+                                                    ) =>
+                                            {
+                                                Elem::Known(VTy::Ref)
+                                            }
+                                            _ => Elem::Mixed,
+                                        }
                                     } else {
                                         constructor_elem(*func)
                                     };
@@ -3176,7 +3194,8 @@ fn unify_field(cell: &mut Option<VTy>, seen: VTy) -> bool {
 }
 
 /// The lane of each `array.from` site whose arguments all have the same
-/// native lane type in `typed` (the plan's own `FromArgs` rule).
+/// type. References and strings stay on the host, but their element reads
+/// need the right return cell even when no later instruction demands one.
 fn from_site_lanes(program: &CsilProgram, typed: &TypedOut) -> BTreeMap<usize, VTy> {
     let code = &program.main().code;
     code.iter()
@@ -3193,8 +3212,7 @@ fn from_site_lanes(program: &CsilProgram, typed: &TypedOut) -> BTreeMap<usize, V
             }
             let tys = typed.operand_tys.get(pc)?;
             let lane = *tys.first()?;
-            (tys.iter().all(|&ty| ty == lane) && (native_lane(lane) || lane == VTy::Str))
-                .then_some((pc, lane))
+            tys.iter().all(|&ty| ty == lane).then_some((pc, lane))
         })
         .collect()
 }
@@ -4986,9 +5004,9 @@ impl<'p> TypeInference<'p> {
                     .ok_or_else(|| unsupported(instr))?;
                 // String inputs resolve on the host here; the standalone
                 // projection later clears the site for an options-list or
-                // held string input (`projected_input`). The shared type plan
-                // retains color handling defensively, but the native identity
-                // preflight sends color-input execution to the hosted tier.
+                // held string input (`projected_input`). The imported host
+                // packs the channels of a color input only after the same
+                // identity check as the preflight.
                 // A linked host has written both kinds' cells into the input
                 // table, so the module reads them like any other input.
                 if matches!(decl.kind, InputKind::String | InputKind::Color) && !self.linked_host {
@@ -5192,9 +5210,23 @@ impl<'p> TypeInference<'p> {
                     // host (`Vm::call_pure` — str.*, math.random, timestamps,
                     // calendar functions, everything else).
                     self.host_site[pc] = true;
-                    let observed = match self.observe_args(*argc as usize, stack, pc)? {
-                        Some(tys) => tys,
-                        None => return Ok(None),
+                    // A unary string consumer fixes the argument's type,
+                    // even when its producer (a drawing field) does not.
+                    let observed = match func {
+                        PureFunc::StrLength
+                        | PureFunc::StrTonumber
+                        | PureFunc::StrUpper
+                        | PureFunc::StrLower
+                        | PureFunc::StrTrim
+                        | PureFunc::SyminfoPrefix
+                        | PureFunc::SyminfoTicker => {
+                            demand_pop!(VTy::Str);
+                            vec![VTy::Str]
+                        }
+                        _ => match self.observe_args(*argc as usize, stack, pc)? {
+                            Some(tys) => tys,
+                            None => return Ok(None),
+                        },
                     };
                     // `pure_result_ty` wants popped types top-of-stack first.
                     let popped: Vec<AbstractTy> =
@@ -5868,6 +5900,12 @@ impl<'p> TypeInference<'p> {
                 demand_pop!(VTy::Str);
                 ops.push(VTy::Str);
             }
+            // The host restores the tree's result type after merging the
+            // requested bars. A gap needs the missing Bool3 cell as well.
+            I::ReadSecurityExpr { expr, .. } if expr.result_is_bool() => {
+                self.host_site[pc] = true;
+                self.push_result(Some(VTy::Bool3), pc, stack, &mut results);
+            }
             I::ReadDynamicSecurity { .. } => {
                 return Err(AotError::UnsupportedOpcode(
                     "request.security: its symbol or timeframe is worked out while the script runs"
@@ -6200,9 +6238,9 @@ impl<'p> TypeInference<'p> {
                         VTy::F64
                     }
                 };
-                // String handles do not encode content. PineWASM treats the
-                // empty string as na here; ask the string-owning host.
-                if t == VTy::Str {
+                // The host knows which strings are empty and which drawing
+                // ids have been deleted or pushed out of the live list.
+                if t == VTy::Str || (t == VTy::Ref && !self.elem_facts.host_types.is_empty()) {
                     self.host_site[pc] = true;
                 }
                 Ok(Some((vec![t], VTy::Bool3)))

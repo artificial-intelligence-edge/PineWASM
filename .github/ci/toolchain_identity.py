@@ -66,6 +66,24 @@ fn main() {
 }
 
 
+WINDOWS = os.name == "nt"
+
+
+def tool_name(tool):
+    return tool + ".exe" if WINDOWS else tool
+
+
+def system_git():
+    if not WINDOWS:
+        return shutil.which("git", path="/usr/bin:/bin")
+    # The hosted image installs Git for Windows here. Do not search
+    # the current directory, PATHEXT, or the caller's PATH.
+    git = Path(r"C:\Program Files\Git\cmd\git.exe")
+    if not git.is_file() or git.resolve(strict=True) != git:
+        return None
+    return str(git)
+
+
 def sha256(raw):
     return hashlib.sha256(raw).hexdigest()
 
@@ -90,6 +108,8 @@ def pin_kind(pin):
 
 
 def selection_override(key):
+    if WINDOWS:
+        key = key.upper()
     return key in OVERRIDES or (
         key.startswith("CARGO_TARGET_") and key.endswith("_RUNNER")
     )
@@ -108,11 +128,15 @@ def reject_overrides(environment):
         )
 
 
+def user_home(environment):
+    return Path(environment.get("USERPROFILE" if WINDOWS else "HOME", str(Path.home())))
+
+
 def actual_rustup_home(environment):
     path = Path(
         environment.get(
             "RUSTUP_HOME",
-            str(Path(environment.get("HOME", str(Path.home()))) / ".rustup"),
+            str(user_home(environment) / ".rustup"),
         )
     ).resolve(strict=True)
     if not path.is_dir() or not (path / "toolchains").is_dir():
@@ -126,7 +150,7 @@ def audit_cargo_configs(environment, cwd):
     home = Path(
         environment.get(
             "CARGO_HOME",
-            str(Path(environment.get("HOME", str(Path.home()))) / ".cargo"),
+            str(user_home(environment) / ".cargo"),
         )
     ).absolute()
     directories = [home, *(parent / ".cargo" for parent in [cwd, *cwd.parents])]
@@ -212,8 +236,14 @@ def audit_cargo_configs(environment, cwd):
                 if "runner" in settings:
                     forbidden.append("target." + selector + ".runner")
             for key in forced:
+                if WINDOWS:
+                    key = key.upper()
                 if (
                     selection_override(key)
+                    or (
+                        WINDOWS
+                        and key in {"SYSTEMROOT", "WINDIR", "USERPROFILE", "PATHEXT"}
+                    )
                     or key.startswith(("LD_", "DYLD_"))
                     or key
                     in {
@@ -244,7 +274,7 @@ def limited_environment(environment, proxy_dir, pin, directory):
     home, temporary = directory / "home", directory / "tmp"
     (home / ".cargo").mkdir(parents=True, exist_ok=True)
     temporary.mkdir(parents=True, exist_ok=True)
-    return {
+    selected = {
         "PATH": os.pathsep.join(
             [str(proxy_dir), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         ),
@@ -260,12 +290,22 @@ def limited_environment(environment, proxy_dir, pin, directory):
         "TMP": str(temporary),
         "TEMP": str(temporary),
     }
+    if WINDOWS:
+        if ";" in str(proxy_dir):
+            raise ValueError("proxy directory contains a Windows PATH separator")
+        selected.update(
+            PATH=str(proxy_dir) + r";C:\Windows\System32;C:\Windows",
+            SYSTEMROOT=r"C:\Windows",
+            WINDIR=r"C:\Windows",
+            USERPROFILE=str(home),
+        )
+    return selected
 
 
 def repository_default(cwd, environment, run):
     """Bind the nearest real default file to this checkout's immutable HEAD."""
     cwd = Path(cwd).resolve(strict=True)
-    git = shutil.which("git", path="/usr/bin:/bin")
+    git = system_git()
     if git is None:
         raise ValueError("caller default selection requires system Git")
     selected = {
@@ -400,7 +440,7 @@ def caller_selection(cwd, environment, proxies, run):
         path = safe_path(found)
         if (
             not Path(found).is_absolute()
-            or path.resolve() != (root / "bin" / tool).resolve()
+            or path.resolve() != (root / "bin" / tool_name(tool)).resolve()
             or not path.is_file()
             or not os.access(path, os.X_OK)
         ):
@@ -458,13 +498,13 @@ def command(argv, *, environment, cwd=None):
 
 def verify_proxies(directory):
     directory = safe_path(directory)
-    rustup = directory / ("rustup.exe" if os.name == "nt" else "rustup")
+    rustup = directory / tool_name("rustup")
     if not rustup.is_file() or not os.access(rustup, os.X_OK):
         raise ValueError("missing official rustup executable")
     rustup_hash = sha256(rustup.read_bytes())
     aliases = {}
     for tool in TOOLS:
-        path = directory / (tool + (".exe" if os.name == "nt" else ""))
+        path = directory / tool_name(tool)
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError("missing rustup proxy: " + tool)
         if os.path.samefile(path, rustup):
@@ -483,6 +523,13 @@ def verify_proxies(directory):
 
 
 def discover_proxies(environment):
+    if WINDOWS:
+        # Executable search on Windows can include the working directory.
+        # Require the installed manager and all three aliases in Cargo's bin.
+        home = Path(environment.get("CARGO_HOME", user_home(environment) / ".cargo"))
+        if not home.is_absolute() or ";" in str(home):
+            raise ValueError("a single absolute Windows Cargo home is required")
+        return verify_proxies(home / "bin")
     selected = shutil.which("rustup", path=environment.get("PATH"))
     candidates = []
     if environment.get("CARGO_HOME"):
@@ -497,7 +544,7 @@ def discover_proxies(environment):
         # Homebrew env-script wrappers live in bin; the real manager and
         # its aliases live together in libexec/bin in the same keg.
         candidates.append(installation_bin.parent / "libexec/bin")
-    candidates.append(Path(environment.get("HOME", str(Path.home()))) / ".cargo/bin")
+    candidates.append(user_home(environment) / ".cargo/bin")
     for directory in dict.fromkeys(candidates):
         try:
             return verify_proxies(directory)
@@ -549,6 +596,7 @@ def parent_identity(pin, environment, proxies, run=command, *, execution_environ
             root.parent != managed
             or not root.name.startswith(pin + "-")
             or path.resolve().parent.name != "bin"
+            or (WINDOWS and path.resolve().name != tool_name(tool))
         ):
             raise ValueError(
                 "selected executable is outside the pinned rustup toolchain: " + tool
@@ -621,9 +669,25 @@ def cargo_commands(log):
         match = re.search(r"Running `(.*)`$", line)
         if not match:
             continue
-        parts = shlex.split(match[1])
-        while parts and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", parts[0]):
-            parts.pop(0)
+        if WINDOWS:
+            # A backslash in a Windows executable path is a path separator.
+            lexer = shlex.shlex(match[1], posix=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            lexer.escape = ""
+            parts = list(lexer)
+            # Cargo prints each environment assignment as set NAME=value&&
+            # on this host. A quoted value may itself contain spaces or &&.
+            while parts and parts[0] == "set":
+                if len(parts) < 2 or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*=.*&&", parts[1]
+                ):
+                    raise ValueError("malformed Windows Cargo environment prefix")
+                del parts[:2]
+        else:
+            parts = shlex.split(match[1])
+            while parts and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", parts[0]):
+                parts.pop(0)
         if parts and Path(parts[0]).name in {
             "rustc",
             "rustdoc",
@@ -664,10 +728,14 @@ def child_probe(parent, environment, proxies, run=command):
         directory = Path(temporary)
         crate, observed = directory / "crate", directory / "observed"
         observed.mkdir()
+        fixture_hashes = {}
         for name, source in PROBE_FILES.items():
             path = crate / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(source)
+            # Write the exact bytes recorded below, including LF on Windows.
+            raw = source.encode("utf-8")
+            path.write_bytes(raw)
+            fixture_hashes[name] = sha256(raw)
         selected = {
             **environment,
             "CARGO_HOME": str(directory / "cargo-home"),
@@ -707,9 +775,7 @@ def child_probe(parent, environment, proxies, run=command):
             "cargoCommand": argv,
             "stdout": trace["stdout"],
             "stderr": trace["stderr"],
-            "fixtureSha256": {
-                name: sha256(source.encode()) for name, source in PROBE_FILES.items()
-            },
+            "fixtureSha256": fixture_hashes,
         }
         validate_child(parent, result)
         return result

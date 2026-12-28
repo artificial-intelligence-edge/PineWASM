@@ -958,7 +958,7 @@ impl MarketData {
 
     /// [`Self::bucket_refusal`], remembering in `scan` which bars the checks
     /// have read, so an incremental caller scans only new bars.
-    fn bucket_refusal_with(
+    pub(crate) fn bucket_refusal_with(
         &self,
         seconds: i64,
         calendar: CalendarAlignment,
@@ -1224,15 +1224,25 @@ impl TimeframeBuckets {
     /// The grouping [`resample_timeframe`] selects for `timeframe` on `data`.
     fn new(data: &MarketData, timeframe: &str) -> Self {
         let (multiplier, unit) = timeframe_parts(timeframe);
-        let count = i64::from(u32::try_from(multiplier).unwrap_or(u32::MAX).max(1));
-        match unit {
-            Some('M') => Self::Months {
-                months: count,
+        let count = u32::try_from(multiplier).unwrap_or(u32::MAX);
+        let calendar = match unit {
+            Some('M') => CalendarAlignment::Months(count),
+            Some('W') => CalendarAlignment::Weeks(count),
+            _ => CalendarAlignment::Fixed,
+        };
+        Self::resolved(data, timeframe_in_seconds(timeframe), calendar)
+    }
+
+    fn resolved(data: &MarketData, seconds: i64, calendar: CalendarAlignment) -> Self {
+        match calendar {
+            CalendarAlignment::Months(count) => Self::Months {
+                months: i64::from(count.max(1)),
                 day_end: month_day_end(data),
             },
-            Some('W') => Self::Weeks { weeks: count },
-            _ => {
-                let seconds = timeframe_in_seconds(timeframe);
+            CalendarAlignment::Weeks(count) => Self::Weeks {
+                weeks: i64::from(count.max(1)),
+            },
+            CalendarAlignment::Fixed => {
                 let step_ms = fixed_step_ms(seconds);
                 match intraday_session(data, seconds) {
                     Some(session) => Self::Session {
@@ -1258,6 +1268,80 @@ impl TimeframeBuckets {
             Self::Session { session, width_ms } => session_bucket_open(data, session, width_ms, i),
             Self::Months { months, day_end } => calendar_month_bucket_id(day_end, data, i, months),
             Self::Weeks { weeks } => calendar_week_bucket_id(data, i, weeks),
+        }
+    }
+}
+
+/// A live request reads only the last chart bar. Its requested bars before
+/// the last bucket are final. The last chart bar can be replaced even after
+/// a closing tick, so save its bucket as it was just before that bar.
+#[derive(Default)]
+pub(crate) struct LiveBuckets {
+    pub(crate) bars: Vec<HtfBar>,
+    before: Option<HtfBar>,
+}
+
+impl LiveBuckets {
+    /// All chart bars before this one have their final prices.
+    pub(crate) fn first_changed(&self) -> usize {
+        self.bars.last().map_or(0, |bar| bar.last_chart_bar)
+    }
+
+    /// With no supplied request clock, the final chart bar confirms its
+    /// bucket. Only gaps-on with lookahead-on requires it to *open* one.
+    pub(crate) fn visible(&self, gaps_on: bool, lookahead_on: bool) -> bool {
+        !gaps_on || !lookahead_on || self.before.is_none()
+    }
+
+    /// Extend the grouping of [`resample_aligned_security`] on a feed without
+    /// host request bars or clocks. The caller starts over if the trading-day
+    /// lane appears. No earlier chart bar can then change buckets.
+    pub(crate) fn refresh(&mut self, data: &MarketData, timeframe: crate::SecurityTimeframe) {
+        let (seconds, calendar, relative) = timeframe;
+        let grouping = TimeframeBuckets::resolved(data, seconds, calendar);
+        let id = |i| match grouping {
+            _ if relative => i as i64,
+            // Like resample(), a literal of at most the chart width keeps
+            // the first bar's offset across exchange clock changes.
+            TimeframeBuckets::Fixed { step_ms }
+                if seconds <= timeframe_in_seconds(&data.timeframe)
+                    && (step_ms != DAY_MS || data.trading_day.is_empty()) =>
+            {
+                let first = data.time_at(0);
+                let offset = data.exchange_offset_at(first).saturating_mul(1000);
+                fixed_bucket_id(data.time_at(i), first, step_ms, offset)
+            }
+            _ => grouping.bucket_id(data, i),
+        };
+        let from = self.first_changed();
+        if self.bars.pop().is_some() {
+            if let Some(before) = self.before.take() {
+                self.bars.push(before);
+            }
+        }
+        let mut previous = from.checked_sub(1).map(id);
+        let source = OhlcvSource(data);
+        for i in from..data.bars() {
+            let bucket = id(i);
+            if previous == Some(bucket) {
+                let bar = self
+                    .bars
+                    .last_mut()
+                    .expect("a preceding bar in the same bucket");
+                if i + 1 == data.bars() {
+                    self.before = Some(bar.clone());
+                }
+                source.extend_bucket(bar, i);
+                bar.last_chart_bar = i;
+                bar.publication_chart_bar = i;
+            } else {
+                let mut bar = source.open_bucket(i, i);
+                if !relative && matches!(grouping, TimeframeBuckets::Session { .. }) {
+                    bar.time = bucket;
+                }
+                self.bars.push(bar);
+            }
+            previous = Some(bucket);
         }
     }
 }

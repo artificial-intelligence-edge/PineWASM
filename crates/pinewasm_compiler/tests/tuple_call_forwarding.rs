@@ -991,3 +991,79 @@ fn request_security_treats_a_forwarded_helper_like_the_direct_form() {
         );
     }
 }
+
+/// A function may end in a request that returns a tuple: its values equal the
+/// direct destructuring form, through two functions, and also when the
+/// function is called as a statement first.
+#[test]
+fn a_function_may_end_in_a_request_that_returns_a_tuple() {
+    let request = "request.security(syminfo.tickerid, \"60\", [high, low])";
+    let direct = format!("[h, l] = {request}\nplot(h)\nplot(l)\n");
+    for body in [
+        format!("f() => {request}\n[h, l] = f()\nplot(h)\nplot(l)\n"),
+        format!("f() => {request}\ng() => f()\n[h, l] = g()\nplot(h)\nplot(l)\n"),
+        format!("f() =>\n    x = 1\n    {request}\n[h, l] = f()\nplot(h)\nplot(l)\n"),
+        format!("f() => {request}\nf()\n[h, l] = f()\nplot(h)\nplot(l)\n"),
+        "f(tf) => request.security(syminfo.tickerid, tf, [high, low])\n[h, l] = f(\"60\")\nplot(h)\nplot(l)\n".to_string(),
+        "g() => [high, low]\nf() => request.security(syminfo.tickerid, \"60\", g())\n[h, l] = f()\nplot(h)\nplot(l)\n".to_string(),
+    ] {
+        assert_same_plots(&body, &direct);
+    }
+    // A tuple `ta.*` call and a tuple whose elements run as a program.
+    let bands = assert_same_plots(
+        "f() => request.security(syminfo.tickerid, \"60\", ta.bb(close, 2, 2))\n[m, u, l] = f()\nplot(u - l)\n",
+        "[m, u, l] = request.security(syminfo.tickerid, \"60\", ta.bb(close, 2, 2))\nplot(u - l)\n",
+    );
+    assert!(float_values(&bands[0]).iter().any(Option::is_some));
+    // On a different symbol MACD must keep its secondary-context lowering.
+    let (success, found) = errors(
+        "f() => request.security(\"NASDAQ:AAPL\", \"D\", ta.macd(close, 12, 26, 9))\n[m, s, h] = f()\nplot(m)\n",
+    );
+    assert!(success, "{found:?}");
+    assert_same_plots(
+        "f() => request.security(syminfo.tickerid, \"60\", [close > open ? high : low, bar_index])\n[a, b] = f()\nplot(a)\nplot(b)\n",
+        "[a, b] = request.security(syminfo.tickerid, \"60\", [close > open ? high : low, bar_index])\nplot(a)\nplot(b)\n",
+    );
+    // A branch of a value may be such a request too.
+    assert_same_plots(
+        "[h, l] = if bar_index % 2 == 0\n    request.security(syminfo.tickerid, \"60\", [high, low])\nelse\n    [high, low]\nplot(h - l)\n",
+        "[rh, rl] = request.security(syminfo.tickerid, \"60\", [high, low])\nplot(bar_index % 2 == 0 ? rh - rl : high - low)\n",
+    );
+    // `ta.vwap` of one source gives one value there, at the end of a function
+    // or of a branch.
+    let vwap = "request.security(syminfo.tickerid, \"60\", ta.vwap(close))";
+    assert_same_plots(
+        &format!("f() => {vwap}\nplot(f())\n"),
+        &format!("plot({vwap})\n"),
+    );
+    assert_same_plots(
+        &format!("x = if barstate.isconfirmed\n    {vwap}\nelse\n    close\nplot(x)\n"),
+        &format!("plot(barstate.isconfirmed ? {vwap} : close)\n"),
+    );
+    // A literal tuple of one element stays a tuple, and so does a function's.
+    assert_same_plots(
+        "f() => request.security(syminfo.tickerid, \"60\", [close])\n[a] = f()\nplot(a)\n",
+        "[a] = request.security(syminfo.tickerid, \"60\", [close])\nplot(a)\n",
+    );
+    // A single value stays one.
+    assert_same_plots(
+        "f() => request.security(syminfo.tickerid, \"60\", close)\nplot(f())\n",
+        "plot(request.security(syminfo.tickerid, \"60\", close))\n",
+    );
+    assert_same_plots(
+        "g() => close\nf() => request.security(syminfo.tickerid, \"60\", g())\nplot(f())\n",
+        "plot(request.security(syminfo.tickerid, \"60\", close))\n",
+    );
+    // A request's tuple used as one value is still the error it was, even of
+    // one element, and so is a request line with a tuple.
+    for body in [
+        format!("f() => {request}\nplot(f())\n"),
+        format!("{request}\nplot(close)\n"),
+        "f() => request.security(syminfo.tickerid, \"60\", [close])\nplot(f())\n".to_string(),
+        "g() => [close]\nf() => request.security(syminfo.tickerid, \"60\", g())\nplot(f())\n"
+            .to_string(),
+    ] {
+        let (success, found) = errors(&body);
+        assert!(!success && codes(&found).contains(&"E0225"), "{found:?}");
+    }
+}

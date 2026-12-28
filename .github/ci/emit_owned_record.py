@@ -263,6 +263,8 @@ def context(environment, native_system=None, native_machine=None):
         ("Linux", "ARM64"): {("Linux", "aarch64"), ("Linux", "arm64")},
         ("macOS", "ARM64"): {("Darwin", "arm64")},
     }
+    if job == "rust":
+        platforms[("Windows", "X64")] = {("Windows", "AMD64")}
     require(
         observed in platforms.get((runner_os, arch), set()),
         "runner platform differs from the detected native platform",
@@ -298,10 +300,28 @@ def context(environment, native_system=None, native_machine=None):
     return result
 
 
+WINDOWS = os.name == "nt"
+
+
+def tool_name(tool):
+    return tool + ".exe" if WINDOWS else tool
+
+
+def system_git():
+    if not WINDOWS:
+        return shutil.which("git", path="/usr/bin:/bin")
+    # The hosted image installs Git for Windows here. Do not search
+    # the current directory, PATHEXT, or the caller's PATH.
+    git = Path(r"C:\Program Files\Git\cmd\git.exe")
+    if not git.is_file() or git.resolve(strict=True) != git:
+        return None
+    return str(git)
+
+
 def observe_checkout(cwd, run=subprocess.run):
     """Read Git metadata without caller secrets, loaders, hooks or global config."""
     cwd = Path(cwd).resolve(strict=True)
-    git = shutil.which("git", path="/usr/bin:/bin")
+    git = system_git()
     require(git is not None, "system Git is unavailable")
     with tempfile.TemporaryDirectory(prefix="record-git-") as temporary:
         private = Path(temporary)
@@ -320,6 +340,14 @@ def observe_checkout(cwd, run=subprocess.run):
             "GIT_OPTIONAL_LOCKS": "0",
             "GIT_NO_REPLACE_OBJECTS": "1",
         }
+
+        if WINDOWS:
+            environment.update(
+                PATH=r"C:\Windows\System32;C:\Windows",
+                SYSTEMROOT=r"C:\Windows",
+                WINDIR=r"C:\Windows",
+                USERPROFILE=str(private),
+            )
 
         def query(arguments):
             try:
@@ -378,6 +406,8 @@ def validate_ci(record, current, checkout):
         isinstance(record["lane"], str) and record["lane"] in LANES,
         "ci-record lane is unsupported",
     )
+    if current["runner"]["os"] == "Windows":
+        require(record["lane"] == "rust-windows-x64", "Windows native lane differs")
     if record["lane"].startswith("rust-"):
         native = {
             "rust-linux-x64": ("Linux", "X64"),
@@ -481,7 +511,7 @@ def validate_toolchain(record):
         keys(proxies, {"directory", "rustup", "rustupSha256", "aliases"})
         and absolute_path(proxies["directory"])
         and absolute_path(proxies["rustup"])
-        and str(Path(proxies["directory"]) / "rustup") == proxies["rustup"]
+        and str(Path(proxies["directory"]) / tool_name("rustup")) == proxies["rustup"]
         and digest(proxies["rustupSha256"])
         and keys(proxies["aliases"], TOOLS),
         "toolchain proxy schema differs",
@@ -496,7 +526,8 @@ def validate_toolchain(record):
         require(
             keys(actual, {"path", "sha256", "release", "stdout", "stderr"})
             and absolute_path(actual["path"])
-            and actual["path"] == str(Path(parent["toolchainRoot"]) / "bin" / tool)
+            and actual["path"]
+            == str(Path(parent["toolchainRoot"]) / "bin" / tool_name(tool))
             and digest(actual["sha256"])
             and text(actual["release"], 64)
             and isinstance(actual["stdout"], str)
@@ -517,7 +548,7 @@ def validate_toolchain(record):
         require(
             keys(proxy, {"path", "relation", "sha256"})
             and absolute_path(proxy["path"])
-            and proxy["path"] == str(Path(proxies["directory"]) / tool)
+            and proxy["path"] == str(Path(proxies["directory"]) / tool_name(tool))
             and proxy["relation"]
             in {"same-file-rustup-alias", "byte-identical-rustup-copy"}
             and proxy["sha256"] == proxies["rustupSha256"],
@@ -633,6 +664,7 @@ def validate_caller_selection(value):
         and digest(default["sha256"])
         and text(default["repositoryRelativePath"], 1024)
         and not Path(default["repositoryRelativePath"]).is_absolute()
+        and (not WINDOWS or not re.search(r"[\\:]", default["repositoryRelativePath"]))
         and all(
             part not in {".", "..", ""}
             for part in default["repositoryRelativePath"].split("/")
@@ -668,7 +700,7 @@ def validate_caller_selection(value):
         observed = value["defaultTools"][tool]
         require(
             keys(observed, {"path", "release", "stdout", "stderr"})
-            and observed["path"] == str(root / "bin" / tool)
+            and observed["path"] == str(root / "bin" / tool_name(tool))
             and text(observed["release"], 64)
             and isinstance(observed["stdout"], str)
             and isinstance(observed["stderr"], str)
