@@ -4,8 +4,9 @@
 
 use crate::registry::{request_param_signature, RequestParamKind};
 use crate::request_prefix::ReplacedOrigins;
-use crate::request_program::{Newer, Refusal, MERGED};
+use crate::request_program::{program_after_steps, Newer, Refusal, MERGED};
 use crate::request_selector::{RequestSymbol, Unworkable};
+use crate::temporal_fixedness::visit_expr;
 use crate::*;
 use pinewasm_hir::{DynamicSecurity, SecuritySymbol};
 
@@ -147,7 +148,7 @@ struct RequestCheckpoint {
     expansion_aborted: bool,
     nesting_reported: bool,
     request_nodes: usize,
-    request_nodes_reported: bool,
+    request_limit_reported: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,7 +231,8 @@ fn scalar_prefix_expr_is_pure(expr: &HirExpr) -> bool {
     }
 }
 
-/// What the running expansion of a `request.security` expression has spent.
+/// What the running expansion of a `request.security` expression has spent,
+/// and what all expansions of the script have.
 ///
 /// The walkers that follow a variable to its value
 /// ([`Analyzer::lower_htf_expr`], [`Analyzer::lower_htf_offset_expr`] and
@@ -239,13 +241,16 @@ fn scalar_prefix_expr_is_pure(expr: &HirExpr) -> bool {
 #[derive(Default)]
 pub(crate) struct RequestExpansion {
     depth: std::cell::Cell<u32>,
-    /// Zero once either limit is reached, so no other branch of the same
+    /// Zero once a limit is reached, so no other branch of the same
     /// expansion starts work that goes to waste.
     remaining: std::cell::Cell<u32>,
     /// A limit was reached since the request cleared this flag. Only the
     /// wording of the refusal depends on it, and a helper body that is tried
     /// in more than one way can set it on a way that was not the last.
     exceeded: std::cell::Cell<bool>,
+    /// The steps of the whole script. Work that was for nothing took its time
+    /// as well, so nothing gives steps back.
+    script_steps: std::cell::Cell<usize>,
 }
 
 /// The refusal for another symbol, and for one that the run works out, when an
@@ -258,7 +263,23 @@ const REQUEST_EXPANSION_REFUSAL: (&str, &str) = (
      65536 steps: shorten the chain of variables, or read each variable fewer times",
 );
 
+/// The note of the refusal at [`MAX_REQUEST_STEPS_PER_SCRIPT`].
+const REQUEST_STEPS_NOTE: &str =
+    "a variable costs one step each time it is read, also in a line of a helper that its result \
+     does not use: request fewer results, or read each variable fewer times";
+
 impl RequestExpansion {
+    /// Count `steps` toward the limit for the whole script.
+    pub(crate) fn spend(&self, steps: usize) {
+        let spent = self.script_steps.get().saturating_add(steps);
+        self.script_steps.set(spent);
+    }
+
+    /// Whether the script has no steps left. No expansion starts after that.
+    pub(crate) fn script_is_spent(&self) -> bool {
+        self.script_steps.get() > MAX_REQUEST_STEPS_PER_SCRIPT
+    }
+
     /// Run `walk` one level deeper, or refuse when a limit is reached.
     fn level<T>(&self, walk: impl FnOnce() -> Option<T>) -> Option<T> {
         let depth = self.depth.get();
@@ -266,7 +287,8 @@ impl RequestExpansion {
             self.remaining.set(MAX_REQUEST_EXPANSION_NODES);
         }
         let remaining = self.remaining.get();
-        if depth >= MAX_REQUEST_EXPANSION_DEPTH || remaining == 0 {
+        self.spend(1);
+        if depth >= MAX_REQUEST_EXPANSION_DEPTH || remaining == 0 || self.script_is_spent() {
             self.remaining.set(0);
             self.exceeded.set(true);
             return None;
@@ -396,9 +418,9 @@ impl<'r> Analyzer<'r> {
     /// separately from ordinary input-active expressions, so a request-only call
     /// is never advertised as a general host-active function.
     pub(crate) fn describe_request_expr(&self, expr: &HirExpr) -> HostDescription {
-        let mut size = DescriptionSize::default();
+        let mut size = self.new_description();
         let expression = self.build_request_expr(expr, &mut size);
-        size.describe(expression)
+        self.finish_description(size, expression)
     }
 
     /// The request form of a value to keep beside its general description, or
@@ -536,16 +558,41 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The constant text of `expr`. The request that keeps it counts it
+    /// ([`Self::copy_request_text`]).
+    pub(crate) fn constant_request_text(&self, expr: &HirExpr) -> Option<Text> {
+        if let HirExprKind::ConstString(text) = &expr.kind {
+            return Some(text.clone());
+        }
+        match self.fold_const(expr) {
+            Ok(ConstValue::String(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The text that `expr` has at compile time: its constant value, or the default
+    /// of the input that it reads.
+    fn known_request_text(&self, expr: &HirExpr) -> Option<Text> {
+        if let Some(text) = self.constant_request_text(expr) {
+            return Some(text);
+        }
+        let origin = self.input_origin_for_expr(expr)?;
+        match &self.inputs.get(origin.input as usize)?.defval {
+            InputValue::String(text) => Some(text.as_str().into()),
+            _ => None,
+        }
+    }
+
     /// An empty or chart-symbol string resolves to the chart's own feed
     /// (`syminfo.tickerid`). A constant empty symbol, written directly or
     /// through a const binding, is read as `syminfo.tickerid`, so every later
     /// check treats it as the chart feed.
     fn chart_symbol_for_empty(&self, hir: &HirExpr) -> Option<HirExpr> {
         let empty = match &hir.kind {
-            HirExprKind::ConstString(value) => value.is_empty(),
+            HirExprKind::ConstString(value) => value.as_str().is_empty(),
             _ => matches!(
-                self.const_input_value_from_hir(hir),
-                Some(InputValue::String(value)) if value.is_empty()
+                self.fold_const(hir),
+                Ok(ConstValue::String(value)) if value.as_str().is_empty()
             ),
         };
         if !empty {
@@ -605,7 +652,7 @@ impl<'r> Analyzer<'r> {
         };
         (self.chart_symbol_origin_for_expr(lhs) == Some(BuiltinSeries::SyminfoBasecurrency)).then(
             || match &rhs.kind {
-                HirExprKind::ConstString(suffix) => Some(suffix.as_bytes().iter().fold(
+                HirExprKind::ConstString(suffix) => Some(suffix.as_str().as_bytes().iter().fold(
                     String::new(),
                     |mut encoded, byte| {
                         use std::fmt::Write;
@@ -1219,18 +1266,20 @@ impl<'r> Analyzer<'r> {
             let source = match sec_exprs.as_slice() {
                 [SecExpr::Plain(source)] if !tuple_result => source,
                 _ => {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            codes::E0244,
-                            "`request.security` can only read a price when its symbol or \
-                             timeframe is read each time the call runs",
-                        )
-                        .with_label(
-                            expression_arg.span(),
-                            "use `close`, `open` or another price",
-                        )
-                        .with_note(READ_WHEN_RUN),
-                    );
+                    let mut error = Diagnostic::error(
+                        codes::E0244,
+                        "`request.security` can only read a price when its symbol or \
+                         timeframe is read each time the call runs",
+                    )
+                    .with_label(
+                        expression_arg.span(),
+                        "use `close`, `open` or another price",
+                    )
+                    .with_note(READ_WHEN_RUN);
+                    if self.request_expansion.script_is_spent() {
+                        error = error.with_note(program_after_steps());
+                    }
+                    self.diagnostics.push(error);
                     return self.error_expr(span);
                 }
             };
@@ -1270,13 +1319,19 @@ impl<'r> Analyzer<'r> {
         if modes && evaluator == Evaluator::Either && sec_exprs.iter().any(price) {
             if let Some(refusal) = changed {
                 let before = self.diagnostics.mark();
-                self.refuse_request_program(expression_arg.span(), &refusal);
+                self.refuse_request_program(expression_arg.span(), &refusal, false);
                 for error in self.diagnostics.kept_since_mut(before) {
                     error.notes.push(MERGED.into());
                 }
                 return self.error_expr(span);
             }
             self.newer_calls.push(Newer::Merged(expression_arg.span()));
+        }
+        // Each value of the request holds these again.
+        let texts = [&external_symbol, &timeframe_expr].into_iter().flatten();
+        let bytes = texts.map(String::len).sum();
+        if !(result_types.iter()).all(|_| self.copy_request_text(bytes, span)) {
+            return self.error_expr(span);
         }
         let mut results = Vec::with_capacity(result_types.len());
         if let Some(program) = program {
@@ -1494,15 +1549,16 @@ impl<'r> Analyzer<'r> {
         args: Vec<HirExpr>,
         span: Span,
     ) -> Option<Vec<HirExpr>> {
-        if self.ta_input_bindings.iter().any(|binding| {
-            matches!(binding.target,
-                pinewasm_hir::TaInputTarget::State { state: target, .. } if target == state)
-        }) {
-            return None;
-        }
         let [fast, slow, signal] = self.ta_states.get(state as usize)?.params[..] else {
             return None;
         };
+        let follows_input = |param| {
+            let target = pinewasm_hir::TaInputTarget::State { state, param };
+            self.ta_input_bindings.find(target).is_some()
+        };
+        if (0..3).any(follows_input) {
+            return None;
+        }
         let [source] = <[HirExpr; 1]>::try_from(args).ok()?;
         let mut ema_state = |length: i64| {
             let id = self.ta_states.len() as u32;
@@ -1611,13 +1667,16 @@ impl<'r> Analyzer<'r> {
             errors.retain(|error| error.is_error() && !changed.contains(&error.code.as_deref()));
             self.rewind_request(&before);
             self.diagnostics.extend(errors);
-            self.refuse_request_program(expression_arg.span(), refusal);
+            let after_steps = self.request_expansion.script_is_spent();
+            self.refuse_request_program(expression_arg.span(), refusal, after_steps);
             return None;
         }
         let mut requested = requested?;
         if !as_published && requested.ok {
-            self.newer_calls
-                .push(Newer::Expression(expression_arg.span()));
+            self.newer_calls.push(Newer::Expression {
+                span: expression_arg.span(),
+                after_steps: self.request_expansion.script_is_spent(),
+            });
         }
         requested.changed = changed;
         Some(requested)
@@ -1645,7 +1704,7 @@ impl<'r> Analyzer<'r> {
             expansion_aborted: self.expansion_aborted,
             nesting_reported: self.nesting_reported,
             request_nodes: self.request_nodes,
-            request_nodes_reported: self.request_nodes_reported,
+            request_limit_reported: self.request_limit_reported,
         }
     }
 
@@ -1679,7 +1738,7 @@ impl<'r> Analyzer<'r> {
         self.expansion_aborted = before.expansion_aborted;
         self.nesting_reported = before.nesting_reported;
         self.request_nodes = before.request_nodes;
-        self.request_nodes_reported = before.request_nodes_reported;
+        self.request_limit_reported = before.request_limit_reported;
     }
 
     /// The value or values of a requested expression.
@@ -1801,6 +1860,7 @@ impl<'r> Analyzer<'r> {
     ) -> Option<RequestedExpression> {
         let external = evaluator != Evaluator::Chart;
         let pending_start = self.pending_stmts.len();
+        let rows_start = (self.ta_input_bindings.len(), self.ta_input_formulas.len());
         let mut ok = true;
         let was_in_request = std::mem::replace(&mut self.in_request_expression, true);
         let (request_expr, tuple_result) = self.without_arg_order_captures(|analyzer| {
@@ -1857,7 +1917,7 @@ impl<'r> Analyzer<'r> {
             }
             TupleRhs::Error => return None,
         };
-        if external && self.request_nodes_reported {
+        if external && self.request_limit_reported {
             return None;
         }
         let mut as_program = false;
@@ -1883,6 +1943,9 @@ impl<'r> Analyzer<'r> {
             };
             if !prefix_supported && !external {
                 as_program = true;
+            } else if !prefix_supported && self.request_expansion.script_is_spent() {
+                self.refuse_requests_after_too_many_steps(expression_arg.span());
+                return None;
             } else if !prefix_supported {
                 let (message, note) = if self.request_expansion.exceeded.get() {
                     REQUEST_EXPANSION_REFUSAL
@@ -1966,7 +2029,7 @@ impl<'r> Analyzer<'r> {
                             }
                             Some(_) if nodes > MAX_REQUEST_NODES_PER_SCRIPT => {
                                 self.restore_htf_origins(replaced_origins);
-                                self.request_nodes_reported = true;
+                                self.request_limit_reported = true;
                                 self.error(
                                     codes::E0244,
                                     format!(
@@ -2025,6 +2088,11 @@ impl<'r> Analyzer<'r> {
                                 };
                             }
                             None if !external => as_program = true,
+                            None if self.request_expansion.script_is_spent() => {
+                                self.restore_htf_origins(replaced_origins);
+                                self.refuse_requests_after_too_many_steps(expression_arg.span());
+                                return None;
+                            }
                             None => {
                                 let (message, note) = if self.request_expansion.exceeded.get() {
                                     REQUEST_EXPANSION_REFUSAL
@@ -2061,6 +2129,16 @@ impl<'r> Analyzer<'r> {
                 tuple_result,
             ));
         }
+        if self.ta_input_bindings.len() > rows_start.0 {
+            let trees = sec_exprs.iter().flat_map(|value| match value {
+                SecExpr::Plain(_) => [None, None],
+                SecExpr::Compound(tree) => [Some(tree), None],
+                SecExpr::Either(host, own) => [Some(host), Some(own)],
+            });
+            let trees = trees.flatten();
+            let statements = pending_start..self.pending_stmts.len();
+            self.forget_inputs_of_dropped_calls(rows_start, statements, &expr_hirs, trees);
+        }
         self.pending_stmts.truncate(pending_start);
         Some(RequestedExpression {
             tuple_result,
@@ -2071,6 +2149,20 @@ impl<'r> Analyzer<'r> {
             program: None,
             changed: None,
         })
+    }
+
+    /// Refuse a request for another symbol over [`MAX_REQUEST_STEPS_PER_SCRIPT`].
+    /// Each later one would be over it too, so one error is enough.
+    fn refuse_requests_after_too_many_steps(&mut self, span: Span) {
+        self.request_limit_reported = true;
+        self.error(
+            codes::E0244,
+            format!(
+                "the script's `request.security` expressions take too much work together: more than {MAX_REQUEST_STEPS_PER_SCRIPT} steps to replace their variables by their values"
+            ),
+            span,
+            REQUEST_STEPS_NOTE,
+        );
     }
 
     /// Lower the expression of a `request.security()` call.
@@ -2410,6 +2502,8 @@ impl<'r> Analyzer<'r> {
         next_ta_slot: &mut u32,
         next_history_slot: &mut u32,
     ) -> Option<HtfExpr> {
+        // The length is the first parameter of the states here.
+        let length_of = |state| pinewasm_hir::TaInputTarget::State { state, param: 0 };
         match &expr.kind {
             // Slot-based ta.* (ta.sma/ta.change): the source lowers, the site
             // takes its own secondary-context state slot.
@@ -2419,8 +2513,11 @@ impl<'r> Analyzer<'r> {
                 source,
                 length,
             } if matches!(func, TaFunc::Sma | TaFunc::Change) => {
-                let binding = self.ta_input_bindings.iter().find(|binding| matches!(binding.target,
-                    pinewasm_hir::TaInputTarget::Sma { slot: target } | pinewasm_hir::TaInputTarget::Change { slot: target } if target == slot.0));
+                let slot = slot.0;
+                let binding = self.ta_input_bindings.find(match func {
+                    TaFunc::Sma => pinewasm_hir::TaInputTarget::Sma { slot },
+                    _ => pinewasm_hir::TaInputTarget::Change { slot },
+                });
                 if binding.is_some_and(|binding| binding.negated)
                     || !self.stored_length_is_default(binding, *length)
                 {
@@ -2436,8 +2533,7 @@ impl<'r> Analyzer<'r> {
                 state,
                 args,
             } if args.is_empty() => {
-                let binding = self.ta_input_bindings.iter().find(|binding| matches!(binding.target,
-                    pinewasm_hir::TaInputTarget::State { state: target, param: 0 } if target == *state));
+                let binding = self.ta_input_bindings.find(length_of(*state));
                 let length = *self.ta_states.get(*state as usize)?.params.first()?;
                 let length = u32::try_from(length)
                     .ok()
@@ -2479,8 +2575,7 @@ impl<'r> Analyzer<'r> {
                 state,
                 args,
             } if args.len() == 1 => {
-                let binding = self.ta_input_bindings.iter().find(|binding| matches!(binding.target,
-                    pinewasm_hir::TaInputTarget::State { state: target, param: 0 } if target == *state));
+                let binding = self.ta_input_bindings.find(length_of(*state));
                 if binding.is_some_and(|binding| binding.negated) {
                     return None;
                 }
@@ -2564,6 +2659,9 @@ impl<'r> Analyzer<'r> {
         let HirExprKind::ConstInt(index) = label.kind else {
             return None;
         };
+        // All of `value` is worked out again each time that the `?:` is read, so
+        // each part of it is a step.
+        visit_expr(value, &mut |_| self.request_expansion.spend(1));
         let input = self.selected_input_for_expr(value)?;
         let decl = self.inputs.get(input as usize)?;
         if decl.kind != InputKind::Enum
@@ -2727,7 +2825,7 @@ impl<'r> Analyzer<'r> {
                     .is_some_and(|declaration| !declaration.persistent && !declaration.varip) =>
             {
                 match self.const_input_values.get(symbol) {
-                    Some(InputValue::Bool(value)) => {
+                    Some(ConstValue::Bool(value)) => {
                         self.defer_temporal_fixedness_at(
                             expr,
                             "request.security",
@@ -2985,23 +3083,7 @@ impl<'r> Analyzer<'r> {
             "timeframe",
             timeframe_arg.span(),
         );
-        let timeframe_value = match &tf_hir.kind {
-            HirExprKind::ConstString(tf) => Some(tf.clone()),
-            _ => self
-                .const_input_value_from_hir(&tf_hir)
-                .and_then(|value| match value {
-                    InputValue::String(value) => Some(value),
-                    _ => None,
-                })
-                .or_else(|| {
-                    let origin = self.input_origin_for_expr(&tf_hir)?;
-                    match &self.inputs.get(origin.input as usize)?.defval {
-                        InputValue::String(value) => Some(value.clone()),
-                        _ => None,
-                    }
-                }),
-        };
-        let timeframe = match timeframe_value {
+        let timeframe = match self.known_request_text(&tf_hir) {
             Some(tf) => tf,
             None => {
                 if !tf_hir.ty.is_error() && tf_hir.ty != Type::String {
@@ -3027,7 +3109,7 @@ impl<'r> Analyzer<'r> {
                     );
                 }
                 ok = false;
-                String::new()
+                Text::from("")
             }
         };
         // --- expression: a plain price series, folded into the selector so a
@@ -3081,7 +3163,7 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        if !ok {
+        if !ok || !self.copy_request_text(timeframe.as_str().len(), span) {
             return self.error_expr(span);
         }
         let selector = format!("security_lower_tf/{symbol}/{timeframe}/{source:?}");
@@ -3364,8 +3446,8 @@ impl<'r> Analyzer<'r> {
             && expr.qualifier == Qualifier::Const
             && !self.temporal_dependencies(expr)
         {
-            if let Some(InputValue::String(text)) = self.const_input_value_from_hir(expr) {
-                if let Err(message) = pinewasm_hir::check_script_timeframe(&text) {
+            if let Ok(ConstValue::String(text)) = self.fold_const(expr) {
+                if let Err(message) = pinewasm_hir::check_script_timeframe(text.as_str()) {
                     self.e0219(name, "timeframe", message, expr.span);
                     return false;
                 }
@@ -3506,7 +3588,7 @@ impl<'r> Analyzer<'r> {
                 }
                 if let HirExprKind::ConstString(value) = &hir.kind {
                     selector.push('/');
-                    selector.push_str(value);
+                    selector.push_str(value.as_str());
                 } else if idx == 0
                     && matches!(
                         func,
@@ -3648,5 +3730,102 @@ mod tests {
         assert_eq!(of(BinOp::Rem, int(INEXACT_INTS), int(2.0)), None);
         assert_eq!(of(BinOp::Mul, int(3.5), int(2.0)), None);
         assert_eq!(whole_range(&HtfExpr::Source(BuiltinSeries::Close)), None);
+    }
+
+    /// A loop of a helper can copy a large value that no result reads, so its
+    /// steps count apart from those of the trees.
+    #[test]
+    fn the_steps_of_a_loop_count_toward_the_limit_of_the_script() {
+        // `x` has 1,023 nodes.
+        let steps = |copies: usize| {
+            let source = format!(
+                "//@version=6\nindicator(\"t\")\nf() =>\n    x = close\n    for i = 1 to 9\n        x := x + x\n    y = close\n    for i = 1 to {copies}\n        y := x\n    close\nplot(request.security(syminfo.tickerid, \"D\", f()))\n"
+            );
+            let (steps, errors) = after_steps(0, &source);
+            assert_eq!(errors, [""; 0]);
+            steps
+        };
+        assert!(steps(20) >= steps(10) + 10 * 1_023);
+    }
+
+    /// The condition of an enum choice is worked out again for each read of the choice.
+    #[test]
+    fn every_part_of_an_enum_condition_is_a_step() {
+        let steps = |parts: usize| {
+            let source = format!(
+                "//@version=6\nindicator(\"t\")\nenum E\n    A\n    B\ne = input.enum(E.A)\nf() =>\n    x = (false and {} == 0 ? e : e) == E.A ? close : open\n    x + x + x + x\nplot(request.security(syminfo.tickerid, \"D\", f()))\n",
+                vec!["1"; parts].join(" + ")
+            );
+            let (steps, errors) = after_steps(0, &source);
+            assert_eq!(errors, [""; 0]);
+            steps
+        };
+        // Four reads, and each further number is two more parts.
+        assert!(steps(60) >= steps(10) + 4 * 2 * 50);
+    }
+
+    /// Where a request can only read a price, or cannot be a program, the steps can be
+    /// the reason why this one is refused.
+    #[test]
+    fn a_request_that_cannot_be_a_program_names_the_limit_of_steps() {
+        let notes = |spent: usize, last: &str| {
+            let source =
+                format!("//@version=6\nindicator(\"t\")\nf(p) =>\n    q = p\n    q\n{last}\n");
+            let found = diagnostics_after_steps(spent, &source).1.into_iter();
+            found.map(|error| error.notes.concat()).collect::<Vec<_>>()
+        };
+        for last in [
+            "plot(request.security(syminfo.tickerid, close > open ? \"1D\" : \"1W\", f(close)))",
+            "n = 0\nfor i = 0 to request.security(syminfo.tickerid, \"D\", f(close))\n    n += 1\nplot(n)",
+        ] {
+            assert_eq!(notes(0, last), [""; 0], "{last}");
+            let after = notes(MAX_REQUEST_STEPS_PER_SCRIPT + 1, last);
+            assert_eq!(after.len(), 1, "{last}: {after:?}");
+            assert!(after[0].contains(&program_after_steps()), "{after:?}");
+        }
+    }
+
+    /// The steps of a script whose requests have taken `spent` already, and its errors.
+    fn after_steps(spent: usize, source: &str) -> (usize, Vec<String>) {
+        let (steps, found) = diagnostics_after_steps(spent, source);
+        let errors = found.into_iter().map(|diagnostic| diagnostic.message);
+        (steps, errors.collect())
+    }
+
+    fn diagnostics_after_steps(spent: usize, source: &str) -> (usize, Vec<Diagnostic>) {
+        let parsed = pinewasm_parse::parse(source);
+        let mut analyzer = Analyzer::new(
+            BuiltinRegistry::standard_ref(),
+            ImportedLibraries::default(),
+        );
+        analyzer.request_expansion.spend(spent);
+        analyzer.analyze_program(&parsed.program);
+        let found = analyzer.diagnostics.finish();
+        (analyzer.request_expansion.script_steps.get(), found)
+    }
+
+    /// One error is enough for all requests for another symbol after the limit of the
+    /// script, whatever they request. A plain price needs no steps. A symbol that the
+    /// run works out can be another one.
+    #[test]
+    fn requests_for_another_symbol_after_the_limit_are_refused_once() {
+        let errors = |symbol: &str, expression: &str| {
+            let request = format!("plot(request.security({symbol}, \"D\", {expression}))\n");
+            let source = format!(
+                "//@version=6\nindicator(\"t\")\nf() =>\n    x = close\n    x + 1\n{request}{request}"
+            );
+            after_steps(MAX_REQUEST_STEPS_PER_SCRIPT + 1, &source).1
+        };
+        for symbol in ["\"NASDAQ:AAPL\"", "input.symbol(\"NASDAQ:AAPL\")"] {
+            assert_eq!(errors(symbol, "close"), [""; 0]);
+            for expression in ["close + 1", "f()"] {
+                let found = errors(symbol, expression);
+                assert_eq!(found.len(), 1, "{symbol}, {expression}: {found:?}");
+                assert!(
+                    found[0].contains("take too much work together"),
+                    "{found:?}"
+                );
+            }
+        }
     }
 }

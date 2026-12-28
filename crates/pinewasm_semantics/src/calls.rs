@@ -2586,22 +2586,9 @@ impl<'r> Analyzer<'r> {
     /// the call selects among the titles, evaluating the value once; a const
     /// member folds to its title, and an `na` value gives "NaN".
     fn enum_member_title(&mut self, value: HirExpr, name: &str, span: Span) -> HirExpr {
-        let titles: Vec<String> = self
-            .enums
-            .get(name)
-            .map(|info| {
-                info.variants
-                    .iter()
-                    .map(|variant| {
-                        variant
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| variant.name.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let text = |text: String| HirExpr {
+        let members = self.enum_members(name).iter();
+        let titles: Vec<Text> = members.map(|member| member.shown().clone()).collect();
+        let text = |text: Text| HirExpr {
             kind: HirExprKind::ConstString(text),
             ty: Type::String,
             qualifier: Qualifier::Const,
@@ -2611,8 +2598,9 @@ impl<'r> Analyzer<'r> {
         // folds to its title.
         let repeated = self.loop_changes_value(&value);
         if !repeated && !self.temporal_dependencies(&value) {
-            if let Some(InputValue::Enum { index, .. }) = self.const_input_value_from_hir(&value) {
+            if let Ok(ConstValue::Enum { index, .. }) = self.fold_const(&value) {
                 if let Some(title) = titles.get(index as usize) {
+                    self.copy_const_text(title.as_str().len(), span);
                     return text(title.clone());
                 }
             }
@@ -2623,6 +2611,16 @@ impl<'r> Analyzer<'r> {
         } else {
             value.qualifier
         };
+        let choices = titles
+            .iter()
+            .map(|title| ENUM_CHOICE_BYTES + title.as_str().len());
+        if !self.copy_enum_choices(choices.sum(), span) {
+            // The script is refused, so only the type still counts.
+            return HirExpr {
+                qualifier,
+                ..text("".into())
+            };
+        }
         let slot = self.allocate_synthetic_slot(ty.clone(), value.span);
         self.temporal_binding(SymbolId(slot.0), &value);
         // A balanced selection on the member index: its depth grows with
@@ -2666,17 +2664,17 @@ impl<'r> Analyzer<'r> {
         fn select(
             lo: usize,
             hi: usize,
-            titles: &[String],
-            text: &dyn Fn(String) -> HirExpr,
+            titles: &[Text],
+            text: &dyn Fn(Text) -> HirExpr,
             compare: &dyn Fn(BinOp, usize) -> HirExpr,
             choose: &dyn Fn(HirExpr, HirExpr, HirExpr) -> HirExpr,
         ) -> HirExpr {
             match hi - lo {
-                0 => text("NaN".to_string()),
+                0 => text("NaN".into()),
                 1 => choose(
                     compare(BinOp::Eq, lo),
                     text(titles[lo].clone()),
-                    text("NaN".to_string()),
+                    text("NaN".into()),
                 ),
                 width => {
                     let mid = lo + width / 2;
@@ -2820,7 +2818,7 @@ impl<'r> Analyzer<'r> {
             let qualifier = h.qualifier;
             if matches!(h.kind, HirExprKind::ConstNa) {
                 return HirExpr {
-                    kind: HirExprKind::ConstString(String::new()),
+                    kind: HirExprKind::ConstString("".into()),
                     ty: Type::String,
                     qualifier,
                     span,

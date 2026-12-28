@@ -2667,6 +2667,16 @@ own symbol, where the rules for programs allow one, and is `E0244` ("expressions
 are too large together") for another symbol and for one that the run works out
 (`crates/pinewasm_compiler/tests/compile_resource_limits.rs`).
 
+The work to expand them has a limit too: 8,388,608 steps for the whole script
+(`MAX_REQUEST_STEPS_PER_SCRIPT`). Every statement of a helper is expanded again
+for each request, also one that the result does not use, so many such lines cost
+steps without adding a node to a tree. A request that needs more steps after
+that runs as a program on the chart's own symbol, under the same rules, and is
+`E0244` ("take too much work together") for another symbol and for one that the
+run works out (`crates/pinewasm_compiler/tests/compile_resource_limits.rs`). It
+is `E0244` as well where a program is not allowed, such as in the end of a `for`.
+A request for a plain price such as `close` needs none.
+
 `ta.macd` called directly as the expression,
 `[m, s, h] = request.security(sym, tf, ta.macd(source, fast, slow, signal))`,
 is rewritten by the front end into the `ta.ema` trees that define it: the line

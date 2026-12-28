@@ -7876,7 +7876,7 @@ fn strategy_order_commands_materialize_documented_optional_defaults() {
     assert!(matches!(orders[0][2].kind, HirExprKind::ConstNa));
     assert!(matches!(
         &orders[0][5].kind,
-        HirExprKind::ConstString(value) if value.is_empty()
+        HirExprKind::ConstString(value) if value.as_str().is_empty()
     ));
     assert!(matches!(
         &orders[0][6].kind,
@@ -7884,13 +7884,13 @@ fn strategy_order_commands_materialize_documented_optional_defaults() {
     ));
     assert!(matches!(
         &orders[0][8].kind,
-        HirExprKind::ConstString(value) if value.is_empty()
+        HirExprKind::ConstString(value) if value.as_str().is_empty()
     ));
     assert!(matches!(orders[0][9].kind, HirExprKind::ConstBool(false)));
 
     assert!(matches!(
         &orders[1][1].kind,
-        HirExprKind::ConstString(value) if value.is_empty()
+        HirExprKind::ConstString(value) if value.as_str().is_empty()
     ));
     assert!(matches!(orders[1][3].kind, HirExprKind::ConstFloat(100.0)));
     assert!(matches!(orders[1][20].kind, HirExprKind::ConstBool(false)));
@@ -7899,7 +7899,7 @@ fn strategy_order_commands_materialize_documented_optional_defaults() {
     assert!(matches!(orders[2][6].kind, HirExprKind::ConstBool(false)));
     assert!(matches!(
         &orders[3][1].kind,
-        HirExprKind::ConstString(value) if value.is_empty()
+        HirExprKind::ConstString(value) if value.as_str().is_empty()
     ));
     assert!(matches!(orders[3][2].kind, HirExprKind::ConstBool(false)));
     assert!(matches!(orders[3][3].kind, HirExprKind::ConstBool(false)));

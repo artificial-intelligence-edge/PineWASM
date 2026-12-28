@@ -2,7 +2,7 @@
 //! Series selection between known choices is distinct from calculating a
 //! runtime color. No runtime VM values participate in this classification.
 use crate::*;
-use pinewasm_hir::{StyleColorPaletteEntry, StyleColorSource};
+use pinewasm_hir::{StyleColorPaletteEntry, StyleColorSource, StyleColorSourceKey};
 
 type Origins<'a> = HashMap<SymbolId, Vec<&'a HirExpr>>;
 
@@ -53,20 +53,12 @@ fn collect<'a>(body: &'a [HirStmt], origins: &mut Origins<'a>, outputs: &mut Vec
 #[derive(Default)]
 struct Sources {
     found: Vec<StyleColorSource>,
-    seen: HashSet<(Option<u32>, [u8; 3], u64)>,
+    seen: HashSet<StyleColorSourceKey>,
 }
 
 impl Sources {
     fn add(&mut self, source: StyleColorSource) {
-        let key = match source {
-            StyleColorSource::Constant { r, g, b, t } => {
-                // Two choices are one when they compare equal: `-0.0` is
-                // `0.0` (adding zero drops the sign).
-                (None, [r, g, b], (t + 0.0).to_bits())
-            }
-            StyleColorSource::Input { input } => (Some(input), [0; 3], 0),
-        };
-        if self.seen.insert(key) {
+        if self.seen.insert(source.key()) {
             self.found.push(source);
         }
     }
@@ -129,8 +121,7 @@ impl Analyzer<'_> {
                     args,
                 } => pending.push(args.first()?),
                 _ => {
-                    let InputValue::Color { r, g, b, t } = self.const_input_value_from_hir(expr)?
-                    else {
+                    let Ok(ConstValue::Color { r, g, b, t }) = self.fold_const(expr) else {
                         return None;
                     };
                     sources.add(StyleColorSource::Constant { r, g, b, t });

@@ -102,7 +102,7 @@ impl Analyzer<'_> {
                     name,
                     value: ast::Expr::Int { value, .. },
                     ..
-                } if constant(name) == Some(&InputValue::Int(*value)) => continue,
+                } if constant(name) == Some(&ConstValue::Int(*value)) => continue,
                 ast::Stmt::If(branch) => {
                     let guard = match &branch.cond {
                         ast::Expr::Bool { value, .. } => Some(*value),
@@ -111,7 +111,7 @@ impl Analyzer<'_> {
                                 && !around.assigned.contains(&name.name) =>
                         {
                             match constant(name) {
-                                Some(InputValue::Bool(value)) => Some(*value),
+                                Some(ConstValue::Bool(value)) => Some(*value),
                                 _ => None,
                             }
                         }

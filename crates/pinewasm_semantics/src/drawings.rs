@@ -278,7 +278,7 @@ impl<'r> Analyzer<'r> {
             DrawDefault::Str(s) => HirExprKind::ConstString(
                 pinewasm_hir::drawing_options::pine_drawing_string(s)
                     .unwrap_or(s)
-                    .to_string(),
+                    .into(),
             ),
         };
         HirExpr {
@@ -1759,7 +1759,7 @@ impl<'r> Analyzer<'r> {
                 match &hir.kind {
                     HirExprKind::ConstString(s) => {
                         selector.push('/');
-                        selector.push_str(s);
+                        selector.push_str(s.as_str());
                     }
                     _ => in_prefix = false,
                 }
@@ -2347,7 +2347,12 @@ impl<'r> Analyzer<'r> {
                     }
                 }
                 None => match &field_defaults[i] {
-                    Some(default) => default.clone(),
+                    Some(default) => {
+                        if let HirExprKind::ConstString(text) = &default.kind {
+                            self.copy_const_text(text.as_str().len(), span);
+                        }
+                        default.clone()
+                    }
                     // A bool field is never `na`, so an unset bool field is false.
                     None if *field_ty == Type::Bool => Self::const_bool_expr(false, span),
                     None => HirExpr {

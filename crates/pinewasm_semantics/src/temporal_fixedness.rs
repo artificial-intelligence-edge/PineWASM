@@ -22,7 +22,7 @@ pub(super) struct TemporalFixedness {
     uses: Vec<FixedUse>,
     /// Source-closed values established by unconditional assignments before a use.
     /// Persistent initializers and input defaults never populate this map.
-    source_closed_values: HashMap<SymbolId, InputValue>,
+    source_closed_values: HashMap<SymbolId, ConstValue>,
     /// Match a proven write to its HIR statement; branch observations invalidate it.
     source_closed_reset_spans: HashMap<SymbolId, Span>,
     trusted_strengthenings: HashSet<(SymbolId, Span)>,
@@ -34,7 +34,7 @@ struct FixedUse {
     call: String,
     parameter: String,
     /// This exact source occurrence closes after an unconditional reset.
-    source_closed_value: Option<InputValue>,
+    closes: bool,
 }
 
 impl TemporalFixedness {
@@ -203,10 +203,10 @@ impl TemporalFixedness {
                     let mut branch_controls = controls.clone();
                     branch_controls.extend(self.dependencies(cond));
                     match source_closed_temporal_value(analyzer, cond, &self.source_closed_values) {
-                        Some(InputValue::Bool(true)) => {
+                        Some(ConstValue::Bool(true)) => {
                             self.observe_controlled(analyzer, then_branch, &branch_controls, true);
                         }
-                        Some(InputValue::Bool(false)) => {
+                        Some(ConstValue::Bool(false)) => {
                             self.observe_controlled(analyzer, else_branch, &branch_controls, true);
                         }
                         _ => {
@@ -245,7 +245,7 @@ impl TemporalFixedness {
                     let mut loop_controls = controls.clone();
                     loop_controls.extend(self.dependencies(cond));
                     if source_closed_temporal_value(analyzer, cond, &self.source_closed_values)
-                        != Some(InputValue::Bool(false))
+                        != Some(ConstValue::Bool(false))
                     {
                         let values = self.observe_in_layer(analyzer, body, &loop_controls, true);
                         self.join_current(values);
@@ -307,14 +307,13 @@ impl Analyzer<'_> {
         if roots.is_empty() {
             return;
         }
-        let source_closed_value =
-            source_closed_temporal_value(self, expr, &book.source_closed_values);
+        let closes = source_closed_temporal_value(self, expr, &book.source_closed_values).is_some();
         book.uses.push(FixedUse {
             roots,
             span,
             call: call.to_string(),
             parameter: parameter.to_string(),
-            source_closed_value,
+            closes,
         });
     }
 
@@ -455,7 +454,6 @@ impl Analyzer<'_> {
         let unsafe_roots: Roots = facts.writes.keys().copied().collect();
         let mut reported = HashSet::new();
         for usage in book.uses {
-            let has_source_closed_value = usage.source_closed_value.is_some();
             let Some(root) = usage
                 .roots
                 .iter()
@@ -474,7 +472,7 @@ impl Analyzer<'_> {
                 )
                 .with_label(usage.span, "this compiler needs a proved fixed value here")
                 .with_label(facts.writes[root], "this write may affect the persistent value on another execution")
-                .with_note(if has_source_closed_value {
+                .with_note(if usage.closes {
                     "the value closes at this use, but this compiler has not verified a renderer-safe style encoding"
                 } else {
                     "this is a local compiler limitation, not a claim that the Pine source is invalid"
@@ -560,10 +558,10 @@ impl Analyzer<'_> {
                     else_branch,
                     ..
                 } => match self.temporal_source_value(cond, &facts.values, false) {
-                    Some(InputValue::Bool(true)) => {
+                    Some(ConstValue::Bool(true)) => {
                         self.temporal_writes(then_branch, roots, trusted, facts);
                     }
-                    Some(InputValue::Bool(false)) => {
+                    Some(ConstValue::Bool(false)) => {
                         self.temporal_writes(else_branch, roots, trusted, facts);
                     }
                     _ => {
@@ -585,7 +583,7 @@ impl Analyzer<'_> {
                 },
                 HirStmt::While { cond, body, .. } => {
                     if self.temporal_source_value(cond, &facts.values, false)
-                        != Some(InputValue::Bool(false))
+                        != Some(ConstValue::Bool(false))
                     {
                         self.temporal_loop(body, roots, trusted, facts);
                     }
@@ -637,11 +635,11 @@ impl Analyzer<'_> {
     fn temporal_source_value(
         &self,
         expr: &HirExpr,
-        values: &HashMap<SymbolId, InputValue>,
+        values: &HashMap<SymbolId, ConstValue>,
         trusted_strengthening: bool,
-    ) -> Option<InputValue> {
+    ) -> Option<ConstValue> {
         let closed = close_expr(self, expr, values, 0, trusted_strengthening)?;
-        self.const_input_value_from_hir(&closed)
+        self.fold_const(&closed).ok()
     }
 
     fn requalify_temporal_body(
@@ -863,16 +861,16 @@ impl Analyzer<'_> {
 
 #[derive(Default)]
 struct Facts {
-    values: HashMap<SymbolId, InputValue>,
+    values: HashMap<SymbolId, ConstValue>,
     writes: HashMap<SymbolId, Span>,
     /// Prior values for sparse branch rollback, in mutation order.
-    value_undo: Vec<(SymbolId, Option<InputValue>)>,
+    value_undo: Vec<(SymbolId, Option<ConstValue>)>,
     /// Prior write locations for sparse branch rollback, in mutation order.
     write_undo: Vec<(SymbolId, Option<Span>)>,
 }
 
 struct ValueDelta {
-    values: HashMap<SymbolId, Option<InputValue>>,
+    values: HashMap<SymbolId, Option<ConstValue>>,
     #[cfg(test)]
     scanned_journal_entries: usize,
 }
@@ -941,7 +939,7 @@ impl Facts {
         }
     }
 
-    fn set_value(&mut self, symbol: SymbolId, value: InputValue) {
+    fn set_value(&mut self, symbol: SymbolId, value: ConstValue) {
         if self.values.get(&symbol) == Some(&value) {
             return;
         }
@@ -1048,7 +1046,7 @@ impl Facts {
     fn loop_values_before(
         &self,
         writes: &HashSet<SymbolId>,
-    ) -> HashMap<SymbolId, Option<InputValue>> {
+    ) -> HashMap<SymbolId, Option<ConstValue>> {
         // Loops can invalidate only assigned bindings, so do not copy the
         // entire source-closed value map.
         writes
@@ -1057,7 +1055,7 @@ impl Facts {
             .collect()
     }
 
-    fn retain_loop_values(&mut self, before: HashMap<SymbolId, Option<InputValue>>) {
+    fn retain_loop_values(&mut self, before: HashMap<SymbolId, Option<ConstValue>>) {
         for (symbol, value) in before {
             if self.values.get(&symbol) != value.as_ref() {
                 self.remove_value(symbol);
@@ -1100,16 +1098,16 @@ fn collect_loop_writes(body: &[HirStmt], writes: &mut HashSet<SymbolId>) {
 fn source_closed_temporal_value(
     analyzer: &Analyzer<'_>,
     expr: &HirExpr,
-    values: &HashMap<SymbolId, InputValue>,
-) -> Option<InputValue> {
+    values: &HashMap<SymbolId, ConstValue>,
+) -> Option<ConstValue> {
     let closed = close_expr(analyzer, expr, values, 0, false)?;
-    analyzer.const_input_value_from_hir(&closed)
+    analyzer.fold_const(&closed).ok()
 }
 
 fn close_expr(
     analyzer: &Analyzer<'_>,
     expr: &HirExpr,
-    values: &HashMap<SymbolId, InputValue>,
+    values: &HashMap<SymbolId, ConstValue>,
     depth: u32,
     trusted_strengthening: bool,
 ) -> Option<HirExpr> {
@@ -1126,8 +1124,8 @@ fn close_expr(
 fn close_expr_with_overlays(
     analyzer: &Analyzer<'_>,
     expr: &HirExpr,
-    values: &HashMap<SymbolId, InputValue>,
-    overlays: &mut Vec<HashMap<SymbolId, Option<InputValue>>>,
+    values: &HashMap<SymbolId, ConstValue>,
+    overlays: &mut Vec<HashMap<SymbolId, Option<ConstValue>>>,
     depth: u32,
     trusted_strengthening: bool,
 ) -> Option<HirExpr> {
@@ -1147,18 +1145,17 @@ fn close_expr_with_overlays(
         }
         HirExprKind::ReadVar { symbol, offset: 0 } => {
             match closed_input_value(*symbol, values, overlays)? {
-                InputValue::Int(v) => HirExprKind::ConstInt(*v),
-                InputValue::Float(v) => HirExprKind::ConstFloat(*v),
-                InputValue::Bool(v) => HirExprKind::ConstBool(*v),
-                InputValue::String(v) => HirExprKind::ConstString(v.clone()),
-                InputValue::Color { r, g, b, t } => HirExprKind::ConstColor {
+                ConstValue::Int(v) => HirExprKind::ConstInt(*v),
+                ConstValue::Float(v) => HirExprKind::ConstFloat(*v),
+                ConstValue::Bool(v) => HirExprKind::ConstBool(*v),
+                ConstValue::String(v) => HirExprKind::ConstString(v.clone()),
+                ConstValue::Color { r, g, b, t } => HirExprKind::ConstColor {
                     r: *r,
                     g: *g,
                     b: *b,
                     t: *t,
                 },
-                InputValue::Enum { index, .. } => HirExprKind::ConstInt(i64::from(*index)),
-                InputValue::Source(_) | InputValue::ExternalSource(_) => return None,
+                ConstValue::Enum { index, .. } => HirExprKind::ConstInt(i64::from(*index)),
             }
         }
         HirExprKind::Unary { op, operand } => HirExprKind::Unary {
@@ -1181,12 +1178,12 @@ fn close_expr_with_overlays(
                 depth + 1,
                 trusted_strengthening,
             )?;
-            let value = analyzer.const_input_value_from_hir(&lhs);
-            if matches!(
-                (op, value),
-                (BinOp::And, Some(InputValue::Bool(false)))
-                    | (BinOp::Or, Some(InputValue::Bool(true)))
-            ) {
+            let decides = match op {
+                BinOp::And => Some(ConstValue::Bool(false)),
+                BinOp::Or => Some(ConstValue::Bool(true)),
+                _ => None,
+            };
+            if decides.is_some_and(|value| analyzer.fold_const(&lhs) == Ok(value)) {
                 return Some(lhs);
             }
             HirExprKind::Binary {
@@ -1215,9 +1212,9 @@ fn close_expr_with_overlays(
                 depth + 1,
                 trusted_strengthening,
             )?;
-            let chosen = match analyzer.const_input_value_from_hir(&condition)? {
-                InputValue::Bool(true) => then_e,
-                InputValue::Bool(false) => else_e,
+            let chosen = match analyzer.fold_const(&condition) {
+                Ok(ConstValue::Bool(true)) => then_e,
+                Ok(ConstValue::Bool(false)) => else_e,
                 _ => return None,
             };
             return close_expr_with_overlays(
@@ -1260,7 +1257,7 @@ fn close_expr_with_overlays(
             for (slot, value) in bindings {
                 let value =
                     close_expr_with_overlays(analyzer, value, values, overlays, depth + 1, false)
-                        .and_then(|value| analyzer.const_input_value_from_hir(&value));
+                        .and_then(|value| analyzer.fold_const(&value).ok());
                 overlays
                     .last_mut()
                     .expect("EvalSequence value scope was pushed")
@@ -1291,9 +1288,9 @@ fn close_expr_with_overlays(
 
 fn closed_input_value<'a>(
     symbol: SymbolId,
-    values: &'a HashMap<SymbolId, InputValue>,
-    overlays: &'a [HashMap<SymbolId, Option<InputValue>>],
-) -> Option<&'a InputValue> {
+    values: &'a HashMap<SymbolId, ConstValue>,
+    overlays: &'a [HashMap<SymbolId, Option<ConstValue>>],
+) -> Option<&'a ConstValue> {
     for overlay in overlays.iter().rev() {
         if let Some(value) = overlay.get(&symbol) {
             return value.as_ref();
@@ -1675,8 +1672,8 @@ mod journal_tests {
     use super::*;
     use pinewasm_span::SourceId;
 
-    fn int(value: i64) -> InputValue {
-        InputValue::Int(value)
+    fn int(value: i64) -> ConstValue {
+        ConstValue::Int(value)
     }
 
     #[test]
