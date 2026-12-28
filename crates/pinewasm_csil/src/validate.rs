@@ -71,6 +71,10 @@ pub enum ValidationError {
     Metadata(String),
     #[error("function `{function}`: {message}")]
     Structure { function: String, message: String },
+    /// The program may be right, but it is too large to check
+    /// ([`MAX_VALIDATION_ABSTRACT_CELLS`]).
+    #[error("function `{function}`: abstract stack analysis exceeds the {MAX_VALIDATION_ABSTRACT_CELLS}-cell complexity limit")]
+    TooLarge { function: String },
     #[error("function `{function}` at {offset:04}: {message}")]
     AtInstruction {
         function: String,
@@ -1112,6 +1116,8 @@ fn validate_rendering_ownership(program: &CsilProgram, errors: &mut Vec<Validati
 /// may hold no request program, read no request, and have no effect but its
 /// plots, and its inputs must be inputs of `program`.
 fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
+    // Which outputs of each program may hold a fraction, where the program is right.
+    let mut fractional = vec![None; program.request_programs.len()];
     for (index, request) in program.request_programs.iter().enumerate() {
         let before = errors.len();
         let child = &request.program;
@@ -1160,11 +1166,12 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
             continue;
         }
         if let Err(own) = validate_program(child) {
-            errors.extend(
-                own.into_iter().map(|error| {
-                    ValidationError::Header(format!("request program {index}: {error}"))
-                }),
-            );
+            errors.extend(own.into_iter().map(|error| match error {
+                ValidationError::TooLarge { function } => ValidationError::TooLarge {
+                    function: format!("{function} (request program {index})"),
+                },
+                error => ValidationError::Header(format!("request program {index}: {error}")),
+            }));
             continue;
         }
         if let Some(output) = mistyped_output(request) {
@@ -1173,19 +1180,40 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
             )));
             continue;
         }
-        // A read that hides a fraction would lose it in a compiled module.
-        let fractional = crate::fraction::fractional_outputs(request);
-        let mut code = program.functions.iter().flat_map(|function| &function.code);
-        if code.any(|instr| {
-            matches!(instr, CsilInstr::ReadRequestProgram { program, output, fraction, .. }
-                if *program as usize == index
-                    && fractional.get(*output as usize).is_some_and(|own| own != fraction))
-        }) {
-            errors.push(ValidationError::Header(format!(
-                "request program {index}: a read does not say whether its output may hold a fraction"
-            )));
-        }
+        fractional[index] = Some(crate::fraction::fractional_outputs(request));
     }
+    // A read that hides a fraction would lose it in a compiled module.
+    let code = program.functions.iter().flat_map(|function| &function.code);
+    for index in misread_programs(code, &fractional) {
+        errors.push(ValidationError::Header(format!(
+            "request program {index}: a read does not say whether its output may hold a fraction"
+        )));
+    }
+}
+
+/// The request programs that some read in `code` says something else about than
+/// `fractional` does, which has the outputs of each of them that may hold a fraction.
+/// One pass, because a script can have thousands of requests and hundreds of thousands
+/// of instructions.
+fn misread_programs<'a>(
+    code: impl Iterator<Item = &'a CsilInstr>,
+    fractional: &[Option<Vec<bool>>],
+) -> std::collections::BTreeSet<usize> {
+    let misread = |instr: &CsilInstr| {
+        let CsilInstr::ReadRequestProgram {
+            program,
+            output,
+            fraction,
+            ..
+        } = instr
+        else {
+            return None;
+        };
+        let index = *program as usize;
+        let own = fractional.get(index)?.as_ref()?.get(*output as usize)?;
+        (own != fraction).then_some(index)
+    };
+    code.filter_map(misread).collect()
 }
 
 /// The first int or bool output of a request program whose plot may take
@@ -3112,11 +3140,8 @@ pub(crate) fn ta_binding_default<S: TaStateFacts, I: InputDefaultFacts>(
 fn height_error(name: &str, error: HeightErr, state_count: usize) -> ValidationError {
     let message = match error.kind {
         HeightErrKind::ComplexityLimit => {
-            return ValidationError::Structure {
+            return ValidationError::TooLarge {
                 function: name.to_string(),
-                message: format!(
-                    "abstract stack analysis exceeds the {MAX_VALIDATION_ABSTRACT_CELLS}-cell complexity limit"
-                ),
             };
         }
         HeightErrKind::Underflow { pops, height } => {

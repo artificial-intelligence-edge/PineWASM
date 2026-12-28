@@ -740,3 +740,52 @@ fn a_palette_of_thousands_of_colors_is_checked_in_linear_time() {
     assert_eq!(check(program), Ok(()));
     assert_eq!(check(repeated).map_err(|errors| errors.len()), Err(1));
 }
+
+/// Making an object keeps the values of all its fields at hand, and a call those of the
+/// arguments before the one that is worked out. The check of a finished program adds them
+/// up for each instruction, and has a limit that such a program goes over before it has
+/// too much code.
+///
+/// It checks the code twice, before and after the optimization, and the program of a
+/// request by itself. However many of these are too large, it is one error.
+#[test]
+fn a_program_too_large_to_check_is_not_a_compiler_bug() {
+    let fields: String = (0..40).map(|n| format!("    float a{n}\n")).collect();
+    let objects = format!(
+        "type T\n{fields}f(x) =>\n{}    x\n{}plot(close)",
+        "    T.new()\n".repeat(100),
+        "f(close)\n".repeat(120)
+    );
+    let nested = format!(
+        "{}x{}",
+        "math.max(x, x, x, x, x, x, x, x, x, ".repeat(90),
+        ")".repeat(90)
+    );
+    let calls = format!(
+        "f(x) =>\n    var float y = 0.0\n    y += {nested}\n    y += {nested}\n    y\ng(x) => {}\n",
+        sum("f(x)", 16)
+    );
+    for (what, body) in [
+        ("objects", objects),
+        ("the script", format!("{calls}plot(g(close))")),
+        (
+            "a request",
+            format!("{calls}plot(request.security(\"\", \"D\", g(close)))"),
+        ),
+        (
+            "two requests and the script",
+            format!("{calls}plot(request.security(\"\", \"D\", g(close)))\nplot(request.security(\"\", \"W\", g(close)))\nplot(g(close))"),
+        ),
+    ] {
+        let result = compile_script(&body);
+        assert!(!result.success && result.program.is_none(), "{what}");
+        assert_eq!(
+            errors(&result),
+            [(
+                "E0224",
+                "the script expands to a program that is too large to check"
+            )],
+            "{what}"
+        );
+    }
+}

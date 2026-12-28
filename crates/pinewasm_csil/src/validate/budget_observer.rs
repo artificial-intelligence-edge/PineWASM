@@ -10,7 +10,7 @@ pub(super) trait Checks {
         program: &CsilProgram,
         index: usize,
         reference: &BudgetReference,
-    ) -> (bool, Self::ReferenceProgram);
+    ) -> (Verdict, Self::ReferenceProgram);
     fn matches(
         &self,
         reference: &BudgetReference,
@@ -19,8 +19,19 @@ pub(super) trait Checks {
     ) -> bool;
 }
 
+/// What validating a program with the reference's code in it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Valid,
+    Invalid,
+    /// There is nothing wrong but [`ValidationError::TooLarge`]. The reference has the
+    /// code before optimization, so it can be too large where the function is not.
+    TooLarge,
+}
+
 pub(super) trait ErrorFactory<E> {
     fn invalid(&self, function: &CsilFunction) -> E;
+    fn too_large(&self, function: &CsilFunction) -> E;
     fn mismatch(&self, function: &CsilFunction) -> E;
 }
 
@@ -48,8 +59,11 @@ pub(super) fn observe<C: Checks, F: ErrorFactory<E>, E>(
     }
     // Keep the owned reference copy alive through matching and error allocation.
     // A named binding drops at scope end.
-    let (valid, _reference_program) = checks.reference_validates(program, index, reference);
-    if !valid || !checks.matches(reference, func, &program.series_slots) {
+    let (verdict, _reference_program) = checks.reference_validates(program, index, reference);
+    if verdict == Verdict::TooLarge {
+        errors.push(factory.too_large(func));
+    } else if verdict == Verdict::Invalid || !checks.matches(reference, func, &program.series_slots)
+    {
         errors.push(factory.mismatch(func));
     }
 }
@@ -85,10 +99,15 @@ impl Checks for ProductionChecks {
         program: &CsilProgram,
         index: usize,
         reference: &BudgetReference,
-    ) -> (bool, CsilProgram) {
+    ) -> (Verdict, CsilProgram) {
         let reference_program = reference_program(program, index, reference);
-        let valid = super::validate(&reference_program).is_ok();
-        (valid, reference_program)
+        let too_large = |error: &ValidationError| matches!(error, ValidationError::TooLarge { .. });
+        let verdict = match super::validate(&reference_program) {
+            Ok(()) => Verdict::Valid,
+            Err(errors) if errors.iter().all(too_large) => Verdict::TooLarge,
+            Err(_) => Verdict::Invalid,
+        };
+        (verdict, reference_program)
     }
     fn matches(
         &self,
@@ -121,7 +140,7 @@ impl Checks for LoweredChecks {
         program: &CsilProgram,
         index: usize,
         reference: &BudgetReference,
-    ) -> (bool, CsilProgram) {
+    ) -> (Verdict, CsilProgram) {
         ProductionChecks.reference_validates(program, index, reference)
     }
     fn matches(&self, _: &BudgetReference, _: &CsilFunction, _: &[SlotDef]) -> bool {
@@ -135,6 +154,11 @@ impl ErrorFactory<ValidationError> for ProductionErrorFactory {
         ValidationError::Structure {
             function: function.name.clone(),
             message: "invalid or oversized budget reference".to_string(),
+        }
+    }
+    fn too_large(&self, function: &CsilFunction) -> ValidationError {
+        ValidationError::TooLarge {
+            function: format!("{} (budget reference)", function.name),
         }
     }
     fn mismatch(&self, function: &CsilFunction) -> ValidationError {
@@ -182,7 +206,7 @@ mod tests {
     struct Spy {
         events: Events,
         limit: bool,
-        valid: bool,
+        verdict: Verdict,
         matched: bool,
         panic_at: Option<&'static str>,
     }
@@ -203,9 +227,9 @@ mod tests {
             _: &CsilProgram,
             _: usize,
             _: &BudgetReference,
-        ) -> (bool, KeepAlive) {
+        ) -> (Verdict, KeepAlive) {
             self.record("validate");
-            (self.valid, KeepAlive(Rc::clone(&self.events)))
+            (self.verdict, KeepAlive(Rc::clone(&self.events)))
         }
         fn matches(&self, _: &BudgetReference, _: &CsilFunction, _: &[SlotDef]) -> bool {
             self.record("matches");
@@ -217,16 +241,20 @@ mod tests {
             self.record("invalid");
             ProductionErrorFactory.invalid(function)
         }
+        fn too_large(&self, function: &CsilFunction) -> ValidationError {
+            self.record("too large");
+            ProductionErrorFactory.too_large(function)
+        }
         fn mismatch(&self, function: &CsilFunction) -> ValidationError {
             self.record("mismatch");
             ProductionErrorFactory.mismatch(function)
         }
     }
-    fn spy(limit: bool, valid: bool, matched: bool, panic_at: Option<&'static str>) -> Spy {
+    fn spy(limit: bool, verdict: Verdict, matched: bool, panic_at: Option<&'static str>) -> Spy {
         Spy {
             events: Rc::new(RefCell::new(Vec::new())),
             limit,
-            valid,
+            verdict,
             matched,
             panic_at,
         }
@@ -237,7 +265,7 @@ mod tests {
         for mode in 0..7 {
             let mut program = program();
             let mut reference = reference(&program);
-            let spy = spy(mode != 3, true, true, None);
+            let spy = spy(mode != 3, Verdict::Valid, true, None);
             let mut index = 0;
             match mode {
                 0 => {}
@@ -268,22 +296,36 @@ mod tests {
 
     #[test]
     fn validation_matching_and_drop_order() {
-        for (valid, matched, expected) in [
-            (false, true, vec!["cap", "validate", "mismatch", "drop"]),
+        for (verdict, matched, expected) in [
             (
+                Verdict::Invalid,
                 true,
+                vec!["cap", "validate", "mismatch", "drop"],
+            ),
+            (
+                Verdict::TooLarge,
+                true,
+                vec!["cap", "validate", "too large", "drop"],
+            ),
+            (
+                Verdict::Valid,
                 false,
                 vec!["cap", "validate", "matches", "mismatch", "drop"],
             ),
-            (true, true, vec!["cap", "validate", "matches", "drop"]),
+            (
+                Verdict::Valid,
+                true,
+                vec!["cap", "validate", "matches", "drop"],
+            ),
         ] {
             let mut program = program();
             program.functions[0].budget_reference = Some(reference(&program));
-            let spy = spy(true, valid, matched, None);
+            let spy = spy(true, verdict, matched, None);
             let mut errors = vec![ValidationError::Metadata("sentinel".into())];
             observe(&program, &mut errors, 0, &spy, &spy);
             assert_eq!(*spy.events.borrow(), expected);
-            assert_eq!(errors.len(), if valid && matched { 1 } else { 2 });
+            let refused = verdict != Verdict::Valid || !matched;
+            assert_eq!(errors.len(), 1 + usize::from(refused));
         }
     }
 
@@ -296,7 +338,7 @@ mod tests {
                 reference.version = 99;
             }
             program.functions[0].budget_reference = Some(reference);
-            let spy = spy(true, true, false, Some(event));
+            let spy = spy(true, Verdict::Valid, false, Some(event));
             let mut errors = vec![ValidationError::Metadata("sentinel".into())];
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 observe(&program, &mut errors, 0, &spy, &spy);
@@ -308,7 +350,7 @@ mod tests {
             }
         }
         let program = program();
-        let spy = spy(true, true, true, None);
+        let spy = spy(true, Verdict::Valid, true, None);
         let mut errors = vec![ValidationError::Metadata("sentinel".into())];
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             observe(&program, &mut errors, program.functions.len(), &spy, &spy);
@@ -340,9 +382,31 @@ mod tests {
         expected.functions[0].max_stack = reference.max_stack;
         assert_eq!(copy, expected);
         assert_eq!(original, before);
-        let (valid, actual_copy) = ProductionChecks.reference_validates(&original, 0, &reference);
+        let (verdict, actual_copy) = ProductionChecks.reference_validates(&original, 0, &reference);
         assert_eq!(actual_copy, expected);
-        assert_eq!(valid, super::super::validate(&expected).is_ok());
+        let valid = super::super::validate(&expected).is_ok();
+        assert_eq!(verdict == Verdict::Valid, valid);
         assert_eq!(original, before);
+    }
+
+    /// The code before optimization can be too large where the function is not. That is
+    /// an error of its own, and not that the two do not belong together.
+    #[test]
+    fn a_reference_that_is_too_large_is_no_mismatch() {
+        use crate::CsilInstr::{Pop, PushNa, Return};
+        let mut original = program();
+        let mut reference = reference(&original);
+        reference.max_stack = 4_200;
+        let values = reference.max_stack as usize;
+        reference.code = [vec![PushNa; values], vec![Pop; values], vec![Return]].concat();
+        reference.source_map = vec![pinewasm_span::Span::dummy(); reference.code.len()];
+        original.functions[0].budget_reference = Some(reference);
+        let too_large = ValidationError::TooLarge {
+            function: "main (budget reference)".into(),
+        };
+        assert_eq!(
+            super::super::validate_program(&original),
+            Err(vec![too_large])
+        );
     }
 }

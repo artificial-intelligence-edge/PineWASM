@@ -313,7 +313,7 @@ pub(crate) enum Expansion {
 pub(crate) trait ExpandHost {
     /// The "expansion budget already blown" flag.
     fn aborted(&mut self) -> &mut bool;
-    /// The number of function-body statements expanded so far.
+    /// The size of the code that calls expanded to so far.
     fn nodes(&mut self) -> &mut usize;
     /// Whether the callee is already being inlined further up the stack.
     fn is_recursive(&mut self) -> bool;

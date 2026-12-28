@@ -66,7 +66,7 @@ impl<'r> Analyzer<'r> {
                     .map(|value| ast::CallArg {
                         span: value.span(),
                         name: None,
-                        value,
+                        value: value.clone(),
                     })
                     .collect::<Vec<_>>(),
             )
@@ -278,17 +278,13 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         }
         while bound.len() < 3 {
-            bound.push(if bound.len() < 2 {
-                zero.clone()
-            } else {
-                missing.clone()
-            });
+            bound.push(if bound.len() < 2 { &zero } else { &missing });
         }
         // Analyze every bound argument before coercing any of them, so an
         // ill-typed leading argument does not hide errors in later ones. Each
         // bound expression keeps its own source span for diagnostics.
-        let rows = self.analyze_expr_expecting(&bound[0], Some(&Type::Int));
-        let cols = self.analyze_expr_expecting(&bound[1], Some(&Type::Int));
+        let rows = self.analyze_expr_expecting(bound[0], Some(&Type::Int));
+        let cols = self.analyze_expr_expecting(bound[1], Some(&Type::Int));
         let initial = bound.get(2).map(|value| {
             (
                 self.analyze_expr_expecting(value, Some(&elem)),
@@ -1447,7 +1443,7 @@ impl<'r> Analyzer<'r> {
                 .map(|value| ast::CallArg {
                     span: value.span(),
                     name: None,
-                    value,
+                    value: value.clone(),
                 })
                 .collect(),
         ))
@@ -2429,7 +2425,7 @@ impl<'r> Analyzer<'r> {
     pub(crate) fn nz_arguments(
         &mut self,
         func: &BuiltinFunction,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         mut checked: Vec<HirExpr>,
         span: Span,
     ) -> Option<(Vec<HirExpr>, Type)> {
@@ -2437,8 +2433,8 @@ impl<'r> Analyzer<'r> {
         // have already been analyzed exactly once, preserving call-site state.
         if checked.len() == 2 {
             for i in 0..2 {
-                if Self::na_literal_span(&args[i]).is_some()
-                    && Self::na_literal_span(&args[1 - i]).is_none()
+                if Self::na_literal_span(args[i]).is_some()
+                    && Self::na_literal_span(args[1 - i]).is_none()
                 {
                     checked[i].ty = checked[1 - i].ty.clone();
                 }

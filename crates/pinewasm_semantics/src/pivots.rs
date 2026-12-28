@@ -62,7 +62,7 @@ impl Analyzer<'_> {
         &mut self,
         func: &BuiltinFunction,
         ta: TaFunc,
-        args: &[ast::Expr],
+        args: &[&ast::Expr],
         span: Span,
     ) -> HirExpr {
         if !self.check_engine_call(func, args, span) {

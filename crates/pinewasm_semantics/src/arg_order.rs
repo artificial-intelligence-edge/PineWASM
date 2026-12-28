@@ -37,6 +37,19 @@
 //! which run inside the loop before every test.
 use crate::*;
 
+/// Which parts of one expression may hoist statements
+/// ([`Analyzer::finds_hoisting`]), by where each part is in memory.
+///
+/// Each operator and call has to know it of its operands, and an operand holds all
+/// the operators below it. Asking again at each level walked a sum of 190 terms 190
+/// times. So the outermost one walks the whole expression, and those in it look
+/// their operands up. The syntax tree does not move while it is analyzed, and what
+/// was found about an expression has to be dropped at the end of its analysis, before
+/// anything else can be in its place. Code that is not a part of the expression,
+/// such as the body of a function that it calls, is not in the table and gets one of
+/// its own.
+pub(crate) type HoistingParts = HashMap<*const ast::Expr, bool>;
+
 /// What is known about the parts of an analyzed value.
 ///
 /// In `f(x) + f(x) + f(x)` each `+` has the ones before it for its left operand,
@@ -98,6 +111,16 @@ pub(crate) struct ArgOrderFrame {
     tuple: bool,
 }
 
+/// What [`Analyzer::arg_order_enter`] found, for [`Analyzer::arg_order_leave`].
+pub(crate) struct ArgOrderEntry {
+    depth: u32,
+    /// The expression has a frame for its direct arguments.
+    pushed: bool,
+    saved_suppressed: bool,
+    /// The number of [`HoistingParts`] that belong to the code around it.
+    hoisting: usize,
+}
+
 struct Sibling {
     span: Span,
     /// The argument may append statements to `pending_stmts` when analyzed.
@@ -112,9 +135,10 @@ impl<'r> Analyzer<'r> {
     /// Enter one expression's analysis: push the frame for its direct
     /// arguments and suppress captures inside calls that must keep their
     /// arguments inline. Returns what [`Self::arg_order_leave`] restores.
-    pub(crate) fn arg_order_enter(&mut self, expr: &ast::Expr) -> (u32, bool, bool) {
+    pub(crate) fn arg_order_enter(&mut self, expr: &ast::Expr) -> ArgOrderEntry {
         self.arg_order_depth += 1;
         let depth = self.arg_order_depth;
+        let hoisting = self.arg_order_hoisting.len();
         let saved_suppressed = self.arg_order_suppressed;
         if self.call_keeps_arguments_inline(expr) {
             self.arg_order_suppressed = true;
@@ -128,7 +152,12 @@ impl<'r> Analyzer<'r> {
         if let Some(frame) = frame {
             self.arg_order_frames.push(frame);
         }
-        (depth, pushed, saved_suppressed)
+        ArgOrderEntry {
+            depth,
+            pushed,
+            saved_suppressed,
+            hoisting,
+        }
     }
 
     /// Leave one expression's analysis (see [`Self::arg_order_enter`]). When
@@ -137,9 +166,16 @@ impl<'r> Analyzer<'r> {
     pub(crate) fn arg_order_leave(
         &mut self,
         expr: &ast::Expr,
-        (depth, pushed, saved_suppressed): (u32, bool, bool),
+        entry: ArgOrderEntry,
         mut value: HirExpr,
     ) -> HirExpr {
+        let ArgOrderEntry {
+            depth,
+            pushed,
+            saved_suppressed,
+            hoisting,
+        } = entry;
+        self.arg_order_hoisting.truncate(hoisting);
         let own_frame = pushed.then(|| self.arg_order_frames.pop()).flatten();
         let inner = std::mem::take(&mut self.arg_order_settled);
         self.arg_order_suppressed = saved_suppressed;
@@ -237,20 +273,10 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         analyze: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let frame = if self.arg_order_suppressed {
-            None
-        } else {
-            self.frame_over(args.iter().map(|arg| &arg.value), self.arg_order_depth + 1)
-        };
-        let pushed = frame.is_some();
-        if let Some(frame) = frame {
-            self.arg_order_frames.push(frame);
-        }
-        let result = analyze(self);
-        if pushed {
-            self.arg_order_frames.pop();
-        }
-        result
+        self.with_frame(
+            |this, depth| this.frame_over(args.iter().map(|arg| &arg.value), depth),
+            analyze,
+        )
     }
 
     /// Run `analyze` for a call that a statement analyzer dispatches itself
@@ -266,19 +292,29 @@ impl<'r> Analyzer<'r> {
         if self.call_keeps_arguments_inline(call) {
             return self.without_arg_order_captures(analyze);
         }
+        self.with_frame(|this, depth| this.arg_order_frame_for(call, depth), analyze)
+    }
+
+    /// Run `analyze` with the frame that `frame` makes for arguments of the given
+    /// depth, and drop what was found out to make it.
+    fn with_frame<T>(
+        &mut self,
+        frame: impl FnOnce(&mut Self, u32) -> Option<ArgOrderFrame>,
+        analyze: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let hoisting = self.arg_order_hoisting.len();
         let frame = if self.arg_order_suppressed {
             None
         } else {
-            self.arg_order_frame_for(call, self.arg_order_depth + 1)
+            frame(self, self.arg_order_depth + 1)
         };
         let pushed = frame.is_some();
-        if let Some(frame) = frame {
-            self.arg_order_frames.push(frame);
-        }
+        self.arg_order_frames.extend(frame);
         let result = analyze(self);
         if pushed {
             self.arg_order_frames.pop();
         }
+        self.arg_order_hoisting.truncate(hoisting);
         result
     }
 
@@ -303,29 +339,51 @@ impl<'r> Analyzer<'r> {
         result
     }
 
+    /// The frame for `args`, unless their order does not matter. The caller drops the
+    /// [`HoistingParts`] that this may add when the arguments are analyzed.
     fn frame_over<'e>(
-        &self,
-        args: impl Iterator<Item = &'e ast::Expr>,
+        &mut self,
+        args: impl ExactSizeIterator<Item = &'e ast::Expr> + Clone,
         child_depth: u32,
     ) -> Option<ArgOrderFrame> {
+        // Nothing to order unless some argument may hoist and another
+        // argument can be analyzed before it.
+        if args.len() < 2 {
+            return None;
+        }
+        let known = |parts: &HoistingParts, arg| parts.get(&std::ptr::from_ref(arg)).copied();
+        let around = self.arg_order_hoisting.last();
+        if !around.is_some_and(|parts| args.clone().all(|arg| known(parts, arg).is_some())) {
+            let mut parts = HoistingParts::new();
+            for arg in args.clone() {
+                self.finds_hoisting(arg, &mut parts);
+            }
+            self.arg_order_hoisting.push(parts);
+        }
+        let parts = self.arg_order_hoisting.last()?;
+        #[cfg(test)]
+        for arg in args.clone() {
+            tests::assert_known(self, parts, arg);
+        }
         let siblings: Vec<Sibling> = args
             .map(|arg| Sibling {
                 span: arg.span(),
-                may_hoist: self.ast_may_hoist(arg),
+                may_hoist: known(parts, arg) == Some(true),
                 done: false,
                 settled: Settled::Unknown,
             })
             .collect();
-        // Nothing to order unless some argument may hoist and another
-        // argument can be analyzed before it.
-        (siblings.len() > 1 && siblings.iter().any(|s| s.may_hoist)).then_some(ArgOrderFrame {
-            child_depth,
-            siblings,
-            tuple: false,
-        })
+        siblings
+            .iter()
+            .any(|sibling| sibling.may_hoist)
+            .then_some(ArgOrderFrame {
+                child_depth,
+                siblings,
+                tuple: false,
+            })
     }
 
-    fn arg_order_frame_for(&self, expr: &ast::Expr, child_depth: u32) -> Option<ArgOrderFrame> {
+    fn arg_order_frame_for(&mut self, expr: &ast::Expr, child_depth: u32) -> Option<ArgOrderFrame> {
         match expr {
             ast::Expr::Call {
                 callee,
@@ -451,8 +509,19 @@ impl<'r> Analyzer<'r> {
     /// user function or method call (its body), a chained method call (its
     /// receiver), an `if`/`switch`/loop expression, or a `plot()`/`hline()`
     /// handle. Conservative: a `true` only costs a hidden slot.
-    pub(crate) fn ast_may_hoist(&self, expr: &ast::Expr) -> bool {
-        match expr {
+    ///
+    /// Every part that is looked at is added to `parts`. What an `if`, a `switch`, a
+    /// loop or a method call holds is not: it hoists whatever that is.
+    fn finds_hoisting(&self, expr: &ast::Expr, parts: &mut HoistingParts) -> bool {
+        #[cfg(test)]
+        tests::SEARCHED.set(tests::SEARCHED.get() + 1);
+        // No operand is left out once one of them hoists, because each is looked
+        // up when it is analyzed.
+        let mut any = |operands: &[&ast::Expr]| {
+            let found = operands.iter().map(|e| self.finds_hoisting(e, parts));
+            found.fold(false, |any, hoists| any | hoists)
+        };
+        let hoists = match expr {
             ast::Expr::Int { .. }
             | ast::Expr::Float { .. }
             | ast::Expr::Bool { .. }
@@ -460,38 +529,34 @@ impl<'r> Analyzer<'r> {
             | ast::Expr::Str { .. }
             | ast::Expr::Color { .. }
             | ast::Expr::Ident(_) => false,
-            ast::Expr::Unary { operand, .. } => self.ast_may_hoist(operand),
-            ast::Expr::Binary { lhs, rhs, .. } => {
-                self.ast_may_hoist(lhs) || self.ast_may_hoist(rhs)
-            }
+            ast::Expr::Unary { operand, .. } => any(&[operand]),
+            ast::Expr::Binary { lhs, rhs, .. } => any(&[lhs, rhs]),
             ast::Expr::Ternary {
                 cond,
                 then_e,
                 else_e,
                 ..
-            } => {
-                self.ast_may_hoist(cond) || self.ast_may_hoist(then_e) || self.ast_may_hoist(else_e)
-            }
+            } => any(&[cond, then_e, else_e]),
             ast::Expr::Call {
                 callee,
                 args,
                 type_args,
                 ..
             } => {
-                self.call_may_hoist(callee, type_args)
-                    || args.iter().any(|arg| self.ast_may_hoist(&arg.value))
+                let args: Vec<&ast::Expr> = args.iter().map(|arg| &arg.value).collect();
+                any(&args) | self.call_may_hoist(callee, type_args)
             }
-            ast::Expr::FieldAccess { receiver, .. } => self.ast_may_hoist(receiver),
-            ast::Expr::History { target, offset, .. } => {
-                self.ast_may_hoist(target) || self.ast_may_hoist(offset)
-            }
-            ast::Expr::Group { inner, .. } => self.ast_may_hoist(inner),
-            ast::Expr::Tuple { elements, .. } => elements.iter().any(|e| self.ast_may_hoist(e)),
+            ast::Expr::FieldAccess { receiver, .. } => any(&[receiver]),
+            ast::Expr::History { target, offset, .. } => any(&[target, offset]),
+            ast::Expr::Group { inner, .. } => any(&[inner]),
+            ast::Expr::Tuple { elements, .. } => any(&elements.iter().collect::<Vec<_>>()),
             ast::Expr::MethodCall { .. }
             | ast::Expr::If(_)
             | ast::Expr::Switch(_)
             | ast::Expr::Loop(_) => true,
-        }
+        };
+        parts.insert(std::ptr::from_ref(expr), hoists);
+        hoists
     }
 
     fn call_may_hoist(&self, callee: &ast::Ident, type_args: &[ast::Ident]) -> bool {
@@ -699,6 +764,8 @@ mod tests {
     thread_local! {
         /// The nodes that [`order_insensitive`] has visited.
         pub(super) static VISITS: Cell<usize> = const { Cell::new(0) };
+        /// The nodes that [`Analyzer::finds_hoisting`] has visited.
+        pub(super) static SEARCHED: Cell<usize> = const { Cell::new(0) };
     }
 
     /// What is taken for settled is.
@@ -706,6 +773,18 @@ mod tests {
         let visits = VISITS.get();
         assert!(order_insensitive(value), "{value:?}");
         VISITS.set(visits);
+    }
+
+    /// What is looked up is what a new search finds. This takes the time that the table
+    /// saves, so only the first expressions of a long script are checked.
+    pub(super) fn assert_known(analyzer: &Analyzer<'_>, parts: &HoistingParts, arg: &ast::Expr) {
+        if analyzer.analyzed_expressions > 5_000 {
+            return;
+        }
+        let searched = SEARCHED.get();
+        let found = analyzer.finds_hoisting(arg, &mut HoistingParts::new());
+        assert_eq!(parts.get(&std::ptr::from_ref(arg)), Some(&found), "{arg:?}");
+        SEARCHED.set(searched);
     }
 
     /// `body` analyzed, and the nodes visited for it.
@@ -717,7 +796,8 @@ mod tests {
             ImportedLibraries::default(),
         );
         VISITS.set(0);
-        let statements = analyzer.analyze_program(&parsed.program);
+        let statements = analyzer.analyze_script(&parsed.program);
+        assert!(analyzer.arg_order_hoisting.is_empty(), "{body}");
         assert!(analyzer.diagnostics.finish().is_empty(), "{body}");
         (statements, VISITS.get())
     }
@@ -748,6 +828,53 @@ mod tests {
                 "{helpers}\na = array.new<float>(3, 1.0)\nplot({chain})"
             ));
             assert!(visits < 35 * 2_800 * 2, "{visits} visits: {chain}");
+        }
+    }
+
+    /// A statement that analyzes the arguments of its call itself leaves nothing
+    /// behind. A later expression can be at the same address, and would take what was
+    /// found about the old one for its own.
+    #[test]
+    fn what_was_found_is_dropped_with_the_statement() {
+        let functions = "p(x) => x\nq(x) => [x, x]\nr(x, y) => [x, y]\n";
+        for statement in [
+            "plot(close + 1, 'a')",
+            "plot(p(close), 'a', color = close > 1 ? color.red : color.blue)",
+            "log.info('{0} {1}', p(close), close + p(open))",
+            "alertcondition(p(close) > 1, 'a', 'b')",
+            "label.new(bar_index, p(close), str.tostring(p(open)))",
+            "[a, b] = r(p(close), close + p(open))",
+            "[a, b, c] = ta.bb(p(close), 5, 2)",
+            "[a, b] = request.security('', 'D', [p(close), open + close])",
+            "x = math.max(p(close), close + p(open))",
+            "for i in array.from(1, 2)\n    log.info('{0} {1}', p(i), close + p(open))",
+            "if close > p(open)\n    log.info('{0} {1}', p(close), close + p(open))",
+        ] {
+            analyzed(&format!("{functions}{statement}\nplot(close)"));
+        }
+    }
+
+    /// Every operator and call used to walk its operands again, and so all that is in
+    /// them, to find out whether one of them hoists statements.
+    #[test]
+    fn a_long_expression_is_searched_once() {
+        let nested = |before: &str, after: &str, depth: usize| {
+            format!("{}close{}", before.repeat(depth), after.repeat(depth))
+        };
+        for (expression, nodes) in [
+            (sum("close", 190), 379),
+            (sum("close", 189) + " + p(close)", 380),
+            (format!("p(close) + {}", sum("close", 189)), 380),
+            (nested("(", " + close)", 95), 286),
+            (nested("(close + ", ")", 95), 286),
+            (nested("math.max(", ", close)", 95), 191),
+            (nested("math.max(close, ", ")", 95), 191),
+            (nested("nz(close, ", ") + close", 60), 241),
+        ] {
+            SEARCHED.set(0);
+            analyzed(&format!("p(x) => x\nplot({expression})"));
+            let searched = SEARCHED.get();
+            assert!(searched <= nodes, "{searched} of {nodes}: {expression}");
         }
     }
 }

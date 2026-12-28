@@ -22,6 +22,9 @@ const STACK_BYTES: usize = 2 * 1024 * 1024;
 /// More than any case needs, and less than what any of them needed before.
 const MEMORY_LIMIT: usize = 150_000_000;
 
+/// The same for code that calls expand to, up to the limit on that.
+const EXPANDED_LIMIT: usize = 400_000_000;
+
 static IN_USE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
@@ -109,6 +112,20 @@ fn called_times(calls: usize, before: &str, line: impl Fn(usize) -> String) -> S
     let body = repeat(48, |n| format!("    {}\n", line(n)));
     let calls = "f()\n".repeat(calls);
     format!("{before}f() =>\n{body}    close\n{calls}plot(close)")
+}
+
+/// `calls` of a function that has `lines` times the text `line` in a block.
+fn called_with(line: &str, lines: usize, calls: usize) -> String {
+    let lines = line.repeat(lines);
+    let calls = "f(close)\n".repeat(calls);
+    format!("f(x) =>\n    y = x\n    if x > 1\n{lines}    y\n{calls}plot(close)")
+}
+
+fn assert_compiles_within(limit: usize, name: &str, body: &str, expected: &[&str]) {
+    let (result, peak) = compile_measured(body);
+    println!("{name}: {} bytes of script, {peak} of memory", body.len());
+    assert!(peak < limit, "{name}: {peak} bytes");
+    assert_eq!(errors(&result), expected, "{name}");
 }
 
 #[test]
@@ -332,9 +349,54 @@ fn a_short_script_does_not_take_hundreds_of_megabytes() {
         ),
     ];
     for (name, body, expected) in cases {
-        let (result, peak) = compile_measured(&body);
-        println!("{name}: {} bytes of script, {peak} of memory", body.len());
-        assert!(peak < MEMORY_LIMIT, "{name}: {peak} bytes");
-        assert_eq!(errors(&result), expected, "{name}");
+        assert_compiles_within(MEMORY_LIMIT, name, &body, expected);
+    }
+
+    // Each stage of the compiler lets go of what the one before it made. This took 195 MB
+    // when they did not. The checks of the optimization passes keep copies of their own.
+    let checks_passes = std::env::var_os("PINEWASM_VALIDATE_PASSES").is_some_and(|on| on == "1");
+    let limit = if checks_passes {
+        230_000_000
+    } else {
+        MEMORY_LIMIT
+    };
+    let fitting = called_with("        y += 1\n", 300, 200);
+    assert_compiles_within(limit, "calls that fit the limit", &fitting, &[]);
+
+    // The calls of these expand to more code than all calls may. The compiler holds the
+    // code up to the limit when it finds that out.
+    let fields = repeat(100, |n| format!("    float a{n}\n"));
+    let sum = |term: &str, terms: usize| vec![term; terms].join(" + ");
+    let long_name = "n".repeat(45_000);
+    let expanded = [
+        (
+            "lines in a block of a function",
+            called_with("        y += 1\n", 1_000, 500),
+        ),
+        (
+            "long expressions in a function",
+            called_with(&format!("        y += {}\n", sum("x", 90)), 9, 1_500),
+        ),
+        (
+            "long defaults of a parameter",
+            format!("g(a, x = {}) => a\n", sum("close", 180))
+                + &called_with("        y += g(x)\n", 100, 60),
+        ),
+        (
+            "objects with many fields in a function",
+            format!("type T\n{fields}") + &called_with("        T.new()\n", 100, 150),
+        ),
+        (
+            "loops in a function",
+            "a = array.from(1, 2)\n".to_owned()
+                + &called_with("        for i in a\n            y += i\n", 300, 120),
+        ),
+        (
+            "a long name in a function",
+            called_with(&format!("        {long_name} = 1\n"), 1, 9_000),
+        ),
+    ];
+    for (name, body) in expanded {
+        assert_compiles_within(EXPANDED_LIMIT, name, &body, &["E0224"]);
     }
 }
