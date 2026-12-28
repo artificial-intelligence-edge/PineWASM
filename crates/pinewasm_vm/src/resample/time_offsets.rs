@@ -8,8 +8,8 @@ use super::{
 };
 use crate::session::{session_shape, timeframe_in_seconds, timeframe_parts, utc_from_local_ms};
 use pinewasm_tz::{
-    civil_from_days, covered_day, days_from_civil, midnight_grid_end, month_start, week_end,
-    DaySession, TimeZone,
+    chart_week_end, civil_from_days, covered_day, days_from_civil, midnight_grid_end, month_start,
+    week_end, DaySession, TimeZone,
 };
 
 /// The local date range of a calendar bucket, end excluded.
@@ -265,10 +265,7 @@ impl<'a> ChartGrid<'a> {
         let dated = self.shape.dated(&self.zone, open);
         let first = match self.unit {
             Some('M') => month_start(dated.day, self.count),
-            Some('W') => {
-                let weeks = self.count.min(i64::from(u32::MAX));
-                week_end(week_bucket_of_day(dated.day, weeks), weeks)
-            }
+            Some('W') => chart_week_end(dated.day, self.count.min(i64::from(u32::MAX))),
             _ if self.width == DAY_MS => dated.day + 1,
             // A fixed multi-day interval still spans that many elapsed
             // hours across changes of the exchange clock.

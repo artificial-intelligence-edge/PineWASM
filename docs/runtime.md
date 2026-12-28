@@ -530,7 +530,9 @@ higher-timeframe bucket read the clock the exchange actually kept.
 `syminfo.session_hours` declares the hours a symbol trades as a
 session specification on the exchange's clock (`"24x7"`, `"0930-1600"`,
 `"1700-1600:1234567"`). The digits after the colon are the weekdays it trades,
-`1` for Sunday to `7` for Saturday. A session without them trades all seven days,
+`1` for Sunday to `7` for Saturday. A session that opens the evening before
+trades on the day on which it ends, so `"1700-1600:23456"` runs from Sunday
+17:00 to Friday 16:00. A session without them trades all seven days,
 so an exchange that closes at the weekend needs `"0930-1600:23456"`. Where a
 higher-timeframe bucket starts depends on the
 session: intraday buckets start at the session's
@@ -543,7 +545,7 @@ only where the session leaves no doubt:
 | --- | --- | --- |
 | A chart-relative `request.security` (`""`, `timeframe.period`, a timeframe input that selects `""`, or a [worked-out timeframe](#symbols-and-timeframes-that-are-worked-out-in-the-run) that is the chart's own) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
 | Any other fixed timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket | — |
-| The chart's own calendar (`W` on a `1W` chart, `3M` on a `3M` chart) | always: each bar is grouped by the trading day or the date of its last millisecond. Without supplied closes, monthly bars end at the next calendar boundary in the exchange timezone. A calendar request on any other chart, a `7D` or `30D` one included, follows the rows below | — |
+| The chart's own calendar (`W` on a `1W` chart, `3M` on a `3M` chart) | always: each bar is grouped by the trading day or the date of its last millisecond. Without supplied closes, weekly and monthly bars end with their last session or where the next one opens (**The day of a bar in weeks and months**, below). A calendar request on any other chart, a `7D` or `30D` one included, follows the rows below | — |
 | Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused, unless the next row applies |
 | Under a day, when the session is one period within one local day (`0930-1600:23456`) | every bar opens inside the session, on one of its weekdays, and the exchange's clock does not change between the open and the close of a day with bars | refused, naming the first bar outside the session, or the clock |
 | One day | the session is `24x7`, or none is declared and the exchange keeps UTC, or the session opens and closes within one local day, or the host supplies a `tradingDay` lane (which then groups the days) | refused |

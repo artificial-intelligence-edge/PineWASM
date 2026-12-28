@@ -9013,7 +9013,7 @@ impl Vm {
             if index.is_none() && (!intraday || self.data.day_session().is_none()) {
                 let last = self.bars - 1;
                 let count = self.projected_chart_steps(offset);
-                self.charge_extra_work(budget, count.unsigned_abs(), pc)?;
+                self.charge_projection(budget, count, pc)?;
                 let grid = resample::ChartGrid::new(&self.data, chart_step_ms);
                 let projected = grid.and_then(|grid| {
                     (0..count).try_fold(self.data.time_at(last), |open, _| grid.next_open(open))
@@ -9086,7 +9086,7 @@ impl Vm {
         if steps != 0
             && matches!(chart_calendar_alignment(&requested), resample::CalendarAlignment::Weeks(n) if n > 1)
         {
-            self.charge_extra_work(budget, steps.unsigned_abs(), pc)?;
+            self.charge_projection(budget, steps, pc)?;
         }
         let base_open =
             match target_index {
@@ -9106,7 +9106,7 @@ impl Vm {
                 None => {
                     let last = self.bars - 1;
                     let after = self.projected_chart_steps(bars_back);
-                    self.charge_extra_work(budget, after.unsigned_abs(), pc)?;
+                    self.charge_projection(budget, after, pc)?;
                     self.time_function_bucket_open(&requested, last, pc, budget)?;
                     if let Some(times) = self.time_func_memo.get(&requested).and_then(|memo| {
                         memo.projected_time(&self.data, after, chart_step_ms, steps)
@@ -9194,6 +9194,20 @@ impl Vm {
 
     fn valid_time_offset(offset: i64) -> bool {
         (-500..=5000).contains(&offset)
+    }
+
+    /// Charge `steps` steps along the calendar. Each one converts dates and
+    /// reads the exchange's clock several times, which takes as long as some
+    /// thirty plain instructions.
+    fn charge_projection(
+        &mut self,
+        budget: &mut u64,
+        steps: i64,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        const UNITS_PER_STEP: u64 = 32;
+        let units = steps.unsigned_abs().saturating_mul(UNITS_PER_STEP);
+        self.charge_extra_work(budget, units, pc)
     }
 
     /// The target is beyond the feed. The two valid negative offsets can

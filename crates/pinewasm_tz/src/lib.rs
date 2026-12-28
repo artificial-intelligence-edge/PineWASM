@@ -1143,7 +1143,7 @@ pub fn week_end(id: i64, weeks: i64) -> i64 {
 /// that starts one of the blocks of [`week_bucket_of_day`] ends with it, also
 /// in the short last block of a year. A host can count its weeks otherwise,
 /// and such a bar lasts its full `weeks`.
-fn chart_week_end(day: i64, weeks: i64) -> i64 {
+pub fn chart_week_end(day: i64, weeks: i64) -> i64 {
     let week = week_bucket_of_day(day, 1);
     let block = week_bucket_of_day(day, weeks);
     if block == week {

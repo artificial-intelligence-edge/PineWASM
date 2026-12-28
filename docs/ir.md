@@ -699,8 +699,9 @@ the CSIL for compatibility with serialized programs that lack runtime arguments.
 It uses the same helper with empty session/timezone and zero offsets.
 **Metering** includes the base instruction, grouping each newly supplied
 chart bar for the memoized timeframe, and the projected chart bars or
-session days that the call walks. Offsets through calendar blocks of more
-than one week also charge one unit per step across blocks.
+session days that the call walks, 32 units each on a chart without a day
+session or of a day or more. Offsets through calendar blocks of more than one
+week also charge 32 units per step across blocks.
 
 ### Program structure
 
