@@ -470,3 +470,24 @@ fn a_long_chain_that_reads_each_result_twice_compiles() {
         assert_eq!(first_plot(step, &run(&body)), literal, "{step}");
     }
 }
+
+#[test]
+fn a_skipped_read_still_contributes_to_the_result_qualifier() {
+    for value in [
+        "true or w > 0",
+        "false and w > 0",
+        "three > 2 or (w + 0) * 2 > 0",
+        "false and int(w) > 0",
+    ] {
+        let body = format!("var int w = 1\nsimple bool b = {value}\nplot(close)\n");
+        assert!(error_codes(&body).is_empty(), "{body}");
+        assert_eq!(
+            error_codes(&format!("{body}w := int(close)\n")),
+            ["E0226"],
+            "{body}"
+        );
+    }
+    let script = "//@version=6\nindicator(\"Skipped\", dynamic_requests=false)\n\
+        var int w = 1\nfloat x = na\nif true or (w + 0) * 2 > 0\n    x := request.security(syminfo.tickerid, \"1D\", close)\nplot(x)\nw := int(close)\n";
+    assert_eq!(script_error_codes(script), ["E0242"]);
+}

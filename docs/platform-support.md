@@ -47,10 +47,14 @@ before it becomes a claimed tested host. The policy tests reject generic
 self-hosted routes, unapproved images, and variable/input runner choice.
 
 The checksum-pinned Binaryen installer used by `cargo xtask setup`, Wasm
-packaging, and `cargo xtask release-check` currently supports Linux and macOS,
-not native Windows. Windows contributors can run the workspace suite locally
-with `cargo test --workspace --locked`; use a Linux or macOS host—or rely on
-CI—for the complete repository gate.
+packaging, and `cargo xtask release-check` currently supports Linux and macOS.
+Use one of those hosts or CI for the complete repository gate.
+
+To test locally on Windows, use a clean checkout and the pinned Rust toolchain.
+Make sure `node` is on `PATH`. The default suite runs an
+[AOT comparison test](../crates/pinewasm_aot/tests/cross_comparison_policy.rs)
+that starts Node.js. From the repository root, run
+`cargo test --workspace --locked`.
 
 Artifact builds must also satisfy the stable-filesystem prerequisites in the
 [release guide](releasing.md#2-run-the-complete-release-gate). When a personal
@@ -118,6 +122,11 @@ their own deployment requirements. A browser or platform becomes a claimed
 tested host only after a repeatable CI lane is added here.
 
 ## Reporting a platform problem
+
+If a test run appears to stall during compilation, try
+`cargo test --workspace --locked --no-run --verbose` in a fresh checkout.
+This builds the test executables without running them. Record the revision,
+elapsed time, last build step, and whether that command finished.
 
 Include the operating system and architecture, `rustc -Vv`, the enabled Cargo
 features, the target triple, and the smallest reproducer. Security-sensitive

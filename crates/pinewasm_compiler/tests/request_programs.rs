@@ -2844,3 +2844,77 @@ fn a_while_condition_can_request_a_program() {
     );
     assert_eq!(run(&code(&format!("nz({})", request(what)))), run(&held));
 }
+
+#[test]
+fn a_request_preserves_integer_arithmetic_inside_a_float_or_a_comparison() {
+    for expression in [
+        "(9007199254740993 - 9007199254740990) * 1.0",
+        "(4611686018427387904 * 4) * 1.0",
+        "(-3 * 3002399751580331 + 9007199254740991) * 1.0",
+    ] {
+        matches_the_hourly_chart("", expression);
+    }
+    gives(
+        "plot(R(9007199254740993 > 9007199254740992) ? 1 : 0)",
+        "plot(1)",
+    );
+    for (what, refused) in [
+        ("9007199254740993 > 9007199254740992", true),
+        ("(9007199254740993 - 9007199254740990) * 1.0", true),
+        ("(4611686018427387904 * 4) * 1.0", true),
+        ("(3 * 3002399751580331) * 1.0", true),
+        ("9007199254740994.0 * 1.0", false),
+        ("9007199254740991 * 1.0", false),
+    ] {
+        let request = format!("request.security(\"MARKET:ACME\", \"60\", {what})");
+        let source = script("", &[format!("na({request}) ? 1 : 0")]);
+        let result = compile(&source, CompileOptions::default());
+        assert_eq!(result.success, !refused, "{what}: {:?}", result.diagnostics);
+        if refused {
+            assert!(result.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code.as_deref() == Some("E0244") && diagnostic.message.contains("2^53")
+            }));
+        }
+    }
+}
+
+#[test]
+fn requested_history_warns_only_for_control_on_requested_bars() {
+    let warnings = |body: &str| {
+        let script = format!("//@version=6\nindicator(\"t\")\n{body}\n");
+        let result = compile(&script, CompileOptions::default());
+        assert!(result.success, "{script}\n{:?}", result.diagnostics);
+        result
+            .diagnostics
+            .into_iter()
+            .filter_map(|d| d.code)
+            .filter(|code| matches!(code.as_str(), "W0004" | "W0008" | "W0009"))
+            .collect::<Vec<_>>()
+    };
+    for body in [
+        "plot(close > open ? R : 0)",
+        "var x = R\nplot(x)",
+        "plot(close > open and R > 0 ? 1 : 0)",
+        "float x = na\nif close > open\n    x := R\nplot(x)",
+    ] {
+        let request = "request.security(syminfo.tickerid, \"60\", ta.ema(close, 5))";
+        let script = body.replace('R', request);
+        assert_eq!(warnings(&script), Vec::<String>::new(), "{script}");
+    }
+    for script in [
+        "plot(request.security(syminfo.tickerid, \"60\", close > open ? ta.ema(close, 5) : 0))",
+        "plot(close > open ? request.security(syminfo.tickerid, \"60\", ta.ema(close, 5)) + ta.sma(close, 2) : 0)",
+    ] {
+        let codes = warnings(script);
+        for code in ["W0004", "W0009"] {
+            assert_eq!(codes.iter().filter(|c| *c == code).count(), 1, "{script}: {codes:?}");
+        }
+    }
+    for script in [
+        "plot(request.security(syminfo.tickerid, \"60\", close > open and ta.ema(close, 5) > 0) ? 1 : 0)",
+        "plot(close > open and request.security(syminfo.tickerid, \"60\", ta.ema(close, 5)) > ta.sma(close, 2) ? 1 : 0)",
+    ] {
+        let codes = warnings(script);
+        assert_eq!(codes.iter().filter(|c| *c == "W0008").count(), 1, "{script}: {codes:?}");
+    }
+}

@@ -5,7 +5,7 @@
       <img alt="PineWASM" src="docs/assets/pinewasm-logo.png" width="640">
     </picture>
   </h1>
-  <p><strong>Perfect for high-throughput backtesting and interactive scripting.</strong></p>
+  <p><strong>Compile once for repeated backtests and interactive scripting.</strong></p>
   <p>An independent Rust-based compiler for source written in Pine Script® v6,
   with feature coverage listed in the coverage matrix, targeting WebAssembly.</p>
 
@@ -20,13 +20,13 @@
 
 ## Overview
 
-Unlike other projects that translate Pine Script® into other programming languages, PineWASM
-compiles it directly to low-level targets: its own bytecode and, for eligible scripts, standalone
-WebAssembly. Scripts keep the elegance of Pine Script® and run at close to native speed, even
-in the browser. That speed opens the door to ML-driven backtesting and other high-throughput
-workloads.
+PineWASM compiles Pine Script® to its own bytecode and, for eligible scripts, standalone
+WebAssembly. Repeated backtests can reuse the compiled code and market data. When you run
+a large script once, compilation and setup can take a substantial share of the total time.
 
-In our [benchmarks](#performance), PineWASM ran up to this much faster than alternative projects:
+The [speedups below](#performance) cover repeated runs of one prepared strategy in
+standalone WebAssembly and exclude initial setup. See the
+[large strategy benchmark](docs/benchmarks.md#large-generated-strategies) for cold runs.
 
 | Baseline | PineWASM Speedup |
 | --- | ---: |
