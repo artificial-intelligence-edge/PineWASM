@@ -523,9 +523,11 @@ pub(crate) struct HostFns {
     /// module whose projection serves a calendar function.
     pub calendar: Option<u32>,
     /// `standalone_wasm_timestamp(year, month, day, hour, minute, second,
-    /// offset, zoned) -> time`, in a standalone module whose projection
+    /// offset_or_address, zoned) -> time`, in a standalone module whose projection
     /// serves a `timestamp` call.
     pub timestamp: Option<u32>,
+    /// Each distinct literal zone's `TZif` data and its location in the static tables.
+    pub timestamp_zones: BTreeMap<&'static [u8], (u32, u32)>,
     /// The shared stop functions ([`StopFns`]) every native module's
     /// per-bar code stops through.
     pub stops: Option<StopFns>,
@@ -1081,6 +1083,10 @@ fn emit_module(
             standalone_wasm.is_some_and(|spec| spec.projection.reads_timeframe()),
             runtime::standalone_wasm::FILL_TIMEFRAME,
         ),
+        (
+            standalone_wasm.is_some_and(|spec| spec.projection.reads_chart_closes()),
+            runtime::standalone_wasm::FILL_CHART_CLOSE,
+        ),
         (calls_calendar, runtime::standalone_wasm::CALENDAR),
         (calls_timestamp, runtime::standalone_wasm::TIMESTAMP),
         (
@@ -1616,7 +1622,7 @@ fn emit_module(
         }),
         _ => None,
     };
-    let hosts = HostFns {
+    let mut hosts = HostFns {
         ta,
         ta_init,
         vm,
@@ -1625,6 +1631,7 @@ fn emit_module(
         broker,
         calendar,
         timestamp,
+        timestamp_zones: BTreeMap::new(),
         stops,
         linked,
     };
@@ -1724,16 +1731,43 @@ fn emit_module(
     let period_addr = checked_add_u32(broker_cfg_addr, broker_cfg_aligned, "period match table")?;
     let period_len = checked_len_u32(period_table.len(), "period match table")?;
     let period_aligned = checked_align8(period_len, "period match table")?;
-    // The time zones a module that can group bars carries (`zones.rs`);
-    // empty, and so absent, in every other module.
+    // Grouped bars and session closes share the exchange zone table.
     let zone_table: &[u8] = standalone_wasm
-        .filter(|spec| spec.projection.groups_bars())
+        .filter(|spec| spec.projection.groups_bars() || spec.projection.reads_chart_closes())
         .map_or(&[], |_| crate::zones::zone_table());
     let zone_addr = checked_add_u32(period_addr, period_aligned, "zone table")?;
     let zone_len = checked_len_u32(zone_table.len(), "zone table")?;
     let zone_aligned = checked_align8(zone_len, "zone table")?;
+    // Literal timestamp zones can be any database name, independently of
+    // the exchange zones used for grouping bars. Aliases share the bytes.
+    let tzif_addr = checked_add_u32(zone_addr, zone_aligned, "timestamp zones")?;
+    let mut tzif_table = Vec::new();
+    if let Some(spec) = standalone_wasm {
+        use crate::projection::{ChartSite, TimestampZone};
+        for site in spec.projection.chart_site.values() {
+            let ChartSite::Timestamp {
+                zone: TimestampZone::Rules(bytes),
+                ..
+            } = *site
+            else {
+                continue;
+            };
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                hosts.timestamp_zones.entry(bytes)
+            {
+                let offset = checked_len_u32(tzif_table.len(), "timestamp zones")?;
+                let address = checked_add_u32(tzif_addr, offset, "timestamp zone")?;
+                let length = checked_len_u32(bytes.len(), "timestamp zone")?;
+                checked_add_u32(address, length, "timestamp zone end")?;
+                entry.insert((address, length));
+                tzif_table.extend_from_slice(bytes);
+            }
+        }
+    }
+    let tzif_len = checked_len_u32(tzif_table.len(), "timestamp zones")?;
+    let tzif_aligned = checked_align8(tzif_len, "timestamp zones")?;
     // A linked chart module's host plan follows, read once by `chartInit`.
-    let host_plan_addr = checked_add_u32(zone_addr, zone_aligned, "chart host plan")?;
+    let host_plan_addr = checked_add_u32(tzif_addr, tzif_aligned, "chart host plan")?;
     let host_plan_len = chart
         .map(|plan| checked_len_u32(plan.len(), "chart host plan"))
         .transpose()?
@@ -1883,7 +1917,7 @@ fn emit_module(
     };
     if let (Some(spec), Some(evaluate_idx)) = (standalone_wasm, evaluate_idx) {
         let rt = rt.expect("standalone WebAssembly mode forces links_runtime");
-        // Both static tables ride as one passive segment `memory.init`ed per
+        // The static tables ride as one passive segment `memory.init`ed per
         // call: active segments at `reserved_hi` would be overwritten by the
         // host's very first `alloc`, whose band starts there.
         let tables_segment = rt.data_count();
@@ -1904,6 +1938,10 @@ fn emit_module(
         if !zone_table.is_empty() {
             tables.resize((zone_addr - tables_base) as usize, 0);
             tables.extend_from_slice(zone_table);
+        }
+        if !tzif_table.is_empty() {
+            tables.resize((tzif_addr - tables_base) as usize, 0);
+            tables.extend_from_slice(&tzif_table);
         }
         let tables_len = checked_len_u32(tables.len(), "standalone static tables")?;
         data.passive(tables);
@@ -3807,7 +3845,8 @@ fn emit_piece_fn(
 ///    in a module with a calendar `request.security` lane,
 ///    `standalone_wasm_fill_calendar_buckets` then dates its bars, and in a
 ///    module with any lane `standalone_wasm_fill_security_lanes` resamples
-///    them.
+///    them. A module that reads chart closes fills its private lane last
+///    with `standalone_wasm_fill_chart_close`.
 /// 7. The consumed input is dropped (LIFO dealloc), then `run()`.
 /// 8. Native-heap modules relocate the (now empty) band once more, above
 ///    the post-run heap pointer, so the output cannot land under heap
@@ -3908,7 +3947,7 @@ fn emit_standalone_wasm_evaluate(
         .instruction(&I::I32Add)
         .instruction(&I::LocalSet(jsonp));
 
-    // Static tables (key table, then the ta declarations) into their slot
+    // Static tables, including literal zone data, into their slot
     // under the lane floor.
     f.instruction(&I::I32Const(rt.reserved_hi() as i32))
         .instruction(&I::I32Const(0))
@@ -3969,6 +4008,22 @@ fn emit_standalone_wasm_evaluate(
             .instruction(&I::LocalGet(slice_end))
             .instruction(&I::I32Const(spec.projection.timeframe_cells as i32))
             .instruction(&blob(standalone_wasm::FILL_TIMEFRAME))
+            .instruction(&I::If(BlockType::Empty));
+        fail(&mut f);
+        f.instruction(&I::End);
+    }
+    if spec.projection.reads_chart_closes() {
+        let lane = *globals
+            .security_lanes()
+            .last()
+            .expect("reserved chart closes");
+        f.instruction(&I::LocalGet(jsonp))
+            .instruction(&I::LocalGet(1))
+            .instruction(&I::LocalGet(slice_end))
+            .instruction(&I::GlobalGet(lane))
+            .instruction(&I::I32Const(zone_table.0 as i32))
+            .instruction(&I::I32Const(zone_table.1 as i32))
+            .instruction(&blob(standalone_wasm::FILL_CHART_CLOSE))
             .instruction(&I::If(BlockType::Empty));
         fail(&mut f);
         f.instruction(&I::End);

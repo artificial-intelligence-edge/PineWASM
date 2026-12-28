@@ -523,3 +523,245 @@ fn a_request_groups_only_the_bars_of_the_run() {
     let whole = run_program(&program, &hours, &RunOptions::default());
     assert_eq!(whole.runtime_errors.len(), 1);
 }
+
+#[test]
+fn requested_close_uses_host_clocks_across_special_sessions_and_holidays() {
+    let p = program(
+        "endOfBar() => time_close\n[a, b, c] = request.security(syminfo.tickerid, \"1D\", [endOfBar(), time_close[1], time_close[bar_index % 2]])\nplot(a)\nplot(b)\nplot(c)",
+    );
+    let first = SEPTEMBER_21 * DAY;
+    let next = first + 2 * DAY;
+    let mut data = feed(
+        vec![first + HOUR, first + 3 * HOUR, next + HOUR, next + 5 * HOUR],
+        "60",
+        "Asia/Shanghai",
+        "0900-1200,1300-1600",
+    );
+    let early = first + 4 * HOUR;
+    let normal = next + 6 * HOUR;
+    data.time_close = data.time.iter().map(|t| t + HOUR).collect();
+    data.trading_day = vec![first, first, next, next];
+    data.request_time_close
+        .insert("D".into(), vec![early, early, normal, normal]);
+    let a = Some(early as f64);
+    let b = Some(normal as f64);
+    let expected = vec![
+        vec![None; 3],
+        vec![a, None, a],
+        vec![a, None, a],
+        vec![b, a, a],
+    ];
+    assert_eq!(values(&p, &data), expected);
+    data.request_time_close.clear();
+    data.request_bars.insert(
+        "D".into(),
+        RequestTimeframeBars {
+            time: vec![first + HOUR, next + HOUR],
+            time_close: vec![early, normal],
+            open: vec![1.; 2],
+            high: vec![1.; 2],
+            low: vec![1.; 2],
+            close: vec![1.; 2],
+            volume: vec![1.; 2],
+        },
+    );
+    assert_eq!(values(&p, &data), expected);
+}
+
+#[test]
+fn requested_close_on_continuous_utc_is_independent_of_the_first_and_last_prices() {
+    let start = SEPTEMBER_21 * DAY;
+    let data = feed(
+        (7..50).map(|h| start + h * HOUR).collect(),
+        "60",
+        "UTC",
+        "24x7",
+    );
+    let p = program("plot(request.security(syminfo.tickerid, \"D\", time_close))\nplot(request.security(syminfo.tickerid, \"D\", time_close, lookahead=barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"W\", time_close, lookahead=barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"M\", time_close, lookahead=barmerge.lookahead_on))");
+    let rows = values(&p, &data);
+    for (i, row) in rows.iter().enumerate() {
+        let hour = i + 7;
+        let completed = (hour + 1) / 24;
+        let end = |days: usize| Some((start + i64::try_from(days).unwrap() * DAY) as f64);
+        assert_eq!(
+            *row,
+            vec![
+                // The last bar of a feed shows the day in progress, as it does
+                // for a price.
+                if i + 1 == rows.len() {
+                    end(hour / 24 + 1)
+                } else if completed == 0 {
+                    None
+                } else {
+                    end(completed)
+                },
+                end(hour / 24 + 1),
+                end(7),
+                end(10)
+            ],
+            "hour {hour}"
+        );
+    }
+    for history in [0, 2, 16, 17, 20] {
+        for (i, tick) in live(&p, &data, &truncated(&data, history)) {
+            // A live tick is on the last bar, so it sees the day in progress.
+            let mut expected = rows[i].clone();
+            expected[0] = expected[1];
+            assert_eq!(tick, expected, "history {history}, bar {i}");
+        }
+    }
+}
+
+#[test]
+fn requested_close_does_not_guess_across_trading_day_or_session_boundaries() {
+    let day = SEPTEMBER_21 * DAY;
+    for (period, zone, hours, shifted) in [
+        ("60", "UTC", "24x7", true),
+        ("2D", "UTC", "24x7", false),
+        ("6D", "UTC", "24x7", false),
+        ("1W", "Asia/Tokyo", "24x7", false),
+        ("60", "Asia/Shanghai", "2100-0230,0900-1130,1330-1500", true),
+        ("60", "America/New_York", "0930-1600:23456", false),
+    ] {
+        let p = program("plot(request.security(syminfo.tickerid, \"M\", time_close))");
+        let mut data = feed(vec![day], period, zone, hours);
+        if shifted {
+            data.trading_day.push(day + DAY);
+        }
+        let run = run_program(&p, &data, &RunOptions::default());
+        assert!(
+            run.runtime_errors
+                .iter()
+                .any(|error| error.message.contains("requestTimeClose")
+                    && error.message.contains("requestBars")),
+            "{period} {zone}: {:?}",
+            run.runtime_errors
+        );
+    }
+}
+
+#[test]
+fn requested_close_of_the_chart_uses_its_own_clock() {
+    let start = SEPTEMBER_21 * DAY;
+    let mut data = feed(
+        vec![start + 2 * HOUR, start + 3 * HOUR],
+        "60",
+        "Asia/Shanghai",
+        "0900-1130,1300-1500",
+    );
+    data.time_close = vec![start + 3 * HOUR, start + 3 * HOUR + 30 * MINUTE];
+    let p = program("plot(request.security(syminfo.tickerid, \"\", time_close))\nplot(request.security(syminfo.tickerid, timeframe.period, time_close))");
+    let expected: Vec<_> = data
+        .time_close
+        .iter()
+        .map(|&t| vec![Some(t as f64); 2])
+        .collect();
+    assert_eq!(values(&p, &data), expected);
+}
+
+#[test]
+fn requested_close_follows_the_calendar_over_new_year_and_gaps() {
+    // Thursday Dec 31, 2020 and Monday Jan 4, 2021. The first Monday
+    // restarts the two-week grid. The next two-month block ends March 1.
+    let dec31 = 18_627 * DAY;
+    let jan4 = 18_631 * DAY;
+    let data = feed(vec![dec31 + 22 * HOUR, jan4 + HOUR], "60", "UTC", "24x7");
+    let p = program("plot(request.security(syminfo.tickerid, \"2W\", time_close, lookahead=barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"2M\", time_close, lookahead=barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"300\", time_close, lookahead=barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"1D\", time_close))");
+    let at = |t: i64| Some(t as f64);
+    assert_eq!(
+        values(&p, &data),
+        vec![
+            vec![at(jan4), at(dec31 + DAY), at(dec31 + DAY), at(dec31 + DAY)],
+            vec![
+                at(jan4 + 14 * DAY),
+                at(18_687 * DAY),
+                at(jan4 + 5 * HOUR),
+                at(jan4 + DAY)
+            ],
+        ]
+    );
+}
+
+#[test]
+fn requested_close_needs_a_clock_for_a_week_with_days_off() {
+    let start = SEPTEMBER_21 * DAY;
+    let mut data = feed(vec![start], "60", "UTC", "0000-0000:23456");
+    let p = program("plot(request.security(syminfo.tickerid, \"W\", time_close, lookahead=barmerge.lookahead_on))");
+    let run = run_program(&p, &data, &RunOptions::default());
+    assert!(run
+        .runtime_errors
+        .iter()
+        .any(|e| e.message.contains("requestTimeClose")));
+    let end = start + 5 * DAY;
+    data.time_close.push(start + HOUR);
+    data.request_time_close.insert("W".into(), vec![end]);
+    assert_eq!(values(&p, &data), vec![vec![Some(end as f64)]]);
+}
+
+/// Asking for the close does not change the months or weeks of the chart's own
+/// bars. In Tokyo 00:00 UTC is 09:00, so a monthly bar closes in the next month.
+#[test]
+fn reading_the_close_time_does_not_change_the_date_of_a_bar() {
+    // The first days of 2026 and the days from one month to the next.
+    let mut months = vec![20_454_i64];
+    for days in [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30] {
+        months.push(months.last().expect("a month") + days);
+    }
+    let weeks = (0..12).map(|week| SEPTEMBER_21 + 7 * week).collect();
+    for (days, timeframe, period) in [(months, "1M", "3M"), (weeks, "1W", "2W")] {
+        for timezone in ["Asia/Tokyo", "Europe/London", "UTC", "America/New_York"] {
+            let times = days.iter().map(|day: &i64| day * DAY).collect();
+            let data = feed(times, timeframe, timezone, "24x7");
+            let p = program(&format!(
+                "a = time(\"{period}\")\n[b, c, d] = request.security(syminfo.tickerid, \"\", [time(\"{period}\"), time_close > 0 ? time(\"{period}\") : na, time_close])\nplot(a)\nplot(b)\nplot(c)\nplot(d)\nplot(time_close)"
+            ));
+            let rows = values(&p, &data);
+            for (bar, row) in rows.iter().enumerate() {
+                let label = format!("{timezone}, {timeframe}, bar {bar}");
+                assert_eq!(row[1], row[0], "{label}");
+                assert_eq!(row[2], row[0], "{label}");
+                assert_eq!(row[3], row[4], "{label}");
+            }
+            if timeframe == "1M" {
+                let quarter = |bar: usize| Some((days[bar / 3 * 3] * DAY) as f64);
+                assert!(
+                    (0..12).all(|bar| rows[bar][0] == quarter(bar)),
+                    "{timezone}"
+                );
+            }
+        }
+    }
+}
+
+/// Asking for the close of a requested bar does not move its prices.
+#[test]
+fn reading_the_close_time_does_not_change_when_a_price_appears() {
+    // Three weeks of days with holes, and hours of which some are missing.
+    let days = (0..21)
+        .filter(|day| ![4, 5, 6, 12, 18].contains(day))
+        .map(|day| (SEPTEMBER_21 + day) * DAY)
+        .collect();
+    let hours = (0..90)
+        .filter(|hour| hour % 24 < 21 && hour % 7 != 3)
+        .map(|hour| SEPTEMBER_21 * DAY + hour * HOUR)
+        .collect();
+    for (data, periods) in [
+        (feed(days, "1D", "UTC", "24x7"), ["1W", "2W", "1M", "3M"]),
+        (feed(hours, "60", "UTC", "24x7"), ["240", "720", "1D", "1W"]),
+    ] {
+        for period in periods {
+            for modes in [
+                "",
+                ", gaps=barmerge.gaps_on",
+                ", lookahead=barmerge.lookahead_on",
+            ] {
+                let p = program(&format!(
+                    "[a, b] = request.security(syminfo.tickerid, \"{period}\", [close, time_close]{modes})\nplot(a)\nplot(request.security(syminfo.tickerid, \"{period}\", close{modes}))"
+                ));
+                for (bar, row) in values(&p, &data).iter().enumerate() {
+                    assert_eq!(row[0], row[1], "{period}{modes}, bar {bar}");
+                }
+            }
+        }
+    }
+}

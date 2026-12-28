@@ -7,9 +7,8 @@
 /// empty trimmed string or an unrecognized trailing ASCII unit gives one day.
 /// A malformed numeric part uses a multiplier of one under the selected unit
 /// (one minute for the bare form). Valid multipliers are clamped below at one,
-/// and duration products saturate at `i64::MAX`. `1M` is treated as 30 days for
-/// close-time arithmetic: a fixed nominal month, with calendar-aware month length
-/// not modelled.
+/// and duration products saturate at `i64::MAX`. `1M` has a nominal width
+/// of 30 days. The end of a monthly chart bar follows the exchange calendar.
 pub fn timeframe_in_seconds(tf: &str) -> i64 {
     timeframe_seconds_trimmed_bytes(tf.trim().as_bytes())
 }
@@ -19,8 +18,8 @@ pub fn timeframe_in_seconds(tf: &str) -> i64 {
 pub const PINE_MONTH_SECONDS: i64 = 2_628_003;
 
 /// What Pine's `timeframe.in_seconds` returns for `tf`: [`timeframe_in_seconds`],
-/// except that a month is [`PINE_MONTH_SECONDS`]. Requests and bar close times
-/// keep measuring with the 30-day month of [`timeframe_in_seconds`].
+/// except that a month is [`PINE_MONTH_SECONDS`]. Request comparisons
+/// keep the 30-day month of [`timeframe_in_seconds`].
 pub fn pine_timeframe_in_seconds(tf: &str) -> i64 {
     let bytes = tf.trim().as_bytes();
     match bytes.split_last() {
@@ -1438,18 +1437,26 @@ mod session_shape_tests {
             );
             assert_eq!(shared == Some(S::Absent), blank, "{text:?}");
         }
-        assert_eq!(session_shape("24x7"), Some(S::Continuous));
-        assert_eq!(session_shape("0000-0000:23456"), Some(S::Continuous));
+        assert_eq!(session_shape("24x7"), Some(S::Continuous(None)));
+        assert_eq!(session_shape("0000-0000"), Some(S::Continuous(None)));
+        let shape = session_shape("0000-0000:23456");
+        assert!(matches!(shape, Some(S::Continuous(Some(_)))));
         assert!(matches!(
             session_shape("0930-1600"),
             Some(S::SinglePeriod(_))
         ));
-        assert_eq!(
+        assert!(matches!(
             session_shape("0900-1130,1230-1500"),
-            Some(S::SeveralPeriods { day_end: 900 })
+            Some(S::SeveralPeriods(_))
+        ));
+        for hours in ["1700-1600", "1700-1700", "2100-0230,0900-1500"] {
+            let shape = session_shape(hours);
+            assert!(matches!(shape, Some(S::Overnight(Some(_)))), "{hours}");
+        }
+        // The last period crosses midnight, so its trading day has no one date.
+        assert_eq!(
+            session_shape("0930-1600,1800-0200"),
+            Some(S::Overnight(None))
         );
-        assert_eq!(session_shape("1700-1600"), Some(S::Overnight));
-        assert_eq!(session_shape("1700-1700"), Some(S::Overnight));
-        assert_eq!(session_shape("0930-1600,1800-0200"), Some(S::Overnight));
     }
 }

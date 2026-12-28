@@ -15837,7 +15837,9 @@ fn timeframe_change_with_a_switching_timeframe_matches_in_vm_and_wasm() {
         .iter()
         .map(|v| matches!(v, Value::Int(1)) || matches!(v, Value::Float(f) if *f == 1.0))
         .collect();
-    let expected: Vec<bool> = (0..data.time.len()).map(|i| i < 25 || i % 2 == 0).collect();
+    let expected: Vec<bool> = (0..data.time.len())
+        .map(|i| i > 0 && (i < 25 || i % 2 == 0))
+        .collect();
     assert_eq!(flags, expected);
 }
 

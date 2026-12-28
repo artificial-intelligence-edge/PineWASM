@@ -572,6 +572,7 @@ indicator("Live")
 plot(request.security(syminfo.tickerid, "240", high))
 plot(request.security(syminfo.tickerid, "240", volume))
 plot(request.security(syminfo.tickerid, "240", low, gaps=barmerge.gaps_on, lookahead=barmerge.lookahead_on))
+plot(request.security(syminfo.tickerid, "240", close, gaps=barmerge.gaps_on))
 plot(request.security(syminfo.tickerid, "240", ta.ema(close, 3)))
 plot(request.security(syminfo.tickerid, "240", ta.sma(high[1], 2) + ta.change(close, 2)))
 plot(request.security(syminfo.tickerid, "240", ta.wma(close, 3) + ta.vwma(low, 2)))
@@ -582,23 +583,32 @@ plot(close > 103 ? request.security(syminfo.tickerid, "120", ta.ema(volume + hig
 "#,
     );
     let options = RunOptions::default();
-    let mut session = IncrementalSession::new(&program, &hourly(HISTORY), &options).unwrap();
-    for bar in HISTORY - 1..HISTORY + 12 {
-        for (price, closed) in [(104.0, false), (102.0, true), (101.0, true)] {
-            let mut tick = update(price, price - 100.0);
-            tick.bar_index = bar;
-            tick.time = T0 + bar as i64 * HOUR;
-            tick.low = 200.0 - price;
-            tick.high = price + 1.0;
-            tick.is_bar_close = closed;
-            let samples = session.advance_samples(&[tick]).expect("live update");
-            let fresh = run(&program, &session.vm.data, &options);
-            assert!(fresh.errors.is_empty(), "{:?}", fresh.errors);
-            for (plot, reference) in fresh.plots.iter().enumerate() {
-                assert_eq!(
-                    samples[0].values[plot], reference.values[bar],
-                    "plot {plot}, bar {bar}, price {price}"
-                );
+    // The second feed has no trades in the last hour of each bucket, so a
+    // requested bar waits for the next one before history shows it.
+    for hours_with_trades in [4, 3] {
+        let time = |bar: usize| {
+            T0 + (bar + bar / hours_with_trades * (4 - hours_with_trades)) as i64 * HOUR
+        };
+        let mut history = hourly(HISTORY);
+        history.time = (0..HISTORY).map(time).collect();
+        let mut session = IncrementalSession::new(&program, &history, &options).unwrap();
+        for bar in HISTORY - 1..HISTORY + 12 {
+            for (price, closed) in [(104.0, false), (102.0, true), (101.0, true)] {
+                let mut tick = update(price, price - 100.0);
+                tick.bar_index = bar;
+                tick.time = time(bar);
+                tick.low = 200.0 - price;
+                tick.high = price + 1.0;
+                tick.is_bar_close = closed;
+                let samples = session.advance_samples(&[tick]).expect("live update");
+                let fresh = run(&program, &session.vm.data, &options);
+                assert!(fresh.errors.is_empty(), "{:?}", fresh.errors);
+                for (plot, reference) in fresh.plots.iter().enumerate() {
+                    assert_eq!(
+                        samples[0].values[plot], reference.values[bar],
+                        "plot {plot}, bar {bar}, price {price}"
+                    );
+                }
             }
         }
     }

@@ -1257,10 +1257,7 @@ fn bar_end(name: &str) -> String {
 }
 
 /// Reads that depend on when a bar ends, each with what it reads.
-const BAR_ENDS: [(&str, &str); 10] = [
-    ("time_close", "time_close"),
-    ("time_close", "time_close[1]"),
-    ("time_close", "time_close[bar_index % 2]"),
+const BAR_ENDS: [(&str, &str); 7] = [
     ("time_close", "time_close(\"D\")"),
     ("time_close", "time_close(timeframe.period, \"0930-1600\")"),
     ("time_tradingday", "time_tradingday"),
@@ -1276,10 +1273,10 @@ const BAR_ENDS: [(&str, &str); 10] = [
     ),
 ];
 
-/// PineWASM does not settle when a requested bar closes. Whatever depends on that
-/// is refused by name, however the expression reaches it.
+/// The timestamp alone does not settle trading days, bar states or
+/// the closing times of other timeframes inside a request.
 #[test]
-fn a_request_cannot_read_when_its_bar_ends() {
+fn a_request_cannot_read_confirmation_states_or_project_other_clocks() {
     for (name, read) in BAR_ENDS {
         for code in [
             "plot(R(@))",
@@ -1306,18 +1303,18 @@ fn a_request_cannot_read_when_its_bar_ends() {
             assert_eq!(refusal(&code), bar_end(name), "{code}");
         }
     }
-    let library = "//@version=6\nlibrary(\"lib\")\nexport closes() => time_close\nexport method done(float x) => barstate.isconfirmed ? x : x[1]\nexport asked(float x) =>\n    r = request.security(syminfo.tickerid, \"60\", x)\n    r\n";
+    let library = "//@version=6\nlibrary(\"lib\")\nexport closes() => time_tradingday\nexport method done(float x) => barstate.isconfirmed ? x : x[1]\nexport asked(float x) =>\n    r = request.security(syminfo.tickerid, \"60\", x)\n    r\n";
     let libraries = [("user/lib/1".to_owned(), library.to_owned())];
     for (name, expression) in [
         (
-            "time_close",
+            "time_tradingday",
             "request.security(syminfo.tickerid, \"60\", lib.closes())",
         ),
         (
             "barstate.isconfirmed",
             "request.security(syminfo.tickerid, \"60\", x.done())",
         ),
-        ("time_close", "lib.asked(time_close)"),
+        ("time_tradingday", "lib.asked(time_tradingday)"),
     ] {
         let source = format!("//@version=6\nindicator(\"t\")\nimport user/lib/1 as lib\nx = close\nplot({expression})\n");
         let result = pinewasm_compiler::compile_with_libraries(
@@ -1351,8 +1348,8 @@ fn the_chart_still_reads_when_its_own_bars_end() {
 }
 
 /// PineWASM marks the first and the last bar of a run, not those of a session, so a
-/// request cannot ask for them. `timeframe.change("1D")` is true on the first bar of
-/// a day there, as the refusal says.
+/// request cannot ask for them. `timeframe.change("1D")` marks each new day
+/// after the first requested day.
 #[test]
 fn a_request_cannot_read_which_bar_of_its_session_it_is() {
     for name in [
@@ -1368,7 +1365,7 @@ fn a_request_cannot_read_which_bar_of_its_session_it_is() {
             "f() =>\n    var float opened = na\n    if @\n        opened := open\n    opened\nplot(R(f()))",
             "first = @\nplot(R(ta.valuewhen(first, high, 0)))",
         ] {
-            let expected = format!("uses `{name}`, and PineWASM does not follow the sessions of the requested bars. `timeframe.change(\"1D\")` is true on the first bar of a day");
+            let expected = format!("uses `{name}`, and PineWASM does not follow the sessions of the requested bars. `timeframe.change(\"1D\")` marks each new day after the first");
             assert_eq!(refusal(&code.replace('@', name)), expected, "{code}");
         }
         run(
@@ -1394,7 +1391,9 @@ fn a_request_cannot_read_which_bar_of_its_session_it_is() {
         request("ta.valuewhen(timeframe.change(\"1D\"), high, 0)"),
     ];
     let values = plots_of(&script("", &shown), &data);
-    // From the second day on.
+    // The first requested day has no previous day to compare against.
+    assert_eq!(values[0][..7], [Some(0.0); 7]);
+    assert_eq!(values[1][..7], [None; 7]);
     let shown = values[0].iter().zip(&values[1]).enumerate().skip(7);
     for (bar, (opens, high)) in shown {
         let first = bar - bar % 7;

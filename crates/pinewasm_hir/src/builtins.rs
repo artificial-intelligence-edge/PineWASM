@@ -51,8 +51,8 @@ pub enum BuiltinSeries {
     Hlcc4,
     /// `time` — the bar's open time in UNIX epoch milliseconds, `series int`.
     Time,
-    /// `time_close` — the bar's close time in UNIX epoch milliseconds: `time`
-    /// plus the timeframe's length, a month being 30 days, `series int`.
+    /// `time_close` — the bar's close time in UNIX epoch milliseconds,
+    /// `series int`. A supplied close takes precedence over a calculated one.
     TimeClose,
     /// `timenow` — the current time. Deterministic in this VM: it equals the
     /// last bar's close time on every bar (see docs/runtime.md). `series int`.
@@ -585,9 +585,9 @@ impl BuiltinSeries {
         )
     }
 
-    /// Whether this series depends on when its bar ends. PineWASM does not settle
-    /// that for the bars of a request, so it has no value on them. The trading day
-    /// of a bar is among them: for one longer than a day it is the bar's last.
+    /// Whether this series depends on when its bar ends. A requested clock
+    /// supplies `time_close` alone. It does not determine the trading day of
+    /// a multi-day bar or whether the bar has been confirmed.
     pub fn needs_bar_end(self) -> bool {
         matches!(
             self,

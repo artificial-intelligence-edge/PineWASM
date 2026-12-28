@@ -277,7 +277,7 @@ impl Analyzer<'_> {
         }
     }
 
-    /// Whether `symbol` holds the last bucket of
+    /// Whether `symbol` holds the last bucket or the first-call flag of
     /// a `timeframe.change` site (see `analyze_timeframe_change`).
     fn holds_timeframe_state(&self, symbol: SymbolId) -> bool {
         let symbol = &self.symbols[symbol.0 as usize];

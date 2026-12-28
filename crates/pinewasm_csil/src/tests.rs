@@ -439,6 +439,21 @@ fn a_request_program_round_trips_and_needs_its_abi() {
     assert!(!plain.contains("request_programs"), "{plain}");
 }
 
+#[test]
+fn requested_close_round_trips_as_a_request_program() {
+    let program = compile_to_csil(
+        "//@version=6\nindicator(\"End\")\n[a, b] = request.security(syminfo.tickerid, \"D\", [time_close, time_close[bar_index % 2]])\nplot(a)\nplot(b)\n",
+    );
+    assert_eq!(
+        program.header.runtime_abi_version,
+        crate::REQUEST_PROGRAM_ABI_VERSION
+    );
+    let json = serde_json::to_string(&program).expect("json");
+    let loaded: CsilProgram = serde_json::from_str(&json).expect("the program again");
+    assert_eq!(loaded, program);
+    validate(&loaded).expect("requested clock reads");
+}
+
 /// A request program gets no room that a script does not have, and nothing that
 /// would reach past its own plots.
 #[test]
@@ -515,10 +530,10 @@ fn validator_rejects_malformed_request_programs() {
                 source: pinewasm_hir::BuiltinSeries::Bid,
             };
         }),
-        // Nothing settles when one of its bars ends.
-        ("may not contain READ_BUILTIN TIME_CLOSE", |p| {
+        // Knowing the close does not settle the trading day of a requested bar.
+        ("may not contain READ_BUILTIN TIME_TRADINGDAY", |p| {
             p.request_programs[0].program.functions[0].code[0] = CsilInstr::ReadBuiltin {
-                source: pinewasm_hir::BuiltinSeries::TimeClose,
+                source: pinewasm_hir::BuiltinSeries::TimeTradingday,
                 offset: 1,
             };
         }),

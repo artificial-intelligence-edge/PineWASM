@@ -20,9 +20,9 @@
 //! `timeframe.in_seconds` of a string known when the module is built it is
 //! that string's, picked by its handle with the result.
 
-use super::{mem_f64, BodyEmitter, Loc, NA_I64, NA_STR};
+use super::{mem_f64, mem_i64, BodyEmitter, Loc, NA_I64, NA_STR};
 use crate::analysis::{host_builtin_vty, VTy};
-use crate::projection::ChartSite;
+use crate::projection::{ChartSite, TimestampZone};
 use crate::AotError;
 use pinewasm_hir::BuiltinSeries;
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
@@ -117,31 +117,32 @@ impl BodyEmitter<'_, '_> {
             ChartSite::Builtin(B::TimeframeIsticks) => {
                 self.f.instruction(&I::I32Const(0));
             }
-            // The bar's open plus the timeframe's nominal length, as the
-            // interpreter computes it without a `timeClose` lane. The runtime
-            // refused a request where that leaves `i64`.
-            ChartSite::Builtin(B::TimeClose) => {
+            // The runtime filled one i64 lane of chart closes. Keep the
+            // exactness guard on the f64 bar open used to compute each one.
+            ChartSite::Builtin(B::TimeClose | B::Timenow) => {
+                let lane = *g.security_lanes().last().expect("reserved chart closes");
+                if site == ChartSite::Builtin(B::Timenow) {
+                    self.f
+                        .instruction(&I::GlobalGet(g.bars))
+                        .instruction(&I::I32Const(1))
+                        .instruction(&I::I32Sub);
+                } else {
+                    self.f.instruction(&I::LocalGet(l.t32a));
+                }
                 self.f
-                    .instruction(&I::GlobalGet(g.builtin_global(5)))
-                    .instruction(&I::LocalGet(l.t32a))
                     .instruction(&I::I32Const(3))
                     .instruction(&I::I32Shl)
-                    .instruction(&I::I32Add)
-                    .instruction(&I::F64Load(mem_f64()));
-                self.emit_time_close(pc);
-            }
-            // `time_close` of the last bar, whatever bar reads it.
-            ChartSite::Builtin(B::Timenow) => {
-                self.f
+                    .instruction(&I::LocalTee(l.t32b))
                     .instruction(&I::GlobalGet(g.builtin_global(5)))
-                    .instruction(&I::GlobalGet(g.bars))
-                    .instruction(&I::I32Const(1))
-                    .instruction(&I::I32Sub)
-                    .instruction(&I::I32Const(3))
-                    .instruction(&I::I32Shl)
                     .instruction(&I::I32Add)
                     .instruction(&I::F64Load(mem_f64()));
-                self.emit_time_close(pc);
+                self.emit_time_lane_guard(pc);
+                self.f
+                    .instruction(&I::Drop)
+                    .instruction(&I::GlobalGet(lane))
+                    .instruction(&I::LocalGet(l.t32b))
+                    .instruction(&I::I32Add)
+                    .instruction(&I::I64Load(mem_i64()));
             }
             ChartSite::Builtin(predicate) => {
                 let bit = timeframe_flag(predicate).ok_or_else(|| {
@@ -172,22 +173,10 @@ impl BodyEmitter<'_, '_> {
         Ok(true)
     }
 
-    /// The bar open time on the stack (an f64 time-lane cell) plus the
-    /// timeframe's length in milliseconds.
-    fn emit_time_close(&mut self, pc: usize) {
-        self.emit_time_lane_guard(pc);
-        self.f.instruction(&I::I64TruncSatF64S);
-        self.timeframe_cell(SECONDS);
-        self.f
-            .instruction(&I::I64Const(1000))
-            .instruction(&I::I64Mul)
-            .instruction(&I::I64Add);
-    }
-
     /// Lower the call the projection serves at `pc`: `timeframe.in_seconds`
     /// of the chart's own period or of a string known when the module is
     /// built, a calendar part of a time in a fixed timezone, or a
-    /// `timestamp` in UTC or a fixed timezone.
+    /// `timestamp` in UTC or a literal timezone.
     pub(super) fn emit_chart_call(&mut self, pc: usize, site: ChartSite) -> Result<(), AotError> {
         let l = self.ctx.locals;
         match site {
@@ -254,12 +243,19 @@ impl BodyEmitter<'_, '_> {
                         .instruction(&I::LocalGet(l.t32a))
                         .instruction(&I::I32Const(result.handle as i32))
                         .instruction(&I::I32Eq)
-                        .instruction(&I::If(BlockType::Empty))
-                        .instruction(&I::I64Const(result.seconds))
-                        .instruction(&I::LocalSet(l.ti0))
-                        .instruction(&I::I64Const(result.extra as i64))
-                        .instruction(&I::LocalSet(l.ti3))
-                        .instruction(&I::End);
+                        .instruction(&I::If(BlockType::Empty));
+                    if let Some(seconds) = result.seconds {
+                        self.f
+                            .instruction(&I::I64Const(seconds))
+                            .instruction(&I::LocalSet(l.ti0))
+                            .instruction(&I::I64Const(result.extra as i64))
+                            .instruction(&I::LocalSet(l.ti3));
+                    } else {
+                        // The frozen runtime has a single unavailable-timeframe
+                        // status. Do not include a held input in a diagnostic.
+                        self.err_exit(crate::status::SECURITY_TIMEFRAME_UNAVAILABLE, pc as u32);
+                    }
+                    self.f.instruction(&I::End);
                 }
                 // A stored result is at least one second, so `ti0` is still
                 // `na` only when no handle matched.
@@ -310,11 +306,7 @@ impl BodyEmitter<'_, '_> {
                     .instruction(&I::End);
                 self.pushed(VTy::I64);
             }
-            ChartSite::Timestamp {
-                offset,
-                extra,
-                zoned,
-            } => {
+            ChartSite::Timestamp { zone, extra } => {
                 let timestamp = self.ctx.hosts.timestamp.ok_or_else(|| {
                     AotError::InvalidProgram(format!(
                         "timestamp call at pc {pc} without the runtime's timestamp function"
@@ -330,9 +322,31 @@ impl BodyEmitter<'_, '_> {
                 let valid: Vec<u32> = (first..first + 6)
                     .map(|depth| self.integer_valid_local(depth))
                     .collect();
+                // The emitter supplies both zone operands.
+                match zone {
+                    TimestampZone::Utc => {
+                        self.f
+                            .instruction(&I::I64Const(0))
+                            .instruction(&I::I32Const(0));
+                    }
+                    TimestampZone::Fixed(seconds) => {
+                        self.f
+                            .instruction(&I::I64Const(i64::from(seconds)))
+                            .instruction(&I::I32Const(1));
+                    }
+                    TimestampZone::Rules(bytes) => {
+                        let &(address, length) =
+                            self.ctx.hosts.timestamp_zones.get(bytes).ok_or_else(|| {
+                                AotError::InvalidProgram(format!(
+                                    "missing timestamp zone at pc {pc}"
+                                ))
+                            })?;
+                        self.f
+                            .instruction(&I::I64Const(i64::from(address)))
+                            .instruction(&I::I32Const(length as i32));
+                    }
+                }
                 self.f
-                    .instruction(&I::I64Const(offset))
-                    .instruction(&I::I32Const(i32::from(zoned)))
                     .instruction(&I::Call(timestamp))
                     .instruction(&I::I64Const(NA_I64))
                     .instruction(&I::LocalGet(valid[0]));
@@ -345,9 +359,8 @@ impl BodyEmitter<'_, '_> {
                 for _ in 0..6 {
                     self.consumed();
                 }
-                if zoned {
-                    // The timezone literal under the fields: its offset is
-                    // already known.
+                if !matches!(zone, TimestampZone::Utc) {
+                    // The module has already used the literal under the six fields.
                     self.f.instruction(&I::LocalSet(l.ti0));
                     self.discard_top();
                     self.f.instruction(&I::LocalGet(l.ti0));

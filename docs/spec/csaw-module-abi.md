@@ -732,7 +732,7 @@ The complete v6 status namespace is:
 |   15 | `INT_FRACTION_RANGE`  | native standalone WebAssembly `run`  | a whole number `f64` cannot hold exactly met a kept `int / int` quotient   |
 |   16 | `SECURITY_SESSION_UNSETTLED` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars into buckets whose start the request's session leaves unsettled |
 |   17 | `SECURITY_TIMEZONE_UNSUPPORTED` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars on an exchange clock that is neither a fixed offset nor a time zone the module carries |
-|   18 | `SECURITY_CALENDAR_CHART` | native standalone WebAssembly `run` | an executed `request.security` groups a monthly chart's bars into calendar weeks or months |
+|   18 | `SECURITY_CALENDAR_CHART` | native standalone WebAssembly `run` | an executed `request.security` groups a monthly chart's bars into calendar weeks |
 |   19 | `SECURITY_BAR_OUTSIDE_SESSION` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars into intraday buckets of a day session, and some bar opens outside the session |
 |   20 | `SECURITY_CLOCK_CHANGE` | native standalone WebAssembly `run` | an executed `request.security` or `time(timeframe)` groups bars into intraday buckets, and the exchange's clock changes during the bars or inside a day's session |
 
@@ -800,9 +800,9 @@ WebAssembly glue reports a fixed message.
   fixed offset nor a time zone the module carries: "Indicator failure:
   standalone WebAssembly groups bars only on a fixed-offset exchange clock or a
   time zone the module carries, and this request's timezone is neither".
-- 18: an executed request groups a monthly chart's bars into calendar weeks
-  or months: "Indicator failure: standalone WebAssembly does not regroup a
-  monthly chart into calendar weeks or months yet".
+- 18: an executed request groups a monthly chart's bars into calendar weeks.
+  The message is "Indicator failure: standalone WebAssembly does not regroup a
+  monthly chart into calendar weeks".
 - 19: an executed request groups bars into buckets shorter than a day on a
   session with one period a day, and some bar opens outside its hours or
   weekdays, where the interpreter refuses the same grouping: "Indicator failure:

@@ -73,16 +73,16 @@ pub(crate) struct SharedProgram {
     /// an error names.
     program: Arc<CsilProgram>,
     reads_timenow: bool,
+    reads_close: bool,
 }
 
-/// Whether `program` reads `timenow`.
-fn reads_timenow(program: &CsilProgram) -> bool {
+fn reads_series(program: &CsilProgram, series: BuiltinSeries) -> bool {
     let mut code = program.functions.iter().flat_map(|function| &function.code);
     code.any(|instruction| {
         matches!(
             instruction,
             CsilInstr::ReadBuiltin { source, .. } | CsilInstr::ReadBuiltinDynamic { source }
-                if *source == BuiltinSeries::Timenow
+                if *source == series
         )
     })
 }
@@ -358,7 +358,7 @@ fn price_bits(bar: &HtfBar) -> [u64; 5] {
 /// The requested bars of one read, and how each of them runs.
 struct Requested {
     buckets: Resampled,
-    /// When each bar closes, if the host says it.
+    /// Each bar's closing time, if its clock is known.
     closes: Vec<i64>,
     /// The trading day of each bar, if the host supplies them for the chart's bars
     /// and they tell every requested bar's ([`trading_days`]).
@@ -378,6 +378,64 @@ struct Requested {
     last_is_new: bool,
 }
 
+/// Without an authoritative feed, only derive a requested clock on a
+/// continuous UTC grid. An overnight trading day, a shortened bar or a
+/// multi-day chart can cross a boundary that the open alone cannot identify.
+/// Never use prices or the absence of a later trade to infer an early close.
+fn continuous_closes(
+    feed: &MarketData,
+    seconds: i64,
+    calendar: CalendarAlignment,
+    buckets: &Resampled,
+) -> Option<Vec<i64>> {
+    use pinewasm_tz::TimeZone;
+    const DAY: i64 = DAY_SECONDS * 1000;
+    let utc = match feed.exchange_zone() {
+        TimeZone::Fixed(offset) => offset == 0,
+        TimeZone::Rules(zone) => zone.constant_offset() == Some(0),
+    };
+    let chart_width = timeframe_in_seconds(&feed.timeframe).checked_mul(1000)?;
+    let width = seconds.checked_mul(1000)?;
+    if !utc
+        || feed.session_shape() != SessionShape::Continuous(None)
+        || chart_width <= 0
+        || chart_width > DAY
+        || DAY % chart_width != 0
+        || width < chart_width
+        || (calendar == CalendarAlignment::Fixed && (width > DAY || width % chart_width != 0))
+    {
+        return None;
+    }
+    for i in 0..feed.bars() {
+        let open = feed.time_at(i);
+        if open.rem_euclid(chart_width) != 0
+            || feed.time_close_at(i) != open.checked_add(chart_width)?
+            || feed
+                .trading_day
+                .get(i)
+                .is_some_and(|day| day.div_euclid(DAY) != open.div_euclid(DAY))
+        {
+            return None;
+        }
+    }
+    buckets
+        .bars
+        .iter()
+        .map(|bar| {
+            let end = match calendar {
+                CalendarAlignment::Fixed => {
+                    pinewasm_tz::midnight_grid_end(&TimeZone::Fixed(0), bar.time, width)
+                }
+                CalendarAlignment::Weeks(_) | CalendarAlignment::Months(_) => {
+                    resample::calendar_bucket_end(feed, seconds, calendar, bar.last_chart_bar)?
+                        .checked_mul(DAY)?
+                }
+            };
+            (end >= feed.time_close_at(bar.last_chart_bar)).then_some(end)
+        })
+        .collect()
+}
+
 impl Requested {
     /// Group the bars of `feed` for `timeframe`. `chart` is the chart that
     /// reads them now.
@@ -386,6 +444,7 @@ impl Requested {
         timeframe: SecurityTimeframe,
         chart: &ChartState<'_>,
         reads_timenow: bool,
+        reads_close: bool,
     ) -> Self {
         let (seconds, calendar, chart_relative) = timeframe;
         let mut buckets = Vm::security_buckets(feed, seconds, calendar, chart_relative);
@@ -393,11 +452,18 @@ impl Requested {
         // here yet.
         let bars = buckets.bucket_of.last().map_or(0, |last| last + 1);
         buckets.bars.truncate(bars);
-        let closes = if chart_relative {
+        let mut closes = if chart_relative {
             feed.time_close.clone()
         } else {
             resample::supplied_closes(feed, seconds, calendar, &buckets)
         };
+        // The chart's own bars have no lane without the host's: a lane counts as
+        // supplied, and the requested feed works out the same closes itself.
+        if reads_close && !chart_relative && closes.is_empty() {
+            // Only the timestamps: when a value appears is the same
+            // whether or not the expression reads its bar's close.
+            closes = continuous_closes(feed, seconds, calendar, &buckets).unwrap_or_default();
+        }
         let of = &buckets.bucket_of;
         let (trading_day, undated) = match trading_days(feed, &buckets, seconds) {
             Ok(days) => (days, None),
@@ -503,9 +569,9 @@ fn session_date(feed: &MarketData, session: DaySession, open: i64, seconds: i64)
     if seconds < DAY_SECONDS {
         return (session.holds(&zone, open)).then(|| feed.fallback_trading_day_for_time(open));
     }
-    let day_end = SessionShape::SinglePeriod(session).day_end()?;
-    let day = pinewasm_tz::covered_day(&zone, day_end, open);
-    (session.trades_on(day)).then(|| day.saturating_mul(DAY_SECONDS * 1000))
+    let hours = session.hours();
+    let day = hours.date_of(&zone, open);
+    (hours.trades_on(day)).then(|| day.saturating_mul(DAY_SECONDS * 1000))
 }
 
 /// What decides how the requested bars run on the chart's current bar.
@@ -548,14 +614,16 @@ impl RequestProgramRun {
     }
 
     /// Whether this run can go on with `requested`: every bar before its last one
-    /// is unchanged, and so is the trading day of each.
+    /// is unchanged, including its closing time and trading day.
     fn continues(&self, requested: &Requested) -> bool {
         let Some(last) = self.last.as_ref().filter(|last| last.start.is_some()) else {
             return false;
         };
         let data = &self.vm.data;
         let bars = &requested.buckets.bars;
-        data.trading_day.is_empty() == requested.trading_day.is_empty()
+        data.time_close.is_empty() == requested.closes.is_empty()
+            && requested.closes.starts_with(&data.time_close)
+            && data.trading_day.is_empty() == requested.trading_day.is_empty()
             && requested.trading_day.starts_with(&data.trading_day)
             && data.time.get(last.bar) == bars.get(last.bar).map(|bar| &bar.time)
             && bars[..last.bar].iter().enumerate().all(|(bar, new)| {
@@ -593,7 +661,8 @@ impl RequestProgramRun {
                     self.vm.set_requested_bar(bar, &run);
                 } else {
                     let day = requested.trading_day.get(bar).copied();
-                    self.vm.append_requested_bar(&run, day)?;
+                    self.vm
+                        .append_requested_bar(&run, day, requested.closes.get(bar).copied())?;
                 }
                 self.vm.bar = bar;
                 self.vm.begin_bar(bar);
@@ -703,9 +772,10 @@ impl Vm {
             live: live.as_ref().filter(|_| self.realtime_active),
             bar_is_new: self.bar_is_new,
         };
-        let reads_timenow = self.request_program(read.program).reads_timenow;
+        let shared = self.request_program(read.program);
+        let (reads_timenow, reads_close) = (shared.reads_timenow, shared.reads_close);
         let requested = self.with_run_feed(read.timeframe, |feed| {
-            Requested::new(feed, read.timeframe, &chart, reads_timenow)
+            Requested::new(feed, read.timeframe, &chart, reads_timenow, reads_close)
         });
         let run = self.run_request_program(read, &requested, live.as_ref(), pc, budget);
         self.live_bars = live;
@@ -779,6 +849,17 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<Box<RequestProgramRun>, RuntimeError> {
+        let (_, _, chart_relative) = read.timeframe;
+        if !chart_relative
+            && requested.closes.len() != requested.bars()
+            && self.request_program(read.program).reads_close
+        {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                "The requested bar's `time_close` is unknown. Supply `requestTimeClose` or `requestBars` for the requested timeframe.".into(),
+                pc,
+            ));
+        }
         let elements = self.request_elements(read);
         let mut kept = self
             .request_runs
@@ -914,7 +995,8 @@ impl Vm {
                 declared.id = *input;
             }
             SharedProgram {
-                reads_timenow: reads_timenow(&program),
+                reads_timenow: reads_series(&program, BuiltinSeries::Timenow),
+                reads_close: reads_series(&program, BuiltinSeries::TimeClose),
                 program: Arc::new(program),
             }
         })
@@ -969,8 +1051,13 @@ impl Vm {
     }
 
     /// Add a requested bar that opened after the chart's history, on trading day
-    /// `day`. A host that says when bars close adds none.
-    fn append_requested_bar(&mut self, run: &BarRun, day: Option<i64>) -> Result<(), RuntimeError> {
+    /// `day`. Keep the requested clock aligned when the history grows.
+    fn append_requested_bar(
+        &mut self,
+        run: &BarRun,
+        day: Option<i64>,
+        close: Option<i64>,
+    ) -> Result<(), RuntimeError> {
         self.reserve_realtime_append(false)?;
         if self.bars >= self.run_cells {
             self.grow_run_sized_buffers();
@@ -983,6 +1070,7 @@ impl Vm {
         data.volume.push(run.prices.volume);
         data.time.push(run.prices.time);
         data.trading_day.extend(day);
+        data.time_close.extend(close);
         self.append_outputs();
         Ok(())
     }

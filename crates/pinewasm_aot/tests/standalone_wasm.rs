@@ -2585,6 +2585,15 @@ fn posture_of(wasm: &[u8], bars: &[Bar]) -> SignalSeries {
     posture_signals(&module.evaluate(&wire_v1(bars)).expect("evaluate"))
 }
 
+fn posture_on(wasm: &[u8], bars: &[Bar], chart: &str) -> SignalSeries {
+    let request = wire(&format!("\"timeframe\":\"{chart}\","), bars);
+    posture_signals(
+        &StandaloneWasm::new(wasm)
+            .evaluate(&request)
+            .expect("evaluate"),
+    )
+}
+
 #[test]
 fn display_code_outside_the_signal_no_longer_refuses_the_script() {
     // The signal is the last plot. Everything above it is chart output the
@@ -4451,7 +4460,7 @@ fn a_same_symbol_request_security_matches_the_reference_interpreter() {
                         .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                     audit_standalone_wasm(&wasm).expect("importless");
                     let expected = vm_posture(&source, 0, &bars, chart);
-                    assert_same_signals(&posture_of(&wasm, &bars), &expected, &what);
+                    assert_same_signals(&posture_on(&wasm, &bars, chart), &expected, &what);
                     compared += 1;
                 }
             }
@@ -4553,8 +4562,12 @@ fn a_request_security_timeframe_chosen_by_an_input_follows_the_selected_option()
     audit_standalone_wasm(&wasm).expect("importless");
     let bars = spaced_walk(400, 3_600_000, true);
     let mut module = StandaloneWasm::new(&wasm);
-    let mut evaluate =
-        |params: &str| module.evaluate(&wire(&format!("\"params\":{{{params}}},"), &bars));
+    let mut evaluate = |params: &str| {
+        module.evaluate(&wire(
+            &format!("\"timeframe\":\"60\",\"params\":{{{params}}},"),
+            &bars,
+        ))
+    };
 
     for (index, option) in ["60", "240", "D", ""].into_iter().enumerate() {
         let got = posture_signals(
@@ -4899,7 +4912,7 @@ fn a_request_payload_at_the_edge_builds_and_serves_every_selection() {
     for (index, option) in ["60", "240", "D"].into_iter().enumerate() {
         let got = module
             .evaluate(&wire(
-                &format!("\"params\":{{\"trend_timeframe\":{index}}},"),
+                &format!("\"timeframe\":\"60\",\"params\":{{\"trend_timeframe\":{index}}},"),
                 &bars,
             ))
             .expect("a servable option");
@@ -5149,7 +5162,7 @@ fn a_compound_request_security_expression_matches_the_reference_interpreter() {
                 expected.len() > 3,
                 "{what}: the fixture must actually trade"
             );
-            assert_same_signals(&posture_of(&wasm, &bars), &expected, &what);
+            assert_same_signals(&posture_on(&wasm, &bars, "60"), &expected, &what);
             compared += 1;
         }
     }
@@ -6234,6 +6247,27 @@ fn params(inputs: &[(&str, i64)]) -> String {
 }
 
 #[test]
+fn timestamp_literals_follow_zone_transitions_in_an_indicator() {
+    // A strategy declaration forces broker output even with the indicator option.
+    let source = r#"indicator("Civil dates")
+h = bar_index % 5
+plot(timestamp("America/New_York", 2024, 3, 10, h, 30))
+plot(timestamp("US/Eastern", 2024, 11, 3, h, 30))
+"#;
+    let bars = spaced_walk(10, 3_600_000, true);
+    let wasm = compile_standalone_wasm_indicator(source).expect("literal timestamp zones");
+    audit_standalone_wasm(&wasm).expect("importless");
+    let mut module = StandaloneWasm::new(&wasm);
+    for plot in 0..2 {
+        let got = module
+            .evaluate_plot(&wire("\"timeframe\":\"60\",", &bars), plot, bars.len())
+            .expect("evaluates");
+        let expected = vm_plot(source, plot, &bars, "60", &[]).expect("interpreter");
+        assert_same_values(&got, &expected, "named timezone");
+    }
+}
+
+#[test]
 fn request_ta_engine_functions_compile_importless_and_match_the_interpreter() {
     let bars = spaced_walk(420, 3_600_000, true);
     for expression in REQUEST_ENGINE_EXPRESSIONS {
@@ -6263,7 +6297,7 @@ fn request_ta_engine_functions_compile_importless_and_match_the_interpreter() {
     audit_standalone_wasm(&wasm).expect("importless");
     let expected = vm_posture(source, 0, &bars, "60");
     assert!(expected.len() > 3, "the fixture must trade");
-    assert_same_signals(&posture_of(&wasm, &bars), &expected, "rsi posture");
+    assert_same_signals(&posture_on(&wasm, &bars, "60"), &expected, "rsi posture");
 }
 
 #[test]
@@ -6718,7 +6752,7 @@ fn requests_with_engine_functions_the_module_cannot_resample_still_refuse() {
         for (what, symbol, timeframe) in [
             ("another symbol", "\"NASDAQ:AAPL\"", "\"240\""),
             ("a signed week count", "syminfo.tickerid", "\"+2W\""),
-            ("a zero week count", "syminfo.tickerid", "\"0W\""),
+            ("a padded week count", "syminfo.tickerid", "\"02W\""),
         ] {
             let source = format!(
                 "indicator(\"S\")\nh = request.security({symbol}, {timeframe}, {expression})\nplot(na(h) ? 0 : 1)\n"

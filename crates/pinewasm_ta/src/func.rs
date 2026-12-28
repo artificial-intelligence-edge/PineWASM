@@ -213,13 +213,11 @@ pub enum TaFunc {
     /// in an uptrend and `+1` in a downtrend.
     /// Tuple-returning (arity 2).
     Supertrend,
-    /// `timeframe.change(timeframe)` — `bool`: `true` on the first chart bar
-    /// of each new higher-timeframe bucket. The `timeframe` argument is a
-    /// const string; the compiler bakes its length in seconds as the single
-    /// const param. Bucketing is epoch-anchored fixed-width (`floor(time_ms /
-    /// (tf_seconds · 1000))`); calendar-aligned week and month starts are not
-    /// implemented. Stateful per call site (remembers the previous bar's
-    /// bucket id). No runtime operands.
+    /// Legacy fixed-width bucket change. One constant parameter gives the
+    /// period in seconds. This operation returns true on the first call and
+    /// whenever the epoch-based bucket changes. No runtime operands.
+    /// The compiler lowers new `timeframe.change` calls to comparisons of
+    /// `time(timeframe)` with per-site state and returns false on the first call.
     TimeframeChange,
     /// `ta.valuewhen` with an `int` source; shares the float engine state but
     /// preserves the source's result type at the bytecode boundary.

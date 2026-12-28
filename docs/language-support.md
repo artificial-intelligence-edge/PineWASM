@@ -1941,7 +1941,7 @@ shadow one (see Declarations).
 | `ohlc4`     | `(open + high + low + close) / 4` (`float`)        |
 | `hlcc4`     | `(high + low + close + close) / 4` (`float`)       |
 | `time`      | Bar open time, epoch ms (`int`)                    |
-| `time_close`| Bar close time, epoch ms (`int`)                   |
+| `time_close`| Bar close time, epoch ms (`int`). Within a same-symbol request this reads the [requested closing time](runtime.md#requested-expressions-that-run-as-programs) when the clock is known.                   |
 | `timenow`   | Deterministic: last bar's close time (`int`)       |
 | `last_bar_index` | `bar_index` of the run's last bar (`int`)     |
 | `last_bar_time`  | `time` of the run's last bar (`int`)          |
@@ -1993,12 +1993,17 @@ builtin-series reads (no new opcode), all **per-run constants** except the
   `timeframe.in_seconds(tf)` (`int`; e.g. `"1W"` → 604800, and a month
   2,628,003 seconds, so `"3M"` → 7884009) and
   `timeframe.from_seconds(seconds)` (`string`) are pure builtins.
+  In a script, write a positive whole number of minutes or a count with
+  `S`, `D`, `W` or `M`. A unit alone stands for one. Use `"240"` for
+  four hours. Existing case folding is preserved, so `"60m"` still means
+  60 months in PineWASM. See the [runtime guide](runtime.md).
   `timeframe.from_seconds` rounds up to a timeframe a chart can use: a week is
   `"1W"`, 90 seconds is `"2"`, 1.5 days is `"2D"`, an exact number of
   2,628,003-second months under a year is that many months (`"3M"`), a year is
   `"12M"`, and `na` gives `"0D"` (see [`runtime.md`](runtime.md)).
-  The length by which a request's timeframe is compared with the chart's, and the
-  close times of bars, keep a 30-day month.
+  Request comparisons use a 30-day month. The interpreter and standalone
+  WebAssembly modules use the exchange calendar to find the closing time
+  of a weekly or monthly chart bar.
 - `syminfo.basecurrency`/`.currency`/`.description`/`.country`/`.industry`/
   `.sector`/`.type`/`.root`/`.prefix`/`.session`/`.timezone`/`.volumetype`/
   `.main_tickerid` (`string`) and `.mintick`/`.pointvalue`/`.mincontract`
@@ -2009,15 +2014,15 @@ builtin-series reads (no new opcode), all **per-run constants** except the
   continuous regular session, plus `time_tradingday` (`int`). The first four and
   `time_tradingday` are `E0244` in a `request.security` expression. The
   `session.regular`/`session.extended` `const string` tokens complete the
-  namespace. `timeframe.change(tf)` (`series bool`) is `true` on the first
-  chart bar of each `tf` bucket: exactly when `time(tf)` opens a new one, so
+  namespace. `timeframe.change(tf)` (`series bool`) is `false` on the first
+  call and `true` when `time(tf)` opens a new bucket on a later call. Thus
   calendar months, quarters and years start on the first trading day, weeks
   start on Monday, and fixed widths follow the exchange clock (from the open of
   a day session such as `0930-1600`, for a width under a day), as
   `request.security` resamples. A day opens at the exchange's midnight, not
-  at a session open the evening before. On
-  a timeframe no longer than the chart's, every bar is a change, so a host
-  must set `MarketData.timeframe`. `tf` is a `series string`; a literal, `const`,
+  at a session open the evening before. On a timeframe no longer than the
+  chart's, every bar after the first is a change. Hosts must set
+  `MarketData.timeframe`. `tf` is a `series string`. A literal, `const`,
   input or computed one all lower onto `time(tf)`. With no argument,
   `timeframe.in_seconds()` measures the chart timeframe.
 
@@ -3243,9 +3248,9 @@ assignment.
 | E0239 | error | Enum error. A duplicate enum name, a duplicate member within one enum, an enum with the name of a built-in type or namespace (`enum ta`), or a reference to a member that the enum does not declare (`Signal.typo`). (`E0236`/`E0237` are the type-declaration and field/method-resolution errors, described in the [User-defined types](#user-defined-types) section.) |
 | E0240 | error | Script-kind conflict: a script declares more than one of `indicator(...)`, `strategy(...)`, `library(...)` (they are mutually exclusive) |
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
-| E0242 | error | A request in local scope or under unresolved if/switch control, or a changing selector, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, an out-of-range constant timeframe, an invalid `barmerge.*` flag, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. |
+| E0242 | error | A request in local scope or under unresolved if/switch control, or a changing selector, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, a malformed or out-of-range constant timeframe, an invalid `barmerge.*` flag, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. |
 | E0243 | error | Library/import/export error: an unresolved `import` (path absent from the provided source map), an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, an imported export that depends on a library-global object, or a library source that fails to parse/oversized |
-| E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. A [changing selector](runtime.md#prices-selected-on-each-execution) accepts only one unmodified price source. With fixed selectors on the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a read of when a requested bar closes, which PineWASM does not settle (`time_close`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, another request, `ta.pivot_point_levels`, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
+| E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. A [changing selector](runtime.md#prices-selected-on-each-execution) accepts only one unmodified price source. With fixed selectors on the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a projected close, trading day or confirmation flag (`time_close(...)`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, another request, `ta.pivot_point_levels`, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
 | E0245 | error | Order-flow footprint accessor error (`footprint.*` / `volume_row.*`): wrong arity, a receiver that is not the expected footprint/volume-row object, or named arguments where the interface is positional |
 | E0246 | error | Restriction on a chart-feed-only `request.*` interface. `request.footprint` is positional; `request.security_lower_tf` accepts its seven canonical positional/named parameters but requires the chart's own symbol, a constant timeframe, and a plain price-source expression. |
 | E0247 | error | `ta.pivot_point_levels` pivot-system argument error: the type argument is not a constant string literal, or names an unsupported pivot system |

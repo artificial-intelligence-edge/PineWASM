@@ -134,7 +134,7 @@ pub(crate) mod standalone_wasm {
     pub const FILL_TIMEFRAME: u32 = 10;
     /// A civil part of a time in a fixed timezone (`runtime/src/calendar.rs`).
     pub const CALENDAR: u32 = 11;
-    /// The time of a `timestamp` call's fields, in UTC or a fixed timezone
+    /// The time of a `timestamp` call's fields, in UTC or a literal timezone
     /// (`runtime/src/calendar.rs`).
     pub const TIMESTAMP: u32 = 12;
     /// The handle a `timeframe.period` compared with known strings loads
@@ -146,16 +146,19 @@ pub(crate) mod standalone_wasm {
     /// The bucket of every bar of each calendar week and month lane, which
     /// [`FILL_SECURITY_LANES`] resamples by.
     pub const FILL_CALENDAR_BUCKETS: u32 = 15;
-    pub const COUNT: u32 = 16;
+    /// The private lane of chart closing times.
+    pub const FILL_CHART_CLOSE: u32 = 16;
+    pub const COUNT: u32 = 17;
     /// Members a module keeps only when it calls them; the rest of the
     /// family is kept in every standalone WebAssembly module.
-    pub const OPTIONAL: [u32; 6] = [
+    pub const OPTIONAL: [u32; 7] = [
         FILL_TIMEFRAME,
         CALENDAR,
         TIMESTAMP,
         FILL_PERIOD,
         FILL_SECURITY_LANES,
         FILL_CALENDAR_BUCKETS,
+        FILL_CHART_CLOSE,
     ];
 }
 
@@ -288,6 +291,7 @@ const STANDALONE_WASM_EXPORT_NAMES: [&str; standalone_wasm::COUNT as usize] = [
     "standalone_wasm_fill_period",
     "standalone_wasm_fill_security_lanes",
     "standalone_wasm_fill_calendar_buckets",
+    "standalone_wasm_fill_chart_close",
 ];
 
 /// Which build of the runtime crate a blob is, and so which export

@@ -117,6 +117,7 @@ fn changing_to_an_invalid_or_lower_period_fails_on_the_first_affected_bar() {
     for (period, kind) in [
         ("'1'", RuntimeErrorKind::SecurityTimeframeBelowChart),
         ("'bad'", RuntimeErrorKind::Unsupported),
+        ("'4H'", RuntimeErrorKind::Unsupported),
         ("na", RuntimeErrorKind::Unsupported),
     ] {
         let program = request(

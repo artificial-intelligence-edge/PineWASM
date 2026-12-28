@@ -684,11 +684,40 @@ fn timestamp_calls_match_the_interpreter() {
 }
 
 #[test]
-fn a_timestamp_without_a_fixed_literal_timezone_still_needs_a_host() {
-    // An IANA zone, whose clocks change, and a timezone chosen at run time
-    // keep `host.vm`, as for a calendar call.
+fn timestamp_literals_follow_zone_transitions_in_a_strategy() {
+    let source = r#"strategy("Civil dates", initial_capital = 100000)
+h = bar_index % 5
+start = timestamp("America/New_York", 2024, 3, 10, 2, 30)
+stop = timestamp("US/Eastern", 2024, 11, 3, 1, 30)
+plot(start, "spring gap")
+plot(stop, "earlier occurrence")
+plot(timestamp("America/New_York", 2024, 3, 10, h, 30), "spring")
+plot(timestamp("America/New_York", 2024, 11, 3, h, 30), "fall")
+plot(timestamp(" Australia/Lord_Howe ", 2024, 10, 6, h, 15), "half hour")
+plot(timestamp("Europe/Berlin", 2060, 3, 28, h, 15), "future")
+plot(timestamp("Asia/Kathmandu", 1986, 1, 1, h, 10), "historical")
+int d = h == 2 ? na : 1
+plot(timestamp("America/New_York", 2024, 11, d, h, 15), "missing field")
+plot(timestamp("Etc/GMT+5", 2024, 7, 1, h, 0), "constant offset")
+plot(timestamp("America/New_York", 292278994, 8, 16, 0, 0), "near the limit")
+plot(timestamp("America/New_York", 292278995, 1, 1, 0, 0), "out of range")
+if time >= start and time < stop
+    strategy.entry("L", strategy.long)
+if time >= stop
+    strategy.close("L")
+"#;
+    let mut bars = walk(8, 1_710_046_800_000, HOUR);
+    bars.extend(walk(8, 1_730_601_000_000, HOUR));
+    let wasm = build(source).expect("literal timestamp zones in a strategy");
+    let traded = assert_matches_interpreter_on(source, &wasm, &bars, "60", "Asia/Tokyo", "");
+    assert!(traded > 0, "the fixture must trade");
+}
+
+#[test]
+fn a_timestamp_without_a_known_literal_timezone_still_needs_a_host() {
+    // An unknown zone or a timezone chosen at run time keeps the host.
     for call in [
-        "timestamp(\"America/New_York\", 2024, 1, 1, 0, 0)",
+        "timestamp(\"No/Such_Zone\", 2024, 1, 1, 0, 0)",
         "timestamp(close > open ? \"UTC\" : \"UTC+3\", 2024, 1, 1, 0, 0)",
         "timestamp(syminfo.timezone, 2024, 1, 1, 0, 0)",
     ] {
@@ -709,9 +738,8 @@ fn a_timestamp_without_a_fixed_literal_timezone_still_needs_a_host() {
     }
 }
 
-/// A `timestamp` in a timezone is charged for its literal as a calendar call
-/// is: a thousand calls a bar fit with `"UTC"` and do not with a literal of
-/// a thousand and one bytes that also reads as UTC.
+/// A thousand calls per bar fit with a short fixed or named zone. Padding
+/// either literal to 1,001 bytes exhausts the instruction budget.
 #[test]
 fn a_timestamp_is_charged_for_its_timezone_literal() {
     let bars = walk(2, JAN_2024, HOUR);
@@ -722,7 +750,13 @@ fn a_timestamp_is_charged_for_its_timezone_literal() {
         )
     };
     let long = format!("UTC{}", " ".repeat(998));
-    for (timezone, fits) in [("UTC", true), (long.as_str(), false)] {
+    let named = format!("America/New_York{}", " ".repeat(985));
+    for (timezone, fits) in [
+        ("UTC", true),
+        ("America/New_York", true),
+        (long.as_str(), false),
+        (named.as_str(), false),
+    ] {
         let source = source(timezone);
         let wasm = build(&source).expect("compiles");
         if fits {
@@ -749,6 +783,41 @@ fn a_timestamp_is_charged_for_its_timezone_literal() {
             "{got:?}"
         );
     }
+}
+
+#[test]
+fn timeframe_change_needs_a_previous_call() {
+    let bars = walk(25, JAN_2024, HOUR / 12);
+    // The second site first runs at 01:00, just as the first site sees a
+    // change. At 02:00 both sites have a previous hour to compare against.
+    let source = concat!(
+        "strategy(\"Changes\")\n",
+        "plot(timeframe.change(\"60\") ? 1 : 0)\n",
+        "bool later = false\n",
+        "if bar_index >= 12\n",
+        "    later := timeframe.change(\"60\")\n",
+        "plot(later ? 1 : 0)\n",
+        "plot(timeframe.change(\"1\") ? 1 : 0)\n",
+    );
+    let result = run(
+        &compile_csil(source),
+        &market_data(&bars, "5"),
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.plots.len(), 3);
+    for bar in 0..bars.len() {
+        let expected = [bar == 12 || bar == 24, bar == 24, bar > 0];
+        for (series, flag) in result.plots.iter().zip(expected) {
+            assert_eq!(
+                cell(&series.values[bar]),
+                Some(f64::from(flag)),
+                "bar {bar}"
+            );
+        }
+    }
+    let wasm = build_as(source, StandaloneWasmModuleType::Indicator).expect("compiles");
+    assert_matches_interpreter(source, &wasm, &bars, "5");
 }
 
 /// `timeframe.change` and `time` over a fixed-width literal, in a module and
@@ -811,7 +880,7 @@ fn a_fixed_timeframe_change_matches_the_interpreter() {
 fn a_blank_timeframe_change_is_the_chart_period() {
     // The interpreter's `time` reads a timeframe that trims to nothing as
     // the chart's own: the bar's open time, with no bucket and no charge.
-    // So every bar is a change, and a module needs no `timeframe` field.
+    // Every bar after the first changes. No `timeframe` field is needed.
     let hourly = walk(80, JAN_2024 + 13 * HOUR, HOUR);
     for timeframe in ["", " "] {
         let source = format!(
@@ -1243,6 +1312,17 @@ fn timeframe_in_seconds_of_a_known_string_matches_the_interpreter() {
             // The declared default, then every option chosen.
             traded += assert_matches_interpreter(KNOWN_TIMEFRAMES, &wasm, &bars, chart);
             for (index, text) in KNOWN_TIMEFRAME_OPTIONS.into_iter().enumerate() {
+                if text == " 2h " {
+                    let fields = format!("\"timeframe\":\"{chart}\",\"include_results\":true,");
+                    let query = request(&bars, &fields).replacen(
+                        "\"params\":{}",
+                        &format!("\"params\":{{\"higher_timeframe\":{index}}}"),
+                        1,
+                    );
+                    let error = evaluate(&wasm, query.as_bytes()).expect_err("invalid option");
+                    assert!(error.contains("timeframe is not available"), "{error}");
+                    continue;
+                }
                 traded += assert_matches_interpreter_choosing(
                     KNOWN_TIMEFRAMES,
                     &wasm,
@@ -1300,10 +1380,19 @@ fn timeframe_in_seconds_of_held_text_matches_the_interpreter() {
                 .inputs
                 .insert(0, pinewasm_hir::InputValue::String(held.to_string()));
             let expected = run(&compile_csil(source), &data, &options);
-            assert!(expected.errors.is_empty(), "{:?}", expected.errors);
             let fields = format!(
                 "\"timeframe\":\"{chart}\",\"include_results\":true,\"mincontract\":0.001,"
             );
+            if held == "x" {
+                assert!(expected.errors[0]
+                    .message
+                    .contains("invalid timeframe \"x\""));
+                let error = evaluate(&wasm, request(&bars, &fields).as_bytes())
+                    .expect_err("invalid held timeframe");
+                assert!(error.contains("timeframe is not available"), "{error}");
+                continue;
+            }
+            assert!(expected.errors.is_empty(), "{:?}", expected.errors);
             let out = evaluate(&wasm, request(&bars, &fields).as_bytes())
                 .unwrap_or_else(|error| panic!("{held:?} on {chart}: {error}"));
             let actual: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
@@ -2123,4 +2212,154 @@ fn a_request_no_longer_than_the_charts_runs_on_any_session_and_zone() {
         "Australia/Adelaide",
         "24x7",
     );
+}
+
+#[test]
+fn intraday_closes_stop_at_the_exchange_session_end_in_both_module_types() {
+    for module_type in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let wasm = build_as(CHART_TIMEFRAME, module_type).expect("chart closes");
+        // Seven hourly bars starting at 09:30, on either side of the
+        // spring clock change. Only the last bar is half an hour long.
+        for start in [1_709_908_200_000, 1_710_163_800_000] {
+            let bars = walk(7, start, HOUR);
+            assert_matches_interpreter_on(
+                CHART_TIMEFRAME,
+                &wasm,
+                &bars,
+                "60",
+                "America/New_York",
+                "0930-1600:23456",
+            );
+        }
+    }
+}
+
+#[test]
+fn chart_close_and_timenow_follow_the_exchange_week_or_month_in_both_module_types() {
+    const SOURCE: &str = concat!(
+        "strategy(\"Calendar closes\")\n",
+        "plot(time_close)\n",
+        "plot(timenow)\n",
+    );
+    // February 2024 has a leap day. June's final session is on Friday
+    // the 28th, and a fixed 30D bar keeps its width across the March DST change.
+    let stock = "0930-1600:23456";
+    for kind in [
+        StandaloneWasmModuleType::Indicator,
+        StandaloneWasmModuleType::Strategy,
+    ] {
+        let wasm = build_as(SOURCE, kind).expect("chart closes");
+        for (tf, zone, hours, open, close) in [
+            ("M", "UTC", "24x7", 1_706_745_600_000, 1_709_251_200_000_i64),
+            (
+                "M",
+                "America/New_York",
+                stock,
+                1_717_421_400_000,
+                1_719_604_800_000,
+            ),
+            (
+                "W",
+                "America/New_York",
+                stock,
+                1_717_421_400_000,
+                1_717_790_400_000,
+            ),
+            (
+                "30D",
+                "America/New_York",
+                "24x7",
+                1_709_044_200_000,
+                1_711_636_200_000,
+            ),
+        ] {
+            let bars = walk(1, open, DAY);
+            let input = request(
+                &bars,
+                &format!(
+                    "\"timeframe\":\"{tf}\",\"timezone\":\"{zone}\",\"session_hours\":\"{hours}\",\"include_results\":true,"
+                ),
+            );
+            let out = evaluate(&wasm, input.as_bytes()).expect("calendar bar");
+            let result: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            for plot in 0..2 {
+                assert_eq!(
+                    result["plots"][plot][0].as_f64(),
+                    Some(close as f64),
+                    "{tf}, {zone}"
+                );
+            }
+            assert_matches_interpreter_on(SOURCE, &wasm, &bars, tf, zone, hours);
+        }
+        let invalid = request(
+            &walk(1, JAN_2024, DAY),
+            "\"timeframe\":\"M\",\"timezone\":\"Missing/Zone\",",
+        );
+        let error = evaluate(&wasm, invalid.as_bytes()).unwrap_err();
+        assert!(error.contains("time_close needs a fixed offset"), "{error}");
+    }
+}
+
+/// Monthly bars stamped at 00:00 UTC, which is 09:00 in Tokyo and 01:00 in
+/// London's summer. The module groups them by the month that they are of.
+#[test]
+fn a_quarter_holds_its_own_months_east_of_greenwich() {
+    const SOURCE: &str = concat!(
+        "strategy(\"Quarters\")\n",
+        "plot(request.security(syminfo.tickerid, \"1M\", close))\n",
+        "plot(request.security(syminfo.tickerid, \"3M\", close))\n",
+    );
+    let wasm = build(SOURCE).expect("quarters");
+    let mut bars = walk(12, JAN_2024, DAY);
+    for (bar, month) in bars.iter_mut().zip(1..) {
+        bar.time = pinewasm_tz::days_from_civil(2024, month, 1) * DAY;
+    }
+    for zone in ["Asia/Tokyo", "Europe/London", "UTC", "America/New_York"] {
+        for session in ["24x7", "0900-1700:23456"] {
+            let fields = format!(
+                "\"timeframe\":\"M\",\"timezone\":\"{zone}\",\"session_hours\":\"{session}\",\"include_results\":true,"
+            );
+            let out = evaluate(&wasm, request(&bars, &fields).as_bytes()).expect("quarters");
+            let result: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            for (bar, own) in bars.iter().enumerate() {
+                let quarter = ((bar + 1) / 3 * 3).checked_sub(1);
+                let label = format!("{zone}, {session}, month {bar}");
+                assert_eq!(result["plots"][0][bar].as_f64(), Some(own.close), "{label}");
+                assert_eq!(
+                    result["plots"][1][bar].as_f64(),
+                    quarter.map(|end| bars[end].close),
+                    "{label}"
+                );
+            }
+            assert_matches_interpreter_on(SOURCE, &wasm, &bars, "M", zone, session);
+        }
+    }
+}
+
+#[test]
+fn malformed_timeframe_options_never_become_daily_values() {
+    for read in [
+        "timeframe.in_seconds(tf)",
+        "request.security(syminfo.tickerid, tf, close)",
+    ] {
+        let source = format!(
+            "strategy(\"Clock\")\ntf=input.timeframe(\"240\", \"Clock\", options=[\"240\", \"4H\"])\nplot({read})\n"
+        );
+        let wasm = build(&source).expect("valid default");
+        let input = request(
+            &walk(16, JAN_2024, HOUR),
+            "\"timeframe\":\"60\",\"include_results\":true,",
+        );
+        let selected = input.replacen("\"params\":{}", "\"params\":{\"clock\":1}", 1);
+        let first = evaluate(&wasm, input.as_bytes()).expect("240 is four hours");
+        let result = evaluate(&wasm, selected.as_bytes());
+        assert!(
+            result.is_err_and(|error| error.contains("timeframe is not available")),
+            "{read} used an invalid choice"
+        );
+        assert_eq!(evaluate(&wasm, input.as_bytes()).unwrap(), first);
+    }
 }

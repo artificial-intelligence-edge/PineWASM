@@ -34,8 +34,8 @@
 //! ([`Statements::shared_change`]). It can read them, and change what it makes
 //! itself.
 //!
-//! PineWASM does not settle when a requested bar ends, so a program that reads
-//! something that depends on it is refused as well ([`expression_effect`]).
+//! The requested clock supplies bare `time_close`. Confirmation flags, trading
+//! days and projected closing times are refused ([`expression_effect`]).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -1919,7 +1919,7 @@ fn expression_effect(expr: &HirExpr) -> Option<String> {
         } => return Some(bar_end("time_close")),
         HirExprKind::ReadBuiltin { series, .. }
         | HirExprKind::ReadBuiltinDynamic { series, .. }
-            if series.needs_bar_end() =>
+            if series.needs_bar_end() && *series != pinewasm_hir::BuiltinSeries::TimeClose =>
         {
             return Some(bar_end(series.name()));
         }
@@ -1928,7 +1928,7 @@ fn expression_effect(expr: &HirExpr) -> Option<String> {
             if series.marks_session_bar() =>
         {
             return Some(format!(
-                "`{}`, and PineWASM does not follow the sessions of the requested bars. `timeframe.change(\"1D\")` is true on the first bar of a day",
+                "`{}`, and PineWASM does not follow the sessions of the requested bars. `timeframe.change(\"1D\")` marks each new day after the first",
                 series.name()
             ));
         }

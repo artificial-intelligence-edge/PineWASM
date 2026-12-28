@@ -252,8 +252,28 @@ fn runs_every_bar(analysis: &Analysis, on_cycle: &[bool], block: usize) -> bool 
         && !reaches(Some(block), &|node| analysis.term[node] == Term::Return)
 }
 
+/// How a standalone module converts the wall clock of a `timestamp` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimestampZone {
+    Utc,
+    Fixed(i32),
+    /// A literal's transitions from the same database as the interpreter.
+    Rules(&'static [u8]),
+}
+
+impl TimestampZone {
+    fn literal(name: &str) -> Option<Self> {
+        match pinewasm_tz::resolve(name)? {
+            pinewasm_tz::TimeZone::Fixed(offset) => Some(Self::Fixed(offset)),
+            pinewasm_tz::TimeZone::Rules(_) => {
+                Some(Self::Rules(pinewasm_tz::bundled_tzif(name)?.1))
+            }
+        }
+    }
+}
+
 /// A host read the module answers from the request's `timeframe` field, or
-/// a calendar call in a fixed timezone it computes itself.
+/// a calendar or timestamp call it computes itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChartSite {
     /// `timeframe.multiplier`, a `timeframe.is*` predicate, `time_close` or
@@ -287,16 +307,12 @@ pub(crate) enum ChartSite {
         extra: u64,
     },
     /// `timestamp(year, month, day, hour, minute, second)` in UTC, or
-    /// `timestamp(timezone, ...)` with a fixed-offset timezone literal.
+    /// `timestamp(timezone, ...)` with a fixed-offset or IANA timezone literal.
     Timestamp {
-        /// Seconds east of UTC; 0 for the UTC form.
-        offset: i64,
+        zone: TimestampZone,
         /// What the call costs the VM beyond its dispatch unit, as
         /// for [`ChartSite::Calendar`]; 0 for the UTC form.
         extra: u64,
-        /// Whether the call is the timezone form, whose literal sits under
-        /// the six fields.
-        zoned: bool,
     },
 }
 
@@ -306,8 +322,8 @@ pub(crate) enum ChartSite {
 pub(crate) struct TimeframeSeconds {
     /// The string's canonical constant-pool handle.
     pub handle: u32,
-    /// The call's result ([`string_timeframe_seconds`]).
-    pub seconds: i64,
+    /// The call's result, or None for a malformed string ([`string_timeframe_seconds`]).
+    pub seconds: Option<i64>,
     /// What the call costs the interpreter beyond its dispatch unit: a unit
     /// per byte of the string after the first (`charge_pure_string_work`).
     pub extra: u64,
@@ -525,6 +541,9 @@ impl ServableTimeframe {
 /// month in the spelling [`CalendarTimeframe::parse`] accepts, otherwise
 /// the fixed width [`servable_timeframe_seconds`] reads, or neither.
 pub(crate) fn servable_timeframe(timeframe: &str) -> ServableTimeframe {
+    if pinewasm_hir::check_script_timeframe(timeframe).is_err() {
+        return ServableTimeframe::Unservable;
+    }
     if let Some(calendar) = CalendarTimeframe::parse(timeframe) {
         return ServableTimeframe::Calendar(calendar);
     }
@@ -1287,6 +1306,16 @@ impl StandaloneWasmProjection {
             })
     }
 
+    /// The private lane of chart closing times follows all request lanes.
+    pub fn reads_chart_closes(&self) -> bool {
+        self.chart_site.values().any(|site| {
+            matches!(
+                site,
+                ChartSite::Builtin(BuiltinSeries::TimeClose | BuiltinSeries::Timenow)
+            )
+        })
+    }
+
     /// Whether a served site calls the runtime's calendar function.
     pub fn calls_calendar(&self) -> bool {
         self.chart_site
@@ -1405,9 +1434,8 @@ impl StandaloneWasmProjection {
                     served.push((
                         pc,
                         ChartSite::Timestamp {
-                            offset: 0,
+                            zone: TimestampZone::Utc,
                             extra: 0,
-                            zoned: false,
                         },
                     ));
                 }
@@ -1431,15 +1459,14 @@ impl StandaloneWasmProjection {
                 {
                     let timezone = pushed_literal(code, analysis, &leaders, pc, 7)
                         .and_then(|handle| program.constants.get(handle));
-                    // A fixed offset only, as for a calendar call.
-                    let fixed = timezone.and_then(|tz| Some((tz, pinewasm_tz::parse_fixed(tz)?)));
-                    if let Some((timezone, offset)) = fixed {
+                    if let Some((timezone, zone)) =
+                        timezone.and_then(|tz| Some((tz, TimestampZone::literal(tz)?)))
+                    {
                         served.push((
                             pc,
                             ChartSite::Timestamp {
-                                offset: i64::from(offset),
+                                zone,
                                 extra: timezone.len().saturating_sub(1) as u64,
-                                zoned: true,
                             },
                         ));
                     }
@@ -1640,7 +1667,11 @@ impl StandaloneWasmProjection {
                         let text = program.constants.get(handle as usize)?;
                         Some(TimeframeSeconds {
                             handle,
-                            seconds: string_timeframe_seconds(text),
+                            // Keep the handle so only a call that actually reads
+                            // this option fails. Never lower a bad unit as daily.
+                            seconds: pinewasm_hir::check_script_timeframe(text)
+                                .ok()
+                                .map(|()| string_timeframe_seconds(text)),
                             extra: text.len().saturating_sub(1) as u64,
                         })
                     })

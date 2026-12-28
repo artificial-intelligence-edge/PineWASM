@@ -751,7 +751,7 @@ pub extern "C" fn standalone_wasm_set_status_error(code: i32) {
             b"Indicator failure: standalone WebAssembly groups bars only on a fixed-offset exchange clock or a time zone the module carries, and this request's timezone is neither",
         ]),
         status::SECURITY_CALENDAR_CHART => set_err(&[
-            b"Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks or months yet",
+            b"Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks",
         ]),
         status::SECURITY_BAR_OUTSIDE_SESSION => set_err(&[
             b"Indicator failure: a bar opens outside this market's session, so no requested bucket holds it",
@@ -1829,7 +1829,7 @@ pub unsafe extern "C" fn standalone_wasm_fill_security_lanes(
 ///
 /// For a nonzero `len`, `ptr..ptr + len` must be readable for the rest of
 /// the instance's life: the emitted entry point passes its static tables.
-unsafe fn zone_table(ptr: *const u8, len: usize) -> &'static [u8] {
+pub(crate) unsafe fn zone_table(ptr: *const u8, len: usize) -> &'static [u8] {
     if len == 0 || ptr.is_null() {
         return &[];
     }
@@ -1996,26 +1996,32 @@ fn calendar_buckets(
     check_nominal_closes(exchange.chart.seconds, bars, lane_addr)?;
     let zone = exchange.calendar_grouping(calendar)?;
     let chart_seconds = exchange.chart.seconds;
-    // In months, a daily bar has the day of the session that it covers
-    // (`month_day_end` in the interpreter's resampler).
+    // What dates a bar (`BarDates` in the interpreter's resampler).
     let by_day = chart_seconds == 86_400 && matches!(calendar, Calendar::Months(_));
-    let day_end = exchange.session.day_end().filter(|_| by_day);
+    let covered = exchange.session.daily_hours().filter(|_| by_day);
+    let period = exchange.calendar_period();
     for bar in 0..bars {
         let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
-        let (open, offset) = if let Some(day_end) = day_end {
-            let day = pinewasm_tz::covered_day(&zone, day_end, open);
-            (day.saturating_mul(86_400_000), 0)
+        let dated = |day: i64| (day.saturating_mul(86_400_000), 0);
+        let (instant, offset) = if let Some(hours) = covered {
+            dated(hours.date_of(&zone, open))
         } else {
-            // The exchange's offset at the bar's nominal close
-            // (`calendar_month_bucket_id`, `calendar_week_bucket_id`).
-            let close = open
-                .saturating_add(chart_seconds.saturating_mul(1000))
-                .saturating_sub(1);
-            (open, i64::from(zone.offset_at(close.div_euclid(1000))))
+            let width = chart_seconds.saturating_mul(1000);
+            let Some(close) = exchange.session.chart_close(&zone, open, width, period) else {
+                set_err(&[b"timeframe close time exceeds the i64 timestamp range"]);
+                return Err(SecurityError::Request);
+            };
+            if let Some(period) = period {
+                dated(exchange.session.last_date(&zone, open, period))
+            } else {
+                // The exchange's offset at the bar's close.
+                let close = close.saturating_sub(1);
+                (close, i64::from(zone.offset_at(close.div_euclid(1000))))
+            }
         };
         store_i64(
             lane_addr(out, bar),
-            calendar_bucket_id(open, chart_seconds, offset, calendar),
+            calendar_bucket_id(instant, offset, calendar),
         );
     }
     Ok(())
@@ -2129,6 +2135,19 @@ struct Exchange {
 }
 
 impl Exchange {
+    /// The weeks or months of the chart, `None` for bars of a fixed width
+    /// (`MarketData::calendar_period`).
+    fn calendar_period(self) -> Option<pinewasm_tz::CalendarPeriod> {
+        use pinewasm_tz::CalendarPeriod;
+        if self.chart.flags & timeframe_flag::MONTHLY != 0 {
+            Some(CalendarPeriod::Months(self.chart.multiplier))
+        } else if self.chart.flags & timeframe_flag::WEEKLY != 0 {
+            Some(CalendarPeriod::Weeks(self.chart.multiplier))
+        } else {
+            None
+        }
+    }
+
     /// How the bars `0..bars` (opening at `time_at`) are grouped into buckets
     /// of `seconds`, mirroring `pinewasm_vm`'s `MarketData::bucket_refusal`
     /// and `resample` for a module, which has no trading-day lane or
@@ -2166,7 +2185,7 @@ impl Exchange {
         if intraday && clock_changes(&zone, bars, time_at) {
             return Err(SecurityError::Status(status::SECURITY_CLOCK_CHANGE));
         }
-        let continuous = self.session == S::Continuous
+        let continuous = matches!(self.session, S::Continuous(_))
             || (self.session == S::Absent && zone == pinewasm_tz::TimeZone::Fixed(0));
         if continuous || (seconds == 86_400 && self.session.within_one_day()) {
             Ok(Rule::Local { zone, step_ms })
@@ -2186,11 +2205,9 @@ impl Exchange {
         calendar: Calendar,
     ) -> Result<pinewasm_tz::TimeZone<'static>, SecurityError> {
         use pinewasm_tz::SessionShape as S;
-        // The interpreter dates a monthly chart's bar by its open plus a
-        // nominal 30 days, which puts the February and March bars of every
-        // year in one month. It serves that; the module refuses rather than
-        // copy it.
-        if self.chart.flags & timeframe_flag::MONTHLY != 0 {
+        // A weekly grid can straddle a monthly chart bar.
+        if self.chart.flags & timeframe_flag::MONTHLY != 0 && matches!(calendar, Calendar::Weeks(_))
+        {
             return Err(SecurityError::Status(status::SECURITY_CALENDAR_CHART));
         }
         // The interpreter stops a request whose nominal length is below the
@@ -2207,10 +2224,17 @@ impl Exchange {
         let zone = self
             .zone
             .ok_or(SecurityError::Status(status::SECURITY_TIMEZONE_UNSUPPORTED))?;
-        let own = matches!(calendar, Calendar::Weeks(weeks)
-            if self.chart.flags & timeframe_flag::WEEKLY != 0
-                && self.chart.multiplier == i64::from(weeks));
-        let continuous = self.session == S::Continuous
+        let own = match calendar {
+            Calendar::Weeks(weeks) => {
+                self.chart.flags & timeframe_flag::WEEKLY != 0
+                    && self.chart.multiplier == i64::from(weeks)
+            }
+            Calendar::Months(months) => {
+                self.chart.flags & timeframe_flag::MONTHLY != 0
+                    && self.chart.multiplier == i64::from(months)
+            }
+        };
+        let continuous = matches!(self.session, S::Continuous(_))
             || (self.session == S::Absent && zone == pinewasm_tz::TimeZone::Fixed(0));
         if own || continuous || self.session.within_one_day() {
             Ok(zone)
@@ -2285,11 +2309,21 @@ fn session_miss(
 /// else is kept as `None`, for the sites that group on it to refuse), a
 /// session specification, and the chart timeframe.
 fn request_exchange(text: &[u8], zones: &'static [u8]) -> Result<Exchange, ()> {
+    read_exchange(text, zones, true)
+}
+
+fn read_exchange(text: &[u8], zones: &'static [u8], required: bool) -> Result<Exchange, ()> {
     let chart = request_timeframe(text)?;
-    let timezone = request_string_field(text, b"timezone")?
-        .ok_or_else(|| set_err(&[b"missing required field: ", b"timezone"]))?;
-    let session = request_string_field(text, b"session_hours")?
-        .ok_or_else(|| set_err(&[b"missing required field: ", b"session_hours"]))?;
+    let field = |name: &[u8], default: &'static [u8]| match request_string_field(text, name)? {
+        Some(value) => Ok(value),
+        None if required => {
+            set_err(&[b"missing required field: ", name]);
+            Err(())
+        }
+        None => Ok(default),
+    };
+    let timezone = field(b"timezone", b"UTC")?;
+    let session = field(b"session_hours", b"")?;
     let name = utf8_field(timezone, b"timezone")?;
     let zone = match pinewasm_tz::parse_fixed(name) {
         Some(offset) => Some(pinewasm_tz::TimeZone::Fixed(offset)),
@@ -2426,6 +2460,67 @@ fn fill_chart_timeframe(
     store_i64(base + 16, timeframe.flags);
     store_i64(base + 24, timeframe.period_extra);
     Ok(())
+}
+
+/// Fill the private `time_close` lane. Modules without grouped requests have
+/// always accepted just the timeframe. Their optional exchange fields default
+/// to UTC with no declared hours, as in the interpreter.
+///
+/// # Safety
+///
+/// As for [`standalone_wasm_fill_security_lanes`] for the request and zone
+/// table. `out` is the separate, 8-byte-per-bar lane the emitter reserved
+/// after every source and security lane. Only the prepared prefix is written.
+#[no_mangle]
+pub unsafe extern "C" fn standalone_wasm_fill_chart_close(
+    json_ptr: *const u8,
+    json_len: usize,
+    slice_end: u32,
+    out: u32,
+    zones_ptr: *const u8,
+    zones_len: usize,
+) -> i32 {
+    // SAFETY: the same relocated request and static zone table are live for
+    // this call as for the preceding lane fills.
+    let (Some(text), zones) = (unsafe {
+        (
+            request_text(json_ptr, json_len),
+            zone_table(zones_ptr, zones_len),
+        )
+    }) else {
+        return -1;
+    };
+    let Ok(exchange) = read_exchange(text, zones, false) else {
+        return -1;
+    };
+    let period = exchange.calendar_period();
+    // A fixed bar outside a single intraday session only needs its width.
+    // A missing zone must never turn an exchange date into a UTC date.
+    let zone = match exchange.zone {
+        Some(zone) => zone,
+        None if period.is_none()
+            && (exchange.chart.seconds >= 86_400
+                || !matches!(exchange.session, pinewasm_tz::SessionShape::SinglePeriod(_))) =>
+        {
+            pinewasm_tz::TimeZone::Fixed(0)
+        }
+        None => {
+            set_err(&[b"time_close needs a fixed offset or a time zone the module carries"]);
+            return -1;
+        }
+    };
+    let bars = load_u32(OFF_BARS);
+    let time_lane = load_u32(OFF_BUILTIN_BASE) + LANE_TIME * 8 * bars;
+    let width = exchange.chart.seconds.saturating_mul(1000);
+    for bar in 0..slice_end.min(bars) {
+        let open = load_f64(time_lane + bar * 8) as i64;
+        let Some(close) = exchange.session.chart_close(&zone, open, width, period) else {
+            set_err(&[b"timeframe close time exceeds the i64 timestamp range"]);
+            return -1;
+        };
+        store_i64(out + bar * 8, close);
+    }
+    0
 }
 
 /// Why a `request.security` lane was not filled.
@@ -3148,11 +3243,11 @@ fn expr_window(
 /// bars with the same bucket id. Its value is the requested
 /// source over the aggregated bar (open first, high max, low min, close
 /// last, volume summed), or the compound expression evaluated once for the
-/// bucket. With lookahead off a chart bar sees its own bucket only on the
-/// bucket's last bar and the previous bucket before that; with lookahead on
-/// it sees its own bucket's final value throughout. With gaps on a value
-/// appears only on the bar where the visible bucket changes: a bucket's last
-/// bar with lookahead off, its first with lookahead on.
+/// bucket. With lookahead off the chart sees a completed bucket on the
+/// first supplied bar that reaches its close. Without a successor the last
+/// chart bar shows its developing bucket. With lookahead on the final value
+/// is visible throughout the bucket. Gaps on emits only when the visible
+/// bucket changes.
 ///
 /// Returns the budget units the lane's first read charges.
 ///
@@ -3310,6 +3405,7 @@ fn fill_security_lane(
         prev_close: f64::NAN,
     };
     let mut previous = f64::NAN;
+    let mut previous_deferred = false;
     let mut bucket = 0u32;
     let mut start = 0u32;
     while start < bars {
@@ -3344,17 +3440,27 @@ fn fill_security_lane(
         } else {
             htf_source(&htf, source)
         };
+        // A historical bucket with no trade at its scheduled end
+        // becomes visible on the first chart bar of the next bucket.
+        // A feed ending in the current bucket still sees it developing.
+        let deferred = if !lookahead_on && end + 1 < bars {
+            let open = time_at(end);
+            let close = open.saturating_add(exchange.chart.seconds.saturating_mul(1000));
+            close < time_at(end + 1) && rule.intraday_end(open).is_some_and(|target| close < target)
+        } else {
+            false
+        };
         let mut bar = start;
         while bar <= end {
-            let closes = bar == end;
+            let closes = bar == end && !deferred;
             let visible = if lookahead_on || closes {
                 value
             } else {
                 previous
             };
-            // The bar on which this bucket becomes the visible one: its first
-            // bar with lookahead on, its last with lookahead off.
-            let appears = if lookahead_on { bar == start } else { closes };
+            // If both are due at once, only the newer value appears.
+            let appears =
+                (bar == start && (lookahead_on || previous_deferred)) || (!lookahead_on && closes);
             store_f64(
                 lane_addr(lanes.out, bar),
                 if gaps_on && !appears {
@@ -3366,6 +3472,7 @@ fn fill_security_lane(
             bar += 1;
         }
         previous = value;
+        previous_deferred = deferred;
         bucket += 1;
         start = end + 1;
     }
@@ -3395,11 +3502,34 @@ enum Rule {
     Written,
 }
 
+impl Rule {
+    /// End of a higher intraday bucket, as in `MarketData::intraday_bucket_end`.
+    /// Only the grouping rules for timeframes above the chart's can defer
+    /// publication. An intraday continuous grid restarts at local midnight.
+    fn intraday_end(self, open: i64) -> Option<i64> {
+        const DAY_MS: i64 = 86_400_000;
+        match self {
+            Self::Session {
+                session,
+                zone,
+                width_ms,
+            } => session
+                .bucket(&zone, open, width_ms)
+                .ok()
+                .map(|b| b.close_ms),
+            Self::Local { zone, step_ms } if (1..DAY_MS).contains(&step_ms) => {
+                Some(pinewasm_tz::midnight_grid_end(&zone, open, step_ms))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Refuse the request, as the interpreter refuses its market data before
 /// any script runs, when the chart timeframe has no millisecond length or
 /// some bar's nominal close (its open plus that length) leaves `i64`. A
-/// calendar lane dates bars by that close, so it must never read one the
-/// interpreter would not have.
+/// calendar lane also checks the actual exchange close when computing
+/// each bucket's date.
 fn check_nominal_closes(
     chart_seconds: i64,
     bars: u32,

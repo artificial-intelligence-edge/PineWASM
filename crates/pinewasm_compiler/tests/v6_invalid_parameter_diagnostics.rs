@@ -511,8 +511,8 @@ fn literal(tf: &str) -> Vec<bool> {
 fn timeframe_change_accepts_an_input_timeframe() {
     // Computed by hand from the rule that the flag is true on the first bar
     // of a new timeframe: with hourly UTC bars from midnight, a new day
-    // starts on every 24th bar, and the first bar starts one.
-    let daily: Vec<bool> = (0..BARS).map(|i| i % 24 == 0).collect();
+    // starts every 24 bars. Bar zero has no previous day.
+    let daily: Vec<bool> = (0..BARS).map(|i| i > 0 && i % 24 == 0).collect();
     assert_eq!(literal("D"), daily);
 
     let source = "//@version=6\nindicator(\"t\")\ntf = input.timeframe(\"D\")\nplot(timeframe.change(tf) ? 1 : 0)\n";
@@ -647,13 +647,15 @@ fn timeframe_change_with_a_switching_timeframe_compares_bucket_opening_times() {
     // even-hour bar, where a 2-hour bucket opens.
     let market = hourly_market();
     let up = "//@version=6\nindicator(\"t\")\ntf = bar_index < 25 ? \"60\" : \"120\"\nplot(timeframe.change(tf) ? 1 : 0)\n";
-    let expected: Vec<bool> = (0..BARS).map(|i| i < 25 || i % 2 == 0).collect();
+    let expected: Vec<bool> = (0..BARS).map(|i| i > 0 && (i < 25 || i % 2 == 0)).collect();
     assert_eq!(plot_flags(up, &market, 0), expected);
 
     // Back from "120" to "60" on bar 25: bar 25 opens a new 1-hour bucket
     // (01:00) that differs from the 2-hour bucket bar 24 reported (00:00).
     let down = "//@version=6\nindicator(\"t\")\ntf = bar_index < 25 ? \"120\" : \"60\"\nplot(timeframe.change(tf) ? 1 : 0)\n";
-    let expected: Vec<bool> = (0..BARS).map(|i| i >= 25 || i % 2 == 0).collect();
+    let expected: Vec<bool> = (0..BARS)
+        .map(|i| i > 0 && (i >= 25 || i % 2 == 0))
+        .collect();
     assert_eq!(plot_flags(down, &market, 0), expected);
 }
 

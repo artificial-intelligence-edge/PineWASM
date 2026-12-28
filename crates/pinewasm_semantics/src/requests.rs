@@ -947,6 +947,14 @@ impl<'r> Analyzer<'r> {
                         if tf.is_empty() {
                             chart_tf = true;
                             tf_token = Some("@chart".to_owned());
+                        } else if let Err(message) = pinewasm_hir::check_script_timeframe(&tf) {
+                            self.error(
+                                codes::E0242,
+                                format!("`request.security` {message}"),
+                                timeframe_arg.span(),
+                                "expected a timeframe string",
+                            );
+                            ok = false;
                         } else {
                             let requested = timeframe_seconds(&tf);
                             // Generous sanity ceiling (~100 years). A larger value means
@@ -3349,6 +3357,23 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Check known operands now. A host override, a series or a persistent
+    /// value is checked when the call actually uses its string.
+    pub(crate) fn check_const_timeframe(&mut self, name: &str, expr: &HirExpr) -> bool {
+        if expr.ty == Type::String
+            && expr.qualifier == Qualifier::Const
+            && !self.temporal_dependencies(expr)
+        {
+            if let Some(InputValue::String(text)) = self.const_input_value_from_hir(expr) {
+                if let Err(message) = pinewasm_hir::check_script_timeframe(&text) {
+                    self.e0219(name, "timeframe", message, expr.span);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub(crate) fn analyze_time_string_arg(
         &mut self,
         name: &str,
@@ -3366,6 +3391,8 @@ impl<'r> Analyzer<'r> {
                 arg.span(),
                 "expected a string value",
             );
+        } else if param == "timeframe" && !self.check_const_timeframe(name, &hir) {
+            return self.error_expr(arg.span());
         }
         hir
     }

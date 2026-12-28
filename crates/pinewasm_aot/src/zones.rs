@@ -1,5 +1,5 @@
-//! The time zones a standalone module that groups bars carries, so that it
-//! groups them on an exchange's clock the way the interpreter does
+//! The time zones a standalone module carries to group bars or clip chart
+//! closes on an exchange's clock the way the interpreter does
 //! (`standalone_wasm.rs`, `carried_zone`).
 //!
 //! The list is the exchange time zones that charting hosts offer: every
@@ -120,7 +120,7 @@ pub(crate) const EXCHANGE_ZONES: [&str; 97] = [
     "US/Mountain",
 ];
 
-/// The zone table every module that groups bars embeds.
+/// The zone table shared by grouped bars and chart closes.
 pub(crate) fn zone_table() -> &'static [u8] {
     static TABLE: OnceLock<Vec<u8>> = OnceLock::new();
     TABLE.get_or_init(build)
