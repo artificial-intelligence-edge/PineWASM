@@ -2175,7 +2175,8 @@ pub(crate) struct SlotLayout {
 }
 
 /// Dense observation rings of the fixed and run-time `ta.sma` and the
-/// run-time `ta.wma`, independent of bar-indexed slot history.
+/// run-time `ta.wma`, `ta.highest` and `ta.lowest`, independent of
+/// bar-indexed slot history.
 /// Metadata stores last-bar-plus-one, observation count, bar-start count,
 /// and the overwritten current-bar cell used for same-bar replacement.
 pub(crate) const SMA_META_BYTES: u32 = 24;

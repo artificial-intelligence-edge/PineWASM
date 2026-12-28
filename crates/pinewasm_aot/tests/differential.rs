@@ -4518,9 +4518,9 @@ fn runtime_averages_only_reject_invalid_lengths_when_the_call_executes() {
 }
 
 /// `calls` call sites of a run-time average, summed into one plot.
-fn many_runtime_averages(func: &str, calls: usize) -> pinewasm_csil::CsilProgram {
+fn many_runtime_windows(func: &str, calls: usize) -> pinewasm_csil::CsilProgram {
     let mut source = String::from(
-        "//@version=6\nindicator('Many averages')\nn = bar_index % 7 + 2\nfloat total = 0.0\n",
+        "//@version=6\nindicator('Many windows')\nn = bar_index % 7 + 2\nfloat total = 0.0\n",
     );
     for call in 0..calls {
         source.push_str(&format!("total += ta.{func}(close + {call}, n)\n"));
@@ -4545,14 +4545,14 @@ fn many_runtime_averages(func: &str, calls: usize) -> pinewasm_csil::CsilProgram
 }
 
 #[test]
-fn many_runtime_averages_fit_and_complete_ten_thousand_bars() {
+fn many_runtime_windows_fit_and_complete_ten_thousand_bars() {
     let data = synthetic_data(10_000);
     let options = RunOptions {
         max_vm_bytes_per_run: 4 << 30,
         ..RunOptions::default()
     };
     for func in ["sma", "wma"] {
-        let program = many_runtime_averages(func, 128);
+        let program = many_runtime_windows(func, 128);
         let expected = run(&program, &data, &options);
         assert!(expected.errors.is_empty(), "{:?}", expected.errors);
         assert_eq!(expected.bars_executed as usize, data.bars());
@@ -4572,7 +4572,7 @@ fn many_runtime_averages_fit_and_complete_ten_thousand_bars() {
 /// A maximum-sized ring per site would exhaust the entire module before
 /// bar zero. The same instance must also replan its lanes on shorter runs.
 #[test]
-fn large_average_ensembles_size_their_observations_by_the_run() {
+fn large_window_ensembles_size_their_observations_by_the_run() {
     for (func, calls) in [
         ("sma", 256),
         ("vwma", 128),
@@ -4580,7 +4580,7 @@ fn large_average_ensembles_size_their_observations_by_the_run() {
         ("highest", 256),
         ("lowest", 256),
     ] {
-        let program = many_runtime_averages(func, calls);
+        let program = many_runtime_windows(func, calls);
         let mut host = StandaloneWasmHost::new(&standalone_indicator(&program, func));
         for bars in [9, 123, 5] {
             let data = synthetic_data(bars);
@@ -4608,7 +4608,7 @@ fn large_average_ensembles_size_their_observations_by_the_run() {
 /// before relocation, and the same module still completes a shorter run.
 #[test]
 fn runtime_averages_report_when_their_history_does_not_fit() {
-    let program = many_runtime_averages("wma", 250);
+    let program = many_runtime_windows("wma", 250);
     let mut host = StandaloneWasmHost::new(&standalone_indicator(&program, "near the maximum"));
     let short = standalone_wasm_wire(&synthetic_data(50), None);
     let first = host.evaluate(&short).expect("a short run fits");
@@ -4672,6 +4672,27 @@ fn dynamic_extrema_match_the_vm_through_warmup_missing_cells_and_skipped_calls()
     }
     assert_outcomes_match(&reference, &native, data.bars(), "dynamic extrema");
     assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "dynamic extrema");
+}
+
+/// The first bars have enough chart bars for the window, but no value in it.
+#[test]
+fn a_dynamic_extremum_without_any_present_value_is_na() {
+    let program = compile_csil(
+        "//@version=6\nindicator('Late source')\nx = bar_index < 6 ? float(na) : close\n\
+         plot(ta.highest(x, bar_index % 2 + 1))\nplot(ta.lowest(x, bar_index % 2 + 1))\n",
+    );
+    let data = synthetic_data(12);
+    let options = RunOptions::default();
+    let reference = run(&program, &data, &options);
+    assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+    for plot in &reference.plots {
+        assert_eq!(plot.values[..6], [const { Value::Na }; 6]);
+        assert!(plot.values[6..].iter().all(|value| *value != Value::Na));
+    }
+    let aot = compile_program(&program).expect("dynamic extrema lower natively");
+    let native = run_aot(&aot, &program, &data, &options);
+    assert_eq!(native.status, status::OK);
+    assert_outcomes_match(&reference, &native, data.bars(), "late source");
 }
 
 #[test]

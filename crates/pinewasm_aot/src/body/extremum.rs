@@ -1,5 +1,7 @@
-//! Runtime extrema share the SMA observation ring. Missing bars contribute
-//! to warm-up but never displace a present value.
+//! Run-time-length `ta.highest` and `ta.lowest`. Each call site keeps an
+//! observation ring of its own, laid out like the one of a run-time average
+//! (`sma.rs`). Missing bars count toward warm-up but never displace a present
+//! value.
 use super::{BodyEmitter, VTy, NA_I64};
 use wasm_encoder::{BlockType, Instruction as I, ValType};
 
@@ -33,7 +35,7 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::I32Const(1))
             .instruction(&I::I32Sub)
             .instruction(&I::LocalSet(l.wm_i));
-        let cell = self.sma_cell_addr(l.wm_i, state);
+        let cell = self.observation_cell_addr(l.wm_i, state);
         self.f
             .instruction(&I::F64Load(cell))
             .instruction(&I::LocalSet(l.tf0))
@@ -53,7 +55,7 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::I32Sub)
             .instruction(&I::LocalSet(l.wm_i))
             .instruction(&I::LocalGet(l.tf0));
-        let cell = self.sma_cell_addr(l.wm_i, state);
+        let cell = self.observation_cell_addr(l.wm_i, state);
         self.f
             .instruction(&I::F64Load(cell))
             .instruction(if highest { &I::F64Max } else { &I::F64Min })
@@ -70,7 +72,7 @@ impl BodyEmitter<'_, '_> {
 
     /// Preserve the integer lane's missing sentinel when reading a numeric
     /// slot. The front end normally materializes the source as a float.
-    pub(super) fn extremum_cell_as_float(&mut self, ty: VTy) {
+    pub(super) fn numeric_cell_as_float(&mut self, ty: VTy) {
         if ty == VTy::I64 {
             let value = self.ctx.locals.ti1;
             self.f

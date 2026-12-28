@@ -2672,7 +2672,7 @@ Signatures (nuances not pinned by tests are marked *assumed*):
 | `math.pow(base, exponent)` | float | Overflow → `na`. |
 | `math.exp(x)` | float | |
 | `math.log(x)` | float | **Natural** (base-e) logarithm; `x ≤ 0` → `na`. |
-| `math.log10(x)` | float | `x ≤ 0` → `na`. |
+| `math.log10(x)` | float | `x ≤ 0` → `na`. Correctly rounded. |
 | `math.sin(x)` / `math.cos(x)` / `math.tan(x)` | float | Radians. |
 | `math.asin(x)` / `math.acos(x)` | float | Outside [−1, 1] → `na`. |
 | `math.atan(x)` | float | |

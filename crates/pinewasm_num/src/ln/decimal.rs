@@ -101,11 +101,43 @@ mod tests {
             (f64::from_bits(1), 0xc074_34e6_420f_4374),
             (f64::MIN_POSITIVE, 0xc073_3a71_46f7_2a42),
             (f64::MAX, 0x4073_4413_509f_79ff),
+            // Too close to a rounding boundary for `fast`, and below one.
+            // This one is from 80 decimal digits.
+            (0.935_762_221_799_501_1, 0xbf9d_86c9_ff99_8a02),
         ] {
             assert_eq!(crate::raw::log10(x).to_bits(), bits, "{x}");
             let (s, e) = decompose(x);
             assert_eq!(precise(s, e).to_bits(), bits & !super::super::SIGN);
         }
+    }
+
+    /// The quick path gives up near a rounding boundary. Where it answers, it
+    /// has to agree with the 192-bit one, and both signs have to give up.
+    #[test]
+    fn the_quick_and_the_precise_logarithm_agree() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut gave_up = [0; 2];
+        for _ in 0..200_000 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            // Any significand, with an exponent near one or anywhere.
+            let bits = seed.rotate_left(17);
+            let exponent = if bits & 1 == 0 {
+                1021 + (bits >> 8) % 4
+            } else {
+                1 + (bits >> 8) % 2045
+            };
+            let x = f64::from_bits(exponent << 52 | seed >> 12);
+            let (significand, power) = decompose(x);
+            let expected = precise(significand, power);
+            match fast(significand, power) {
+                Some(value) => assert_eq!(value.abs().to_bits(), expected.to_bits(), "{x:e}"),
+                None => gave_up[usize::from(x < 1.0)] += 1,
+            }
+            assert_eq!(log10(x).is_sign_negative(), x < 1.0, "{x:e}");
+        }
+        assert!(gave_up.iter().all(|count| *count > 0), "{gave_up:?}");
     }
 
     #[test]

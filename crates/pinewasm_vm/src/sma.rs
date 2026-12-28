@@ -86,7 +86,8 @@ impl Capacity {
     }
 }
 
-/// The observation ring of every slot, 0 for a slot without one. A bar adds
+/// The observation ring of every slot, with no cells for a slot without one,
+/// and whether it also keeps the bar of each observation. A bar adds
 /// at most one observation, so no ring needs more than `run_cells`, the power
 /// of two that has a cell for every bar of the run.
 fn capacities(
@@ -265,10 +266,36 @@ impl States {
         high: bool,
     ) -> Option<f64> {
         let state = self.0.get_mut(slot as usize)?.as_mut()?;
+        let mask = state.observe(bar, source.filter(|x| !x.is_nan()));
         let width = left as usize + right as usize + 1;
-        let best = state.extremum_index(bar, source, width, high)?;
-        let value = state.cells[best];
-        (state.bars[best] == bar.checked_sub(right as usize)? && value.is_finite()).then_some(value)
+        if width > state.cells.len() || bar < width - 1 {
+            return None;
+        }
+        // Observed bars ascend, so bisection finds the one of the candidate.
+        // Most bars then stop at its first better neighbour.
+        let target = bar - right as usize;
+        let oldest = state.observations.saturating_sub(width);
+        let (mut at, mut end) = (oldest, state.observations);
+        while at < end {
+            let middle = usize::midpoint(at, end);
+            if state.bars[middle & mask] < target {
+                at = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        if at == state.observations || state.bars[at & mask] != target {
+            return None;
+        }
+        let value = state.cells[at & mask];
+        let beats = |other: f64| if high { other > value } else { other < value };
+        // A newer observation wins a tie, an older one does not.
+        let mut newer = (at + 1..state.observations).map(|i| state.cells[i & mask]);
+        let mut older = (oldest..at).rev().map(|i| state.cells[i & mask]);
+        (newer.all(|other| !beats(other) && other != value)
+            && older.all(|other| !beats(other))
+            && value.is_finite())
+        .then_some(value)
     }
 }
 

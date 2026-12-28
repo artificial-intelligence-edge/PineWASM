@@ -306,8 +306,7 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   it. Either way the interpreter and compiled artifacts agree bit for bit.
   The existing
   window-length instruction charge remains a conservative per-call bound,
-  including cache refills. Warm-up, missing-value poisoning, and newest-tie
-  offsets are unchanged. SMA summation order is unchanged.
+  including cache refills. Of equal extremes the newest gives the offset.
   Two textually identical calls keep independent state — **verified by
   test** `ta_engine_call_sites_keep_independent_state`
   (`crates/pinewasm_vm/src/tests.rs`).
@@ -1153,6 +1152,10 @@ that every result it decides is the interval kernel's result, and require it
 to decide at least 99.5% of each random input family.
 `crates/pinewasm_num/tests/log_cost.rs` fails when `math.log` costs more than
 four times the pinned `libm` logarithm in an optimized build.
+
+`math.log10` is correctly rounded in the same way. Each kernel scales its
+unrounded sum by `1/ln(10)`, so the natural logarithm is never rounded first
+(`crates/pinewasm_num/src/ln/decimal.rs`).
 
 ### `math.random` determinism
 

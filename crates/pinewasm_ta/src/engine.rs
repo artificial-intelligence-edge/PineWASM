@@ -1317,14 +1317,12 @@ macro_rules! valuewhen_arm {
 enum ExtremeResult {
     Value,
     Offset,
-    Pivot(u32),
 }
 
 /// One clock for observations, another for the offset. An absent sample or
-/// a skipped invocation does not evict a value. The winning sample still
-/// has to be exactly `right` chart bars back to confirm a pivot. Recording
-/// the bar in a parallel lane avoids an unbounded scan across gaps. All
-/// u32 indices and their differences are exact in a double.
+/// a skipped invocation does not evict a value. Recording the bar in a
+/// parallel lane avoids an unbounded scan across gaps. All u32 indices and
+/// their differences are exact in a double.
 macro_rules! extreme_result {
     ($op:ident, $get:ident, $ring:expr, $cells:expr, $bar:expr, $best:expr, $kind:expr) => {{
         let ring = $ring;
@@ -1338,14 +1336,6 @@ macro_rules! extreme_result {
                     let at = ring.bar_indices().$get($cells, best);
                     $op!(neg $op!(sub $op!(from_u32 $bar), at))
                 }
-                ExtremeResult::Pivot(right) => {
-                    let at = ring.bar_indices().$get($cells, best);
-                    if right <= $bar && $op!(feq at, $op!(from_u32 $bar - right)) {
-                        $op!(norm value)
-                    } else {
-                        $op!(nan)
-                    }
-                }
             }
         } else {
             $op!(nan)
@@ -1353,7 +1343,7 @@ macro_rules! extreme_result {
     }};
 }
 
-/// A short extremum or a pivot. The latest observation wins a tie.
+/// A short extremum. The latest observation wins a tie.
 macro_rules! short_extreme {
     ($op:ident, $push:ident, $get:ident, $ring:expr, $cells:expr, $x:expr, $bar:expr, $high:expr, $kind:expr) => {{
         let kind = $kind;
@@ -1377,6 +1367,57 @@ macro_rules! short_extreme {
             }
             Some(best)
         }, kind)
+    }};
+}
+
+/// A pivot: the newest extreme of the window, if it is the observation of the
+/// chart bar exactly `right` bars back. Observed bars ascend, so bisection
+/// finds that observation, and most bars stop at its first better neighbour
+/// instead of scanning the whole window.
+macro_rules! pivot_extreme {
+    ($op:ident, $push:ident, $get:ident, $ring:expr, $cells:expr, $x:expr, $bar:expr, $high:expr, $right:expr) => {{
+        if !$op!(is_nan $x) {
+            $ring.bar_indices().$push($cells, $op!(from_u32 $bar));
+            $ring.$push($cells, $x);
+        }
+        let ring = *$ring;
+        let right = $right;
+        if $bar < ring.cap() - 1 || right > $bar {
+            $op!(nan)
+        } else {
+            let target = $op!(from_u32 $bar - right);
+            let mut at = 0u32;
+            let mut end = ring.len();
+            while at < end {
+                let middle = at + (end - at) / 2;
+                if $op!(lt ring.bar_indices().$get($cells, middle), target) {
+                    at = middle + 1;
+                } else {
+                    end = middle;
+                }
+            }
+            let mut wins =
+                at < ring.len() && $op!(feq ring.bar_indices().$get($cells, at), target);
+            let value = ring.$get($cells, at);
+            // A newer observation wins a tie, an older one does not.
+            let mut i = at + 1;
+            while wins && i < ring.len() {
+                let x = ring.$get($cells, i);
+                wins = if $high { $op!(gt value, x) } else { $op!(lt value, x) };
+                i += 1;
+            }
+            i = at;
+            while wins && i > 0 {
+                i -= 1;
+                let x = ring.$get($cells, i);
+                wins = if $high { $op!(ge value, x) } else { $op!(le value, x) };
+            }
+            if wins {
+                $op!(norm value)
+            } else {
+                $op!(nan)
+            }
+        }
     }};
 }
 
@@ -1537,7 +1578,7 @@ pub(crate) fn pivot_arm_generic<F: FloatOps>(
     is_high: bool,
     bar: u32,
 ) -> F {
-    short_extreme!(
+    pivot_extreme!(
         generic_op,
         push_generic,
         get_generic,
@@ -1546,7 +1587,7 @@ pub(crate) fn pivot_arm_generic<F: FloatOps>(
         x,
         bar,
         is_high,
-        ExtremeResult::Pivot(right)
+        right
     )
 }
 
@@ -3903,7 +3944,7 @@ fn advance_state<L: Lanes>(
             bar_span(lanes, bar, decl.param(2).unwrap_or(1) != 0),
         ),
 
-        State::Pivot { ring } => short_extreme!(
+        State::Pivot { ring } => pivot_extreme!(
             f64_op,
             push,
             get,
@@ -3912,7 +3953,7 @@ fn advance_state<L: Lanes>(
             arg(0),
             bar,
             func == TaFunc::PivotHigh,
-            ExtremeResult::Pivot(decl.param(1).unwrap_or(1).clamp(0, 100_000) as u32)
+            decl.param(1).unwrap_or(1).clamp(0, 100_000) as u32
         ),
 
         // ------------------------------------------------------------------

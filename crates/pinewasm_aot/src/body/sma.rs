@@ -16,7 +16,7 @@ impl BodyEmitter<'_, '_> {
     /// Push a cell address and return the offset for its load or store.
     /// Fixed cells follow the metadata at t32a. Run-sized cells begin at
     /// their lane global, which `prepare` recomputes on every evaluation.
-    pub(super) fn sma_cell_addr(&mut self, observation: u32, state: SmaLayout) -> MemArg {
+    pub(super) fn observation_cell_addr(&mut self, observation: u32, state: SmaLayout) -> MemArg {
         let (base, offset) = match state.lane {
             Some(lane) => (
                 I::GlobalGet(self.ctx.globals.observation_lane[lane as usize]),
@@ -120,7 +120,7 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::LocalGet(l.t32b))
             .instruction(&I::I32Ne)
             .instruction(&I::If(BlockType::Empty));
-        let cell = self.sma_cell_addr(l.t32c, state);
+        let cell = self.observation_cell_addr(l.t32c, state);
         self.f
             .instruction(&I::LocalGet(l.t32a))
             .instruction(&I::F64Load(float_at(16)))
@@ -148,7 +148,7 @@ impl BodyEmitter<'_, '_> {
         let l = self.ctx.locals;
         let state = self.ctx.slots.sma(slot);
         self.f.instruction(&l.cur_get(slot));
-        self.extremum_cell_as_float(self.ctx.analysis.slot_ty[slot as usize]);
+        self.numeric_cell_as_float(self.ctx.analysis.slot_ty[slot as usize]);
         if skip_missing {
             self.f
                 .instruction(&I::LocalTee(l.tf0))
@@ -159,11 +159,11 @@ impl BodyEmitter<'_, '_> {
             self.f.instruction(&I::LocalSet(l.tf0));
         }
         self.f.instruction(&I::LocalGet(l.t32a));
-        let cell = self.sma_cell_addr(l.t32b, state);
+        let cell = self.observation_cell_addr(l.t32b, state);
         self.f
             .instruction(&I::F64Load(cell))
             .instruction(&I::F64Store(float_at(16)));
-        let cell = self.sma_cell_addr(l.t32b, state);
+        let cell = self.observation_cell_addr(l.t32b, state);
         self.f
             .instruction(&I::LocalGet(l.tf0))
             .instruction(&I::F64Store(cell))
@@ -202,7 +202,7 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::LocalSet(l.wm_i))
             .instruction(&I::Loop(BlockType::Empty));
         // Sum oldest to newest in exactly the interpreter's arithmetic order.
-        let cell = self.sma_cell_addr(l.wm_i, state);
+        let cell = self.observation_cell_addr(l.wm_i, state);
         self.f
             .instruction(&I::F64Load(cell))
             .instruction(&I::LocalGet(l.wm_sum))
@@ -253,7 +253,7 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::Loop(BlockType::Empty))
             .instruction(&I::LocalGet(l.wm_sum))
             .instruction(&I::LocalGet(weight));
-        let cell = self.sma_cell_addr(l.wm_i, state);
+        let cell = self.observation_cell_addr(l.wm_i, state);
         self.f
             .instruction(&I::F64Load(cell))
             .instruction(&I::F64Mul)

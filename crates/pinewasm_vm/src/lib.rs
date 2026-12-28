@@ -4876,6 +4876,19 @@ fn elem_type_of_value(value: &Value) -> Option<ElemType> {
     }
 }
 
+/// A cell of a numeric slot that holds something else.
+struct NotNumeric;
+
+/// The number in a slot's cell, `None` for a missing one.
+fn numeric_cell(cell: &Value) -> Result<Option<f64>, NotNumeric> {
+    match cell {
+        Value::Float(value) => Ok(Some(*value)),
+        Value::Int(value) => Ok(Some(*value as f64)),
+        Value::Na | Value::DisplacedTable(_) => Ok(None),
+        _ => Err(NotNumeric),
+    }
+}
+
 /// A zero of either sign as `+0.0`; anything else unchanged. Window
 /// extrema never return `-0.0`: this is the series-length counterpart of
 /// `pinewasm_ta`'s `canon_zero`, so `ta.highest`/`ta.lowest`/`ta.range`
@@ -14667,13 +14680,6 @@ impl Vm {
         self.profile_extra(pc, extra);
 
         let len = length as usize;
-        let history = self.user_slots.get(slot as usize).ok_or_else(|| {
-            self.fail(
-                RuntimeErrorKind::InvalidProgram,
-                format!("series slot {slot} out of range"),
-                pc,
-            )
-        })?;
         if len == 0 {
             // Rejected by the validator; defense in depth.
             return Err(self.fail(
@@ -14682,21 +14688,7 @@ impl Vm {
                 pc,
             ));
         }
-        let source = match &history[vm_layout::ring_cell(self.bar, history.len())] {
-            Value::Float(value) => Some(*value),
-            Value::Int(value) => Some(*value as f64),
-            Value::Na => None,
-            other => {
-                return Err(self.fail(
-                    RuntimeErrorKind::TypeMismatch,
-                    format!(
-                        "window mean requires numeric cells, found {}",
-                        other.type_name()
-                    ),
-                    pc,
-                ))
-            }
-        };
+        let source = self.current_numeric_cell(slot, "window mean", pc)?;
         // An na source consumes no observation. Retaining a dense source
         // ring separately from bar history preserves older valid values even
         // when a missing run is longer than the raw history ring.
@@ -14719,28 +14711,7 @@ impl Vm {
         let extra = u64::from(length).saturating_sub(1);
         self.charge_instructions(budget, extra, pc)?;
         self.profile_extra(pc, extra);
-        let history = self.user_slots.get(slot as usize).ok_or_else(|| {
-            self.fail(
-                RuntimeErrorKind::InvalidProgram,
-                format!("series slot {slot} out of range"),
-                pc,
-            )
-        })?;
-        let source = match &history[vm_layout::ring_cell(self.bar, history.len())] {
-            Value::Float(value) => Some(*value),
-            Value::Int(value) => Some(*value as f64),
-            Value::Na | Value::DisplacedTable(_) => None,
-            other => {
-                return Err(self.fail(
-                    RuntimeErrorKind::TypeMismatch,
-                    format!(
-                        "window extremum requires numeric cells, found {}",
-                        other.type_name()
-                    ),
-                    pc,
-                ));
-            }
-        };
+        let source = self.current_numeric_cell(slot, "window extremum", pc)?;
         // Keep present values across gaps, including gaps longer than the
         // slot's history. Like the fixed form, always return +0 for a zero.
         let value = self
@@ -14766,6 +14737,24 @@ impl Vm {
         let extra = u64::from(left.max(1)) + u64::from(right.max(1));
         self.charge_instructions(budget, extra, pc)?;
         self.profile_extra(pc, extra);
+        let source = self.current_numeric_cell(slot, "a pivot", pc)?;
+        let value = self
+            .sma
+            .pivot(slot, self.bar, source, (left, right), high)
+            .map_or(Value::Na, Value::from_f64);
+        self.push(value, pc)
+    }
+
+    /// The number that `slot` holds on the current bar, `None` for a missing
+    /// one. A site with its own observations keeps no history in the slot, so
+    /// its ring can be the two-cell minimum: reduce the cell by that ring, not
+    /// by the program's. `what` names the caller in an error.
+    fn current_numeric_cell(
+        &self,
+        slot: u32,
+        what: &str,
+        pc: usize,
+    ) -> Result<Option<f64>, RuntimeError> {
         let history = self.user_slots.get(slot as usize).ok_or_else(|| {
             self.fail(
                 RuntimeErrorKind::InvalidProgram,
@@ -14773,28 +14762,16 @@ impl Vm {
                 pc,
             )
         })?;
-        // As `exec_window_weighted_mean_dynamic`: the slot's ring may be the
-        // two-cell minimum, so reduce the cell by that ring.
-        let source = match &history[vm_layout::ring_cell(self.bar, history.len())] {
-            Value::Float(value) => *value,
-            Value::Int(value) => *value as f64,
-            Value::Na | Value::DisplacedTable(_) => f64::NAN,
-            other => {
-                return Err(self.fail(
-                    RuntimeErrorKind::TypeMismatch,
-                    format!(
-                        "a pivot requires numeric cells, found {}",
-                        other.type_name()
-                    ),
-                    pc,
-                ));
-            }
-        };
-        let value = self
-            .sma
-            .pivot(slot, self.bar, Some(source), (left, right), high)
-            .map_or(Value::Na, Value::from_f64);
-        self.push(value, pc)
+        let cell = &history[vm_layout::ring_cell(self.bar, history.len())];
+        numeric_cell(cell).map_err(|NotNumeric| self.not_numeric(what, cell, pc))
+    }
+
+    fn not_numeric(&self, what: &str, cell: &Value, pc: usize) -> RuntimeError {
+        self.fail(
+            RuntimeErrorKind::TypeMismatch,
+            format!("{what} requires numeric cells, found {}", cell.type_name()),
+            pc,
+        )
     }
 
     /// A run-time-length `ta.wma`: store nothing but the current cell's
@@ -14810,34 +14787,10 @@ impl Vm {
         let extra = u64::from(length).saturating_sub(1);
         self.charge_instructions(budget, extra, pc)?;
         self.profile_extra(pc, extra);
-        let history = self.user_slots.get(slot as usize).ok_or_else(|| {
-            self.fail(
-                RuntimeErrorKind::InvalidProgram,
-                format!("series slot {slot} out of range"),
-                pc,
-            )
-        })?;
-        // The cell conversion of `exec_window_statistic_dynamic`. The slot's
-        // ring may be the two-cell minimum (this instruction reads no
-        // history), so reduce the cell by that ring, not the program's.
-        let source = match &history[vm_layout::ring_cell(self.bar, history.len())] {
-            Value::Float(value) => *value,
-            Value::Int(value) => *value as f64,
-            Value::Na | Value::DisplacedTable(_) => f64::NAN,
-            other => {
-                return Err(self.fail(
-                    RuntimeErrorKind::TypeMismatch,
-                    format!(
-                        "dynamic TA statistic requires numeric cells, found {}",
-                        other.type_name()
-                    ),
-                    pc,
-                ));
-            }
-        };
+        let source = self.current_numeric_cell(slot, "dynamic TA statistic", pc)?;
         let value = self
             .sma
-            .weighted_mean(slot, self.bar, Some(source), length)
+            .weighted_mean(slot, self.bar, source, length)
             .map_or(Value::Na, Value::from_f64);
         self.push(value, pc)
     }
@@ -14871,23 +14824,12 @@ impl Vm {
             while offset > 0 {
                 offset -= 1;
                 let cell = &history[vm_layout::ring_cell(self.bar - offset, history.len())];
-                let value = match cell {
-                    Value::Float(value) => *value,
-                    Value::Int(value) => *value as f64,
-                    Value::Na | Value::DisplacedTable(_) => f64::NAN,
-                    other => {
-                        self.window_scratch = scratch;
-                        return Err(self.fail(
-                            RuntimeErrorKind::TypeMismatch,
-                            format!(
-                                "dynamic TA statistic requires numeric cells, found {}",
-                                other.type_name()
-                            ),
-                            pc,
-                        ));
-                    }
+                let Ok(value) = numeric_cell(cell) else {
+                    let error = self.not_numeric("dynamic TA statistic", cell, pc);
+                    self.window_scratch = scratch;
+                    return Err(error);
                 };
-                scratch.push(value);
+                scratch.push(value.unwrap_or(f64::NAN));
             }
             match func {
                 TaFunc::Median | TaFunc::MedianInt => {

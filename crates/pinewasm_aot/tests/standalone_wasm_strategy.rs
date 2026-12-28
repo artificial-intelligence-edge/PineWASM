@@ -619,7 +619,7 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "ee2d5bcf6494503592e17788248e5d2f597d70673df7766e4fd4ef20acd4da9f",
+        "49711faaf80f533a74ebb3aa994a18a0f48cce1e037d24c501bfa136ca6a3e83",
     ),
     (
         "standalone-wasm-indicator-type",
@@ -665,7 +665,7 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "cbb483dbeced0bbe856f61ee7b4ea2f2eca6450dff70cf929a6f20c88a557b92".to_owned(),
+        "996ba7060cbeb160717364cac9057bd7723968e9a5b4a08cdafc958b1be88504".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }

@@ -734,7 +734,7 @@ pub fn ta_extremum_short_arm<F: crate::state::FloatOps>(
 }
 
 /// Root for the generic short-window `ta.highestbars` / `ta.lowestbars` arm
-/// using the winning observation’s bar index.
+/// using the winning observation's bar index.
 pub fn ta_extremum_bars_short_arm<F: crate::state::FloatOps>(
     ring: &mut crate::arena::Ring,
     cells: &mut [F],
