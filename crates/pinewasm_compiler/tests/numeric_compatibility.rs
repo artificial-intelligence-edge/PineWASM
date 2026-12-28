@@ -184,6 +184,8 @@ fn transcendental_reference_points_follow_mathematical_identities() {
                 exact(1.0, 0.0, 0.0),
                 exact(10.0, 0.0, 1.0),
                 approx(1_000.0, 0.0, 3.0, 1.0e-15),
+                // log10(85/64) rounded once to the nearest binary64 value.
+                exact(1.328_125, 0.0, f64::from_bits(0x3fbf_8c96_8346_8191)),
             ],
         },
         Column {

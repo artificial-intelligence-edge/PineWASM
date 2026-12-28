@@ -377,7 +377,7 @@ fn sma_series_length_is_bounded_by_max_window_length() {
 
 /// The extremum and statistic opcodes carry their own copies of the guard:
 /// each admits `MAX_WINDOW_LENGTH` (and reads the whole window) and rejects
-/// one more. A run-time `ta.wma` keeps its own ring, so its slot needs no
+/// one more. Run-time extrema and WMA keep their own rings and need no
 /// history beyond the current bar.
 #[test]
 fn extremum_and_statistic_series_lengths_are_bounded_by_max_window_length() {
@@ -400,7 +400,7 @@ fn extremum_and_statistic_series_lengths_are_bounded_by_max_window_length() {
             "lowest",
             false,
             0.0,
-            pinewasm_csil::MAX_DYNAMIC_WINDOW_DEPTH,
+            pinewasm_csil::MIN_HISTORY_DEPTH,
             format!("ta.highest/lowest length {} is outside 1..={max}", max + 1),
         ),
         (
@@ -719,10 +719,12 @@ fn highest_lowest_ignore_missing_source_cells_after_full_window() {
         "//@version=6\nindicator(\"Missing extrema\")\nx = bar_index == 2 ? na : close\nlength = bar_index % 2 + 2\nplot(ta.highest(x, length))\nplot(ta.lowest(x, length))\nplot(ta.highest(x, 3))\nplot(ta.lowest(x, 3))\n",
         &[1.0, 2.0, 3.0, 4.0, 5.0],
     );
-    assert_eq!(plots[0], vec![None, None, None, Some(4.0), Some(5.0)]);
-    assert_eq!(plots[1], vec![None, None, None, Some(2.0), Some(4.0)]);
-    assert_eq!(plots[2], vec![None, None, None, Some(4.0), Some(5.0)]);
-    assert_eq!(plots[3], vec![None, None, None, Some(2.0), Some(4.0)]);
+    // The missing third bar counts for warm-up. On the next bar the
+    // three present values are 1, 2 and 4, so the earlier 1 still counts.
+    assert_eq!(plots[0], vec![None, None, Some(2.0), Some(4.0), Some(5.0)]);
+    assert_eq!(plots[1], vec![None, None, Some(1.0), Some(1.0), Some(4.0)]);
+    assert_eq!(plots[2], vec![None, None, Some(2.0), Some(4.0), Some(5.0)]);
+    assert_eq!(plots[3], vec![None, None, Some(1.0), Some(1.0), Some(2.0)]);
 }
 
 #[test]
@@ -734,10 +736,11 @@ fn cached_extrema_ignore_missing_cells_without_losing_window_bounds() {
     );
     assert_eq!(plots[0][31], Some(31.0));
     assert_eq!(plots[1][31], Some(0.0));
-    assert_eq!(plots[0][35], None);
-    assert_eq!(plots[1][35], None);
+    // The gap leaves the 32 present values intact. Bar 36 displaces bar 3.
+    assert_eq!(plots[0][35], Some(34.0));
+    assert_eq!(plots[1][35], Some(3.0));
     assert_eq!(plots[0][36], Some(36.0));
-    assert_eq!(plots[1][36], Some(5.0));
+    assert_eq!(plots[1][36], Some(4.0));
 }
 
 // Every existing one-shot behavioral test also exercises the prepared engine.
@@ -3810,7 +3813,7 @@ fn tampered_slot_ring_is_rejected_before_nested_allocation() {
 #[test]
 fn preflight_charges_each_slot_its_own_ring() {
     let mut source = String::from(
-        "indicator(\"Many slots\")\nlen = input.int(5)\nh = ta.highest(high, math.max(nz(len, 0), 1))\nx0 = close\n",
+        "indicator(\"Many slots\")\nlen = input.int(5)\nh = ta.range(high, math.max(nz(len, 0), 1) + bar_index % 2)\nx0 = close\n",
     );
     let chain = 990u32;
     for i in 1..chain {
@@ -3838,10 +3841,9 @@ fn preflight_charges_each_slot_its_own_ring() {
         .iter()
         .enumerate()
         .map(|(bar, close)| {
-            // `ta.highest` is `na` until its five-bar window is full.
-            let start = bar.checked_sub(4)?;
-            let highest = closes[start..=bar].iter().copied().fold(f64::MIN, f64::max);
-            Some(close + f64::from(chain - 1) + highest)
+            // On a rising feed the range is the last minus the first.
+            let start = bar.checked_sub(4 + bar % 2)?;
+            Some(close + f64::from(chain - 1) + (close - closes[start]))
         })
         .collect();
     assert_eq!(floats(&outcome.plots[0].values), expected);
@@ -3913,7 +3915,7 @@ fn preflight_still_refuses_many_deep_slot_rings() {
     let deep = 100;
     for i in 0..deep {
         source.push_str(&format!(
-            "s{i} = close + {i}\nacc := acc + ta.highest(s{i}, n)\n"
+            "s{i} = close + {i}\nacc := acc + ta.range(s{i}, n + bar_index % 2)\n"
         ));
     }
     source.push_str("plot(acc)\n");
@@ -5711,19 +5713,95 @@ fn a_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
     );
     assert_eq!(plots[0], vec![None, None, None, Some(0.0)]);
 
-    // An `na` on either side of the candidate, or as the candidate, still
-    // gives no pivot.
+    // A gap cannot itself win, but it need not disqualify a nearby high.
+    // At bar 8 the latest high at bar 7 wins the tie with bar 5.
     let plots = run_close(
         "indicator(\"PIV\")\nplot(ta.pivothigh(close, 1, 1))\n",
         &[f64::NAN, 1.0, 5.0, 2.0, f64::NAN, 5.0, 2.0, 5.0, f64::NAN],
     );
     let mut expected = vec![None; 9];
     expected[3] = Some(5.0);
+    expected[6] = Some(5.0);
+    expected[8] = Some(5.0);
     assert_eq!(plots[0], expected);
 }
 
-/// `ta.highestbars` gives the newest of several equal highs, so a pivot is
-/// the bar it points at when that bar is `rightbars` back.
+#[test]
+fn sparse_extrema_keep_observations_and_count_offsets_in_bars() {
+    let script = r#"indicator("Holes")
+x = bar_index == 1 or bar_index == 4 ? na : close
+plot(ta.highest(x, 3))
+plot(ta.lowest(x, 3))
+plot(ta.highestbars(x, 3))
+plot(ta.lowestbars(x, 3))
+plot(ta.pivothigh(x, 1, 1))
+plot(ta.pivotlow(x, 1, 1))
+"#;
+    let plots = run_close(script, &[8., 0., 1., 6., 0., 6., 3.]);
+    // At bar 2 the window is warm with two observations. At bar 4
+    // the same three values remain, but each offset has moved one bar.
+    assert_eq!(
+        plots[0],
+        [None, None, Some(8.), Some(8.), Some(8.), Some(6.), Some(6.)]
+    );
+    assert_eq!(
+        plots[1],
+        [None, None, Some(1.), Some(1.), Some(1.), Some(1.), Some(3.)]
+    );
+    assert_eq!(
+        plots[2],
+        [
+            None,
+            None,
+            Some(-2.),
+            Some(-3.),
+            Some(-4.),
+            Some(0.),
+            Some(-1.)
+        ]
+    );
+    assert_eq!(
+        plots[3],
+        [
+            None,
+            None,
+            Some(0.),
+            Some(-1.),
+            Some(-2.),
+            Some(-3.),
+            Some(0.)
+        ]
+    );
+    assert_eq!(plots[4], [None, None, None, None, None, None, Some(6.)]);
+    assert_eq!(plots[5], [None, None, None, Some(1.), None, None, None]);
+}
+
+#[test]
+fn skipped_pivot_calls_use_the_winning_observations_chart_bar() {
+    let plots = run_close(
+        r#"indicator("Sparse pivots")
+x = float(((bar_index * 7919 + 13) % 101) % 5)
+active = bar_index % 3 != 1
+plot(active ? ta.pivothigh(x, 3, 1) : na)
+plot(active ? ta.pivothigh(x, 3, 2) : na)
+plot(active ? ta.pivothigh(x, 2, 0) : na)
+plot(active ? -ta.pivotlow(-x, 3, 1) : na)
+"#,
+        &vec![1.0; 5000],
+    );
+    for (lane, count) in plots.iter().zip([197, 396, 2144, 197]) {
+        assert_eq!(lane.iter().flatten().count(), count);
+    }
+    assert_eq!(plots[0], plots[3]);
+    let weighted: f64 = plots[0]
+        .iter()
+        .enumerate()
+        .map(|(i, x)| x.unwrap_or(0.) * (i % 97 + 1) as f64)
+        .sum();
+    assert_eq!(weighted, 38520.);
+}
+
+/// The offset of the newest equal extreme decides whether a pivot is confirmed.
 #[test]
 fn a_pivot_is_the_bar_the_extreme_offset_points_at() {
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;

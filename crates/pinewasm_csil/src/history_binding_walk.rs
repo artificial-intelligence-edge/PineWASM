@@ -95,7 +95,7 @@ pub(crate) fn observer<L: Lookup>(instr: &CsilInstr, values: &L) -> Option<histo
                 _ => None,
             },
         }),
-        // A run-time `ta.wma` or pivot keeps its window in its own per-site
+        // A run-time WMA, extremum or pivot keeps its window in a per-site
         // ring and reads only the current cell of its slot; nothing reads
         // that slot's history, on the native tiers either, so a history ring
         // for it would only cost memory. `WindowMeanDynamic`
@@ -104,10 +104,11 @@ pub(crate) fn observer<L: Lookup>(instr: &CsilInstr, values: &L) -> Option<histo
             func: pinewasm_hir::TaFunc::Wma,
             ..
         }
-        | CsilInstr::WindowPivotDynamic { .. } => None,
-        CsilInstr::WindowMeanDynamic { .. }
         | CsilInstr::WindowExtremumDynamic { .. }
-        | CsilInstr::WindowStatisticDynamic { .. } => Some(history::DepthObserver::DynamicWindow),
+        | CsilInstr::WindowPivotDynamic { .. } => None,
+        CsilInstr::WindowMeanDynamic { .. } | CsilInstr::WindowStatisticDynamic { .. } => {
+            Some(history::DepthObserver::DynamicWindow)
+        }
         _ => None,
     }
 }
@@ -144,10 +145,9 @@ pub(crate) fn observers<L: Lookup>(
     result
 }
 
-/// The user slot whose history `instr` reads, for exactly the instructions
-/// that reach backwards: those with an [`observer`] and
-/// `ReadUserSlotDynamic`. Every other instruction (a current-cell read or
-/// store, a run-time `ta.wma`, which keeps its own window) reads no history.
+/// The user slot that supplies a read or window instruction. For a window
+/// that reads only the current cell, [`observer`] returns `None` and the
+/// slot depth stays unchanged.
 pub(crate) fn history_read_slot(instr: &CsilInstr) -> Option<u32> {
     match instr {
         CsilInstr::ReadUserSlotDynamic { slot } => Some(*slot),
@@ -312,9 +312,9 @@ mod tests {
                     CsilInstr::WindowStatisticDynamic {
                         func: TaFunc::Wma, ..
                     }
+                    | CsilInstr::WindowExtremumDynamic { .. }
                     | CsilInstr::WindowPivotDynamic { .. } => {}
                     CsilInstr::WindowMeanDynamic { .. }
-                    | CsilInstr::WindowExtremumDynamic { .. }
                     | CsilInstr::WindowStatisticDynamic { .. } => {
                         out.push(history::DepthObserver::DynamicWindow);
                     }
@@ -476,11 +476,21 @@ mod tests {
     }
 
     #[test]
-    fn runtime_pivot_window_observes_no_slot_history() {
+    fn runtime_pivot_and_extremum_windows_observe_no_slot_history() {
         let values = HashMap::new();
         for high in [false, true] {
             assert_eq!(
                 observer(&CsilInstr::WindowPivotDynamic { slot: 0, high }, &values),
+                None
+            );
+            assert_eq!(
+                observer(
+                    &CsilInstr::WindowExtremumDynamic {
+                        slot: 0,
+                        highest: high
+                    },
+                    &values
+                ),
                 None
             );
         }
@@ -651,10 +661,9 @@ mod tests {
             I::WindowStatisticDynamic {
                 func: TaFunc::Wma, ..
             }
+            | I::WindowExtremumDynamic { .. }
             | I::WindowPivotDynamic { .. } => None,
-            I::WindowMeanDynamic { slot }
-            | I::WindowExtremumDynamic { slot, .. }
-            | I::WindowStatisticDynamic { slot, .. } => {
+            I::WindowMeanDynamic { slot } | I::WindowStatisticDynamic { slot, .. } => {
                 Some((*slot, crate::MAX_DYNAMIC_WINDOW_DEPTH))
             }
             // Current-cell only: a store, the written flag, and the

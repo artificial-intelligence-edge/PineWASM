@@ -348,17 +348,17 @@ fn engine_outputs_are_independent_of_the_signed_zero_tie_break() {
     assert!(tally.parity > 1_000_000, "{}", tally.parity);
     // Pinned: these are the only engine functions whose `max`/`min` ever
     // sees `+0.0` against `-0.0`, and each of them was compared above under
-    // every tie-break.
+    // every tie-break. Highest and lowest compare observations directly
+    // to select an index. They never call floating-point max or min and
+    // the per-output assertion above still requires positive zero.
     assert_eq!(
         tally.tied.iter().copied().collect::<Vec<_>>(),
         [
             "ta.atr",
             "ta.cmo",
             "ta.dmi",
-            "ta.highest",
             "ta.kc",
             "ta.kcw",
-            "ta.lowest",
             "ta.max",
             "ta.min",
             "ta.range",

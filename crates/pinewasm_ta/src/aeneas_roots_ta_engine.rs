@@ -359,10 +359,11 @@ pub fn ta_pivot_arm<F: crate::state::FloatOps>(
     ring: &mut crate::arena::Ring,
     cells: &mut [F],
     x: F,
-    left: u32,
+    right: u32,
     is_high: bool,
+    bar: u32,
 ) -> F {
-    crate::engine::pivot_arm_generic(ring, cells, x, left, is_high)
+    crate::engine::pivot_arm_generic(ring, cells, x, right, is_high, bar)
 }
 
 /// Root for the generic `ta.median` arm (`State::Window` push, readiness,
@@ -721,25 +722,27 @@ pub fn ta_volume_index_arm<F: crate::state::FloatOps>(
 }
 
 /// Root for the generic short-window `ta.highest` / `ta.lowest` arm
-/// (`State::Window` push, `extremum_fold_fn!`).
+/// with present observations.
 pub fn ta_extremum_short_arm<F: crate::state::FloatOps>(
     ring: &mut crate::arena::Ring,
     cells: &mut [F],
     x: F,
     highest: bool,
+    bar: u32,
 ) -> F {
-    crate::engine::extremum_short_arm_generic(ring, cells, x, highest)
+    crate::engine::extremum_short_arm_generic(ring, cells, x, highest, bar)
 }
 
 /// Root for the generic short-window `ta.highestbars` / `ta.lowestbars` arm
-/// (`State::Window` push, readiness, `extremum_bars_fn!`).
+/// using the winning observation's bar index.
 pub fn ta_extremum_bars_short_arm<F: crate::state::FloatOps>(
     ring: &mut crate::arena::Ring,
     cells: &mut [F],
     x: F,
     highest: bool,
+    bar: u32,
 ) -> F {
-    crate::engine::extremum_bars_short_arm_generic(ring, cells, x, highest)
+    crate::engine::extremum_bars_short_arm_generic(ring, cells, x, highest, bar)
 }
 
 /// Root for the generic `State::WindowExtremum` arm (long-window
@@ -751,6 +754,7 @@ pub fn ta_window_extremum_arm<F: crate::state::FloatOps>(
     x: F,
     highest: bool,
     bars: bool,
+    bar: u32,
 ) -> F {
-    crate::engine::window_extremum_arm_generic(window, cells, x, highest, bars)
+    crate::engine::window_extremum_arm_generic(window, cells, x, highest, bars, bar)
 }

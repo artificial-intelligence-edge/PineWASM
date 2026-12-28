@@ -3683,6 +3683,34 @@ fn extrema_windows_match_through_history_conditional_calls_and_na() {
 }
 
 #[test]
+fn sparse_fixed_pivots_and_offsets_match_in_both_module_paths() {
+    let source = r#"indicator("Sparse observations")
+x = bar_index % 7 == 0 ? na : float((bar_index * 37) % 13)
+active = bar_index % 3 != 1
+plot(ta.pivothigh(x, 3, 2))
+plot(ta.pivotlow(x, 2, 1))
+plot(active ? ta.pivothigh(x, 3, 1) : na)
+plot(active ? ta.pivotlow(x, 2, 0) : na)
+plot(ta.highestbars(x, 6))
+plot(ta.lowestbars(x, 4))
+plot(ta.highestbars(x, 39))
+plot(ta.lowestbars(x, 35))
+"#;
+    let data = synthetic_data(384);
+    differential(source, &data);
+    let program = compile_csil(source);
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            module_type: StandaloneWasmModuleType::Indicator,
+            signal_plot: None,
+        },
+    )
+    .expect("native sparse windows");
+    assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "sparse fixed windows");
+}
+
+#[test]
 fn extrema_cache_refills_match_in_linked_wasm() {
     differential(
         concat!(
@@ -3777,8 +3805,8 @@ fn signed_zero_ties_match_in_linked_wasm_at_every_window_length() {
 
 #[test]
 fn extrema_cache_preserves_aot_region_admission() {
-    // 48 * 100,000 values fit the existing 64-MiB TA region limit;
-    // doubling that storage for candidate indices rejected this program.
+    // All 48 rings fit the 64 MiB region. Only the 24 offset sites need
+    // a second lane for observation bar indices. The cache is inline.
     let mut source = String::from("indicator(\"region budget\")\nn = 100000\n");
     for i in 0..48 {
         let func = ["highest", "lowest", "highestbars", "lowestbars"][i % 4];
@@ -3787,7 +3815,7 @@ fn extrema_cache_preserves_aot_region_admission() {
     let program = compile_csil(&source);
     let aot = compile_program(&program).expect("previously admitted region must still compile");
     assert_eq!(aot.layout.ta_decls.len(), 48);
-    assert_eq!(aot.layout.ta_layout.cells, 4_800_000);
+    assert_eq!(aot.layout.ta_layout.cells, 7_200_000);
     let result = run_aot(
         &aot,
         &program,
@@ -4490,9 +4518,9 @@ fn runtime_averages_only_reject_invalid_lengths_when_the_call_executes() {
 }
 
 /// `calls` call sites of a run-time average, summed into one plot.
-fn many_runtime_averages(func: &str, calls: usize) -> pinewasm_csil::CsilProgram {
+fn many_runtime_windows(func: &str, calls: usize) -> pinewasm_csil::CsilProgram {
     let mut source = String::from(
-        "//@version=6\nindicator('Many averages')\nn = bar_index % 7 + 2\nfloat total = 0.0\n",
+        "//@version=6\nindicator('Many windows')\nn = bar_index % 7 + 2\nfloat total = 0.0\n",
     );
     for call in 0..calls {
         source.push_str(&format!("total += ta.{func}(close + {call}, n)\n"));
@@ -4503,7 +4531,13 @@ fn many_runtime_averages(func: &str, calls: usize) -> pinewasm_csil::CsilProgram
         .main()
         .code
         .iter()
-        .filter(|instr| is_runtime_average(instr))
+        .filter(|instr| {
+            is_runtime_average(instr)
+                || matches!(
+                    instr,
+                    pinewasm_csil::CsilInstr::WindowExtremumDynamic { .. }
+                )
+        })
         .count();
     // A VWMA divides the averages of price times volume and volume.
     assert_eq!(sites, if func == "vwma" { calls * 2 } else { calls });
@@ -4511,14 +4545,14 @@ fn many_runtime_averages(func: &str, calls: usize) -> pinewasm_csil::CsilProgram
 }
 
 #[test]
-fn many_runtime_averages_fit_and_complete_ten_thousand_bars() {
+fn many_runtime_windows_fit_and_complete_ten_thousand_bars() {
     let data = synthetic_data(10_000);
     let options = RunOptions {
         max_vm_bytes_per_run: 4 << 30,
         ..RunOptions::default()
     };
     for func in ["sma", "wma"] {
-        let program = many_runtime_averages(func, 128);
+        let program = many_runtime_windows(func, 128);
         let expected = run(&program, &data, &options);
         assert!(expected.errors.is_empty(), "{:?}", expected.errors);
         assert_eq!(expected.bars_executed as usize, data.bars());
@@ -4538,9 +4572,15 @@ fn many_runtime_averages_fit_and_complete_ten_thousand_bars() {
 /// A maximum-sized ring per site would exhaust the entire module before
 /// bar zero. The same instance must also replan its lanes on shorter runs.
 #[test]
-fn large_average_ensembles_size_their_observations_by_the_run() {
-    for (func, calls) in [("sma", 256), ("vwma", 128), ("wma", 257)] {
-        let program = many_runtime_averages(func, calls);
+fn large_window_ensembles_size_their_observations_by_the_run() {
+    for (func, calls) in [
+        ("sma", 256),
+        ("vwma", 128),
+        ("wma", 257),
+        ("highest", 256),
+        ("lowest", 256),
+    ] {
+        let program = many_runtime_windows(func, calls);
         let mut host = StandaloneWasmHost::new(&standalone_indicator(&program, func));
         for bars in [9, 123, 5] {
             let data = synthetic_data(bars);
@@ -4568,7 +4608,7 @@ fn large_average_ensembles_size_their_observations_by_the_run() {
 /// before relocation, and the same module still completes a shorter run.
 #[test]
 fn runtime_averages_report_when_their_history_does_not_fit() {
-    let program = many_runtime_averages("wma", 250);
+    let program = many_runtime_windows("wma", 250);
     let mut host = StandaloneWasmHost::new(&standalone_indicator(&program, "near the maximum"));
     let short = standalone_wasm_wire(&synthetic_data(50), None);
     let first = host.evaluate(&short).expect("a short run fits");
@@ -4597,9 +4637,9 @@ fn dynamic_extrema_match_the_vm_through_warmup_missing_cells_and_skipped_calls()
         "plot(bar_index % 2 == 0 ? ta.lowest(bar_index, length) : na)\n",
     ));
     let aot = compile_program(&program).expect("dynamic extrema lower natively");
-    assert_eq!(
-        aot.layout.ring,
-        pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two()
+    assert!(
+        aot.layout.ring <= 4,
+        "missing cells do not require chart history"
     );
     let wasm = compile_standalone_wasm_program(
         &program,
@@ -4619,7 +4659,7 @@ fn dynamic_extrema_match_the_vm_through_warmup_missing_cells_and_skipped_calls()
         reference.plots[0].values[..5],
         [
             Value::Na,
-            Value::Na,
+            Value::Float(2.0),
             Value::Float(4.0),
             Value::Float(0.0),
             Value::Float(4.0)
@@ -4632,6 +4672,27 @@ fn dynamic_extrema_match_the_vm_through_warmup_missing_cells_and_skipped_calls()
     }
     assert_outcomes_match(&reference, &native, data.bars(), "dynamic extrema");
     assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "dynamic extrema");
+}
+
+/// The first bars have enough chart bars for the window, but no value in it.
+#[test]
+fn a_dynamic_extremum_without_any_present_value_is_na() {
+    let program = compile_csil(
+        "//@version=6\nindicator('Late source')\nx = bar_index < 6 ? float(na) : close\n\
+         plot(ta.highest(x, bar_index % 2 + 1))\nplot(ta.lowest(x, bar_index % 2 + 1))\n",
+    );
+    let data = synthetic_data(12);
+    let options = RunOptions::default();
+    let reference = run(&program, &data, &options);
+    assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+    for plot in &reference.plots {
+        assert_eq!(plot.values[..6], [const { Value::Na }; 6]);
+        assert!(plot.values[6..].iter().all(|value| *value != Value::Na));
+    }
+    let aot = compile_program(&program).expect("dynamic extrema lower natively");
+    let native = run_aot(&aot, &program, &data, &options);
+    assert_eq!(native.status, status::OK);
+    assert_outcomes_match(&reference, &native, data.bars(), "late source");
 }
 
 #[test]

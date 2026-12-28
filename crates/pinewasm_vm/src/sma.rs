@@ -1,13 +1,13 @@
 //! Bounded observation history for slot-based SMA instructions and the
-//! run-time-length `ta.wma` and pivot windows.
+//! run-time-length weighted means, extrema and pivots.
 //!
 //! Bar history and SMA history have different clocks: an `na` source consumes
 //! a bar but no SMA observation. Keep the latter separately so a long gap
 //! cannot evict a valid value from the ordinary user-slot ring.
 //!
-//! A run-time `ta.wma` or pivot ring has a third clock: one observation per
-//! execution of the call site, `na` included, as the fixed `ta.wma` and pivot
-//! states keep.
+//! Extrema and pivots retain present observations too. A pivot also keeps
+//! the bar of each one, since its confirmation distance counts bars. Only
+//! the weighted mean counts every execution, including an `na` source.
 
 use crate::vm_window::{self, MeanCell, MeanOut, MeanView};
 use pinewasm_csil::{CsilInstr, CsilProgram, MAX_WINDOW_LENGTH};
@@ -29,6 +29,9 @@ impl Clone for States {
 
 struct State {
     cells: Vec<f64>,
+    /// Parallel to `cells` for pivots only. Other sites need values alone.
+    bars: Vec<usize>,
+    overwritten_bar: usize,
     observations: usize,
     bar_start_observations: usize,
     bar: Option<usize>,
@@ -39,6 +42,8 @@ impl Clone for State {
     fn clone(&self) -> Self {
         Self {
             cells: self.cells.clone(),
+            bars: self.bars.clone(),
+            overwritten_bar: self.overwritten_bar,
             observations: self.observations,
             bar_start_observations: self.bar_start_observations,
             bar: self.bar,
@@ -50,6 +55,8 @@ impl Clone for State {
         // A realtime restore reuses the admitted ring rather than briefly
         // allocating a third full-capacity copy beside the snapshot.
         self.cells.clone_from(&source.cells);
+        self.bars.clone_from(&source.bars);
+        self.overwritten_bar = source.overwritten_bar;
         self.observations = source.observations;
         self.bar_start_observations = source.bar_start_observations;
         self.bar = source.bar;
@@ -63,15 +70,32 @@ impl MeanView<f64> for f64 {
     }
 }
 
-/// The observation ring of every slot, 0 for a slot without one. A bar adds
+#[derive(Clone, Copy, Default)]
+struct Capacity {
+    cells: usize,
+    indexed: bool,
+}
+
+impl Capacity {
+    fn bars(self) -> usize {
+        if self.indexed {
+            self.cells
+        } else {
+            0
+        }
+    }
+}
+
+/// The observation ring of every slot, with no cells for a slot without one,
+/// and whether it also keeps the bar of each observation. A bar adds
 /// at most one observation, so no ring needs more than `run_cells`, the power
 /// of two that has a cell for every bar of the run.
 fn capacities(
     program: &CsilProgram,
     values: &HashMap<TaInputTarget, i64>,
     run_cells: usize,
-) -> Vec<usize> {
-    let mut capacities = vec![0; program.series_slots.len()];
+) -> Vec<Capacity> {
+    let mut capacities = vec![Capacity::default(); program.series_slots.len()];
     for instruction in program.functions.iter().flat_map(|function| &function.code) {
         let (slot, length) = match instruction {
             CsilInstr::WindowMean { slot, length } => (
@@ -81,6 +105,7 @@ fn capacities(
                     .map_or(*length, |value| *value as u32),
             ),
             CsilInstr::WindowMeanDynamic { slot }
+            | CsilInstr::WindowExtremumDynamic { slot, .. }
             | CsilInstr::WindowStatisticDynamic {
                 slot,
                 func: TaFunc::Wma,
@@ -90,9 +115,11 @@ fn capacities(
             _ => continue,
         };
         let capacity = (length as usize).next_power_of_two().min(run_cells);
-        capacities[slot as usize] = capacities[slot as usize].max(capacity);
+        let plan = &mut capacities[slot as usize];
+        plan.cells = plan.cells.max(capacity);
+        plan.indexed |= matches!(instruction, CsilInstr::WindowPivotDynamic { .. });
     }
-    if capacities.iter().all(|capacity| *capacity == 0) {
+    if capacities.iter().all(|capacity| capacity.cells == 0) {
         capacities.clear();
     }
     capacities
@@ -103,15 +130,7 @@ impl States {
         Self(
             capacities(program, &HashMap::new(), run_cells)
                 .into_iter()
-                .map(|capacity| {
-                    (capacity != 0).then(|| State {
-                        cells: vec![0.0; capacity],
-                        observations: 0,
-                        bar_start_observations: 0,
-                        bar: None,
-                        overwritten: 0.0,
-                    })
-                })
+                .map(|capacity| (capacity.cells != 0).then(|| State::new(capacity)))
                 .collect(),
         )
     }
@@ -124,10 +143,11 @@ impl States {
         for (state, capacity) in self.0.iter_mut().zip(capacities) {
             if let Some(state) = state {
                 let () = debug_assert!(
-                    capacity >= state.cells.len(),
+                    capacity.cells >= state.cells.len(),
                     "an observation ring never shrinks"
                 );
-                state.cells.resize(capacity, 0.0);
+                state.cells.resize(capacity.cells, 0.0);
+                state.bars.resize(capacity.bars(), 0);
             }
         }
     }
@@ -153,7 +173,8 @@ impl States {
         capacities
             .into_iter()
             .try_fold(bytes, |sum, capacity| {
-                sum.checked_add(capacity.checked_mul(std::mem::size_of::<f64>())?)
+                sum.checked_add(capacity.cells.checked_mul(std::mem::size_of::<f64>())?)?
+                    .checked_add(capacity.bars().checked_mul(std::mem::size_of::<usize>())?)
             })?
             .checked_mul(2)
     }
@@ -169,10 +190,7 @@ impl States {
         length: u32,
     ) -> Option<f64> {
         let state = self.0.get_mut(slot as usize)?.as_mut()?;
-        let mask = state.begin_bar(bar);
-        if let Some(source) = source {
-            state.record(source, mask);
-        }
+        let mask = state.observe(bar, source);
         let observation = state.observations.checked_sub(1)?;
         // The existing chronological arithmetic kernel now sees a dense
         // observation ring. Its implementation and extracted model remain
@@ -204,8 +222,7 @@ impl States {
         length: u32,
     ) -> Option<f64> {
         let state = self.0.get_mut(slot as usize)?.as_mut()?;
-        let mask = state.begin_bar(bar);
-        state.record(source.unwrap_or(f64::NAN), mask);
+        let mask = state.observe(bar, Some(source.unwrap_or(f64::NAN)));
         let k = length as usize;
         if k == 0 || k > state.cells.len() || state.observations < k {
             return None;
@@ -222,15 +239,24 @@ impl States {
         mean.is_finite().then_some(mean)
     }
 
-    /// The run-time-length `ta.pivothigh` (`high`) or `ta.pivotlow`. Of the
-    /// newest `left + right + 1` observations, the one `right` back is the
-    /// pivot when no older one lies beyond it and every newer one lies
-    /// strictly inside it; otherwise `na`. Every execution records one
-    /// observation, a missing source as NaN, and the result is `na` while
-    /// there are fewer observations or when any of them is `na`. This is the
-    /// rule of the fixed pivot state (`pinewasm_ta`, `pivot_arm!`), so
-    /// constant run-time lengths give the fixed form's bits. The same-bar
-    /// rule of [`States::mean`] applies.
+    /// As for a fixed length, the current bar counts towards warm-up even
+    /// when its source is missing. The window counts only present values.
+    pub(crate) fn extremum(
+        &mut self,
+        slot: u32,
+        bar: usize,
+        source: Option<f64>,
+        length: u32,
+        high: bool,
+    ) -> Option<f64> {
+        let state = self.0.get_mut(slot as usize)?.as_mut()?;
+        let best = state.extremum_index(bar, source, length as usize, high)?;
+        Some(state.cells[best])
+    }
+
+    /// Confirm the newest extreme of a present-value window if it occurred
+    /// exactly `right` bars ago. A skipped call or an `na` source can put
+    /// observations farther apart than one bar.
     pub(crate) fn pivot(
         &mut self,
         slot: u32,
@@ -240,74 +266,127 @@ impl States {
         high: bool,
     ) -> Option<f64> {
         let state = self.0.get_mut(slot as usize)?.as_mut()?;
-        let mask = state.begin_bar(bar);
-        state.record(source.unwrap_or(f64::NAN), mask);
-        let left = left as usize;
-        let width = left + right as usize + 1;
-        if width > state.cells.len() || state.observations < width {
+        let mask = state.observe(bar, source.filter(|x| !x.is_nan()));
+        let width = left as usize + right as usize + 1;
+        if width > state.cells.len() || bar < width - 1 {
             return None;
         }
-        let start = state.observations - width;
-        let cell = |i: usize| state.cells[(start + i) & mask];
-        let center = cell(left);
-        for i in 0..width {
-            let x = cell(i);
-            if x.is_nan() {
-                return None;
-            }
-            let inside = match (i.cmp(&left), high) {
-                (std::cmp::Ordering::Equal, _) => true,
-                (std::cmp::Ordering::Less, true) => center >= x,
-                (std::cmp::Ordering::Less, false) => center <= x,
-                (std::cmp::Ordering::Greater, true) => center > x,
-                (std::cmp::Ordering::Greater, false) => center < x,
-            };
-            if !inside {
-                return None;
+        // Observed bars ascend, so bisection finds the one of the candidate.
+        // Most bars then stop at its first better neighbour.
+        let target = bar - right as usize;
+        let oldest = state.observations.saturating_sub(width);
+        let (mut at, mut end) = (oldest, state.observations);
+        while at < end {
+            let middle = usize::midpoint(at, end);
+            if state.bars[middle & mask] < target {
+                at = middle + 1;
+            } else {
+                end = middle;
             }
         }
-        center.is_finite().then_some(center)
+        if at == state.observations || state.bars[at & mask] != target {
+            return None;
+        }
+        let value = state.cells[at & mask];
+        let beats = |other: f64| if high { other > value } else { other < value };
+        // A newer observation wins a tie, an older one does not.
+        let mut newer = (at + 1..state.observations).map(|i| state.cells[i & mask]);
+        let mut older = (oldest..at).rev().map(|i| state.cells[i & mask]);
+        (newer.all(|other| !beats(other) && other != value)
+            && older.all(|other| !beats(other))
+            && value.is_finite())
+        .then_some(value)
     }
 }
 
 impl State {
-    /// Start or resume the observations of `bar`. Re-evaluating a call site
+    fn new(capacity: Capacity) -> Self {
+        Self {
+            cells: vec![0.0; capacity.cells],
+            bars: vec![0; capacity.bars()],
+            observations: 0,
+            bar_start_observations: 0,
+            bar: None,
+            overwritten: 0.0,
+            overwritten_bar: 0,
+        }
+    }
+
+    /// Return the ring index of the newest maximum or minimum. At warm-up
+    /// there can be fewer than `width` present observations. A later change
+    /// in width still sees every value retained by the site.
+    fn extremum_index(
+        &mut self,
+        bar: usize,
+        source: Option<f64>,
+        width: usize,
+        high: bool,
+    ) -> Option<usize> {
+        let mask = self.observe(bar, source.filter(|x| !x.is_nan()));
+        if width > self.cells.len() || bar < width.checked_sub(1)? {
+            return None;
+        }
+        let mut window = (self.observations.saturating_sub(width)..self.observations).rev();
+        let mut best = window.next()? & mask;
+        for observation in window {
+            let i = observation & mask;
+            let better = if high {
+                self.cells[i] > self.cells[best]
+            } else {
+                self.cells[i] < self.cells[best]
+            };
+            if better {
+                best = i;
+            }
+        }
+        Some(best)
+    }
+
+    /// Record the optional observation of `bar`. Re-evaluating a call site
     /// on the bar it last observed first undoes that bar's observation,
     /// restoring the cell it overwrote. Returns the ring mask.
-    fn begin_bar(&mut self, bar: usize) -> usize {
+    fn observe(&mut self, bar: usize, source: Option<f64>) -> usize {
         let mask = self.cells.len() - 1;
         if self.bar == Some(bar) {
             if self.observations != self.bar_start_observations {
-                self.cells[self.bar_start_observations & mask] = self.overwritten;
+                let i = self.bar_start_observations & mask;
+                self.cells[i] = self.overwritten;
+                if let Some(position) = self.bars.get_mut(i) {
+                    *position = self.overwritten_bar;
+                }
             }
             self.observations = self.bar_start_observations;
         } else {
             self.bar = Some(bar);
             self.bar_start_observations = self.observations;
         }
+        if let Some(value) = source {
+            let index = self.observations & mask;
+            self.overwritten = self.cells[index];
+            self.cells[index] = value;
+            if let Some(position) = self.bars.get_mut(index) {
+                self.overwritten_bar = *position;
+                *position = bar;
+            }
+            self.observations += 1;
+        }
         mask
-    }
-
-    fn record(&mut self, value: f64, mask: usize) {
-        let index = self.observations & mask;
-        self.overwritten = self.cells[index];
-        self.cells[index] = value;
-        self.observations += 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{State, States};
+    use super::{Capacity, State, States};
+
+    fn states_with_bars(capacity: usize, indexed: bool) -> States {
+        States(vec![Some(State::new(Capacity {
+            cells: capacity,
+            indexed,
+        }))])
+    }
 
     fn states(capacity: usize) -> States {
-        States(vec![Some(State {
-            cells: vec![0.0; capacity],
-            observations: 0,
-            bar_start_observations: 0,
-            bar: None,
-            overwritten: 0.0,
-        })])
+        states_with_bars(capacity, false)
     }
 
     #[test]
@@ -353,19 +432,33 @@ mod tests {
 
     #[test]
     fn pivot_replaces_a_same_bar_observation() {
-        let mut states = states(4);
+        let mut states = states_with_bars(4, true);
         assert_eq!(states.pivot(0, 0, Some(1.0), (1, 1), true), None);
         assert_eq!(states.pivot(0, 1, Some(5.0), (1, 1), true), None);
         assert_eq!(states.pivot(0, 2, Some(2.0), (1, 1), true), Some(5.0));
         // A re-evaluation of bar 2 replaces its observation, not adds one.
         assert_eq!(states.pivot(0, 2, Some(6.0), (1, 1), true), None);
-        assert_eq!(states.pivot(0, 2, None, (1, 1), true), None);
+        assert_eq!(states.pivot(0, 2, None, (1, 1), true), Some(5.0));
         assert_eq!(states.pivot(0, 2, Some(4.0), (1, 1), true), Some(5.0));
         // The next bar reads bar 2's last value.
         assert_eq!(states.pivot(0, 3, Some(3.0), (1, 1), false), None);
         assert_eq!(states.pivot(0, 3, Some(3.0), (0, 0), true), Some(3.0));
         // A window wider than the ring has no value.
         assert_eq!(states.pivot(0, 4, Some(3.0), (2, 2), true), None);
+    }
+
+    #[test]
+    fn extrema_restore_a_full_ring_before_replacing_a_bar() {
+        let mut states = states(2);
+        assert_eq!(states.extremum(0, 0, Some(9.0), 2, true), None);
+        assert_eq!(states.extremum(0, 1, Some(5.0), 1, true), Some(5.0));
+        let saved = states.clone();
+        assert_eq!(states.extremum(0, 17, Some(1.0), 2, true), Some(5.0));
+        assert_eq!(states.extremum(0, 17, None, 2, true), Some(9.0));
+        assert_eq!(states.extremum(0, 17, Some(2.0), 2, false), Some(2.0));
+        states.clone_from(&saved);
+        assert_eq!(states.extremum(0, 17, None, 2, false), Some(5.0));
+        assert_eq!(states.extremum(0, 18, None, 2, true), Some(9.0));
     }
 
     #[test]
@@ -417,6 +510,7 @@ mod tests {
         mean: Vec<f64>,
         weighted: Vec<f64>,
         pivot: Vec<f64>,
+        pivot_bars: Vec<usize>,
         bar: Option<usize>,
         mean_bar_len: usize,
         weighted_bar_len: usize,
@@ -429,6 +523,7 @@ mod tests {
                 self.mean.truncate(self.mean_bar_len);
                 self.weighted.truncate(self.weighted_bar_len);
                 self.pivot.truncate(self.pivot_bar_len);
+                self.pivot_bars.truncate(self.pivot_bar_len);
             } else {
                 self.bar = Some(bar);
                 self.mean_bar_len = self.mean.len();
@@ -438,20 +533,32 @@ mod tests {
         }
     }
 
-    /// The pivot of the newest `left + right + 1` values, by the rule of the
-    /// fixed pivot state: an older value may equal the candidate, a newer one
-    /// may not, and any NaN, too few values or an infinite candidate is `None`.
-    fn model_pivot(values: &[f64], left: usize, right: usize, high: bool) -> Option<f64> {
-        let window = values.get(values.len().checked_sub(left + right + 1)?..)?;
-        let center = window[left];
-        let older = &window[..left];
-        let newer = &window[left + 1..];
+    /// Find the candidate by its original bar. Test it against the distinct
+    /// sets of older and newer values, with ties allowed only on the left.
+    fn model_pivot(
+        model: &Model,
+        bar: usize,
+        left: usize,
+        right: usize,
+        high: bool,
+    ) -> Option<f64> {
+        if bar < left + right {
+            return None;
+        }
+        let start = model.pivot.len().saturating_sub(left + right + 1);
+        let window = &model.pivot[start..];
+        let at = model.pivot_bars[start..]
+            .iter()
+            .position(|&b| b == bar - right)?;
+        let center = window[at];
+        let older = &window[..at];
+        let newer = &window[at + 1..];
         let fits = if high {
             older.iter().all(|x| center >= *x) && newer.iter().all(|x| center > *x)
         } else {
             older.iter().all(|x| center <= *x) && newer.iter().all(|x| center < *x)
         };
-        (fits && !window.iter().any(|x| x.is_nan()) && center.is_finite()).then_some(center)
+        (fits && center.is_finite()).then_some(center)
     }
 
     fn model_mean(values: &[f64], length: usize) -> Option<f64> {
@@ -479,8 +586,8 @@ mod tests {
     }
 
     /// Same-bar repeats, missing values and realtime-style snapshot restores
-    /// keep each ring equal to the newest logical observations, so the shared
-    /// same-bar logic serves both the SMA and the weighted-mean rings.
+    /// keep the mean and pivot rings equal to the newest logical observations,
+    /// including the bar of every retained pivot value.
     #[test]
     fn observation_rings_match_a_naive_model() {
         for capacity in [1usize, 2, 4, 8] {
@@ -488,7 +595,7 @@ mod tests {
                 let mut rng = Lcg(seed * 7919 + capacity as u64);
                 let mut mean = states(capacity);
                 let mut weighted = states(capacity);
-                let mut pivots = states(capacity);
+                let mut pivots = states_with_bars(capacity, true);
                 let mut model = Model::default();
                 let mut snapshot: Option<(States, States, States, Model)> = None;
                 let mut bar = 0usize;
@@ -536,7 +643,10 @@ mod tests {
                         model.mean.push(value);
                     }
                     model.weighted.push(source.unwrap_or(f64::NAN));
-                    model.pivot.push(pivot_source.unwrap_or(f64::NAN));
+                    if let Some(value) = pivot_source.filter(|x| !x.is_nan()) {
+                        model.pivot.push(value);
+                        model.pivot_bars.push(bar);
+                    }
                     let got_mean = mean.mean(0, bar, mean_source, length);
                     let got_weighted = weighted.weighted_mean(0, bar, source, length);
                     // Any widths whose window fits the ring.
@@ -547,7 +657,7 @@ mod tests {
                         pivots
                             .pivot(0, bar, pivot_source, (left as u32, right as u32), high)
                             .map(f64::to_bits),
-                        model_pivot(&model.pivot, left, right, high).map(f64::to_bits),
+                        model_pivot(&model, bar, left, right, high).map(f64::to_bits),
                         "pivot cap {capacity} seed {seed}"
                     );
                     let k = length as usize;
@@ -567,6 +677,10 @@ mod tests {
                         model_weighted(&model.weighted, k).map(f64::to_bits),
                         "weighted cap {capacity} seed {seed}"
                     );
+                    let pivot = pivots.0[0].as_ref().unwrap();
+                    for i in model.pivot.len().saturating_sub(capacity)..model.pivot.len() {
+                        assert_eq!(pivot.bars[i % capacity], model.pivot_bars[i]);
+                    }
                     for (ring, logical) in [
                         (mean.0[0].as_ref().unwrap(), &model.mean),
                         (weighted.0[0].as_ref().unwrap(), &model.weighted),

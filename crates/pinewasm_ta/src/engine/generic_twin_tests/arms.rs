@@ -606,8 +606,13 @@ fn generic_selection_and_weighting_twins_match_the_shipped_engine() {
             let mut sites: Vec<WindowSite> = decls
                 .iter()
                 .map(|d| {
-                    let cap = cells_for(d);
-                    WindowSite::new(cap, 0, cap)
+                    let cells = cells_for(d);
+                    let cap = if matches!(d.func(), Some(TaFunc::PivotHigh | TaFunc::PivotLow)) {
+                        cells / 2
+                    } else {
+                        cells
+                    };
+                    WindowSite::new(cap, 0, cells)
                 })
                 .collect();
             for bar in 0..n as u32 {
@@ -639,8 +644,9 @@ fn generic_selection_and_weighting_twins_match_the_shipped_engine() {
                                 ring,
                                 cells,
                                 x,
-                                decl.param(0).unwrap_or(1).clamp(0, 100_000) as u32,
+                                decl.param(1).unwrap_or(1).clamp(0, 100_000) as u32,
                                 func == TaFunc::PivotHigh,
+                                bar,
                             ),
                         ),
                         TaFunc::Median | TaFunc::MedianInt => (
@@ -682,7 +688,7 @@ fn generic_selection_and_weighting_twins_match_the_shipped_engine() {
                     | TaFunc::ValueWhenInt
                     | TaFunc::ValueWhenBool
                     | TaFunc::ValueWhenColor => param <= 5,
-                    TaFunc::PivotHigh | TaFunc::PivotLow => cells_for(decl) <= 9,
+                    TaFunc::PivotHigh | TaFunc::PivotLow => cells_for(decl) <= 18,
                     TaFunc::Linreg => {
                         length > 1 && decl.param(1).is_none_or(|o| o.unsigned_abs() <= 100_000)
                     }
@@ -1507,27 +1513,37 @@ fn check_extremum_run(param: i64, xs: &[f64], stats: &mut ExtremumStats) {
     let mut engine = run.engine();
     let lanes = TimeBars { time: vec![] };
     let mut short: Vec<(Ring, Vec<f64>)> = (0..4)
-        .map(|_| (Ring::new(0, cap), vec![f64::NAN; cap as usize]))
+        .map(|_| (Ring::new(0, cap), vec![f64::NAN; 2 * cap as usize]))
         .collect();
     let mut queued: Vec<(ExtremumWindow, Vec<f64>)> = (0..4)
-        .map(|_| (ExtremumWindow::new(0, cap), vec![f64::NAN; cap as usize]))
+        .map(|_| {
+            (
+                ExtremumWindow::new(0, cap),
+                vec![f64::NAN; 2 * cap as usize],
+            )
+        })
         .collect();
     for (bar, &x) in xs.iter().enumerate() {
-        let start = (bar + 1).saturating_sub(cap as usize);
-        let window = &xs[start..=bar];
-        let full = window.len() == cap as usize;
+        let full = bar + 1 >= cap as usize;
+        let window: Vec<_> = xs[..=bar]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, x)| !x.is_nan())
+            .take(cap as usize)
+            .collect();
         for (k, &func) in EXTREMUM_FUNCS.iter().enumerate() {
             let highest = matches!(func, TaFunc::Highest | TaFunc::HighestBars);
             let bars = matches!(func, TaFunc::HighestBars | TaFunc::LowestBars);
             let shipped = advance(&mut engine, k, [x, f64::NAN, f64::NAN], &lanes, bar as u32);
             let (ring, ring_cells) = &mut short[k];
             let twin = if bars {
-                extremum_bars_short_arm_generic(ring, ring_cells, x, highest)
+                extremum_bars_short_arm_generic(ring, ring_cells, x, highest, bar as u32)
             } else {
-                extremum_short_arm_generic(ring, ring_cells, x, highest)
+                extremum_short_arm_generic(ring, ring_cells, x, highest, bar as u32)
             };
             let (w, w_cells) = &mut queued[k];
-            let long_twin = window_extremum_arm_generic(w, w_cells, x, highest, bars);
+            let long_twin = window_extremum_arm_generic(w, w_cells, x, highest, bars, bar as u32);
             let ctx = || format!("{func:?} {param} bar {bar} of {xs:?}");
             assert_eq!(twin.to_bits(), shipped[0].to_bits(), "short twin {}", ctx());
             assert_eq!(
@@ -1538,6 +1554,9 @@ fn check_extremum_run(param: i64, xs: &[f64], stats: &mut ExtremumStats) {
             );
             assert!(shipped[1].is_nan() && shipped[2].is_nan(), "{}", ctx());
             let value = shipped[0];
+            if bars {
+                assert_eq!(value.is_nan(), !full || window.is_empty(), "{}", ctx());
+            }
             if value.is_nan() {
                 assert_eq!(
                     value.to_bits(),
@@ -1553,23 +1572,19 @@ fn check_extremum_run(param: i64, xs: &[f64], stats: &mut ExtremumStats) {
             if bars {
                 // An independent reading of the tie-break: the most recent
                 // cell that no other cell beats.
-                let last_best = (0..window.len())
-                    .rev()
-                    .find(|&i| {
-                        window.iter().all(|&v| {
-                            if highest {
-                                window[i] >= v
-                            } else {
-                                window[i] <= v
-                            }
-                        })
+                let &(at, best) = window
+                    .iter()
+                    .find(|(_, value)| {
+                        window
+                            .iter()
+                            .all(|(_, v)| if highest { value >= v } else { value <= v })
                     })
                     .unwrap();
-                let want = -((window.len() - 1 - last_best) as f64);
+                let want = -((bar - at) as f64);
                 assert_eq!(value.to_bits(), want.to_bits(), "tie-break {}", ctx());
-                let copies = window.iter().filter(|&&v| v == window[last_best]).count();
+                let copies = window.iter().filter(|(_, v)| *v == best).count();
                 stats.ties += usize::from(copies > 1);
-                stats.older += usize::from(last_best + 1 != window.len());
+                stats.older += usize::from(at != bar);
             } else if value == 0.0 {
                 if value.is_sign_negative() {
                     stats.neg_zero[long] += 1;

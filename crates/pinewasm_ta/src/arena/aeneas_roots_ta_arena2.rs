@@ -130,37 +130,3 @@ pub fn extremum_push_generic<F: FloatOps>(
 ) {
     w.push_generic(cells, value, highest);
 }
-
-/// Root for the generic twin `ExtremumWindow::best_generic`.
-pub fn extremum_best_generic<F: FloatOps>(w: &ExtremumWindow, cells: &[F]) -> F {
-    w.best_generic(cells)
-}
-
-/// Root for the generic twin `ExtremumWindow::offset_generic`.
-pub fn extremum_offset_generic<F: FloatOps>(w: &ExtremumWindow) -> F {
-    w.offset_generic()
-}
-
-/// Root for the generic twin of the engine's `State::WindowExtremum` arm.
-pub fn extremum_advance_generic<F: FloatOps>(
-    w: &mut ExtremumWindow,
-    cells: &mut [F],
-    x: F,
-    highest: bool,
-    bars: bool,
-    zero_fold: F,
-) -> F {
-    w.advance_generic(cells, x, highest, bars, zero_fold)
-}
-
-/// Root for the `f64` instance: the engine arm's generic twin at `f64`.
-pub fn extremum_advance_f64(
-    w: &mut ExtremumWindow,
-    cells: &mut [f64],
-    x: f64,
-    highest: bool,
-    bars: bool,
-    zero_fold: f64,
-) -> f64 {
-    w.advance_generic(cells, x, highest, bars, zero_fold)
-}
