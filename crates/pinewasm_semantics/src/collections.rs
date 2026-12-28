@@ -633,6 +633,12 @@ impl<'r> Analyzer<'r> {
                 if let Type::Object(type_name) = &elem_ty {
                     let sort_field = if let Some(arg) = rest.get(2) {
                         let field = self.analyze_expr(&arg.value);
+                        self.defer_temporal_fixedness_at(
+                            &field,
+                            "matrix.sort",
+                            "sort_field",
+                            arg.value.span(),
+                        );
                         if field.qualifier != Qualifier::Const {
                             self.error(
                                 codes::E0234,
@@ -1562,6 +1568,11 @@ impl<'r> Analyzer<'r> {
     ) -> HirExpr {
         if args.is_empty() {
             self.arity_error(func, "at least 1", args, span);
+            return self.error_expr(span);
+        }
+        // CSIL stores the number of collection operands in one byte.
+        if args.len() > usize::from(u8::MAX) {
+            self.arity_error(func, "at most 255", args, span);
             return self.error_expr(span);
         }
         let mut checked: Vec<HirExpr> = Vec::with_capacity(args.len());

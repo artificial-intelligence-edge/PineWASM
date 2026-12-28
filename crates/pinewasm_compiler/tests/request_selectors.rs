@@ -995,8 +995,8 @@ method above(float level, string tf) => price(tf) > level
 int passes = 0
 "#;
 
-/// The loop works the end of a `for` out again before every pass, but a function in it runs
-/// only before the loop. An end therefore holds only what published versions take there. A
+/// The loop works the end of a `for` out again before every pass. The
+/// earlier restrictions on request selectors in an end still apply. A
 /// request has the same value on every pass, so it can stand ahead of the loop.
 #[test]
 fn the_end_of_a_for_holds_no_new_form() {
@@ -1101,8 +1101,8 @@ fn the_end_of_a_for_holds_no_new_form() {
     ] {
         assert_eq!(plotted(&plot(&body)), vec![Value::Float(4.0); 20], "{body}");
     }
-    // What published versions take there runs as it did: a function gives every pass what
-    // it gave before the loop.
+    // The request can stand ahead of the loop. The condition that chooses
+    // whether to call the function still changes after the first pass.
     for older in [
         "price(\"1W\")",
         "price(input.timeframe(\"1W\"))",
@@ -1111,8 +1111,16 @@ fn the_end_of_a_for_holds_no_new_form() {
     ] {
         let end = format!("(on ? ({older} > 0 ? 2 : 1) : 5)");
         let counted = looped(&format!("for i = 0 to {end}"));
-        let stored = looped(&format!("before = {end}\nfor i = 0 to before"));
+        let stored = looped(&format!(
+            "before = {older}\nfor i = 0 to {}",
+            end.replace(older, "before")
+        ));
         assert_eq!(plotted(&plot(&counted)), plotted(&plot(&stored)), "{older}");
+        assert_eq!(
+            plotted(&plot(&counted)),
+            vec![Value::Float(6.0); 20],
+            "{older}"
+        );
     }
 }
 

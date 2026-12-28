@@ -118,3 +118,17 @@ fn standalone_loops_test_a_function_before_every_iteration() {
         assert_standalone(case, body, expected);
     }
 }
+
+#[test]
+fn standalone_rechecks_a_counted_loops_end_after_continue() {
+    assert_standalone(
+        "counted loop",
+        "int n = 0\nfor i = 0 to (below(n, 2) ? 5 : 0)\n    n += 1\n    continue\nplot(n)",
+        &[2.0],
+    );
+    assert_standalone(
+        "descending counted loop",
+        "limit(x) => x + 0.5\nint n = 0\nfloat total = 0\nfor i = 5 to limit(n) by 2\n    n += 1\n    total += i\nplot(total)",
+        &[8.0],
+    );
+}
