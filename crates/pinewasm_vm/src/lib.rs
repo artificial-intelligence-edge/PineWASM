@@ -1007,6 +1007,51 @@ const SYNTHETIC_EPOCH_MS: i64 = 18_262 * MS_PER_DAY;
 /// One calendar day in milliseconds (the synthetic step).
 const MS_PER_DAY: i64 = 86_400_000;
 
+/// Whether the bars of `label`, a table entry of the host, can be read: arrays
+/// of one length with finite prices, in order and without overlap.
+fn validate_request_bars(label: &str, feed: &RequestTimeframeBars) -> Result<(), RuntimeError> {
+    let malformed = |message: String| RuntimeError {
+        kind: RuntimeErrorKind::MalformedMarketData,
+        message,
+        span: None,
+        bar_index: None,
+        instruction_offset: None,
+    };
+    let count = feed.time.len();
+    if count == 0
+        || [
+            feed.time_close.len(),
+            feed.open.len(),
+            feed.high.len(),
+            feed.low.len(),
+            feed.close.len(),
+            feed.volume.len(),
+        ]
+        .iter()
+        .any(|&len| len != count)
+    {
+        return Err(malformed(format!(
+            "{label} arrays must have one equal, nonzero length"
+        )));
+    }
+    for index in 0..count {
+        if feed.time_close[index] <= feed.time[index]
+            || (index > 0 && feed.time[index] <= feed.time[index - 1])
+            || (index > 0 && feed.time[index] < feed.time_close[index - 1])
+            || !feed.open[index].is_finite()
+            || !feed.high[index].is_finite()
+            || !feed.low[index].is_finite()
+            || !feed.close[index].is_finite()
+            || !feed.volume[index].is_finite()
+        {
+            return Err(malformed(format!(
+                "{label} has invalid timestamps or nonfinite OHLCV at index {index}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl MarketData {
     /// Number of chart bars, defined by the close-price lane.
     pub fn bars(&self) -> usize {
@@ -1201,7 +1246,16 @@ impl MarketData {
                     "requestBars timeframe `{tf}` is below the chart timeframe"
                 )));
             }
-            self.validate_request_bars("requestBars", tf, feed)?;
+            validate_request_bars(&format!("requestBars `{tf}`"), feed)?;
+            let bars = self.bars();
+            if bars > 0
+                && (feed.time[0] > self.time_at(0)
+                    || feed.time_close[feed.time_close.len() - 1] <= self.time_at(bars - 1))
+            {
+                return Err(malformed(format!(
+                    "requestBars `{tf}` must cover the complete chart time range"
+                )));
+            }
             if let Some((clock_tf, lane)) = self
                 .request_time_close
                 .iter()
@@ -1226,72 +1280,17 @@ impl MarketData {
                 ));
             }
             for (tf, feed) in periods {
+                let label = format!("requestFeeds `{symbol}` `{tf}`");
                 let Some(key) = resample::host_timeframe_key(tf) else {
-                    return Err(malformed("invalid requestFeeds timeframe".into()));
+                    return Err(malformed(format!("{label} is not a timeframe")));
                 };
                 if key.0 < timeframe_in_seconds(&self.timeframe) {
-                    return Err(malformed(
-                        "requestFeeds timeframe is below the chart timeframe".into(),
-                    ));
+                    return Err(malformed(format!("{label} is below the chart timeframe")));
                 }
-                self.validate_request_bars("requestFeeds", tf, feed)?;
+                // Another symbol can start later than the chart, end earlier
+                // or be closed at either end, so its bars need not cover it.
+                validate_request_bars(&label, feed)?;
             }
-        }
-        Ok(())
-    }
-
-    fn validate_request_bars(
-        &self,
-        table: &str,
-        tf: &str,
-        feed: &RequestTimeframeBars,
-    ) -> Result<(), RuntimeError> {
-        let n = self.bars();
-        let malformed = |message: String| RuntimeError {
-            kind: RuntimeErrorKind::MalformedMarketData,
-            message,
-            span: None,
-            bar_index: None,
-            instruction_offset: None,
-        };
-        let count = feed.time.len();
-        if count == 0
-            || [
-                feed.time_close.len(),
-                feed.open.len(),
-                feed.high.len(),
-                feed.low.len(),
-                feed.close.len(),
-                feed.volume.len(),
-            ]
-            .iter()
-            .any(|&len| len != count)
-        {
-            return Err(malformed(format!(
-                "{table} `{tf}` arrays must have one equal, nonzero length"
-            )));
-        }
-        for index in 0..count {
-            if feed.time_close[index] <= feed.time[index]
-                || (index > 0 && feed.time[index] <= feed.time[index - 1])
-                || (index > 0 && feed.time[index] < feed.time_close[index - 1])
-                || !feed.open[index].is_finite()
-                || !feed.high[index].is_finite()
-                || !feed.low[index].is_finite()
-                || !feed.close[index].is_finite()
-                || !feed.volume[index].is_finite()
-            {
-                return Err(malformed(format!(
-                    "{table} `{tf}` has invalid timestamps or nonfinite OHLCV at index {index}"
-                )));
-            }
-        }
-        if n > 0
-            && (feed.time[0] > self.time_at(0) || feed.time_close[count - 1] <= self.time_at(n - 1))
-        {
-            return Err(malformed(format!(
-                "{table} `{tf}` must cover the complete chart time range"
-            )));
         }
         Ok(())
     }
@@ -16966,7 +16965,7 @@ impl Vm {
         {
             return Err(RuntimeError {
                 kind: RuntimeErrorKind::MalformedMarketData,
-                message: "closing-time arrays require a complete history snapshot; rebuild before appending realtime bars".into(),
+                message: "timeClose, requestTimeClose, requestBars and requestFeeds require a complete history snapshot; rebuild before appending realtime bars".into(),
                 bar_index: Some(self.bars as u32),
                 instruction_offset: None,
                 span: None,

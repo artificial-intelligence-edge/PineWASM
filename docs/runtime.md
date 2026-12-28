@@ -2247,7 +2247,11 @@ reads such as `close[1]` and calculations such as `close + 1` are `E0244`. Only 
 symbol known at compile time to mean the chart can use `barmerge.gaps_on` or
 `barmerge.lookahead_on`. Other symbols give `E0242` with either mode on.
 Setting `dynamic_requests = false` also makes a changing selector `E0242`.
-Fixed selectors retain the [rules below](#symbols-and-timeframes-that-are-worked-out-in-the-run).
+Selectors that can be worked out before the run keep the
+[rules below](#symbols-and-timeframes-that-are-worked-out-in-the-run) and take any
+expression. A string that stays the same but is not built from those forms, such as
+the value of an `if` or `str.upper(timeframe.period)`, is read at each call like a
+changing one.
 
 **Choosing the data.** An empty period or `timeframe.period` selects the chart
 period. A missing (`na`) string operand or an invalid timeframe stops the run
@@ -2262,9 +2266,11 @@ Use the exact spelling of each key when supplying data, including `D` versus
 - For a named symbol or one selected at execution, the VM looks first for
   `security/<symbol>/<timeframe>/<source>` in `MarketData::request_data`.
   That series is already aligned to chart bars. Next it looks for
-  `MarketData::request_feeds[symbol][timeframe]`. The VM merges these bars
-  with gaps and lookahead off, using the same publication rules as
-  `request_bars`. A series for `close` can therefore override the supplied bars
+  `MarketData::request_feeds[symbol][timeframe]`. A chart bar reads the newest
+  of these bars that has closed by its own close, so gaps and lookahead are
+  off. Another symbol can trade while the chart is closed: a bar that closes
+  in such a gap waits for the next chart bar, unlike one of `request_bars`,
+  which holds the chart's own symbol. A series for `close` can therefore override the supplied bars
   while `high` still comes from those bars.
 - If neither exists, a selected string equal to `""` or a chart name
   (`syminfo.tickerid`, `syminfo.ticker` or `syminfo.prefix + ":" + syminfo.ticker`)
@@ -2278,9 +2284,9 @@ table for the chart symbol. Every supplied feed is validated before execution,
 even if unused. Its timeframe must be at least the chart's. The opening and
 closing times (epoch milliseconds) and five finite OHLCV arrays must have the
 same nonzero length. Openings increase strictly, each close follows its open,
-and bars cannot overlap. The first open must be at or before the first chart
-open and the last close after the last chart open. A violation gives
-`MalformedMarketData`.
+and bars cannot overlap. A violation gives `MalformedMarketData` with the
+symbol and the timeframe. The bars need not cover the chart: a read is `na`
+before the first of them has closed, and keeps the last one after its close.
 
 **Discovery.** `RunResult::requested_feeds` lists distinct symbol and timeframe
 pairs in historical first-use order across all dynamic reads. An explicit chart

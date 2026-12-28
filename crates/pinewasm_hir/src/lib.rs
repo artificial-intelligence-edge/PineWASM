@@ -3137,6 +3137,9 @@ pub struct HirExpr {
     pub span: Span,
 }
 
+/// The longest timeframe of a request, 36,600 days, in seconds.
+pub const MAX_REQUEST_TIMEFRAME_SECONDS: i64 = 100 * 366 * 86_400;
+
 /// Resolution of the symbol operand of a per-execution price request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecuritySymbol {

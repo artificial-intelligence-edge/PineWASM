@@ -36,9 +36,8 @@ fn error(body: &str) -> Diagnostic {
     errors.remove(0)
 }
 
-/// Twenty daily bars from Thursday, January 25, 2024.
-/// Plain prices with a series selector leave the fixed selector grammar.
-/// Disabling dynamic requests must still reject the exact same source.
+/// `body` reads its symbol or timeframe each time that the call runs. With
+/// dynamic requests off, the same source is refused.
 fn per_execution(body: &str) {
     assert_eq!(
         compiled(body).header.runtime_abi_version,
@@ -205,34 +204,15 @@ const NOT_FIXED: [&str; 15] = [
 const VARIABLES: &str = "string changed = timeframe.isdaily ? \"1W\" : \"1D\"\nchanged := \"2D\"\nseries string listed = timeframe.isdaily ? \"1W\" : \"1D\"\ntwo() => [timeframe.isdaily ? \"1W\" : \"1D\", 2]\n[first, second] = two()\nchosen = if timeframe.isdaily\n    \"1W\"\nelse\n    \"1D\"\npicked = switch\n    timeframe.isdaily => \"1W\"\n    => \"1D\"\n";
 
 #[test]
-fn only_series_strings_use_per_execution_requests() {
+fn a_string_outside_the_fixed_forms_is_read_when_the_call_runs() {
     for string in SERIES.into_iter().chain(NOT_FIXED) {
-        for (name, request) in [
-            (
-                "timeframe",
-                format!("request.security(syminfo.tickerid, {string}, close)"),
-            ),
-            (
-                "symbol",
-                format!("request.security({string}, \"1D\", close)"),
-            ),
-            (
-                "timeframe",
-                format!("request.security(syminfo.tickerid, {string} + \"\", close)"),
-            ),
+        for request in [
+            format!("request.security(syminfo.tickerid, {string}, close)"),
+            format!("request.security({string}, \"1D\", close)"),
+            format!("request.security(syminfo.tickerid, {string} + \"\", close)"),
         ] {
             let body = format!("{INPUTS}{VARIABLES}plot({request})");
-            if SERIES.contains(&string) {
-                per_execution(&body);
-                continue;
-            }
-            let error = error(&body);
-            assert_eq!(error.code.as_deref(), Some("E0242"), "{body}\n{error:?}");
-            assert_eq!(
-                error.message,
-                format!("`request.security` {name} must be a string that is fixed for the run"),
-                "{body}"
-            );
+            per_execution(&body);
         }
     }
 }
@@ -254,7 +234,8 @@ fn a_persistent_variable_is_followed_only_while_it_keeps_its_value() {
             );
         }
         let changes = "if bar_index > 5\n    kept := \"2D\"\n    days += 1";
-        assert_eq!(error(&body("kept", "")).code.as_deref(), Some("E0242"));
+        per_execution(&body("kept", ""));
+        assert_eq!(plotted(&body("kept", "")), weekly, "{keyword}");
         for changing in [
             body("kept", changes),
             body("kept + \"\"", changes),
@@ -297,7 +278,8 @@ fn a_variable_stands_for_the_value_that_it_was_declared_with() {
         per_execution(&body);
     }
     let body = format!("f(int m) =>\n    s = timeframe.in_seconds()\n    s := s * m\n    timeframe.from_seconds(s)\ntf = f(7)\nplot({request})");
-    assert_eq!(error(&body).code.as_deref(), Some("E0242"));
+    per_execution(&body);
+    assert_eq!(plotted(&body), weekly);
 }
 
 /// A function stands for its value in an arm of `?:` as well, where its parameters and
@@ -354,16 +336,7 @@ fn a_function_stands_for_its_value_in_an_arm_of_a_choice() {
         "u ? same(branch(2)) : \"1D\"",
         "u ? same(str.tostring(syminfo.mintick)) : \"1D\"",
     ] {
-        let errors = errors(&body(string));
-        assert_eq!(errors.len(), 2, "{string}: {errors:?}");
-        for error in errors {
-            assert_eq!(error.code.as_deref(), Some("E0242"), "{string}");
-            assert_eq!(
-                error.message,
-                "`request.security` timeframe must be a string that is fixed for the run",
-                "{string}"
-            );
-        }
+        per_execution(&body(string));
     }
 }
 
@@ -371,8 +344,13 @@ fn a_function_stands_for_its_value_in_an_arm_of_a_choice() {
 /// refused.
 #[test]
 fn the_refusal_says_what_a_string_can_be_built_from() {
-    let error =
-        error("plot(request.security(syminfo.tickerid, str.tostring(syminfo.mintick), close))");
+    let source = "//@version=6\nindicator(\"t\", dynamic_requests=false)\nplot(request.security(syminfo.tickerid, str.tostring(syminfo.mintick), close))\n";
+    let result = compile(source, CompileOptions::default());
+    let error = result.diagnostics.first().expect("a refusal");
+    assert_eq!(
+        error.message,
+        "`request.security` timeframe must be a string that can be worked out before the run"
+    );
     let [forms, variables, switches] = &error.notes[..] else {
         panic!("{error:?}");
     };
@@ -426,14 +404,15 @@ fn a_switch_is_followed_when_it_holds_only_constants_and_inputs() {
         ("timeframe.in_seconds(t) > 3600", "t"),
         ("timeframe.isdaily", "\"1W\""),
     ] {
-        plotted(&choice(label, value));
-        let error = error(&switch(label, value));
-        assert_eq!(error.code.as_deref(), Some("E0242"), "{label} {value}");
-        assert_eq!(error.notes.len(), 3, "{label} {value}: {error:?}");
+        per_execution(&switch(label, value));
+        assert_eq!(
+            plotted(&switch(label, value)),
+            plotted(&choice(label, value)),
+            "{label} {value}"
+        );
     }
     let statement = "switch\n    u =>\n        k = \"1W\"\n        k\n    => \"1D\"";
-    let error = error(&format!("{INPUTS}w = {statement}\n{request}"));
-    assert_eq!(error.code.as_deref(), Some("E0242"));
+    per_execution(&format!("{INPUTS}w = {statement}\n{request}"));
 }
 
 /// What does not fit in a program is refused when the script compiles, not when it

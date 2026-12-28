@@ -1,4 +1,5 @@
-//! Private prototype for first-use feed discovery and subsequent execution.
+//! A run lists the feeds that it asks for, and the next run reads those that the
+//! host adds.
 use pinewasm_compiler::{compile_and_run, run_program, CompileOptions, MarketData, RunOptions};
 #[test]
 fn rerunning_the_cached_program_discovers_the_next_data_dependent_context() {

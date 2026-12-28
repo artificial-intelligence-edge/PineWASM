@@ -2,6 +2,7 @@
 use super::{compile, floats, nineteen_daily_closes, run, security_error_codes, tick};
 use crate::{IncrementalSession, MarketData, RealtimeSim, RunOptions, RuntimeErrorKind};
 use pinewasm_csil::{validate, CsilInstr, CsilProgram, DYNAMIC_SECURITY_ABI_VERSION};
+use pinewasm_mir::Value;
 
 const HEAD: &str = "//@version=6\nindicator('Per-bar')\n";
 const SYMBOL: &str = "bar_index % 2 == 0 ? 'NASDAQ:AAPL' : 'NAS/DAQ:MSFT'";
@@ -444,4 +445,172 @@ fn discovery_is_bounded_with_a_new_symbol_on_every_bar() {
     assert_eq!(outcome.requested_feeds.len(), 4096);
     assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::Unsupported);
     assert_eq!(outcome.errors[0].bar_index, Some(4096));
+}
+
+/// Hourly chart bars on a Friday evening and the next Monday, and weekly bars
+/// of a symbol that trades all week, for both names of [`SYMBOL`].
+fn chart_with_a_weekend() -> MarketData {
+    const HOUR: i64 = 3_600_000;
+    let friday = 1_704_412_800_000; // 2024-01-05, 00:00 UTC
+    let monday = friday + 72 * HOUR;
+    let week = 168 * HOUR;
+    let mut data = super::data_from_close(&[1.0, 2.0, 3.0, 4.0]);
+    data.timeframe = "60".into();
+    data.time = [19, 20, 86, 87].map(|hour| friday + hour * HOUR).to_vec();
+    let price = vec![10.0, 20.0, 30.0];
+    let bars = crate::RequestTimeframeBars {
+        time: vec![monday - 2 * week, monday - week, monday],
+        time_close: vec![monday - week, monday, monday + week],
+        open: price.clone(),
+        high: price.clone(),
+        low: price.clone(),
+        close: price,
+        volume: vec![1.0; 3],
+    };
+    for symbol in ["NASDAQ:AAPL", "NAS/DAQ:MSFT"] {
+        let feeds = data.request_feeds.entry(symbol.into()).or_default();
+        feeds.insert("1W".into(), bars.clone());
+    }
+    data
+}
+
+/// Another symbol trades while the chart is closed. Its week that ends on
+/// Sunday night is not known on Friday, also when Monday is in the run.
+#[test]
+fn a_supplied_bar_that_closes_while_the_chart_is_closed_waits_for_the_next_chart_bar() {
+    let data = chart_with_a_weekend();
+    let program = request(SYMBOL, "'1W'", "close");
+    let whole = plot(&program, &data);
+    assert_eq!(whole, [Some(10.0), Some(10.0), Some(20.0), Some(20.0)]);
+    for bars in 1..=4 {
+        let options = RunOptions {
+            max_bars: Some(bars),
+            ..RunOptions::default()
+        };
+        let part = run(&program, &data, &options);
+        assert!(part.errors.is_empty(), "{:?}", part.errors);
+        let last = part.plots[0].values.last().expect("a value").clone();
+        assert_eq!(last, Value::Float(whole[bars - 1].expect("a price")));
+    }
+}
+
+/// A symbol can be listed after the chart starts and end before it does.
+#[test]
+fn supplied_bars_need_not_cover_the_chart() {
+    let mut data = nineteen_daily_closes();
+    let mut bars = daily(&data);
+    for lane in [&mut bars.time, &mut bars.time_close] {
+        *lane = lane[5..9].to_vec();
+    }
+    for lane in [
+        &mut bars.open,
+        &mut bars.high,
+        &mut bars.low,
+        &mut bars.close,
+        &mut bars.volume,
+    ] {
+        *lane = lane[5..9].to_vec();
+    }
+    let (first, last) = (bars.close[0], bars.close[3]);
+    for symbol in ["NASDAQ:AAPL", "NAS/DAQ:MSFT"] {
+        let feeds = data.request_feeds.entry(symbol.into()).or_default();
+        feeds.insert("1D".into(), bars.clone());
+    }
+    let values = plot(&request(SYMBOL, "'1D'", "close"), &data);
+    assert_eq!(values[..5], [None; 5]);
+    assert_eq!(values[5], Some(first));
+    assert_eq!(values[8..], vec![Some(last); 11]);
+}
+
+#[test]
+fn an_error_about_supplied_bars_names_the_symbol_and_the_timeframe() {
+    let program = request(SYMBOL, "'1D'", "close");
+    for (timeframe, spoil) in [("1D", true), ("15", false), ("BAD", false)] {
+        let mut data = nineteen_daily_closes();
+        let mut bars = daily(&data);
+        if spoil {
+            bars.volume[2] = f64::NAN;
+        }
+        let feeds = data.request_feeds.entry("X:ODD".into()).or_default();
+        feeds.insert(timeframe.into(), bars);
+        let outcome = run(&program, &data, &RunOptions::default());
+        let message = &outcome.errors[0].message;
+        let label = format!("requestFeeds `X:ODD` `{timeframe}`");
+        assert!(message.contains(&label), "{message}");
+    }
+}
+
+/// Supplied bars hold only whole bars, so a strategy that replays the ticks
+/// of a historical bar cannot read them.
+#[test]
+fn historical_tick_replay_refuses_supplied_bars() {
+    let source = |flags: &str| {
+        format!(
+            "//@version=6\nstrategy('Replay'{flags})\nplot(request.security({SYMBOL}, '1W', close))\n"
+        )
+    };
+    let data = chart_with_a_weekend();
+    let normal = run(&compile(&source("")), &data, &RunOptions::default());
+    assert!(normal.errors.is_empty(), "{:?}", normal.errors);
+    let replay = compile(&source(", calc_on_every_history_tick=true"));
+    let replay = run(&replay, &data, &RunOptions::default());
+    assert_eq!(replay.errors[0].kind, RuntimeErrorKind::Unsupported);
+    assert!(replay.errors[0]
+        .message
+        .contains("cannot replay supplied bars"));
+}
+
+#[test]
+fn a_changing_timeframe_can_last_at_most_36_600_days() {
+    let at = |days: u32| {
+        let program = request(
+            "syminfo.tickerid",
+            &format!("close > 0 ? '{days}D' : '1D'"),
+            "close",
+        );
+        run(&program, &nineteen_daily_closes(), &RunOptions::default()).errors
+    };
+    assert!(at(36_600).is_empty());
+    let errors = at(36_601);
+    assert_eq!(errors[0].kind, RuntimeErrorKind::Unsupported);
+    assert!(
+        errors[0].message.contains("`36601D` is out of range"),
+        "{errors:?}"
+    );
+}
+
+/// One string changes from bar to bar. The other could be worked out before
+/// the run, but a loop around the call changes it, so it is read again too.
+#[test]
+fn a_loop_can_change_the_other_worked_out_string() {
+    let program = compile(&format!(
+        "{HEAD}string s = 'NASDAQ:' + syminfo.ticker\nfloat a = na\nfor i = 0 to 1\n    \
+         a := request.security(s, close > 0 ? '1D' : '1W', close)\n    s := 'NAS/DAQ:MSFT'\nplot(a)\n"
+    ));
+    assert_eq!(plot(&program, &prices()), vec![Some(47.0); 19]);
+}
+
+/// Gaps and lookahead place the chart's own bars. Neither the compiler nor
+/// the validator lets a price that can come from the host have them.
+#[test]
+fn merge_modes_need_the_charts_own_symbol() {
+    for mode in ["barmerge.gaps_on", "lookahead=barmerge.lookahead_on"] {
+        let request = |symbol: &str| {
+            format!("{HEAD}plot(request.security({symbol}, {PERIOD}, close, {mode}))\n")
+        };
+        assert_eq!(security_error_codes(&request(SYMBOL)), ["E0242"], "{mode}");
+        let mut program = compile(&request("syminfo.tickerid"));
+        assert!(validate(&program).is_ok(), "{mode}");
+        for symbol in [
+            pinewasm_hir::SecuritySymbol::Named,
+            pinewasm_hir::SecuritySymbol::Selected,
+        ] {
+            for instr in &mut program.functions[0].code {
+                if let CsilInstr::ReadDynamicSecurity { spec } = instr {
+                    spec.symbol = symbol;
+                }
+            }
+            assert!(validate(&program).is_err(), "{mode} {symbol:?}");
+        }
+    }
 }

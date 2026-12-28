@@ -279,6 +279,11 @@ impl RequestExpansion {
     }
 }
 
+/// Why a request with such a symbol or timeframe is limited to prices.
+const READ_WHEN_RUN: &str = "a symbol or timeframe that changes, or that cannot be worked out \
+     before the run, is read at each call; one built from constants, inputs and the chart's \
+     properties with `?:` and `+` lets the request take any expression";
+
 impl<'r> Analyzer<'r> {
     /// Whether `expr` is a choice among literals and string or bool inputs, by
     /// equality and ternaries. This and
@@ -825,13 +830,12 @@ impl<'r> Analyzer<'r> {
         let timeframe_arg = bound[1].unwrap();
         let expression_arg = bound[2].unwrap();
 
-        // Keep the old form whenever both selectors are fixed. Only a
-        // series string can opt into the per-execution form.
+        // Keep the fixed form whenever both strings can be worked out before
+        // the run. Any other string is read each time that the call runs.
         let allow_dynamic = self.dynamic_requests_enabled();
-        let series = |value: &HirExpr| {
-            allow_dynamic && value.ty == Type::String && value.qualifier == Qualifier::Series
-        };
+        let read_when_run = |value: &HirExpr| allow_dynamic && value.ty == Type::String;
         let mut dynamic = false;
+        let looped = self.looped_arguments.len();
         // --- symbol: own feed or host-provided external selector -------------
         let symbol_hir = self.analyze_expr(symbol_arg);
         let chart_alias = self.chart_symbol_for_empty(&symbol_hir);
@@ -858,7 +862,7 @@ impl<'r> Analyzer<'r> {
                     symbol_input = input;
                     evaluator = Evaluator::Either;
                 }
-                Err(Unworkable::NotFixed) if series(&symbol_hir) => {
+                Err(Unworkable::NotFixed) if read_when_run(&symbol_hir) => {
                     evaluator = Evaluator::Either;
                     dynamic = true;
                 }
@@ -934,8 +938,7 @@ impl<'r> Analyzer<'r> {
                             // an absurd/overflowing numeral (`timeframe_seconds`
                             // saturates rather than panicking) — reject it cleanly
                             // instead of silently accepting a nonsensical timeframe.
-                            const MAX_TF_SECONDS: i64 = 100 * 366 * 86_400;
-                            if requested > MAX_TF_SECONDS {
+                            if requested > pinewasm_hir::MAX_REQUEST_TIMEFRAME_SECONDS {
                                 self.error(
                                     codes::E0242,
                                     format!("`request.security` timeframe `{tf}` is out of range"),
@@ -999,7 +1002,7 @@ impl<'r> Analyzer<'r> {
                             tf_token = Some(encoded.clone());
                             timeframe_expr = Some(encoded);
                         }
-                        Err(Unworkable::NotFixed) if series(&tf_hir) => {
+                        Err(Unworkable::NotFixed) if read_when_run(&tf_hir) => {
                             dynamic = true;
                         }
                         Err(why) => {
@@ -1035,6 +1038,11 @@ impl<'r> Analyzer<'r> {
         if dynamic && self.loop_changes_value(&tf_hir) {
             chart_tf = false;
         }
+        if dynamic {
+            // Both strings are read again on every pass of a loop, so one that
+            // could also be worked out before the run may change there.
+            self.looped_arguments.truncate(looped);
+        }
 
         // --- expression: a plain price series OR a compound HTF sub-program --
         // A plain OHLCV/derived read lowers to `ReadSecurity` (fast path); a
@@ -1056,6 +1064,9 @@ impl<'r> Analyzer<'r> {
                          write `syminfo.tickerid` to request the chart's own"
                             .into(),
                     );
+                    if dynamic {
+                        diagnostic.notes.push(READ_WHEN_RUN.into());
+                    }
                 }
             }
         }
@@ -1180,24 +1191,26 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         }
         if dynamic {
-            let [SecExpr::Plain(source)] = sec_exprs.as_slice() else {
-                self.error(
-                    codes::E0244,
-                    "a per-bar request needs a single price source",
-                    expression_arg.span(),
-                    "use close, open or another price series",
-                );
-                return self.error_expr(span);
+            // An expression that needs a program, or that a loop changes, was
+            // refused above: neither has a tree here.
+            let source = match sec_exprs.as_slice() {
+                [SecExpr::Plain(source)] if !tuple_result => source,
+                _ => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            codes::E0244,
+                            "`request.security` can only read a price when its symbol or \
+                             timeframe is read each time the call runs",
+                        )
+                        .with_label(
+                            expression_arg.span(),
+                            "use `close`, `open` or another price",
+                        )
+                        .with_note(READ_WHEN_RUN),
+                    );
+                    return self.error_expr(span);
+                }
             };
-            if tuple_result || program.is_some() || changed.is_some() {
-                self.error(
-                    codes::E0244,
-                    "unsupported per-bar request expression",
-                    expression_arg.span(),
-                    "request a single unmodified price series",
-                );
-                return self.error_expr(span);
-            }
             if (gaps_on || lookahead_on) && evaluator != Evaluator::Chart {
                 self.error(
                     codes::E0242,

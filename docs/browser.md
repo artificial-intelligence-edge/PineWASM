@@ -320,7 +320,9 @@ const crossScript: RunOptions = {
 When a script [selects a price on each execution](runtime.md#prices-selected-on-each-execution),
 the next symbol can depend on a price the host hasn't supplied yet. Compile
 once and use `runProgram`. The interpreter reads a missing feed as `na` and
-reports it in `result.requestedFeeds`. Fixed requests do not add entries.
+reports it in `result.requestedFeeds`. A request whose symbol and timeframe are
+worked out before the run neither adds an entry nor reads `requestFeeds`: it
+takes the prices of another symbol from `requestData`.
 The field is absent when there are none.
 
 Each entry gives `{ symbol, timeframe, supplied }`. Supply missing pairs in

@@ -5907,10 +5907,7 @@ impl<'p> TypeInference<'p> {
                 self.push_result(Some(VTy::Bool3), pc, stack, &mut results);
             }
             I::ReadDynamicSecurity { .. } => {
-                return Err(AotError::UnsupportedOpcode(
-                    "request.security: its symbol or timeframe is worked out while the script runs"
-                        .into(),
-                ));
+                return Err(AotError::UnsupportedOpcode(crate::CHANGING_REQUEST.into()));
             }
             I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequest { .. } => {
                 self.host_site[pc] = true;

@@ -3874,7 +3874,7 @@ fn validate_ta_input_formulas(program: &CsilProgram, errors: &mut Vec<Validation
     match required {
         _ if abi == crate::DYNAMIC_SECURITY_ABI_VERSION && !dynamic => {
             errors.push(ValidationError::Header(
-                "runtime ABI 7 requires a per-bar request".into(),
+                "runtime ABI 7 requires a per-execution price request".into(),
             ));
         }
         _ if !dynamic

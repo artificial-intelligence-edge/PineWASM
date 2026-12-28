@@ -1549,7 +1549,23 @@ impl BucketOpens {
     }
 }
 
-/// Map a validated snapshot to the executed prefix. The final chart bar
+/// Bar `bar` of a supplied feed, not yet placed on the chart.
+pub(super) fn host_bar(feed: &crate::RequestTimeframeBars, bar: usize) -> HtfBar {
+    HtfBar {
+        open: feed.open[bar],
+        high: feed.high[bar],
+        low: feed.low[bar],
+        close: feed.close[bar],
+        volume: feed.volume[bar],
+        time: feed.time[bar],
+        last_chart_bar: 0,
+        publication_chart_bar: usize::MAX,
+    }
+}
+
+/// Place the supplied bars of the chart's own symbol on the executed prefix.
+/// Nothing trades between two chart bars, so a bar that closes in such a gap
+/// is known on the chart bar before it. The final chart bar
 /// cannot use a later open outside that prefix to publish a forming bucket.
 pub(super) fn host_bar_buckets(
     data: &MarketData,
@@ -1565,16 +1581,7 @@ pub(super) fn host_bar_buckets(
         bucket_of.push(bucket);
     }
     let mut bars: Vec<HtfBar> = (0..feed.time.len())
-        .map(|bucket| HtfBar {
-            open: feed.open[bucket],
-            high: feed.high[bucket],
-            low: feed.low[bucket],
-            close: feed.close[bucket],
-            volume: feed.volume[bucket],
-            time: feed.time[bucket],
-            last_chart_bar: 0,
-            publication_chart_bar: usize::MAX,
-        })
+        .map(|bar| host_bar(feed, bar))
         .collect();
     for (chart_bar, &bucket) in bucket_of.iter().enumerate() {
         bars[bucket].last_chart_bar = chart_bar;
