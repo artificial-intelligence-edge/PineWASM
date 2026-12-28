@@ -41,13 +41,13 @@ fn kept_request_programs_never_push_a_session_past_its_memory_limit() {
     let used = roomy.vm.bytes_reserved + roomy.vm.request_runs.bytes();
     let limit = used + 20_000;
     let mut session = start(limit).expect("a session");
-    let mut kept = vec![session.vm.request_runs.len()];
+    let mut kept = vec![session.vm.request_runs.checked_len()];
     for at in 0..10 {
         let live = session.advance(&[tick(f64::from(at % 5))]);
         assert!(live.errors.is_empty(), "tick {at}: {:?}", live.errors);
         let held = session.vm.bytes_reserved + session.vm.request_runs.bytes();
         assert!(held <= limit, "tick {at}: {held} of {limit} bytes");
-        kept.push(session.vm.request_runs.len());
+        kept.push(session.vm.request_runs.checked_len());
     }
     assert_eq!(kept[..3], [2, 2, 2]);
     // They are given up one at a time, while the entries take more and more.
@@ -85,7 +85,7 @@ fn kept_request_programs_share_the_elements_of_the_script() {
                 is_bar_close: false,
             }]);
             assert!(live.errors.is_empty(), "{limit}: {:?}", live.errors);
-            assert_eq!(session.vm.request_runs.len(), kept, "{limit}");
+            assert_eq!(session.vm.request_runs.checked_len(), kept, "{limit}");
         }
     }
 }
@@ -119,7 +119,11 @@ fn a_tick_starts_only_the_programs_anew_that_memory_does_not_hold() {
             let live = session.advance(&[tick(&data, closes.len(), f64::from(at), false)]);
             assert!(live.errors.is_empty(), "{limit}: {:?}", live.errors);
             used = before - session.vm.instructions_remaining;
-            assert_eq!(session.vm.request_runs.len(), kept, "{limit}, tick {at}");
+            assert_eq!(
+                session.vm.request_runs.checked_len(),
+                kept,
+                "{limit}, tick {at}"
+            );
         }
         used
     };
@@ -140,7 +144,7 @@ fn a_tick_starts_only_the_programs_anew_that_memory_does_not_hold() {
     let kept = bars.map(|bar| {
         let live = session.advance(&[tick(&data, bar, 1.0, true)]);
         assert!(live.errors.is_empty(), "bar {bar}: {:?}", live.errors);
-        session.vm.request_runs.len()
+        session.vm.request_runs.checked_len()
     });
     let mut kept: Vec<usize> = kept.collect();
     let falls = kept.is_sorted_by(|before, after| before >= after);
@@ -622,7 +626,7 @@ fn live_ticks_with_thousands_of_kept_requests() {
                 .advance_samples(&[tick(&data, 20, price, false)])
                 .unwrap();
             elapsed.push(now.elapsed());
-            assert_eq!(session.vm.request_runs.len(), count);
+            assert_eq!(session.vm.request_runs.checked_len(), count);
             // A second pressure check stops at the first checked entry.
             // Count host visits separately from the script's instructions.
             assert!(session.vm.request_runs.count_collection_visits() <= count);

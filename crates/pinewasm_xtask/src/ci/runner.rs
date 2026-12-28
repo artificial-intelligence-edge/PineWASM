@@ -1,5 +1,5 @@
 use super::{graph::Graph, option, read_plan, validate_options};
-use crate::command::{output, pinned_cargo, repo_root, run, temp_dir, TempDir};
+use crate::command::{output, pinned_cargo, repo_root, run, set_test_target, temp_dir, TempDir};
 use crate::{repository, TaskResult};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -24,9 +24,10 @@ pub(crate) fn execute(args: &[String]) -> TaskResult {
                 &stage,
                 plan.packages.contains_key("pinewasm_xtask"),
             )?;
+            let target = target.as_ref().map(TempDir::path);
             let selected = |names: &[&str], targets: &BTreeSet<String>| -> TaskResult<Command> {
                 let mut command = selected_command(&root, &graph, &stage, names, targets)?;
-                set_test_target(&mut command, target.as_ref());
+                set_test_target(&mut command, target);
                 Ok(command)
             };
             let whole = plan
@@ -74,7 +75,7 @@ pub(crate) fn execute(args: &[String]) -> TaskResult {
                     .is_some_and(BTreeSet::is_empty)
             {
                 let mut example = pinned_cargo(&root)?;
-                set_test_target(&mut example, target.as_ref());
+                set_test_target(&mut example, target);
                 run(example.env("PINEWASM_VALIDATE_PASSES", "1").args([
                     "run",
                     "--locked",
@@ -136,24 +137,13 @@ pub(crate) fn execute(args: &[String]) -> TaskResult {
     }
 }
 
-// Cargo builds a normal binary for integration tests, even for --list.
-// On Windows it cannot replace the running xtask. Give the whole test
-// stage one fresh output directory so discovery and execution share it.
+// Give a whole test stage that builds xtask on Windows one fresh output
+// directory, so discovery and execution share it.
 fn test_target(windows: bool, stage: &str, includes_xtask: bool) -> TaskResult<Option<TempDir>> {
     if windows && includes_xtask && matches!(stage, "default" | "all-features") {
         return temp_dir("ci").map(Some);
     }
     Ok(None)
-}
-
-fn set_test_target(command: &mut Command, target: Option<&TempDir>) {
-    if let Some(directory) = target {
-        // Keep intermediate binaries separate even when Cargo has a
-        // build directory configured independently of its target directory.
-        command
-            .env("CARGO_TARGET_DIR", directory.path())
-            .env("CARGO_BUILD_BUILD_DIR", directory.path());
-    }
 }
 
 fn selected_command(
@@ -277,7 +267,7 @@ fn verify_results(needs: &Value, required: &[(&str, bool)]) -> TaskResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{set_test_target, test_target, verify_results};
+    use super::{set_test_target, test_target, verify_results, TempDir};
     use serde_json::json;
     use std::process::Command;
 
@@ -302,7 +292,7 @@ mod tests {
             ] {
                 let mut command = Command::new("cargo");
                 command.args(args);
-                set_test_target(&mut command, Some(&target));
+                set_test_target(&mut command, Some(target.path()));
                 let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
                 for key in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
                     assert_eq!(
@@ -327,7 +317,7 @@ mod tests {
             let target = test_target(windows, stage, xtask).unwrap();
             assert!(target.is_none());
             let mut command = Command::new("cargo");
-            set_test_target(&mut command, target.as_ref());
+            set_test_target(&mut command, target.as_ref().map(TempDir::path));
             assert_eq!(command.get_envs().count(), 0);
         }
     }

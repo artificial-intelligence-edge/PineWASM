@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 import tomllib
 
+import host_tools
+
 
 TOOLS = ("cargo", "rustc", "rustdoc")
 MAX_OUTPUT = 65536
@@ -66,24 +68,6 @@ fn main() {
 }
 
 
-WINDOWS = os.name == "nt"
-
-
-def tool_name(tool):
-    return tool + ".exe" if WINDOWS else tool
-
-
-def system_git():
-    if not WINDOWS:
-        return shutil.which("git", path="/usr/bin:/bin")
-    # The hosted image installs Git for Windows here. Do not search
-    # the current directory, PATHEXT, or the caller's PATH.
-    git = Path(r"C:\Program Files\Git\cmd\git.exe")
-    if not git.is_file() or git.resolve(strict=True) != git:
-        return None
-    return str(git)
-
-
 def sha256(raw):
     return hashlib.sha256(raw).hexdigest()
 
@@ -108,8 +92,6 @@ def pin_kind(pin):
 
 
 def selection_override(key):
-    if WINDOWS:
-        key = key.upper()
     return key in OVERRIDES or (
         key.startswith("CARGO_TARGET_") and key.endswith("_RUNNER")
     )
@@ -129,7 +111,11 @@ def reject_overrides(environment):
 
 
 def user_home(environment):
-    return Path(environment.get("USERPROFILE" if WINDOWS else "HOME", str(Path.home())))
+    return Path(
+        environment.get(
+            "USERPROFILE" if host_tools.WINDOWS else "HOME", str(Path.home())
+        )
+    )
 
 
 def actual_rustup_home(environment):
@@ -236,12 +222,12 @@ def audit_cargo_configs(environment, cwd):
                 if "runner" in settings:
                     forbidden.append("target." + selector + ".runner")
             for key in forced:
-                if WINDOWS:
+                if host_tools.WINDOWS:
                     key = key.upper()
                 if (
                     selection_override(key)
                     or (
-                        WINDOWS
+                        host_tools.WINDOWS
                         and key in {"SYSTEMROOT", "WINDIR", "USERPROFILE", "PATHEXT"}
                     )
                     or key.startswith(("LD_", "DYLD_"))
@@ -290,22 +276,15 @@ def limited_environment(environment, proxy_dir, pin, directory):
         "TMP": str(temporary),
         "TEMP": str(temporary),
     }
-    if WINDOWS:
-        if ";" in str(proxy_dir):
-            raise ValueError("proxy directory contains a Windows PATH separator")
-        selected.update(
-            PATH=str(proxy_dir) + r";C:\Windows\System32;C:\Windows",
-            SYSTEMROOT=r"C:\Windows",
-            WINDIR=r"C:\Windows",
-            USERPROFILE=str(home),
-        )
+    if host_tools.WINDOWS:
+        selected.update(host_tools.windows_environment(home, str(proxy_dir)))
     return selected
 
 
 def repository_default(cwd, environment, run):
     """Bind the nearest real default file to this checkout's immutable HEAD."""
     cwd = Path(cwd).resolve(strict=True)
-    git = system_git()
+    git = host_tools.system_git()
     if git is None:
         raise ValueError("caller default selection requires system Git")
     selected = {
@@ -440,7 +419,7 @@ def caller_selection(cwd, environment, proxies, run):
         path = safe_path(found)
         if (
             not Path(found).is_absolute()
-            or path.resolve() != (root / "bin" / tool_name(tool)).resolve()
+            or path.resolve() != (root / "bin" / host_tools.tool_name(tool)).resolve()
             or not path.is_file()
             or not os.access(path, os.X_OK)
         ):
@@ -498,13 +477,13 @@ def command(argv, *, environment, cwd=None):
 
 def verify_proxies(directory):
     directory = safe_path(directory)
-    rustup = directory / tool_name("rustup")
+    rustup = directory / host_tools.tool_name("rustup")
     if not rustup.is_file() or not os.access(rustup, os.X_OK):
         raise ValueError("missing official rustup executable")
     rustup_hash = sha256(rustup.read_bytes())
     aliases = {}
     for tool in TOOLS:
-        path = directory / tool_name(tool)
+        path = directory / host_tools.tool_name(tool)
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError("missing rustup proxy: " + tool)
         if os.path.samefile(path, rustup):
@@ -523,7 +502,7 @@ def verify_proxies(directory):
 
 
 def discover_proxies(environment):
-    if WINDOWS:
+    if host_tools.WINDOWS:
         # Executable search on Windows can include the working directory.
         # Require the installed manager and all three aliases in Cargo's bin.
         home = Path(environment.get("CARGO_HOME", user_home(environment) / ".cargo"))
@@ -596,7 +575,9 @@ def parent_identity(pin, environment, proxies, run=command, *, execution_environ
             root.parent != managed
             or not root.name.startswith(pin + "-")
             or path.resolve().parent.name != "bin"
-            or (WINDOWS and path.resolve().name != tool_name(tool))
+            or (
+                host_tools.WINDOWS and path.resolve().name != host_tools.tool_name(tool)
+            )
         ):
             raise ValueError(
                 "selected executable is outside the pinned rustup toolchain: " + tool
@@ -669,7 +650,7 @@ def cargo_commands(log):
         match = re.search(r"Running `(.*)`$", line)
         if not match:
             continue
-        if WINDOWS:
+        if host_tools.WINDOWS:
             # A backslash in a Windows executable path is a path separator.
             lexer = shlex.shlex(match[1], posix=True)
             lexer.whitespace_split = True

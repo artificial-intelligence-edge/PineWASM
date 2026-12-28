@@ -4,12 +4,15 @@
 use super::super::{compile, floats};
 use crate::{
     run, vm_resample_reservation, IncrementalSession, MarketData, RunOptions, RunOutcome, Tick,
-    RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES, RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR,
+    Value, RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES, RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR,
 };
 
 const HOUR: i64 = 3_600_000;
 const T0: i64 = 18_518 * 24 * HOUR;
 const HISTORY: usize = 200;
+
+/// How long after `T0` a bar opens.
+type Opens = fn(usize) -> i64;
 
 /// Hourly bars. The first bar of each four-hour bucket has the bucket's
 /// highest high, lowest low and largest volume.
@@ -580,17 +583,28 @@ plot(request.security(syminfo.tickerid, "240", ta.hma(close, 3) + ta.atr(2) + ta
 plot(request.security(syminfo.tickerid, "", ta.ema(close, 4)))
 plot(request.security(syminfo.tickerid, "240", close > open) ? 1 : -1)
 plot(close > 103 ? request.security(syminfo.tickerid, "120", ta.ema(volume + high, 3)) : 0)
+plot(request.security(syminfo.tickerid, "D", low))
+plot(request.security(syminfo.tickerid, "W", volume))
+plot(request.security(syminfo.tickerid, "M", ta.ema(high, 2)))
 "#,
     );
     let options = RunOptions::default();
     // The second feed has no trades in the last hour of each bucket, so a
-    // requested bar waits for the next one before history shows it.
-    for hours_with_trades in [4, 3] {
-        let time = |bar: usize| {
-            T0 + (bar + bar / hours_with_trades * (4 - hours_with_trades)) as i64 * HOUR
-        };
+    // requested bar waits for the next one before history shows it. The third
+    // has seven bars a day, and its buckets start at the session's open.
+    let feeds: [(Opens, &str); 3] = [
+        (|bar| bar as i64 * HOUR, ""),
+        (|bar| (bar + bar / 3) as i64 * HOUR, ""),
+        (
+            |bar| (bar / 7 * 24 + bar % 7) as i64 * HOUR + 19 * HOUR / 2,
+            "0930-1600:1234567",
+        ),
+    ];
+    for (opens, hours) in feeds {
+        let time = |bar: usize| T0 + opens(bar);
         let mut history = hourly(HISTORY);
         history.time = (0..HISTORY).map(time).collect();
+        history.syminfo.session_hours = hours.into();
         let mut session = IncrementalSession::new(&program, &history, &options).unwrap();
         for bar in HISTORY - 1..HISTORY + 12 {
             for (price, closed) in [(104.0, false), (102.0, true), (101.0, true)] {
@@ -646,7 +660,6 @@ fn live_security_still_charges_the_changed_bar_and_keeps_skipped_state_reserved(
 /// it until its last five-minute bar closes.
 #[test]
 fn three_requested_emas_finish_ten_thousand_live_ticks_at_default_limits() {
-    use pinewasm_mir::Value;
     use pinewasm_ta::Smoother;
 
     let program = compile(
@@ -693,4 +706,80 @@ plot(a + b + c)
             assert!((1..1_000).contains(&used), "tick {i} charged {used}");
         }
     }
+}
+
+/// Calendar buckets read the trading days, so the first one that a tick brings
+/// can move earlier bars to another bucket.
+#[test]
+fn the_first_trading_day_regroups_a_live_weekly_request() {
+    const FOUR_HOURS: i64 = 4 * HOUR;
+    let program = compile(
+        r#"//@version=6
+indicator("Live")
+plot(request.security(syminfo.tickerid, "1W", open))
+plot(request.security(syminfo.tickerid, "1W", volume))
+"#,
+    );
+    // Bars open at 22:00, 02:00 and so on, from Friday, January 5, 2024.
+    let first = 1_704_492_000_000_i64;
+    let time = |bar: usize| first + bar as i64 * FOUR_HOURS;
+    let mut history = hourly(20);
+    history.timeframe = "240".into();
+    history.time = (0..20).map(time).collect();
+    history.open = (0..20).map(|bar| 100.0 + f64::from(bar)).collect();
+    let mut session = IncrementalSession::new(&program, &history, &RunOptions::default()).unwrap();
+    for (bar, dated) in [(20, false), (21, true)] {
+        let mut tick = update(101.0, 1.0);
+        tick.bar_index = bar;
+        tick.time = time(bar);
+        tick.trading_day = dated.then(|| time(bar).div_euclid(24 * HOUR) * 24 * HOUR);
+        assert_a_fresh_run_agrees(&program, &mut session, tick);
+    }
+}
+
+/// A request for the chart's own period groups on the first bar's clock, so
+/// the hour that a clock change repeats holds two requested bars, not one.
+#[test]
+fn a_live_request_for_the_charts_period_keeps_both_repeated_hours_apart() {
+    let program = compile(
+        r#"//@version=6
+indicator("Live")
+plot(request.security(syminfo.tickerid, "60", open))
+plot(request.security(syminfo.tickerid, "60", volume))
+"#,
+    );
+    // Sunday, November 3, 2024, 00:00 in New York. Bars 1 and 2 both open at
+    // 01:00.
+    let first = 1_730_606_400_000_i64;
+    let mut history = hourly(2);
+    history.time = vec![first, first + HOUR];
+    history.open = vec![1.0, 2.0];
+    history.syminfo.timezone = "America/New_York".into();
+    history.syminfo.session_hours = "24x7".into();
+    let mut session = IncrementalSession::new(&program, &history, &RunOptions::default()).unwrap();
+    for bar in 2..6 {
+        let mut tick = update(101.0, 1.0);
+        tick.bar_index = bar;
+        tick.time = first + bar as i64 * HOUR;
+        tick.open = bar as f64 + 1.0;
+        let values = assert_a_fresh_run_agrees(&program, &mut session, tick);
+        assert_eq!(values[0], Value::Float(bar as f64 + 1.0));
+    }
+}
+
+/// Run `tick`, compare every plot with a run over the same bars, and return
+/// the values.
+fn assert_a_fresh_run_agrees(
+    program: &pinewasm_csil::CsilProgram,
+    session: &mut IncrementalSession,
+    mut tick: Tick,
+) -> Vec<Value> {
+    tick.is_bar_close = true;
+    let bar = tick.bar_index;
+    let samples = session.advance_samples(&[tick]).expect("live update");
+    let fresh = run(program, &session.vm.data, &RunOptions::default());
+    assert!(fresh.errors.is_empty(), "{:?}", fresh.errors);
+    let expected = fresh.plots.iter().map(|plot| plot.values[bar].clone());
+    assert_eq!(samples[0].values, expected.collect::<Vec<_>>(), "bar {bar}");
+    samples[0].values.clone()
 }

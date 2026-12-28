@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import host_tools
+
 
 SPEC = importlib.util.spec_from_file_location(
     "owned_record", Path(__file__).with_name("emit_owned_record.py")
@@ -118,8 +120,8 @@ class OwnedRecordControls(unittest.TestCase):
         }
 
     def tool_record(self):
-        drive = PureWindowsPath("C:/") if owned.WINDOWS else Path("/")
-        suffix = ".exe" if owned.WINDOWS else ""
+        drive = PureWindowsPath("C:/") if host_tools.WINDOWS else Path("/")
+        suffix = ".exe" if host_tools.WINDOWS else ""
         checkout = drive / "checkout"
         default = checkout / "rust-toolchain.toml"
         proxy = drive / "installed/cargo/bin"
@@ -453,7 +455,7 @@ class OwnedRecordControls(unittest.TestCase):
             for tool in ("cargo", "rustc", "rustdoc"):
                 actual = record["parent"]["tools"][tool]
                 actual["release"] = release
-                actual["path"] = str(root / "bin" / owned.tool_name(tool))
+                actual["path"] = str(root / "bin" / host_tools.tool_name(tool))
                 actual["stdout"] = actual["stdout"].replace("1.97.1", release)
                 record["child"]["tools"][tool] = {
                     "path": actual["path"],
@@ -546,26 +548,7 @@ class OwnedRecordControls(unittest.TestCase):
             ):
                 owned.validate_ci({**self.ci, "lane": lane}, current, self.checkout)
 
-    @mock.patch.object(owned, "WINDOWS", True)
-    def test_windows_system_git_cannot_fall_back_to_path_or_an_alias(self):
-        expected = r"C:\Program Files\Git\cmd\git.exe"
-        with (
-            mock.patch.object(owned, "Path") as path,
-            mock.patch.object(owned.shutil, "which") as search,
-        ):
-            candidate = path.return_value
-            candidate.is_file.return_value = False
-            self.assertIsNone(owned.system_git())
-            candidate.is_file.return_value = True
-            candidate.resolve.return_value = PureWindowsPath(r"C:\temp\git.exe")
-            self.assertIsNone(owned.system_git())
-            candidate.resolve.return_value = candidate
-            candidate.__str__.return_value = expected
-            self.assertEqual(owned.system_git(), expected)
-            path.assert_called_with(expected)
-            search.assert_not_called()
-
-    @mock.patch.object(owned, "WINDOWS", True)
+    @mock.patch.object(host_tools, "WINDOWS", True)
     @mock.patch.object(owned, "Path", PureWindowsPath)
     def test_windows_toolchain_requires_exact_native_executable_paths(self):
         record = self.tool_record()
@@ -582,6 +565,15 @@ class OwnedRecordControls(unittest.TestCase):
                 self.subTest(path=target[key]),
                 mock.patch.dict(target, {key: target[key].removesuffix(".exe")}),
                 self.assertRaises(ValueError),
+            ):
+                owned.validate_toolchain(record)
+        default = caller["repositoryDefault"]
+        for relative in (r"nested\rust-toolchain.toml", "C:rust-toolchain.toml"):
+            path = str(PureWindowsPath(default["repositoryRoot"]) / relative)
+            with (
+                self.subTest(relative=relative),
+                mock.patch.dict(default, repositoryRelativePath=relative, path=path),
+                self.assertRaisesRegex(ValueError, "default binding"),
             ):
                 owned.validate_toolchain(record)
 
@@ -753,6 +745,7 @@ class OwnedRecordControls(unittest.TestCase):
     def test_git_exec_boundary_drops_loaders_proxies_credentials_and_caller_config(
         self,
     ):
+        git = host_tools.system_git()
         calls = []
 
         def run(argv, **kwargs):
@@ -775,9 +768,13 @@ class OwnedRecordControls(unittest.TestCase):
                     "GIT_OPTIONAL_LOCKS",
                     "GIT_NO_REPLACE_OBJECTS",
                 }
-                | ({"SYSTEMROOT", "WINDIR", "USERPROFILE"} if owned.WINDOWS else set()),
+                | (
+                    {"SYSTEMROOT", "WINDIR", "USERPROFILE"}
+                    if host_tools.WINDOWS
+                    else set()
+                ),
             )
-            if owned.WINDOWS:
+            if host_tools.WINDOWS:
                 self.assertEqual(environment["USERPROFILE"], environment["HOME"])
                 self.assertEqual(environment["SYSTEMROOT"], r"C:\Windows")
                 self.assertEqual(environment["WINDIR"], r"C:\Windows")
@@ -807,11 +804,18 @@ class OwnedRecordControls(unittest.TestCase):
             "GIT_CONFIG_KEY_0": "alias.rev-parse",
             "GIT_CONFIG_VALUE_0": "!hostile",
         }
-        with mock.patch.dict(os.environ, hostile):
-            checkout = owned.observe_checkout(self.root, run=run)
-        self.assertEqual(checkout, self.checkout)
-        self.assertEqual(len(calls), 4)
-        self.assertIn("d" * 40 + "^{tree}", calls[2][0])
+        for windows in (False, True):
+            calls.clear()
+            with (
+                self.subTest(windows=windows),
+                mock.patch.dict(os.environ, hostile),
+                mock.patch.object(host_tools, "WINDOWS", windows),
+                mock.patch.object(host_tools, "system_git", return_value=git),
+            ):
+                checkout = owned.observe_checkout(self.root, run=run)
+                self.assertEqual(checkout, self.checkout)
+                self.assertEqual(len(calls), 4)
+                self.assertIn("d" * 40 + "^{tree}", calls[2][0])
 
     def test_git_checkout_race_rejects_inconsistent_head(self):
         outputs = iter(
@@ -873,7 +877,7 @@ class OwnedRecordControls(unittest.TestCase):
 
     def test_real_cli_uses_test_owned_git_checkout_and_keeps_failures_bounded(self):
         # Local temporary fixture, deleted on exit.
-        git = owned.system_git()
+        git = host_tools.system_git()
         self.assertIsNotNone(git)
         private = self.root / "cli-home"
         private.mkdir()
@@ -887,12 +891,9 @@ class OwnedRecordControls(unittest.TestCase):
             "TMPDIR": str(private),
         }
 
-        if owned.WINDOWS:
+        if host_tools.WINDOWS:
             clean.update(
-                PATH=r"C:\Windows\System32;C:\Windows",
-                SYSTEMROOT=r"C:\Windows",
-                WINDIR=r"C:\Windows",
-                USERPROFILE=str(private),
+                host_tools.windows_environment(private),
                 TMP=str(private),
                 TEMP=str(private),
             )
@@ -941,7 +942,7 @@ class OwnedRecordControls(unittest.TestCase):
             **self.environment,
             "GITHUB_RUN_ID": "1",
             "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_JOB": "rust" if owned.WINDOWS else "msrv",
+            "GITHUB_JOB": "rust" if host_tools.WINDOWS else "msrv",
             "GITHUB_SHA": head,
             "GITHUB_WORKFLOW_SHA": head,
             "CI_HEAD_SHA": head,
@@ -951,7 +952,7 @@ class OwnedRecordControls(unittest.TestCase):
         raw = self.raw(
             {
                 **self.ci,
-                "lane": "rust-windows-x64" if owned.WINDOWS else "msrv",
+                "lane": "rust-windows-x64" if host_tools.WINDOWS else "msrv",
                 "run_id": "1",
                 "run_attempt": "1",
                 "head_sha": head,

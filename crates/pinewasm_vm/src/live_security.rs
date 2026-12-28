@@ -5,9 +5,8 @@
 
 use super::{
     resample::{FeedScan, LiveBuckets},
-    HtfExpr, HtfLanes, RuntimeError, RuntimeErrorKind, SecurityExprMemoKey, SecurityMemoKey,
-    SecurityTimeframe, Value, Vm, RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
-    RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR,
+    HtfExpr, HtfLanes, RuntimeError, SecurityExprMemoKey, SecurityMemoKey, SecurityTimeframe,
+    Value, Vm, RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES, RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR,
 };
 use pinewasm_ta::{Decl, Engine, Layout, Smoother, State};
 use std::{collections::HashMap, mem::size_of};
@@ -53,6 +52,20 @@ struct Run {
     buckets: LiveBuckets,
     context: Option<Box<Context>>,
     held: usize,
+}
+
+impl Run {
+    /// Supplying the first trading day materializes a lane for the previous
+    /// bars, which can change their calendar grouping. Start over then.
+    fn follow_trading_days(&mut self, supplied: bool) {
+        if self.has_trading_day != supplied {
+            self.has_trading_day = supplied;
+            self.buckets = LiveBuckets::default();
+            if let Some(context) = &mut self.context {
+                context.reset();
+            }
+        }
+    }
 }
 
 /// The same evaluator state serves historical and live requests. History
@@ -198,6 +211,50 @@ impl Vm {
         Ok(Box::new(Context::init(expr, decls)))
     }
 
+    /// Charge for grouping the `changed` bars again and evaluating `expr` on
+    /// their buckets.
+    fn charge_live_evaluation(
+        &mut self,
+        expr: Option<&HtfExpr>,
+        changed: usize,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        // The expression cost includes each window's length. Cloning state
+        // and recording the lengths of history lanes also visits unused
+        // slots (for example after selecting one of two input branches).
+        let (work, slots) = expr.map_or((1, 0), |expr| {
+            (
+                Self::htf_expr_work(expr).saturating_add(2),
+                u64::from(expr.ta_slot_count()) + u64::from(expr.history_slot_count()),
+            )
+        });
+        let evaluated = (changed as u64).saturating_mul(work);
+        self.charge_extra_work(budget, evaluated.saturating_add(slots), pc)
+    }
+
+    /// Reserve what `run` keeps for the next ticks, in place of what it kept
+    /// from the last one.
+    fn hold_live_memory(
+        &mut self,
+        run: &mut Run,
+        expr: Option<&HtfExpr>,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        self.request_memo.idle -= run.held;
+        self.live_security.held -= run.held;
+        run.held = match expr {
+            Some(expr) => self.reserve_compound_memo(expr, pc)?,
+            None => self.reserve_request_memo(
+                RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR,
+                RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
+                pc,
+            )?,
+        };
+        self.live_security.held += run.held;
+        Ok(())
+    }
+
     pub(super) fn read_live_security(
         &mut self,
         site: Site,
@@ -223,66 +280,25 @@ impl Vm {
         let (seconds, calendar, relative) = timeframe;
         let mut run = self.live_security.runs.remove(&site).unwrap_or_default();
         if !relative {
-            if let Some(reason) =
-                self.data
-                    .bucket_refusal_with(seconds, calendar, true, &mut run.scan)
-            {
-                return Err(self.fail(
-                    RuntimeErrorKind::Unsupported,
-                    format!("`request.security`: {reason}"),
-                    pc,
-                ));
-            }
+            self.refuse_unsettled_buckets(
+                "request.security",
+                seconds,
+                calendar,
+                true,
+                &mut run.scan,
+                pc,
+            )?;
         }
-        // Supplying the first trading day materializes a lane for the
-        // previous bars, which can change their calendar grouping.
-        let has_days = !self.data.trading_day.is_empty();
-        let regroup = run.has_trading_day != has_days;
-        let changed = if regroup {
-            self.bars
-        } else {
-            self.bars - run.buckets.first_changed()
-        };
+        run.follow_trading_days(!self.data.trading_day.is_empty());
         let resolved = if let Some(expr) = expr {
             self.charge_extra_work(budget, Self::htf_input_binding_work(expr), pc)?;
             Some(self.resolve_htf_input_expr(expr, pc)?)
         } else {
             None
         };
-        let work = resolved
-            .as_ref()
-            .map_or(1, |expr| Self::htf_expr_work(expr).saturating_add(2));
-        // The expression cost includes each window's length. Cloning state
-        // and recording the lengths of history lanes also visits unused
-        // slots (for example after selecting one of two input branches).
-        let slots = resolved.as_ref().map_or(0, |expr| {
-            u64::from(expr.ta_slot_count()) + u64::from(expr.history_slot_count())
-        });
-        self.charge_extra_work(
-            budget,
-            (changed as u64).saturating_mul(work).saturating_add(slots),
-            pc,
-        )?;
-
-        self.request_memo.idle -= run.held;
-        self.live_security.held -= run.held;
-        run.held = if let Some(expr) = expr {
-            self.reserve_compound_memo(expr, pc)?
-        } else {
-            self.reserve_request_memo(
-                RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR,
-                RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
-                pc,
-            )?
-        };
-        self.live_security.held += run.held;
-        if regroup {
-            run.has_trading_day = has_days;
-            run.buckets = LiveBuckets::default();
-            if let Some(context) = &mut run.context {
-                context.reset();
-            }
-        }
+        let changed = self.bars - run.buckets.first_changed();
+        self.charge_live_evaluation(resolved.as_ref(), changed, pc, budget)?;
+        self.hold_live_memory(&mut run, expr, pc)?;
         let from = run.buckets.bars.len().saturating_sub(1);
         run.buckets.refresh(&self.data, timeframe);
         let bars = &run.buckets.bars;

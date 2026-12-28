@@ -15,11 +15,12 @@ import os
 from pathlib import Path
 import platform
 import re
-import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+
+import host_tools
 
 
 REPOSITORY = "artificial-intelligence-edge/PineWASM"
@@ -300,28 +301,10 @@ def context(environment, native_system=None, native_machine=None):
     return result
 
 
-WINDOWS = os.name == "nt"
-
-
-def tool_name(tool):
-    return tool + ".exe" if WINDOWS else tool
-
-
-def system_git():
-    if not WINDOWS:
-        return shutil.which("git", path="/usr/bin:/bin")
-    # The hosted image installs Git for Windows here. Do not search
-    # the current directory, PATHEXT, or the caller's PATH.
-    git = Path(r"C:\Program Files\Git\cmd\git.exe")
-    if not git.is_file() or git.resolve(strict=True) != git:
-        return None
-    return str(git)
-
-
 def observe_checkout(cwd, run=subprocess.run):
     """Read Git metadata without caller secrets, loaders, hooks or global config."""
     cwd = Path(cwd).resolve(strict=True)
-    git = system_git()
+    git = host_tools.system_git()
     require(git is not None, "system Git is unavailable")
     with tempfile.TemporaryDirectory(prefix="record-git-") as temporary:
         private = Path(temporary)
@@ -341,13 +324,8 @@ def observe_checkout(cwd, run=subprocess.run):
             "GIT_NO_REPLACE_OBJECTS": "1",
         }
 
-        if WINDOWS:
-            environment.update(
-                PATH=r"C:\Windows\System32;C:\Windows",
-                SYSTEMROOT=r"C:\Windows",
-                WINDIR=r"C:\Windows",
-                USERPROFILE=str(private),
-            )
+        if host_tools.WINDOWS:
+            environment.update(host_tools.windows_environment(private))
 
         def query(arguments):
             try:
@@ -511,7 +489,8 @@ def validate_toolchain(record):
         keys(proxies, {"directory", "rustup", "rustupSha256", "aliases"})
         and absolute_path(proxies["directory"])
         and absolute_path(proxies["rustup"])
-        and str(Path(proxies["directory"]) / tool_name("rustup")) == proxies["rustup"]
+        and str(Path(proxies["directory"]) / host_tools.tool_name("rustup"))
+        == proxies["rustup"]
         and digest(proxies["rustupSha256"])
         and keys(proxies["aliases"], TOOLS),
         "toolchain proxy schema differs",
@@ -527,7 +506,7 @@ def validate_toolchain(record):
             keys(actual, {"path", "sha256", "release", "stdout", "stderr"})
             and absolute_path(actual["path"])
             and actual["path"]
-            == str(Path(parent["toolchainRoot"]) / "bin" / tool_name(tool))
+            == str(Path(parent["toolchainRoot"]) / "bin" / host_tools.tool_name(tool))
             and digest(actual["sha256"])
             and text(actual["release"], 64)
             and isinstance(actual["stdout"], str)
@@ -548,7 +527,8 @@ def validate_toolchain(record):
         require(
             keys(proxy, {"path", "relation", "sha256"})
             and absolute_path(proxy["path"])
-            and proxy["path"] == str(Path(proxies["directory"]) / tool_name(tool))
+            and proxy["path"]
+            == str(Path(proxies["directory"]) / host_tools.tool_name(tool))
             and proxy["relation"]
             in {"same-file-rustup-alias", "byte-identical-rustup-copy"}
             and proxy["sha256"] == proxies["rustupSha256"],
@@ -664,7 +644,10 @@ def validate_caller_selection(value):
         and digest(default["sha256"])
         and text(default["repositoryRelativePath"], 1024)
         and not Path(default["repositoryRelativePath"]).is_absolute()
-        and (not WINDOWS or not re.search(r"[\\:]", default["repositoryRelativePath"]))
+        and (
+            not host_tools.WINDOWS
+            or not re.search(r"[\\:]", default["repositoryRelativePath"])
+        )
         and all(
             part not in {".", "..", ""}
             for part in default["repositoryRelativePath"].split("/")
@@ -700,7 +683,7 @@ def validate_caller_selection(value):
         observed = value["defaultTools"][tool]
         require(
             keys(observed, {"path", "release", "stdout", "stderr"})
-            and observed["path"] == str(root / "bin" / tool_name(tool))
+            and observed["path"] == str(root / "bin" / host_tools.tool_name(tool))
             and text(observed["release"], 64)
             and isinstance(observed["stdout"], str)
             and isinstance(observed["stderr"], str)
