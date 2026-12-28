@@ -376,7 +376,9 @@ Notes on the grammar:
   cannot hijack a library-internal name (no silent wrong value), and a
   library-internal name never leaks into the importer. A library global is
   analyzed once (its init runs before any call site), giving it library-scoped
-  state shared across sites. The exported function still inlines at each call
+  state shared across sites. An imported function or method that depends
+  on a [library-global object](libraries.md#top-level-statement-pruning)
+  reports `E0243` when expanded. The exported function still inlines at each call
   site exactly like a local one (per-call-site instantiation, so a `series`
   argument recomputes per bar and `var`/`ta.*` state is per site) — linking adds
   no CSIL opcode. Imports resolve **transitively** (a library may itself `import`
@@ -2463,8 +2465,11 @@ whose value is fixed at compile time. The length of a top-level
 `E0206` there. It is built only from:
 
 - number literals;
-- variables whose initializer is such an expression, and are never
-  reassigned;
+- variables initialized with such an expression, including an explicitly
+  `simple` number. For example, `simple float k = 0.85` can supply the ALMA
+  offset directly or as `k / 2`. The variable keeps its `simple` qualifier.
+  A reassignment invalidates the known value and a persistent read cannot
+  rely on the initializer if another execution can have changed it.
 - function parameters bound to such values (for `ta.alma` and the other
   fixed float parameters, the parameter must be unqualified, `const` or
   `simple`, as for a forwarded literal). An int bound to a `float`
@@ -2887,6 +2892,14 @@ supply a validated cross-script source identity and matching per-bar lane;
 missing or malformed external lanes fall back to the declared builtin source.
 Every other kind yields an `input`-qualified value.
 
+A scalar `defval` cannot depend on a user-defined function or method, including
+an imported one (`E0230`). The check follows the result through a `const` or
+ordinary variable, even if the function returns a literal.
+For example, given `twice(x) => x * 2`, `const int n = twice(3)` is valid,
+but `input.int(n)` and `input.int(twice(3))` both fail. The restriction applies
+to the default of `input()` as well. An `active` expression can still use the
+function result.
+
 Every scalar input kind (`input.int/float/bool/string/color/time/price/enum`)
 is a lattice producer of the `input` qualifier (only `input.source`, being a
 series read, is not). Because `input` is *weaker than* `const`, an input value is
@@ -3231,7 +3244,7 @@ assignment.
 | E0240 | error | Script-kind conflict: a script declares more than one of `indicator(...)`, `strategy(...)`, `library(...)` (they are mutually exclusive) |
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
 | E0242 | error | A request in a local scope or unresolved if/switch control when `indicator`, `strategy` or `library` sets `dynamic_requests=false`, or a `request.security(...)` restriction: a symbol or timeframe that can change from bar to bar, that uses something the run cannot work out ahead of the script, that is worked out from too large an expression, or, unless published versions accept the string, that reads a variable which a loop around the request changes or stands in the end of a `for` ([what it can be built from, and which strings these are](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run)); an out-of-range timeframe, a bad `barmerge.*` flag, or `gaps`/`lookahead` requested `_on` for a plain price of an external (host-backed) symbol that the script writes out — see the [`request.security` runtime contract](runtime.md#requestsecurity-and-secondary-contexts) |
-| E0243 | error | Library/import/export error: an unresolved `import` (path absent from the provided source map), an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, or a library source that fails to parse/oversized |
+| E0243 | error | Library/import/export error: an unresolved `import` (path absent from the provided source map), an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, an imported export that depends on a library-global object, or a library source that fails to parse/oversized |
 | E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. On the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a read of when a requested bar closes, which PineWASM does not settle (`time_close`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, another request, `ta.pivot_point_levels`, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
 | E0245 | error | Order-flow footprint accessor error (`footprint.*` / `volume_row.*`): wrong arity, a receiver that is not the expected footprint/volume-row object, or named arguments where the interface is positional |
 | E0246 | error | Restriction on a chart-feed-only `request.*` interface. `request.footprint` is positional; `request.security_lower_tf` accepts its seven canonical positional/named parameters but requires the chart's own symbol, a constant timeframe, and a plain price-source expression. |

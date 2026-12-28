@@ -451,6 +451,9 @@ impl<'r> Analyzer<'r> {
             .then(|| self.lookup_variable(&ident.name))
             .flatten()
         {
+            if self.consts_from_user_functions.contains(&symbol_id) {
+                self.user_function_values += 1;
+            }
             let symbol = &self.symbols[symbol_id.0 as usize];
             let (ty, qualifier) = if offset > 0 || self.changes_during_for_end(symbol_id) {
                 (symbol.ty.clone(), Qualifier::Series)
@@ -1313,6 +1316,7 @@ impl<'r> Analyzer<'r> {
             );
             self.request_branch_depth += request_control;
             let saved = std::mem::take(&mut self.pending_stmts);
+            let before_rhs = self.user_function_values;
             let rhs_hir = self.analyze_expr_in_conditional_context(
                 rhs,
                 Some(&Type::Bool),
@@ -1321,6 +1325,7 @@ impl<'r> Analyzer<'r> {
             );
             rhs_lazy_stmts = std::mem::replace(&mut self.pending_stmts, saved);
             self.request_branch_depth -= request_control;
+            self.drop_skipped_default_origin(op, &first, before_rhs);
             rhs_hir
         } else {
             let expected = (lhs_na != rhs_na).then(|| Self::operand_expectation(op, &first.ty));
@@ -1688,13 +1693,16 @@ impl<'r> Analyzer<'r> {
             (then_e, else_e)
         };
         let outer = if then_na && else_na { expected } else { None };
+        let before_first = self.user_function_values;
         let first = self.analyze_ternary_arm(first_e, outer, series_condition);
         let second_expected = if then_na != else_na {
             Some(&first.0.ty)
         } else {
             outer
         };
+        let before_second = self.user_function_values;
         let second = self.analyze_ternary_arm(second_e, second_expected, series_condition);
+        self.keep_selected_default_origin(&cond_hir, else_first, before_first, before_second);
         self.finish_ternary(cond, cond_hir, first, second, else_first, span)
     }
 
