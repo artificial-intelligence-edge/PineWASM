@@ -536,7 +536,7 @@ pub(crate) fn servable_timeframe(timeframe: &str) -> ServableTimeframe {
 
 /// The module's ceiling on a request timeframe (a hundred
 /// leap years), which also fits the cell's four bytes of seconds.
-const MAX_SECURITY_SECONDS: i64 = 100 * 366 * 86_400;
+const MAX_SECURITY_SECONDS: i64 = pinewasm_hir::MAX_REQUEST_TIMEFRAME_SECONDS;
 /// Marks an option the module cannot resample.
 const UNSERVABLE_TIMEFRAME: i64 = -1;
 
@@ -1837,6 +1837,7 @@ fn may_allocate(instr: &CsilInstr) -> bool {
             | CsilInstr::CopyObject { .. }
             | CsilInstr::CallCollection { .. }
             | CsilInstr::ReadDrawingsAll { .. }
+            | CsilInstr::ReadDynamicSecurity { .. }
             | CsilInstr::ReadSecurity { .. }
             | CsilInstr::ReadSecurityExpr { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }

@@ -112,6 +112,11 @@ impl Vm {
                 self.exec_call_pivot_point_levels(*argc, pc)
             }
             CsilInstr::RuntimeError => self.exec_runtime_error(pc),
+            CsilInstr::ReadDynamicSecurity { .. } => Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                "per-bar request.security requires the interpreter".into(),
+                pc,
+            )),
             CsilInstr::ReadSecurity {
                 selector,
                 symbol_input,

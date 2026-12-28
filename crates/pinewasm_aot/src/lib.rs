@@ -254,6 +254,10 @@ pub mod status {
     pub const SECURITY_CLOCK_CHANGE: i32 = 20;
 }
 
+/// Why no compiled module can hold a `ReadDynamicSecurity` instruction.
+const CHANGING_REQUEST: &str =
+    "request.security: its symbol or timeframe is read each time the call runs";
+
 /// Reserved `host.vm` site ids of a module's collection (docs/aot.md §13).
 /// Real sites index the module's site table, which never comes near them.
 /// Neither call reads or writes scratch cell 0, the per-bar budget cell.
@@ -777,6 +781,16 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
             std::string::ToString::to_string,
         );
         return Err(AotError::InvalidProgram(first));
+    }
+    if program
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }))
+    {
+        // Until the host contract includes feed discovery, these reads need
+        // the interpreter, including on paths dead to a signal slice.
+        return Err(AotError::UnsupportedOpcode(CHANGING_REQUEST.into()));
     }
     if program.functions.iter().any(|function| {
         function.code.iter().any(
@@ -1828,6 +1842,7 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         I::ReadSecurityExpr {
             selector: Some(_), ..
         } => format!("request.{}", RequestFunc::SecurityExpression.member()),
+        I::ReadDynamicSecurity { .. } => CHANGING_REQUEST.into(),
         I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequestProgram { .. } => {
             "request.security".to_string()
         }

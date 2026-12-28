@@ -332,6 +332,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 && program.header.runtime_abi_version != crate::TA_LENGTH_CALL_ABI_VERSION
                 && program.header.runtime_abi_version != crate::REQUEST_PROGRAM_ABI_VERSION
                 && program.header.runtime_abi_version != crate::REQUEST_SELECTOR_ABI_VERSION
+                && program.header.runtime_abi_version != crate::DYNAMIC_SECURITY_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
@@ -363,6 +364,20 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 program: *index,
                 output: *output,
             });
+        }
+        CsilInstr::ReadDynamicSecurity { spec } => {
+            if !spec.source.is_price_source() {
+                issues.push(StructureIssue::RequestSymbol {
+                    problem: "has a non-price dynamic source",
+                });
+            }
+            if spec.symbol != pinewasm_hir::SecuritySymbol::Chart
+                && (spec.gaps_on || spec.lookahead_on)
+            {
+                issues.push(StructureIssue::RequestSymbol {
+                    problem: "has unsupported dynamic host merge modes",
+                });
+            }
         }
         CsilInstr::ReadSecurity { .. } | CsilInstr::ReadSecurityExpr { .. } => {
             if let Some(problem) = crate::request_selectors::symbol_problem(program, instr) {

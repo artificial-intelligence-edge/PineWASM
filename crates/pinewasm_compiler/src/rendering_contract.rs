@@ -567,6 +567,10 @@ pub fn rendering_contract() -> serde_json::Value {
                 ("LogEntry", json(domain::<pinewasm_vm::LogEntry>())),
                 ("AlertEvent", json(domain::<pinewasm_vm::AlertEvent>())),
                 ("VmProfile", json(domain::<pinewasm_vm::VmProfile>())),
+                (
+                    "RequestedFeed",
+                    json(domain::<pinewasm_vm::RequestedFeed>()),
+                ),
                 ("RunResult", json(domain::<crate::RunResult>())),
                 (
                     "CompileResult",
@@ -730,6 +734,10 @@ pub fn rendering_contract() -> serde_json::Value {
                 (
                     "requestSelectors",
                     json(pinewasm_csil::REQUEST_SELECTOR_ABI_VERSION),
+                ),
+                (
+                    "dynamicSecurity",
+                    json(pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION),
                 ),
             ]),
         ),
@@ -1142,6 +1150,7 @@ mod tests {
                 "plots",
                 "profile",
                 "realtimeTrace",
+                "requestedFeeds",
                 "runMs",
                 "runtimeErrors",
                 "strategy",
@@ -1311,7 +1320,8 @@ mod tests {
                 "taInputFormulas": pinewasm_csil::TA_INPUT_FORMULA_ABI_VERSION,
                 "taLengthCalls": pinewasm_csil::TA_LENGTH_CALL_ABI_VERSION,
                 "requestPrograms": pinewasm_csil::REQUEST_PROGRAM_ABI_VERSION,
-                "requestSelectors": pinewasm_csil::REQUEST_SELECTOR_ABI_VERSION
+                "requestSelectors": pinewasm_csil::REQUEST_SELECTOR_ABI_VERSION,
+                "dynamicSecurity":pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION
             })
         );
         assert_eq!(

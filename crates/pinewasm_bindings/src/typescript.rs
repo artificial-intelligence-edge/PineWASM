@@ -353,6 +353,12 @@ export interface RequestTimeframeBars {
   readonly volume: ReadonlyArray<number>;
 }
 
+export interface RequestedFeed {
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly supplied: boolean;
+}
+
 export interface MarketData {
   readonly open: ReadonlyArray<number>;
   readonly high: ReadonlyArray<number>;
@@ -364,6 +370,7 @@ export interface MarketData {
   readonly timeClose?: ReadonlyArray<IntegerInput>;
   readonly requestTimeClose?: StringTable<ReadonlyArray<IntegerInput>>;
   readonly requestBars?: StringTable<RequestTimeframeBars>;
+  readonly requestFeeds?: StringTable<StringTable<RequestTimeframeBars>>;
   readonly tradingDay?: ReadonlyArray<IntegerInput>;
   readonly timeframe?: string;
   readonly syminfo?: SymbolInfo;
@@ -474,7 +481,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number };
 }
 
 export type DisplayKind =
@@ -1039,6 +1046,7 @@ export interface VmProfile {
  * typed with `| null` remain present and use null for an absent payload.
  */
 export interface RunResult {
+  readonly requestedFeeds?: ReadonlyArray<RequestedFeed>;
   readonly diagnostics: ReadonlyArray<Diagnostic>;
   readonly runtimeErrors: ReadonlyArray<RuntimeError>;
   readonly plots: ReadonlyArray<PlotSeries>;

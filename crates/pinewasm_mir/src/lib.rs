@@ -114,6 +114,12 @@ pub enum MirInstr {
         input: u32,
         span: Span,
     },
+    ReadDynamicSecurity {
+        dst: ValueId,
+        spec: pinewasm_hir::DynamicSecurity,
+        args: Vec<ValueId>,
+        span: Span,
+    },
     /// `request.security(sym, tf, expr)` over a plain builtin `source` series.
     /// `selector=None` reads `source` from the chart feed resampled to
     /// `htf_seconds`, back-mapped per chart bar under `gaps_on`/`lookahead_on`;
@@ -556,6 +562,7 @@ impl MirInstr {
             | MirInstr::ReadBuiltinSeriesDynamic { span, .. }
             | MirInstr::ReadUserSeriesDynamic { span, .. }
             | MirInstr::ReadInput { span, .. }
+            | MirInstr::ReadDynamicSecurity { span, .. }
             | MirInstr::ReadSecurity { span, .. }
             | MirInstr::ReadSecurityExpr { span, .. }
             | MirInstr::ReadRequestProgram { span, .. }
@@ -865,6 +872,15 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                 }
                 MirInstr::ReadInput { dst, input, .. } => {
                     let _ = writeln!(out, "  v{} = read_input input{input}", dst.0);
+                }
+                MirInstr::ReadDynamicSecurity {
+                    dst, spec, args, ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  v{} = read_dynamic_security {spec:?} {args:?}",
+                        dst.0
+                    );
                 }
                 MirInstr::ReadSecurity {
                     dst,

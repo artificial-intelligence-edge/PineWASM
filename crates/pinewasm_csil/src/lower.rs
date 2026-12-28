@@ -848,10 +848,10 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
     finish_ta_input_tables(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 6 for a request whose
-/// symbol the run works out, or whose timeframe older runtimes cannot, 5 for a
-/// request program,
-/// 4 for call-validated lengths, 3 for a calculated TA
+/// The lowest runtime ABI an assembled program needs: 7 for per-bar prices,
+/// 6 for a request whose symbol the run works out, or whose timeframe
+/// older runtimes cannot, 5 for a request program, 4 for call-validated
+/// lengths, 3 for a calculated TA
 /// parameter (a formula row or a secondary-context `TaFormula`), 2 for an
 /// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
 /// includes everything the lower ones allow.
@@ -862,6 +862,9 @@ pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
             .iter()
             .flat_map(|function| function.code.iter())
     };
+    if code().any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. })) {
+        return crate::DYNAMIC_SECURITY_ABI_VERSION;
+    }
     if crate::request_selectors::needs_selector_abi(program)
         || crate::request_selectors::works_out_a_symbol(program)
     {
@@ -1645,6 +1648,7 @@ impl LowerCtx {
             | MirInstr::ReadTimeTf { dst, .. }
             | MirInstr::ReadDrawingsAll { dst, .. }
             | MirInstr::WindowMean { dst, .. } => self.check_fresh(0, *dst, span),
+            MirInstr::ReadDynamicSecurity { dst, .. } => self.check_fresh(2, *dst, span),
             MirInstr::CallPivotPointLevels { dst, args, .. } => {
                 check_count(args.len(), span)?;
                 self.check_fresh(args.len(), *dst, span)
@@ -1861,6 +1865,13 @@ impl LowerCtx {
             }
             MirInstr::ReadInput { dst, input, .. } => {
                 self.emit(CsilInstr::ReadInput { input: *input }, span);
+                self.push_value(*dst);
+            }
+            MirInstr::ReadDynamicSecurity {
+                dst, spec, args, ..
+            } => {
+                self.pop_values_rev(args, span)?;
+                self.emit(CsilInstr::ReadDynamicSecurity { spec: *spec }, span);
                 self.push_value(*dst);
             }
             MirInstr::ReadSecurity {

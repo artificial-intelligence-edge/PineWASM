@@ -537,9 +537,7 @@ plot(weighted(lenB))
     }
 }
 
-/// A bar-varying selector is not specialized to one input: the timeframe is
-/// rejected (`E0242`), while the `ta.wma` length becomes a run-time length
-/// that follows the selected input on each bar instead of `E0219`.
+/// Both the timeframe and the WMA length follow the selected input on each bar.
 #[test]
 fn bar_varying_selectors_do_not_specialize_to_one_input() {
     let script = r#"//@version=6
@@ -559,16 +557,30 @@ selected(int index) =>
 plot(tf)
 plot(wma)
 "#;
-    let result = compile(script, CompileOptions::default());
-    assert!(!result.success);
-    let has = |code: &str| {
-        result
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code.as_deref() == Some(code))
-    };
-    assert!(has("E0242"), "{:?}", result.diagnostics);
-    assert!(!has("E0219"), "{:?}", result.diagnostics);
+    let script = format!("{script}plot(request.security(syminfo.tickerid, tfA, close))\nplot(request.security(syminfo.tickerid, tfB, close))\nplot(ta.wma(close, lenA))\nplot(ta.wma(close,lenB))\n");
+    let data = data();
+    let result = compile_and_run_with_libraries(
+        &script,
+        &[],
+        &data,
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(
+        result.runtime_errors.is_empty(),
+        "{:?}",
+        result.runtime_errors
+    );
+    assert_eq!(result.plots.len(), 6, "{:?}", result.diagnostics);
+    for bar in 0..data.close.len() {
+        for selected in 0..2 {
+            let direct = 2 + 2 * selected + bar % 2;
+            assert_eq!(
+                result.plots[selected].values[bar], result.plots[direct].values[bar],
+                "plot {selected}, bar {bar}"
+            );
+        }
+    }
 }
 
 /// A `ta.ema` length computed from inputs follows the selected input on the

@@ -206,7 +206,9 @@ impl Analyzer<'_> {
         let diagnostic = match why {
             Unworkable::NotFixed => Diagnostic::error(
                 codes::E0242,
-                format!("`request.security` {name} must be a string that is fixed for the run"),
+                format!(
+                    "`request.security` {name} must be a string that can be worked out before the run"
+                ),
             )
             .with_label(span, example)
             .with_note(

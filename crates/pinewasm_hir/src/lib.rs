@@ -3137,6 +3137,30 @@ pub struct HirExpr {
     pub span: Span,
 }
 
+/// The longest timeframe of a request, 36,600 days, in seconds.
+pub const MAX_REQUEST_TIMEFRAME_SECONDS: i64 = 100 * 366 * 86_400;
+
+/// Resolution of the symbol operand of a per-execution price request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecuritySymbol {
+    /// The script requested the chart's bars explicitly.
+    Chart,
+    /// As for a fixed request, a named symbol asks for a host series.
+    Named,
+    /// The value can name the chart or a host series.
+    Selected,
+}
+
+/// Two string operands in source order: symbol, timeframe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicSecurity {
+    pub source: BuiltinSeries,
+    pub symbol: SecuritySymbol,
+    pub chart_timeframe: bool,
+    pub gaps_on: bool,
+    pub lookahead_on: bool,
+}
+
 /// Both forms of a counted loop report the same runtime step error.
 pub const LOOP_STEP_ERROR: &str = "'step' in loop must be greater than zero.";
 
@@ -3215,6 +3239,11 @@ pub enum HirExprKind {
     /// `input.source`, which reads a builtin series each bar).
     ReadInput {
         input: u32,
+    },
+    /// Price selected afresh each time the call executes.
+    ReadDynamicSecurity {
+        spec: DynamicSecurity,
+        args: Vec<HirExpr>,
     },
     /// `request.security(sym, tf, expr)` restricted to a plain builtin series
     /// `expression`. `source` is the requested OHLCV/derived series,
@@ -4409,6 +4438,12 @@ fn dump_expr_kind(
         }
         HirExprKind::ReadInput { input } => {
             let _ = writeln!(out, "ReadInput input{input} : {ty}");
+        }
+        HirExprKind::ReadDynamicSecurity { spec, args } => {
+            let _ = writeln!(out, "ReadDynamicSecurity {spec:?} : {ty}");
+            for arg in args {
+                dump_expr(out, program, arg, depth + 1, annotate);
+            }
         }
         HirExprKind::ReadSecurity {
             selector,
