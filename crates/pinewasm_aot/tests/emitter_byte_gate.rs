@@ -12,9 +12,8 @@
 //! the front end accepts, and every cell of the typed matrix
 //! (`typed_matrix/cells.rs`, the tables `typed_matrix.rs` runs) that the
 //! front end accepts.
-//! Two separately named fixed-color variants keep native instruction coverage
-//! for fixtures whose color inputs require interpreter-hosted execution;
-//! the complete original fixtures remain pinned independently.
+//! Two fixed-color controls keep the original fixtures and their versions
+//! without color inputs pinned independently, even when both compile natively.
 //!
 //! **Tiers.** Each program is built three ways:
 //!
@@ -153,8 +152,7 @@ fn programs() -> Vec<Program> {
                 .join("/");
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            // Keep the input-color admission boundary and the native byte
-            // coverage that accompanies it as separate, explicit programs.
+            // Keep a separate control with the inputs replaced by their defaults.
             let replacements: &[(&str, &str)] = match relative.as_str() {
                 "compile-pass/inputs.pine" => &[(
                     "tint = input.color(#2196F3, \"Tint\")",

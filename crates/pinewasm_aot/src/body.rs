@@ -28,7 +28,7 @@ use crate::analysis::{
 use crate::emit::{Globals, HostFns, Locals, SlotLayout, StringFns};
 use crate::heap::{self, agg_op, ARR_BUF, ARR_LEN};
 use crate::projection::ChartSite;
-use crate::{header, status, AotError, Layout};
+use crate::{header, status, AotError};
 use chart_fuel::ChartFacts;
 use pinewasm_csil::{CsilInstr, CsilProgram};
 use pinewasm_hir::{BuiltinSeries, InputKind, InputValue, OrderKind, TaOperand, TaResult};
@@ -165,13 +165,12 @@ fn is_terminator(instr: &CsilInstr) -> bool {
 pub(crate) struct BodyCtx<'a> {
     pub program: &'a CsilProgram,
     pub analysis: &'a Analysis,
-    pub layout: &'a Layout,
     pub slots: &'a SlotLayout,
     pub globals: &'a Globals,
     pub locals: &'a Locals,
     pub hosts: &'a HostFns,
-    /// pc → `host.vm` site id (index into `layout.host_sites`).
-    pub site_of: &'a BTreeMap<usize, u32>,
+    /// First VM descriptor and emitted call for each host PC.
+    pub site_of: &'a BTreeMap<usize, (u32, &'a crate::HostSiteSpec)>,
     /// Present only for the importless standalone WebAssembly projection.
     pub projection: Option<&'a crate::projection::StandaloneWasmProjection>,
     /// Present only for a chart-tier module whose kept int quotients were
@@ -401,11 +400,11 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 continue;
             }
             let instr = &code[pc];
-            // Charge the dispatch unit on the Wasm side so both the per-bar
-            // and run-wide counters see every instruction. The interpreter
-            // host charges only data-dependent extras and returns their cost
-            // through scratch cell 0.
-            if self.ctx.site_of.contains_key(&pc) {
+            // Charge the first dispatch here. The host charges any extra
+            // work and, for a linked format and append, the second dispatch.
+            // The remaining budget in scratch cell 0 lets the caller apply
+            // the same cost to both counters.
+            if let Some(&(_, spec)) = self.ctx.site_of.get(&pc) {
                 self.emit_budget_charge(1, pc as u32);
                 if let Some((func, argc, plan)) = self.packed_color_call(pc) {
                     self.emit_packed_color_or_host(pc, func, argc, plan)?;
@@ -413,7 +412,11 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                     self.emit_hosted_heap_charge(pc);
                     self.emit_host_call(pc)?;
                 }
-                pc += 1;
+                pc += if spec.format_append(self.ctx.program) {
+                    2
+                } else {
+                    1
+                };
                 continue;
             }
             if !self.budget_free(pc) {
@@ -659,12 +662,15 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
     fn emit_host_call(&mut self, pc: usize) -> Result<(), AotError> {
         self.counter_touched = true;
         let l = self.ctx.locals;
-        let site = *self.ctx.site_of.get(&pc).expect("checked by caller");
-        let spec = &self.ctx.layout.host_sites[site as usize];
+        let (site, spec) = self.ctx.site_of[&pc];
         let vm_idx = self.ctx.hosts.vm.ok_or_else(|| {
             AotError::InvalidProgram("host site without host.vm import".to_string())
         })?;
-        let tys = self.ctx.analysis.operand_tys[pc].clone();
+        let append = spec.format_append(self.ctx.program);
+        let mut tys = self.ctx.analysis.operand_tys[pc].clone();
+        if append {
+            tys.insert(0, VTy::Str);
+        }
         debug_assert_eq!(tys.len(), spec.args.len(), "site spec drift at pc {pc}");
         let argc = tys.len();
         self.flush_all();
@@ -728,9 +734,17 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             // comes back as its reply. A negative reply is the call's
             // status, negated.
             Some(strings) => {
+                self.f.instruction(&I::GlobalGet(strings.room));
+                let entry = if append {
+                    self.f.instruction(&I::I32Const((pc + 1) as i32));
+                    strings.format_append.ok_or_else(|| {
+                        AotError::InvalidProgram("missing linked format and append entry".into())
+                    })?
+                } else {
+                    strings.vm
+                };
                 self.f
-                    .instruction(&I::GlobalGet(strings.room))
-                    .instruction(&I::Call(strings.vm))
+                    .instruction(&I::Call(entry))
                     .instruction(&I::LocalTee(l.ti2))
                     .instruction(&I::I64Const(0))
                     .instruction(&I::I64LtS)
@@ -761,7 +775,15 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             .instruction(&I::LocalGet(l.bar))
             .instruction(&I::I32Store(mem_u32_at(header::OFF_ERR_BAR)))
             .instruction(&I::I32Const(0))
-            .instruction(&I::I32Const(reported_pc as i32))
+            .instruction(&I::I32Const(reported_pc as i32));
+        if append {
+            // Cell 3 names the failing instruction within the pair (0 or 1).
+            self.f
+                .instruction(&I::GlobalGet(self.ctx.globals.scratch_base))
+                .instruction(&I::I32Load(mem_u32_at(24)))
+                .instruction(&I::I32Add);
+        }
+        self.f
             .instruction(&I::I32Store(mem_u32_at(header::OFF_ERR_PC)))
             .instruction(&I::LocalGet(l.t32a))
             .instruction(&I::Return)
@@ -996,9 +1018,9 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
 
     /// Rewrite a negative `idx_i64` as `idx + len`, so `-1` names the last
     /// element as in the VM's `array.get`/`array.set`. An index still negative
-    /// afterwards (below `-len`, or `na`) fails the caller's unsigned bounds
-    /// compare. The operand local is consumed by the operation, so it is
-    /// rewritten in place.
+    /// afterwards (below `-len`) fails the caller's unsigned bounds compare.
+    /// The caller has already handled `na` and consumes the operand local,
+    /// so it is rewritten in place.
     fn emit_resolve_negative_index(&mut self, idx_i64: u32, len_i64: u32) {
         self.f
             .instruction(&I::LocalGet(idx_i64))
@@ -1174,41 +1196,47 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                         self.na_const(elem);
                         self.pushed(elem);
                     }
-                    N::Get => {
+                    N::Get | N::Set => {
                         let recv = self.stack_local(base, VTy::Ref);
                         let idx = self.stack_local(base + 1, VTy::I64);
                         self.emit_recv_check(recv, pcu);
+                        // A missing index selects no cell, even in an empty
+                        // array. Both calls return na and a set writes nothing.
+                        // Skip the extra branch for a get whose literal
+                        // index is pushed immediately before it in this block.
+                        let literal = op == N::Get
+                            && pc > 0
+                            && matches!(code[pc - 1], CsilInstr::PushI64(i) if i != NA_I64)
+                            && !crate::analysis::is_block_start(&self.ctx.analysis.blocks, pc);
+                        if !literal {
+                            self.f
+                                .instruction(&I::LocalGet(idx))
+                                .instruction(&I::I64Const(NA_I64))
+                                .instruction(&I::I64Eq)
+                                .instruction(&I::If(BlockType::Result(val_type(elem))));
+                            self.na_const(elem);
+                            self.f.instruction(&I::Else);
+                        }
                         self.emit_len_i64(recv, l.ti1);
                         self.emit_resolve_negative_index(idx, l.ti1);
-                        // one unsigned compare catches what is still negative,
-                        // na, and oob
                         self.f
                             .instruction(&I::LocalGet(idx))
                             .instruction(&I::LocalGet(l.ti1))
                             .instruction(&I::I64GeU);
                         self.emit_reroute_if(pcu);
                         self.emit_elem_addr(recv, idx, log2);
-                        self.heap_elem_load(elem);
+                        if op == N::Get {
+                            self.heap_elem_load(elem);
+                        } else {
+                            let value = self.stack_local(base + 2, tys[2]);
+                            self.emit_value_operand(value, tys[2], elem);
+                            self.heap_elem_store(elem);
+                            self.na_const(elem);
+                        }
+                        if !literal {
+                            self.f.instruction(&I::End);
+                        }
                         self.vstack.truncate(base);
-                        self.pushed(elem);
-                    }
-                    N::Set => {
-                        let recv = self.stack_local(base, VTy::Ref);
-                        let idx = self.stack_local(base + 1, VTy::I64);
-                        let value = self.stack_local(base + 2, tys[2]);
-                        self.emit_recv_check(recv, pcu);
-                        self.emit_len_i64(recv, l.ti1);
-                        self.emit_resolve_negative_index(idx, l.ti1);
-                        self.f
-                            .instruction(&I::LocalGet(idx))
-                            .instruction(&I::LocalGet(l.ti1))
-                            .instruction(&I::I64GeU);
-                        self.emit_reroute_if(pcu);
-                        self.emit_elem_addr(recv, idx, log2);
-                        self.emit_value_operand(value, tys[2], elem);
-                        self.heap_elem_store(elem);
-                        self.vstack.truncate(base);
-                        self.na_const(elem);
                         self.pushed(elem);
                     }
                     N::Size => {

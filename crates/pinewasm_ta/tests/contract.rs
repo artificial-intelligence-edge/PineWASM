@@ -245,7 +245,12 @@ fn a_second_init_is_a_fresh_run() {
 
 #[test]
 fn percent_rank_counts_only_the_previous_values_in_its_own_window() {
-    for length in [1_u32, 2, 3, 17, 256, 2_190] {
+    let lengths: &[u32] = if cfg!(miri) {
+        &[1, 2, 3, 17]
+    } else {
+        &[1, 2, 3, 17, 256, 2_190]
+    };
+    for &length in lengths {
         let decls = [
             Decl::new(TaFunc::PercentRank, &[2]).unwrap(),
             Decl::new(TaFunc::PercentRank, &[i64::from(length)]).unwrap(),

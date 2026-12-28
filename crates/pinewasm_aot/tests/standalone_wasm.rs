@@ -4184,6 +4184,18 @@ fn a_refusal_names_the_calls_that_need_a_host() {
 }
 
 #[test]
+fn a_standalone_uneven_literal_quotient_can_round_its_operands() {
+    let source = "indicator('Large quotient')\nbig = 9007199254740995\nx = big / 2\nplot(x * 3)\n";
+    let wasm = compile_standalone_wasm_indicator(source).expect("standalone quotient");
+    let bars = alternating(4);
+    let actual = StandaloneWasm::new(&wasm)
+        .evaluate_plot(&wire_v1(&bars), 0, bars.len())
+        .expect("evaluates");
+    let expected = vm_plot(source, 0, &bars, "1", &[]).expect("interpreter");
+    assert_same_values(&actual, &expected, "uneven division");
+}
+
+#[test]
 fn the_run_budget_grows_with_the_bars_evaluated() {
     // The cumulative budget is one billion instructions or a million per
     // bar, whichever is larger: a script inside the per-bar budget on every
@@ -4294,6 +4306,28 @@ fn vm_posture_of_program(
         previous = current;
     }
     out
+}
+
+#[test]
+fn a_standalone_array_access_with_a_missing_index_selects_no_cell() {
+    let source = r#"//@version=6
+indicator("Missing index")
+a = array.from(1.0, 2.0)
+int i = na
+a.set(i, 9.0)
+plot(na(a.get(i)) ? 1 : -1)
+plot(a.get(0) + a.get(-1))
+"#;
+    let wasm = compile_standalone_wasm_indicator(source).expect("standalone array");
+    let mut module = StandaloneWasm::new(&wasm);
+    let bars = alternating(4);
+    for plot in 0..2 {
+        let actual = module
+            .evaluate_plot(&wire_v1(&bars), plot, bars.len())
+            .expect("evaluates");
+        let expected = vm_plot(source, plot, &bars, "1", &[]).expect("interpreter");
+        assert_same_values(&actual, &expected, "missing index");
+    }
 }
 
 #[test]
@@ -4828,16 +4862,21 @@ fn a_request_the_module_cannot_serve_names_the_failed_condition() {
         "{error}"
     );
 
-    // A true/false result is still the type conflict it was, until the module
-    // carries boolean request results.
+    // A chart module asks its host for a boolean result. A standalone
+    // module has no host and identifies the unsupported request.
     let error = compile_standalone_wasm_sliced(
         "indicator(\"BOOL\")\nx = request.security(syminfo.tickerid, \"240\", close > open)\nplot(x ? 1 : -1, \"Signal\")\n",
         0,
         true,
     )
     .expect_err("a boolean request result");
-    assert!(matches!(error, AotError::TypeConflict(_)), "{error:?}");
-    assert_eq!(error.class(), pinewasm_aot::RefusalClass::Internal);
+    assert!(
+        error
+            .to_string()
+            .ends_with("host.vm; request.security: the expression uses a true/false result"),
+        "{error}"
+    );
+    assert_eq!(error.class(), pinewasm_aot::RefusalClass::Capability);
 }
 
 /// The payload limit counts an input-selected timeframe's whole option table,
@@ -6085,6 +6124,26 @@ fn compile_standalone_wasm_indicator(source: &str) -> Result<Vec<u8>, AotError> 
             module_type: StandaloneWasmModuleType::Indicator,
         },
     )
+}
+
+/// Import-free modules take the declared default for a color input.
+/// Reading its channels does not require the selected palette identity.
+#[test]
+fn standalone_color_channels_use_the_declared_default() {
+    let source = concat!(
+        "//@version=6\nindicator('Channels')\n",
+        "c = input.color(color.new(#123456, 30))\n",
+        "plot(color.r(c) + color.g(c) + color.b(c) + color.t(c))\n",
+    );
+    let wasm = compile_standalone_wasm_indicator(source).expect("compiles");
+    audit_standalone_wasm(&wasm).expect("importless");
+    let bars = alternating(7);
+    let mut module = StandaloneWasm::new(&wasm);
+    let got = module
+        .evaluate_plot(&wire_v1(&bars), 0, bars.len())
+        .expect("evaluates");
+    let expected = vm_plot(source, 0, &bars, "60", &[]).expect("interpreter");
+    assert_same_values(&got, &expected, "default color channels");
 }
 
 impl StandaloneWasm {

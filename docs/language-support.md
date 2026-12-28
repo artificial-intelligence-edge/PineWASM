@@ -788,7 +788,10 @@ Binding powers, loosest to tightest (higher binds tighter):
 - **`and`/`or` short-circuit:** the rhs is evaluated only when
   the lhs does not decide the result alone (`false and …` and `true or …`
   skip it), so `array.size(a) == 0 or array.get(a, array.size(a) - 1) != x`
-  never faults on an empty array. An `na` lhs still evaluates the rhs and
+  never faults on an empty array. Both operands contribute to the result
+  qualifier. A read of a persistent variable on the skipped side can make
+  the result a series, even though no write on that side runs.
+  An `na` lhs still evaluates the rhs and
   combines with strong-Kleene three-valued logic — see
   [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules) and
   [`runtime.md`](runtime.md#na-semantics).
@@ -1868,9 +1871,12 @@ Rules:
   It runs in its place, before the elements to its right. The target it is
   destructured into has no value, so reading it is an error (`E0205` or
   `E0212`); name it `_`.
-- **`request.*` tuples are only destructured.** A `request.security` or
-  `request.security_lower_tf` call that returns a tuple is neither forwarded by a
-  function nor a statement of its own (`E0225`).
+- **`request.*` tuples.** A function can return a tuple from
+  `request.security` directly. The last expression of an `if` or `switch`
+  branch can also forward it. Even a one-element tuple keeps its shape.
+  A scalar request still yields one value. Destructure tuples returned by
+  `request.security_lower_tf`. A bare tuple request as a statement is
+  rejected with `E0225`.
 - **Limit.** A tuple-returning method, or an imported library function, used
   as a scalar value reports a type error (`E0205`) instead of `E0225`.
 - **Lowering (no runtime tuple).** A tuple `ta.*` call lowers to **one**

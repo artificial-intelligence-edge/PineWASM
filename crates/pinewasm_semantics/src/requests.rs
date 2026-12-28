@@ -28,8 +28,18 @@ enum SecExpr {
     Either(HtfExpr, HtfExpr),
 }
 
+/// A function or branch can forward either shape. A one-element tuple
+/// remains distinct from a scalar even though both have one output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestShape {
+    Scalar,
+    Tuple,
+    Tail,
+}
+
 /// What a requested expression became.
 struct RequestedExpression {
+    tuple_result: bool,
     /// False after an error.
     ok: bool,
     /// On the chart's bars it runs as a program: the secondary context cannot
@@ -753,7 +763,15 @@ impl<'r> Analyzer<'r> {
     }
 
     pub(crate) fn analyze_security_call(&mut self, args: &[ast::CallArg], span: Span) -> HirExpr {
-        self.analyze_security_result(args, span, false)
+        self.analyze_security_result(args, span, RequestShape::Scalar)
+    }
+
+    pub(crate) fn analyze_security_tail_call(
+        &mut self,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        self.analyze_security_result(args, span, RequestShape::Tail)
     }
 
     pub(crate) fn analyze_security_tuple_call(
@@ -761,7 +779,7 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> TupleRhs {
-        let result = self.analyze_security_result(args, span, true);
+        let result = self.analyze_security_result(args, span, RequestShape::Tuple);
         match result.kind {
             HirExprKind::Tuple { elements } => TupleRhs::Elements(elements),
             _ => TupleRhs::Error,
@@ -772,7 +790,7 @@ impl<'r> Analyzer<'r> {
         &mut self,
         args: &[ast::CallArg],
         span: Span,
-        tuple_result: bool,
+        shape: RequestShape,
     ) -> HirExpr {
         // Bind by position then name, keeping the sparse layout: the optional
         // `gaps`/`lookahead` can be supplied by name independently (a named
@@ -1001,8 +1019,7 @@ impl<'r> Analyzer<'r> {
         // becomes a program of its own (`request_program.rs`).
         let before = self.diagnostics.mark();
         let older = self.newer_calls.len() == newer;
-        let requested =
-            self.analyze_requested(expression_arg, span, tuple_result, evaluator, older);
+        let requested = self.analyze_requested(expression_arg, span, shape, evaluator, older);
         if evaluator == Evaluator::Either {
             for diagnostic in self.diagnostics.kept_since_mut(before) {
                 if diagnostic.code.as_deref() == Some(codes::E0244) {
@@ -1019,6 +1036,7 @@ impl<'r> Analyzer<'r> {
         };
         ok &= requested.ok;
         let RequestedExpression {
+            tuple_result,
             types: result_types,
             trees: sec_exprs,
             program,
@@ -1320,7 +1338,21 @@ impl<'r> Analyzer<'r> {
         let lowered = self
             .request_expansion
             .level(|| self.lower_htf_node(expr, next_ta_slot, next_history_slot));
-        if lowered.is_none() {
+        if let Some(tree) = &lowered {
+            // Check before an int is widened or compared. The resulting
+            // tree no longer distinguishes an int literal from a float.
+            if expr.ty == Type::Int
+                && matches!(
+                    expr.kind,
+                    HirExprKind::ConstInt(_) | HirExprKind::Binary { .. }
+                )
+                && !self.request_large_int.get()
+                && !divides(tree)
+                && whole_range(tree).is_none()
+            {
+                self.request_large_int.set(true);
+            }
+        } else {
             self.request_default_lengths.borrow_mut().truncate(recorded);
         }
         lowered
@@ -1414,7 +1446,7 @@ impl<'r> Analyzer<'r> {
         &mut self,
         expression_arg: &ast::Expr,
         span: Span,
-        tuple_result: bool,
+        shape: RequestShape,
         evaluator: Evaluator,
         older: bool,
     ) -> Option<RequestedExpression> {
@@ -1432,7 +1464,7 @@ impl<'r> Analyzer<'r> {
         let requested = if known {
             None
         } else {
-            self.analyze_requested_as(expression_arg, span, tuple_result, evaluator, nested)
+            self.analyze_requested_as(expression_arg, span, shape, evaluator, nested)
         };
         let tree = (requested.as_ref()).is_some_and(|requested| {
             requested.ok
@@ -1448,7 +1480,7 @@ impl<'r> Analyzer<'r> {
         } else {
             self.rewind_request(&before);
             self.program_sites.insert(site);
-            self.analyze_requested_program(expression_arg, span, tuple_result)
+            self.analyze_requested_program(expression_arg, span, shape)
         };
         self.inside_request = nested;
         if nested {
@@ -1539,30 +1571,61 @@ impl<'r> Analyzer<'r> {
     }
 
     /// The value or values of a requested expression.
-    fn requested_values(&mut self, expression_arg: &ast::Expr, tuple_result: bool) -> TupleRhs {
-        // The expression runs on the requested bars, not in a loop around the call.
+    fn requested_values(
+        &mut self,
+        expression_arg: &ast::Expr,
+        shape: RequestShape,
+    ) -> (TupleRhs, bool) {
+        // The requested program runs on each requested bar. A chart branch,
+        // loop or one-time initializer can guard consumption of its result
+        // without making history calls inside the program intermittent.
+        let branch = std::mem::take(&mut self.branch_depth);
+        let ternary = std::mem::take(&mut self.ternary_branch_depth);
+        let conditional = self.conditional_stateful_context.take();
+        let initializer = std::mem::take(&mut self.in_var_initializer);
         let loop_depth = std::mem::take(&mut self.loop_depth);
-        let values = if tuple_result {
-            // Literal tuples are valid request expressions, but are not a
-            // general tuple-declaration RHS in Pine.
-            let mut inner = expression_arg;
-            while let ast::Expr::Group { inner: grouped, .. } = inner {
-                inner = grouped;
-            }
-            if let ast::Expr::Tuple { elements, span } = inner {
-                let result = self.analyze_tuple_expr(elements, *span, true);
-                match result.kind {
-                    HirExprKind::Tuple { elements } => TupleRhs::Elements(elements),
-                    _ => TupleRhs::Error,
+        let mut inner = expression_arg;
+        while let ast::Expr::Group { inner: grouped, .. } = inner {
+            inner = grouped;
+        }
+        let result = match (shape, inner) {
+            (RequestShape::Scalar, _) => (
+                TupleRhs::Elements(vec![self.analyze_expr(expression_arg)]),
+                false,
+            ),
+            (_, ast::Expr::Tuple { elements, span }) => {
+                let value = self.analyze_tuple_expr(elements, *span, true);
+                match value.kind {
+                    HirExprKind::Tuple { elements } => (TupleRhs::Elements(elements), true),
+                    _ => (TupleRhs::Error, true),
                 }
-            } else {
-                self.analyze_tuple_rhs(expression_arg, 0)
             }
-        } else {
-            TupleRhs::Elements(vec![self.analyze_expr(expression_arg)])
+            (RequestShape::Tuple, _) => (self.analyze_tuple_rhs(expression_arg, 0), true),
+            // Preserve a direct TA call for the secondary evaluator, which
+            // can lower e.g. MACD without a requested program.
+            (RequestShape::Tail, ast::Expr::Call { callee, args, .. })
+                if (callee.name == "ta.vwap" && args.len() == 3)
+                    || self.registry.lookup_function(&callee.name).is_some_and(
+                        |func| matches!(func.kind, BuiltinFunctionKind::Ta(ta) if ta.is_tuple()),
+                    ) =>
+            {
+                (self.analyze_tuple_rhs(expression_arg, 0), true)
+            }
+            (RequestShape::Tail, _) => {
+                self.allow_tuple_expr = true;
+                let value = self.analyze_expr(expression_arg);
+                match value.kind {
+                    HirExprKind::Tuple { elements } => (TupleRhs::Elements(elements), true),
+                    _ => (TupleRhs::Elements(vec![value]), false),
+                }
+            }
         };
         self.loop_depth = loop_depth;
-        values
+        self.in_var_initializer = initializer;
+        self.conditional_stateful_context = conditional;
+        self.ternary_branch_depth = ternary;
+        self.branch_depth = branch;
+        result
     }
 
     /// Analyze an expression that becomes a program: the chart's own code, in
@@ -1571,13 +1634,12 @@ impl<'r> Analyzer<'r> {
         &mut self,
         expression_arg: &ast::Expr,
         span: Span,
-        tuple_result: bool,
+        shape: RequestShape,
     ) -> Option<RequestedExpression> {
         let pending_start = self.pending_stmts.len();
         let repeated = std::mem::take(&mut self.repeated_operand_depth);
-        let values = self.with_arg_order_captures(|analyzer| {
-            analyzer.requested_values(expression_arg, tuple_result)
-        });
+        let (values, tuple_result) = self
+            .with_arg_order_captures(|analyzer| analyzer.requested_values(expression_arg, shape));
         self.repeated_operand_depth = repeated;
         let values = match values {
             TupleRhs::Elements(values) => values,
@@ -1590,7 +1652,7 @@ impl<'r> Analyzer<'r> {
         if values.iter().any(|value| value.ty.is_error()) {
             return None;
         }
-        Some(self.requested_program(pending_start, values, expression_arg.span()))
+        Some(self.requested_program(pending_start, values, expression_arg.span(), tuple_result))
     }
 
     /// The reads of a program that works out `values`.
@@ -1599,10 +1661,12 @@ impl<'r> Analyzer<'r> {
         pending_start: usize,
         values: Vec<HirExpr>,
         expression: Span,
+        tuple_result: bool,
     ) -> RequestedExpression {
         let types: Vec<Type> = values.iter().map(|value| value.ty.clone()).collect();
         let program = self.hold_request_program(pending_start, values, expression);
         RequestedExpression {
+            tuple_result,
             ok: program.is_some(),
             needs_program: true,
             types,
@@ -1619,7 +1683,7 @@ impl<'r> Analyzer<'r> {
         &mut self,
         expression_arg: &ast::Expr,
         span: Span,
-        tuple_result: bool,
+        shape: RequestShape,
         evaluator: Evaluator,
         nested: bool,
     ) -> Option<RequestedExpression> {
@@ -1627,8 +1691,8 @@ impl<'r> Analyzer<'r> {
         let pending_start = self.pending_stmts.len();
         let mut ok = true;
         let was_in_request = std::mem::replace(&mut self.in_request_expression, true);
-        let request_expr = self.without_arg_order_captures(|analyzer| {
-            analyzer.requested_values(expression_arg, tuple_result)
+        let (request_expr, tuple_result) = self.without_arg_order_captures(|analyzer| {
+            analyzer.requested_values(expression_arg, shape)
         });
         self.in_request_expression = was_in_request;
         let expr_hirs = match request_expr {
@@ -1768,17 +1832,18 @@ impl<'r> Analyzer<'r> {
                         } else {
                             RequestLowering::Chart
                         };
+                        self.request_large_int.set(false);
                         self.request_expansion.exceeded.set(false);
                         let mut lowered = self.lower_request_expression(expr_hir, lowering);
-                        // On the chart's bars the tree of an int has to give the int that a
-                        // chart has.
-                        let exact =
-                            |tree: &HtfExpr| result_ty != Type::Int || whole_range(tree).is_some();
                         let mut own = None;
                         if evaluator == Evaluator::Either && !other && lowered.is_some() {
                             own = self.lower_own_form(expr_hir, noted);
                             lowered = lowered.filter(|_| own.is_some());
                         }
+                        let large_int = self.request_large_int.take();
+                        let exact = |tree: &HtfExpr| {
+                            !large_int && (result_ty != Type::Int || whole_range(tree).is_some())
+                        };
                         // A symbol that the run works out has two trees.
                         for tree in lowered.iter().chain(&own) {
                             nodes = nodes.saturating_add(tree.node_count());
@@ -1816,7 +1881,6 @@ impl<'r> Analyzer<'r> {
                                     );
                                     ok = false;
                                 } else if external
-                                    && result_ty == Type::Int
                                     && !tree.uses_input()
                                     && !(exact(&tree) && own.as_ref().is_none_or(exact))
                                 {
@@ -1824,7 +1888,7 @@ impl<'r> Analyzer<'r> {
                                         codes::E0244,
                                         "`request.security` external host data cannot preserve an int of 2^53 or more",
                                         expression_arg.span(),
-                                        "a part of this int can be that large, and the host works with floats",
+                                        "an integer in this expression can be that large, and the host works with floats",
                                     );
                                     ok = false;
                                 }
@@ -1878,10 +1942,16 @@ impl<'r> Analyzer<'r> {
             self.request_nodes = nodes;
         }
         if as_program && ok && nested {
-            return Some(self.requested_program(pending_start, expr_hirs, expression_arg.span()));
+            return Some(self.requested_program(
+                pending_start,
+                expr_hirs,
+                expression_arg.span(),
+                tuple_result,
+            ));
         }
         self.pending_stmts.truncate(pending_start);
         Some(RequestedExpression {
+            tuple_result,
             ok,
             needs_program: as_program,
             types: result_types,

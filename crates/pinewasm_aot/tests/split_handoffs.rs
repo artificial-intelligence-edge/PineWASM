@@ -523,10 +523,10 @@ fn every_split_fixture_hands_over_its_counters_and_cells() {
         for path in files {
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            let Some(mut program) = compile(&source, CompileOptions::default()).program else {
+            let Some(program) = compile(&source, CompileOptions::default()).program else {
                 continue;
             };
-            let mut id = path.display().to_string();
+            let id = path.display().to_string();
             if path.ends_with("regression/language-indicator.pine") {
                 // This fixture uses table deletion/same-position replacement,
                 // so its full output is checked on the hosted tier instead of being
@@ -541,29 +541,8 @@ fn every_split_fixture_hands_over_its_counters_and_cells() {
                 );
             }
             if path.ends_with("regression/language-strategy.pine") {
-                // The color inputs are replaced with fixed defaults, so the
-                // strategy stays native and keeps its split coverage.
-                assert!(
-                    matches!(supports(&program), Err(AotError::UnsupportedOpcode(reason)) if reason == "color input provenance")
-                );
-                let original = compile_program_to_wasm(&program).expect("interpreter-hosted build");
-                assert_eq!(
-                    original.layout.execution_mode,
-                    ExecutionMode::InterpreterHosted
-                );
-                let mut fixed = source.clone();
-                for (input, default) in [
-                    ("strategy_request_input_tint = input.color(color.new(color.blue, 90), \"Tint\", group = \"Text\")", "strategy_request_input_tint = color.new(color.blue, 90)"),
-                    ("strategy_request_input_gcol = input(color.red, \"Generic Color\", group = \"Generic\")", "strategy_request_input_gcol = color.red"),
-                ] {
-                    assert_eq!(fixed.matches(input).count(), 1, "exact fixture replacement {input}");
-                    fixed = fixed.replacen(input, default, 1);
-                }
-                program = compile(&fixed, CompileOptions::default())
-                    .program
-                    .expect("fixed-color fixture compiles");
-                supports(&program).expect("fixed-color handoff fixture remains native");
-                id.push_str(" (fixed-color handoff fixture)");
+                supports(&program)
+                    .expect("the original strategy with channel-only inputs stays native");
             }
             let Ok(module) = compile_program_to_wasm(&program) else {
                 continue;

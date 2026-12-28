@@ -434,6 +434,13 @@ impl<'r> Analyzer<'r> {
                     BuiltinFunctionKind::InputGeneric => {
                         self.analyze_input_generic_call(func, args, span)
                     }
+                    // The last expression of a function may pass the tuple on;
+                    // a call written as a statement may not.
+                    BuiltinFunctionKind::Security
+                        if allow_tuple && self.discarded_call != Some(span) =>
+                    {
+                        self.analyze_security_tail_call(args, span)
+                    }
                     BuiltinFunctionKind::Security => self.analyze_security_call(args, span),
                     BuiltinFunctionKind::Request(func) => {
                         self.analyze_request_call(func, args, span)

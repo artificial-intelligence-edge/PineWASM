@@ -1,7 +1,6 @@
 //! Runtime extrema share the SMA observation ring. Missing bars contribute
 //! to warm-up but never displace a present value.
 use super::{BodyEmitter, VTy, NA_I64};
-use crate::emit::SMA_META_BYTES;
 use wasm_encoder::{BlockType, Instruction as I, ValType};
 
 impl BodyEmitter<'_, '_> {
@@ -34,9 +33,9 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::I32Const(1))
             .instruction(&I::I32Sub)
             .instruction(&I::LocalSet(l.wm_i));
-        self.sma_cell_addr(l.wm_i, state.mask);
+        let cell = self.sma_cell_addr(l.wm_i, state);
         self.f
-            .instruction(&I::F64Load(super::sma::float_at(SMA_META_BYTES)))
+            .instruction(&I::F64Load(cell))
             .instruction(&I::LocalSet(l.tf0))
             .instruction(&I::Block(BlockType::Empty))
             .instruction(&I::Loop(BlockType::Empty))
@@ -54,9 +53,9 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::I32Sub)
             .instruction(&I::LocalSet(l.wm_i))
             .instruction(&I::LocalGet(l.tf0));
-        self.sma_cell_addr(l.wm_i, state.mask);
+        let cell = self.sma_cell_addr(l.wm_i, state);
         self.f
-            .instruction(&I::F64Load(super::sma::float_at(SMA_META_BYTES)))
+            .instruction(&I::F64Load(cell))
             .instruction(if highest { &I::F64Max } else { &I::F64Min })
             .instruction(&I::LocalSet(l.tf0))
             .instruction(&I::Br(0))
