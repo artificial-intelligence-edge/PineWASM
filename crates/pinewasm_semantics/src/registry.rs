@@ -653,6 +653,7 @@ pub const TIME_FUNCTION_PARAM_NAMES: [&str; 5] = [
     "timeframe_bars_back",
 ];
 pub const VWAP_PARAM_NAMES: [&str; 3] = ["source", "anchor", "stdev_mult"];
+/// Historical public name for the numeric fields without a timezone.
 pub const TIMESTAMP_UTC_PARAM_NAMES: [&str; 6] =
     ["year", "month", "day", "hour", "minute", "second"];
 pub const TIMESTAMP_TZ_PARAM_NAMES: [&str; 7] = [
@@ -3120,7 +3121,7 @@ fn pure_functions() -> Vec<BuiltinFunction> {
             PureResult::String,
         ),
         // ---- timestamp() ---------------------------------------------
-        // Registered with the UTC overload's signature (six numeric
+        // Registered with the exchange-time overload's signature (six numeric
         // date/time fields; the last three optional). The dedicated analyzer
         // additionally dispatches the leading-`timezone` numeric form and
         // folds the one-string calendar-date form to a const epoch value.
@@ -3144,7 +3145,7 @@ fn pure_functions() -> Vec<BuiltinFunction> {
                 },
             ],
             ret: Type::Int,
-            kind: BuiltinFunctionKind::Pure(PureFunc::Timestamp),
+            kind: BuiltinFunctionKind::Pure(PureFunc::TimestampExchange),
             pure_result: Some(PureResult::Int),
             variadic_max: None,
             ta_engine: None,

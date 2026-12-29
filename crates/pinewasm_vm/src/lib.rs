@@ -13079,6 +13079,18 @@ impl Vm {
         })
     }
 
+    /// Interpret calendar fields as wall time. Keep the same checked range
+    /// and overlap/gap rule with both implicit and explicit timezones.
+    fn timestamp_in_zone(fields: &[Value], zone: &pinewasm_tz::TimeZone<'_>) -> Value {
+        match Self::eval_timestamp(fields, 0) {
+            Value::Int(local) if session::local_ms_in_range(local) => {
+                Value::Int(session::utc_from_local_ms(zone, local))
+            }
+            Value::Int(_) => Value::Na,
+            other => other,
+        }
+    }
+
     /// Evaluate a `timestamp` from six ordered `int` date/time fields
     /// (`year, month, day, hour, minute, second`) and a timezone offset (0 for
     /// the UTC overload). Any na field, a non-int field, or i64 overflow of any
@@ -13964,6 +13976,9 @@ impl Vm {
             // timestamp(year, month, day, hour, minute, second): six ints (UTC
             // overload). Any na field yields na; i64 overflow yields na.
             PureFunc::Timestamp => Self::eval_timestamp(&args[..6], 0),
+            PureFunc::TimestampExchange => {
+                Self::timestamp_in_zone(&args[..6], &self.data.exchange_zone())
+            }
             // timestamp(timezone, year, month, day, hour, minute, second): the
             // fields are a wall-clock reading in the timezone; na tz → na. A
             // reading that occurs twice is the earlier instant, and one that
@@ -13973,15 +13988,7 @@ impl Vm {
                 Value::Na | Value::DisplacedTable(_) => Value::Na,
                 Value::String(tz) => {
                     let zone = self.script_zone(tz, pc)?;
-                    match Self::eval_timestamp(&args[1..7], 0) {
-                        // `na` where the conversion could leave i64, as the
-                        // calendar arithmetic is.
-                        Value::Int(local) if session::local_ms_in_range(local) => {
-                            Value::Int(session::utc_from_local_ms(&zone, local))
-                        }
-                        Value::Int(_) => Value::Na,
-                        other => other,
-                    }
+                    Self::timestamp_in_zone(&args[1..7], &zone)
                 }
                 _ => Value::Na,
             },

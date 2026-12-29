@@ -384,7 +384,7 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         // Operands 3 and 4 are the bars-back offsets.
         PureFunc::TimeOpen | PureFunc::TimeClose => operand == 3 || operand == 4,
         // All six operands are whole numbers.
-        PureFunc::Timestamp => true,
+        PureFunc::Timestamp | PureFunc::TimestampExchange => true,
         // Operand 0 is the timezone; operands 1 and up are whole numbers.
         PureFunc::TimestampTz => operand >= 1,
 

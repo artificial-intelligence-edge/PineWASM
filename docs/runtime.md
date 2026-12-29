@@ -795,20 +795,18 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   every execution. Bucketing by `floor(time_ms / (tf_seconds × 1000))` is not used
   for this call.
   With no argument, `timeframe.in_seconds()` measures the chart timeframe.
-- **`timestamp(...)`** is a `CALL_PURE` builtin with two overloads,
-  selected by the first argument's type, or by the argument names in a named
-  call: `timestamp(year, month, day, hour = 0, minute = 0, second = 0)` (UTC)
-  and `timestamp(timezone, year, month, day, hour = 0, minute = 0, second = 0)`
-  (leading fixed-offset zone). It computes UNIX
-  **ms** via `epoch_ms_from_civil` — Howard Hinnant's `days_from_civil`, the
-  exact inverse of the `civil_from_epoch_ms` calendar decomposition used for
-  `year`/`month`/`day`/… — so `timestamp(2021, 1, 1) == 1_609_459_200_000`.
-  The fields are a wall-clock reading in the zone, a fixed offset or an
-  IANA name (see "Exchange time zones and sessions"); an unknown name stops
-  the run. An `na`
-  field yields `na`, and so does i64 overflow at any step of the calendar
-  arithmetic (month carry, day count, seconds/milliseconds products), in debug
-  and release builds alike; out-of-range month/day roll over (assumed). The date-string overload is a deferred matrix gap.
+- **`timestamp(...)`** interprets numeric calendar fields on the exchange
+  clock by default. On a New York feed, `timestamp(2024, 1, 1)` is midnight
+  there, or 05:00 UTC. Without a host timezone the exchange clock is UTC.
+  The value is a `simple int` for run-constant fields and a `series int`
+  for series fields. A leading timezone string selects a fixed offset or
+  an IANA zone. A repeated local reading selects the earlier instant.
+  A skipped reading uses the offset before the change. Unknown zones
+  stop the run. Missing fields and calendar arithmetic overflow yield
+  `na`. Omitted hours, minutes and seconds default to zero.
+  The separate date-string overload returns a constant UNIX timestamp in
+  milliseconds and uses UTC when the string has no timezone. A constant
+  explicit zone with constant fields can also be folded for an input default.
 - **`ticker.*`** — the nine interface functions (`new`/`modify`/
   `heikinashi`/`kagi`/`linebreak`/`pointfigure`/`renko`/`standard`/`inherit`)
   are `CALL_PURE` builtins returning a **deterministic canonical ticker-id

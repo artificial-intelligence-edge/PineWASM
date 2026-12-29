@@ -242,7 +242,8 @@ fn next_purefunc(prev: Option<PureFunc>) -> Option<PureFunc> {
         Some(PureFunc::Calendar(_)) => PureFunc::Ticker(TickerFunc::New),
         Some(PureFunc::Ticker(_)) => PureFunc::SyminfoPrefix,
         Some(PureFunc::SyminfoPrefix) => PureFunc::SyminfoTicker,
-        Some(PureFunc::SyminfoTicker) => return None,
+        Some(PureFunc::SyminfoTicker) => PureFunc::TimestampExchange,
+        Some(PureFunc::TimestampExchange) => return None,
     })
 }
 
@@ -439,6 +440,14 @@ fn witnesses(func: PureFunc, argc: u8) -> Vec<Vec<Value>> {
             }
             tuples
         }
+        (PureFunc::Timestamp | PureFunc::TimestampExchange, 6) => vec![vec![
+            Value::Int(2024),
+            Value::Int(3),
+            Value::Int(9),
+            Value::Int(12),
+            Value::Int(30),
+            Value::Int(0),
+        ]],
         (PureFunc::TimestampTz, 7) => vec![vec![
             text("UTC"),
             Value::Int(2024),
@@ -459,7 +468,7 @@ fn every_pure_row_holds_in_the_vm() {
     let mut rng = Rng(0x1A9E5);
     let funcs = pure_funcs();
     // Four float-returning color accessors supplement the rows listed above.
-    assert_eq!(funcs.len(), 73 - 4 + 7 + 9 + 18 + 18);
+    assert_eq!(funcs.len(), 74 - 4 + 7 + 9 + 18 + 18);
     // Function -> the cell kinds it returned.
     let mut seen: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     let mut calls = 0u64;

@@ -435,7 +435,7 @@ pub(crate) fn pure_operand_reqs(func: PureFunc, argc: u8) -> Vec<Req> {
         // Six int operands (the checker materializes the optional-argument
         // defaults). The overload with a leading timezone has the timezone
         // string under the six ints.
-        PureFunc::Timestamp => vec![Req::Exact(Int); 6],
+        PureFunc::Timestamp | PureFunc::TimestampExchange => vec![Req::Exact(Int); 6],
         PureFunc::TimestampTz => {
             let mut reqs = vec![Req::Exact(Int); 6];
             reqs.push(Req::Exact(Str));
@@ -507,7 +507,7 @@ pub fn pure_result_ty(func: PureFunc, argc: u8, popped: &[AbstractTy]) -> Abstra
         PureFunc::TimeframeFromSeconds => Str,
         PureFunc::TimeOpen | PureFunc::TimeClose => Int,
         // timestamp: UNIX time in ms (int). ticker.*: a ticker-id string.
-        PureFunc::Timestamp | PureFunc::TimestampTz => Int,
+        PureFunc::Timestamp | PureFunc::TimestampExchange | PureFunc::TimestampTz => Int,
         PureFunc::Ticker(_) => Str,
         // type casts: the cast names its own result type.
         PureFunc::CastInt => Int,

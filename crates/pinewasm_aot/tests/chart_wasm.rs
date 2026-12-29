@@ -4422,3 +4422,28 @@ plot(label.get_y(survivor))
 "#;
     assert_source_matches(source, &RunOptions::default(), &[1, 2, 5]);
 }
+
+#[test]
+fn numeric_timestamps_follow_the_linked_chart_and_request_timezone() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Exchange dates")
+plot(timestamp(2024, 1, 1))
+plot(timestamp(2024, 3, 10, 2, 30))
+plot(timestamp(2024, 11, 3, 1, 30))
+plot(timestamp(2024, 1, 1 + bar_index))
+plot(timestamp("UTC", 2024, 1, 1))
+plot(request.security("", "", timestamp(2024, 7, 1)))
+"#,
+    );
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let options = RunOptions::default();
+    for zone in ["America/New_York", "UTC+05:30", "UTC"] {
+        let mut data = synthetic_data(4);
+        zone.clone_into(&mut data.syminfo.timezone);
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, zone), Agreement::Finished);
+    }
+}

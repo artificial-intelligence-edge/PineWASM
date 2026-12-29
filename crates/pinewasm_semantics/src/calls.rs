@@ -413,7 +413,7 @@ impl<'r> Analyzer<'r> {
                         self.analyze_ta_engine_call(func, ta, args, span)
                     }
                     BuiltinFunctionKind::Ta(ta) => self.analyze_ta_call(func, ta, args, span),
-                    BuiltinFunctionKind::Pure(PureFunc::Timestamp) => {
+                    BuiltinFunctionKind::Pure(PureFunc::TimestampExchange) => {
                         self.analyze_timestamp_call(args, span)
                     }
                     BuiltinFunctionKind::Pure(pure) => {
@@ -2725,8 +2725,8 @@ enum KnownIntCall<'e> {
 /// The three `timestamp` overloads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TimestampForm {
-    /// `timestamp(year, month, day, hour, minute, second)`, in UTC.
-    Utc,
+    /// `timestamp(year, month, day, hour, minute, second)`, in the exchange timezone.
+    Exchange,
     /// `timestamp(timezone, year, month, day, hour, minute, second)`.
     Timezone,
     /// `timestamp(dateString)`, folded to a const int.
@@ -2736,7 +2736,7 @@ enum TimestampForm {
 impl TimestampForm {
     fn param_names(self) -> &'static [&'static str] {
         match self {
-            TimestampForm::Utc => &TIMESTAMP_UTC_PARAM_NAMES,
+            TimestampForm::Exchange => &TIMESTAMP_UTC_PARAM_NAMES,
             TimestampForm::Timezone => &TIMESTAMP_TZ_PARAM_NAMES,
             TimestampForm::DateString => &TIMESTAMP_DATE_STRING_PARAM_NAMES,
         }
@@ -3373,7 +3373,7 @@ impl<'r> Analyzer<'r> {
     /// overloads by arity and the first argument's type. One string is folded
     /// as the const date-string form. A string followed by numeric fields is
     /// the leading `timezone` form ([`PureFunc::TimestampTz`]); a numeric first
-    /// argument selects the UTC form ([`PureFunc::Timestamp`]).
+    /// argument selects the exchange timezone ([`PureFunc::TimestampExchange`]).
     ///
     /// All numeric fields must be `series int` (int only); the timezone is a
     /// string. Trailing optional fields default to `0`.
@@ -3410,7 +3410,7 @@ impl<'r> Analyzer<'r> {
         } else if named("timezone") || leading.as_ref().is_some_and(|h| h.ty == Type::String) {
             TimestampForm::Timezone
         } else {
-            TimestampForm::Utc
+            TimestampForm::Exchange
         };
         let param_names = form.param_names();
         // A name may skip the optional clock fields, which default to 0.
@@ -3462,7 +3462,7 @@ impl<'r> Analyzer<'r> {
         let form = form.unwrap_or(match (first.ty == Type::String, values.len()) {
             (true, 1) => TimestampForm::DateString,
             (true, _) => TimestampForm::Timezone,
-            (false, _) => TimestampForm::Utc,
+            (false, _) => TimestampForm::Exchange,
         });
         // The one-string overload is a const expression. Fold it
         // during analysis so it is valid anywhere a const int is required —
@@ -3517,7 +3517,7 @@ impl<'r> Analyzer<'r> {
         let (variant, field_names, required): (PureFunc, &[&str], usize) = if tz_overload {
             (PureFunc::TimestampTz, &TIMESTAMP_TZ_PARAM_NAMES, 4)
         } else {
-            (PureFunc::Timestamp, &TIMESTAMP_UTC_PARAM_NAMES, 3)
+            (PureFunc::TimestampExchange, &TIMESTAMP_UTC_PARAM_NAMES, 3)
         };
         if values.len() < required || values.len() > field_names.len() {
             self.error(
@@ -3589,9 +3589,15 @@ impl<'r> Analyzer<'r> {
                 span,
             });
         }
-        let qualifier = checked
-            .iter()
-            .fold(Qualifier::Const, |q, a| q.join(a.qualifier));
+        // Without a timezone argument even literal fields depend on the
+        // feed's exchange. A supplied zone retains the established explicit
+        // constant form, including input.time defaults.
+        let minimum = if tz_overload {
+            Qualifier::Const
+        } else {
+            Qualifier::Simple
+        };
+        let qualifier = checked.iter().fold(minimum, |q, a| q.join(a.qualifier));
         HirExpr {
             kind: HirExprKind::CallPure {
                 func: variant,

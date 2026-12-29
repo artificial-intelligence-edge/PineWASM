@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `1d03c32e681cfbd5895a1d85426935e1c339db48b1fb0eedf3b04e1858e5c2c8` |
-| `pinewasm_aot_runtime_broker.wasm` | `dfa215338cfd1ce2faaf72c1fd23d9688f6cf09444b59d631f0e57e227ccd281` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `d602c7ee68cf9f5865c019c92467a7159fb790d3d67e839e0d5b22ed9403cf09` |
+| `pinewasm_aot_runtime_broker.wasm` | `f596664078dbfa6892c0ccafda4a61edab20911761a4f85cdf9fb1339399a3d5` |
 | `pinewasm_aot_runtime_ta.wasm` | `5abdd21dcc6951ff7e1660c3ff43d28db269588d7de7ad3ae1c6e0c52c7971ee` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -938,16 +938,22 @@ side of a colon. Hours run to 14 and minutes to 59. Anything else keeps
 `host.vm`: an IANA name, whose clocks may change, and a name the
 interpreter would stop on. An `na` time gives
 `na`. A calendar call without a timezone
-reads the exchange timezone, which the request does not carry, and one whose
+needs the exchange timezone at its call site, and one whose
 timezone is chosen at run time reads a string the module does not have; both
 keep `host.vm`.
 
-The six-field `timestamp(year, month, day, hour, minute, second)` uses UTC.
+The six-field `timestamp(year, month, day, hour, minute, second)` reads
+the exchange clock. A standalone module resolves the optional `timezone`
+field once per evaluation. Omission selects UTC. The module accepts a
+fixed offset or a name in its exchange zone table. An unknown name stops
+the evaluation. The call alone requires neither a timeframe nor session
+hours. Previously compiled programs with the UTC tag keep that behavior.
+
 `timestamp(timezone, year, ...)` accepts a fixed offset or an IANA name as
 a string literal. Both forms call `standalone_wasm_timestamp`. Months carry
 into the year and out-of-range days, hours, minutes and seconds carry through.
-An `na` field or an intermediate outside `i64` gives `na`. The timezone form
-also gives `na` within two days of the `i64` limits before conversion.
+An `na` field, an intermediate outside `i64` or a wall-clock reading within
+two days of the `i64` limits gives `na`.
 
 The compiler embeds the transition data each literal needs. Aliases share
 one copy. The module and interpreter use the same conversion rules. A

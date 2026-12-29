@@ -388,6 +388,12 @@ order arguments PineWASM supports (see the `ORDER` table below). Validators
 reject artifacts that predate these layouts rather than reinterpreting their
 shorter order stacks.
 
+A `CALL_PURE` for a numeric timestamp without a timezone carries the
+`TimestampExchange` tag. It consumes six integer fields and reads the
+exchange timezone for this run. The earlier `Timestamp` tag keeps its UTC
+meaning, and `TimestampTz` still consumes an explicit timezone and six
+fields. A reader without the new tag rejects it during decoding.
+
 The string feature (`+` concatenation and the `str.*` namespace) uses the
 single `STR_CONCAT` opcode for string `+` (na-propagating). Scalar
 `str.*` functions reuse the `CALL_PURE` opcode (`PureFunc` tags:

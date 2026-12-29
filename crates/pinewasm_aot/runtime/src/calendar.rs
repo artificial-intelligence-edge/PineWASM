@@ -286,10 +286,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
         .checked_sub(719_468)
 }
 
-/// `timestamp(year, month, day, hour, minute, second)` and
-/// `timestamp(timezone, ...)` with a literal timezone: the epoch
+/// `timestamp` with an exchange timezone, an explicit literal timezone,
+/// or the legacy UTC tag: the epoch
 /// milliseconds the interpreter returns (`PureFunc::Timestamp` and
-/// `PureFunc::TimestampTz`), `na` (`i64::MIN`) where its is. The emitter
+/// `PureFunc::TimestampTz` or `PureFunc::TimestampExchange`), `na` (`i64::MIN`) where its is. The emitter
 /// passes `na` for a call with an `na` field, so only the arithmetic is here.
 ///
 /// The fields are read as a wall-clock time and turned into epoch
@@ -308,8 +308,9 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 ///
 /// For `zoned > 1`, the next `zoned` bytes starting at `offset_or_address`
 /// must be readable for the lifetime of the instance. The emitter supplies
-/// the address and size of a literal's static TZif data. Neither value
-/// depends on the six input fields or the request.
+/// a literal's static TZif entry or the bounded slice of the static table
+/// selected by `standalone_wasm_timestamp_zone`. The six fields cannot
+/// affect the address or length.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn standalone_wasm_timestamp(
