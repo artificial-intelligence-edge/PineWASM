@@ -1070,12 +1070,13 @@ history regardless of their value qualifier:
 - A history read is always a `series` value regardless of the target's
   qualifier.
 - **Sites that don't execute every bar warn with `W0004`.** A materialized
-  history site inside an `if` branch stores its hidden slot only on bars
-  where the branch executes; unavailable reads across a skipped bar yield
-  `false` for Boolean history and `na` otherwise. The compiler warns at the
-  site. This matches the branch-local behavior of `if` statements
-  (**assumed**; the gap behavior is pinned by
-  [`compound_history_in_a_branch_reads_gaps_as_na`](../crates/pinewasm_vm/src/tests.rs)).
+  history site in an `if` branch records only bars that reach it.
+  A history offset reads the last value committed as of the requested
+  bar. If a branch runs on bars 0 and 2, both `[1]` and `[2]` on bar 2
+  see bar 0. An explicit `na` is a recorded value. Before any value is
+  available, Boolean history gives `false` and other history gives `na`.
+  See the [execution model](https://www.tradingview.com/pine-script-docs/language/execution-model/#time-series-in-scopes)
+  and [`compound_history_in_a_branch_carries_its_last_commit`](../crates/pinewasm_vm/src/tests.rs).
   A site inside a **`var` initializer** is the limiting case: the
   initializer executes only once, so the hidden slot records that evaluation.
   The variable retains the initial history result unless reassigned; that

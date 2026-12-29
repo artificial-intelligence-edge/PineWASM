@@ -2218,8 +2218,8 @@ fn non_var_declaration_still_resets_per_bar() {
         vec![Some(10.0), Some(12.0), Some(11.0)]
     );
 
-    // ...and a non-persistent cell whose assignment is skipped by control
-    // flow stays na (no carry-forward for plain declarations).
+    // ...and the outer current and previous values reset to na whenever
+    // the branch that would replace them is skipped.
     let program = compile(
         "indicator(\"NV2\")\nfloat current = na\nfloat previous = na\nif bar_index % 2 == 0\n    x = close\n    current := x\n    previous := x[1]\nplot(current)\nplot(previous)\n",
     );
@@ -2233,10 +2233,11 @@ fn non_var_declaration_still_resets_per_bar() {
         floats(&outcome.plots[0].values),
         vec![Some(10.0), None, Some(11.0), None]
     );
-    // x[1] reads the previous bar's cell, which the skipped branch left na.
+    // The local x has its own history. Bar 1 skipped the branch, so
+    // x[1] on bar 2 still sees the value committed on bar 0.
     assert_eq!(
         floats(&outcome.plots[1].values),
-        vec![None, None, None, None]
+        vec![None, None, Some(10.0), None]
     );
 }
 
@@ -2395,14 +2396,9 @@ fn nested_compound_history_hand_computed() {
 }
 
 #[test]
-fn compound_history_in_a_branch_reads_gaps_as_na() {
-    // The hidden slots are stored only on bars where the branch executes
-    // (even bars). close - open = [9, 18, 27, 36]:
-    //   %h0 (offset 1 site) = [9, na, 27, na] → [1] reads bar-1: na on
-    //     bar 0 (before the data) and na on bar 2 (bar 1 is a gap).
-    //   %h1 (offset 2 site) = [9, na, 27, na] → [2] reads bar-2: na on
-    //     bar 0, but 9 on bar 2 (bar 0 was stored).
-    // This is the W0004 gap behavior, pinned end to end.
+fn compound_history_in_a_branch_carries_its_last_commit() {
+    // On bar 2, [1] reaches the skipped bar and [2] the original one.
+    // Both have the same last committed close - open, which is 9.
     let mut data = data_from_close(&[10.0, 20.0, 30.0, 40.0]);
     data.open = vec![1.0, 2.0, 3.0, 4.0];
     let program = compile(
@@ -2412,7 +2408,7 @@ fn compound_history_in_a_branch_reads_gaps_as_na() {
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
     assert_eq!(
         floats(&outcome.plots[0].values),
-        vec![None, None, None, None]
+        vec![None, None, Some(9.0), None]
     );
     assert_eq!(
         floats(&outcome.plots[1].values),

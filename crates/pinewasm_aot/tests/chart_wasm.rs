@@ -3792,7 +3792,7 @@ plot(array.size(values))
     }
 
     #[test]
-    fn computed_history_keeps_skipped_site_gaps_in_native_execution() {
+    fn computed_history_carries_the_last_commit_in_native_execution() {
         let cases = [
             HistoryCase {
                 id: "weak-branch-gaps-1",
@@ -3809,7 +3809,7 @@ plot(b)
 "#,
                 sha256: "78dc3471a91e6abc7e933863505587c2a310b8707b6b1a5804394496cb5e3d45",
                 expected: &[
-                    &[None, Some(0.0), None, Some(0.0)],
+                    &[None, Some(0.0), Some(3.0), Some(0.0)],
                     &[None, Some(0.0), Some(3.0), Some(0.0)],
                 ],
             },
@@ -3828,7 +3828,7 @@ plot(b)
 "#,
                 sha256: "ffed818c37547bdfe1daac799900020e65b9c9797743e2cad79ea22a90af0389",
                 expected: &[
-                    &[None, Some(0.0), None, Some(0.0)],
+                    &[None, Some(0.0), Some(3.0), Some(0.0)],
                     &[None, Some(0.0), Some(3.0), Some(0.0)],
                 ],
             },

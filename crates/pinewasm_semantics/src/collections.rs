@@ -2514,10 +2514,8 @@ impl<'r> Analyzer<'r> {
 
     /// `W0004` for series-materializing constructs (materialized history
     /// sites, `ta.*` call sites) that do not execute on every bar. Inside a
-    /// `var` initializer the construct executes only once, so its hidden
-    /// series records a single bar and reads over it are permanently `na`;
-    /// inside a conditional branch its hidden series is stored only on bars
-    /// where the branch executes, so history reads see `na` gaps.
+    /// `var` initializer the construct executes only once. Inside a branch
+    /// it might skip bars and see older values than an unconditional site.
     pub(crate) fn warn_if_not_executed_every_bar(&mut self, what: &str, storage: &str, span: Span) {
         if self.in_var_initializer {
             // The run-once case subsumes the conditional-branch case: a
@@ -2525,7 +2523,7 @@ impl<'r> Analyzer<'r> {
             self.warning(
                 codes::W0004,
                 format!(
-                    "{what} inside a `var` initializer executes only once; the series it records will be permanently `na` after the first bar"
+                    "{what} inside a `var` initializer executes only once and cannot build a history across bars"
                 ),
                 span,
                 format!("{storage} records only the first bar it executes on"),
@@ -2537,7 +2535,7 @@ impl<'r> Analyzer<'r> {
                     "{what} inside a conditional branch should be executed on every bar for consistent results"
                 ),
                 span,
-                format!("bars where this branch does not execute record `na` in {storage}"),
+                format!("bars that skip this branch add no new value to {storage}"),
             );
         }
     }

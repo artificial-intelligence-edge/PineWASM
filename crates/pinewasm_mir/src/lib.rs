@@ -647,7 +647,7 @@ pub struct MirBlock {
 }
 
 /// One user series slot: its source name plus its persistence mode.
-/// Persistent slots (`var` declarations) carry the previous bar's final
+/// Persistent slots (`var` and history that can skip bars) carry the previous bar's final
 /// value forward at the start of each bar; non-persistent slots start each
 /// bar as `na`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

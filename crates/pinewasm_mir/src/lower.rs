@@ -125,10 +125,21 @@ pub fn lower_with_diagnostics(hir: &HirProgram) -> (MirBody, Vec<Diagnostic>) {
     let host = HirHost {
         hir,
         risk_directives: &hoisted.directives,
+        history: vec![std::cell::Cell::new(false); hir.symbols.len()],
     };
     let (blocks, entry, value_count, temp_slot_count) = kernel::lower_body(&host, &hir.body);
-    let series_slots =
+    let mut series_slots =
         crate::slot_table::series_slot_table(&SlotDefs, &hir.symbols, temp_slot_count);
+    // Local history reads the latest value committed as of the target
+    // bar. A skipped declaration therefore carries its previous value,
+    // including an explicit `na`. Set only the storage policy here, after
+    // lowering: ordinary assignments must still run on every visit.
+    if host.history.iter().any(std::cell::Cell::get) {
+        exclude_unconditional_stores(&blocks, entry, &host.history);
+        for (slot, history) in series_slots.iter_mut().zip(host.history) {
+            slot.persistent |= history.get();
+        }
+    }
     let diagnostics = hoisted
         .refused
         .iter()
@@ -185,6 +196,74 @@ pub fn lower_with_diagnostics(hir: &HirProgram) -> (MirBody, Vec<Diagnostic>) {
         },
     };
     (body, diagnostics)
+}
+
+/// A slot written on every path needs no carry. In particular, an earlier
+/// conditional or loop need not change the layout of an unrelated history
+/// read after its join. Walk in reverse postorder so joins follow their arms.
+/// If no edge from an earlier block crosses a position, every path from
+/// entry to the end must visit it. This is a sufficient test, including in
+/// cyclic graphs: a backward edge cannot be the first crossing. The walk is
+/// iterative, linear in the MIR, and does not enumerate paths.
+fn exclude_unconditional_stores(
+    blocks: &[crate::MirBlock],
+    entry: BlockId,
+    history: &[std::cell::Cell<bool>],
+) {
+    let successors = |id: BlockId| match blocks[id.0 as usize].terminator {
+        Terminator::Return { .. } => [None, None],
+        Terminator::Jump { target, .. } => [Some(target), None],
+        Terminator::Branch {
+            then_block,
+            else_block,
+            ..
+        } => [Some(then_block), Some(else_block)],
+        Terminator::BranchIfSlotWritten {
+            written_block,
+            unwritten_block,
+            ..
+        } => [Some(written_block), Some(unwritten_block)],
+    };
+    let mut position = vec![usize::MAX; blocks.len()];
+    let mut pending = vec![(entry, false)];
+    let mut order = Vec::with_capacity(blocks.len());
+    while let Some((id, returning)) = pending.pop() {
+        if returning {
+            order.push(id);
+        } else if position[id.0 as usize] == usize::MAX {
+            position[id.0 as usize] = 0;
+            pending.push((id, true));
+            pending.extend(
+                successors(id)
+                    .into_iter()
+                    .flatten()
+                    .map(|child| (child, false)),
+            );
+        }
+    }
+    order.reverse();
+    for (index, id) in order.iter().enumerate() {
+        position[id.0 as usize] = index;
+    }
+    let mut furthest = 0;
+    for (index, id) in order.into_iter().enumerate() {
+        let block = &blocks[id.0 as usize];
+        if index >= furthest {
+            for instr in &block.instrs {
+                if let MirInstr::StoreUserSeriesCurrent { slot, .. } = instr {
+                    if let Some(flag) = history.get(slot.0 as usize) {
+                        flag.set(false);
+                    }
+                }
+            }
+        }
+        if matches!(block.terminator, Terminator::Return { .. }) {
+            break;
+        }
+        for target in successors(id).into_iter().flatten() {
+            furthest = furthest.max(position[target.0 as usize]);
+        }
+    }
 }
 
 /// Builds the program's [`SlotDef`]s for [`crate::slot_table::series_slot_table`]:
@@ -1032,6 +1111,10 @@ struct HirHost<'h> {
     /// The hoisted risk directives (`HirStmt::Order` with a risk kind),
     /// emitted by the kernel's prelude.
     risk_directives: &'h [HirStmt],
+    /// Explicit history sites, including inlined parameters. Record these
+    /// while lowering the expression, before a read becomes indistinguishable
+    /// from an internal TA access to a previous bar.
+    history: Vec<std::cell::Cell<bool>>,
 }
 
 /// The call-like expression forms the kernel lowers with
@@ -1170,6 +1253,22 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
     }
 
     fn expr_shape(&self, expr: &HirExpr) -> ExprShape {
+        let read = match &expr.kind {
+            HirExprKind::ReadVar {
+                symbol,
+                offset: 1..,
+            }
+            | HirExprKind::ReadVarDynamic { symbol, .. } => Some(self.slot_of(*symbol)),
+            HirExprKind::MaterializeHistory {
+                slot, offset: 1.., ..
+            }
+            | HirExprKind::MaterializeHistoryDynamic { slot, .. } => Some(*slot),
+            _ => None,
+        };
+        if let Some(flag) = read.and_then(|slot| self.history.get(slot.0 as usize)) {
+            flag.set(true);
+        }
+
         // Literal color constructors fold to a constant (`literal_value`).
         // Requiring every operand to be a literal preserves evaluation of
         // dynamic arguments even when another operand is na.
@@ -2294,4 +2393,66 @@ mod risk_symbol_tests {
     mod generated;
     mod later_writes;
     mod widened_and_merged;
+}
+
+#[cfg(test)]
+mod history_carry_tests {
+    use super::*;
+    use crate::{MirBlock, SeriesSlot};
+    use std::cell::Cell;
+
+    /// Enumerate every four-block graph with zero, one or two distinct
+    /// successors per block. A block writes its own slot. Removing a block
+    /// and still reaching a return proves that its store can be skipped.
+    #[test]
+    fn no_skippable_store_is_marked_unconditional() {
+        let choices = (0..16u8)
+            .filter(|m| m.count_ones() <= 2)
+            .collect::<Vec<_>>();
+        let span = Span::dummy();
+        for mut code in 0..choices.len().pow(4) {
+            let edges: [u8; 4] = std::array::from_fn(|_| {
+                let mask = choices[code % choices.len()];
+                code /= choices.len();
+                mask
+            });
+            let blocks: [MirBlock; 4] = std::array::from_fn(|i| {
+                let id = u32::try_from(i).unwrap();
+                let mut targets = (0..4).filter(|n| edges[i] & (1 << n) != 0).map(BlockId);
+                let terminator = match (targets.next(), targets.next()) {
+                    (Some(then_block), Some(else_block)) => Terminator::Branch {
+                        cond: ValueId(0),
+                        then_block,
+                        else_block,
+                        span,
+                    },
+                    (Some(target), None) => Terminator::Jump { target, span },
+                    _ => Terminator::Return { span },
+                };
+                MirBlock {
+                    id: BlockId(id),
+                    instrs: vec![MirInstr::StoreUserSeriesCurrent {
+                        slot: SeriesSlot(id),
+                        value: ValueId(0),
+                        span,
+                    }],
+                    terminator,
+                }
+            });
+            let history = [const { Cell::new(true) }; 4];
+            exclude_unconditional_stores(&blocks, BlockId(0), &history);
+            for (avoid, carry) in history.iter().enumerate() {
+                let mut seen = 1u8 << avoid;
+                let mut pending = 1u8;
+                while pending & !seen != 0 {
+                    let i = (pending & !seen).trailing_zeros() as usize;
+                    seen |= 1 << i;
+                    if edges[i] == 0 {
+                        assert!(carry.get(), "missed block {avoid} in {edges:?}");
+                    }
+                    pending |= edges[i];
+                }
+            }
+        }
+    }
 }

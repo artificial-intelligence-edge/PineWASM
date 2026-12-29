@@ -7045,3 +7045,21 @@ fn a_calculated_request_length_out_of_range_stops_the_module_and_the_interpreter
         assert_same_values(&got, &expected, &format!("{call} n={accepted}"));
     }
 }
+
+#[test]
+fn conditional_history_retains_committed_values_in_the_standalone_module() {
+    for lag in ["1", "bar_index >= 0 ? 1 : 2"] {
+        let source = format!(
+            r#"//@version=6
+indicator("Conditional history")
+previous(x) => x[{lag}]
+plot(bar_index % 2 == 0 ? previous(bar_index + 10) : 0)
+"#
+        );
+        let program = compile_csil(&source);
+        let module = compile_standalone_program(&program).unwrap();
+        let values = run_standalone_plot0(&module.wasm, &alternating(6));
+        assert!(values[0].is_nan(), "{values:?}");
+        assert_eq!(&values[1..], &[0.0, 10.0, 0.0, 12.0, 0.0]);
+    }
+}
