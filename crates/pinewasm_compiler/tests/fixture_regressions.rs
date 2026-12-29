@@ -68,7 +68,9 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
     // replace 50 string characters with three assertions per bar.
     // The same terminal flag contributes 16 here; its truth-table check remains true.
     // Neither the weekly nor the monthly change adds one on the first bar.
-    plot("context_constants_acc", 60, 0x40f9_1a19_9999_9993),
+    // Two session constants each lose the eight-character prefix, and
+    // the default session gains seven characters, for nine fewer per bar.
+    plot("context_constants_acc", 60, 0x40f8_f859_9999_9993),
     plot("context_constants_checks", 60, 0x40b2_fc00_0000_0000),
     // A boolean marker keeps a complete zero/one numeric lane. Only its
     // final true value draws a marker; false does not become numeric na.

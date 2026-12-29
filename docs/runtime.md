@@ -850,7 +850,10 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   `islastbar`/`islastbar_regular` on the final bar, `ismarket` is always true,
   and `ispremarket`/`ispostmarket` always false (**assumed** — no intraday
   session boundaries or extended sessions). `session.regular`/`session.extended`
-  are const-string tokens (modeled like `format.*`). `time_tradingday` is the
+  are the strings `"regular"` and `"extended"`. The name in `syminfo.session`
+  defaults to `"regular"` when omitted. A host can supply a provider-specific
+  name. Set the trading hours separately in `syminfo.session_hours`.
+  `time_tradingday` is the
   epoch-ms start of the bar's trading day (local midnight in the exchange
   timezone). — **verified**: `timeframe_period_and_isdaily_default_to_one_day`,
   `timeframe_predicates_track_the_chart_timeframe`,

@@ -15635,6 +15635,36 @@ plot(request.security(syminfo.tickerid, "240", close))
     }
 }
 
+#[test]
+fn named_session_strings_reach_requests_and_ticker_ids_in_vm_and_wasm() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Named sessions")
+plot(syminfo.session == session.regular ? 1 : 0)
+plot(ticker.modify("X:Y", session.extended) == ticker.modify("X:Y", "extended") ? 1 : 0)
+plot(request.security("", "", syminfo.session == session.extended ? 1 : 0))
+plot(request.security(syminfo.session == session.extended ? "" : "OTHER", "", close))
+"#,
+    );
+    let mut data = synthetic_data(4);
+    for name in ["regular", "extended", "us_regular"] {
+        name.clone_into(&mut data.syminfo.session);
+        let outcome = differential_program(&program, &data, name);
+        let first = |i: usize| outcome.plots[i].values[0].clone();
+        assert_eq!(first(0), Value::Float(f64::from(name == "regular")));
+        assert_eq!(first(1), Value::Float(1.0));
+        assert_eq!(first(2), Value::Float(f64::from(name == "extended")));
+        assert_eq!(
+            first(3),
+            if name == "extended" {
+                Value::Float(data.close[0])
+            } else {
+                Value::Na
+            }
+        );
+    }
+}
+
 /// Hourly UTC bars from Monday 2024-01-01 00:00 over twenty days.
 fn hourly_timeframe_feed() -> MarketData {
     let mut data = MarketData::default();
