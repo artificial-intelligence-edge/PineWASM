@@ -1798,7 +1798,7 @@ impl<'r> Analyzer<'r> {
             // Preserve a direct TA call for the secondary evaluator, which
             // can lower e.g. MACD without a requested program.
             (RequestShape::Tail, ast::Expr::Call { callee, args, .. })
-                if (callee.name == "ta.vwap" && args.len() == 3)
+                if (callee.name == "ta.vwap" && Self::ta_vwap_bands(args))
                     || self.registry.lookup_function(&callee.name).is_some_and(
                         |func| matches!(func.kind, BuiltinFunctionKind::Ta(ta) if ta.is_tuple()),
                     ) =>

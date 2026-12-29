@@ -2700,16 +2700,13 @@ impl<'r> Analyzer<'r> {
                 return Some(TupleRhs::Elements(elements));
             }
         }
-        if callee.name == "ta.vwap" && args.len() == 3 {
+        if callee.name == "ta.vwap" && Self::ta_vwap_bands(args) {
             return Some(self.analyze_ta_vwap_tuple_call(args, span));
         }
         // A tuple-returning `ta.*` function: one multi-push CallTaState.
         if let Some(func) = self.registry.lookup_function(&callee.name) {
             if let BuiltinFunctionKind::Ta(ta) = func.kind {
-                // `ta.vwap` also routes here: its banded 3-arg form
-                // (`TaFunc::VwapBands`) is tuple-returning, resolved by
-                // arity inside `analyze_ta_tuple_call`.
-                if ta.is_tuple() || ta == TaFunc::Vwap {
+                if ta.is_tuple() {
                     return Some(self.analyze_ta_tuple_call(func, ta, args, span));
                 }
             }

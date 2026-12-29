@@ -2386,7 +2386,7 @@ fn ta_vwap_overloads_allocate_the_expected_engine_states() {
     assert_eq!(result.hir.ta_states.len(), 1);
     assert_eq!(
         result.hir.ta_states[0].func,
-        pinewasm_hir::TaFunc::VwapSource
+        pinewasm_hir::TaFunc::VwapAnchored
     );
 
     let parsed = parse("indicator(\"VW\")\nplot(ta.vwap(close, bar_index % 2 == 0))\n");
@@ -2427,6 +2427,36 @@ fn ta_vwap_band_overload_requires_destructuring_and_bool_anchor() {
 
     let (_, diagnostics) = check("indicator(\"VW\")\nplot(ta.vwap(close, close))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0205"]);
+}
+
+#[test]
+fn ta_vwap_skipping_the_anchor_still_checks_the_written_signature() {
+    for (body, expected) in [
+        ("plot(ta.vwap())", "E0204"),
+        ("plot(ta.vwap(anchor=true))", "E0204"),
+        ("[m, u, l] = ta.vwap(stdev_mult=2)", "E0204"),
+        ("[m, u, l] = ta.vwap(anchor=true, stdev_mult=2)", "E0204"),
+        ("plot(ta.vwap(close, stdev_mult=1))", "E0225"),
+        ("[m, u, l] = ta.vwap(close)", "E0225"),
+        ("[m, u] = ta.vwap(close, stdev_mult=1)", "E0225"),
+        ("[m, u, l] = ta.vwap(close, stdev_mult=false)", "E0205"),
+        (
+            "[m, u, l] = ta.vwap(close, stdev_mult=1, stdev_mult=2)",
+            "E0228",
+        ),
+        ("plot(ta.vwap(close, 2))", "E0205"),
+    ] {
+        let (_, diagnostics) = check(&format!("indicator(\"VW\")\n{body}\n"));
+        assert_eq!(error_codes(&diagnostics), vec![expected], "{body}");
+    }
+    let (_, diagnostics) = check("indicator(\"VW\")\nplot(bar_index > 1 ? ta.vwap(close) : na)\n");
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("W0004"))
+            .count(),
+        1
+    );
 }
 
 #[test]

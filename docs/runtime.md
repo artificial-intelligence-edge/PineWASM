@@ -546,7 +546,11 @@ session: intraday buckets start at the session's
 open, and a session that opens the evening before belongs to the next day. Until
 the bucket start is settled for each case, `time(timeframe)`,
 `timeframe.change`, `request.security` and `ta.pivot_point_levels` group bars
-only where the session leaves no doubt:
+only where the session leaves no doubt. The same rules apply to
+`ta.vwap(source)` and `ta.vwap(source, stdev_mult=...)` through their
+implicit `timeframe.change("1D")` anchor. A standalone module that needs
+that anchor advertises `timeframe`, `timezone` and `session_hours` in its
+required fields. A user-supplied anchor can use its own reset rule.
 
 | Buckets | Grouped when | Otherwise |
 | --- | --- | --- |

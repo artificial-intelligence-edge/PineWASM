@@ -912,7 +912,7 @@ impl<'r> Analyzer<'r> {
         // Every timeframe, literal or not, is lowered onto `time(timeframe)`
         // (`analyze_timeframe_change`), which validates a literal one.
         if ta == TaFunc::TimeframeChange && args.len() == 1 {
-            return self.analyze_timeframe_change(func, args[0], span);
+            return self.analyze_timeframe_change(args[0], span, true);
         }
         // The length's declared qualifier decides whether a length that has no
         // value before the first bar takes a run-time route, so the published
@@ -964,10 +964,6 @@ impl<'r> Analyzer<'r> {
         {
             return self.analyze_dynamic_statistic(func, ta, args, span);
         }
-        // `ta.vwap(...)` shares one registry entry across three tags; the scalar
-        // forms map to `VwapSource`/`VwapAnchored`, while the 3-arg banded form
-        // maps to tuple-only `VwapBands` (rejected as a scalar value below).
-        let ta = Self::vwap_tag_for_arity(ta, args.len());
         // A tuple-returning function is only valid as a destructuring RHS.
         if ta.is_tuple() {
             self.diagnostics.push(
@@ -1052,12 +1048,7 @@ impl<'r> Analyzer<'r> {
     /// executed, so a timeframe whose value changes between bars reports a
     /// change exactly when the bar's bucket under the new timeframe opens at
     /// a different time. This compiler's rule for that case is the one stated above.
-    fn analyze_timeframe_change(
-        &mut self,
-        func: &BuiltinFunction,
-        arg: &ast::Expr,
-        span: Span,
-    ) -> HirExpr {
+    fn analyze_timeframe_change(&mut self, arg: &ast::Expr, span: Span, explicit: bool) -> HirExpr {
         if self.reject_stateful_in_loop("stateful `timeframe.change`", span) {
             let _ = self.analyze_expr(arg);
             return self.error_expr(span);
@@ -1107,7 +1098,7 @@ impl<'r> Analyzer<'r> {
         let timeframe = if let ast::Expr::Str { .. } = arg {
             // `E0219` when the literal does not name a timeframe.
             if self
-                .ta_const_timeframe(func.name, "timeframe", arg)
+                .ta_const_timeframe("timeframe.change", "timeframe", arg)
                 .is_none()
             {
                 return self.error_expr(span);
@@ -1138,7 +1129,7 @@ impl<'r> Analyzer<'r> {
                     span: arg_span,
                 };
                 if self
-                    .ta_const_timeframe(func.name, "timeframe", &literal)
+                    .ta_const_timeframe("timeframe.change", "timeframe", &literal)
                     .is_none()
                 {
                     return self.error_expr(span);
@@ -1170,11 +1161,14 @@ impl<'r> Analyzer<'r> {
                 read(&tf)
             }
         };
-        self.warn_if_not_executed_every_bar(
-            "`timeframe.change` call",
-            "this call's series state",
-            span,
-        );
+        // A compiler-supplied anchor has no separate source call to warn on.
+        if explicit {
+            self.warn_if_not_executed_every_bar(
+                "`timeframe.change` call",
+                "this call's series state",
+                span,
+            );
+        }
 
         let prev = format!("{base}_prev");
         let seen = format!("{base}_seen");
@@ -1557,19 +1551,6 @@ impl<'r> Analyzer<'r> {
     /// [`TaFunc::engine_result_arity`] — and reports the element type and
     /// arity for the caller's arity check. Every tuple element is
     /// `series float`.
-    /// Resolve `ta.vwap`'s overload by its (dense, post-binding) argument
-    /// count. The explicit `ta.vwap` analyzer normally handles this before the
-    /// generic TA path; this stays as a defensive fallback for callers that
-    /// already resolved the shared registry entry.
-    pub(crate) fn vwap_tag_for_arity(ta: TaFunc, argc: usize) -> TaFunc {
-        match ta {
-            TaFunc::Vwap if argc >= 3 => TaFunc::VwapBands,
-            TaFunc::Vwap if argc == 2 => TaFunc::VwapAnchored,
-            TaFunc::Vwap if argc == 1 => TaFunc::VwapSource,
-            other => other,
-        }
-    }
-
     pub(crate) fn analyze_ta_tuple_call(
         &mut self,
         func: &BuiltinFunction,
@@ -1583,7 +1564,6 @@ impl<'r> Analyzer<'r> {
             None => return TupleRhs::Error,
         };
         let args = bound.as_slice();
-        let ta = Self::vwap_tag_for_arity(ta, args.len());
         match self.build_ta_engine_call(func, ta, args, span, false) {
             Some(EngineCall::RuntimeLength { .. }) => {
                 unreachable!("tuple calls do not allow a run-time length")
@@ -1649,10 +1629,34 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Build one of the overloaded function signatures for `ta.vwap(...)`.
-    /// The registry is keyed by name, so the call analyzer intercepts these
-    /// overloads instead of trying to store all signatures under one key.
-    pub(crate) fn ta_vwap_overload(ta: TaFunc, params: Vec<TaParam>) -> BuiltinFunction {
+    /// Check written positions and names before binding. A named anchor
+    /// without a source is still an anchor, and the missing source must be
+    /// diagnosed independently.
+    fn vwap_supplied(args: &[ast::CallArg], index: usize) -> bool {
+        args.get(index).is_some_and(|arg| arg.name.is_none())
+            || args.iter().any(|arg| {
+                arg.name
+                    .as_ref()
+                    .is_some_and(|n| n.name == VWAP_PARAM_NAMES[index])
+            })
+    }
+
+    /// Supplying the multiplier selects the tuple even when the optional
+    /// anchor was skipped by name. Share this decision across all call sites.
+    pub(crate) fn ta_vwap_bands(args: &[ast::CallArg]) -> bool {
+        Self::vwap_supplied(args, 2)
+    }
+
+    /// Bind only the written arguments. An omitted anchor is a stateful
+    /// expression in the call's context.
+    fn ta_vwap_overload(ta: TaFunc, args: &[ast::CallArg]) -> BuiltinFunction {
+        let mut params = vec![TaParam::new(VWAP_PARAM_NAMES[0], TaParamKind::Source)];
+        if Self::vwap_supplied(args, 1) {
+            params.push(TaParam::new(VWAP_PARAM_NAMES[1], TaParamKind::Condition));
+        }
+        if ta == TaFunc::VwapBands {
+            params.push(TaParam::new(VWAP_PARAM_NAMES[2], TaParamKind::Source));
+        }
         BuiltinFunction {
             name: "ta.vwap",
             params: Vec::new(),
@@ -1664,81 +1668,37 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    pub(crate) fn ta_vwap_source_param() -> TaParam {
-        TaParam::new(VWAP_PARAM_NAMES[0], TaParamKind::Source)
+    fn implicit_vwap_anchor(ta: TaFunc, argc: usize) -> bool {
+        matches!(
+            (ta, argc),
+            (TaFunc::VwapAnchored, 1) | (TaFunc::VwapBands, 2)
+        )
     }
 
-    pub(crate) fn ta_vwap_anchor_param() -> TaParam {
-        TaParam::new(VWAP_PARAM_NAMES[1], TaParamKind::Condition)
-    }
-
-    pub(crate) fn ta_vwap_stdev_mult_param() -> TaParam {
-        TaParam::new(VWAP_PARAM_NAMES[2], TaParamKind::Source)
-    }
-
-    /// `ta.vwap(source)` and `ta.vwap(source, anchor)` scalar overloads. The
-    /// bare variable-style `ta.vwap` continues to resolve through the registry
-    /// as a zero-operand TA engine call over `hlc3`.
     pub(crate) fn analyze_ta_vwap_function_call(
         &mut self,
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
-        match args.len() {
-            1 => {
-                let func =
-                    Self::ta_vwap_overload(TaFunc::VwapSource, vec![Self::ta_vwap_source_param()]);
-                self.analyze_ta_engine_call(&func, TaFunc::VwapSource, args, span)
+        if !(1..=3).contains(&args.len()) {
+            self.error(
+                codes::E0204,
+                format!("`ta.vwap` expects 1 to 3 argument(s), found {}", args.len()),
+                span,
+                "expected 1 to 3 argument(s)",
+            );
+            for arg in args {
+                let _ = self.analyze_expr(&arg.value);
             }
-            2 => {
-                let func = Self::ta_vwap_overload(
-                    TaFunc::VwapAnchored,
-                    vec![Self::ta_vwap_source_param(), Self::ta_vwap_anchor_param()],
-                );
-                self.analyze_ta_engine_call(&func, TaFunc::VwapAnchored, args, span)
-            }
-            3 => {
-                let func = Self::ta_vwap_overload(
-                    TaFunc::VwapBands,
-                    vec![
-                        Self::ta_vwap_source_param(),
-                        Self::ta_vwap_anchor_param(),
-                        Self::ta_vwap_stdev_mult_param(),
-                    ],
-                );
-                let defaults = Self::ta_engine_defaults(&func, span);
-                let bound = match self.bind_ta_engine_args(&func, &defaults, args, span) {
-                    Some(a) => a,
-                    None => return self.error_expr(span),
-                };
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        codes::E0225,
-                        "`ta.vwap` with `stdev_mult` returns a tuple; destructure it with `[vwap, upper, lower] = ta.vwap(...)`",
-                    )
-                    .with_label(
-                        span,
-                        "a tuple-returning call cannot be used as a scalar value",
-                    ),
-                );
-                for arg in bound {
-                    let _ = self.analyze_expr(arg);
-                }
-                self.error_expr(span)
-            }
-            _ => {
-                self.error(
-                    codes::E0204,
-                    format!("`ta.vwap` expects 1 to 3 argument(s), found {}", args.len()),
-                    span,
-                    "expected 1 to 3 argument(s)",
-                );
-                for arg in args {
-                    let _ = self.analyze_expr(&arg.value);
-                }
-                self.error_expr(span)
-            }
+            return self.error_expr(span);
         }
+        let ta = if Self::ta_vwap_bands(args) {
+            TaFunc::VwapBands
+        } else {
+            TaFunc::VwapAnchored
+        };
+        let func = Self::ta_vwap_overload(ta, args);
+        self.analyze_ta_engine_call(&func, ta, args, span)
     }
 
     pub(crate) fn analyze_ta_vwap_tuple_call(
@@ -1746,14 +1706,7 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> TupleRhs {
-        let func = Self::ta_vwap_overload(
-            TaFunc::VwapBands,
-            vec![
-                Self::ta_vwap_source_param(),
-                Self::ta_vwap_anchor_param(),
-                Self::ta_vwap_stdev_mult_param(),
-            ],
-        );
+        let func = Self::ta_vwap_overload(TaFunc::VwapBands, args);
         self.analyze_ta_tuple_call(&func, TaFunc::VwapBands, args, span)
     }
 
@@ -1950,6 +1903,17 @@ impl<'r> Analyzer<'r> {
                                 };
                             }
                             runtime_args.push(hir);
+                            if Self::implicit_vwap_anchor(ta, sig.len()) && runtime_args.len() == 1
+                            {
+                                // The same bucket state and requested context as a
+                                // written timeframe.change("1D"), between source and
+                                // multiplier. Old VwapSource artifacts keep their sum.
+                                let day = ast::Expr::Str {
+                                    value: "1D".into(),
+                                    span,
+                                };
+                                runtime_args.push(self.analyze_timeframe_change(&day, span, false));
+                            }
                         }
                         None => ok = false,
                     }
@@ -2031,9 +1995,7 @@ impl<'r> Analyzer<'r> {
                     }
                 },
                 TaParamKind::ConstFloat { positive, optional } => match arg {
-                    // An omitted optional const float bakes no param (its
-                    // presence/absence selects an overload, e.g. `ta.vwap`'s
-                    // `stdev_mult` gating the banded tuple form).
+                    // An omitted optional constant float bakes no parameter.
                     None => debug_assert!(optional, "non-optional const float was omitted"),
                     Some(arg) => match self.ta_const_float(func.name, param.name, arg, positive) {
                         Some((v, input)) => {
