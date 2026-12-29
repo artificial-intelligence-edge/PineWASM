@@ -137,6 +137,9 @@ fn analyze_into(
     }
     let max_bars_back = analyzer.effective_max_bars_back();
     analyzer.finalize_temporal_fixedness(&mut body);
+    if !analyzer.diagnostics.errors_since(before_analysis) {
+        analyzer.check_indicator_timeframe(&body);
+    }
     let clean = !analyzer.diagnostics.errors_since(before_analysis);
     let request_programs = analyzer.take_request_programs(&mut body, clean);
     // A script with an error may hold a request that was rejected after its
@@ -290,6 +293,8 @@ struct Analyzer<'r> {
     /// analyzed as statements. A tuple literal may stand there.
     discarded_tails: Vec<Span>,
     indicator: Option<IndicatorInfo>,
+    /// Even an empty default adds a user-selectable calculation timeframe.
+    indicator_timeframe: Option<Span>,
     /// The `strategy(...)` declaration, when the script declared one.
     /// Mutually exclusive with `indicator` (`E0240`).
     strategy: Option<StrategyInfo>,
@@ -1346,6 +1351,7 @@ impl<'r> Analyzer<'r> {
             discarded_tails: Vec::new(),
             statement_body_tuple: None,
             indicator: None,
+            indicator_timeframe: None,
             strategy: None,
             declared_max_bars_back: None,
             requested_max_bars_back: 0,

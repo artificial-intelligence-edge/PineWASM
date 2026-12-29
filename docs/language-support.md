@@ -3276,7 +3276,7 @@ assignment.
 | E0201 | error | Unknown identifier (with "did you mean" suggestion when close to a built-in) |
 | E0202 | error | Unknown function |
 | E0203 | error | Called a name that is a value, not a function |
-| E0204 | error | Wrong argument count, including a missing required script-declaration title or too many positional arguments; also an `indicator()` `timeframe_gaps` argument without a `timeframe` argument |
+| E0204 | error | An explicit `indicator()` timeframe conflicts with drawing operations and `alert()` calls, even when the default is empty. Wrong argument count, including a missing required script-declaration title or too many positional arguments; also an `indicator()` `timeframe_gaps` argument without a `timeframe` argument |
 | E0205 | error | Argument type mismatch, including a script/output title that is not the required string literal, a value that is needed at compile time and depends on constant strings that join to more than 65,536 bytes or that take more than 16,777,216 bytes in the whole script, a copy of a string that the program needs after those bytes (a literal of a function that is called again, the default of a field, an option, the condition of an input, the title of an enum member, the symbol of a request), and a user-function parameter default that does not have the parameter's declared type |
 | E0206 | error | Argument qualifier too strong for the parameter (e.g. series value where const required) |
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |

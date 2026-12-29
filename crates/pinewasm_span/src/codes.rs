@@ -53,7 +53,7 @@ pub const E0202: &str = "E0202";
 /// Called a name that is a value, not a function.
 pub const E0203: &str = "E0203";
 /// Wrong argument count (also: missing `indicator` title, extra arguments,
-/// `timeframe_gaps` without `timeframe`).
+/// `timeframe_gaps` without `timeframe`, or `timeframe` with drawings or `alert()`).
 pub const E0204: &str = "E0204";
 /// Argument type mismatch (also: non-string `indicator` title, and a
 /// user-function parameter default that is not of the declared type).
