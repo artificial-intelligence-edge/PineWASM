@@ -1081,8 +1081,9 @@ history regardless of their value qualifier:
   The variable retains the initial history result unless reassigned; that
   result depends on the offset and value type. `W0004` fires with run-once wording
   ([`compound_history_in_var_initializer_warns_w0004`](../crates/pinewasm_semantics/src/tests.rs)).
-  Direct history reads that reuse a variable or built-in series slot never
-  warn: they materialize nothing.
+  Skipping a direct history read leaves an independently stored series
+  intact. Skipping an entire function call can skip the stores for its
+  parameters and locals as well.
 
 ## Statements and scoping
 
@@ -1683,6 +1684,19 @@ Other rules:
   stateful site skips bars where the branch does not execute. The same call at
   the top level does not warn (verified by
   [`calling_a_stateful_function_from_a_branch_warns_w0004`](../crates/pinewasm_semantics/src/tests.rs)).
+  The warning also applies when a series-controlled branch skips a call
+  that reads a parameter's or local variable's history, such as `f(x) => x[1]`.
+  A skipped call stores no new value for them. Reading `close[1]` inside
+  the function uses the chart's history and needs no such warning
+  ([`conditional_function_history_warns_once_at_the_skipped_call`](../crates/pinewasm_semantics/src/tests.rs),
+  [`function_history_distinguishes_the_call_from_the_read`](../crates/pinewasm_semantics/src/tests.rs)).
+  When a series condition can skip a call on the right of `and` or `or`,
+  `W0008` points to the call that would skip those stores. For example,
+  given `f(x) => x[1]`, move `f(close)` before `enabled and f(close) > 0`
+  and use its saved result. A fixed offset that truncates to zero needs
+  only the current bar. An input default of zero can still be overridden
+  ([`lazy_function_history_warns_once_at_the_skipped_call`](../crates/pinewasm_semantics/src/tests.rs),
+  [`imported_history_warnings_point_to_the_skipped_call_in_its_own_source`](../crates/pinewasm_compiler/tests/libraries.rs)).
 
 ## Enums (user-defined)
 
@@ -3331,11 +3345,11 @@ assignment.
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
 | W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. |
 | W0003 | warning | `//@version=` value above 6 (treated as 6) |
-| W0004 | warning | Series-materializing construct (a materialized history site or a stateful builtin call site — slot-based or engine-backed) that does not execute on every bar. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site records `na` for bars where the branch does not execute (unavailable history yields `false` for Boolean results and `na` otherwise), and an engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
+| W0004 | warning | A materialized history site, a stateful builtin, or a function reading its parameter or local history can miss bars. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site records `na` for bars where the branch does not execute (unavailable history yields `false` for Boolean results and `na` otherwise), and an engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
 | W0005 | warning | A repeated `//@version=` directive, which is ignored (the first one applies) |
 | W0006 | warning | A variable shadows a built-in variable |
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |
-| W0008 | warning | A stateful call is guarded by the lazily evaluated right-hand side of `and` or `or`, so some bars can skip it and its history can drift. Evaluate the call once before the boolean expression and reference its result. |
+| W0008 | warning | A stateful builtin or a function reading its own history appears on the lazily evaluated right-hand side of `and` or `or`, so some bars can skip it and its history can drift. Evaluate the call once before the boolean expression and reference its result. |
 | W0009 | warning | A stateful call appears in a ternary branch. Only the selected arm runs, so the call's history can advance unevenly; evaluate it before the conditional and select its saved result. |
 | W0010 | warning | A compile-time argument of a stateful call, such as a window length or a fixed float parameter like the `ta.alma` offset, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, `math.max`, `math.min`, `nz`, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`) or for one that the run works out (there the length keeps the default only when it is another symbol than the chart's), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for `nz` of a calculation with a sign, `+`, `-`, `*` or `%` (`ta.rsi(close, nz(n + 1))`), for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length (`ta.atr(-n)`) inside a request that does not run as a [program](runtime.md#requested-expressions-that-run-as-programs). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`) and fixed float parameters (`ta.alma(close, 9, o / 2, 6)` with `o = input.float(1.7)`). A function that can read a length with `math.max`, `math.min` or `nz` when the call runs, such as `ta.sma`, does that instead, on the chart and in a request that runs as a program. Reported once for each argument and value, and for a request only when the script has no error. |
 | W0011 | warning | The `active` condition of an input has no description for the host, so the input always stays enabled, also where the condition is false. Examples are a value taken from a destructured tuple, from a variable that an `if` changes, and from a built-in call that hosts do not evaluate (`math.round(x, 1)`) |

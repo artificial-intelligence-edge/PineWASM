@@ -3039,6 +3039,92 @@ impl<'r> Analyzer<'r> {
         true
     }
 
+    /// A skipped call also skips its parameter and local stores. A branch
+    /// around just the read inside an otherwise unconditional function leaves
+    /// the parameter's history intact. A global keeps its own history.
+    fn warn_conditional_local_history(
+        &mut self,
+        target: &ast::Expr,
+        offset: &ast::Expr,
+        kind: &HirExprKind,
+    ) {
+        let Some(frame) = self.function_scope_bases.last() else {
+            return;
+        };
+        let Some(guard) = frame.history_guard else {
+            return;
+        };
+        match kind {
+            HirExprKind::ReadVar { symbol, .. } | HirExprKind::ReadVarDynamic { symbol, .. } => {
+                let ast::Expr::Ident(ident) = target else {
+                    return;
+                };
+                if !self.scopes[frame.base..]
+                    .iter()
+                    .any(|scope| scope.get(&ident.name) == Some(symbol))
+                {
+                    return;
+                }
+            }
+            // A computed target stores into a hidden slot. Its existing
+            // W0004 covers branch and run-once sites, but not a lazy RHS.
+            HirExprKind::MaterializeHistory { .. }
+            | HirExprKind::MaterializeHistoryDynamic { .. }
+                if guard == FunctionHistoryGuard::LazyBoolean
+                    && !self.in_conditional_branch()
+                    && self.ternary_branch_depth == 0
+                    && !self.in_var_initializer => {}
+            _ => return,
+        }
+        // An offset that truncates to zero reads only this bar. Input
+        // defaults can change, so they cannot prove an offset is always zero.
+        match kind {
+            HirExprKind::ReadVar { offset: 0, .. }
+            | HirExprKind::MaterializeHistory { offset: 0, .. } => return,
+            HirExprKind::ReadVarDynamic { offset: value, .. }
+            | HirExprKind::MaterializeHistoryDynamic { offset: value, .. }
+                if matches!(value.kind, HirExprKind::ConstFloat(v) if v < 1.0)
+                    || matches!(self.ast_known_int(offset), Some((..=0, false)))
+                    || (self.ast_foldable_number(offset)
+                        && self.ta_known_number(value).is_some_and(|n| {
+                            !n.uses_input_default && n.whole_part().is_some_and(|i| i <= 0)
+                        })) =>
+            {
+                return
+            }
+            _ => {}
+        }
+        // Report the outermost skipped call under this guard. A separate
+        // branch inside a lazy call keeps its own W0004 and source span.
+        let Some(caller) = self
+            .function_scope_bases
+            .iter_mut()
+            .find(|f| f.history_guard == Some(guard))
+        else {
+            return;
+        };
+        if caller.warned_history {
+            return;
+        }
+        caller.warned_history = true;
+        let call = caller.call;
+        if guard == FunctionHistoryGuard::LazyBoolean {
+            self.warning(
+                codes::W0008,
+                "a lazy boolean condition can skip a function that reads its local history",
+                call,
+                "evaluate the call once before the boolean expression, then reference its result",
+            );
+        } else {
+            self.warning(
+                codes::W0004,
+                "a function that reads its local history should be called on every bar",
+                call,
+                "a skipped call records no new values for its parameters and local variables",
+            );
+        }
+    }
+
     pub(crate) fn analyze_history(
         &mut self,
         target: &ast::Expr,
@@ -3068,7 +3154,7 @@ impl<'r> Analyzer<'r> {
             target_expr = inner;
         }
 
-        match target_expr {
+        let result = match target_expr {
             ast::Expr::Ident(ident) => {
                 let base = self.analyze_ident(ident, offset_value);
                 if base.ty.is_error() {
@@ -3142,7 +3228,9 @@ impl<'r> Analyzer<'r> {
                     span,
                 }
             }
-        }
+        };
+        self.warn_conditional_local_history(target_expr, offset, &result.kind);
+        result
     }
 
     /// `expr[offset]` where `offset` is not an integer literal. The offset must
@@ -3242,6 +3330,7 @@ impl<'r> Analyzer<'r> {
                 }
             }
         };
+        self.warn_conditional_local_history(target_expr, offset, &kind);
         HirExpr {
             kind,
             ty,

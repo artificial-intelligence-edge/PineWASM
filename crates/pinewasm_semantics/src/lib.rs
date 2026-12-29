@@ -763,6 +763,13 @@ struct Analyzer<'r> {
     lib_global_stmts: Vec<HirStmt>,
 }
 
+/// Why a function's own history stores can miss bars at its call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FunctionHistoryGuard {
+    Branch,
+    LazyBoolean,
+}
+
 /// One active function boundary on [`Analyzer::function_scope_bases`]: an
 /// inlined body, or an omitted parameter's default, being analyzed in its
 /// definition's scope.
@@ -775,6 +782,11 @@ struct FunctionBoundary {
     definition: Span,
     /// The call that is inlined.
     call: Span,
+    /// Capture the guard before entering the function. A branch around a
+    /// read inside its body does not skip the function's parameter stores.
+    history_guard: Option<FunctionHistoryGuard>,
+    /// Multiple local history reads share one warning at the skipped call.
+    warned_history: bool,
 }
 
 /// The calls that inline a place of the source, outermost first, and then the place itself.

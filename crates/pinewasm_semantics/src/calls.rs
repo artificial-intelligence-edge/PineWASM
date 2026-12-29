@@ -2373,6 +2373,16 @@ impl<'r> Analyzer<'r> {
             base: self.scopes.len(),
             definition,
             call,
+            history_guard: if self.in_conditional_branch() || self.ternary_branch_depth > 0 {
+                Some(FunctionHistoryGuard::Branch)
+            } else if self.conditional_stateful_context
+                == Some(ConditionalStatefulContext::LazyBoolean)
+            {
+                Some(FunctionHistoryGuard::LazyBoolean)
+            } else {
+                None
+            },
+            warned_history: false,
         });
         self.scopes.push(HashMap::new());
         CallerScopes(saved)

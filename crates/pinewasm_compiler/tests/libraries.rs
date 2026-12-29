@@ -1888,6 +1888,53 @@ export get() => 1.0
 }
 
 #[test]
+fn imported_history_warnings_point_to_the_skipped_call_in_its_own_source() {
+    let library = r#"//@version=6
+library("History")
+previous(float x) => x[1]
+export outer(float y) => previous(y)
+export same(float y) => y
+export branch(float y) => close > open ? previous(y) : 0
+"#;
+    let libraries = [("me/History/1".into(), library.into())];
+    for (expr, expected) in [
+        (
+            "close > open and h.outer(close) > 0",
+            Some(("W0008", 0, "h.outer(close)")),
+        ),
+        (
+            "close > open ? h.outer(close) > 0 : false",
+            Some(("W0004", 0, "h.outer(close)")),
+        ),
+        (
+            "close > open or h.branch(close) > 0",
+            Some(("W0004", 1, "previous(y)")),
+        ),
+        ("close > open and h.same(close[1]) > 0", None),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"Caller\")\nimport me/History/1 as h\nplot(({expr}) ? 1 : 0)\n"
+        );
+        let result = compile_with_libraries(&source, &libraries, CompileOptions::default());
+        assert!(result.success, "{source}: {:?}", result.diagnostics);
+        assert_eq!(
+            result.diagnostics.len(),
+            usize::from(expected.is_some()),
+            "{source}: {:?}",
+            result.diagnostics
+        );
+        if let Some((code, id, call)) = expected {
+            let d = &result.diagnostics[0];
+            assert_eq!(d.code.as_deref(), Some(code));
+            let span = d.primary_span().unwrap();
+            assert_eq!(span.source, pinewasm_compiler::SourceId(id));
+            let text = if id == 0 { &source } else { library };
+            assert_eq!(&text[span.start as usize..span.end as usize], call);
+        }
+    }
+}
+
+#[test]
 fn library_global_scheduling_does_not_erase_caller_or_own_var_warnings() {
     let library = r#"//@version=6
 library("ContextInit")
