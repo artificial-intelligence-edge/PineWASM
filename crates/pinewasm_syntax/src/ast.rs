@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Program {
     pub version: Option<VersionDirective>,
-    /// The message text from a `//@strategy_alert_message=...` compiler
+    /// The message text from a `//@strategy_alert_message ...` compiler
     /// annotation, if present (the last one wins). Stored as strategy metadata.
     pub strategy_alert_message: Option<String>,
     pub items: Vec<Item>,
