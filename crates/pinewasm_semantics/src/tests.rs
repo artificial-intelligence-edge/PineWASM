@@ -1899,25 +1899,53 @@ fn na_literal_adopts_the_parameter_type() {
 #[test]
 fn na_literal_adopts_the_sibling_operand_type() {
     let (dump, diagnostics) =
-        check("indicator(\"L\")\na = close + na\nb = 1 + na\nc = na > close\nplot(a)\n");
+        check("indicator(\"L\")\na = close + na\nb = 1 + na\nc = na + close\nplot(a)\n");
     assert!(
         diagnostics.is_empty(),
         "unexpected diagnostics: {diagnostics:?}"
     );
     assert!(dump.contains("symbol 0 `a`: series float"), "dump:\n{dump}");
     assert!(dump.contains("symbol 1 `b`: const int"), "dump:\n{dump}");
-    assert!(dump.contains("symbol 2 `c`: series bool"), "dump:\n{dump}");
+    assert!(dump.contains("symbol 2 `c`: series float"), "dump:\n{dump}");
 }
 
 #[test]
-fn na_literal_string_equality_types() {
-    let (dump, diagnostics) =
-        check("indicator(\"L\")\ns = \"x\"\nok = s == na\nplot(ok ? 1 : 0)\n");
-    assert!(
-        diagnostics.is_empty(),
-        "unexpected diagnostics: {diagnostics:?}"
+fn comparisons_reject_a_literal_na_on_either_side() {
+    for op in ["==", "!=", "<", "<=", ">", ">="] {
+        for expr in [format!("close {op} na"), format!("((na)) {op} close")] {
+            let source = format!("//@version=6\nindicator(\"L\")\nplot({expr} ? 1 : 0)\n");
+            let (_, diagnostics) = check(&source);
+            assert_eq!(
+                error_codes(&diagnostics),
+                ["E0207"],
+                "{expr}: {diagnostics:?}"
+            );
+            let diagnostic = diagnostic_with_code(&diagnostics, "E0207");
+            let span = diagnostic.primary_span().unwrap();
+            assert_eq!(&source[span.start as usize..span.end as usize], "na");
+            assert!(diagnostic
+                .labels
+                .iter()
+                .any(|label| label.message.contains("na(value)")));
+        }
+    }
+    for expr in ["\"x\" == na", "na != na"] {
+        let (_, diagnostics) = check(&format!("indicator(\"L\")\nplot({expr} ? 1 : 0)\n"));
+        assert_eq!(error_codes(&diagnostics), ["E0207"], "{expr}");
+    }
+}
+
+#[test]
+fn typed_missing_operands_and_na_calls_remain_comparable() {
+    let (_, diagnostics) = check(
+        "//@version=6\nindicator(\"L\")\n\
+         string missing = na\n\
+         plot(\"x\" == missing ? 1 : 0)\n\
+         plot(float(na) < close ? 1 : 0)\n\
+         plot((close > open ? close : na) >= low ? 1 : 0)\n\
+         plot(na(close) == false ? 1 : 0)\n",
     );
-    assert!(dump.contains("ConstNa : const string"), "dump:\n{dump}");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]

@@ -761,11 +761,11 @@ positions are inferable:
 - **A builtin function argument** — `na` adopts the parameter's declared
   type (float for the numeric parameters of `plot`, `ta.*`, and the
   `math.*`/`nz` family): `plot(na)` is a float `na`; `nz(na)` is `0.0`.
-- **A binary operand whose sibling types** — `na` adopts the other
-  operand's type: `close + na` is float, `1 + na` is int (value `na`),
-  `s == na` compares strings when `s` is a string. The logical operators
-  expect bool, so a bare `na` operand has no expected type: `na and x` / `not na`
-  are rejected with `E0220`.
+- **An arithmetic operand** — `na` adopts the other operand's type.
+  `close + na` is float and `1 + na` is int. Both yield `na`.
+  Comparisons with the literal `na` on either side fail with `E0207`.
+  Use `na(x)` to test for a missing value. Logical operators require a
+  boolean, so `na and x` and `not na` fail with `E0220`.
 - **The value of a `:=` reassignment** — `na` adopts the target
   variable's declared type: `x := na` stores an `na` of `x`'s nullable
   type. Boolean targets reject this with `E0220`.
@@ -993,7 +993,7 @@ sign = switch          // subjectless: arms are bool conditions
   [persistent-write tests](../crates/pinewasm_compiler/tests/persistent_write_qualifiers.rs)
   separately check how constant equality and inequality guards affect whether a
   write is reachable.
-  Missing operands produce ordinary `false` for all six comparison operators.
+  Typed operands with missing values produce `false` for all six comparison operators.
 - **Requested-context comparisons.** Admitted same-timeframe and
   higher-timeframe numeric expression trees use the same float tolerance.
   The [requested-comparison tests](../crates/pinewasm_compiler/tests/requested_float_comparison_policy.rs)
