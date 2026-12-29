@@ -6870,6 +6870,42 @@ fn str_upper_lower_are_ascii_only() {
 }
 
 #[test]
+fn str_trim_only_removes_ascii_space_and_controls_at_the_edges() {
+    let program = compile(
+        r#"//@version=6
+indicator("Trim")
+text = input.string("ab")
+plot(str.length(str.trim(text)))
+plot(str.trim(text) == "ab" ? 1 : 0)
+"#,
+    );
+    let data = data_from_close(&[1.0]);
+    let check = |text: String, length: f64, same: bool| {
+        let mut options = RunOptions::default();
+        options.inputs.insert(
+            program.inputs[0].id,
+            pinewasm_hir::InputValue::String(text.clone()),
+        );
+        let out = run(&program, &data, &options);
+        assert!(out.errors.is_empty(), "{text:?}: {:?}", out.errors);
+        assert_eq!(floats(&out.plots[0].values), [Some(length)], "{text:?}");
+        assert_eq!(
+            floats(&out.plots[1].values),
+            [Some(f64::from(same))],
+            "{text:?}"
+        );
+    };
+    for c in (0..=32u8).chain([127]).map(char::from) {
+        check(format!("{c}{c}ab{c}"), 2.0, true);
+        check(format!("a{c}b"), 3.0, false);
+        check(c.to_string(), 0.0, false);
+    }
+    for c in ['\u{85}', '\u{a0}', '\u{2003}', '\u{3000}'] {
+        check(format!(" {c}ab{c} "), 4.0, false);
+    }
+}
+
+#[test]
 fn str_trim_strips_ascii_whitespace() {
     assert_eq!(str_eq_check("str.trim(\"  hi \t\")", "hi"), Some(1.0));
     // Interior whitespace is preserved.

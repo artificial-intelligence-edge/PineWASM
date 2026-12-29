@@ -13649,10 +13649,11 @@ impl Vm {
             PureFunc::StrTrim => match self.pure_str(func, &args[0], pc)? {
                 // na source gives an empty string.
                 None => Value::String(String::new()),
-                // Strip spaces, tabs, and newlines from both ends.
+                // Pine removes ASCII space and controls at either edge.
+                // Unicode whitespace and interior characters are preserved.
                 Some(s) => Value::String(
-                    s.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n' || c == '\r')
-                        .to_string(),
+                    s.trim_matches(|c: char| c == ' ' || c.is_ascii_control())
+                        .to_owned(),
                 ),
             },
             PureFunc::StrContains | PureFunc::StrStartswith | PureFunc::StrEndswith => {
