@@ -2776,16 +2776,11 @@ fn math_sqrt_pow_exp_log_hand_computed() {
         plot_one_bar("indicator(\"M\")\nplot(math.pow(2, 10))\n"),
         vec![Some(1024.0)]
     );
-    // One ulp above `std::f64::consts::E`, and deliberately spelled out.
-    // `math.exp` is `pinewasm_num`'s, i.e. the `libm` crate's, whose
-    // documented bound is 1 ulp rather than correct rounding. That is already
-    // the answer the browser gives — `f64::exp` on `wasm32-unknown-unknown`
-    // resolves to the same implementation — so pinning it here makes the
-    // native tests use the same math implementation as the wasm build, not
-    // whatever libm the host platform happens to ship. See `pinewasm_num`'s module docs.
+    // exp(1) rounds to the nearest binary64 value of e. Keep this
+    // expectation independent of the platform's exponential function.
     assert_eq!(
         plot_one_bar("indicator(\"M\")\nplot(math.exp(1))\n"),
-        vec![Some(2.7182818284590455)]
+        vec![Some(std::f64::consts::E)]
     );
     // math.log is the NATURAL logarithm: log(e) = 1.
     assert_eq!(
