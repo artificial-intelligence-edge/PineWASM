@@ -2054,7 +2054,9 @@ builtin-series reads (no new opcode), all **per-run constants** except the
 - `timeframe.period`/`.main_period` (`string`), `.multiplier` (`int`), and the
   unit predicates `.isdaily`/`.isweekly`/`.ismonthly`/`.isdwm`/`.isintraday`/
   `.isminutes`/`.isseconds`/`.isticks` (`bool`) all derive from the chart
-  timeframe (`MarketData.timeframe`, default `"1D"`). Inside `request.security`
+  timeframe (`MarketData.timeframe`, default `"1D"`). For chart metadata
+  of `T`, `1T`, `10T`, `100T` or `1000T`, both `.isticks` and `.isintraday`
+  are true. The multiplier is a tick count. Inside `request.security`
   all but `.main_period` derive from the requested timeframe. The functions
   `timeframe.in_seconds(tf)` (`int`; e.g. `"1W"` → 604800, and a month
   2,628,003 seconds, so `"3M"` → 7884009) and

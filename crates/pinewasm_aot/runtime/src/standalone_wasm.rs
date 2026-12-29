@@ -2033,10 +2033,10 @@ fn calendar_buckets(
 /// (`calendar::ChartTimeframe`). Returns 0, or −1 with the error slot set.
 ///
 /// The emitted entry point calls it after [`standalone_wasm_fill_lanes`],
-/// and only in a module whose program reads the chart timeframe. Such a
-/// program requires the request's `timeframe` string: the interpreter's
-/// `1D` default would silently mismeasure an intraday feed. Every other
-/// module ignores the field like any unknown key, and carries none of this.
+/// and only in a module whose program reads the chart timeframe. When
+/// `required` is zero, only `isticks` needs this data and a missing field
+/// gives the daily default. All other timeframe reads need an explicit
+/// value to avoid silently mismeasuring an intraday feed.
 ///
 /// The interpreter refuses market data whose timeframe has no millisecond
 /// length, or puts some bar's nominal close (`open + length`) outside `i64`,
@@ -2054,6 +2054,7 @@ pub unsafe extern "C" fn standalone_wasm_fill_timeframe(
     json_len: usize,
     slice_end: u32,
     cell: u32,
+    required: u32,
 ) -> i32 {
     if linear_memory_range(json_ptr, json_len).is_none() {
         set_err(&[b"lane input range is outside linear memory"]);
@@ -2068,7 +2069,7 @@ pub unsafe extern "C" fn standalone_wasm_fill_timeframe(
         Ok(text)
     };
     match metadata
-        .and_then(request_timeframe)
+        .and_then(|text| request_timeframe(text, required != 0))
         .and_then(|timeframe| fill_chart_timeframe(cell, timeframe, slice_end))
     {
         Ok(()) => 0,
@@ -2079,7 +2080,7 @@ pub unsafe extern "C" fn standalone_wasm_fill_timeframe(
 /// The request's `timeframe`, from a walk of its top-level keys. Structure
 /// was validated by [`scan_pass`], but every shape check is repeated, as in
 /// [`fill_pass`].
-fn request_timeframe(text: &[u8]) -> Result<crate::calendar::ChartTimeframe, ()> {
+fn request_timeframe(text: &[u8], required: bool) -> Result<crate::calendar::ChartTimeframe, ()> {
     let s = &mut Scan { b: text, pos: 0 };
     let mut timeframe = None;
     s.skip_ws();
@@ -2117,6 +2118,11 @@ fn request_timeframe(text: &[u8]) -> Result<crate::calendar::ChartTimeframe, ()>
             s.expect(b'}', b"expected ',' or '}'")?;
             break;
         }
+    }
+    // Only a module that reads isticks alone can omit the field. Invalid
+    // supplied metadata has already failed the ordinary checks above.
+    if !required && timeframe.is_none() {
+        timeframe = crate::calendar::chart_timeframe(b"1D");
     }
     timeframe.ok_or_else(|| set_err(&[b"missing required field: ", b"timeframe"]))
 }
@@ -2313,7 +2319,7 @@ fn request_exchange(text: &[u8], zones: &'static [u8]) -> Result<Exchange, ()> {
 }
 
 fn read_exchange(text: &[u8], zones: &'static [u8], required: bool) -> Result<Exchange, ()> {
-    let chart = request_timeframe(text)?;
+    let chart = request_timeframe(text, true)?;
     let field = |name: &[u8], default: &'static [u8]| match request_string_field(text, name)? {
         Some(value) => Ok(value),
         None if required => {

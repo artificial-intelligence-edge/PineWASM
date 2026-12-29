@@ -523,7 +523,17 @@ mod timeframe_bytes_tests {
     }
 }
 
-/// A timeframe's unit class, used by the `timeframe.is*` predicates.
+/// Tick charts have a discrete set of multipliers. Check the spelling
+/// before the nominal parser can turn malformed numerals into one.
+/// Host timeframe units are case insensitive and an omitted count is one.
+pub(crate) fn tick_timeframe(tf: &str) -> bool {
+    matches!(
+        tf.trim().as_bytes().split_last(),
+        Some((b'T' | b't', b"" | b"1" | b"10" | b"100" | b"1000"))
+    )
+}
+
+/// A time-based timeframe's unit class, used by the `timeframe.is*` predicates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TfClass {
     Seconds,

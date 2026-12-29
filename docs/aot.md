@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `1d03c32e681cfbd5895a1d85426935e1c339db48b1fb0eedf3b04e1858e5c2c8` |
-| `pinewasm_aot_runtime_broker.wasm` | `dfa215338cfd1ce2faaf72c1fd23d9688f6cf09444b59d631f0e57e227ccd281` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `9ac181551ef49eacbce8b8764bf27f8a430ef3dcd5a82925fdfad709faf03551` |
+| `pinewasm_aot_runtime_broker.wasm` | `668790ee0abf1f447c347ea6384420b177dffbf6b0b69153e1d0c5e16fbf6b0a` |
 | `pinewasm_aot_runtime_ta.wasm` | `5abdd21dcc6951ff7e1660c3ff43d28db269588d7de7ad3ae1c6e0c52c7971ee` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -711,8 +711,7 @@ notation (`"240"`, `"1D"`, `"30S"`), in JSON requests and binary metadata
 alike. The module then answers these reads itself:
 
 - `timeframe.multiplier` and the `timeframe.is*` predicates
-  (`timeframe.isticks` is always false, as in the interpreter, and needs no
-  timeframe);
+  including `timeframe.isticks` and `timeframe.isintraday` on tick charts;
 - `timeframe.in_seconds()`, and `timeframe.in_seconds(timeframe.period)` or
   `timeframe.in_seconds(timeframe.main_period)` written out;
 - `time_close`, computed on the exchange clock, and `timenow`, the last
@@ -724,18 +723,19 @@ alike. The module then answers these reads itself:
 - `time(timeframe)` over a fixed-width literal, and `timeframe.change`, which
   lowers onto it (below).
 
-The runtime's `standalone_wasm_fill_timeframe` reads the timeframe as the
-interpreter does: a bare number is minutes; a trailing `S`, `D`, `W` or `M`,
-in either case, is the unit; any other trailing letter means one day; and a
-numeral that does not parse counts as one. It accepts ASCII text without
-escapes and trims spaces. Like the interpreter, it refuses a timeframe whose
-length has no millisecond value and one that puts a bar's close beyond the
-`i64` range. A module that reads
-the timeframe refuses a request without the field (`missing required field:
-timeframe`), because the interpreter's `1D` default would silently mismeasure
-an intraday feed, and lists it in `pinewasm_capabilities` as
-`"required_fields": ["timeframe"]`. A module that reads no timeframe ignores
-the field, so a host can send it with every request. A bar time, in a JSON
+The runtime accepts ASCII text without escapes and trims spaces. A bare
+number names minutes. The other time-based units are `S`, `D`, `W` and `M`.
+It recognizes tick counts of 1, 10, 100 or 1,000 with the suffix `T`,
+including `T` alone for one tick. Unit matching is case insensitive. This
+classifies the chart without inferring a time span from the tick count.
+
+A module that reads only `timeframe.isticks` from the chart timeframe
+accepts requests without that field and returns false by default. An
+explicit field is validated and read on each evaluation. Other chart
+timeframe reads still require the field, as declared in
+`pinewasm_capabilities`. A module without such reads ignores the field.
+The runtime rejects a timeframe with an unrepresentable millisecond
+length or a bar close outside the `i64` range. A bar time, in a JSON
 request as in binary input, must be a safe integer, at most 2^53 − 1
 milliseconds from the epoch: the time lane holds a double, and a served read
 never sees a rounded time.

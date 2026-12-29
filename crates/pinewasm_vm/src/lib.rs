@@ -7495,7 +7495,10 @@ impl Vm {
             BuiltinSeries::TimeframeIsintraday => {
                 self.read_timeframe(vm_ops::TimeframeSeries::Isintraday)
             }
-            // No tick timeframes in this VM.
+            BuiltinSeries::TimeframeIsticks if session::tick_timeframe(&self.data.timeframe) => {
+                Value::Bool(true)
+            }
+            // The position-only kernel supplies the default for time-based bars.
             BuiltinSeries::TimeframeIsticks => {
                 vm_ops::bar_flag_value(vm_ops::BarFlag::TimeframeIsticks, index, self.bars)
             }
@@ -7703,6 +7706,14 @@ impl Vm {
     #[inline(always)]
     fn read_timeframe(&self, series: vm_ops::TimeframeSeries) -> Value {
         let (mult, unit) = timeframe_parts(&self.data.timeframe);
+        // A tick count is a chart class, not a unit of elapsed time.
+        if unit == Some('T') && session::tick_timeframe(&self.data.timeframe) {
+            return match series {
+                vm_ops::TimeframeSeries::Multiplier => Value::Int(mult),
+                vm_ops::TimeframeSeries::Isintraday => Value::Bool(true),
+                _ => Value::Bool(false),
+            };
+        }
         vm_ops::timeframe_series_value(series, mult, unit)
     }
 

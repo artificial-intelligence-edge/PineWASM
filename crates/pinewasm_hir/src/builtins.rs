@@ -216,7 +216,6 @@ pub enum BuiltinSeries {
     /// `timeframe.isseconds` — true when the timeframe is in seconds, `bool`.
     TimeframeIsseconds,
     /// `timeframe.isticks` — true when the timeframe is tick-based, `bool`.
-    /// This VM has no tick timeframes, so it is always false.
     TimeframeIsticks,
     /// `timeframe.change(tf)` is a function (see the analyzer), not a variable;
     /// no series variant is needed.

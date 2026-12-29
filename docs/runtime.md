@@ -765,8 +765,11 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
 - **`timeframe.*`** derive from `MarketData::timeframe` (default `"1D"`):
   `period`/`main_period` (string, the tf itself), `multiplier` (int, the
   numeric part), and the unit predicates `isdaily`/`isweekly`/`ismonthly`/
-  `isdwm`/`isintraday`/`isminutes`/`isseconds` (bool). `isticks` is always
-  false (no tick timeframes). The functions `timeframe.in_seconds(tf)`
+  `isdwm`/`isintraday`/`isminutes`/`isseconds`/`isticks` (bool). Tick
+  charts use `T`, `1T`, `10T`, `100T` or `1000T`. They are intraday and
+  have no minute or second unit. Classification does not add tick resampling
+  or real tick closing times. Supply the host opening and closing lanes for
+  observed times. The functions `timeframe.in_seconds(tf)`
   (`pine_timeframe_in_seconds`: `timeframe_in_seconds`, except that a month is
   2,628,003 seconds, `PINE_MONTH_SECONDS`, for every month count, while
   request comparisons use a 30-day month) and `timeframe.from_seconds(seconds)` are
