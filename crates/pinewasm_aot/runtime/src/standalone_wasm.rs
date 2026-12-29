@@ -1964,6 +1964,10 @@ fn fill_calendar_pass(
             Some(exchange) => exchange,
             None => *exchange.insert(request_exchange(text, zones)?),
         };
+        if exchange.matches_chart(Period::Calendar(calendar)) {
+            check_nominal_closes(exchange.chart.seconds, fill, &lane_addr).map_err(|_| ())?;
+            continue;
+        }
         let cell = u32::from(u16::from_le_bytes([entry.cell[6], entry.cell[7]]));
         let out = BUILTIN_LANE_COUNT
             .checked_add(entry.index)
@@ -2145,6 +2149,23 @@ impl Exchange {
             Some(CalendarPeriod::Weeks(self.chart.multiplier))
         } else {
             None
+        }
+    }
+
+    fn matches_chart(self, period: Period) -> bool {
+        match period {
+            Period::Own => true,
+            Period::Fixed(seconds) => {
+                self.calendar_period().is_none() && self.chart.seconds == seconds
+            }
+            Period::Calendar(Calendar::Weeks(weeks)) => matches!(
+                self.calendar_period(),
+                Some(pinewasm_tz::CalendarPeriod::Weeks(count)) if count == i64::from(weeks)
+            ),
+            Period::Calendar(Calendar::Months(months)) => matches!(
+                self.calendar_period(),
+                Some(pinewasm_tz::CalendarPeriod::Months(count)) if count == i64::from(months)
+            ),
         }
     }
 
@@ -3293,10 +3314,7 @@ fn fill_security_lane(
     };
     let charge = i64::try_from(u64::from(bars).saturating_mul(per_bar).saturating_add(once))
         .unwrap_or(i64::MAX);
-    // The chart's own period: every bar is its own bucket. The module is
-    // not told the period, so it cannot walk period-wide buckets from the
-    // first bar. It also has no lower-than-chart check: such a request
-    // resamples into its own, narrower buckets.
+    // A request for the chart's period uses each chart bar as its own bucket.
     //
     // Fixed buckets follow the exchange's clock: each bar's open on that
     // clock, for a session whose bucket starts are settled, or walked from
@@ -3305,6 +3323,7 @@ fn fill_security_lane(
     let time_at = |bar: u32| load_f64(lane_addr(LANE_TIME, bar)) as i64;
     let rule = match period {
         Period::Own => Rule::Own,
+        _ if source != security_source::TIME_OPEN && exchange.matches_chart(period) => Rule::Own,
         Period::Fixed(seconds) => exchange.grouping(seconds, bars, &time_at)?,
         Period::Calendar(_) if written => Rule::Written,
         Period::Calendar(_) => return Err(SecurityError::Calendar),

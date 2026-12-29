@@ -7884,12 +7884,10 @@ impl Vm {
     /// resampling and a call that never runs cannot fail, and the result is
     /// kept for the run.
     ///
-    /// The returned flag is `true` for a chart-relative request: operand 0
-    /// (`""` or `timeframe.period` written in the call), an input that selects
-    /// exactly `""`, or a worked-out timeframe that is `na`, exactly `""`, or
-    /// built from the chart's properties and the chart's own. Such a request
-    /// reads the chart's own bars, one bucket per bar, instead of grouping
-    /// on the chart period's grid. A blank `" "` is not chart-relative.
+    /// The returned flag is `true` if the request reads the chart's own bars.
+    /// Chart-relative operands (`""`, `timeframe.period`, or their resolved
+    /// equivalents) always do. An equal explicit timeframe does too when
+    /// the host has supplied no matching requested bars or closing clock.
     fn security_timeframe(
         &mut self,
         htf_seconds: i64,
@@ -7897,22 +7895,39 @@ impl Vm {
         calendar_months: Option<u32>,
         pc: usize,
     ) -> Result<SecurityTimeframe, RuntimeError> {
-        if timeframe_expr.is_none() && htf_seconds > 0 {
-            return Ok((
+        if let Some(&resolved) = self.request_timeframes.get(&pc) {
+            return Ok(resolved);
+        }
+        let (seconds, calendar, relative) = if timeframe_expr.is_none() && htf_seconds > 0 {
+            (
                 htf_seconds,
                 calendar_months.map_or(
                     resample::CalendarAlignment::Fixed,
                     resample::CalendarAlignment::Months,
                 ),
                 false,
-            ));
-        }
-        if let Some(&resolved) = self.request_timeframes.get(&pc) {
-            return Ok(resolved);
-        }
-        let resolved = self.resolve_security_timeframe(htf_seconds, timeframe_expr, pc)?;
+            )
+        } else {
+            self.resolve_security_timeframe(htf_seconds, timeframe_expr, pc)?
+        };
+        let resolved = self.chart_security_timeframe(seconds, calendar, relative);
         self.request_timeframes.insert(pc, resolved);
         Ok(resolved)
+    }
+
+    /// An explicit request for the chart timeframe uses chart bars when the
+    /// host hasn't supplied a separate requested feed or publication clock.
+    fn chart_security_timeframe(
+        &self,
+        seconds: i64,
+        calendar: resample::CalendarAlignment,
+        relative: bool,
+    ) -> SecurityTimeframe {
+        let timeframe = (seconds, calendar);
+        let own = relative
+            || (resample::host_timeframe_key(&self.data.timeframe) == Some(timeframe)
+                && !self.data.has_requested_clock(seconds, calendar));
+        (seconds, calendar, own)
     }
 
     /// Stop the run when the feed's bars cannot be grouped into `seconds`

@@ -7,8 +7,7 @@
 //! to group such a request on the chart period's grid, which merged bars on
 //! feeds that do not sit on that grid. Every test here runs both over the
 //! same bars and requires the same plot lanes, bar for bar, and the chart's
-//! own values. A literal equal to the chart period still groups on the grid
-//! on both routes.
+//! own values, including when an explicit timeframe equals the chart period.
 
 use pinewasm_aot::{
     compile_standalone_wasm_program_with_config, StandaloneWasmBuildConfig,
@@ -260,47 +259,34 @@ fn an_off_grid_feed_reads_the_charts_own_bars_on_both_routes() {
             session,
         };
         assert_own_bars(&feed, &feed.market_data());
-        // The equal literal groups on the 5-minute grid on both routes.
-        let literal = both(&script("", "\"5\"", "on"), None, &feed, &feed.market_data());
-        assert_eq!(literal[0], vec![Some(10.0), Some(20.0), Some(20.0)]);
+        assert_explicit_period(&feed, "5");
+    }
+}
+
+fn assert_explicit_period(feed: &Feed, timeframe: &str) {
+    let timeframe = format!("{timeframe:?}");
+    let data = feed.market_data();
+    for lookahead in ["on", "off"] {
+        let result = both(&script("", &timeframe, lookahead), None, feed, &data);
+        let chart: Vec<_> = data.open.iter().copied().map(Some).collect();
+        assert_eq!(result, vec![chart.clone(), chart]);
     }
 }
 
 #[test]
-fn a_chart_relative_request_and_the_equal_literal_in_one_script() {
-    // Both resolve to 300 seconds in the interpreter; neither may take the
-    // other's cached series, whichever runs first.
-    let feed = Feed {
-        times: [4, 5, 6].map(|m| T0 + m * MINUTE).to_vec(),
-        timeframe: "5",
-        timezone: "UTC",
-        session: "",
-    };
-    let chart = vec![Some(10.0), Some(20.0), Some(30.0)];
-    let grid = vec![Some(10.0), Some(20.0), Some(20.0)];
-    for (declarations, own, held) in CHART_RELATIVE {
-        for expression in ["open", "ta.sma(open, 1)"] {
-            for own_first in [true, false] {
-                let (first, second) = if own_first {
-                    (*own, "\"5\"")
-                } else {
-                    ("\"5\"", *own)
-                };
-                let source = format!(
-                    "//@version=6\nstrategy(\"Both\")\n{declarations}\
-                     plot(request.security(syminfo.tickerid, {first}, {expression}, lookahead = barmerge.lookahead_on))\n\
-                     plot(request.security(syminfo.tickerid, {second}, {expression}, lookahead = barmerge.lookahead_on))\n"
-                );
-                let lanes = both(&source, *held, &feed, &feed.market_data());
-                let expected = if own_first {
-                    [&chart, &grid]
-                } else {
-                    [&grid, &chart]
-                };
-                assert_eq!(&lanes[0], expected[0], "{source}");
-                assert_eq!(&lanes[1], expected[1], "{source}");
-            }
-        }
+fn explicit_intraday_period_keeps_bars_across_both_clock_changes() {
+    // New York local 00:00, 04:00 and 08:00, on each transition day in 2024.
+    for times in [
+        [1_710_046_800_000, 1_710_057_600_000, 1_710_072_000_000],
+        [1_730_606_400_000, 1_730_624_400_000, 1_730_638_800_000],
+    ] {
+        let feed = Feed {
+            times: times.to_vec(),
+            timeframe: "240",
+            timezone: "America/New_York",
+            session: "24x7",
+        };
+        assert_explicit_period(&feed, "240");
     }
 }
 
@@ -360,6 +346,24 @@ fn daily_bars_stamped_at_london_midnight_across_spring_dst_stay_separate() {
         session: "24x7",
     };
     assert_own_bars(&feed, &feed.market_data());
+    assert_explicit_period(&feed, "D");
+}
+
+#[test]
+fn explicit_daily_period_keeps_bars_across_the_fall_clock_change() {
+    // New York midnight from November 2 through November 5, 2024.
+    let feed = Feed {
+        times: vec![
+            1_730_520_000_000,
+            1_730_606_400_000,
+            1_730_696_400_000,
+            1_730_782_800_000,
+        ],
+        timeframe: "D",
+        timezone: "America/New_York",
+        session: "24x7",
+    };
+    assert_explicit_period(&feed, "1D");
 }
 
 #[test]
@@ -401,6 +405,7 @@ fn weekly_and_monthly_charts_read_their_own_bars_with_or_without_a_trading_day_l
     for feed in [weekly, monthly] {
         let mut data = feed.market_data();
         assert_own_bars(&feed, &data);
+        assert_explicit_period(&feed, feed.timeframe);
         // The module has no trading-day lane; the interpreter's lane does
         // not change a chart-relative request.
         data.trading_day = feed.times.iter().map(|t| t - t.rem_euclid(DAY)).collect();
