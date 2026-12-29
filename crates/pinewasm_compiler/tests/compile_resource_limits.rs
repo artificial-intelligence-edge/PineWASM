@@ -355,6 +355,9 @@ fn all_constant_strings_of_a_script_share_one_limit() {
 #[test]
 fn a_copy_over_the_text_limit_is_the_only_error() {
     let long = "x".repeat(60_000);
+    // Keep the lower-timeframe key the same length while making it a
+    // valid interval, so every read still spends the request text budget.
+    let interval = format!("{:>width$}", "1", width = long.len());
     let times = |line: &str| {
         let lines = (0..300).map(|n| line.replace('#', &n.to_string()) + "\n");
         lines.collect::<String>()
@@ -377,7 +380,7 @@ fn a_copy_over_the_text_limit_is_the_only_error() {
             times("r# = request.security(s, \"D\", close)\nx# = r# + 1")
         ),
         format!(
-            "s = \"{long}\"\n{}",
+            "s = \"{interval}\"\n{}",
             times(
                 "r# = request.security_lower_tf(syminfo.tickerid, s, close)\nx# = array.size(r#) + 1"
             )

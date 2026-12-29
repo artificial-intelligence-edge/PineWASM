@@ -664,6 +664,36 @@ fn assert_source_matches(source: &str, options: &RunOptions, bar_counts: &[usize
 }
 
 #[test]
+fn lower_tf_guard_matches_the_interpreter_on_eligible_ignored_and_stopped_bars() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"L\")\nignore=input.bool(true)\nxs=request.security_lower_tf(\"\", \"60\", close, ignore_invalid_timeframe=ignore or bar_index<2)\nplot(na(xs) ? -1 : xs.get(0))\n",
+    );
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let mut data = synthetic_data(4);
+    data.security_lower_tf_data.insert(
+        "security_lower_tf/syminfo.tickerid/60/Close".into(),
+        vec![vec![7.0]; 4],
+    );
+    for (tf, flag, outcome) in [
+        ("1D", false, Agreement::Finished),
+        ("60", true, Agreement::Finished),
+        ("15", true, Agreement::Finished),
+        ("15", false, Agreement::Stopped),
+    ] {
+        data.timeframe = tf.into();
+        let mut options = RunOptions::default();
+        options.inputs.insert(0, InputValue::Bool(flag));
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, tf), outcome);
+        if outcome == Agreement::Stopped {
+            assert_eq!(reference.errors[0].bar_index, Some(2));
+        }
+    }
+}
+
+#[test]
 fn calendar_offsets_in_linked_charts_match_the_interpreter() {
     const DAY: i64 = 86_400_000;
     const MINUTE: i64 = 60_000;

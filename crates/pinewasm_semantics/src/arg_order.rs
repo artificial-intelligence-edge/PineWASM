@@ -565,10 +565,13 @@ impl<'r> Analyzer<'r> {
         }
         let name = callee.name.as_str();
         if let Some(func) = self.registry.lookup_function(name) {
-            // A `plot()`/`hline()` used as a value emits its plot statement.
+            // Plot values emit a statement. A lower-timeframe request
+            // evaluates its guard before reading the host.
             return matches!(
                 func.kind,
-                BuiltinFunctionKind::Plot | BuiltinFunctionKind::Display(DisplayKind::Hline)
+                BuiltinFunctionKind::Plot
+                    | BuiltinFunctionKind::Display(DisplayKind::Hline)
+                    | BuiltinFunctionKind::SecurityLowerTf
             );
         }
         if self.split_drawing_callee(name).is_some()

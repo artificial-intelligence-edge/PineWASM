@@ -23877,6 +23877,133 @@ fn input_time_returns_defval_and_host_override() {
 }
 
 #[test]
+fn lower_tf_checks_the_runtime_chart_before_reading_the_host() {
+    let mut data = data_from_close(&[10.0, 11.0, 12.0]);
+    data.security_lower_tf_data.insert(
+        "security_lower_tf/syminfo.tickerid/60/Close".into(),
+        vec![vec![5.0], vec![7.0], vec![11.0]],
+    );
+    for flag in [
+        "",
+        ", ignore_invalid_timeframe=false",
+        ", true, currency.NONE, false",
+    ] {
+        let program = compile(&format!(
+            "indicator(\"L\")\nxs=request.security_lower_tf(\"\", \"60\", close{flag})\nplot(xs.size())\n"
+        ));
+        data.timeframe = "15".into();
+        let run = run(&program, &data, &RunOptions::default());
+        assert_eq!(run.errors.len(), 1);
+        assert_eq!(run.errors[0].kind, RuntimeErrorKind::UserError);
+        assert!(run.errors[0].message.contains("higher than the chart"));
+        assert_eq!(run.errors[0].bar_index, Some(0));
+    }
+    let program = compile(
+        "indicator(\"L\")\nxs=request.security_lower_tf(ignore_invalid_timeframe=input.bool(true), expression=close, timeframe=\"60\", symbol=syminfo.tickerid)\nplot(na(xs) ? -1 : xs.get(0))\n",
+    );
+    for (period, expected) in [
+        ("60", [5.0, 7.0, 11.0]),
+        ("15", [-1.0; 3]),
+        ("1D", [5.0, 7.0, 11.0]),
+    ] {
+        data.timeframe = period.into();
+        let result = run(&program, &data, &RunOptions::default());
+        assert!(result.errors.is_empty(), "{period}: {:?}", result.errors);
+        assert_eq!(floats(&result.plots[0].values), expected.map(Some));
+    }
+    data.timeframe = "15".into();
+    let mut options = RunOptions::default();
+    options
+        .inputs
+        .insert(0, pinewasm_hir::InputValue::Bool(false));
+    assert_eq!(run(&program, &data, &options).errors.len(), 1);
+}
+
+#[test]
+fn lower_tf_guard_runs_once_per_executed_tuple_and_respects_skips() {
+    let mut data = data_from_close(&[10.0, 11.0, 12.0]);
+    data.timeframe = "60".into();
+    let program = compile(
+        "indicator(\"L\")\nflags = array.from(true)\n[h, l] = request.security_lower_tf(\"\", \"1D\", [high, low], ignore_invalid_timeframe=flags.pop())\nplot(na(h) and na(l) ? flags.size() : 9)\n",
+    );
+    for (period, expected) in [("60", 0.0), ("1D", 9.0)] {
+        data.timeframe = period.into();
+        let result = run(&program, &data, &RunOptions::default());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(floats(&result.plots[0].values), vec![Some(expected); 3]);
+    }
+    data.timeframe = "60".into();
+    let program = compile(
+        "indicator(\"L\")\nplot(bar_index >= 0 ? 7 : array.size(request.security_lower_tf(\"\", \"1D\", close)))\n",
+    );
+    let result = run(&program, &data, &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(floats(&result.plots[0].values), vec![Some(7.0); 3]);
+}
+
+#[test]
+fn lower_tf_selected_period_cannot_read_a_stale_key() {
+    use pinewasm_hir::InputValue;
+    let mut data = data_from_close(&[10.0, 11.0, 12.0]);
+    data.timeframe = "60".into();
+    data.security_lower_tf_data.insert(
+        "security_lower_tf/syminfo.tickerid/5/Close".into(),
+        vec![vec![88.0]; 3],
+    );
+    let program = compile(
+        "indicator(\"L\")\ntf=input.timeframe(\"5\")\nxs=request.security_lower_tf(\"\",tf,close,ignore_invalid_timeframe=true)\nplot(na(xs) ? -1 : xs.get(0))\n",
+    );
+    let mut options = RunOptions::default();
+    for (tf, expected) in [("5", 88.0), ("1D", -1.0)] {
+        options.inputs.insert(0, InputValue::String(tf.into()));
+        let result = run(&program, &data, &options);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(floats(&result.plots[0].values), vec![Some(expected); 3]);
+    }
+    options.inputs.insert(0, InputValue::String("15".into()));
+    let result = run(&program, &data, &options);
+    assert!(result.errors[0].message.contains("fixed host selector"));
+}
+
+#[test]
+fn lower_tf_preserves_earlier_reads_before_a_guard_mutates_an_array() {
+    let program = compile(
+        "indicator(\"L\")\na=array.from(true)\nplot(array.size(a) + array.size(request.security_lower_tf(\"\",\"1\",close,ignore_invalid_timeframe=array.pop(a))))\nplot(a.size())\n",
+    );
+    let data = data_from_close(&[1.0]);
+    let result = run(&program, &data, &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(floats(&result.plots[0].values), vec![Some(1.0)]);
+    assert_eq!(floats(&result.plots[1].values), vec![Some(0.0)]);
+}
+
+#[test]
+fn lower_tf_compares_durations_and_treats_blank_as_the_chart_period() {
+    for (requested, chart, expected) in [
+        ("", "1S", 0.0),
+        ("  ", "1S", 0.0),
+        ("1", "30S", -1.0),
+        ("30S", "1", 0.0),
+        ("7D", "1W", 0.0),
+        ("1M", "30D", -1.0),
+        ("1M", "31D", 0.0),
+    ] {
+        let mut data = data_from_close(&[1.0]);
+        data.timeframe = chart.into();
+        let program = compile(&format!(
+            "indicator(\"L\")\nxs=request.security_lower_tf(\"\", \"{requested}\", close, ignore_invalid_timeframe=true)\nplot(na(xs) ? -1 : xs.size())\n"
+        ));
+        let result = run(&program, &data, &RunOptions::default());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            floats(&result.plots[0].values),
+            vec![Some(expected)],
+            "{requested} on {chart}"
+        );
+    }
+}
+
+#[test]
 fn security_lower_tf_default_empty_and_host_supplied() {
     // Default: an empty array (this VM only aggregates UP; intrabar
     // decomposition is a host concern). `array.size` is 0 on every bar.
