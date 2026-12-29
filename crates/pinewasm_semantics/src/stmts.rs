@@ -1811,6 +1811,40 @@ impl<'r> Analyzer<'r> {
         });
     }
 
+    /// A `varip` variable can hold a UDT reference, but a `varip`
+    /// collection must also satisfy the restriction through its elements'
+    /// fields. Follow resolved names (including imports) and visit recursive
+    /// UDTs once. A chart point carries only coordinate data.
+    fn varip_drawing(&self, declared: &Type) -> Option<DrawKind> {
+        let collection = declared.is_collection();
+        if !collection && !matches!(declared, Type::Object(_)) {
+            return None;
+        }
+        let mut pending = vec![declared];
+        let mut visited = HashSet::new();
+        while let Some(ty) = pending.pop() {
+            match ty {
+                // Map keys were checked as scalars or enum members.
+                Type::Array(item) | Type::Matrix(item) | Type::Map(_, item) => pending.push(item),
+                Type::Object(name) => {
+                    if let Some(&kind) =
+                        DrawKind::all().iter().find(|kind| kind.type_name() == name)
+                    {
+                        if kind != DrawKind::Point {
+                            return Some(kind);
+                        }
+                    } else if collection && visited.insert(name) {
+                        if let Some(info) = self.types.get(name) {
+                            pending.extend(info.fields.iter().rev().map(|field| &field.ty));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Declare the variable of an analyzed `analyze_assign` initializer.
     ///
     /// Kept out of `analyze_assign`, which is on the stack while its
@@ -1947,6 +1981,23 @@ impl<'r> Analyzer<'r> {
             }
             if !const_reference {
                 value_hir.qualifier = qualifier;
+            }
+        }
+
+        if is_varip && !value_hir.ty.is_error() {
+            if let Some(drawing) = self.varip_drawing(&declared_ty) {
+                let kind = drawing.type_name();
+                let message = if declared_ty.is_collection() {
+                    format!("a `varip` collection cannot contain `{kind}` IDs")
+                } else {
+                    format!("a `varip` variable cannot hold a `{kind}` ID")
+                };
+                self.error(
+                    codes::E0226,
+                    message,
+                    annotation.map_or(name.span, |a| a.span),
+                    "use `var` to preserve this value across bars",
+                );
             }
         }
 

@@ -452,10 +452,11 @@ Notes on the grammar:
   forms those tests cover.
 - **`varip` declares an intrabar-persistent variable.** It parses
   exactly like `var` (including `varip int x = 1` and the `varip x := e`
-  parse error) and lowers to a persistent slot; the difference is at
-  runtime — a `varip` slot is excluded from realtime-tick rollback, so it
-  persists across ticks (see [Realtime execution](runtime.md)). On
-  historical bars `varip` and `var` are indistinguishable.
+  parse error). Drawing and table IDs are disallowed, including through
+  collections (see [Type annotations](#type-annotations)). A `varip` slot is
+  excluded from realtime-tick rollback, so it persists across ticks (see
+  [Realtime execution](runtime.md)). On historical bars `varip` and `var`
+  are indistinguishable.
 - Statements end at the newline; extra tokens after a complete statement
   (e.g. `plot(x) plot(y)`) are a parse error (`E0110`).
 - The **ternary conditional** `cond ? a : b` is the loosest-binding
@@ -1180,7 +1181,7 @@ A declaration may name the variable's type explicitly with a leading scalar
 or `color` type, `array<T>`/`T[]`, drawing-object type, UDT name, or enum name.
 The annotation combines with `=` and optionally `var` or `varip`, for example
 `int count = 0`, `float x = na`, `var array<float> samples = na`,
-`varip line guide = na`, `Point p = na`, or `Signal s = na`. `matrix<T>` and
+`var line guide = na`, `Point p = na`, or `Signal s = na`. `matrix<T>` and
 `map<K, V>` annotations are accepted too; they have compile-time tests only
 and are described after the rules below.
 
@@ -1245,11 +1246,19 @@ with run-time values pinned by
 keyword (never an identifier) and parses exactly like `var`: `varip x = e`,
 `varip int x = 1`, and the `varip x := e` parse error all mirror the `var`
 forms. It lowers to a persistent slot, so on historical bars it is
-indistinguishable from `var` (initialize-once + carry-forward). The one
-difference is realtime execution: a `varip` slot's current cell is excluded
-from the per-tick rollback, so it persists across the ticks of a realtime bar
-while a plain `var` rolls back to its bar-start value each tick. See
+indistinguishable from `var` (initialize-once + carry-forward). On a
+realtime bar, a `varip` slot's current cell persists across ticks while a
+plain `var` rolls back to its bar-start value each tick. See
 [Realtime execution](runtime.md).
+
+A `varip` declaration rejects `line`, `label`, `box`, `linefill`, `polyline`
+and `table` IDs (`E0226`). The rule applies to inferred types and explicit
+annotations, even when initialized to `na`. It also applies to
+array and matrix elements and map values, including drawing fields reached
+through a collection's user-defined element types. A direct user-defined
+object reference is allowed. `chart.point`, `footprint` and `volume_row` IDs
+are allowed both directly and in collections. PineWASM also accepts its
+compile-time `plot` and `hline` handles for `fill()`.
 
 **Reassignment** — `x := expr` assigns a new value to an **existing**
 variable:
@@ -2226,7 +2235,7 @@ alongside the scalar `int`/`float`/`bool`/`string` keywords:
 line l = na              // na-typed declaration: l is a line
 l := line.new(0, o, 1, c)  // matching constructor — type-checks
 box b = box.new(1, 10.0, 4, 40.0)  // typed decl from the constructor
-var label lb = na        // combinable with var / varip
+var label lb = na        // retain a label across bars
 ```
 
 A drawing annotation resolves to the object type `Type::Object(<kind>)` (the same
@@ -3298,7 +3307,7 @@ assignment.
 | E0223 | error | `break` or `continue` outside of a loop (including inside an `if` that is not itself inside a loop); it is only valid inside a `for` or `while` body |
 | E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (all calls and objects together expand to more than 1 048 576 nodes, or to a program that is too large to check, see [Instantiation-size guard](#functions-user-defined)), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
 | E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used where a single value is needed |
-| E0226 | error | Type-annotated declaration mismatch: the initializer's type is incompatible with the declared annotation (`int n = 1.5`, `bool b = 1`, `string s = 3`). Only a `float` annotation may take an `int` initializer (coerced); a bare `na` adopts the annotation |
+| E0226 | error | Incompatible declaration type. A `varip` variable or its collection cannot store a drawing or table ID. An initializer may also conflict with its type annotation (`int n = 1.5`, `bool b = 1`, `string s = 3`). Only a `float` annotation may take an `int` initializer (coerced); a bare `na` adopts the annotation |
 | E0227 | error | A value-producing `if`/`switch` branch is empty or lacks a value-producing tail; this also applies when its trailing counted loop has no final expression or assignment |
 | E0228 | error | Named-argument binding error at a registry-bound built-in, declaration, scalar request interface, typed matrix constructor, or user-function call: an argument bound twice or an unknown parameter name (with a did-you-mean over the signature). A positional argument after a named one is a parse error; dedicated positional-only interfaces use their own diagnostic codes. |
 | E0229 | error | Color literal/value error. Currently emitted by the lexer for a malformed hex color literal — a `#` followed by anything other than exactly 6 (`#RRGGBB`) or 8 (`#RRGGBBAA`) hex digits. (Reserved for the remaining `color.*` function/value errors as they land.) |
