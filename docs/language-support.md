@@ -164,7 +164,7 @@ add-expr         ::= mul-expr  { ( "+" | "-" ) mul-expr }
 mul-expr         ::= unary     { ( "*" | "/" | "%" ) unary }
 unary            ::= ( "-" | "+" ) unary | postfix
 postfix          ::= primary { "(" [ call-arg { "," call-arg } ] ")"  (* call *)
-                             | "[" expr "]" }                  (* history *)
+                             | "[" expr "]" }                  (* no consecutive history suffixes *)
 call-arg         ::= [ IDENT "=" ] expr    (* named arg when `IDENT =` leads;
                                               a positional arg after a named
                                               one is a parse error *)
@@ -1040,7 +1040,7 @@ history regardless of their value qualifier:
   that series — no extra storage.
 - **Compound targets are materialized implicitly.** History on supported
   computed expressions — `(close - open)[1]`, `(1 + 2)[1]`, `(-2.0)[1]`,
-  `float(2)[1]`, `close[1][2]` — allocates a **hidden series slot** for the syntactic
+  `float(2)[1]`, `(close[1])[2]` — allocates a **hidden series slot** for the syntactic
   site: the expression is evaluated, stored into the hidden slot for the
   current bar, and the slot is read back at offset `n` (a literal read, or
   a dynamic `READ_USER_SLOT_DYNAMIC` when `n` is an int expression —
@@ -1053,10 +1053,11 @@ history regardless of their value qualifier:
   later assignment through the variable's final per-bar slot value.
   Drawing `.all` accessors also materialize their fresh array at the site,
   so literal and dynamic offsets refer to the array captured on that bar.
-- **Composition** follows from materialization: `close[1][2]` behaves like
-  `close[3]`. The hidden slot for `close[1]` holds, at bar `b`, the value
-  `close[b-1]`; reading it at offset 2 yields `close[b-3]`. Nesting works
-  to any depth (each site gets its own slot).
+- **Composition** requires grouping. `close[1][2]` is rejected at the second
+  bracket (`E0110`). When evaluated on every bar, `(close[1])[2]` behaves
+  like `close[3]`. The hidden slot holds `close[b-1]` on bar `b`, so reading
+  it at offset 2 yields `close[b-3]`. Each grouped site gets its own slot
+  within the expression depth limit.
 - History written directly on a literal, a built-in value without direct-history
   capability, or an enum member (`2[1]`, `(2)[1]`, `color.red[0]`) is `E0209`.
   This does not reject a computed expression merely because its value is constant.
@@ -1065,7 +1066,7 @@ history regardless of their value qualifier:
   `chart.bg_color` and `chart.fg_color` remain Input colors without direct history.
 - Unavailable non-Boolean history yields `na` — e.g. `close[1]` is
   `na` on bar 0, and a materialized site's warm-up mirrors the composed
-  offset (`close[1][2]` is `na` until bar 3). Boolean history yields `false`
+  offset (`(close[1])[2]` is `na` until bar 3). Boolean history yields `false`
   when its referenced value is unavailable.
 - A history read is always a `series` value regardless of the target's
   qualifier.
@@ -1642,7 +1643,7 @@ Other rules:
   (`MAX_EXPR_DEPTH`), counting every way of adding a level: parentheses,
   call arguments, prefix operators, ternaries, each further term of an
   operator chain (`a + b + c ...`) and each further link of a postfix chain
-  (`a.b().c() ...`, `a[1][1] ...`). An assignment such as `x = a + a + ...`
+  (`a.b().c() ...`, `a[1].b()[1] ...`). An assignment such as `x = a + a + ...`
   therefore holds up to 198 terms; a longer one is `E0110`
   ("expression is nested too deeply"). Argument lists and tuple elements are
   siblings and do not count. A declared type may nest at most 200 `<...>`

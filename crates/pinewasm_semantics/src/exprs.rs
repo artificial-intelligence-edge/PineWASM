@@ -3096,7 +3096,7 @@ impl<'r> Analyzer<'r> {
                     ..base
                 }
             }
-            // Compound target (`(close - open)[1]`, `close[1][2]`, ...):
+            // Compound target (`(close - open)[1]`, `(close[1])[2]`, ...):
             // materialize the expression into a hidden series slot, then
             // read the slot at the requested offset. Computed targets keep
             // their history independently of their current value qualifier.

@@ -143,7 +143,7 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `var_initializer_containing_a_plot_handle_stays_unguarded`,
   `var_initializer_that_continues_runs_again_until_it_completes`).
 - **Hidden (synthetic) slots.** Every history-on-expression site
-  (`(close - open)[1]`, `close[1][2]`, ...) owns one hidden, non-persistent
+  (`(close - open)[1]`, `(close[1])[2]`, ...) owns one hidden, non-persistent
   series slot, named `%h0`, `%h1`, ... by the compiler. At runtime it is an
   ordinary user slot: when the site executes, the program stores the
   expression's current value into the slot's current-bar cell and reads the
@@ -162,7 +162,7 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   **verified by tests** `compound_history_matches_variable_history`,
   `compound_history_is_na_on_bar_zero`,
   `history_of_history_composes_like_a_deeper_offset` (composition:
-  `close[1][2]` equals `close[3]`), `nested_compound_history_hand_computed`,
+  `(close[1])[2]` equals `close[3]`), `nested_compound_history_hand_computed`,
   and `compound_history_in_a_branch_reads_gaps_as_na`
   (`crates/pinewasm_vm/src/tests.rs`).
 - **Input-backed TA parameters are resolved before each run.** The VM
