@@ -43,6 +43,8 @@ pub(crate) struct LoopedArgument {
     /// `symbol` or `timeframe`.
     name: &'static str,
     value: HirExpr,
+    /// Newer selector forms also check the variables behind an alias.
+    follow_sources: bool,
     span: Span,
 }
 
@@ -117,10 +119,20 @@ impl Analyzer<'_> {
             RUN_TREE_PREFIX
         };
         let encoded = Self::encode_request_string_expr(prefix, tree).ok_or(Unworkable::TooLarge)?;
-        // Keep the existing distinction for requests in a counted loop's
-        // end. Reassignment checks apply independently to all fixed selectors.
+        // A choice among constants and inputs can use the values from before
+        // the loop. For other expressions, including a choice that executes
+        // statements, check all dependencies. A directly reassigned string
+        // is checked separately by `note_fixed_security_selector`.
         if !from_inputs || described.arm_statements {
             self.newer_calls.push(Newer::WorkedOut(name, span));
+            if self.loop_depth > 0 || self.repeated_operand_depth > 0 {
+                self.looped_arguments.push(LoopedArgument {
+                    name,
+                    value: expr.clone(),
+                    follow_sources: true,
+                    span,
+                });
+            }
         }
         Ok(encoded)
     }
@@ -226,23 +238,26 @@ impl Analyzer<'_> {
         self.diagnostics.push(diagnostic);
     }
 
-    /// Keep the original operand before a fixed selector is encoded, so a
-    /// later assignment in an enclosing loop can still be checked.
+    /// A fixed string variable used directly as a selector must not silently
+    /// keep its initial value after the loop reassigns it. Choices calculated
+    /// from constants and inputs retain their established snapshot semantics.
     pub(crate) fn note_fixed_security_selector(
         &mut self,
+        since: usize,
         name: &'static str,
         value: &HirExpr,
         span: Span,
     ) {
         if (self.loop_depth > 0 || self.repeated_operand_depth > 0)
-            && !matches!(
-                value.kind,
-                HirExprKind::ConstString(_) | HirExprKind::ConstNa | HirExprKind::ReadInput { .. }
-            )
+            && matches!(value.kind, HirExprKind::ReadVar { offset: 0, .. })
+            && !self.looped_arguments[since..]
+                .iter()
+                .any(|arg| arg.span == span)
         {
             self.looped_arguments.push(LoopedArgument {
                 name,
                 value: value.clone(),
+                follow_sources: false,
                 span,
             });
         }
@@ -266,7 +281,7 @@ impl Analyzer<'_> {
         }
         let mut kept = Vec::new();
         for argument in self.looped_arguments.split_off(noted) {
-            let changed = changed_read(&argument.value, symbols, &writes);
+            let changed = changed_read(&argument, symbols, &writes);
             let Some(changed) = changed else {
                 kept.push(argument);
                 continue;
@@ -356,17 +371,17 @@ fn note_writes<'s>(statements: &'s [HirStmt], writes: &mut HashMap<SymbolId, Wri
     }
 }
 
-/// A variable that `value` depends on and that a loop changes. The loop makes
+/// A variable that `argument` depends on and that a loop changes. The loop makes
 /// `writes`, and `symbols` variables were declared before it. One of those is
 /// changed by any write, and one that the loop declares by a second write. What
 /// the loop writes once is followed to what it reads.
 fn changed_read(
-    value: &HirExpr,
+    argument: &LoopedArgument,
     symbols: usize,
     writes: &HashMap<SymbolId, Writes<'_>>,
 ) -> Option<SymbolId> {
     let mut seen = HashSet::new();
-    let mut pending = vec![value];
+    let mut pending = vec![&argument.value];
     let mut changed = None;
     while let Some(value) = pending.pop() {
         visit_expr(value, &mut |expr| {
@@ -381,7 +396,9 @@ fn changed_read(
             if write.times > usize::from(symbol.0 as usize >= symbols) {
                 changed = changed.or(Some(*symbol));
             }
-            pending.extend(&write.values);
+            if argument.follow_sources {
+                pending.extend(&write.values);
+            }
         });
         if changed.is_some() {
             return changed;

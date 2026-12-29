@@ -558,6 +558,25 @@ fn a_fixed_selector_may_not_capture_a_value_changed_later_in_the_loop() {
         }
     }
 
+    // The choice depends on a number the loop changes. Its value is the
+    // one from before the loop, as observed for each direction of the change.
+    for (start, end, first) in [(0, 1, "1W"), (1, 0, "1M")] {
+        let expected = plotted(&format!(
+            r#"plot(2 * nz(request.security(syminfo.tickerid, "{first}", close)))"#,
+        ));
+        for source in loops(
+            "",
+            &format!("int k = {start}"),
+            &[
+                "b = k < 1",
+                r#"sum += nz(request.security(syminfo.tickerid, b ? "1W" : "1M", close))"#,
+                &format!("k := {end}"),
+            ],
+        ) {
+            assert_eq!(plotted(&source), expected, "{source}");
+        }
+    }
+
     // A snapshot made before the loop keeps its own value after the original
     // variable is assigned. The request may still use that snapshot.
     for source in loops(
@@ -885,7 +904,7 @@ fn a_loop_may_not_change_what_a_new_form_reads() {
         error(&arm("own() =>\n    x = tf\n    x")).message,
         "`request.security` timeframe reads `tf`, which a loop around the request changes"
     );
-    assert_eq!(error(&arm("own() => tf")).code.as_deref(), Some("E0242"));
+    assert_eq!(plotted(&arm("own() => tf")), plotted("plot(close * 2)"));
 }
 
 /// A variable that has changed before the request, a counter and an element of a
@@ -1226,7 +1245,8 @@ export get() => nz(level) + total
     }
 }
 
-/// Fixed selector provenance must survive all the ways a string can fold.
+/// A variable reassigned in the loop is distinct from a choice calculated
+/// using the values that variables had before the loop.
 #[test]
 fn folded_selectors_check_the_variables_they_read() {
     let inputs = "u = input.bool(true)\nn = input.int(1)\nt = input.timeframe(\"1D\")\ns = input.symbol(\"X:Y\")";
@@ -1265,6 +1285,7 @@ fn folded_selectors_check_the_variables_they_read() {
             assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
         }
     }
+    let daily = plotted("plot(close * 2)");
     // A `switch` over constants and inputs, also joined with a constant.
     let request_of = |timeframe: &str| request.replace("tf", timeframe);
     for (before, head, arms, timeframe, change) in [
@@ -1300,21 +1321,22 @@ fn folded_selectors_check_the_variables_they_read() {
         let chosen = format!("string q = {head}");
         let body = [&chosen, arms[0], arms[1], &request_of(timeframe), change];
         for body in loops(inputs, before, &body) {
-            assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
+            assert_eq!(plotted(&body), daily, "{body}");
         }
     }
-    // The chart's own symbol reads the chart, also through a function that the loop calls,
-    // and so does `na`.
+    // A helper parameter retains its established snapshot. Direct reads
+    // of the reassigned variable are diagnosed, even with a chart alias.
     let of = "of(string s) => nz(request.security(s, \"1D\", close))";
     for own in [
         "string sym = syminfo.tickerid",
         "string sym = syminfo.ticker",
         "string sym = na",
     ] {
-        for request in [SYMBOL, "sum += of(sym)"] {
-            for body in loops(of, own, &[request, "sym := \"Y:Z\""]) {
-                assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
-            }
+        for body in loops(of, own, &[SYMBOL, "sym := \"Y:Z\""]) {
+            assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
+        }
+        for body in loops(of, own, &["sum += of(sym)", "sym := \"Y:Z\""]) {
+            assert_eq!(plotted(&body), daily, "{body}");
         }
     }
     let of_base = "sum += nz(request.security(base + \"Y\", \"1D\", close))";
@@ -1323,7 +1345,7 @@ fn folded_selectors_check_the_variables_they_read() {
         "string base = syminfo.basecurrency",
         &[of_base, "base := \"Y:\""],
     ) {
-        assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
+        assert_eq!(plotted(&body), vec![Value::Float(14.0); 20], "{body}");
     }
     // The compiler works some strings out itself, also from ints and bools.
     for (before, tf, change) in [
@@ -1336,7 +1358,7 @@ fn folded_selectors_check_the_variables_they_read() {
     ] {
         let request = request.replace("tf", tf);
         for body in loops("", before, &[&request, change]) {
-            assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
+            assert_eq!(plotted(&body), daily, "{body}");
         }
     }
     // `gaps` and `lookahead` do not change what a loop does to the symbol.

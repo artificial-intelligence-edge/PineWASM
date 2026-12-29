@@ -896,6 +896,7 @@ impl<'r> Analyzer<'r> {
         let allow_dynamic = self.dynamic_requests_enabled();
         let read_when_run = |value: &HirExpr| allow_dynamic && value.ty == Type::String;
         let mut dynamic = false;
+        let looped = self.looped_arguments.len();
         // --- symbol: own feed or host-provided external selector -------------
         // Normalizing an empty selector erases the read of its source.
         let symbol_hir = self.analyze_expr(symbol_arg);
@@ -1094,9 +1095,13 @@ impl<'r> Analyzer<'r> {
             ok = false;
         }
 
-        if !dynamic && ok {
-            self.note_fixed_security_selector("symbol", &symbol_hir, symbol_arg.span());
-            self.note_fixed_security_selector("timeframe", &tf_hir, timeframe_arg.span());
+        if dynamic {
+            // Both strings are read again on every pass of a loop, so one that
+            // could also be worked out before the run may change there.
+            self.looped_arguments.truncate(looped);
+        } else if ok {
+            self.note_fixed_security_selector(looped, "symbol", &symbol_hir, symbol_arg.span());
+            self.note_fixed_security_selector(looped, "timeframe", &tf_hir, timeframe_arg.span());
         }
 
         // For a per-execution call, the *other* selector can change too.

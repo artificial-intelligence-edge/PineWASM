@@ -3031,16 +3031,17 @@ for i = 1 to 3
   (`a_loop_cannot_change_an_int_that_it_requests`). Neither is one with a symbol or a
   timeframe that published versions refuse, or one of a price with `gaps` or `lookahead`
   whose symbol the run works out (`a_loop_may_not_change_what_a_new_form_reads`).
-- **The timeframe and the symbol of a fixed request.** If an enclosing loop
-  changes a variable that a fixed selector reads, PineWASM reports `E0242` at
-  the selector. This covers literal aliases, input aliases, chart metadata
-  aliases and calculated selectors. A snapshot taken before the loop can
-  still serve as a fixed selector. Per-execution prices keep reading the
-  current value on each pass.
-- **TradingView.** Its error CE10052 refuses loop variables and mutable variables from the
-  loop's own scope in a requested expression. What it does with a variable from outside
-  the loop that the loop changes has not been measured. A timeframe that the loop changes
-  below the call was measured: it has its value from before the loop there as well.
+- **The timeframe and the symbol of a fixed request.** When a request
+  reads a string variable directly and its enclosing loop reassigns that
+  variable, PineWASM reports `E0242`. To keep the initial value, copy it
+  into a separate variable before the loop and request that copy. A fixed
+  choice built from constants and inputs still uses its pre-loop values.
+  A dynamic price request reads its selectors each time it runs.
+- **TradingView.** CE10052 rejects dependence on the loop counter or mutable
+  local variables in the requested expression. A conditional timeframe
+  chosen by a number changed below the request used the number's pre-loop
+  value in the cases measured. These observations do not establish how a
+  direct reassignment of the timeframe string behaves.
 
 ## `request.*` external-data interfaces
 
