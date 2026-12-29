@@ -273,6 +273,7 @@ mod loop_bound;
 mod math_chain;
 mod numeric_call;
 mod numeric_stack;
+mod random_streams;
 mod request_program;
 mod request_selector;
 mod session;
@@ -3301,10 +3302,10 @@ struct Vm {
     /// local per-bar counter this is never reset at a bar or realtime-tick
     /// boundary.
     instructions_remaining: u64,
-    /// How many `math.random` values have been drawn this run. Together
-    /// with the (per-call) seed key it fully determines every draw, so
-    /// runs are byte-for-byte reproducible (see docs/runtime.md).
+    /// Draw count for the default seed. Its scalar checkpoint is part of
+    /// the existing bar-start snapshot. Other keys have their own undo log.
     random_draws: u64,
+    seeded_draws: random_streams::SeededDraws,
     // ---- realtime / barstate driver state -----------------------------
     /// True while executing a realtime tick (not a historical bar). Drives
     /// `barstate.isrealtime` / `ishistory`.
@@ -3805,7 +3806,7 @@ pub(crate) mod vm_rollback {
         pub(crate) cells: CellSnapshot<T>,
         /// A clone of every ta engine state.
         pub(crate) ta_state: Ta,
-        /// `math.random` draw counter (so a rolled-back tick redraws identically).
+        /// Draw counter for the default random seed.
         pub(crate) random_draws: u64,
         /// The bar-start heap. Restore overlays mutations to preexisting
         /// objects reachable from `varip` roots and remaps only reachable
@@ -6208,6 +6209,7 @@ impl Vm {
             bars,
             instructions_remaining: options.max_instructions_per_run,
             random_draws: 0,
+            seeded_draws: random_streams::SeededDraws::default(),
             realtime_active: false,
             has_realtime: options
                 .realtime
@@ -13545,16 +13547,14 @@ impl Vm {
                     _ => Value::Na,
                 }
             }
-            // math.random(min, max[, seed]): one keyed, counter-based
-            // splitmix64 stream per run (see docs/runtime.md for the
-            // determinism contract).
+            // Each seed advances only when its call has three present inputs.
             PureFunc::MathRandom => {
                 let min = self.pure_num(func, &args[0], pc)?;
                 let max = self.pure_num(func, &args[1], pc)?;
                 let seed = match args.get(2) {
                     None => Some(DEFAULT_RANDOM_SEED),
                     Some(Value::Na | Value::DisplacedTable(_)) => None,
-                    Some(Value::Int(s)) => Some(*s as u64),
+                    Some(Value::Int(s)) => Some(u64::from_ne_bytes(s.to_ne_bytes())),
                     Some(other) => {
                         return Err(self.fail(
                             RuntimeErrorKind::TypeMismatch,
@@ -13568,8 +13568,7 @@ impl Vm {
                 };
                 match (min, max, seed) {
                     (Some(lo), Some(hi), Some(key)) => {
-                        let (draw, draws) = vm_tick::random_draw(key, self.random_draws);
-                        self.random_draws = draws;
+                        let draw = self.random_draw(key, pc)?;
                         // Top 53 bits → uniform in [0, 1).
                         let unit = (draw >> 11) as f64 / (1u64 << 53) as f64;
                         Value::from_f64(lo + unit * (hi - lo))
@@ -16380,6 +16379,7 @@ impl Vm {
         // `restore_state` leaves `varip` cells alone; point their handles at
         // the rebuilt heap.
         pinewasm_mir::heap::rewrite_varip_cells(&mut self.user_slots, &remapped_roots);
+        self.seeded_draws.rewind(bar);
         self.restore_historical_aliases();
         Ok(())
     }
@@ -17416,6 +17416,7 @@ pub(crate) struct AotVmState {
     stack: Vec<Value>,
     call_args: Vec<Value>,
     random_draws: u64,
+    seeded_draws: random_streams::SeededDraws,
     last_table_identity: u64,
     heap: Heap,
     distance_cache: distance_scan::Cache,
@@ -17614,6 +17615,7 @@ impl AotVmState {
             stack: Vec::new(),
             call_args: Vec::new(),
             random_draws: 0,
+            seeded_draws: random_streams::SeededDraws::default(),
             last_table_identity: 0,
             heap,
             distance_cache: distance_scan::Cache::default(),
@@ -17848,6 +17850,7 @@ impl Vm {
             // duplicate counter inert so work is charged exactly once.
             instructions_remaining: u64::MAX,
             random_draws: st.random_draws,
+            seeded_draws: std::mem::take(&mut st.seeded_draws),
             realtime_active: false,
             has_realtime: false,
             bar_is_new: true,
@@ -17915,6 +17918,7 @@ impl Vm {
         st.stack = std::mem::take(&mut self.stack);
         st.call_args = std::mem::take(&mut self.call_args);
         st.random_draws = self.random_draws;
+        st.seeded_draws = std::mem::take(&mut self.seeded_draws);
         st.last_table_identity = self.last_table_identity;
         st.heap = std::mem::take(&mut self.heap);
         st.distance_cache = std::mem::take(&mut self.distance_cache);

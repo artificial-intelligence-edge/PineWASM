@@ -3207,6 +3207,64 @@ fn na_literal_flows_through_arithmetic_and_stores() {
 }
 
 #[test]
+fn math_random_seed_reservation_is_atomic_and_reuse_is_free() {
+    let program = compile("indicator('R')\nplot(math.random())\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let limit = vm.options.max_vm_bytes_per_run;
+    vm.bytes_reserved = limit - crate::random_streams::SeededDraws::ENTRY_BYTES;
+    let first = vm.random_draw(7, 0).unwrap();
+    assert_eq!(vm.bytes_reserved, limit);
+    for _ in 0..2 {
+        assert_eq!(
+            vm.random_draw(8, 0).unwrap_err().kind,
+            RuntimeErrorKind::VmMemoryLimitExceeded
+        );
+    }
+    assert_eq!(
+        vm.random_draw(7, 0).unwrap(),
+        crate::vm_tick::splitmix64_at(7, 1)
+    );
+    vm.seeded_draws.rewind(vm.bar);
+    assert_eq!(vm.random_draw(7, 0).unwrap(), first);
+    assert_eq!(vm.bytes_reserved, limit);
+}
+
+#[test]
+fn math_random_interleaved_seeds_use_independent_positions() {
+    let prices = [1.0; 8];
+    let outcome = run_outcome(
+        r#"//@version=6
+indicator("Independent streams")
+plot(math.random(0, 1, 7))
+plot(math.random())
+plot(math.random(0, 1, -9))
+plot(math.random(float(na), 1, 7))
+plot(math.random(0, 1, 7))
+"#,
+        &prices,
+        &RunOptions::default(),
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.plots.len(), 5);
+    let by_itself = |args: &str| {
+        run_plot(
+            &format!("indicator('Solo')\nplot(math.random({args}))\n"),
+            &[1.0; 16],
+        )
+    };
+    let seven = by_itself("0, 1, 7");
+    let lanes: Vec<_> = outcome.plots.iter().map(|p| floats(&p.values)).collect();
+    for i in 0..prices.len() {
+        assert_eq!(lanes[0][i], seven[2 * i]);
+        assert_eq!(lanes[4][i], seven[2 * i + 1]);
+    }
+    assert_eq!(lanes[1], &by_itself("")[..8]);
+    assert_eq!(lanes[2], &by_itself("0, 1, -9")[..8]);
+    assert_eq!(lanes[3], vec![None; 8]);
+}
+
+#[test]
 fn math_random_is_deterministic_and_in_range() {
     // Unseeded: uniform in [0, 1), deterministic across runs.
     let program = compile("indicator(\"R\")\nplot(math.random())\n");

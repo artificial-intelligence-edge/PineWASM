@@ -1230,27 +1230,22 @@ unrounded sum by `1/ln(10)`, so the natural logarithm is never rounded first
 
 ### `math.random` determinism
 
-The VM owns one deterministic PRNG per run; it consults no clock and no
-OS entropy, so `run` stays a pure function of
-`(program, market_data, options)`:
+The VM draws from a splitmix64 sequence for each distinct seed. Each
+successful draw advances only that seed. Two calls with the same seed use
+successive values, even when a call with another seed falls between them.
+An omitted seed uses the VM's fixed default key. Missing bounds or a
+missing seed return `na` and leave all positions unchanged.
 
-- Each executed `math.random` draw is
-  `splitmix64(key)[n]` — the `n`-th output of a splitmix64 stream —
-  where `n` is a per-run draw counter (incremented once per draw that
-  produces a value) and `key` is the call's `seed` argument when given,
-  else a fixed default seed baked into the VM.
-- Same program + data + options → identical draws, byte for byte —
-  **verified by tests** `deterministic_across_runs` (which includes
-  seeded and unseeded `math.random` cases) and
-  `math_random_is_deterministic_and_in_range`.
-- The result is uniform in `[min, max)` (53-bit mantissa resolution);
-  `na` bounds or an `na` seed produce `na` (na-propagation; the counter
-  does not advance for an `na` draw).
-- **Draw sequence:** all draws
-  share one per-run counter, so adding or removing _any_ `math.random`
-  call shifts the later draws of the same run; a seeded call keys its
-  own stream but still consumes the shared counter. Determinism is the
-  contract; the draw sequence is PineWASM's own.
+A replay starts at the positions from the beginning of that bar. Each
+additional seed reserves 48 logical bytes against `max_vm_bytes_per_run`
+for its counter and rollback record. The reservation lasts for the run,
+including for keys seen only on provisional ticks. The default key uses
+the existing scalar counter.
+
+Given the same program, data and options, PineWASM reproduces the same
+sequence. It does not try to reproduce another platform's random numbers.
+See `math_random_interleaved_seeds_use_independent_positions` and
+`dynamic_seed_replay_matches_only_the_committed_prices`.
 
 ## Plots
 
