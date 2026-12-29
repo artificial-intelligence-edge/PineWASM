@@ -403,9 +403,8 @@ pub(crate) fn utf8_len(b: u8) -> usize {
 
 /// `str.tonumber` grammar: an optional sign, decimal digits with a single
 /// optional `.`. Returns `Value::Float` or `na` (never `Int`, so the result
-/// is always a float). Leading/trailing spaces are tolerated.
-pub(crate) fn parse_pine_number(s: &str) -> Value {
-    let t = s.trim();
+/// is always a float). Only an explicit `str.trim` removes padding.
+pub(crate) fn parse_pine_number(t: &str) -> Value {
     if t.is_empty() {
         return Value::Na;
     }

@@ -7090,6 +7090,22 @@ fn str_format_time_honors_fixed_offset_timezone() {
 }
 
 #[test]
+fn str_tonumber_requires_an_explicit_trim_for_padding() {
+    let source = r#"//@version=6
+indicator("Conversion")
+s = bar_index == 0 ? " 11 " : "-11.25"
+plot(str.tonumber(s))
+plot(str.tonumber(str.trim(s)))
+plot(str.tonumber("1\t"))
+"#;
+    let outcome = run_outcome(source, &[1.0, 2.0], &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), [None, Some(-11.25)]);
+    assert_eq!(floats(&outcome.plots[1].values), [Some(11.0), Some(-11.25)]);
+    assert_eq!(floats(&outcome.plots[2].values), [None, None]);
+}
+
+#[test]
 fn str_tonumber_parses_or_na() {
     assert_eq!(
         plot_one_bar("indicator(\"S\")\nplot(str.tonumber(\"3.5\"))\n")[0],
@@ -7340,7 +7356,14 @@ fn unit_format_pattern_int_is_exact_beyond_f64_range() {
 #[test]
 fn unit_parse_pine_number_grammar() {
     assert_eq!(crate::parse_pine_number("3.5"), Value::Float(3.5));
-    assert_eq!(crate::parse_pine_number(" -7 "), Value::Float(-7.0));
+    assert_eq!(crate::parse_pine_number("-7"), Value::Float(-7.0));
+    assert_eq!(crate::parse_pine_number("-.5"), Value::Float(-0.5));
+    assert_eq!(crate::parse_pine_number("5."), Value::Float(5.0));
+    for text in [
+        " -7 ", "+3 ", "\t2", "1\n", "\u{a0}7", "1 2", "−2", "１", "+.",
+    ] {
+        assert_eq!(crate::parse_pine_number(text), Value::Na, "{text:?}");
+    }
     assert_eq!(crate::parse_pine_number("+2"), Value::Float(2.0));
     assert_eq!(crate::parse_pine_number(""), Value::Na);
     assert_eq!(crate::parse_pine_number("1.2.3"), Value::Na);

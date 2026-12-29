@@ -685,7 +685,9 @@ ASCII letters only. Notable subsets and limits (also tracked in
 (no typed `{0,number,...}`/date modifiers); `str.match` uses Rust's
 `fancy-regex` engine to return the first matched substring, including
 lookbehind patterns (see the `str.match` tests);
-`str.tonumber` accepts sign + digits + one `.` (no exponents). `str.split(source,
+`str.tonumber` accepts ASCII digits, an optional leading sign and at most
+one decimal point. Padding and exponents give `na`. Call `str.trim` first
+when surrounding whitespace is expected. `str.split(source,
 separator) → array<string>` builds a fresh heap `array<string>` (an empty
 separator splits into characters; consecutive/trailing separators yield
 empty-string elements — assumed, pinned by test), riding `CALL_COLLECTION` like
