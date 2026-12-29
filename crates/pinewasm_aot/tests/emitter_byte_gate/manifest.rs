@@ -5,7 +5,7 @@
 pub const INVENTORY: &str = r"# Programs with at least one natively lowered module (a `native` chart module or a
 # standalone module): 60 of 62 fixtures, 7869 of 8181 matrix cells.
 # Columns: <variant><TAB><fixtures containing it><TAB><matrix cells containing it>.
-[CsilInstr] 83 variants, 68 exercised, 15 never exercised
+[CsilInstr] 83 variants, 69 exercised, 14 never exercised
 PushNa	20	946
 PushBool	10	177
 PushI64	36	7869
@@ -72,7 +72,7 @@ PlotF64	2	0
 PlotStyledF64	58	7869
 VisualColor	0	0
 FillColor	0	0
-RuntimeError	0	0
+RuntimeError	2	0
 NewObject	7	1645
 CopyObject	1	0
 GetField	6	1645
@@ -89,7 +89,7 @@ AlertCondition	1	0
 Order	4	0
 Return	60	7869
 ReadDynamicSecurity	0	0
-[CsilInstr never exercised] ReadRequestProgram ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor RuntimeError ReadDrawingsAll SetCell ClearCells MergeCells ReadDynamicSecurity
+[CsilInstr never exercised] ReadRequestProgram ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor ReadDrawingsAll SetCell ClearCells MergeCells ReadDynamicSecurity
 [PureFunc] 73 variants, 47 exercised, 26 never exercised
 Na	6	78
 Nz	3	516
@@ -149,7 +149,7 @@ StrategyOpenTrade	2	0
 StrategyConvertToAccount	2	0
 StrategyConvertToSymbol	2	0
 StrategyDefaultEntryQty	0	0
-TimeframeInSeconds	1	0
+TimeframeInSeconds	3	0
 TimeframeFromSeconds	1	0
 TimeOpen	0	0
 TimeClose	0	0
@@ -395,10 +395,10 @@ chart	native	4aafca57da4d8829eafbc682b1b49f5d9929b96bca6d76665d4c9a132e42f1a6	6	
 strategy	refused:StandaloneWasmNoDesignatedPlot
 indicator	ok	0d579307daeb4f57c7188494cbe37b2bbe52d1cd396cca2cbdf1071c6d351e10	234	7479a624d343d29cb3ab4a9151f8b5100dff80f92107a5093833385839f079ee
 P	fixture:fixed-color-control/regression/language-strategy.pine
-chart	native	6ad49855ffe5f9a39d367a062274ccd5e35d360b1b62fa4fb993bb7c2999752a	86	edad97ccf7a2ef63d96e67426da6914bbf8481b46545b7b0c7e6fb8abdf08b2c
+chart	native	9738ab82c6800de3e060faad581b2822ba2a3813c1574ad56fd694675c6728bd	86	4f2da626e099838aa1105b752cce44faa46fa343baee05073f099b076301ca6d
 strategy	refused:StrategyFeatureUnsupported
 P	fixture:regression/language-strategy.pine
-chart	native	f2857f03eea17bfdd451a662c31edb5f6afe3af7edf4e81b1aa31dede620d69b	86	c8241709954223bd1461898effd5930cb49665ad3eb4e22219ceafc3766aa2ad
+chart	native	6778411b69091af3adf3ce7b7dedaf77a53140f43ffc2545d08a89b5f6e724cf	86	2cd13a3e10d662ec33c61b6a5fc22d94af12d9138ffec1e050d1db94731df4fb
 strategy	refused:StrategyFeatureUnsupported
 P	fixture:regression/migration-parity-loop-bound-v6.pine
 chart	native	1fb21d9d76317a8ba7c57bb1fd5145da690d246f384ed363b5b39960ee33141b	22	91f4464565a1a5047731c27b6a3c8bd8f534f40cedaaffef8fd26ea35fe39bc9
@@ -45830,14 +45830,14 @@ F	fixture:fixed-color-control/regression/language-strategy.pine	chart
 75	3	d406912bebabc06f
 76	3	d406912bebabc06f
 77	3	d406912bebabc06f
-78	1960	a5dee4c1c3ec949b
-79	294	c01d184bc2888cfe
-80	64786	79b29fd46d3bf80b
-81	75886	975109601f1bf628
+78	1969	eb932b50fa76a948
+79	294	1c1e22b6d3ed052f
+80	65666	69cf6ea7b7a9a8bc
+81	75900	e7c1a604ae597231
 82	25	dc0e4a2bbcf119bf
 83	18	a41b47097a92ec79
-84	53	636c98f423d74c44
-85	4888	7f22909dd7feb6e5
+84	53	7cb09e70626bcc42
+85	4918	650148ad296df660
 F	fixture:regression/language-strategy.pine	chart
 0	489	abc764646d21651b
 1	204	ffe25b072db0aa89
@@ -45917,14 +45917,14 @@ F	fixture:regression/language-strategy.pine	chart
 75	3	d406912bebabc06f
 76	3	d406912bebabc06f
 77	3	d406912bebabc06f
-78	1960	a5dee4c1c3ec949b
-79	294	c01d184bc2888cfe
-80	65202	e254bbddcab95caf
-81	75886	8a32808e4a404ba4
+78	1969	eb932b50fa76a948
+79	294	1c1e22b6d3ed052f
+80	66082	7616458a342cedb3
+81	75900	b3e090449fd8593c
 82	25	dc0e4a2bbcf119bf
 83	18	a41b47097a92ec79
-84	53	636c98f423d74c44
-85	4881	ffbe4049c13a46c3
+84	53	7cb09e70626bcc42
+85	4911	e324c118292d16b0
 F	fixture:regression/migration-parity-loop-bound-v6.pine	chart
 0	380	c476c38d313ab87d
 1	186	5aba05aad460e0a5
