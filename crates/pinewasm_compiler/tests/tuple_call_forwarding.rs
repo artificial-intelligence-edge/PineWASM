@@ -1068,21 +1068,50 @@ fn a_function_may_end_in_a_request_that_returns_a_tuple() {
 
 #[test]
 fn direct_request_statements_require_a_consumer() {
-    for body in [
-        r#"request.security(syminfo.tickerid, "D", close)"#,
-        r#"(request.security(syminfo.tickerid, "D", [open, close]))"#,
-        r#"request.security_lower_tf(syminfo.tickerid, "1", close)"#,
-        r#"request.currency_rate("USD", "USD")"#,
-        "request.footprint(100)",
-        "if close > open\n    request.currency_rate(\"USD\", \"USD\")",
-        "for i = 1 to 2\n    request.security(syminfo.tickerid, \"D\", close)",
+    for (target, call) in [
+        ("v", r#"request.security(syminfo.tickerid, "D", close)"#),
+        (
+            "[a, b]",
+            r#"request.security(syminfo.tickerid, "D", [open, close])"#,
+        ),
+        (
+            "v",
+            r#"request.security_lower_tf(syminfo.tickerid, "1", close)"#,
+        ),
+        ("v", r#"request.currency_rate("EUR", "USD")"#),
+        (
+            "v",
+            r#"request.financial("NASDAQ:AAPL", "TOTAL_REVENUE", "FQ")"#,
+        ),
+        ("v", r#"request.economic("US", "GDP")"#),
+        ("v", r#"request.dividends("NASDAQ:AAPL")"#),
+        ("v", r#"request.splits("NASDAQ:AAPL", splits.numerator)"#),
+        ("v", r#"request.earnings("NASDAQ:AAPL")"#),
+        ("v", r#"request.seed("feed", "ACME", close)"#),
+        (
+            "v",
+            r#"request.quandl("CFTC/SB_FO_ALL", barmerge.gaps_off, 0)"#,
+        ),
+        ("v", "request.footprint(100)"),
     ] {
-        let source = format!("indicator(\"Test\")\n{body}\nplot(close)\n");
-        let result = compile(&source, CompileOptions::default());
-        let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
-        assert_eq!(errors.len(), 1, "{source}: {:?}", result.diagnostics);
-        assert_eq!(errors[0].code.as_deref(), Some("E0242"), "{source}");
-        assert!(errors[0].message.contains("cannot be used as a statement"));
+        let check = |body: &str| {
+            let source = format!("indicator(\"Test\")\n{body}\nplot(close)\n");
+            compile(&source, CompileOptions::default())
+        };
+        let bound = check(&format!("{target} = {call}"));
+        assert!(bound.success, "{call}: {:?}", bound.diagnostics);
+        for body in [
+            call.to_owned(),
+            format!("({call})"),
+            format!("if close > open\n    {call}"),
+            format!("for i = 1 to 2\n    {call}"),
+        ] {
+            let result = check(&body);
+            let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
+            assert_eq!(errors.len(), 1, "{body}: {:?}", result.diagnostics);
+            assert_eq!(errors[0].code.as_deref(), Some("E0242"), "{body}");
+            assert!(errors[0].message.contains("cannot be used as a statement"));
+        }
     }
 }
 
