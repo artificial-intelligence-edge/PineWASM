@@ -366,8 +366,9 @@ Notes on the grammar:
   **only** against a caller-provided source map (`compile_with_libraries`,
   docs/browser.md) — never the network; an import path absent from the map is
   `E0243`, and calling a private (non-exported) function through an alias, or an
-  unknown exported name, is `E0243`. A duplicate `import` alias is `E0243` (last
-  binding never silently wins). Each library is compiled as an **independent
+  unknown exported name, is `E0243`. Each script must use distinct import
+  aliases and may import a given library version only once (`E0243`).
+  Two scripts may share a dependency. Each library is compiled as an **independent
   unit in its own namespace**: an exported function's body and its parameter
   defaults resolve their free names — sibling/private helper calls, top-level
   library globals, and the library's own imports — against the *library's*
