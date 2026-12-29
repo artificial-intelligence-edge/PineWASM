@@ -276,6 +276,8 @@ struct Analyzer<'r> {
     persistent_fill_endpoints: Vec<PersistentFillEndpoint>,
     /// True while analyzing the final expression of a value-producing block.
     block_tail: bool,
+    /// The statement supplying the value of a counted loop expression.
+    loop_value_tail: Option<Span>,
     /// A direct function call used only for effects by an expression statement.
     discarded_call: Option<Span>,
     /// What each call written as a statement returned last, by the span of the
@@ -1341,6 +1343,7 @@ impl<'r> Analyzer<'r> {
             plot_handle_roots: HashMap::new(),
             persistent_fill_endpoints: Vec::new(),
             block_tail: false,
+            loop_value_tail: None,
             discarded_call: None,
             discarded_tuples: HashMap::new(),
             discarded_tails: Vec::new(),

@@ -1054,11 +1054,9 @@ fn a_function_may_end_in_a_request_that_returns_a_tuple() {
         "g() => close\nf() => request.security(syminfo.tickerid, \"60\", g())\nplot(f())\n",
         "plot(request.security(syminfo.tickerid, \"60\", close))\n",
     );
-    // A request's tuple used as one value is still the error it was, even of
-    // one element, and so is a request line with a tuple.
+    // A request tuple used as a scalar fails even if it has only one element.
     for body in [
         format!("f() => {request}\nplot(f())\n"),
-        format!("{request}\nplot(close)\n"),
         "f() => request.security(syminfo.tickerid, \"60\", [close])\nplot(f())\n".to_string(),
         "g() => [close]\nf() => request.security(syminfo.tickerid, \"60\", g())\nplot(f())\n"
             .to_string(),
@@ -1066,4 +1064,43 @@ fn a_function_may_end_in_a_request_that_returns_a_tuple() {
         let (success, found) = errors(&body);
         assert!(!success && codes(&found).contains(&"E0225"), "{found:?}");
     }
+}
+
+#[test]
+fn direct_request_statements_require_a_consumer() {
+    for body in [
+        r#"request.security(syminfo.tickerid, "D", close)"#,
+        r#"(request.security(syminfo.tickerid, "D", [open, close]))"#,
+        r#"request.security_lower_tf(syminfo.tickerid, "1", close)"#,
+        r#"request.currency_rate("USD", "USD")"#,
+        r#"request.footprint(100)"#,
+        "if close > open\n    request.currency_rate(\"USD\", \"USD\")",
+        "for i = 1 to 2\n    request.security(syminfo.tickerid, \"D\", close)",
+    ] {
+        let source = format!("indicator(\"Test\")\n{body}\nplot(close)\n");
+        let result = compile(&source, CompileOptions::default());
+        let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", result.diagnostics);
+        assert_eq!(errors[0].code.as_deref(), Some("E0242"), "{source}");
+        assert!(errors[0].message.contains("cannot be used as a statement"));
+    }
+}
+
+#[test]
+fn request_results_in_function_branch_and_loop_tails_still_compile() {
+    let source = r#"indicator("Test")
+fetch() => request.security(syminfo.tickerid, "D", close)
+a = if close > open
+    request.security(syminfo.tickerid, "D", open)
+else
+    request.currency_rate("USD", "USD")
+loop_result() =>
+    for i = 1 to 2
+        request.security(syminfo.tickerid, "D", close)
+plot(fetch())
+plot(a)
+plot(loop_result())
+"#;
+    let result = compile(source, CompileOptions::default());
+    assert!(result.success, "{:?}", result.diagnostics);
 }

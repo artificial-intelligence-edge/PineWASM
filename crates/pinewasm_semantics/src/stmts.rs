@@ -3050,6 +3050,35 @@ impl<'r> Analyzer<'r> {
         while let ast::Expr::Group { inner, .. } = invoked {
             invoked = inner;
         }
+        if let ast::Expr::Call {
+            callee,
+            span: call_span,
+            ..
+        } = invoked
+        {
+            // The footprint constructor is resolved before the registry.
+            let request = callee.name == "request.footprint"
+                || self
+                    .registry
+                    .lookup_function(&callee.name)
+                    .is_some_and(|func| {
+                        matches!(
+                            func.kind,
+                            BuiltinFunctionKind::Security
+                                | BuiltinFunctionKind::SecurityLowerTf
+                                | BuiltinFunctionKind::Request(_)
+                        )
+                    });
+            if request && self.loop_value_tail != Some(span) {
+                self.error(
+                    codes::E0242,
+                    format!("`{}()` cannot be used as a statement", callee.name),
+                    *call_span,
+                    "use the result of the request",
+                );
+                return None;
+            }
+        }
         let discarded_call = matches!(
             invoked,
             ast::Expr::Call { .. } | ast::Expr::MethodCall { .. }
@@ -3891,7 +3920,14 @@ impl<'r> Analyzer<'r> {
         self.loops_around.push(around.with_counter(counter_id));
         // The body's last expression is the loop's value whether or not
         // anything reads it, so it is a block tail in statement position too.
+        let loop_value_tail = for_stmt
+            .body
+            .last()
+            .filter(|_| return_value)
+            .map(ast::Stmt::span);
+        let outer_value_tail = std::mem::replace(&mut self.loop_value_tail, loop_value_tail);
         let mut body = self.analyze_block_no_scope(&for_stmt.body);
+        self.loop_value_tail = outer_value_tail;
         self.end_loop_around(&body);
         self.branch_depth -= 1;
         self.loop_depth -= 1;
