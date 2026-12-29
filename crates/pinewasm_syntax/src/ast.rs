@@ -741,9 +741,17 @@ pub struct IfExpr {
     pub span: Span,
 }
 
-enum NameWrite<'a> {
-    Declare(&'a Ident),
-    Reassign(&'a Ident),
+/// The way a statement refers to a name in the enclosing scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NameUse {
+    Read,
+    Declare,
+    Reassign,
+}
+
+enum NameEvent<'a> {
+    Use(&'a Ident, NameUse),
+    Binding(&'a Ident),
     EnterBlock,
     LeaveBlock,
 }
@@ -751,17 +759,59 @@ enum NameWrite<'a> {
 fn walk_block<'a>(
     body: &'a [Stmt],
     bindings: impl IntoIterator<Item = &'a Ident>,
-    read: &mut dyn FnMut(&Ident),
-    write: &mut dyn FnMut(NameWrite<'a>),
+    visit: &mut dyn FnMut(NameEvent<'a>),
 ) {
-    write(NameWrite::EnterBlock);
+    visit(NameEvent::EnterBlock);
     for binding in bindings {
-        write(NameWrite::Declare(binding));
+        visit(NameEvent::Binding(binding));
     }
     for stmt in body {
-        stmt.walk_names(read, write);
+        stmt.walk_names(visit);
     }
-    write(NameWrite::LeaveBlock);
+    visit(NameEvent::LeaveBlock);
+}
+
+/// Initializers run before their declaration shadows an outer name. Local
+/// bindings also hide the root of a dotted reference such as `cfg.value`.
+fn outside_blocks<'a, 'f>(
+    f: &'f mut dyn FnMut(&'a Ident, NameUse),
+) -> impl FnMut(NameEvent<'a>) + 'f
+where
+    'a: 'f,
+{
+    let mut locals = Vec::<HashSet<&str>>::new();
+    move |event| match event {
+        NameEvent::EnterBlock => locals.push(HashSet::new()),
+        NameEvent::LeaveBlock => {
+            locals.pop();
+        }
+        NameEvent::Binding(name) | NameEvent::Use(name, NameUse::Declare) => {
+            if let Some(scope) = locals.last_mut() {
+                scope.insert(&name.name);
+            } else {
+                f(name, NameUse::Declare);
+            }
+        }
+        NameEvent::Use(name, usage) => {
+            let root = name.name.split('.').next().unwrap_or(&name.name);
+            if !locals.iter().rev().any(|scope| scope.contains(root)) {
+                f(name, usage);
+            }
+        }
+    }
+}
+
+impl FuncDef {
+    /// Visit the names used outside this function's parameters and locals.
+    pub fn for_each_outer_name<'a>(&'a self, f: &mut dyn FnMut(&'a Ident, NameUse)) {
+        let mut visit = outside_blocks(f);
+        for param in &self.params {
+            if let Some(default) = &param.default {
+                default.walk_names(&mut visit);
+            }
+        }
+        walk_block(&self.body, self.params.iter().map(|p| &p.name), &mut visit);
+    }
 }
 
 impl Expr {
@@ -769,14 +819,14 @@ impl Expr {
     /// references and call callees, dotted names unsplit — in source order.
     /// Used for dependency analysis (e.g. pruning unused library globals).
     pub fn for_each_ident(&self, f: &mut dyn FnMut(&Ident)) {
-        self.walk_names(f, &mut |_| {});
+        self.walk_names(&mut |event| {
+            if let NameEvent::Use(name, NameUse::Read) = event {
+                f(name);
+            }
+        });
     }
 
-    fn walk_names<'a>(
-        &'a self,
-        read: &mut dyn FnMut(&Ident),
-        write: &mut dyn FnMut(NameWrite<'a>),
-    ) {
+    fn walk_names<'a>(&'a self, visit: &mut dyn FnMut(NameEvent<'a>)) {
         match self {
             Expr::Int { .. }
             | Expr::Float { .. }
@@ -784,11 +834,11 @@ impl Expr {
             | Expr::Na { .. }
             | Expr::Str { .. }
             | Expr::Color { .. } => {}
-            Expr::Ident(ident) => read(ident),
-            Expr::Unary { operand, .. } => operand.walk_names(read, write),
+            Expr::Ident(ident) => visit(NameEvent::Use(ident, NameUse::Read)),
+            Expr::Unary { operand, .. } => operand.walk_names(visit),
             Expr::Binary { lhs, rhs, .. } => {
-                lhs.walk_names(read, write);
-                rhs.walk_names(read, write);
+                lhs.walk_names(visit);
+                rhs.walk_names(visit);
             }
             Expr::Ternary {
                 cond,
@@ -796,50 +846,50 @@ impl Expr {
                 else_e,
                 ..
             } => {
-                cond.walk_names(read, write);
-                then_e.walk_names(read, write);
-                else_e.walk_names(read, write);
+                cond.walk_names(visit);
+                then_e.walk_names(visit);
+                else_e.walk_names(visit);
             }
             Expr::Call { callee, args, .. } => {
-                read(callee);
+                visit(NameEvent::Use(callee, NameUse::Read));
                 for arg in args {
-                    arg.value.walk_names(read, write);
+                    arg.value.walk_names(visit);
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
-                receiver.walk_names(read, write);
+                receiver.walk_names(visit);
                 for arg in args {
-                    arg.value.walk_names(read, write);
+                    arg.value.walk_names(visit);
                 }
             }
-            Expr::FieldAccess { receiver, .. } => receiver.walk_names(read, write),
+            Expr::FieldAccess { receiver, .. } => receiver.walk_names(visit),
             Expr::History { target, offset, .. } => {
-                target.walk_names(read, write);
-                offset.walk_names(read, write);
+                target.walk_names(visit);
+                offset.walk_names(visit);
             }
-            Expr::Group { inner, .. } => inner.walk_names(read, write),
+            Expr::Group { inner, .. } => inner.walk_names(visit),
             Expr::If(if_expr) => {
-                if_expr.cond.walk_names(read, write);
-                walk_block(&if_expr.then_branch, [], read, write);
+                if_expr.cond.walk_names(visit);
+                walk_block(&if_expr.then_branch, [], visit);
                 if let Some(branch) = &if_expr.else_branch {
-                    walk_block(branch, [], read, write);
+                    walk_block(branch, [], visit);
                 }
             }
             Expr::Switch(switch) => {
                 if let Some(subject) = &switch.subject {
-                    subject.walk_names(read, write);
+                    subject.walk_names(visit);
                 }
                 for arm in &switch.arms {
                     if let Some(label) = &arm.label {
-                        label.walk_names(read, write);
+                        label.walk_names(visit);
                     }
-                    walk_block(&arm.body, [], read, write);
+                    walk_block(&arm.body, [], visit);
                 }
             }
-            Expr::Loop(stmt) => stmt.walk_names(read, write),
+            Expr::Loop(stmt) => stmt.walk_names(visit),
             Expr::Tuple { elements, .. } => {
                 for e in elements {
-                    e.walk_names(read, write);
+                    e.walk_names(visit);
                 }
             }
         }
@@ -851,113 +901,97 @@ impl Stmt {
     /// blocks), in source order. Assignment/loop-binding targets are not
     /// reads and are not visited (see [`Stmt::for_each_assigned_name`]).
     pub fn for_each_read_ident(&self, f: &mut dyn FnMut(&Ident)) {
-        self.walk_names(f, &mut |_| {});
+        self.walk_names(&mut |event| {
+            if let NameEvent::Use(name, NameUse::Read) = event {
+                f(name);
+            }
+        });
     }
 
-    /// Walk declarations at statement scope and writes to names outside its
-    /// nested blocks. A declaration in a branch shadows the outer name for
-    /// the rest of that branch, including any blocks it contains.
+    /// Visit declarations in this scope and reads and writes that reach it,
+    /// even inside expressions with their own statement blocks.
+    pub fn for_each_outer_name<'a>(&'a self, f: &mut dyn FnMut(&'a Ident, NameUse)) {
+        self.walk_names(&mut outside_blocks(f));
+    }
+
+    /// Visit assignments and reassignments, including those in nested
+    /// blocks. Loop bindings are not assignments.
     pub fn for_each_assigned_name(&self, f: &mut dyn FnMut(&Ident)) {
-        self.for_each_outer_write(&mut |name, _| f(name));
-    }
-
-    /// Like [`Self::for_each_assigned_name`], with a flag for reassignments.
-    pub fn for_each_outer_write(&self, f: &mut dyn FnMut(&Ident, bool)) {
-        let mut locals = Vec::<HashSet<&str>>::new();
-        self.walk_names(&mut |_| {}, &mut |event| match event {
-            NameWrite::EnterBlock => locals.push(HashSet::new()),
-            NameWrite::LeaveBlock => {
-                locals.pop();
-            }
-            NameWrite::Declare(name) => {
-                if let Some(scope) = locals.last_mut() {
-                    scope.insert(&name.name);
-                } else {
-                    f(name, false);
-                }
-            }
-            NameWrite::Reassign(name) => {
-                let root = name.name.split('.').next().unwrap_or(&name.name);
-                if !locals.iter().rev().any(|scope| scope.contains(root)) {
-                    f(name, true);
-                }
+        self.walk_names(&mut |event| {
+            if let NameEvent::Use(name, NameUse::Declare | NameUse::Reassign) = event {
+                f(name);
             }
         });
     }
 
     /// Walk reassignments, including in expression blocks.
     pub fn for_each_reassigned_name(&self, f: &mut dyn FnMut(&Ident)) {
-        self.walk_names(&mut |_| {}, &mut |event| {
-            if let NameWrite::Reassign(name) = event {
+        self.walk_names(&mut |event| {
+            if let NameEvent::Use(name, NameUse::Reassign) = event {
                 f(name);
             }
         });
     }
 
-    fn walk_names<'a>(
-        &'a self,
-        read: &mut dyn FnMut(&Ident),
-        write: &mut dyn FnMut(NameWrite<'a>),
-    ) {
+    fn walk_names<'a>(&'a self, visit: &mut dyn FnMut(NameEvent<'a>)) {
         match self {
             Stmt::Assign { name, value, .. } => {
-                value.walk_names(read, write);
-                write(NameWrite::Declare(name));
+                value.walk_names(visit);
+                visit(NameEvent::Use(name, NameUse::Declare));
             }
             Stmt::Reassign { name, value, .. } => {
-                write(NameWrite::Reassign(name));
-                value.walk_names(read, write);
+                visit(NameEvent::Use(name, NameUse::Reassign));
+                value.walk_names(visit);
             }
             Stmt::Destructure { targets, value, .. } => {
-                value.walk_names(read, write);
+                value.walk_names(visit);
                 for target in targets {
-                    write(NameWrite::Declare(target));
+                    visit(NameEvent::Use(target, NameUse::Declare));
                 }
             }
-            Stmt::Expr { expr, .. } => expr.walk_names(read, write),
+            Stmt::Expr { expr, .. } => expr.walk_names(visit),
             Stmt::If(if_stmt) => {
-                if_stmt.cond.walk_names(read, write);
-                walk_block(&if_stmt.then_branch, [], read, write);
+                if_stmt.cond.walk_names(visit);
+                walk_block(&if_stmt.then_branch, [], visit);
                 if let Some(branch) = &if_stmt.else_branch {
-                    walk_block(branch, [], read, write);
+                    walk_block(branch, [], visit);
                 }
             }
             Stmt::Once(once) => {
                 if let Some(cond) = &once.cond {
-                    cond.walk_names(read, write);
+                    cond.walk_names(visit);
                 }
-                walk_block(&once.body, [], read, write);
+                walk_block(&once.body, [], visit);
             }
             Stmt::For(for_stmt) => {
-                for_stmt.start.walk_names(read, write);
-                for_stmt.end.walk_names(read, write);
+                for_stmt.start.walk_names(visit);
+                for_stmt.end.walk_names(visit);
                 if let Some(step) = &for_stmt.step {
-                    step.walk_names(read, write);
+                    step.walk_names(visit);
                 }
-                walk_block(&for_stmt.body, [&for_stmt.counter], read, write);
+                walk_block(&for_stmt.body, [&for_stmt.counter], visit);
             }
             Stmt::ForIn(for_in) => {
-                for_in.iterable.walk_names(read, write);
+                for_in.iterable.walk_names(visit);
                 walk_block(
                     &for_in.body,
                     for_in.index.iter().chain([&for_in.element]),
-                    read,
-                    write,
+                    visit,
                 );
             }
             Stmt::While(while_stmt) => {
-                while_stmt.cond.walk_names(read, write);
-                walk_block(&while_stmt.body, [], read, write);
+                while_stmt.cond.walk_names(visit);
+                walk_block(&while_stmt.body, [], visit);
             }
             Stmt::Switch(switch) => {
                 if let Some(subject) = &switch.subject {
-                    subject.walk_names(read, write);
+                    subject.walk_names(visit);
                 }
                 for arm in &switch.arms {
                     if let Some(label) = &arm.label {
-                        label.walk_names(read, write);
+                        label.walk_names(visit);
                     }
-                    walk_block(&arm.body, [], read, write);
+                    walk_block(&arm.body, [], visit);
                 }
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}

@@ -538,6 +538,53 @@ export both() => n * 10 + m
 }
 
 #[test]
+fn local_reads_do_not_pull_demo_writers_into_a_retained_initializer() {
+    let library = r#"//@version=6
+library("L")
+scratch = 0
+if close > 0
+    scratch := 100
+    runtime.error("the global scratch is only for the demonstration")
+n = 0
+unused = if close > 0
+    scratch = 3
+    scratch += 1
+    n := scratch
+    1
+else
+    0
+export result() => n
+"#;
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.result())\n";
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    assert_eq!(first_plot(main, &libraries), Value::Float(4.0));
+}
+
+#[test]
+fn parameters_locals_and_loop_bindings_hide_only_their_own_names() {
+    let library = r#"//@version=6
+library("L")
+base = 2
+temp = 0
+i = 0
+v = 0
+if close > 0
+    temp := 1
+    i := 1
+    v := 1
+    runtime.error("unrelated demonstration")
+export calc(int v) =>
+    temp = v + base
+    for i = 1 to 2
+        temp += i
+    temp
+"#;
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.calc(7))\n";
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    assert_eq!(first_plot(main, &libraries), Value::Float(12.0));
+}
+
+#[test]
 fn a_top_level_iterable_temporary_is_not_a_library_global() {
     let library = r#"//@version=6
 library("L")

@@ -999,101 +999,57 @@ fn resolve_library(
     Some(idx)
 }
 
-/// Keep only the library globals its functions and methods can observe. Top-level
-/// demonstration code, such as sample computations and `plot(...)` calls that
-/// produce output when the library is loaded, is not needed by an importer. Only
-/// globals that exported code depends on matter, so that display code is dropped.
-/// The rule: keep a global
-/// statement iff a name it assigns is (transitively) read by some library
-/// function body or by another kept global. Everything else — including bare
-/// expression statements with no writes — is dropped. (Limitation: a
-/// global expression statement that mutates kept state through a call, e.g. a
-/// top-level `array.push(g, 1)`, is also dropped; function bodies are the
-/// supported place for library logic.)
+/// Retain the globals used by library functions, without running unrelated
+/// demonstration code in an importer. A read needs the declaration and all
+/// writes. A write alone needs only its declaration. This follows assignments,
+/// including in value expressions, but not mutations through object methods.
 fn prune_library_globals(
     bodies: &[&pinewasm_syntax::FuncDef],
     globals: Vec<pinewasm_syntax::Stmt>,
 ) -> Vec<pinewasm_syntax::Stmt> {
-    use std::collections::HashSet;
+    use pinewasm_syntax::NameUse;
+    use std::collections::HashMap;
 
-    // A dotted read (`cfg.field`, `helper(x)`) depends on its head segment;
-    // module globals are always plain names.
-    fn head(name: &str) -> &str {
-        name.split('.').next().unwrap_or(name)
+    // Index each declaration and writer once. A long chain of initializers
+    // should not require a full rescan of the library for every link.
+    let mut declarations = HashMap::<&str, Vec<usize>>::new();
+    let mut writers = HashMap::<&str, Vec<usize>>::new();
+    let mut dependencies = vec![Vec::new(); globals.len()];
+    fn root(name: &pinewasm_syntax::Ident) -> &str {
+        name.name.split('.').next().unwrap_or(&name.name)
+    }
+    for (i, stmt) in globals.iter().enumerate() {
+        stmt.for_each_outer_name(&mut |name, usage| {
+            let key = root(name);
+            match usage {
+                NameUse::Declare => declarations.entry(key).or_default().push(i),
+                NameUse::Reassign => {
+                    writers.entry(key).or_default().push(i);
+                    dependencies[i].push((key, usage));
+                }
+                NameUse::Read => dependencies[i].push((key, usage)),
+            }
+        });
     }
 
-    // Names a function body reads OR reassigns (private functions included:
-    // they only run via exported ones, so their dependencies must survive). A
-    // `:=` inside a function targets an outer/module variable, so a global used
-    // *only* as a reassignment target — `export set(v) => state := v` — is a
-    // real dependency whose declaration must be kept, even though it is never
-    // read there.
-    let mut needed: HashSet<String> = HashSet::new();
+    let mut pending = Vec::new();
     for def in bodies {
-        let mut visit = |ident: &pinewasm_syntax::Ident| {
-            needed.insert(head(&ident.name).to_string());
-        };
-        for stmt in &def.body {
-            stmt.for_each_read_ident(&mut visit);
-            stmt.for_each_reassigned_name(&mut visit);
-        }
-        for param in &def.params {
-            if let Some(default) = &param.default {
-                default.for_each_ident(&mut visit);
-            }
-        }
+        def.for_each_outer_name(&mut |name, usage| pending.push((root(name), usage)));
     }
-
-    struct Names {
-        reads: HashSet<String>,
-        declares: HashSet<String>,
-        reassigns: HashSet<String>,
-    }
-
-    let names: Vec<_> = globals
-        .iter()
-        .map(|stmt| {
-            let mut names = Names {
-                reads: HashSet::new(),
-                declares: HashSet::new(),
-                reassigns: HashSet::new(),
-            };
-            stmt.for_each_read_ident(&mut |ident| {
-                names.reads.insert(head(&ident.name).to_string());
-            });
-            stmt.for_each_outer_write(&mut |ident, reassign| {
-                let targets = if reassign {
-                    &mut names.reassigns
-                } else {
-                    &mut names.declares
-                };
-                targets.insert(head(&ident.name).to_string());
-            });
-            names
-        })
-        .collect();
-
-    // Reads need the declaration and its writes. A write-only target only
-    // needs a declaration, so it does not pull in unrelated demonstration code.
-    let mut needs_declaration = HashSet::new();
     let mut keep = vec![false; globals.len()];
-    loop {
-        let mut changed = false;
-        for (kept, names) in keep.iter_mut().zip(&names) {
-            if *kept
-                || (names.declares.is_disjoint(&needed)
-                    && names.declares.is_disjoint(&needs_declaration)
-                    && names.reassigns.is_disjoint(&needed))
-            {
-                continue;
+    while let Some((name, usage)) = pending.pop() {
+        let reads = usage == NameUse::Read;
+        let assignments = if reads { writers.remove(name) } else { None };
+        for i in declarations
+            .remove(name)
+            .into_iter()
+            .chain(assignments)
+            .flatten()
+        {
+            if !keep[i] {
+                keep[i] = true;
+                pending.append(&mut dependencies[i]);
             }
-            *kept = true;
-            changed = true;
-            needed.extend(names.reads.iter().cloned());
-            needs_declaration.extend(names.reassigns.iter().cloned());
-        }
-        if !changed {
-            break;
         }
     }
     globals
