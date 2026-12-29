@@ -11956,6 +11956,42 @@ fn matrix_submatrix_extracts_region() {
 }
 
 #[test]
+fn matrix_submatrix_rejects_empty_ranges_on_either_axis() {
+    for bounds in [
+        "0, 0, 0, 1",
+        "0, 1, 1, 1",
+        "2, 2, 2, 2",
+        "1, 0, 0, 1",
+        "0, 2, -1, 0",
+        "0, 4294967297, 0, 1",
+        "0, 1, 0, 4294967297",
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"M\")\n\
+             m = matrix.new_float(2, 2, 7.0)\n\
+             s = matrix.submatrix(m, {bounds})\n\
+             plot(matrix.elements_count(s))\n"
+        );
+        let outcome = run_outcome(&source, &[1.0], &RunOptions::default());
+        assert_eq!(outcome.errors.len(), 1, "{bounds}: {:?}", outcome.errors);
+        assert_eq!(
+            outcome.errors[0].kind,
+            RuntimeErrorKind::MatrixDimensionMismatch,
+            "{bounds}"
+        );
+    }
+}
+
+#[test]
+fn matrix_submatrix_accepts_one_cell_at_the_upper_edge() {
+    let source = "//@version=6\nindicator(\"M\")\n\
+                  m = matrix.new_float(2, 2, 7.0)\n\
+                  s = matrix.submatrix(m, 1, 2, 1, 2)\n\
+                  plot(matrix.get(s, 0, 0))\n";
+    assert_eq!(run_plot(source, &[1.0]), vec![Some(7.0)]);
+}
+
+#[test]
 fn matrix_concat_appends_rows() {
     let src = "indicator(\"M\")\n\
                a = matrix.new_float(1, 2, 1.0)\n\

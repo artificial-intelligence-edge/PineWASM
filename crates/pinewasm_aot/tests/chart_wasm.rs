@@ -1880,6 +1880,25 @@ fn whole_lots_close_like_the_interpreters() {
     assert_run_matches(&reference, &chart, whole_lot::BARS, "whole lots");
 }
 
+#[test]
+fn submatrix_endpoints_are_checked_before_narrowing_on_a_linked_chart() {
+    for bounds in ["0, 0, 0, 1", "0, 1, 0, 4294967297", "0, 4294967297, 0, 1"] {
+        let source = format!(
+            "indicator(\"Range\")\nm = matrix.new_float(2, 2, 7.0)\ns = m.submatrix({bounds})\nplot(s.rows())\n"
+        );
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("linked chart");
+        let data = synthetic_data(2);
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(
+            assert_agrees(&reference, &chart, bounds),
+            Agreement::Stopped
+        );
+    }
+}
+
 /// A script's own error stops the run on the bar it happens, with the
 /// interpreter's structured error and the bars before it intact.
 #[test]

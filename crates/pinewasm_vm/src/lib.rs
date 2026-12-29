@@ -11612,20 +11612,21 @@ impl Vm {
                 let tr = self.index_arg(func, &args[2], pc)?;
                 let fc = self.index_arg(func, &args[3], pc)?;
                 let tc = self.index_arg(func, &args[4], pc)?;
-                if fr < 0
-                    || tr < fr
-                    || tr as usize > rows
-                    || fc < 0
-                    || tc < fc
-                    || tc as usize > cols
-                {
+                // Validate the signed endpoints before forming any indices.
+                // A large positive Pine int can exceed usize on WebAssembly.
+                let axis = |from: i64, to: i64, limit: usize| {
+                    let (from, to) = (usize::try_from(from).ok()?, usize::try_from(to).ok()?);
+                    (from < to && to <= limit).then_some(from..to)
+                };
+                let (Some(row_range), Some(col_range)) = (axis(fr, tr, rows), axis(fc, tc, cols))
+                else {
                     return Err(self.dim_err(
                         func,
                         &format!("range ({fr}..{tr}, {fc}..{tc}) out of bounds for {rows}x{cols}"),
                         pc,
                     ));
-                }
-                let (nr, nc) = ((tr - fr) as usize, (tc - fc) as usize);
+                };
+                let (nr, nc) = (row_range.len(), col_range.len());
                 let count = nr.checked_mul(nc).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::CollectionLimitExceeded,
@@ -11636,9 +11637,9 @@ impl Vm {
                 self.check_capacity(CollectionKind::Matrix, count, pc)?;
                 let clone_bytes = match self.heap.get(h) {
                     Some(HeapObj::Matrix { items, .. }) => self.projected_string_clone_bytes(
-                        (fr as usize..tr as usize).flat_map(|r| {
-                            (fc as usize..tc as usize).map(move |c| &items[r * cols + c])
-                        }),
+                        row_range
+                            .clone()
+                            .flat_map(|r| col_range.clone().map(move |c| &items[r * cols + c])),
                         pc,
                     )?,
                     _ => 0,
@@ -11647,8 +11648,8 @@ impl Vm {
                 self.reserve_string_bytes(clone_bytes, pc)?;
                 let mut out = Vec::with_capacity(count);
                 if let Some(HeapObj::Matrix { items, .. }) = self.heap.get(h) {
-                    for r in fr as usize..tr as usize {
-                        for c in fc as usize..tc as usize {
+                    for r in row_range {
+                        for c in col_range.clone() {
                             out.push(items[r * cols + c].clone());
                         }
                     }
