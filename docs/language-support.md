@@ -659,8 +659,8 @@ escape ::= "\n" | "\t" | "\"" | "\'" | "\\"
   contains a backslash followed by `s`).
   The closing quote must match the opening quote; the other quote kind may
   appear unescaped. A source-wrapped single-line string may continue over a
-  physical newline when the next line is a valid continuation (inside
-  parentheses, any indentation; otherwise, indentation not divisible by four).
+  physical newline at any indentation inside parentheses or square brackets.
+  Elsewhere, the next line must have an indentation that is not divisible by four.
   Each wrapped line contributes one space, regardless of its source indentation.
   An ordinary statement newline or end of input before the closing quote is
   `E0102` (unterminated string literal).
@@ -3736,6 +3736,6 @@ on its own (see "Integer `ta.median`").
 
 ### Parser and function regression checks
 
-Parenthesised expressions may continue on wrapped lines; the test below lists the layouts covered. [`parentheses_wrap_at_any_indent_without_changing_block_scope`](../crates/pinewasm_compiler/tests/block_return_values.rs) checks calls, function parameters, local expressions, and following statements.
+Line breaks inside parentheses or square brackets allow any indentation. The body of a block expression in a tuple or history offset still needs a new line and a block indent. [The square bracket test](../crates/pinewasm_compiler/tests/block_return_values.rs) exercises tuple declarations, return values and history offsets in and around functions. [`parentheses_wrap_at_any_indent_without_changing_block_scope`](../crates/pinewasm_compiler/tests/block_return_values.rs) checks calls, function parameters, local expressions, and following statements.
 
 Functions called only for effects can end in loops or conditionals containing loops; [`statement_helpers_execute_trailing_loops_and_nested_effects`](../crates/pinewasm_compiler/tests/block_return_values.rs) asserts their state changes and preserves value-producing argument calls. Returning a loop result as a scalar remains unsupported.

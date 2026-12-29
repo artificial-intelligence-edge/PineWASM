@@ -2857,3 +2857,55 @@ fn var_declaration_may_name_a_type_keyword() {
     assert!(dump.contains("VaripAssign `string`"), "{dump}");
     assert!(dump.contains("VarAssign `x` : float"), "{dump}");
 }
+
+#[test]
+fn square_brackets_wrap_at_any_indent_and_preserve_local_scope() {
+    let single = "f() =>\n    [a, b] = [close[1], open]\n    a + b\nplot(f())\n";
+    for indent in ["", " ", "    ", "        ", "\t"] {
+        let wrapped = format!(
+            "f() =>\r\n    [\r\n{indent}a, // first\r\n\t// second\r\n{indent}b\r\n] = [\r\n{indent}close[\r\n{indent}1\r\n],\r\n{indent}open\r\n]\r\n    a + b\r\nplot(f())\r\n"
+        );
+        assert_eq!(token_kinds(&wrapped), token_kinds(single));
+        let result = parse(&wrapped);
+        assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);
+    }
+}
+
+#[test]
+fn bracket_wrapping_respects_strings_comments_and_value_blocks() {
+    let src = "[a, b] = ['first ]\n    second', // ]\n    close[if x\n    high[\n        1\n    ]\nelse\n    0\n]]\nplot(b)\n";
+    let result = parse(src);
+    assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);
+    assert_eq!(
+        token_kinds(src)
+            .iter()
+            .filter(|&&k| k == TokenKind::Str)
+            .count(),
+        1
+    );
+    for bad in [
+        "x = close[\n    1\n",
+        "x = close[1] +\n    2\n",
+        "x = '[' +\n    ']'\n",
+    ] {
+        assert!(has_errors(&parse(bad).diagnostics), "{bad}");
+    }
+}
+
+#[test]
+fn an_unclosed_bracket_recovers_without_breaking_later_wrapped_statements() {
+    let source = "broken = close[1 // ]\ntext = ']'\n[a,\n    b] = [1,\n    2]\nplot(a)\n";
+    let result = parse(source);
+    assert!(has_errors(&result.diagnostics));
+    let dump = dump_program(&result.program);
+    assert!(dump.contains("Call `plot`"), "{dump}");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+}
+
+#[test]
+fn many_unmatched_brackets_preserve_the_following_line() {
+    let source = format!("{}\nplot(1)\n", "[".repeat(100_000));
+    let tokens = token_kinds(&source);
+    assert_eq!(tokens[100_000], TokenKind::Newline);
+    assert_eq!(tokens[100_001], TokenKind::Ident);
+}
