@@ -156,13 +156,12 @@ block            ::= INDENT { statement } DEDENT
 expr             ::= ternary-expr
 ternary-expr     ::= or-expr [ "?" expr ":" expr ]     (* right-associative *)
 or-expr          ::= and-expr  { "or"  and-expr }
-and-expr         ::= not-expr  { "and" not-expr }
-not-expr         ::= "not" not-expr | eq-expr
+and-expr         ::= eq-expr   { "and" eq-expr }
 eq-expr          ::= rel-expr  { ( "==" | "!=" ) rel-expr }
 rel-expr         ::= add-expr  { ( "<" | "<=" | ">" | ">=" ) add-expr }
 add-expr         ::= mul-expr  { ( "+" | "-" ) mul-expr }
 mul-expr         ::= unary     { ( "*" | "/" | "%" ) unary }
-unary            ::= ( "-" | "+" ) unary | postfix
+unary            ::= ( "-" | "+" | "not" ) unary | postfix
 postfix          ::= primary { "(" [ call-arg { "," call-arg } ] ")"  (* call *)
                              | "[" expr "]" }                  (* history *)
 call-arg         ::= [ IDENT "=" ] expr    (* named arg when `IDENT =` leads;
@@ -801,7 +800,7 @@ Binding powers, loosest to tightest (higher binds tighter):
 | 7     | `<` `<=` `>` `>=`    | comparison                     | numeric, numeric → `bool`    |
 | 9     | `+` `-` (binary)     | addition, subtraction          | numeric, numeric → numeric   |
 | 11    | `*` `/` `%`          | multiplication, division, remainder | numeric, numeric → numeric |
-| —     | unary `-`, `+`, `not` | negation, identity, logical not | `int → int` / `float → float`, `bool → bool` |
+| 13    | unary `-`, `+`, `not` | negation, identity, logical not | `int → int` / `float → float`, `bool → bool` |
 | —     | postfix `f(...)`, `e[n]` | call, history reference    | see below                    |
 
 - All binary operators are left-associative; the ternary `?:` is
@@ -811,10 +810,9 @@ Binding powers, loosest to tightest (higher binds tighter):
 - Unary `+` is a numeric identity (`+x == x`, `+close` reads `close`); it binds
   like unary `-` and folds away at compile time (no runtime op). A non-numeric
   operand is `E0207`.
-- **`not` is the exception**: it binds *looser* than comparisons and
-  equality but tighter than `and`/`or`. `not a > b` parses as `not (a > b)`;
-  `not a and b` parses as `(not a) and b`. This is a PineWASM rule; see
-  [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules).
+- `not` binds at the same level as the other prefix operators, after
+  history references and before every binary operator. `not a == b` reads
+  as `(not a) == b`. Write `not (a > b)` to negate a comparison.
 - **`and`/`or` short-circuit:** the rhs is evaluated only when
   the lhs does not decide the result alone (`false and …` and `true or …`
   skip it), so `array.size(a) == 0 or array.get(a, array.size(a) - 1) != x`
@@ -3500,8 +3498,8 @@ status.
 11. **Tabs count as 4 columns** in indentation measurement — a fixed,
     documented rule; scripts
     that mix tabs and spaces get deterministic block structure.
-12. **`not` binds looser than comparisons and equality** (`not a > b` is
-    `not (a > b)`). Use explicit parentheses where precedence matters.
+12. **Logical negation requires a boolean operand.** For numeric `a` and
+    `b`, write `not (a > b)`. The ungrouped form `not a > b` fails with `E0207`.
 13. **Script-declaration and `plot` titles must be string literals.** A
     `const string` variable is rejected with `E0205` rather than
     accepted-and-dropped; constant folding does not currently widen this
