@@ -3767,7 +3767,9 @@ impl<'r> Analyzer<'r> {
             this.repeated_operand_depth -= 1;
             this.for_ends.pop().expect("analyzing this loop's end");
             let refused = this.refuse_in_end_bound(noted, for_stmt.end.span());
-            this.looped_arguments.truncate(worked_out);
+            if refused {
+                this.looped_arguments.truncate(worked_out);
+            }
             let step_at = this.pending_stmts.len() - hoisted;
             let step = for_stmt.step.as_ref().map(|s| this.analyze_expr(s));
             (start, end, step, end_at, step_at, refused)

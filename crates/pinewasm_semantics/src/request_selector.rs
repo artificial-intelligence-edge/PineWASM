@@ -117,19 +117,10 @@ impl Analyzer<'_> {
             RUN_TREE_PREFIX
         };
         let encoded = Self::encode_request_string_expr(prefix, tree).ok_or(Unworkable::TooLarge)?;
-        // A string of constants and inputs keeps the value that its variables
-        // have before a loop around the request, as on TradingView. For any
-        // other string, and for a `?:` with statements in an arm, that is not
-        // known, so the loop may not change them.
+        // Keep the existing distinction for requests in a counted loop's
+        // end. Reassignment checks apply independently to all fixed selectors.
         if !from_inputs || described.arm_statements {
             self.newer_calls.push(Newer::WorkedOut(name, span));
-            if self.loop_depth > 0 || self.repeated_operand_depth > 0 {
-                self.looped_arguments.push(LoopedArgument {
-                    name,
-                    value: expr.clone(),
-                    span,
-                });
-            }
         }
         Ok(encoded)
     }
@@ -233,6 +224,28 @@ impl Analyzer<'_> {
             )),
         };
         self.diagnostics.push(diagnostic);
+    }
+
+    /// Keep the original operand before a fixed selector is encoded, so a
+    /// later assignment in an enclosing loop can still be checked.
+    pub(crate) fn note_fixed_security_selector(
+        &mut self,
+        name: &'static str,
+        value: &HirExpr,
+        span: Span,
+    ) {
+        if (self.loop_depth > 0 || self.repeated_operand_depth > 0)
+            && !matches!(
+                value.kind,
+                HirExprKind::ConstString(_) | HirExprKind::ConstNa | HirExprKind::ReadInput { .. }
+            )
+        {
+            self.looped_arguments.push(LoopedArgument {
+                name,
+                value: value.clone(),
+                span,
+            });
+        }
     }
 
     /// Refuse each symbol and timeframe noted since `noted` that reads a

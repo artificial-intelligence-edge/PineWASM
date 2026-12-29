@@ -1172,7 +1172,7 @@ fn older_requests_keep_the_values_from_before_the_loop() {
         .replace("\n    plot", "\nplot");
     let inner = format!("{before}for j = 0 to 0\n    for {looped}");
     gives(&inner, "plot(6)");
-    // The timeframe and the symbol of every request do the same in a body and in an end.
+    // A changing fixed selector is diagnosed in a loop body or end.
     for (before, call, change) in [
         ("string tf = \"60\"", "syminfo.tickerid, tf", "tf := \"15\""),
         (
@@ -1182,18 +1182,18 @@ fn older_requests_keep_the_values_from_before_the_loop() {
         ),
     ] {
         let request = format!("request.security({call}, nz(ta.sma(close, 3)))");
-        gives(
-            &twice(before, &format!("total += {request}"), change),
-            "v = nz(ta.sma(close, 3))\nplot(0 + v + v)",
-        );
+        let body = errors(&twice(before, &format!("total += {request}"), change));
+        assert_eq!(body.len(), 1, "{body:?}");
+        assert_eq!(body[0].0, "E0242", "{body:?}");
         let looped = |header: &str| {
             format!("{before}\nint n = 0\n{header}\n    {change}\n    n += 1\nplot(n)")
         };
         let older = request.replace("nz(ta.sma(close, 3))", "ta.sma(close, 3)");
-        gives(
-            &looped(&format!("for i = 0 to (nz({older}) > 100 ? 2 : 1)")),
-            "plot(nz(ta.sma(close, 3)) > 100 ? 3 : 2)",
-        );
+        let end = errors(&looped(&format!(
+            "for i = 0 to (nz({older}) > 100 ? 2 : 1)"
+        )));
+        assert_eq!(end.len(), 1, "{end:?}");
+        assert_eq!(end[0].0, "E0242", "{end:?}");
         // A while condition reads the selector again after the body. The
         // selector can change, but the request must read a single price.
         let condition = |call: &str| looped(&format!("while n < 3 and nz({call}) > 100"));

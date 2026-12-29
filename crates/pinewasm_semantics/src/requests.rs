@@ -896,7 +896,6 @@ impl<'r> Analyzer<'r> {
         let allow_dynamic = self.dynamic_requests_enabled();
         let read_when_run = |value: &HirExpr| allow_dynamic && value.ty == Type::String;
         let mut dynamic = false;
-        let looped = self.looped_arguments.len();
         // --- symbol: own feed or host-provided external selector -------------
         // Normalizing an empty selector erases the read of its source.
         let symbol_hir = self.analyze_expr(symbol_arg);
@@ -1095,6 +1094,11 @@ impl<'r> Analyzer<'r> {
             ok = false;
         }
 
+        if !dynamic && ok {
+            self.note_fixed_security_selector("symbol", &symbol_hir, symbol_arg.span());
+            self.note_fixed_security_selector("timeframe", &tf_hir, timeframe_arg.span());
+        }
+
         // For a per-execution call, the *other* selector can change too.
         // Its initializer may have looked like an explicit chart alias, an
         // empty string or a literal symbol. Keep the read of its current value
@@ -1108,12 +1112,6 @@ impl<'r> Analyzer<'r> {
         if dynamic && self.loop_changes_value(&tf_hir) {
             chart_tf = false;
         }
-        if dynamic {
-            // Both strings are read again on every pass of a loop, so one that
-            // could also be worked out before the run may change there.
-            self.looped_arguments.truncate(looped);
-        }
-
         // --- expression: a plain price series OR a compound HTF sub-program --
         // A plain OHLCV/derived read lowers to `ReadSecurity` (fast path); a
         // tractable compound expression (ta.* / arithmetic over the resampled

@@ -514,6 +514,64 @@ const SYMBOL: &str = "sum += nz(request.security(sym, \"1D\", close))";
 const MERGED: &str = "the reason is `gaps` or `lookahead`, which published versions do not take \
     for a price of a symbol that the run works out";
 
+#[test]
+fn a_fixed_selector_may_not_capture_a_value_changed_later_in_the_loop() {
+    for (declaration, request, change, name, argument) in [
+        (
+            "string tf = \"1D\"",
+            "request.security(syminfo.tickerid, tf, close)",
+            "tf := \"1W\"",
+            "tf",
+            "timeframe",
+        ),
+        (
+            "string tf = input.timeframe(\"1D\")",
+            "request.security(syminfo.tickerid, tf, close)",
+            "tf := \"1W\"",
+            "tf",
+            "timeframe",
+        ),
+        (
+            "string tf = timeframe.period",
+            "request.security(syminfo.tickerid, tf, close)",
+            "tf := \"1W\"",
+            "tf",
+            "timeframe",
+        ),
+        (
+            "string sym = input.symbol(\"NASDAQ:AAPL\")",
+            "request.security(sym, \"D\", close)",
+            "sym := \"NASDAQ:MSFT\"",
+            "sym",
+            "symbol",
+        ),
+    ] {
+        let read = format!("sum += nz({request})");
+        for source in loops("", declaration, &[&read, change]) {
+            let diagnostic = error(&source);
+            assert_eq!(diagnostic.code.as_deref(), Some("E0242"), "{source}");
+            assert_eq!(
+                diagnostic.message,
+                format!("`request.security` {argument} reads `{name}`, which a loop around the request changes"),
+                "{source}"
+            );
+        }
+    }
+
+    // A snapshot made before the loop keeps its own value after the original
+    // variable is assigned. The request may still use that snapshot.
+    for source in loops(
+        "",
+        "string tf = \"1D\"\nstring held = tf",
+        &[
+            "sum += nz(request.security(syminfo.tickerid, held, close))",
+            "tf := \"1W\"",
+        ],
+    ) {
+        assert_eq!(plotted(&source), plotted("plot(close * 2)"), "{source}");
+    }
+}
+
 /// The string of a new form has no measured value on the later passes of a loop
 /// that changes a variable of it, so such a loop is refused.
 #[test]
@@ -827,7 +885,7 @@ fn a_loop_may_not_change_what_a_new_form_reads() {
         error(&arm("own() =>\n    x = tf\n    x")).message,
         "`request.security` timeframe reads `tf`, which a loop around the request changes"
     );
-    assert_eq!(plotted(&arm("own() => tf")), plotted("plot(close * 2)"));
+    assert_eq!(error(&arm("own() => tf")).code.as_deref(), Some("E0242"));
 }
 
 /// A variable that has changed before the request, a counter and an element of a
@@ -1168,13 +1226,10 @@ export get() => nz(level) + total
     }
 }
 
-/// A constant, an input, the chart's timeframe and symbol and a string built from
-/// constants and inputs keep the value from before the loop on every pass, as on
-/// `TradingView`.
+/// Fixed selector provenance must survive all the ways a string can fold.
 #[test]
-fn a_loop_keeps_the_value_that_an_older_form_had_before_it() {
+fn folded_selectors_check_the_variables_they_read() {
     let inputs = "u = input.bool(true)\nn = input.int(1)\nt = input.timeframe(\"1D\")\ns = input.symbol(\"X:Y\")";
-    let daily = plotted("plot(close * 2)");
     let request = "sum += nz(request.security(syminfo.tickerid, tf, close))";
     let nested = format!("    {request}");
     for before in [
@@ -1197,7 +1252,7 @@ fn a_loop_keeps_the_value_that_an_older_form_had_before_it() {
             vec!["for j = 0 to 0", &nested, "tf := \"1W\""],
         ] {
             for body in loops(inputs, before, &body) {
-                assert_eq!(plotted(&body), daily, "{body}");
+                assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
             }
         }
     }
@@ -1207,7 +1262,7 @@ fn a_loop_keeps_the_value_that_an_older_form_had_before_it() {
         "string sym = u ? \"X:Y\" : \"Y:Z\"",
     ] {
         for body in loops(inputs, before, &[SYMBOL, "sym := \"Y:Z\""]) {
-            assert_eq!(plotted(&body), vec![Value::Float(14.0); 20], "{body}");
+            assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
         }
     }
     // A `switch` over constants and inputs, also joined with a constant.
@@ -1245,7 +1300,7 @@ fn a_loop_keeps_the_value_that_an_older_form_had_before_it() {
         let chosen = format!("string q = {head}");
         let body = [&chosen, arms[0], arms[1], &request_of(timeframe), change];
         for body in loops(inputs, before, &body) {
-            assert_eq!(plotted(&body), daily, "{body}");
+            assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
         }
     }
     // The chart's own symbol reads the chart, also through a function that the loop calls,
@@ -1258,7 +1313,7 @@ fn a_loop_keeps_the_value_that_an_older_form_had_before_it() {
     ] {
         for request in [SYMBOL, "sum += of(sym)"] {
             for body in loops(of, own, &[request, "sym := \"Y:Z\""]) {
-                assert_eq!(plotted(&body), daily, "{body}");
+                assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
             }
         }
     }
@@ -1268,7 +1323,7 @@ fn a_loop_keeps_the_value_that_an_older_form_had_before_it() {
         "string base = syminfo.basecurrency",
         &[of_base, "base := \"Y:\""],
     ) {
-        assert_eq!(plotted(&body), vec![Value::Float(14.0); 20], "{body}");
+        assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
     }
     // The compiler works some strings out itself, also from ints and bools.
     for (before, tf, change) in [
@@ -1281,13 +1336,13 @@ fn a_loop_keeps_the_value_that_an_older_form_had_before_it() {
     ] {
         let request = request.replace("tf", tf);
         for body in loops("", before, &[&request, change]) {
-            assert_eq!(plotted(&body), daily, "{body}");
+            assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
         }
     }
     // `gaps` and `lookahead` do not change what a loop does to the symbol.
     let modes = SYMBOL.replace("close", "close, barmerge.gaps_on, barmerge.lookahead_on");
     for body in loops(inputs, "string sym = s", &[&modes, "sym := \"Y:Z\""]) {
-        compiled(&body);
+        assert_eq!(error(&body).code.as_deref(), Some("E0242"), "{body}");
     }
 }
 
