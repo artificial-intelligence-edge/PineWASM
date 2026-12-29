@@ -1073,7 +1073,7 @@ fn direct_request_statements_require_a_consumer() {
         r#"(request.security(syminfo.tickerid, "D", [open, close]))"#,
         r#"request.security_lower_tf(syminfo.tickerid, "1", close)"#,
         r#"request.currency_rate("USD", "USD")"#,
-        r#"request.footprint(100)"#,
+        "request.footprint(100)",
         "if close > open\n    request.currency_rate(\"USD\", \"USD\")",
         "for i = 1 to 2\n    request.security(syminfo.tickerid, \"D\", close)",
     ] {
