@@ -845,11 +845,18 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   override through the ordinary `RunOptions::inputs` map. — **verified**:
   `input_price_returns_defval_and_host_override`,
   `input_time_returns_defval_and_host_override`.
-- **`session.*`** model a single continuous **regular** session in this
-  headless VM: `isfirstbar`/`isfirstbar_regular` are true on bar 0,
-  `islastbar`/`islastbar_regular` on the final bar, `ismarket` is always true,
-  and `ispremarket`/`ispostmarket` always false (**assumed** — no intraday
-  session boundaries or extended sessions). `session.regular`/`session.extended`
+- **`session.isfirstbar` and `session.islastbar`** identify the first
+  available bar and the bar that reaches the session close. A missing final
+  trade can leave a day with no last bar. An incomplete day does not become
+  complete merely because the feed stops. Dated daily and longer bars have
+  both flags. A feed with no dates keeps a single session for the run.
+  On intraday charts a host trading-day lane identifies new days, and a
+  daily `requestTimeClose` lane can supply an early close. Otherwise the VM
+  uses the exchange schedule and timezone. A split session spans its break.
+  A schedule without a unique overnight close needs the host closing lane.
+  The regular flags follow the same schedule. Without a separate extended
+  schedule, `session.ismarket` stays true and the premarket and postmarket
+  flags stay false. `session.regular` and `session.extended`
   are const-string tokens (modeled like `format.*`). `time_tradingday` is the
   epoch-ms start of the bar's trading day (local midnight in the exchange
   timezone). — **verified**: `timeframe_period_and_isdaily_default_to_one_day`,

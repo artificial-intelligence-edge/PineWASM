@@ -276,6 +276,7 @@ mod numeric_stack;
 mod request_program;
 mod request_selector;
 mod session;
+mod session_flags;
 mod slot_branch;
 mod slot_pair;
 mod sma;
@@ -3211,6 +3212,7 @@ struct Vm {
     /// OHLCV in place (and may append a bar), so the VM owns it rather than
     /// borrowing the caller's immutable data. The clone is one-time per run.
     data: MarketData,
+    daily_clock: Option<String>,
     options: Arc<RunOptions>,
     /// One history ring per user series slot. Slot `s` keeps the bar `b`
     /// cell at `b & (user_slots[s].len() - 1)`; [`vm_layout::ring_cell`]
@@ -6166,6 +6168,7 @@ impl Vm {
         let heap = Heap::with_limit(options.max_collection_elements);
         Ok(Vm {
             program: Arc::clone(&program_owner),
+            daily_clock: data.daily_clock_key(),
             data: data.clone(),
             options: Arc::new(options.clone()),
             user_slots: layout.user_slots,
@@ -7628,14 +7631,11 @@ impl Vm {
             BuiltinSeries::EarningsFutureTime => {
                 self.read_host(vm_ops::HostSeries::EarningsFutureTime)
             }
-            // ---- session.*: this headless VM models one continuous
-            // regular session, so the extended-session predicates are false and
-            // the regular ones track the first/last bar of the whole run. ----
             BuiltinSeries::SessionIsfirstbar | BuiltinSeries::SessionIsfirstbarRegular => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIsfirstbar, index, self.bars)
+                self.session_boundary(index, true)
             }
             BuiltinSeries::SessionIslastbar | BuiltinSeries::SessionIslastbarRegular => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIslastbar, index, self.bars)
+                self.session_boundary(index, false)
             }
             BuiltinSeries::SessionIsmarket => {
                 vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIsmarket, index, self.bars)
@@ -17413,6 +17413,7 @@ mod initial_ta_budget_guard_tests {
 /// own state.
 pub(crate) struct AotVmState {
     data: MarketData,
+    daily_clock: Option<String>,
     stack: Vec<Value>,
     call_args: Vec<Value>,
     random_draws: u64,
@@ -17610,6 +17611,7 @@ impl AotVmState {
             unshown_bar,
             module_roots: Vec::new(),
             gc_due: GcThresholds::fresh(&heap),
+            daily_clock: data.daily_clock_key(),
             data,
             stack: Vec::new(),
             call_args: Vec::new(),
@@ -17817,6 +17819,7 @@ impl Vm {
         Vm {
             program: Arc::clone(program),
             data: std::mem::take(&mut st.data),
+            daily_clock: st.daily_clock.take(),
             options: Arc::clone(options),
             // The native tier drives its own bar loop, so this Vm never reaches
             // `run_history`'s collection point: this is inert here.
@@ -17901,6 +17904,7 @@ impl Vm {
     /// hold no parked interpreter (one would own the same containers).
     pub(crate) fn into_aot_state(mut self, st: &mut AotVmState) {
         st.data = std::mem::take(&mut self.data);
+        st.daily_clock = self.daily_clock.take();
         st.user_slots = std::mem::take(&mut self.user_slots);
         st.gc_history_depths = std::mem::take(&mut self.gc_history_depths);
         st.run_inputs = std::mem::take(&mut self.run_inputs);

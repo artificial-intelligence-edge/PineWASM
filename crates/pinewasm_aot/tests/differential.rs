@@ -16415,3 +16415,39 @@ fn ordered_collection_helpers_in_loop_headers_match_the_interpreter() {
         assert_eq!(outcome.plots[1].values, vec![Value::Float(3.0); 8]);
     }
 }
+
+#[test]
+fn session_flags_follow_shortened_closes_and_keep_history_across_host_calls() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Session flags")
+plot(session.isfirstbar ? 1 : 0)
+plot(session.islastbar ? 1 : 0)
+plot(session.islastbar_regular[1] ? 1 : 0)
+"#,
+    );
+    let mut data = synthetic_data(5);
+    data.timeframe = "60".into();
+    data.syminfo.session_hours = "0900-1530:23456".into();
+    data.time = [9, 15, 34, 38, 57]
+        .map(|hour| 1_704_067_200_000 + hour * 3_600_000)
+        .into();
+    let out = differential_program(&program, &data, "shortened sessions");
+    assert_eq!(out.plots[0].values, [1., 0., 1., 0., 1.].map(Value::Float));
+    assert_eq!(out.plots[1].values, [0., 1., 0., 0., 0.].map(Value::Float));
+    assert_eq!(out.plots[2].values[2], Value::Float(1.0));
+
+    // Use a daily clock whose spelling is equivalent to one day. A
+    // shortened second day now has an observable last bar at 14:00.
+    let midnight = 1_704_067_200_000;
+    data.time_close = data.time.iter().map(|open| open + 3_600_000).collect();
+    data.request_time_close.insert(
+        "1440".into(),
+        [16, 16, 39, 39, 64]
+            .map(|hour| midnight + hour * 3_600_000)
+            .into(),
+    );
+    let out = differential_program(&program, &data, "early close");
+    assert_eq!(out.plots[1].values, [0., 1., 0., 1., 0.].map(Value::Float));
+    assert_eq!(out.plots[2].values[4], Value::Float(1.0));
+}
