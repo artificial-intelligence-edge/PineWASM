@@ -740,11 +740,42 @@ pub struct IfExpr {
     pub span: Span,
 }
 
+enum NameWrite<'a> {
+    Declare(&'a Ident),
+    Reassign(&'a Ident),
+    EnterBlock,
+    LeaveBlock,
+}
+
+fn walk_block<'a>(
+    body: &'a [Stmt],
+    bindings: impl IntoIterator<Item = &'a Ident>,
+    read: &mut dyn FnMut(&Ident),
+    write: &mut dyn FnMut(NameWrite<'a>),
+) {
+    write(NameWrite::EnterBlock);
+    for binding in bindings {
+        write(NameWrite::Declare(binding));
+    }
+    for stmt in body {
+        stmt.walk_names(read, write);
+    }
+    write(NameWrite::LeaveBlock);
+}
+
 impl Expr {
     /// Walk every identifier *read* in this expression tree — variable
     /// references and call callees, dotted names unsplit — in source order.
     /// Used for dependency analysis (e.g. pruning unused library globals).
     pub fn for_each_ident(&self, f: &mut dyn FnMut(&Ident)) {
+        self.walk_names(f, &mut |_| {});
+    }
+
+    fn walk_names<'a>(
+        &'a self,
+        read: &mut dyn FnMut(&Ident),
+        write: &mut dyn FnMut(NameWrite<'a>),
+    ) {
         match self {
             Expr::Int { .. }
             | Expr::Float { .. }
@@ -752,11 +783,11 @@ impl Expr {
             | Expr::Na { .. }
             | Expr::Str { .. }
             | Expr::Color { .. } => {}
-            Expr::Ident(ident) => f(ident),
-            Expr::Unary { operand, .. } => operand.for_each_ident(f),
+            Expr::Ident(ident) => read(ident),
+            Expr::Unary { operand, .. } => operand.walk_names(read, write),
             Expr::Binary { lhs, rhs, .. } => {
-                lhs.for_each_ident(f);
-                rhs.for_each_ident(f);
+                lhs.walk_names(read, write);
+                rhs.walk_names(read, write);
             }
             Expr::Ternary {
                 cond,
@@ -764,54 +795,50 @@ impl Expr {
                 else_e,
                 ..
             } => {
-                cond.for_each_ident(f);
-                then_e.for_each_ident(f);
-                else_e.for_each_ident(f);
+                cond.walk_names(read, write);
+                then_e.walk_names(read, write);
+                else_e.walk_names(read, write);
             }
             Expr::Call { callee, args, .. } => {
-                f(callee);
+                read(callee);
                 for arg in args {
-                    arg.value.for_each_ident(f);
+                    arg.value.walk_names(read, write);
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
-                receiver.for_each_ident(f);
+                receiver.walk_names(read, write);
                 for arg in args {
-                    arg.value.for_each_ident(f);
+                    arg.value.walk_names(read, write);
                 }
             }
-            Expr::FieldAccess { receiver, .. } => receiver.for_each_ident(f),
+            Expr::FieldAccess { receiver, .. } => receiver.walk_names(read, write),
             Expr::History { target, offset, .. } => {
-                target.for_each_ident(f);
-                offset.for_each_ident(f);
+                target.walk_names(read, write);
+                offset.walk_names(read, write);
             }
-            Expr::Group { inner, .. } => inner.for_each_ident(f),
+            Expr::Group { inner, .. } => inner.walk_names(read, write),
             Expr::If(if_expr) => {
-                if_expr.cond.for_each_ident(f);
-                for s in &if_expr.then_branch {
-                    s.for_each_read_ident(f);
-                }
-                for s in if_expr.else_branch.iter().flatten() {
-                    s.for_each_read_ident(f);
+                if_expr.cond.walk_names(read, write);
+                walk_block(&if_expr.then_branch, [], read, write);
+                if let Some(branch) = &if_expr.else_branch {
+                    walk_block(branch, [], read, write);
                 }
             }
             Expr::Switch(switch) => {
                 if let Some(subject) = &switch.subject {
-                    subject.for_each_ident(f);
+                    subject.walk_names(read, write);
                 }
                 for arm in &switch.arms {
                     if let Some(label) = &arm.label {
-                        label.for_each_ident(f);
+                        label.walk_names(read, write);
                     }
-                    for s in &arm.body {
-                        s.for_each_read_ident(f);
-                    }
+                    walk_block(&arm.body, [], read, write);
                 }
             }
-            Expr::Loop(stmt) => stmt.for_each_read_ident(f),
+            Expr::Loop(stmt) => stmt.walk_names(read, write),
             Expr::Tuple { elements, .. } => {
                 for e in elements {
-                    e.for_each_ident(f);
+                    e.walk_names(read, write);
                 }
             }
         }
@@ -823,167 +850,116 @@ impl Stmt {
     /// blocks), in source order. Assignment/loop-binding targets are not
     /// reads and are not visited (see [`Stmt::for_each_assigned_name`]).
     pub fn for_each_read_ident(&self, f: &mut dyn FnMut(&Ident)) {
-        match self {
-            Stmt::Assign { value, .. } | Stmt::Reassign { value, .. } => value.for_each_ident(f),
-            Stmt::Destructure { value, .. } => value.for_each_ident(f),
-            Stmt::Expr { expr, .. } => expr.for_each_ident(f),
-            Stmt::If(if_stmt) => {
-                if_stmt.cond.for_each_ident(f);
-                for s in &if_stmt.then_branch {
-                    s.for_each_read_ident(f);
+        self.walk_names(f, &mut |_| {});
+    }
+
+    /// Walk declarations at statement scope and writes to names outside its
+    /// nested blocks. A declaration in a branch shadows the outer name for
+    /// the rest of that branch, including any blocks it contains.
+    pub fn for_each_assigned_name(&self, f: &mut dyn FnMut(&Ident)) {
+        self.for_each_outer_write(&mut |name, _| f(name));
+    }
+
+    /// Like [Self::for_each_assigned_name], with a flag for reassignments.
+    pub fn for_each_outer_write(&self, f: &mut dyn FnMut(&Ident, bool)) {
+        let mut locals = Vec::<std::collections::HashSet<&str>>::new();
+        self.walk_names(&mut |_| {}, &mut |event| match event {
+            NameWrite::EnterBlock => locals.push(Default::default()),
+            NameWrite::LeaveBlock => {
+                locals.pop();
+            }
+            NameWrite::Declare(name) => {
+                if let Some(scope) = locals.last_mut() {
+                    scope.insert(&name.name);
+                } else {
+                    f(name, false);
                 }
-                for s in if_stmt.else_branch.iter().flatten() {
-                    s.for_each_read_ident(f);
+            }
+            NameWrite::Reassign(name) => {
+                let root = name.name.split('.').next().unwrap_or(&name.name);
+                if !locals.iter().rev().any(|scope| scope.contains(root)) {
+                    f(name, true);
+                }
+            }
+        });
+    }
+
+    /// Walk reassignments, including in expression blocks.
+    pub fn for_each_reassigned_name(&self, f: &mut dyn FnMut(&Ident)) {
+        self.walk_names(&mut |_| {}, &mut |event| {
+            if let NameWrite::Reassign(name) = event {
+                f(name);
+            }
+        });
+    }
+
+    fn walk_names<'a>(
+        &'a self,
+        read: &mut dyn FnMut(&Ident),
+        write: &mut dyn FnMut(NameWrite<'a>),
+    ) {
+        match self {
+            Stmt::Assign { name, value, .. } => {
+                value.walk_names(read, write);
+                write(NameWrite::Declare(name));
+            }
+            Stmt::Reassign { name, value, .. } => {
+                write(NameWrite::Reassign(name));
+                value.walk_names(read, write);
+            }
+            Stmt::Destructure { targets, value, .. } => {
+                value.walk_names(read, write);
+                for target in targets {
+                    write(NameWrite::Declare(target));
+                }
+            }
+            Stmt::Expr { expr, .. } => expr.walk_names(read, write),
+            Stmt::If(if_stmt) => {
+                if_stmt.cond.walk_names(read, write);
+                walk_block(&if_stmt.then_branch, [], read, write);
+                if let Some(branch) = &if_stmt.else_branch {
+                    walk_block(branch, [], read, write);
                 }
             }
             Stmt::Once(once) => {
                 if let Some(cond) = &once.cond {
-                    cond.for_each_ident(f);
+                    cond.walk_names(read, write);
                 }
-                for s in &once.body {
-                    s.for_each_read_ident(f);
-                }
+                walk_block(&once.body, [], read, write);
             }
             Stmt::For(for_stmt) => {
-                for_stmt.start.for_each_ident(f);
-                for_stmt.end.for_each_ident(f);
+                for_stmt.start.walk_names(read, write);
+                for_stmt.end.walk_names(read, write);
                 if let Some(step) = &for_stmt.step {
-                    step.for_each_ident(f);
+                    step.walk_names(read, write);
                 }
-                for s in &for_stmt.body {
-                    s.for_each_read_ident(f);
-                }
+                walk_block(&for_stmt.body, [&for_stmt.counter], read, write);
             }
             Stmt::ForIn(for_in) => {
-                for_in.iterable.for_each_ident(f);
-                for s in &for_in.body {
-                    s.for_each_read_ident(f);
-                }
+                for_in.iterable.walk_names(read, write);
+                walk_block(
+                    &for_in.body,
+                    for_in.index.iter().chain([&for_in.element]),
+                    read,
+                    write,
+                );
             }
             Stmt::While(while_stmt) => {
-                while_stmt.cond.for_each_ident(f);
-                for s in &while_stmt.body {
-                    s.for_each_read_ident(f);
-                }
+                while_stmt.cond.walk_names(read, write);
+                walk_block(&while_stmt.body, [], read, write);
             }
             Stmt::Switch(switch) => {
                 if let Some(subject) = &switch.subject {
-                    subject.for_each_ident(f);
+                    subject.walk_names(read, write);
                 }
                 for arm in &switch.arms {
                     if let Some(label) = &arm.label {
-                        label.for_each_ident(f);
+                        label.walk_names(read, write);
                     }
-                    for s in &arm.body {
-                        s.for_each_read_ident(f);
-                    }
+                    walk_block(&arm.body, [], read, write);
                 }
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
-        }
-    }
-
-    /// Walk the name of every variable this statement declares or writes —
-    /// `Assign`/`Reassign` targets, destructure targets, and the same inside
-    /// nested blocks. Loop counters and `for..in` bindings are block-local,
-    /// never module-level, so they are not visited.
-    pub fn for_each_assigned_name(&self, f: &mut dyn FnMut(&Ident)) {
-        match self {
-            Stmt::Assign { name, .. } | Stmt::Reassign { name, .. } => f(name),
-            Stmt::Destructure { targets, .. } => {
-                for t in targets {
-                    f(t);
-                }
-            }
-            Stmt::Expr { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
-            Stmt::If(if_stmt) => {
-                for s in if_stmt
-                    .then_branch
-                    .iter()
-                    .chain(if_stmt.else_branch.iter().flatten())
-                {
-                    s.for_each_assigned_name(f);
-                }
-            }
-            Stmt::Once(once) => {
-                for s in &once.body {
-                    s.for_each_assigned_name(f);
-                }
-            }
-            Stmt::For(for_stmt) => {
-                for s in &for_stmt.body {
-                    s.for_each_assigned_name(f);
-                }
-            }
-            Stmt::ForIn(for_in) => {
-                for s in &for_in.body {
-                    s.for_each_assigned_name(f);
-                }
-            }
-            Stmt::While(while_stmt) => {
-                for s in &while_stmt.body {
-                    s.for_each_assigned_name(f);
-                }
-            }
-            Stmt::Switch(switch) => {
-                for arm in &switch.arms {
-                    for s in &arm.body {
-                        s.for_each_assigned_name(f);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Walk the name of every variable this statement *reassigns* (`x := e`),
-    /// including inside nested blocks. Unlike [`Self::for_each_assigned_name`]
-    /// this skips `=` declarations: inside a function body a `=` binds a fresh
-    /// local, but a `:=` targets an outer/module variable — so this identifies
-    /// the module globals a function writes (library-global pruning).
-    pub fn for_each_reassigned_name(&self, f: &mut dyn FnMut(&Ident)) {
-        match self {
-            Stmt::Reassign { name, .. } => f(name),
-            Stmt::Assign { .. }
-            | Stmt::Destructure { .. }
-            | Stmt::Expr { .. }
-            | Stmt::Break { .. }
-            | Stmt::Continue { .. } => {}
-            Stmt::If(if_stmt) => {
-                for s in if_stmt
-                    .then_branch
-                    .iter()
-                    .chain(if_stmt.else_branch.iter().flatten())
-                {
-                    s.for_each_reassigned_name(f);
-                }
-            }
-            Stmt::Once(once) => {
-                for s in &once.body {
-                    s.for_each_reassigned_name(f);
-                }
-            }
-            Stmt::For(for_stmt) => {
-                for s in &for_stmt.body {
-                    s.for_each_reassigned_name(f);
-                }
-            }
-            Stmt::ForIn(for_in) => {
-                for s in &for_in.body {
-                    s.for_each_reassigned_name(f);
-                }
-            }
-            Stmt::While(while_stmt) => {
-                for s in &while_stmt.body {
-                    s.for_each_reassigned_name(f);
-                }
-            }
-            Stmt::Switch(switch) => {
-                for arm in &switch.arms {
-                    for s in &arm.body {
-                        s.for_each_reassigned_name(f);
-                    }
-                }
-            }
         }
     }
 }

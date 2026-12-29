@@ -1005,8 +1005,8 @@ fn resolve_library(
 /// globals that exported code depends on matter, so that display code is dropped.
 /// The rule: keep a global
 /// statement iff a name it assigns is (transitively) read by some library
-/// function body or by another kept global. Everything else — including every
-/// bare expression statement, which binds nothing — is dropped. (Limitation: a
+/// function body or by another kept global. Everything else — including bare
+/// expression statements with no writes — is dropped. (Limitation: a
 /// global expression statement that mutates kept state through a call, e.g. a
 /// top-level `array.push(g, 1)`, is also dropped; function bodies are the
 /// supported place for library logic.)
@@ -1044,26 +1044,25 @@ fn prune_library_globals(
         }
     }
 
-    let reads: Vec<HashSet<String>> = globals
+    let (reads, writes): (Vec<_>, Vec<_>) = globals
         .iter()
-        .map(|s| {
-            let mut set = HashSet::new();
-            s.for_each_read_ident(&mut |i| {
-                set.insert(head(&i.name).to_string());
+        .map(|stmt| {
+            let mut reads = HashSet::new();
+            let mut writes = HashSet::new();
+            stmt.for_each_read_ident(&mut |ident| {
+                reads.insert(head(&ident.name).to_string());
             });
-            set
-        })
-        .collect();
-    let writes: Vec<HashSet<String>> = globals
-        .iter()
-        .map(|s| {
-            let mut set = HashSet::new();
-            s.for_each_assigned_name(&mut |i| {
-                set.insert(head(&i.name).to_string());
+            stmt.for_each_outer_write(&mut |ident, reassign| {
+                let name = head(&ident.name);
+                writes.insert(name.to_string());
+                if reassign {
+                    // Even a write-only reassignment needs its target declared.
+                    reads.insert(name.to_string());
+                }
             });
-            set
+            (reads, writes)
         })
-        .collect();
+        .unzip();
 
     // Fixpoint: keeping a statement makes its reads needed, which can keep
     // an earlier statement on the next pass.

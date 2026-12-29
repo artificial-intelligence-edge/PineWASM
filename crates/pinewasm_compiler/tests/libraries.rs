@@ -483,6 +483,58 @@ export both() => n * 10 + m
 }
 
 #[test]
+fn unread_library_initializers_keep_writes_in_expression_blocks() {
+    let library = r#"//@version=6
+library("L")
+var n = 0
+var m = 0
+var write_only = 0
+unused = if close > 0
+    switch
+        close > 0 =>
+            n += 1
+            m += 2
+            write_only := 1
+            1
+        => 0
+else
+    0
+also_unused = switch
+    close > 0 =>
+        n += 4
+        1
+    => 0
+shadowed_demo = if close > 0
+    n = 1
+    n := 2
+    runtime.error("a local write should not retain demonstration code")
+    n
+else
+    0
+export both() => n * 10 + m
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.both())\n";
+    let run = compile_and_run_with_libraries(
+        main,
+        &libraries,
+        &flat_data(),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(
+        run.compile.as_ref().unwrap().success,
+        "{:?}",
+        run.diagnostics
+    );
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(
+        run.plots[0].values,
+        [52.0, 104.0, 156.0, 208.0].map(Value::Float)
+    );
+}
+
+#[test]
 fn a_top_level_iterable_temporary_is_not_a_library_global() {
     let library = r#"//@version=6
 library("L")
