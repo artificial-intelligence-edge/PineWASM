@@ -1228,6 +1228,24 @@ four times the pinned `libm` logarithm in an optimized build.
 unrounded sum by `1/ln(10)`, so the natural logarithm is never rounded first
 (`crates/pinewasm_num/src/ln/decimal.rs`).
 
+### Exponentials, powers and trigonometric functions
+
+The interpreter and generated modules evaluate `math.exp`, `math.pow`,
+`math.sin`, `math.cos` and `math.tan` in `pinewasm_num`. A table
+reduction retains the low part of the calculation until the final rounding
+step. Near a rounding boundary the implementation uses a fixed-point
+interval with 320 fractional bits. Large angles use a 1,408-bit
+approximation to `2/pi` to select the quadrant. Exact halfway powers
+round to the even significand.
+
+For a power or trigonometric result that an interval cannot decide,
+the pinned math library supplies the fallback. The inverse trigonometric
+functions retain their original implementation. The [rounding tests](../crates/pinewasm_num/tests/rounding.rs)
+check individual inputs against high-precision references. A platform or
+charting service that rounds differently can still differ in the last bit.
+Recompile cached programs and modules together when changing compiler
+versions.
+
 ### `math.random` determinism
 
 The VM owns one deterministic PRNG per run; it consults no clock and no
