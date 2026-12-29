@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `1d03c32e681cfbd5895a1d85426935e1c339db48b1fb0eedf3b04e1858e5c2c8` |
-| `pinewasm_aot_runtime_broker.wasm` | `dfa215338cfd1ce2faaf72c1fd23d9688f6cf09444b59d631f0e57e227ccd281` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `b2074b24963d146e9679a7b712fa6b9c512233ffcaff4152d5b461d22083c871` |
+| `pinewasm_aot_runtime_broker.wasm` | `bd79f1568c0cda94b48c9ba7a1fbe37ab356995350ca9acfb45b8c611cf7b6fb` |
 | `pinewasm_aot_runtime_ta.wasm` | `5abdd21dcc6951ff7e1660c3ff43d28db269588d7de7ad3ae1c6e0c52c7971ee` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -871,9 +871,9 @@ calculated close minus one millisecond on the exchange clock, using the same
 calendar as the interpreter. In months, a daily bar is dated by the day
 that it covers instead, when the session lies within one local day (see
 [Exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
-A week starts on Monday; `n` weeks are
-blocks counted from the first Monday of the year that holds the week's
-Monday, so they restart each year; `n` months divide the absolute month index
+A week begins after the longest declared weekly break, with Monday as the
+default. Blocks of `n` weeks restart annually on the corresponding shifted
+Monday calendar. Blocks of `n` months divide the absolute month index
 (`year * 12 + month - 1`) by `n`, so `3M` is calendar quarters and `12M`
 calendar years, while `5M` does not restart each year. Gaps and lookahead work
 as for a fixed width. Around the clock, a daily bar stamped at 14:30 UTC

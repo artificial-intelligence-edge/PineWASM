@@ -634,8 +634,9 @@ between two observed sessions counts as a holiday. A completed week or
 month can therefore close on Thursday when the final Friday had no bars.
 
 Outside the data the calendar and the session's weekday mask supply
-estimates. Weeks follow the existing Monday anchor, and multiweek blocks
-restart at the first Monday of each year. A projected day on a continuous
+estimates. Weeks start after the longest break in the declared trading week,
+or on Monday when the session does not specify a weekly break. Multiweek blocks
+restart with the first week on the corresponding shifted calendar each year. A projected day on a continuous
 feed ends at the next local midnight. Fixed multi-day widths and the offsets
 of an overnight session keep nominal stepping. On a chart of a day or more, a split session such as
 `0900-1130,1230-1500:23456` follows its weekdays like a single one. On an intraday
@@ -691,9 +692,9 @@ bar stamped in the evening of `2100-2300,0900-1500` covers the next day. A Frida
 evening covers Saturday, also where the trading day is Monday's (**verified**:
 `a_month_holds_its_last_day_for_every_stamp`).
 
-Weeks start on Monday and hold the bars that close in them. So a daily Sunday bar
-stamped at the session's open, which closes on Monday, starts the week of that
-Monday (**verified**: `a_week_holds_the_bars_that_close_in_it`).
+Weeks hold the bars that close in them. They start after the longest declared
+weekly break, for example on Sunday with `1000-1500:12345`. With the Monday
+default, a daily Sunday bar that closes on Monday starts Monday's week.
 
 Around the clock on all days (`24x7`) a daily bar is dated by its close in months too. Stamped at
 00:00 UTC on an exchange east of Greenwich, or at local midnight on the day that the
@@ -2216,9 +2217,9 @@ selector.
   buckets open on the hour and `240` buckets at 00:00, 04:00, ... whatever
   bar the feed starts on. On a day session they walk from the session's open
   instead (see [Exchange time zones and sessions](#exchange-time-zones-and-sessions)). A width of a day or more, such as `7D`, walks from
-  local midnight of the first bar's day. `W` requests use Monday
-  calendar weeks; multiweek blocks restart at the first Monday of the year
-  containing that week's Monday. Host `tradingDay` date identities are used
+  local midnight of the first bar's day. `W` requests use the declared
+  trading week's start, with Monday as the default. Multiweek blocks use
+  the annual restart of the corresponding shifted Monday calendar. Host `tradingDay` date identities are used
   without a second timezone conversion; without them each bar has the day
   described in [Exchange time zones and sessions](#exchange-time-zones-and-sessions).
   Only the bars that the run executes are grouped, so `max_bars` leaves the

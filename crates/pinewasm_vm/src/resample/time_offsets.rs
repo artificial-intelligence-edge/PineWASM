@@ -31,8 +31,8 @@ impl TimeframeBuckets {
         )
     }
 
-    /// A week id counts weeks from Monday 1970-01-05. Every block of
-    /// multiple weeks stops at the first Monday of the following year.
+    /// Week IDs count weeks from Monday 1970-01-05 on the shifted calendar.
+    /// Convert the start and end back to the exchange's dates.
     fn dates(self, id: i64) -> Option<Dates> {
         match self {
             Self::Fixed {
@@ -41,9 +41,9 @@ impl TimeframeBuckets {
                 start: id,
                 end: id + 1,
             }),
-            Self::Weeks { weeks, .. } => Some(Dates {
-                start: id * 7 + 4,
-                end: week_end(id, weeks),
+            Self::Weeks { weeks, offset, .. } => Some(Dates {
+                start: id * 7 + 4 - offset,
+                end: week_end(id, weeks) - offset,
             }),
             Self::Months { months, .. } => {
                 let index = id * months;
@@ -89,7 +89,7 @@ impl TimeframeBuckets {
                 start: period.start + steps * 7,
                 end: period.end + steps * 7,
             }),
-            Self::Weeks { weeks, .. } => {
+            Self::Weeks { weeks, offset, .. } => {
                 // The short final block of a year counts as one step too.
                 let mut range = period;
                 for _ in 0..steps.unsigned_abs() {
@@ -98,7 +98,7 @@ impl TimeframeBuckets {
                     } else {
                         range.end
                     };
-                    range = self.dates(week_bucket_of_day(day, weeks))?;
+                    range = self.dates(week_bucket_of_day(day + offset, weeks))?;
                 }
                 Some(range)
             }
@@ -340,7 +340,7 @@ impl TimeframeBuckets {
             grid.local(instant).div_euclid(DAY_MS)
         };
         match self {
-            Self::Weeks { weeks, .. } => Some(week_bucket_of_day(day, weeks)),
+            Self::Weeks { weeks, offset, .. } => Some(week_bucket_of_day(day + offset, weeks)),
             Self::Months { months, .. } => {
                 let (year, month, _) = civil_from_days(day);
                 Some(super::month_bucket_id(year, month, months))

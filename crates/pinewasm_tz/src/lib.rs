@@ -822,6 +822,14 @@ impl SessionShape {
         }
     }
 
+    /// Days to add to a trading date before looking it up in the Monday-based
+    /// week calendar. In the absence of a declared weekly break, use Monday.
+    pub fn week_offset(self) -> i64 {
+        self.trading_day()
+            .and_then(TradingDay::first_weekday)
+            .map_or(0, weekday_to_monday)
+    }
+
     /// The first date after the weekly or monthly chart bar that covers the
     /// trading day `day`.
     ///
@@ -846,7 +854,7 @@ impl SessionShape {
         });
         let start = day.saturating_sub((weekday_of(day) - first).rem_euclid(7));
         // The Monday nearest to that start tells which block of weeks it is.
-        let to_monday = (MONDAY + 3 - first).rem_euclid(7) - 3;
+        let to_monday = weekday_to_monday(first);
         let monday = start.saturating_add(to_monday);
         let block = week_bucket_of_day(monday, weeks);
         if block == week_bucket_of_day(monday, 1) {
@@ -1310,6 +1318,11 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 }
 
 /// The weekday of `days` since 1970-01-01, 0 for Sunday.
+/// Shift a declared week start to its nearest Monday.
+fn weekday_to_monday(weekday: i64) -> i64 {
+    (4 - weekday).rem_euclid(7) - 3
+}
+
 fn weekday_of(days: i64) -> i64 {
     // 1970-01-01 was a Thursday.
     (days + 4).rem_euclid(7)

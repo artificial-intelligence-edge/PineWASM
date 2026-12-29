@@ -2000,6 +2000,7 @@ fn calendar_buckets(
     let by_day = chart_seconds == 86_400 && matches!(calendar, Calendar::Months(_));
     let covered = exchange.session.daily_hours().filter(|_| by_day);
     let period = exchange.calendar_period();
+    let week_offset = exchange.session.week_offset();
     for bar in 0..bars {
         let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
         let dated = |day: i64| (day.saturating_mul(86_400_000), 0);
@@ -2021,7 +2022,7 @@ fn calendar_buckets(
         };
         store_i64(
             lane_addr(out, bar),
-            calendar_bucket_id(instant, offset, calendar),
+            calendar_bucket_id(instant, offset, calendar, week_offset),
         );
     }
     Ok(())

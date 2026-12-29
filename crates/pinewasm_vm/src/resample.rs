@@ -917,13 +917,13 @@ pub(crate) fn host_timeframe_key(tf: &str) -> Option<(i64, CalendarAlignment)> {
     Some((seconds, calendar))
 }
 
-/// Monday-based calendar weeks, with multiweek blocks restarted at the first
-/// Monday of the year containing that week's Monday. A week crossing New Year
-/// is grouped by the year that contains its Monday. Host trading days are UTC date
-/// identities. Without them, `BarDates` dates a bar.
+/// Calendar weeks beginning after the exchange's declared weekly break.
+/// Multiweek blocks follow the annual restart of the corresponding Monday
+/// calendar. Host trading days are UTC date identities. Without them,
+/// `BarDates` dates a bar.
 pub fn resample_calendar_weeks(data: &MarketData, weeks: u32) -> Resampled {
-    let (weeks, dates) = (i64::from(weeks.max(1)), BarDates::in_weeks(data));
-    resample_by_bucket(data, |i| week_bucket_of_day(dates.of(data, i), weeks))
+    let buckets = TimeframeBuckets::resolved(data, 0, CalendarAlignment::Weeks(weeks));
+    resample_by_bucket(data, |i| buckets.bucket_id(data, i))
 }
 
 impl MarketData {
@@ -1222,7 +1222,11 @@ enum TimeframeBuckets {
     /// Calendar months ([`resample_calendar_months`]).
     Months { months: i64, dates: BarDates },
     /// Calendar weeks ([`resample_calendar_weeks`]).
-    Weeks { weeks: i64, dates: BarDates },
+    Weeks {
+        weeks: i64,
+        dates: BarDates,
+        offset: i64,
+    },
 }
 
 impl TimeframeBuckets {
@@ -1244,6 +1248,7 @@ impl TimeframeBuckets {
             CalendarAlignment::Weeks(count) => Self::Weeks {
                 weeks: i64::from(count.max(1)),
                 dates: BarDates::in_weeks(data),
+                offset: data.session_shape().week_offset(),
             },
             CalendarAlignment::Fixed => {
                 let step_ms = fixed_step_ms(seconds);
@@ -1274,7 +1279,11 @@ impl TimeframeBuckets {
             } => fixed_id_at(data, data.time_at(i), step_ms, first_offset),
             Self::Session { session, width_ms } => session_bucket_open(data, session, width_ms, i),
             Self::Months { months, dates } => calendar_month_bucket_id(dates, data, i, months),
-            Self::Weeks { weeks, dates } => week_bucket_of_day(dates.of(data, i), weeks),
+            Self::Weeks {
+                weeks,
+                dates,
+                offset,
+            } => week_bucket_of_day(dates.of(data, i) + offset, weeks),
         }
     }
 }

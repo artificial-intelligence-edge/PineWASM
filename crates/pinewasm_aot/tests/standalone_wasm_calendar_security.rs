@@ -5,8 +5,8 @@
 //! dated by its calculated close minus one millisecond (the request carries no
 //! `timeClose` or `tradingDay` lane), read on the exchange's clock, but a daily bar
 //! is in the month of the day it covers when the session lies within one local
-//! day; weeks start on Monday, `n` weeks restart at the first Monday of
-//! each year, and `n` months follow the absolute month index. Every test here
+//! day. Weekly buckets follow the declared exchange week, and `n` months
+//! follow the absolute month index. Every test here
 //! runs the interpreter over the same bars, timeframe, timezone and session
 //! and compares bar for bar: the plot lanes and, from a strategy module, the
 //! trades and the net profit. Where the interpreter refuses to group, the
@@ -478,6 +478,26 @@ fn calendar_literals_group_bars_as_the_interpreter_does() {
         }
     }
     assert!(traded > 500, "the fixtures must trade: {traded}");
+}
+
+#[test]
+fn a_sunday_exchange_week_matches_the_interpreter() {
+    // Sunday January 5, 2025 at 10:00 in Riyadh (07:00 UTC).
+    let first = 1_736_060_400_000_i64;
+    let bars = bars_at(
+        (0..42)
+            .filter(|day| day % 7 < 5)
+            .flat_map(|day| (0..5).map(move |hour| first + day * DAY + hour * HOUR)),
+    );
+    let exchange = Exchange {
+        timezone: "Asia/Riyadh",
+        session: "1000-1500:12345",
+    };
+    for timeframe in ["W", "2W"] {
+        let source = literal_source(timeframe);
+        let wasm = build(&source).expect("standalone strategy");
+        assert_matches(&source, &wasm, &bars, "60", exchange, &[]);
+    }
 }
 
 #[test]

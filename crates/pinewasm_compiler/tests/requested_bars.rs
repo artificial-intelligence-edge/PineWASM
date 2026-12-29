@@ -156,7 +156,7 @@ fn a_month_holds_its_last_day_for_every_stamp() {
     }
 }
 
-/// A week starts on Monday and holds the bars that close in it. A daily bar closes
+/// A week holds the bars that close in it, using the session's week start. A daily bar closes
 /// 24 hours after its stamp, so a Sunday bar stamped at the session's open starts
 /// the week of the Monday after it. The month rule does not move it.
 #[test]
@@ -170,6 +170,7 @@ fn a_week_holds_the_bars_that_close_in_it() {
         for hours in ["1000-1500:12345", "1000-1500", "1000-1500:23456"] {
             let times = days.iter().map(|day| day * DAY + stamp).collect();
             let data = feed(times, "1D", "Asia/Riyadh", hours);
+            let sunday_starts = sunday_starts || hours.ends_with(":12345");
             let starts = |bar: &usize| *bar == 0 || bar % 5 == usize::from(!sunday_starts);
             for (bar, values) in values(&program, &data).iter().enumerate() {
                 let first = (0..=bar).rfind(starts).expect("a start");
@@ -180,6 +181,44 @@ fn a_week_holds_the_bars_that_close_in_it() {
                 ];
                 assert_eq!(*values, expected.map(Some), "{hours} {stamp}: {bar}");
             }
+        }
+    }
+}
+
+#[test]
+fn sunday_to_thursday_sessions_group_hourly_bars_into_sunday_weeks() {
+    let source = r#"plot(request.security(syminfo.tickerid, "W", open, lookahead=barmerge.lookahead_on))
+plot(time("W"))
+plot(timeframe.change("W") ? 1 : 0)
+plot(time("W", timeframe_bars_back=1))
+"#;
+    let program = program(source);
+    let sunday = SEPTEMBER_21 - 1;
+    let times: Vec<_> = [0, 7, 14]
+        .into_iter()
+        .flat_map(|week| week..week + 5)
+        .flat_map(|day| (7..12).map(move |hour| (sunday + day) * DAY + hour * HOUR))
+        .collect();
+    let mut data = feed(times.clone(), "60", "Asia/Riyadh", "1000-1500:12345");
+    for clock in ["calculated", "closes", "trading day"] {
+        if clock == "closes" {
+            data.time_close = times.iter().map(|time| time + HOUR).collect();
+        }
+        if clock == "trading day" {
+            data.trading_day = times
+                .iter()
+                .map(|time| time.div_euclid(DAY) * DAY)
+                .collect();
+        }
+        for (bar, actual) in values(&program, &data).iter().enumerate() {
+            let first = bar / 25 * 25;
+            let expected = [
+                Some(data.open[first]),
+                Some(times[first] as f64),
+                Some(f64::from(u8::from(bar > 0 && bar == first))),
+                Some((times[first] - 7 * DAY) as f64),
+            ];
+            assert_eq!(*actual, expected, "{clock}: bar {bar}");
         }
     }
 }
@@ -279,12 +318,11 @@ fn the_calendar_of_a_request_is_that_of_a_chart_of_its_timeframe() {
             weeks.push(expected.iter().map(|bar| bar[2]).collect::<Vec<_>>());
         }
     }
-    // A Sunday that closes on Sunday ends a week, and one that closes a day after
-    // it opens starts the next.
-    assert_ne!(weeks[0], weeks[2]);
-    assert_eq!(weeks[2], weeks[4]);
-    // The trading days say the same as the closing times.
-    assert!(weeks[1..].iter().all(|week| *week == weeks[2]));
+    // Sunday starts the week with each source of trading dates and closes.
+    let expected: Vec<_> = (0..days.len())
+        .map(|bar| Some(f64::from(u8::from(bar > 0 && bar % 5 == 0))))
+        .collect();
+    assert!(weeks.iter().all(|week| *week == expected));
 }
 
 /// With the host's trading days a requested bar has the one on which it opens,
