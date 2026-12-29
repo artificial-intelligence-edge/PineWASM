@@ -20,6 +20,12 @@
 //! Output: a human-readable table plus one `pinewasm-profile-json:{...}` line for
 //! scripting.
 
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+
 use pinewasm_compiler::{
     compile_and_run_with_libraries, compile_with_libraries, CompileOptions, CompileResult,
     MarketData, PhaseTimings, RunOptions,
@@ -109,6 +115,19 @@ fn parse_args() -> Result<Invocation, String> {
     Ok(Invocation::Profile(args))
 }
 
+fn timestamp_ms(value: f64) -> i64 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "CSV timestamps discard fractional units before scaling and saturate at the i64 limits."
+    )]
+    let raw = value as i64;
+    if raw.unsigned_abs() < 10_000_000_000 {
+        raw * 1000
+    } else {
+        raw
+    }
+}
+
 /// Load a `time,open,high,low,close[,volume]` CSV (header required; seconds
 /// or milliseconds timestamps). The `csv` crate handles quoting, escaped
 /// delimiters, CRLF input, and record-length validation; this helper only
@@ -148,12 +167,7 @@ fn load_csv(path: &str) -> Result<MarketData, String> {
                 .parse::<f64>()
                 .map_err(|error| format!("csv `{path}` record {}: bad {name}: {error}", index + 1))
         };
-        let raw_time = get(time_col, "time")? as i64;
-        data.time.push(if raw_time.abs() < 10_000_000_000 {
-            raw_time * 1000
-        } else {
-            raw_time
-        });
+        data.time.push(timestamp_ms(get(time_col, "time")?));
         data.open.push(get(open_col, "open")?);
         data.high.push(get(high_col, "high")?);
         data.low.push(get(low_col, "low")?);
@@ -164,17 +178,18 @@ fn load_csv(path: &str) -> Result<MarketData, String> {
     Ok(data)
 }
 
-fn synthetic_data(n: usize) -> MarketData {
+fn synthetic_data(n: u32) -> MarketData {
     let mut data = MarketData::default();
     for i in 0..n {
         // Deterministic wobble so indicators have signal to chew on.
-        let base = 100.0 + (i as f64) * 0.05 + ((i as f64) * 0.7).sin() * 2.0;
+        let base = 100.0 + f64::from(i) * 0.05 + (f64::from(i) * 0.7).sin() * 2.0;
         data.open.push(base);
         data.high.push(base + 1.0);
         data.low.push(base - 1.0);
-        data.close.push(base + ((i as f64) * 1.3).cos() * 0.5);
-        data.volume.push(1000.0 + (i % 97) as f64 * 10.0);
-        data.time.push(1_000_000_000_000 + (i as i64) * 86_400_000);
+        data.close.push(base + (f64::from(i) * 1.3).cos() * 0.5);
+        data.volume.push(1000.0 + f64::from(i % 97) * 10.0);
+        data.time
+            .push(1_000_000_000_000 + i64::from(i) * 86_400_000);
     }
     data
 }
@@ -196,6 +211,11 @@ fn median(values: &mut [f64]) -> f64 {
 
 fn print_row(label: &str, ms: f64, total: f64) {
     let pct = if total > 0.0 { ms / total * 100.0 } else { 0.0 };
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "The bar chart rounds to whole cells, saturates negative widths to zero and caps output at 50 cells."
+    )]
     let bar_len = (pct / 2.0).round() as usize;
     println!(
         "  {label:<12} {ms:>10.2} ms  {pct:>5.1}%  {}",
@@ -398,5 +418,20 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timestamp_ms;
+    #[test]
+    fn csv_timestamps_truncate_before_scaling_without_signed_abs_overflow() {
+        assert_eq!(timestamp_ms(1.75), 1000);
+        assert_eq!(timestamp_ms(-1.75), -1000);
+        assert_eq!(timestamp_ms(10_000_000_000.0), 10_000_000_000);
+        assert_eq!(timestamp_ms(-10_000_000_000.0), -10_000_000_000);
+        assert_eq!(timestamp_ms(f64::MIN), i64::MIN);
+        assert_eq!(timestamp_ms(f64::MAX), i64::MAX);
+        assert_eq!(timestamp_ms(f64::NAN), 0);
     }
 }
