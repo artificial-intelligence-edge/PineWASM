@@ -6,6 +6,7 @@
 
 use pinewasm_span::Span;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -860,11 +861,11 @@ impl Stmt {
         self.for_each_outer_write(&mut |name, _| f(name));
     }
 
-    /// Like [Self::for_each_assigned_name], with a flag for reassignments.
+    /// Like [`Self::for_each_assigned_name`], with a flag for reassignments.
     pub fn for_each_outer_write(&self, f: &mut dyn FnMut(&Ident, bool)) {
-        let mut locals = Vec::<std::collections::HashSet<&str>>::new();
+        let mut locals = Vec::<HashSet<&str>>::new();
         self.walk_names(&mut |_| {}, &mut |event| match event {
-            NameWrite::EnterBlock => locals.push(Default::default()),
+            NameWrite::EnterBlock => locals.push(HashSet::new()),
             NameWrite::LeaveBlock => {
                 locals.pop();
             }

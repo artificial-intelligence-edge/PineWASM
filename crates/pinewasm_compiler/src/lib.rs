@@ -1044,40 +1044,53 @@ fn prune_library_globals(
         }
     }
 
-    let (reads, writes): (Vec<_>, Vec<_>) = globals
+    struct Names {
+        reads: HashSet<String>,
+        declares: HashSet<String>,
+        reassigns: HashSet<String>,
+    }
+
+    let names: Vec<_> = globals
         .iter()
         .map(|stmt| {
-            let mut reads = HashSet::new();
-            let mut writes = HashSet::new();
+            let mut names = Names {
+                reads: HashSet::new(),
+                declares: HashSet::new(),
+                reassigns: HashSet::new(),
+            };
             stmt.for_each_read_ident(&mut |ident| {
-                reads.insert(head(&ident.name).to_string());
+                names.reads.insert(head(&ident.name).to_string());
             });
             stmt.for_each_outer_write(&mut |ident, reassign| {
-                let name = head(&ident.name);
-                writes.insert(name.to_string());
-                if reassign {
-                    // Even a write-only reassignment needs its target declared.
-                    reads.insert(name.to_string());
-                }
+                let targets = if reassign {
+                    &mut names.reassigns
+                } else {
+                    &mut names.declares
+                };
+                targets.insert(head(&ident.name).to_string());
             });
-            (reads, writes)
+            names
         })
-        .unzip();
+        .collect();
 
-    // Fixpoint: keeping a statement makes its reads needed, which can keep
-    // an earlier statement on the next pass.
+    // Reads need the declaration and its writes. A write-only target only
+    // needs a declaration, so it does not pull in unrelated demonstration code.
+    let mut needs_declaration = HashSet::new();
     let mut keep = vec![false; globals.len()];
     loop {
         let mut changed = false;
-        for i in 0..globals.len() {
-            if keep[i] || writes[i].is_disjoint(&needed) {
+        for (kept, names) in keep.iter_mut().zip(&names) {
+            if *kept
+                || (names.declares.is_disjoint(&needed)
+                    && names.declares.is_disjoint(&needs_declaration)
+                    && names.reassigns.is_disjoint(&needed))
+            {
                 continue;
             }
-            keep[i] = true;
+            *kept = true;
             changed = true;
-            for name in &reads[i] {
-                needed.insert(name.clone());
-            }
+            needed.extend(names.reads.iter().cloned());
+            needs_declaration.extend(names.reassigns.iter().cloned());
         }
         if !changed {
             break;

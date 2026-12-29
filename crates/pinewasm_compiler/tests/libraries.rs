@@ -511,6 +511,9 @@ shadowed_demo = if close > 0
     n
 else
     0
+if close > 0
+    write_only := 2
+    runtime.error("a write-only dependency needs only its declaration")
 export both() => n * 10 + m
 "#;
     let libraries = [("me/L/1".to_owned(), library.to_owned())];
