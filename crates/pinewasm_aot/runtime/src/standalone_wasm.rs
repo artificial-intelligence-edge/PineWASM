@@ -1997,10 +1997,11 @@ fn calendar_buckets(
     let zone = exchange.calendar_grouping(calendar)?;
     let chart_seconds = exchange.chart.seconds;
     // What dates a bar (`BarDates` in the interpreter's resampler).
-    let by_day = chart_seconds == 86_400 && matches!(calendar, Calendar::Months(_));
+    let by_day = chart_seconds == 86_400
+        && (matches!(calendar, Calendar::Months(_)) || exchange.session.has_explicit_week());
     let covered = exchange.session.daily_hours().filter(|_| by_day);
     let period = exchange.calendar_period();
-    let week_offset = exchange.session.week_offset();
+    let week = exchange.session.week_calendar();
     for bar in 0..bars {
         let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
         let dated = |day: i64| (day.saturating_mul(86_400_000), 0);
@@ -2022,7 +2023,7 @@ fn calendar_buckets(
         };
         store_i64(
             lane_addr(out, bar),
-            calendar_bucket_id(instant, offset, calendar, week_offset),
+            calendar_bucket_id(instant, offset, calendar, week),
         );
     }
     Ok(())

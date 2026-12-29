@@ -25,8 +25,7 @@
 //! `1W`/`1M` and fixed-width `7D`/`30D`.
 
 use pinewasm_tz::{
-    week_bucket_of_day, CalendarPeriod, DaySession, SessionBucket, SessionMiss, SessionShape,
-    TradingDay,
+    CalendarPeriod, DaySession, SessionBucket, SessionMiss, SessionShape, TradingDay,
 };
 
 mod time_offsets;
@@ -827,6 +826,17 @@ pub(crate) enum BarDates {
 
 impl BarDates {
     fn in_weeks(data: &MarketData) -> Self {
+        // An explicit exchange week can end at a change of schedule. An
+        // unstamped daily bar must stay on the date the session covers.
+        let shape = data.session_shape();
+        if data.time_close.is_empty()
+            && shape.has_explicit_week()
+            && timeframe_in_seconds(&data.timeframe) == 86_400
+        {
+            if let Some(hours) = shape.daily_hours() {
+                return Self::Covered(hours);
+            }
+        }
         match data.calendar_period() {
             Some(period) if data.time_close.is_empty() => Self::Last(data.session_shape(), period),
             _ => Self::Close,
@@ -1225,7 +1235,7 @@ enum TimeframeBuckets {
     Weeks {
         weeks: i64,
         dates: BarDates,
-        offset: i64,
+        calendar: pinewasm_tz::WeekCalendar,
     },
 }
 
@@ -1248,7 +1258,7 @@ impl TimeframeBuckets {
             CalendarAlignment::Weeks(count) => Self::Weeks {
                 weeks: i64::from(count.max(1)),
                 dates: BarDates::in_weeks(data),
-                offset: data.session_shape().week_offset(),
+                calendar: data.session_shape().week_calendar(),
             },
             CalendarAlignment::Fixed => {
                 let step_ms = fixed_step_ms(seconds);
@@ -1282,8 +1292,8 @@ impl TimeframeBuckets {
             Self::Weeks {
                 weeks,
                 dates,
-                offset,
-            } => week_bucket_of_day(dates.of(data, i) + offset, weeks),
+                calendar,
+            } => calendar.bounds(dates.of(data, i), weeks).0,
         }
     }
 }

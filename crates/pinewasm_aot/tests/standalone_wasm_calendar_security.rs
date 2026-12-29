@@ -1433,3 +1433,38 @@ fn a_weekly_bar_ending_in_june_stays_in_june() {
     let data = market_data(&bars, "1W", exchange.timezone, exchange.session);
     assert_eq!(data.time_close_at(0), 1_719_604_800_000);
 }
+
+#[test]
+fn explicit_weeks_use_the_feed_anchor_and_the_dated_change() {
+    let monday = 20_458_i64; // 2026-01-05
+    for source in [
+        counts_source(&["1W".into(), "2W".into(), "3W".into(), "1M".into()]),
+        literal_source("1W"),
+    ] {
+        let wasm = build(&source).expect("calendar requests");
+        for session in [
+            "1;1000-1500",
+            "1;1000-1500:12345",
+            "1;1000-1500:12345#20260105/2;1000-1500:23456",
+        ] {
+            let exchange = Exchange {
+                timezone: "UTC+3",
+                session,
+            };
+            for (tf, per_day, stamp) in [
+                ("60", 5, 7 * HOUR),
+                ("1D", 1, -3 * HOUR),
+                ("1D", 1, 7 * HOUR),
+            ] {
+                let days = (monday - 29..monday + 28).filter(|day| {
+                    let offset = i64::from(!session.contains('#') || *day < monday);
+                    (day - monday + offset).rem_euclid(7) < 5
+                });
+                let bars = bars_at(
+                    days.flat_map(|day| (0..per_day).map(move |h| day * DAY + stamp + h * HOUR)),
+                );
+                assert_matches(&source, &wasm, &bars, tf, exchange, &[]);
+            }
+        }
+    }
+}

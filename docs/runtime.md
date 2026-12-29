@@ -540,8 +540,23 @@ session specification on the exchange's clock (`"24x7"`, `"0930-1600"`,
 `1` for Sunday to `7` for Saturday. A session that opens the evening before
 trades on the day on which it ends, so `"1700-1600:23456"` runs from Sunday
 17:00 to Friday 16:00. A session without them trades all seven days,
-so an exchange that closes at the weekend needs `"0930-1600:23456"`. Where a
-higher-timeframe bucket starts depends on the
+so an exchange that closes at the weekend needs `"0930-1600:23456"`.
+
+For a single daytime period the host can set the first weekday separately.
+For example, `"1;1000-1500"` starts weeks on Sunday and still trades every
+day. In `"1;1000-1500:12345"` the last trading day is Thursday. The first
+weekday must be in the trading mask. Without a prefix, the first day after
+the longest weekly break starts the week. If every day trades, use Monday.
+
+One dated change of weekdays is supported when the hours stay the same.
+For example, `"1;1000-1500:12345#20260105/2;1000-1500:23456"` switches from
+Sunday to Monday weeks on January 5, 2026. A midweek date takes effect on
+the next occurrence of the new first weekday. The previous week can be
+short. Both schedules require an explicit first weekday. The prefix and
+dated change apply only to host metadata. A Pine session argument to
+`time()` or `time_close()` keeps its usual grammar.
+
+Where a higher-timeframe bucket starts depends on the
 session: intraday buckets start at the session's
 open, and a session that opens the evening before belongs to the next day. Until
 the bucket start is settled for each case, `time(timeframe)`,
@@ -634,9 +649,8 @@ between two observed sessions counts as a holiday. A completed week or
 month can therefore close on Thursday when the final Friday had no bars.
 
 Outside the data the calendar and the session's weekday mask supply
-estimates. Weeks start after the longest break in the declared trading week,
-or on Monday when the session does not specify a weekly break. Multiweek blocks
-restart with the first week on the corresponding shifted calendar each year. A projected day on a continuous
+estimates. Multiweek blocks restart with the first week on the corresponding
+shifted calendar each year. A projected day on a continuous
 feed ends at the next local midnight. Fixed multi-day widths and the offsets
 of an overnight session keep nominal stepping. On a chart of a day or more, a split session such as
 `0900-1130,1230-1500:23456` follows its weekdays like a single one. On an intraday
@@ -692,9 +706,10 @@ bar stamped in the evening of `2100-2300,0900-1500` covers the next day. A Frida
 evening covers Saturday, also where the trading day is Monday's (**verified**:
 `a_month_holds_its_last_day_for_every_stamp`).
 
-Weeks hold the bars that close in them. They start after the longest declared
-weekly break, for example on Sunday with `1000-1500:12345`. With the Monday
-default, a daily Sunday bar that closes on Monday starts Monday's week.
+Weeks normally hold the bars that close in them. With a first-day prefix,
+a daily bar without a supplied close is dated by the day that it covers.
+A host trading date takes precedence in both cases. A Sunday-to-Thursday
+session such as `1000-1500:12345` starts its week on Sunday.
 
 Around the clock on all days (`24x7`) a daily bar is dated by its close in months too. Stamped at
 00:00 UTC on an exchange east of Greenwich, or at local midnight on the day that the

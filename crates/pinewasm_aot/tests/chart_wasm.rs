@@ -641,6 +641,44 @@ fn assert_agrees(reference: &RunOutcome, chart: &ChartRun, context: &str) -> Agr
     agreement(reference, chart).unwrap_or_else(|why| panic!("{context}: {why}"))
 }
 
+#[test]
+fn explicit_weeks_follow_the_host_on_a_linked_chart() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Weekly calendar")
+plot(request.security(syminfo.tickerid, "1W", open, lookahead = barmerge.lookahead_on))
+plot(time("1W"))
+plot(timeframe.change("1W") ? 1 : 0)
+plot(time_close("1W"))
+"#,
+    );
+    let module = compile_chart_wasm_program(&program).expect("linked chart");
+    let options = RunOptions::default();
+    let monday = 20_458_i64; // 2026-01-05
+    for session in [
+        "1;1000-1500",
+        "1;1000-1500:12345",
+        "1;1000-1500:12345#20260105/2;1000-1500:23456",
+    ] {
+        let times: Vec<_> = (monday - 15..monday + 14)
+            .filter(|day| {
+                let offset = i64::from(!session.contains('#') || *day < monday);
+                (day - monday + offset).rem_euclid(7) < 5
+            })
+            .flat_map(|day| (7..12).map(move |h| day * 86_400_000 + h * 3_600_000))
+            .collect();
+        let mut data = synthetic_data(times.len());
+        data.time = times;
+        data.timeframe = "60".into();
+        data.syminfo.session_hours = session.into();
+        data.syminfo.timezone = "Asia/Riyadh".into();
+        let expected = run(&program, &data, &options);
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        let actual = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&expected, &actual, data.time.len(), session);
+    }
+}
+
 /// Compile `source` as a linked chart module and require it to match the
 /// interpreter over each of `bar_counts` bars. Returns the module.
 fn assert_source_matches(source: &str, options: &RunOptions, bar_counts: &[usize]) -> AotModule {

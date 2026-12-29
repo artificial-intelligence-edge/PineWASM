@@ -58,7 +58,7 @@ impl Calendar {
 /// The calendar bucket of the bar's date on the exchange clock, read at
 /// `instant` (epoch milliseconds) with the given offset east of UTC.
 ///
-/// `week_offset` puts the exchange's week start on the Monday calendar.
+/// The exchange calendar maps the start of each trading week to Monday.
 /// `n` weeks are blocks counted from the first Monday of the shifted year,
 /// so they restart every year. `n` months are the absolute month index
 /// `year * 12 + month - 1` divided by `n`, so they do not.
@@ -66,15 +66,13 @@ pub(crate) fn calendar_bucket_id(
     instant: i64,
     offset_seconds: i64,
     calendar: Calendar,
-    week_offset: i64,
+    week: pinewasm_tz::WeekCalendar,
 ) -> i64 {
     let day = instant
         .saturating_add(offset_seconds.saturating_mul(1000))
         .div_euclid(DAY_MS);
     match calendar {
-        Calendar::Weeks(weeks) => {
-            pinewasm_tz::week_bucket_of_day(day + week_offset, i64::from(weeks))
-        }
+        Calendar::Weeks(weeks) => week.bounds(day, i64::from(weeks)).0,
         Calendar::Months(months) => {
             let (year, month, _) = pinewasm_tz::civil_from_days(day);
             year.saturating_mul(12)

@@ -803,3 +803,142 @@ fn reading_the_close_time_does_not_change_when_a_price_appears() {
         }
     }
 }
+
+#[test]
+fn explicit_sunday_weeks_agree_on_hourly_and_daily_charts() {
+    let script = program(
+        r#"
+plot(request.security(syminfo.tickerid, "1W", open, lookahead = barmerge.lookahead_on))
+plot(time("1W"))
+plot(timeframe.change("1W") ? 1 : 0)
+plot(time_close("1W"))
+"#,
+    );
+    let sunday = 20_093; // 2025-01-05
+    for (tf, per_day, stamp) in [
+        ("60", 5, 7 * HOUR),
+        ("1D", 1, -3 * HOUR),
+        ("1D", 1, 0),
+        ("1D", 1, 7 * HOUR),
+    ] {
+        for session in ["1;1000-1500:12345", "1;1000-1500"] {
+            let times = (sunday..sunday + 21)
+                .filter(|day| (day - sunday) % 7 < 5)
+                .flat_map(|day| (0..per_day).map(move |h| day * DAY + stamp + h * HOUR))
+                .collect();
+            let data = feed(times, tf, "Asia/Riyadh", session);
+            let width = usize::try_from(5 * per_day).expect("bars per week");
+            let historical = values(&script, &data);
+            for (bar, row) in live(&script, &data, &truncated(&data, width - 1)) {
+                assert_eq!(
+                    &row[..3],
+                    &historical[bar][..3],
+                    "tick {session} {tf} {stamp} {bar}"
+                );
+            }
+            for (bar, row) in historical.iter().enumerate() {
+                let first = bar / width * width;
+                let expected = [
+                    data.open[first],
+                    data.time[first] as f64,
+                    f64::from(u8::from(bar > 0 && bar == first)),
+                ];
+                assert_eq!(
+                    &row[..3],
+                    &expected.map(Some),
+                    "{session} {tf} {stamp} {bar}"
+                );
+                if session.contains(':') {
+                    let thursday = sunday + i64::try_from(bar / width).expect("week") * 7 + 4;
+                    assert_eq!(
+                        row[3],
+                        Some((thursday * DAY + 12 * HOUR) as f64),
+                        "{session} {tf} {stamp} {bar}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_weeks_can_change_once_without_moving_the_request_clock() {
+    let script = program(
+        r#"
+plot(request.security(syminfo.tickerid, "1W", open, lookahead = barmerge.lookahead_on))
+plot(time("1W"))
+plot(timeframe.change("1W") ? 1 : 0)
+plot(time_close("1W"))
+plot(time("1W", timeframe_bars_back = -1))
+"#,
+    );
+    let monday = 20_458; // 2026-01-05
+    let at = |day: i64, hour: i64| (monday + day) * DAY + hour * HOUR;
+    let times = [-8, -4, -1, 0, 4, 7].map(|day| at(day, 7)).to_vec();
+    let mut data = feed(
+        times,
+        "60",
+        "UTC+3",
+        "1;1000-1500:12345#20260105/2;1000-1500:23456",
+    );
+    let native = values(&script, &data);
+    for (bar, row) in native.iter().enumerate() {
+        let (first, last, next) = match bar {
+            0 | 1 => (0, -4, -1),
+            2 => (2, -1, 0),
+            3 | 4 => (3, 4, 7),
+            _ => (5, 11, 14),
+        };
+        let expected = [
+            data.open[first],
+            data.time[first] as f64,
+            f64::from(u8::from(bar > 0 && bar == first)),
+            at(last, 12) as f64,
+            at(next, 7) as f64,
+        ];
+        assert_eq!(*row, expected.map(Some), "bar {bar}");
+    }
+    // Deliberately use a different authoritative clock for requests only.
+    data.time_close = data.time.iter().map(|t| t + HOUR).collect();
+    data.request_time_close.insert(
+        "W".into(),
+        [-8, -2, -1, 0, 6, 13].map(|day| at(day, 12)).to_vec(),
+    );
+    for (bar, row) in values(&script, &data).iter().enumerate() {
+        assert_eq!(row[0], Some(data.open[bar]), "host {bar}");
+        assert_eq!(&row[1..], &native[bar][1..], "calendar {bar}");
+    }
+}
+
+#[test]
+fn a_week_anchor_is_independent_of_zone_mask_and_observed_bars() {
+    let script = program(
+        r#"
+plot(time("1W"))
+plot(timeframe.change("1W") ? 1 : 0)
+"#,
+    );
+    let sunday = 20_093;
+    let times = [0, 1, 7, 8].map(|days| (sunday + days) * DAY + 7 * HOUR);
+    let monday_weeks = [0, 1, 1, 3];
+    let sunday_weeks = [0, 0, 2, 2];
+    for zone in ["Asia/Riyadh", "UTC"] {
+        for (session, starts) in [
+            ("1000-1500:12345", sunday_weeks),
+            ("1000-1500", monday_weeks),
+            ("24x7", monday_weeks),
+            ("1;1000-1500", sunday_weeks),
+            ("1;1000-1500:12345", sunday_weeks),
+        ] {
+            let data = feed(times.to_vec(), "60", zone, session);
+            for (bar, row) in values(&script, &data).iter().enumerate() {
+                let first = starts[bar];
+                let expected = [
+                    times[first] as f64,
+                    f64::from(u8::from(bar > 0 && bar == first)),
+                ];
+                assert_eq!(*row, expected.map(Some), "{zone} {session} {bar}");
+            }
+        }
+    }
+}

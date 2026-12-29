@@ -345,6 +345,7 @@ fn a_session_with_one_period_keeps_its_hours_and_days() {
             open_minute: 540,
             close_minute: 900,
             days: 0b111_1111,
+            week: None,
         }))
     );
     assert_eq!(
@@ -353,6 +354,7 @@ fn a_session_with_one_period_keeps_its_hours_and_days() {
             open_minute: 570,
             close_minute: 960,
             days: 0b111_1111,
+            week: None,
         }))
     );
     for hours in [
@@ -908,5 +910,61 @@ fn every_calendar_bar_closes_between_its_open_and_the_next_one() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_dated_trading_week_follows_the_new_first_day() {
+    let hours = day_session("1;1000-1500:12345#20251231/2;1000-1500:23456");
+    let monday = days_from_civil(2026, 1, 5);
+    let calendar = SessionShape::SinglePeriod(hours).week_calendar();
+    assert_eq!(calendar.bounds(monday - 1, 1), (monday - 1, monday));
+    assert_eq!(calendar.bounds(monday, 1), (monday, monday + 7));
+    assert_eq!(calendar.bounds(monday + 6, 1), (monday, monday + 7));
+    for day in (monday - 36)..(monday + 36) {
+        let trades = |d: i64| (d - monday + i64::from(d < monday)).rem_euclid(7) < 5;
+        assert_eq!(hours.hours.trades_on(day), trades(day));
+        for steps in -20_i64..=20 {
+            let mut expected = day;
+            for _ in 0..steps.unsigned_abs() {
+                expected += steps.signum();
+                while !trades(expected) {
+                    expected += steps.signum();
+                }
+            }
+            assert_eq!(hours.hours.after(day, steps), expected, "{day} {steps}");
+            if steps >= 0 {
+                assert_eq!(hours.trading_days_between(day, expected), steps);
+            }
+        }
+        for weeks in [1, 2, 3, 8] {
+            let (start, end) = calendar.bounds(day, weeks);
+            assert!(start <= day && day < end);
+            assert_eq!(calendar.bounds(start - 1, weeks).1, start);
+            assert_eq!(calendar.bounds(end, weeks).0, end);
+        }
+    }
+}
+
+#[test]
+fn explicit_weeks_require_a_valid_anchor_and_switch() {
+    let sunday = days_from_civil(2025, 1, 5);
+    for spec in ["1;1000-1500", "1;1000-1500:12345", "1000-1500:12345"] {
+        let cal = session_shape(spec).unwrap().week_calendar();
+        assert_eq!(cal.bounds(sunday, 1), (sunday, sunday + 7), "{spec}");
+    }
+    for invalid in [
+        "0;1000-1500",
+        "8;1000-1500",
+        "1;1000-1500:23456",
+        "1;2400-1500",
+        "1;1700-1600",
+        "1;24x7",
+        "1;1000-1500#20260229/2;1000-1500",
+        "1;1000-1500#20260105/2;0930-1500",
+        "1;1000-1500#20260105/1000-1500",
+        "1;1000-1500#20260105/2;1000-1500#20270101/1;1000-1500",
+    ] {
+        assert!(session_shape(invalid).is_none(), "{invalid}");
     }
 }
