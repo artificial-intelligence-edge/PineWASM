@@ -3037,8 +3037,9 @@ elements; `sum` of an empty array is `0`, while `avg`/`min`/`max`/`median`/
 `range`/`mode` of an empty (or all-`na`) array are `na`. `variance`/`stdev` use
 the population form (denominator `n`); `mode` breaks ties toward the smallest
 equally-frequent value (assumed). The transforms `abs` and `standardize` build a
-new `array<float>` (`na` elements stay `na`); `standardize` is
-`(x - mean) / stdev`. `sort(id, order = order.ascending)` sorts in place (void)
+new `array<float>`. For `standardize`, an empty or all-`na` input yields
+an empty array. Otherwise `na` elements keep their position and numeric
+elements use `(x - mean) / stdev`. `sort(id, order = order.ascending)` sorts in place (void)
 and `sort_indices(id, order)` returns a new `array<int>` sorting permutation;
 `order.ascending` (0) / `order.descending` (1) pick the direction and `na`
 elements sort last (assumed). A non-numeric receiver for any of these is

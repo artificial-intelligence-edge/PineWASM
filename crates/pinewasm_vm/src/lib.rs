@@ -12850,6 +12850,11 @@ impl Vm {
             }
             F::ArrayStandardize => {
                 let xs = self.numeric_elements(h);
+                // With no observations the result is a fresh empty array.
+                // A nonempty constant sample still keeps its original shape.
+                if xs.is_empty() {
+                    return self.alloc_float_array(Vec::new(), pc);
+                }
                 let m = mean(&xs);
                 let sd = variance(&xs).sqrt();
                 let items: Vec<Value> = match self.heap.get(h) {
