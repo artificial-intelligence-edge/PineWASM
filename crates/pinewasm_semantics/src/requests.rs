@@ -3880,7 +3880,7 @@ mod tests {
             sum("q(x)", 30),
             sum("u(x)", 10)
         );
-        let request = "    request.security(\"\", \"D\", v(i))\n";
+        let request = "    _ = request.security(\"\", \"D\", v(i))\n";
         let body = format!(
             "{functions}for i = 0 to 1\n{}plot(close)",
             request.repeat(30)
