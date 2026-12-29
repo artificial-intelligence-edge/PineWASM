@@ -273,6 +273,7 @@ mod loop_bound;
 mod math_chain;
 mod numeric_call;
 mod numeric_stack;
+mod regex_pattern;
 mod request_program;
 mod request_selector;
 mod session;
@@ -13704,8 +13705,9 @@ impl Vm {
                         // RegexBuilder owns one pattern string and build()
                         // clones it into the compiled representation. Charge
                         // both before either allocation.
-                        self.reserve_string_bytes(pat.len().saturating_mul(2), pc)?;
-                        let mut builder = RegexBuilder::new(pat);
+                        let translated = self.regex_pattern(pat, pc)?;
+                        self.reserve_string_bytes(translated.len().saturating_mul(2), pc)?;
+                        let mut builder = RegexBuilder::new(&translated);
                         builder
                             .backtrack_limit(REGEX_BACKTRACK_LIMIT)
                             .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
