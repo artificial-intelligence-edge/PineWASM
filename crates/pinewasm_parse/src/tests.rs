@@ -410,22 +410,38 @@ fn parse_string_escapes() {
 }
 
 #[test]
-fn parse_unsupported_string_escapes_as_literal_characters() {
-    let result = parse("message = \"session\\sHigh and \\SLOW\"\n");
-    assert!(
-        result.diagnostics.is_empty(),
-        "diagnostics: {:?}",
-        result.diagnostics
-    );
-    let pinewasm_syntax::Item::Stmt(pinewasm_syntax::Stmt::Assign { value, .. }) =
-        &result.program.items[0]
-    else {
-        panic!("expected string assignment");
-    };
-    let pinewasm_syntax::Expr::Str { value, .. } = value else {
-        panic!("expected string expression");
-    };
-    assert_eq!(value, "session\\sHigh and \\SLOW");
+fn parse_unsupported_escapes_keeps_the_following_character_once() {
+    for (literal, expected) in [
+        (r#""session\sHigh and \SLOW""#, "sessionsHigh and SLOW"),
+        (r#""\This""#, "This"),
+        (r"'a\qb'", "aqb"),
+        (r#""\é\🦀""#, "é🦀"),
+        (r#""\\q""#, r"\q"),
+        (r#""\\\q""#, r"\q"),
+        (r#""\\\\q""#, r"\\q"),
+        (r#""C:\\Users\\price\\Q1\\""#, r"C:\Users\price\Q1\"),
+        (r#""\"a\qb\"""#, "\"aqb\""),
+        (r"'\'\q\''", "'q'"),
+        ("\"a\\q\r\n  b\"", "aq b"),
+        ("\"\"\"a\\q\r\n  b\\t\\n\"\"\"", "aq\n  b\t\n"),
+        ("'''a\\q\\\r\n  b'''", "aq\\\n  b"),
+        (r#""""one\"""two""""#, "one\"\"\"two"),
+    ] {
+        let result = parse(&format!("message = {literal}\n"));
+        assert!(
+            result.diagnostics.is_empty(),
+            "{literal}: {:?}",
+            result.diagnostics
+        );
+        let pinewasm_syntax::Item::Stmt(pinewasm_syntax::Stmt::Assign {
+            value: pinewasm_syntax::Expr::Str { value, .. },
+            ..
+        }) = &result.program.items[0]
+        else {
+            panic!("expected string assignment for {literal}");
+        };
+        assert_eq!(value, expected, "{literal}");
+    }
 }
 
 #[test]

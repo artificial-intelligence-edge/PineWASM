@@ -655,8 +655,10 @@ escape ::= "\n" | "\t" | "\"" | "\'" | "\\"
   delimiter is `E0102`.
 
 - `\n`, `\t`, `\"`, `\'`, and `\\` have special meanings. A backslash before
-  any other character preserves both characters literally (e.g. `"\s"`
-  contains a backslash followed by `s`).
+  an unsupported character leaves that character alone, so `"a\qb"`
+  produces `"aqb"`. Write `"\\s"` to keep a backslash before `s`. This
+  applies to regex patterns and paths, for example `"\\d+"` and
+  `"C:\\Users\\logs"`. Each backslash pair contributes one backslash.
   The closing quote must match the opening quote; the other quote kind may
   appear unescaped. A source-wrapped single-line string may continue over a
   physical newline when the next line is a valid continuation (inside
