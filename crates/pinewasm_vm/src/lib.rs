@@ -711,6 +711,10 @@ pub struct SymInfo {
     /// `docs/runtime.md`). Empty (the default) declares none.
     #[serde(default)]
     pub session_hours: String,
+    /// Optional regular trading windows within the visible session.
+    /// Both schedules share the same exchange timezone and weekdays.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub regular_session_hours: String,
     /// `syminfo.volumetype` — the volume type (default "").
     #[serde(default)]
     pub volumetype: String,
@@ -851,6 +855,7 @@ impl Default for SymInfo {
             prefix: String::new(),
             session: String::new(),
             session_hours: String::new(),
+            regular_session_hours: String::new(),
             volumetype: String::new(),
             main_tickerid: String::new(),
             isin: String::new(),
@@ -1097,6 +1102,21 @@ impl MarketData {
                 "syminfo.session_hours `{}` is not a session specification such as `24x7` or `0930-1600:23456`",
                 self.syminfo.session_hours
             )));
+        }
+        if !self.syminfo.regular_session_hours.is_empty() {
+            if session::MarketHours::parse(
+                &self.syminfo.session_hours,
+                &self.syminfo.regular_session_hours,
+            )
+            .is_none()
+            {
+                return Err(malformed("syminfo.regular_session_hours requires ordered windows within syminfo.session_hours with matching weekdays and shared breaks".into()));
+            }
+            if n > 0 && self.time.is_empty() && timeframe_in_seconds(&self.timeframe) < 86_400 {
+                return Err(malformed(
+                    "syminfo.regular_session_hours requires intraday opening times".into(),
+                ));
+            }
         }
         if resolve_timezone(&self.syminfo.timezone).is_none() {
             return Err(malformed(format!(
@@ -3211,6 +3231,7 @@ struct Vm {
     /// OHLCV in place (and may append a bar), so the VM owns it rather than
     /// borrowing the caller's immutable data. The clone is one-time per run.
     data: MarketData,
+    market_hours: Option<session::MarketHours>,
     options: Arc<RunOptions>,
     /// One history ring per user series slot. Slot `s` keeps the bar `b`
     /// cell at `b & (user_slots[s].len() - 1)`; [`vm_layout::ring_cell`]
@@ -5645,6 +5666,19 @@ fn vm_preallocation_bytes_for_rings(
         .checked_add(fill_roles)?;
 
     let mut bytes = 0usize;
+    if !data.syminfo.regular_session_hours.is_empty() {
+        add_product(
+            &mut bytes,
+            data.syminfo.session_hours.split(',').count(),
+            size_of::<session::TimeSessionPeriod>(),
+        )?;
+        // The parsed schedule retains the spelling of the daily host key.
+        if let Some(key) = data.request_time_close.keys().find(|key| {
+            resample::host_timeframe_key(key) == Some((86_400, resample::CalendarAlignment::Fixed))
+        }) {
+            bytes = bytes.checked_add(key.len())?;
+        }
+    }
     let declarations = plots.checked_add(visuals)?.checked_add(fills)?;
 
     // Output lanes exist once inside Vm and once in the returned snapshot.
@@ -5878,6 +5912,8 @@ fn vm_preallocation_bytes_for_rings(
         &data.syminfo.root,
         &data.syminfo.prefix,
         &data.syminfo.session,
+        &data.syminfo.session_hours,
+        &data.syminfo.regular_session_hours,
         &data.syminfo.volumetype,
         &data.syminfo.main_tickerid,
     ] {
@@ -6166,6 +6202,7 @@ impl Vm {
         let heap = Heap::with_limit(options.max_collection_elements);
         Ok(Vm {
             program: Arc::clone(&program_owner),
+            market_hours: data.market_hours(),
             data: data.clone(),
             options: Arc::new(options.clone()),
             user_slots: layout.user_slots,
@@ -7628,23 +7665,30 @@ impl Vm {
             BuiltinSeries::EarningsFutureTime => {
                 self.read_host(vm_ops::HostSeries::EarningsFutureTime)
             }
-            // ---- session.*: this headless VM models one continuous
-            // regular session, so the extended-session predicates are false and
-            // the regular ones track the first/last bar of the whole run. ----
-            BuiltinSeries::SessionIsfirstbar | BuiltinSeries::SessionIsfirstbarRegular => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIsfirstbar, index, self.bars)
-            }
-            BuiltinSeries::SessionIslastbar | BuiltinSeries::SessionIslastbarRegular => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIslastbar, index, self.bars)
-            }
-            BuiltinSeries::SessionIsmarket => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIsmarket, index, self.bars)
-            }
-            BuiltinSeries::SessionIspremarket => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIspremarket, index, self.bars)
-            }
-            BuiltinSeries::SessionIspostmarket => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIspostmarket, index, self.bars)
+            // A session name alone cannot identify extended trading hours.
+            BuiltinSeries::SessionIsfirstbar
+            | BuiltinSeries::SessionIsfirstbarRegular
+            | BuiltinSeries::SessionIslastbar
+            | BuiltinSeries::SessionIslastbarRegular
+            | BuiltinSeries::SessionIsmarket
+            | BuiltinSeries::SessionIspremarket
+            | BuiltinSeries::SessionIspostmarket => {
+                if let Some(hours) = &self.market_hours {
+                    return hours.flag(&self.data, source, index);
+                }
+                let flag = match source {
+                    BuiltinSeries::SessionIsfirstbar | BuiltinSeries::SessionIsfirstbarRegular => {
+                        vm_ops::BarFlag::SessionIsfirstbar
+                    }
+                    BuiltinSeries::SessionIslastbar | BuiltinSeries::SessionIslastbarRegular => {
+                        vm_ops::BarFlag::SessionIslastbar
+                    }
+                    BuiltinSeries::SessionIsmarket => vm_ops::BarFlag::SessionIsmarket,
+                    BuiltinSeries::SessionIspremarket => vm_ops::BarFlag::SessionIspremarket,
+                    BuiltinSeries::SessionIspostmarket => vm_ops::BarFlag::SessionIspostmarket,
+                    _ => unreachable!("only session predicates"),
+                };
+                vm_ops::bar_flag_value(flag, index, self.bars)
             }
             // Symbol trading day supplied by the host, with exchange-local
             // calendar midnight as the deterministic no-lane fallback.
@@ -17413,6 +17457,7 @@ mod initial_ta_budget_guard_tests {
 /// own state.
 pub(crate) struct AotVmState {
     data: MarketData,
+    market_hours: Option<session::MarketHours>,
     stack: Vec<Value>,
     call_args: Vec<Value>,
     random_draws: u64,
@@ -17610,6 +17655,7 @@ impl AotVmState {
             unshown_bar,
             module_roots: Vec::new(),
             gc_due: GcThresholds::fresh(&heap),
+            market_hours: data.market_hours(),
             data,
             stack: Vec::new(),
             call_args: Vec::new(),
@@ -17817,6 +17863,7 @@ impl Vm {
         Vm {
             program: Arc::clone(program),
             data: std::mem::take(&mut st.data),
+            market_hours: st.market_hours.take(),
             options: Arc::clone(options),
             // The native tier drives its own bar loop, so this Vm never reaches
             // `run_history`'s collection point: this is inert here.
@@ -17901,6 +17948,7 @@ impl Vm {
     /// hold no parked interpreter (one would own the same containers).
     pub(crate) fn into_aot_state(mut self, st: &mut AotVmState) {
         st.data = std::mem::take(&mut self.data);
+        st.market_hours = self.market_hours.take();
         st.user_slots = std::mem::take(&mut self.user_slots);
         st.gc_history_depths = std::mem::take(&mut self.gc_history_depths);
         st.run_inputs = std::mem::take(&mut self.run_inputs);

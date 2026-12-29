@@ -845,11 +845,22 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   override through the ordinary `RunOptions::inputs` map. — **verified**:
   `input_price_returns_defval_and_host_override`,
   `input_time_returns_defval_and_host_override`.
-- **`session.*`** model a single continuous **regular** session in this
-  headless VM: `isfirstbar`/`isfirstbar_regular` are true on bar 0,
-  `islastbar`/`islastbar_regular` on the final bar, `ismarket` is always true,
-  and `ispremarket`/`ispostmarket` always false (**assumed** — no intraday
-  session boundaries or extended sessions). `session.regular`/`session.extended`
+- **`session.*`** can distinguish premarket, regular and postmarket
+  bars when the host gives both `syminfo.session_hours` (the visible chart)
+  and `syminfo.regular_session_hours` (the regular session). For example,
+  use `0400-2000:23456` and `0930-1600:23456` for a weekday chart with
+  extended hours. Both follow the exchange clock. Classify each bar by its
+  opening instant. The first and last flags refer to the full session or,
+  for the `_regular` forms, to the regular part. A missing final trade need
+  not produce a last bar. A daily closing lane can shorten a session.
+
+  Intraday bars need opening timestamps. Both schedules must use the same
+  weekdays and list their periods in order. The regular periods must fit
+  inside the chart and share its breaks within regular hours. An overnight
+  trading day uses its closing date. A break does not restart the session.
+  Rows outside all periods have no active phase. Dated daily and longer bars
+  represent regular trading. If no regular schedule is provided the existing
+  single-session convention remains in force. `session.regular` and `session.extended`
   are const-string tokens (modeled like `format.*`). `time_tradingday` is the
   epoch-ms start of the bar's trading day (local midnight in the exchange
   timezone). — **verified**: `timeframe_period_and_isdaily_default_to_one_day`,

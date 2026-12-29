@@ -15,6 +15,7 @@ mod constant_pow;
 mod dispatch_profile;
 mod kernel_edges;
 mod loop_bound;
+mod market_hours;
 mod math_chain;
 mod numeric_stack;
 mod read_builtin_residual;

@@ -2076,8 +2076,10 @@ builtin-series reads (no new opcode), all **per-run constants** except the
   (`float`), `.minmove`/`.pricescale` (`int`) are host-or-default reads off the
   `SymInfo` table (see `docs/browser.md`).
 - `session.isfirstbar`/`.isfirstbar_regular`/`.islastbar`/`.islastbar_regular`/
-  `.ismarket`/`.ispremarket`/`.ispostmarket` (`series bool`) model one
-  continuous regular session, plus `time_tradingday` (`int`). The first four and
+  `.ismarket`/`.ispremarket`/`.ispostmarket` return `series bool` values.
+  With both visible and regular schedules the VM distinguishes premarket,
+  regular trading and postmarket, including split and overnight schedules.
+  See the [runtime guide](runtime.md). The first four predicates and
   `time_tradingday` are `E0244` in a `request.security` expression. The
   `session.regular`/`session.extended` `const string` tokens complete the
   namespace. `timeframe.change(tf)` (`series bool`) is `false` on the first
