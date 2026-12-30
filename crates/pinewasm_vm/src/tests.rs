@@ -25510,6 +25510,22 @@ fn request_quandl_stops_only_on_a_bar_that_evaluates_it() {
 }
 
 #[test]
+fn request_quandl_stops_even_when_its_value_is_unused_or_requested() {
+    let call = r#"request.quandl("DATASET/SERIES", barmerge.gaps_off, 0)"#;
+    for body in [
+        format!("q = {call}\nplot(close)"),
+        format!(r#"plot(request.security(syminfo.tickerid, "1D", {call}))"#),
+    ] {
+        let src = format!("//@version=6\nindicator(\"Deprecated\")\n{body}\n");
+        let result = run_outcome(&src, &[1.0, 2.0], &RunOptions::default());
+        assert_eq!(result.errors.len(), 1, "{body}");
+        assert_eq!(result.errors[0].kind, RuntimeErrorKind::UserError, "{body}");
+        assert_eq!(result.errors[0].bar_index, Some(0), "{body}");
+        assert!(result.errors[0].message.contains("request.quandl"), "{body}");
+    }
+}
+
+#[test]
 fn request_quandl_honors_ignore_invalid_symbol_at_run_time() {
     let src = r#"//@version=6
 indicator("Deprecated")
