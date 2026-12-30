@@ -208,6 +208,8 @@ pub const E0253: &str = "E0253";
 /// Cannot use a plot-family call or `alertcondition()` in local scope, or a
 /// plot handle as a ternary operand.
 pub const E0254: &str = "E0254";
+/// An indicator or strategy lacks an output or a strategy order placement.
+pub const E0255: &str = "E0255";
 
 // -- internal ------------------------------------------------------------------
 
