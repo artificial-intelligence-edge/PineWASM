@@ -1068,6 +1068,8 @@ mod tests {
             pinewasm_hir::CollectionFunc::MatrixSum,
             pinewasm_hir::CollectionFunc::MatrixDiff,
             pinewasm_hir::CollectionFunc::MatrixMult,
+            pinewasm_hir::CollectionFunc::MatrixMultVectorInt,
+            pinewasm_hir::CollectionFunc::MatrixMultVectorFloat,
             pinewasm_hir::CollectionFunc::MatrixDet,
             pinewasm_hir::CollectionFunc::MatrixInv,
             pinewasm_hir::CollectionFunc::MatrixTrace,

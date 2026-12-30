@@ -436,7 +436,7 @@ impl<'r> Analyzer<'r> {
 
         // (surface non-receiver arg count, result type). `want` is the surface
         // count; some ops materialize extra CSIL args below.
-        let (want, result): (usize, Type) = match func {
+        let (want, mut result): (usize, Type) = match func {
             F::MatrixRows | F::MatrixColumns | F::MatrixElementsCount | F::MatrixRank => {
                 (0, Type::Int)
             }
@@ -568,6 +568,7 @@ impl<'r> Analyzer<'r> {
         }
 
         let mut final_args = vec![recv];
+        let mut selected = func;
         match func {
             // Unary (id).
             F::MatrixRows
@@ -893,29 +894,55 @@ impl<'r> Analyzer<'r> {
                 }
                 final_args.push(other);
             }
-            // (matrix<T> | scalar). Elementwise with a matrix, or broadcast a
-            // scalar. `mult` additionally accepts a matrix product.
+            // A scalar broadcasts. Only multiplication accepts a column
+            // vector. Two integer operands keep the integer result type.
             F::MatrixSum | F::MatrixDiff | F::MatrixMult => {
                 let other = self.analyze_expr_expecting(&rest[0].value, Some(&elem_ty));
                 if other.ty.is_error() {
                     return self.error_expr(span);
                 }
-                let ok = other.ty == mat_ty
+                if func == F::MatrixMult {
+                    match (&elem_ty, other.ty.array_elem()) {
+                        (Type::Int, Some(Type::Int)) => {
+                            selected = F::MatrixMultVectorInt;
+                            result = Type::Array(Box::new(Type::Int));
+                        }
+                        (Type::Int | Type::Float, Some(Type::Int | Type::Float)) => {
+                            selected = F::MatrixMultVectorFloat;
+                            result = Type::Array(Box::new(Type::Float));
+                        }
+                        _ => {}
+                    }
+                }
+                let ok = selected != func
+                    || other.ty == mat_ty
                     || other.ty == elem_ty
                     || (elem_ty == Type::Float && other.ty == Type::Int);
                 if !ok {
-                    self.error(
-                        codes::E0234,
-                        format!(
-                            "`{}` second operand must be a {} or a {} scalar, found {}",
-                            func.name(),
-                            mat_ty.describe(),
-                            elem_ty.describe(),
-                            other.ty.describe()
-                        ),
-                        rest[0].value.span(),
-                        "pass a matrix of the same element type or a scalar",
-                    );
+                    if func == F::MatrixMult {
+                        self.error(
+                            codes::E0234,
+                            format!(
+                                "`matrix.mult` second operand must be {}, a numeric array or a compatible scalar, found {}",
+                                mat_ty.describe(), other.ty.describe()
+                            ),
+                            rest[0].value.span(),
+                            "use a matrix of the same element type, a numeric vector, or a scalar",
+                        );
+                    } else {
+                        self.error(
+                            codes::E0234,
+                            format!(
+                                "`{}` second operand must be a {} or a {} scalar, found {}",
+                                func.name(),
+                                mat_ty.describe(),
+                                elem_ty.describe(),
+                                other.ty.describe()
+                            ),
+                            rest[0].value.span(),
+                            "pass a matrix of the same element type or a scalar",
+                        );
+                    }
                     return self.error_expr(span);
                 }
                 // Widen an int scalar for a float matrix.
@@ -940,7 +967,7 @@ impl<'r> Analyzer<'r> {
             .join(Qualifier::Series);
         HirExpr {
             kind: HirExprKind::CallCollection {
-                func,
+                func: selected,
                 args: final_args,
             },
             ty: result,

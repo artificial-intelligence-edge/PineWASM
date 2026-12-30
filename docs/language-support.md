@@ -3186,6 +3186,7 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 | `matrix.concat(id1, id2)` | `matrix<T>` | Append `id2`'s rows to `id1` (same column count); returns `id1`. |
 | `matrix.sum(id, matrix\|scalar)` / `matrix.diff(id, matrix\|scalar)` | `matrix<float>` | Elementwise (shape-checked) or scalar-broadcast add/subtract. |
 | `matrix.mult(id, matrix\|scalar)` | `matrix<float>` | Matrix product (inner-dimension check) or scalar scaling. |
+| `matrix.mult(id1, id2)` with a numeric matrix and vector | `array<int>` or `array<float>` | A fresh array of row dot products. The vector length must match the column count. Two integer inputs preserve integer precision. Either floating-point operand selects a floating-point result. |
 | `matrix.det(id)` / `matrix.trace(id)` | `float` | Determinant (LU, partial pivoting) / diagonal sum. |
 | `matrix.rank(id)` | `int` | Numerical rank via Gaussian elimination with partial pivoting. |
 | `matrix.row(id, row)` / `matrix.col(id, column)` | `array<T>` | Extract a row / column as a fresh shallow array; supported scalar cells keep their exact representation. Reference cells keep the same handle. User-defined cells are constructible from source (`matrix.new<MyType>()`), but handle identity through this call is tested only at VM level. Out-of-range index → error. |
@@ -3201,8 +3202,9 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 
 The **linear-algebra, aggregate, and numeric predicate** operations require an
 `int` or `float` matrix (`E0234` on a string/bool/color matrix). The
-second operand of `sum`/`diff`/`mult` must be a same-element-type matrix **or** a
-scalar of the element type (`E0234` otherwise); a non-matrix receiver is `E0235`.
+second operand of `sum`/`diff`/`mult` can be a same-element-type matrix or a
+compatible scalar. Only `mult` also accepts a numeric vector. Incompatible
+operands produce `E0234` and a non-matrix receiver produces `E0235`.
 `matrix.eigenvalues`/`eigenvectors` are implemented via the cyclic Jacobi
 algorithm for **symmetric** matrices and `matrix.pinv` via the normal equations
 for **full-rank** matrices; non-symmetric eigen and rank-deficient pinv are

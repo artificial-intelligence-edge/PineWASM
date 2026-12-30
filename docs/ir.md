@@ -553,8 +553,8 @@ predicates, plus the constructor `matrix.new`). The typed constructor
 element-type tag (top of stack) is a `ConstInt` encoded by `ElemType::to_tag`,
 the same scheme `map.new` uses. Cells are stored **row-major** in
 `HeapObj::Matrix { elem_ty, rows, cols, items }`. The elementwise/linear-algebra
-ops that take a second operand (`sum`/`diff`/`mult`) accept **either** a matrix
-handle **or** a scalar — the CSIL-level operand category is `Elem` (any value), and
+ops that take a second operand (`sum`/`diff`/`mult`) accept a matrix handle
+or a scalar in their matrix-returning forms — the CSIL-level operand category is `Elem` (any value), and
 the checker owns the static disambiguation (same-shape matrix, or a scalar of the
 element type). Structural `transpose`/`submatrix` results preserve `matrix<T>`;
 `row`/`col` preserve `array<T>`; and explicit-index `remove_row`/`remove_col`
@@ -563,13 +563,20 @@ shallow for reference-valued cells: their `Value::Ref` handles are copied or
 moved without cloning the target object. The four `CollectionFunc` tags keep their one-result stack discipline.
 `row`/`col` keep the cell type instead of widening to float, and the two
 removals return the detached array rather than a placeholder `na`. A removal
-whose result is discarded stays stack-compatible. The numeric
-`sum`/`diff`/`mult`/`inv`/`pow`/`kron` operations allocate a **fresh float
-matrix**; `det`/`trace`/the aggregates reduce to a scalar `float`; the `is_*`
+whose result is discarded stays stack-compatible. The checker selects
+`MatrixMultVectorInt` or `MatrixMultVectorFloat` for matrix–vector
+multiplication. Both consume two references and return a fresh array of row
+dot products. Two integer inputs select checked integer arithmetic. A floating
+input selects a floating-point result.
+A missing term or arithmetic overflow makes the affected row `na`.
+The numeric `sum`/`diff`/`inv`/`pow`/`kron` operations and the matrix and
+scalar forms of `mult` allocate a **fresh float matrix**; `det`/`trace`/the aggregates reduce to a scalar `float`; the `is_*`
 predicates push a `bool`. **Metering:** every
 `matrix.*` op is in the linear-cost class, charged the receiver's cell count
 (`matrix.new` charges `rows * columns`; `matrix.concat`/`matrix.kron` additionally
-charge the second matrix). **Structured errors, never panics:** out-of-bounds
+charge the second matrix). Vector multiplication costs
+`max(1, rows) * max(1, columns)`, including the output for zero-width rows.
+**Structured errors, never panics:** out-of-bounds
 cell coordinates and row/column indices → `CollectionIndexOutOfBounds`; a shape
 disagreement (`mult` inner dimensions, elementwise `sum`/`diff` shapes, `concat`
 column counts, non-square `det`/`inv`, bad `reshape` element count) → the new
@@ -582,8 +589,7 @@ algorithm for **symmetric** matrices and `matrix.pinv` the normal equations for
 `MatrixDimensionMismatch`/`MatrixSingular`, never a panic). Optional removal
 indices, in-place `matrix.sort`, numeric type-preserving overloads, and the
 broader numerical algorithms remain deferred, along with the `matrix.fill`
-invalid-range runtime errors and the `matrix.mult` matrix-vector overload (see
-the coverage matrix).
+invalid-range runtime errors (see the coverage matrix).
 
 **User-defined types** use **four** small opcodes — `NEW_OBJECT
 { type_id, field_count }`, `COPY_OBJECT { type_id }`, `GET_FIELD { field_idx }`,

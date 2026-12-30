@@ -16,6 +16,7 @@ mod dispatch_profile;
 mod kernel_edges;
 mod loop_bound;
 mod math_chain;
+mod matrix_vectors;
 mod numeric_stack;
 mod read_builtin_residual;
 mod slot_branch;

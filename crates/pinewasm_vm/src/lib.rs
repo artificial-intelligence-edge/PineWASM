@@ -10391,6 +10391,10 @@ impl Vm {
                 }
                 _ => 1,
             },
+            // Each output element needs one dot product. Also cover
+            // zero-width rows (one zero per row) and the all-na tag check.
+            F::MatrixMultVectorInt | F::MatrixMultVectorFloat => matrix_dims(&args[0])
+                .map_or(1, |(rows, cols)| rows.max(1).saturating_mul(cols.max(1))),
             // matrix.mult(A[r×c], B[c×c2]) performs r*c*c2 multiply-adds (every
             // output cell sums over the inner dimension), so charge the full
             // triple product — charging only A's grid would let one call do
@@ -10670,6 +10674,8 @@ impl Vm {
             | F::MatrixSum
             | F::MatrixDiff
             | F::MatrixMult
+            | F::MatrixMultVectorInt
+            | F::MatrixMultVectorFloat
             | F::MatrixDet
             | F::MatrixInv
             | F::MatrixTrace
@@ -11112,9 +11118,9 @@ impl Vm {
     }
 
     /// The receiver-taking `matrix.*` operations. Resolves the receiver handle
-    /// (`na` → structured error), then reads/mutates the heap matrix. Numeric
-    /// linear-algebra ops operate on an `f64` snapshot and allocate a fresh
-    /// float matrix. Every void mutator returns `Value::Na`; structural line
+    /// (`na` → structured error), then reads/mutates the heap matrix. Vector
+    /// products use checked integer arithmetic for integer operands. Most
+    /// other numeric operations use an `f64` snapshot. Structural line
     /// operations allocate `array<T>` values carrying the matrix element tag.
     fn call_matrix_op(
         &mut self,
@@ -11759,7 +11765,100 @@ impl Vm {
                 self.alloc_float_matrix(rows, cols, out, pc)
             }
 
-            // ---- mult (matrix product, scalar, or vector) ----------------
+            // ---- mult (matrix by column vector) -------------------------
+            F::MatrixMultVectorInt | F::MatrixMultVectorFloat => {
+                let vector = self.receiver_handle(func, &args[1], pc)?;
+                let (
+                    Some(HeapObj::Matrix { items: cells, .. }),
+                    Some(HeapObj::Array {
+                        elem_ty: vector_ty,
+                        items: values,
+                    }),
+                ) = (self.heap.get(h), self.heap.get(vector))
+                else {
+                    return Err(self.fail(
+                        RuntimeErrorKind::InvalidProgram,
+                        "`matrix.mult` expected an array operand".to_owned(),
+                        pc,
+                    ));
+                };
+                if cols != values.len() {
+                    return Err(self.dim_err(
+                        func,
+                        &format!(
+                            "a {rows}x{cols} matrix requires a vector of length {cols}, found {}",
+                            values.len()
+                        ),
+                        pc,
+                    ));
+                }
+                if rows.checked_mul(cols) != Some(cells.len()) {
+                    return Err(self.fail(
+                        RuntimeErrorKind::InvalidProgram,
+                        "`matrix.mult` matrix shape does not match its cell count".to_owned(),
+                        pc,
+                    ));
+                }
+                // array.from infers its runtime tag from the first non-na
+                // value and defaults to float when every value is missing.
+                let integer = func == F::MatrixMultVectorInt;
+                let valid = if integer {
+                    elem_ty == ElemType::Int
+                        && (*vector_ty == ElemType::Int
+                            || (*vector_ty == ElemType::Float
+                                && values.iter().all(|v| matches!(v, Value::Na))))
+                } else {
+                    matches!(
+                        (elem_ty, *vector_ty),
+                        (ElemType::Float, ElemType::Int | ElemType::Float)
+                            | (ElemType::Int, ElemType::Float)
+                    )
+                };
+                if !valid {
+                    return Err(self.fail(
+                        RuntimeErrorKind::TypeMismatch,
+                        "`matrix.mult` operands do not match the selected vector overload"
+                            .to_owned(),
+                        pc,
+                    ));
+                }
+                self.check_capacity(CollectionKind::Array, rows, pc)?;
+                let mut items = Vec::with_capacity(rows);
+                for row in 0..rows {
+                    let start = row * cols;
+                    let mut pairs = cells[start..start + cols].iter().zip(values);
+                    // As for ordinary Pine arithmetic, a missing term or
+                    // overflow makes that row na. Keep integer products exact.
+                    let value = if integer {
+                        pairs
+                            .try_fold(0_i64, |sum, (a, b)| match (a, b) {
+                                (Value::Int(a), Value::Int(b)) => {
+                                    sum.checked_add(a.checked_mul(*b)?)
+                                }
+                                _ => None,
+                            })
+                            .map_or(Value::Na, Value::Int)
+                    } else {
+                        pairs
+                            .try_fold(0.0, |sum, (a, b)| {
+                                Some(sum + value_as_f64(a)? * value_as_f64(b)?)
+                            })
+                            .map_or(Value::Na, Value::from_f64)
+                    };
+                    items.push(value);
+                }
+                let elem_ty = if integer {
+                    ElemType::Int
+                } else {
+                    ElemType::Float
+                };
+                self.heap
+                    .alloc(HeapObj::Array { elem_ty, items })
+                    .map(Value::Ref)
+                    .map_err(|error| self.heap_limit_err(error, pc))
+            }
+
+            // ---- mult (matrix product or scalar) ------------------------
             F::MatrixMult => {
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
                 if let Value::Ref(h2) = &args[1] {
@@ -12938,6 +13037,8 @@ impl Vm {
             | F::MatrixSum
             | F::MatrixDiff
             | F::MatrixMult
+            | F::MatrixMultVectorInt
+            | F::MatrixMultVectorFloat
             | F::MatrixDet
             | F::MatrixInv
             | F::MatrixTrace
