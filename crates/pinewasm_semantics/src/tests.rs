@@ -9217,7 +9217,8 @@ fn scalar_request_interfaces_bind_the_canonical_named_parameters() {
          h = request.quandl(ticker = \"DATASET/SERIES\", gaps = barmerge.gaps_off, index = 0, ignore_invalid_symbol = true)\n\
          plot(a + b + c + d + e + f + g + h)\n",
     );
-    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code.as_deref(), Some("W0012"));
 }
 
 #[test]
@@ -9752,17 +9753,34 @@ fn doc_comment_annotations_compile() {
     );
 }
 
-// ---- Deprecated request.quandl stub ----------------------------------------
+// ---- Deprecated request.quandl ----------------------------------------
 
 #[test]
-fn request_quandl_compiles_as_deprecated_stub() {
+fn request_quandl_warns_at_the_call_site() {
     let (_dump, diagnostics) = check(
         "indicator(\"Q\")\nq = request.quandl(\"CFTC/SB_FO_ALL\", barmerge.gaps_off, 0)\nplot(na(q) ? 0.0 : q)\n",
     );
-    assert!(
-        diagnostics.is_empty(),
-        "unexpected diagnostics: {diagnostics:?}"
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let warning = &diagnostics[0];
+    assert_eq!(warning.severity, Severity::Warning);
+    assert_eq!(warning.code.as_deref(), Some("W0012"));
+    assert!(warning.message.contains("request.quandl"));
+    assert!(warning.primary_span().is_some());
+
+    let (_, invalid) =
+        check("indicator('Q')\nplot(request.quandl('DATASET/SERIES', barmerge.gaps_off, 'bad'))\n");
+    assert_eq!(error_codes(&invalid), ["E0205"]);
+}
+
+#[test]
+fn request_quandl_rejects_a_per_bar_ignore_flag() {
+    let (_, diagnostics) = check(
+        "indicator('Q')\nplot(request.quandl('DATASET/SERIES', barmerge.gaps_off, 0, close > 0))\n",
     );
+    assert_eq!(error_codes(&diagnostics), ["E0206"]);
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.message.contains("ignore_invalid_symbol")));
 }
 
 // ---- weekofyear variable and function typing -------------------------------

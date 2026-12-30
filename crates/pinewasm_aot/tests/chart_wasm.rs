@@ -4422,3 +4422,34 @@ plot(label.get_y(survivor))
 "#;
     assert_source_matches(source, &RunOptions::default(), &[1, 2, 5]);
 }
+
+#[test]
+fn linked_quandl_errors_only_when_the_retired_feed_is_read() {
+    let source = r#"//@version=6
+indicator("Retired feed")
+skip = input.bool(false)
+plot(bar_index < 2 ? close : request.quandl("DATASET/SERIES", barmerge.gaps_off, 0, skip))
+"#;
+    let program = compile_csil(source);
+    let module = compile_chart_wasm_program(&program).expect("linked chart");
+    let data = synthetic_data(4);
+    for ignore in [false, true] {
+        let mut options = RunOptions::default();
+        options
+            .inputs
+            .insert(0, pinewasm_hir::InputValue::Bool(ignore));
+        let reference = run(&program, &data, &options);
+        let expected = if ignore {
+            assert!(reference.errors.is_empty());
+            assert!(matches!(reference.plots[0].values[2], Value::Na));
+            Agreement::Finished
+        } else {
+            assert_eq!(reference.errors.len(), 1);
+            assert_eq!(reference.errors[0].bar_index, Some(2));
+            assert!(reference.errors[0].message.contains("request.quandl"));
+            Agreement::Stopped
+        };
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, source), expected);
+    }
+}

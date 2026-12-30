@@ -25487,10 +25487,112 @@ fn calendar_function_of_na_time_is_na() {
 }
 
 #[test]
-fn request_quandl_returns_na() {
-    // request.quandl is deprecated; this implementation always yields na.
-    let src = "indicator(\"Q\")\nq = request.quandl(\"CFTC/SB_FO_ALL\", barmerge.gaps_off, 0)\nplot(na(q) ? -1.0 : q)\n";
+fn request_quandl_stops_only_on_a_bar_that_evaluates_it() {
+    let call = r#"request.quandl("DATASET/SERIES", barmerge.gaps_off, 0)"#;
+    for (expression, first) in [
+        (call.to_string(), 0),
+        (format!("close < 3 ? close : {call}"), 2),
+        (format!("close > 2 and na({call}) ? 1.0 : close"), 2),
+        (format!("close < 3 or na({call}) ? close : 1.0"), 2),
+    ] {
+        let src = format!("//@version=6\nindicator(\"Deprecated\")\nplot({expression})\n");
+        let result = run_outcome(&src, &[1.0, 2.0, 3.0, 4.0], &RunOptions::default());
+        assert_eq!(result.errors.len(), 1, "{expression}");
+        let error = &result.errors[0];
+        assert_eq!(error.kind, RuntimeErrorKind::UserError);
+        assert!(error.message.contains("request.quandl"));
+        assert_eq!(error.bar_index, Some(first));
+        assert_eq!(result.bars_executed, first);
+        if first == 2 {
+            assert_eq!(floats(&result.plots[0].values), vec![Some(1.0), Some(2.0)]);
+        }
+    }
+}
+
+#[test]
+fn request_quandl_honors_ignore_invalid_symbol_at_run_time() {
+    let src = r#"//@version=6
+indicator("Deprecated")
+ignore = input.bool(true)
+q = request.quandl(index=0, ticker="DATASET/SERIES", ignore_invalid_symbol=ignore, gaps=barmerge.gaps_off)
+plot(na(q) ? -1.0 : q)
+"#;
     assert_eq!(plot_one_bar(src), vec![Some(-1.0)]);
+    let options = RunOptions {
+        inputs: std::collections::HashMap::from([(0, pinewasm_hir::InputValue::Bool(false))]),
+        ..RunOptions::default()
+    };
+    let result = run_outcome(src, &[1.0], &options);
+    assert_eq!(result.errors.len(), 1);
+    assert_eq!(result.errors[0].kind, RuntimeErrorKind::UserError);
+    let ignored = src.replace("input.bool(true)", "true");
+    assert_eq!(plot_one_bar(&ignored), vec![Some(-1.0)]);
+    let rejected = src.replace("input.bool(true)", "false");
+    assert_eq!(
+        run_outcome(&rejected, &[1.0], &RunOptions::default())
+            .errors
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn request_quandl_keeps_argument_effects_inside_the_selected_branch() {
+    let src = r#"//@version=6
+indicator("Effects")
+var a = array.from(4, 5, 6)
+q = close > 2 ? request.quandl("DATASET/SERIES", barmerge.gaps_off, array.pop(a), true) : close
+plot(array.size(a))
+plot(q)
+"#;
+    let result = run_outcome(src, &[1.0, 2.0, 3.0, 4.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        floats(&result.plots[0].values),
+        vec![Some(3.0), Some(3.0), Some(2.0), Some(1.0)]
+    );
+    assert_eq!(
+        floats(&result.plots[1].values),
+        vec![Some(1.0), Some(2.0), None, None]
+    );
+}
+
+#[test]
+fn request_quandl_evaluates_helper_arguments_before_the_feed_error() {
+    let source = r#"//@version=6
+indicator("Deferred arguments")
+read(a) =>
+    request.quandl("DATASET/SERIES", barmerge.gaps_off, array.get(a, 1))
+a = array.from(0)
+plot(close > 2 ? read(a) : close)
+"#;
+    for program in [
+        source.to_string(),
+        source.replace("array.get(a, 1)", "array.get(a, 1), true"),
+    ] {
+        let out = run_outcome(&program, &[1.0, 2.0, 3.0], &RunOptions::default());
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert_eq!(
+            out.errors[0].kind,
+            RuntimeErrorKind::CollectionIndexOutOfBounds
+        );
+        assert_eq!(out.errors[0].bar_index, Some(2));
+        assert_eq!(floats(&out.plots[0].values), vec![Some(1.0), Some(2.0)]);
+    }
+}
+
+#[test]
+fn request_quandl_inlines_a_mutating_argument_exactly_once() {
+    let source = r#"//@version=6
+indicator("Index")
+indexOf(a) =>
+    array.push(a, close)
+    0
+a = array.new<float>()
+q = request.quandl("DATASET/SERIES", barmerge.gaps_off, indexOf(a), true)
+plot(na(q) ? array.size(a) : -1)
+"#;
+    assert_eq!(plot_one_bar(source), vec![Some(1.0)]);
 }
 
 #[test]

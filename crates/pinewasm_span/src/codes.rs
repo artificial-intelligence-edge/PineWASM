@@ -245,3 +245,5 @@ pub const W0010: &str = "W0010";
 /// The `active` argument of an input reads a value that has no description
 /// for the host, so the input always stays enabled.
 pub const W0011: &str = "W0011";
+/// A call to the retired Quandl feed fails unless invalid symbols are ignored.
+pub const W0012: &str = "W0012";
