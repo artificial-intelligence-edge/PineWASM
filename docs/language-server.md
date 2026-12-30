@@ -88,6 +88,14 @@ launch one server process per root.
 | Folding | Function, method, and user-type regions |
 | Execute command | AST, HIR, MIR, CSIL, full-pipeline, and profiling inspection |
 
+Completion, hover and signature help use the compiler's drawing and
+footprint tables. For example, `line.new` shows both coordinate and
+`chart.point` overloads. A named argument such as `first_point` can select
+the corresponding signature. Drawing variables with an explicit type or a
+direct drawing-call initializer also offer methods with an implicit receiver.
+Use namespace calls for `footprint` and `volume_row` accessors. The browser
+language query exposes the same hover information.
+
 Standard commands exposed through `workspace/executeCommand` are:
 
 - `pinewasm.inspectAst`

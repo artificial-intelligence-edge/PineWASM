@@ -22,6 +22,10 @@ pub const FOOTPRINT_TYPE: &str = "footprint";
 /// The registered type name of one footprint volume row.
 pub const VOLUME_ROW_TYPE: &str = "volume_row";
 
+/// Parameter names used by both named argument binding and editor help.
+pub const ACCESSOR_PARAMS: [&str; 1] = ["id"];
+pub const ROW_BY_PRICE_PARAMS: [&str; 2] = ["id", "price"];
+
 /// One accessor member of a footprint-family object type: the member name (the
 /// function invoked as `<ns>.<name>(receiver)`), the field slot it reads, and
 /// the field's declared [`Type`].

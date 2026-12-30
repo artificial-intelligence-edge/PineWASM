@@ -332,6 +332,14 @@ pub(crate) fn local_markdown(symbol: &LocalSymbol, index: &LineIndex) -> String 
     )
 }
 pub(crate) fn builtin_markdown(item: &crate::analysis::LanguageItem) -> String {
+    crate::analysis::overloads(item)
+        .iter()
+        .map(builtin_signature_markdown)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub(crate) fn builtin_signature_markdown(item: &crate::analysis::LanguageItem) -> String {
     let mut markdown = format!("**{}** *({:?})*\n\n{}", item.name, item.kind, item.detail);
     if let Some(signature) = &item.signature {
         markdown.push_str("\n\n```pine\n");
@@ -822,6 +830,35 @@ indicator("😀")
             );
         }
     }
+    #[test]
+    fn hover_uses_the_declared_drawing_and_footprint_signatures() {
+        for (fixture_name, expected) in [
+            (
+                "hover-line-getter",
+                "line.get_y1(id: series line) -> series float",
+            ),
+            ("hover-line-method", "get_y1() -> series float"),
+            ("hover-line-overloads", "first_point: series chart.point"),
+            ("hover-line-overloads", "force_overlay: const bool"),
+            (
+                "hover-label-getter",
+                "label.get_y(id: series label) -> series float",
+            ),
+            (
+                "hover-footprint-accessor",
+                "footprint.poc(id: series footprint) -> series float",
+            ),
+            (
+                "hover-volume-row-accessor",
+                "volume_row.delta(id: series volume_row) -> series float",
+            ),
+        ] {
+            let result = query(fixture(fixture_name)).unwrap();
+            let markdown = result.data["markdown"].as_str().unwrap();
+            assert!(markdown.contains(expected), "{fixture_name}: {markdown}");
+        }
+    }
+
     #[test]
     fn exposes_registry_hover_and_compiler_quick_fix() {
         assert!(query(fixture("hover-builtin")).unwrap().data["markdown"]

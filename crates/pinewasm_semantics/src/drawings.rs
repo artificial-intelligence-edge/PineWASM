@@ -1660,7 +1660,12 @@ impl<'r> Analyzer<'r> {
         };
         // Every accessor is a unary field read `<ns>.<member>(id)`, with the
         // receiver passed positionally or by its name `id`.
-        let Some(bound) = self.bind_positional(&callee.name, &["id"], args, span) else {
+        let Some(bound) = self.bind_positional(
+            &callee.name,
+            &pinewasm_hir::footprint::ACCESSOR_PARAMS,
+            args,
+            span,
+        ) else {
             for a in args {
                 let _ = self.analyze_expr(&a.value);
             }
@@ -1776,9 +1781,12 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         use pinewasm_hir::footprint::{FOOTPRINT_TYPE, VOLUME_ROW_TYPE};
-        let Some(bound) =
-            self.bind_positional("footprint.get_row_by_price", &["id", "price"], args, span)
-        else {
+        let Some(bound) = self.bind_positional(
+            "footprint.get_row_by_price",
+            &pinewasm_hir::footprint::ROW_BY_PRICE_PARAMS,
+            args,
+            span,
+        ) else {
             for a in args {
                 let _ = self.analyze_expr(&a.value);
             }
