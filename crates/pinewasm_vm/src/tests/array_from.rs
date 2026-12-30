@@ -106,3 +106,11 @@ fn a_forged_object_type_is_checked_before_storage() {
         }
     }
 }
+
+#[test]
+fn a_displaced_table_is_stored_like_a_missing_reference() {
+    assert_first_bar(
+        "var a = table.new(position.top_right, 1, 1)\nvar b = table.new(position.top_right, 1, 1)\nrefs = array.from(a, b)\nplot(refs.size())\nplot(na(refs.get(0)) ? 1 : 0)\nplot(na(refs.get(1)) ? 1 : 0)",
+        &[Some(2.0), Some(1.0), Some(0.0)],
+    );
+}

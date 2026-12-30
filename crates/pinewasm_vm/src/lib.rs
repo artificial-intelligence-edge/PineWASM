@@ -10523,8 +10523,9 @@ impl Vm {
                             }
                             // A reference on the CSIL stack may also denote a
                             // collection or an instance of another object type.
+                            // A table another one displaced reads as na.
                             if args.iter().any(|v| match v {
-                                Value::Na => false,
+                                v if v.is_na() => false,
                                 Value::Ref(h) => !matches!(self.heap.get(*h), Some(HeapObj::Object { type_id, .. }) if *type_id == id),
                                 _ => true,
                             }) {
