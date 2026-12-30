@@ -1,6 +1,7 @@
 //! Slot-based window averages and extrema use a dense observation clock, separate from
 //! bar history: the fixed and run-time-length `ta.sma`, and the
-//! run-time-length `ta.wma`, `ta.highest` and `ta.lowest`.
+//! run-time-length `ta.wma`, `ta.highest`, `ta.lowest`, `ta.mom` and `ta.roc`.
+//! Dynamic `ta.change` shares their length check and reads bar history.
 use super::{mem_f64, mem_u32_at, BodyEmitter, VTy};
 use crate::emit::{self, SmaLayout, SMA_META_BYTES};
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
@@ -66,6 +67,18 @@ impl BodyEmitter<'_, '_> {
     /// caller. Validate the length, then charge its remaining cost before
     /// touching the observations, in the same order as the interpreter.
     pub(super) fn emit_window_length(&mut self, pc: u32) {
+        self.check_window_length(pc);
+        let l = self.ctx.locals;
+        self.f
+            .instruction(&I::LocalGet(l.ti0))
+            .instruction(&I::I64Const(1))
+            .instruction(&I::I64Sub)
+            .instruction(&I::LocalSet(l.ti3));
+        self.emit_budget_charge_local(pc);
+    }
+
+    /// A lag needs only the dispatch charge, independent of its length.
+    fn check_window_length(&mut self, pc: u32) {
         let l = self.ctx.locals;
         self.want(1);
         if self.consumed() == VTy::F64 {
@@ -83,13 +96,61 @@ impl BodyEmitter<'_, '_> {
         );
         self.f.instruction(&I::If(BlockType::Empty));
         self.reached_ta_length_stop(pc);
+        self.f.instruction(&I::End);
+    }
+
+    /// Read the two endpoints in the same order as the interpreter. For
+    /// momentum and ROC the observation count includes the current source.
+    pub(super) fn emit_dynamic_lag(&mut self, pc: usize, slot: u32, func: pinewasm_hir::TaFunc) {
+        use pinewasm_hir::TaFunc;
+        let l = self.ctx.locals;
+        self.check_window_length(pc as u32);
+        if func == TaFunc::Change {
+            self.f.instruction(&I::LocalGet(l.bar));
+        } else {
+            self.begin_observation(slot);
+            self.record_observation(slot, false);
+            self.f
+                .instruction(&I::LocalGet(l.t32b))
+                .instruction(&I::I32Const(1))
+                .instruction(&I::I32Sub);
+        }
         self.f
-            .instruction(&I::End)
+            .instruction(&I::LocalTee(l.wm_i))
             .instruction(&I::LocalGet(l.ti0))
-            .instruction(&I::I64Const(1))
-            .instruction(&I::I64Sub)
-            .instruction(&I::LocalSet(l.ti3));
-        self.emit_budget_charge_local(pc);
+            .instruction(&I::I32WrapI64)
+            .instruction(&I::I32LtU)
+            .instruction(&I::If(BlockType::Result(ValType::F64)))
+            .instruction(&I::F64Const(f64::NAN.into()))
+            .instruction(&I::Else)
+            .instruction(&l.cur_get(slot));
+        if func == TaFunc::Change {
+            self.push_slot_addr(slot, super::SlotIndex::DynamicTi0);
+            self.emit_typed_load(VTy::F64);
+        } else {
+            self.f
+                .instruction(&I::LocalGet(l.wm_i))
+                .instruction(&I::LocalGet(l.ti0))
+                .instruction(&I::I32WrapI64)
+                .instruction(&I::I32Sub)
+                .instruction(&I::LocalSet(l.wm_i));
+            let cell = self.observation_cell_addr(l.wm_i, self.ctx.slots.sma(slot));
+            self.f.instruction(&I::F64Load(cell));
+        }
+        if func == TaFunc::Roc {
+            self.f.instruction(&I::LocalTee(l.tf1));
+        }
+        self.f.instruction(&I::F64Sub);
+        if func == TaFunc::Roc {
+            self.f
+                .instruction(&I::F64Const(100.0.into()))
+                .instruction(&I::F64Mul)
+                .instruction(&I::LocalGet(l.tf1))
+                .instruction(&I::F64Div);
+        }
+        self.canonicalize_carried_f64();
+        self.f.instruction(&I::End);
+        self.pushed(VTy::F64);
     }
 
     /// Leave the state's base in t32a and the number of observations before

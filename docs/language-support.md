@@ -966,7 +966,7 @@ sign = switch          // subjectless: arms are bool conditions
   `x / 2`, keeps the input default and reports `W0010`, or is `E0219` if it
   uses `nz`. An `input.*` call written inside the calculation
   (`ta.rma(src, input.int(20) / 2)`) is not folded and stays `E0219`.
-  `ta.wma` folds the same calculations to a fixed length first. It reads at run
+  `ta.wma`, `ta.mom` and `ta.roc` try a fixed length first. They read at run
   time an `int` length with no compile-time value, such as
   `bar_index % 3 + 2` or `input.int(20) / 2`, and some lengths that use `nz`.
   Documented runtime-length forms, including `ta.sma`, follow their own
@@ -2363,9 +2363,17 @@ Shared rules:
   (`ta.rsi(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`; see
   [Calculated fixed arguments](#calculated-fixed-arguments)), while a
   run-time-length function such as `ta.sma` reads it on each bar. Pass the
-  input directly to keep such a length adjustable. `ta.change` retains its
-  fixed-length restrictions and defaults to length 1. Wrong argument counts
+  input directly to keep such a length adjustable. Wrong argument counts
   are `E0204`, and non-numeric sources are `E0205`. See compatibility note 14.
+- **Changing offsets.** `ta.change`, `ta.mom` and `ta.roc` accept a
+  `series int` length. Omitting it on `ta.change` selects one bar.
+  The interpreter and both native WebAssembly routes read the current
+  offset when the call executes. A missing offset or a value outside
+  1 through 100,000 raises `InvalidTaLength`. An invalid literal still
+  fails at compile time. The two endpoints alone determine the result.
+  `ta.change` counts chart bars. A skipped call leaves a gap in that history.
+  Momentum and rate of change count observations at the call site, including
+  missing values. See the [variable offset tests](../crates/pinewasm_compiler/tests/runtime_lags.rs).
 - **Lengths checked when the call runs.** An int parameter of a chart `ta.*`
   call or `math.sum` that comes from inputs (a length, the `ta.linreg` offset,
   each length of `ta.macd`) is checked when execution reaches the call, not
@@ -2455,8 +2463,7 @@ Shared rules:
 - **Not-every-bar execution warns (`W0004`).** A `ta.*` call inside an `if`
   branch should be executed on every bar for consistent results. A skipped
   call adds no SMA observation; bar-history operations such as `ta.change`
-  still encounter a missing history cell. Conditional SMA source semantics
-  have local regression coverage; other control paths are not tested; see
+  still encounter a missing history cell. For conditional SMA coverage see
   [`ta_sma_in_a_branch_warns_and_gap_bars_produce_na_windows`](../crates/pinewasm_vm/src/tests.rs).
   A `ta.*` call inside a **`var` initializer** also warns `W0004`, with
   run-once wording: the call executes when the variable initializes, and

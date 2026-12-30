@@ -3102,10 +3102,12 @@ fn give_back_room<T>(items: &mut Vec<T>) {
 }
 
 /// Whether `instr` gathers its window into `Vm::window_scratch`: the
-/// bar-indexed run-time median, mode and range. A run-time `ta.wma` reads its
-/// own ring instead.
+/// bar-indexed run-time median, mode and range. Weighted means and lags read
+/// their observations directly.
 fn uses_window_scratch(instr: &CsilInstr) -> bool {
-    matches!(instr, CsilInstr::WindowStatisticDynamic { func, .. } if *func != TaFunc::Wma)
+    matches!(instr, CsilInstr::WindowStatisticDynamic {
+        func, ..
+    } if !matches!(func, TaFunc::Wma | TaFunc::Change | TaFunc::Mom | TaFunc::Roc))
 }
 
 /// A cell for every bar of a run of `bars` bars, as a power of two, and at
@@ -3173,14 +3175,19 @@ fn user_slot_gc_depths(program: &CsilProgram, values: &HashMap<TaInputTarget, i6
                         .map_or(*length, |value| *value as u32)
                         .saturating_sub(1),
                 ),
-                // A run-time weighted mean, extremum or pivot keeps its
+                CsilInstr::WindowStatisticDynamic {
+                    slot,
+                    func: TaFunc::Change,
+                } => (*slot, MAX_WINDOW_LENGTH),
+                // A run-time WMA, momentum, ROC, extremum or pivot keeps its
                 // window in its own per-site ring (`sma::States`)
                 // and reads only the current cell of its slot, so the slot
                 // needs no history.
                 // `WindowMeanDynamic` keeps its observer although it also has
                 // a ring. Agrees with `history_binding_walk::observer`.
                 CsilInstr::WindowStatisticDynamic {
-                    func: TaFunc::Wma, ..
+                    func: TaFunc::Wma | TaFunc::Mom | TaFunc::Roc,
+                    ..
                 }
                 | CsilInstr::WindowExtremumDynamic { .. }
                 | CsilInstr::WindowPivotDynamic { .. } => continue,
@@ -15008,6 +15015,38 @@ impl Vm {
         self.push(value, pc)
     }
 
+    /// A lag reads exactly two cells. Change uses chart bars like its
+    /// fixed form, while momentum and ROC use the call site's observations.
+    fn exec_dynamic_lag(
+        &mut self,
+        slot: u32,
+        func: TaFunc,
+        length: usize,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let now = self.current_numeric_cell(slot, "dynamic TA lag", pc)?;
+        let past = if func == TaFunc::Change {
+            let Some(bar) = self.bar.checked_sub(length) else {
+                return self.push(Value::Na, pc);
+            };
+            let history = &self.user_slots[slot as usize];
+            let cell = &history[vm_layout::ring_cell(bar, history.len())];
+            numeric_cell(cell).map_err(|NotNumeric| self.not_numeric("dynamic TA lag", cell, pc))?
+        } else {
+            self.sma.lagged(slot, self.bar, now, length)
+        };
+        // Preserve the order and normalization of mom_roc_arm, including
+        // the missing result for a zero denominator or non-finite output.
+        let value = match (now, past) {
+            (Some(now), Some(past)) if func == TaFunc::Roc => {
+                Value::from_f64(100.0 * (now - past) / past)
+            }
+            (Some(now), Some(past)) => Value::from_f64(now - past),
+            _ => Value::Na,
+        };
+        self.push(value, pc)
+    }
+
     fn exec_window_statistic_dynamic(
         &mut self,
         slot: u32,
@@ -15480,10 +15519,14 @@ impl Vm {
                         ));
                     }
                 };
-                if *func == TaFunc::Wma {
-                    self.exec_window_weighted_mean_dynamic(*slot, length as u32, pc, budget)?;
-                } else {
-                    self.exec_window_statistic_dynamic(*slot, *func, length, pc, budget)?;
+                match func {
+                    TaFunc::Wma => {
+                        self.exec_window_weighted_mean_dynamic(*slot, length as u32, pc, budget)?;
+                    }
+                    TaFunc::Change | TaFunc::Mom | TaFunc::Roc => {
+                        self.exec_dynamic_lag(*slot, *func, length, pc)?;
+                    }
+                    _ => self.exec_window_statistic_dynamic(*slot, *func, length, pc, budget)?,
                 }
             }
             CsilInstr::WindowPivotDynamic { slot, high } => {

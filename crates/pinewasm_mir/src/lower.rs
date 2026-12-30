@@ -1472,7 +1472,10 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
                         | TaFunc::ModeInt
                         | TaFunc::Range
                         | TaFunc::RangeInt
-                        | TaFunc::Wma => MirInstr::WindowStatisticDynamic {
+                        | TaFunc::Wma
+                        | TaFunc::Change
+                        | TaFunc::Mom
+                        | TaFunc::Roc => MirInstr::WindowStatisticDynamic {
                             dst,
                             slot: *slot,
                             length,

@@ -28443,6 +28443,91 @@ fn runtime_wma_ring_rolls_back_with_realtime_ticks() {
     assert_eq!(realtime[0][5], Some((64.0f64 / 6.0).to_bits()));
 }
 
+/// Bar 4 executes all three calls on two ticks and skips them on its
+/// closing tick. Bar 5 sees a missing chart cell but an observation of 12.5.
+#[test]
+fn runtime_lags_keep_only_committed_observations() {
+    let program = compile(
+        "//@version=6
+indicator('Realtime lags')
+n = close > 9 ? 1 : 2
+plot(close > 5 ? ta.change(close, n) : na)
+plot(close > 5 ? ta.mom(close, n) : na)
+plot(close > 5 ? ta.roc(close, n) : na)
+",
+    );
+    let history = data_from_close(&[1.0, 8.5, 6.0, 12.5]);
+    let realtime = run(
+        &program,
+        &history,
+        &RunOptions {
+            realtime: Some(RealtimeSim {
+                ticks: vec![
+                    tick(4, 9.0, false),
+                    tick(4, 7.0, false),
+                    tick(4, 2.0, true),
+                    tick(5, 10.0, false),
+                    tick(5, 11.0, true),
+                ],
+            }),
+            ..RunOptions::default()
+        },
+    );
+    let historical = run(
+        &program,
+        &data_from_close(&[1.0, 8.5, 6.0, 12.5, 2.0, 11.0]),
+        &RunOptions::default(),
+    );
+    assert!(realtime.errors.is_empty(), "{:?}", realtime.errors);
+    assert!(historical.errors.is_empty(), "{:?}", historical.errors);
+    let values = plot_bits(&realtime);
+    assert_eq!(values, plot_bits(&historical));
+    assert_eq!(values[0][5], None);
+    assert_eq!(values[1][5], Some((-1.5f64).to_bits()));
+    assert_eq!(values[2][5], Some((-12.0f64).to_bits()));
+}
+
+#[test]
+fn runtime_lags_admit_observations_without_a_second_slot_history() {
+    let program = compile(
+        "//@version=6
+indicator('Lag storage')
+plot(ta.mom(close, bar_index + 1))
+plot(ta.roc(close, bar_index + 1))
+",
+    );
+    assert_eq!(program.history_depth(), pinewasm_csil::MIN_HISTORY_DEPTH);
+    let data = data_from_close(&[2.0, 4.0, 8.0]);
+    let options = RunOptions::default();
+    let exact = crate::vm_preallocation_bytes(
+        &program,
+        &data,
+        &options,
+        data.bars(),
+        program.history_ring() as usize,
+    )
+    .expect("bounded size");
+    let vm = crate::Vm::new(&program, &data, &options).expect("bounded state");
+    assert_eq!(vm.sma.ring_cells().iter().sum::<usize>(), 8);
+    let with_limit = |limit| {
+        run(
+            &program,
+            &data,
+            &RunOptions {
+                max_vm_bytes_per_run: limit,
+                ..RunOptions::default()
+            },
+        )
+    };
+    assert!(with_limit(exact).errors.is_empty());
+    let refused = with_limit(exact - 1);
+    assert_eq!(refused.bars_executed, 0);
+    assert_eq!(
+        refused.errors[0].kind,
+        RuntimeErrorKind::VmMemoryLimitExceeded
+    );
+}
+
 /// Each run-time `ta.wma` site admits a ring as long as the run and its
 /// realtime rollback copy before execution, and needs no slot history.
 #[test]
