@@ -1523,12 +1523,12 @@ fn held_budget_request(bars: &[Bar], calls: i64) -> String {
 
 #[test]
 fn timeframe_in_seconds_of_a_known_string_is_charged_for_its_length() {
-    // A held timeframe that reads as one minute and is 65,536 bytes long, the
-    // most a held input takes. The interpreter stops on the first bar at
+    // A held timeframe that reads as one minute and is 40,960 characters
+    // long, the most a string holds. The interpreter stops on the first bar at
     // some count of calls; the module must run one call fewer and stop at
     // that count. The choices that do not pick the held text cost no more
     // than the dispatch.
-    let held = format!("{}1", "0".repeat(65_535));
+    let held = format!("{}1", "0".repeat(pinewasm_hir::MAX_STRING_CHARS - 1));
     let program = compile_csil(HELD_BUDGET);
     let wasm = held_budget_module(&program, &held);
     let bars = walk(2, JAN_2024, HOUR);
@@ -1546,15 +1546,44 @@ fn timeframe_in_seconds_of_a_known_string_is_charged_for_each_byte() {
     let program = compile_csil(HELD_BUDGET);
     let bars = walk(2, JAN_2024, HOUR);
     let held = |length: i64| format!("{}1", "0".repeat(length as usize - 1));
-    let calls = 1_200;
+    let calls = 2_000;
     assert_same_budget_boundary(
-        (2, 65_536),
+        (2, 40_960),
         |length| held_budget_interpreter(&program, &bars, calls, &held(length)),
         |length| {
             let wasm = held_budget_module(&program, &held(length));
             evaluate(&wasm, held_budget_request(&bars, calls).as_bytes())
         },
     );
+}
+
+#[test]
+fn a_held_text_over_the_string_limit_is_refused() {
+    let program = compile_csil(HELD_BUDGET);
+    for (length, fits) in [(40_960, true), (40_961, false)] {
+        let held = format!("{}1", "0".repeat(length - 1));
+        let built = compile_standalone_wasm_program_with_config(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Strategy,
+            },
+            &StandaloneWasmBuildConfig {
+                held_text_inputs: [(1, held)].into_iter().collect(),
+                ..StandaloneWasmBuildConfig::default()
+            },
+        );
+        match built {
+            Ok(_) => assert!(fits, "{length}"),
+            Err(error) => {
+                assert!(!fits, "{length}: {error}");
+                assert!(
+                    error.to_string().contains("40960-character limit"),
+                    "{error}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

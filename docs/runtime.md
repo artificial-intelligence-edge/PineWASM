@@ -1812,8 +1812,9 @@ A script string can contain at most 40,960 Unicode scalar values. The
 interpreter counts characters as `str.length` does. A 40,960-character
 string is legal even when each character occupies several UTF-8 bytes.
 Creating a longer value stops execution with `StringLimitExceeded`.
-The rule includes formatted log messages and text used to select a
-request. A combined host key may be longer than any individual argument.
+The rule includes string inputs, formatted log messages and text used to
+select a request. Reading metadata that the host supplies, such as
+`timeframe.period`, is not limited, but each string made from it is. A combined host key may be longer than any individual argument.
 
 An overlong literal in a skipped branch causes no error until the branch
 runs. The compiler retains the literal push even for an unread assignment.

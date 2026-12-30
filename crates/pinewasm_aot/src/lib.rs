@@ -2323,6 +2323,16 @@ fn check_held_text_inputs(
                 ),
             ));
         }
+        // A script stops when it reads such an input, and the module would not.
+        if pinewasm_hir::exceeds_string_limit(value) {
+            return Err(refuse(
+                id,
+                format!(
+                    "held_text_inputs value for input {id} is over the {}-character limit of a string",
+                    pinewasm_hir::MAX_STRING_CHARS
+                ),
+            ));
+        }
         total = total.saturating_add(value.len());
         if total > MAX_HELD_TEXT_TOTAL_BYTES {
             return Err(refuse(

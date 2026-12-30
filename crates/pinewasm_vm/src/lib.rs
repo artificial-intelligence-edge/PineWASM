@@ -7283,6 +7283,14 @@ impl Vm {
                 return Err(self.string_length_error(pc));
             }
         }
+        self.push_unlimited_text(value, pc)
+    }
+
+    /// Push what a built-in variable holds. The host supplies texts such as
+    /// the chart's timeframe, so their length is not the script's to answer
+    /// for. The limit applies to each string the script makes from one.
+    #[inline(always)]
+    fn push_unlimited_text(&mut self, value: Value, pc: usize) -> Result<(), RuntimeError> {
         if !vm_stack_push::push_within_limit(&mut self.stack, self.options.max_stack_depth, value) {
             return Err(self.overflow(pc));
         }
@@ -15286,7 +15294,7 @@ impl Vm {
                     }
                 } else {
                     let value = self.read_builtin(*source, *offset);
-                    self.push(value, pc)?;
+                    self.push_unlimited_text(value, pc)?;
                 }
             }
             CsilInstr::ReadUserSlot { slot, offset } => {

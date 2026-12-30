@@ -216,7 +216,7 @@ impl Vm {
             }
             CsilInstr::ReadBuiltin { source, offset } => {
                 let value = self.read_builtin(*source, *offset);
-                self.push(value, pc)
+                self.push_unlimited_text(value, pc)
             }
             CsilInstr::ReadBuiltinDynamic { source } => self.exec_read_builtin_dynamic(*source, pc),
             // A strategy chart module's orders: the host's broker is the
