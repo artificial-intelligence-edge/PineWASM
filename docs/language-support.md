@@ -1759,7 +1759,7 @@ type Point
 A **variable** holding a user-defined object cannot share a
 built-in namespace name (`E0211`). For example, `Point ta = Point.new()`
 is invalid even if the script never calls a `ta.*` function. This rule
-applies to inferred variable types too. A scalar variable named `barstate`
+applies to inferred variable types too, but not to function parameters. A scalar variable named `barstate`
 can coexist with `barstate.isfirst`.
 
 Each field declares a type, a name, and an optional `= default` value. Field
