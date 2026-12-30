@@ -517,6 +517,7 @@ pub fn lane_pushes(
             vec![tag.copied().unwrap_or(Tag::Top(Why::Host))]
         }
         CsilInstr::BuildFootprint { .. }
+        | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. }
         | CsilInstr::CallPivotPointLevels { .. }

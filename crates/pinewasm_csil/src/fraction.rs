@@ -258,6 +258,7 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::ReadRequestProgram { .. }
         | CsilInstr::ReadRequest { .. }
         | CsilInstr::BuildFootprint { .. }
+        | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. }
         | CsilInstr::ReadTimeTf { .. }

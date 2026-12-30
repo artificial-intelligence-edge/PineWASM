@@ -9157,7 +9157,7 @@ fn footprint_full_surface_analyzes_cleanly() {
          vr = array.get(rows, 0)\n\
          w = footprint.get_row_by_price(fp, 100.0)\n\
          t = footprint.buy_volume(fp) + footprint.sell_volume(fp) + footprint.total_volume(fp) \
-             + footprint.delta(fp) + footprint.poc(fp) + footprint.vah(fp) + footprint.val(fp)\n\
+             + footprint.delta(fp) + volume_row.total_volume(footprint.poc(fp)) + volume_row.up_price(footprint.vah(fp)) + volume_row.down_price(footprint.val(fp))\n\
          u = volume_row.buy_volume(vr) + volume_row.sell_volume(vr) + volume_row.total_volume(vr) \
              + volume_row.delta(vr) + volume_row.up_price(vr) + volume_row.down_price(vr)\n\
          plot(t + u + array.size(rows) + (na(w) ? 0.0 : 1.0) \

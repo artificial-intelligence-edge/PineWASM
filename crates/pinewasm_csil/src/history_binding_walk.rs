@@ -689,6 +689,7 @@ mod tests {
             | I::ReadRequestProgram { .. }
             | I::ReadRequest { .. }
             | I::BuildFootprint { .. }
+            | I::BuildFootprintRows { .. }
             | I::ReadSecurityLowerTf { .. }
             | I::ReadPivotLevels { .. }
             | I::CallPivotPointLevels { .. }

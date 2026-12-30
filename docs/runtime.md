@@ -3108,15 +3108,14 @@ behavior and edge cases remain matrix-noted assumptions.
 ## Order-flow footprint interface
 
 `request.footprint()` and the `footprint.*`/`volume_row.*` accessors follow the
-same host-or-default pattern, but over **object types** rather than a scalar.
-`footprint` and `volume_row` are registered object types (like the drawing object
-types): a `footprint` carries seven scalar order-flow aggregates (`buy_volume`,
-`sell_volume`, `total_volume`, `delta`, `poc`, `vah`, `val`) plus a `rows` field
-(`array<volume_row>`); a `volume_row` carries six scalars (`buy_volume`,
-`sell_volume`, `total_volume`, `delta`, `up_price`, `down_price`) plus two
-imbalance predicates (`has_buy_imbalance`, `has_sell_imbalance`).
+same host-or-default pattern over **object types**. A `footprint` carries
+four aggregates (`buy_volume`, `sell_volume`, `total_volume`, `delta`), three
+`volume_row` references (`poc`, `vah`, `val`) and a `rows` array. Each
+`volume_row` carries six scalars (`buy_volume`, `sell_volume`, `total_volume`,
+`delta`, `up_price`, `down_price`) and two imbalance predicates
+(`has_buy_imbalance`, `has_sell_imbalance`).
 
-**Object model.** `request.footprint(...)` lowers to the `BUILD_FOOTPRINT`
+**Object model.** `request.footprint(...)` lowers to the `BUILD_FOOTPRINT_ROWS`
 opcode. The analyzer folds the call's leading constant-string arguments into a
 selector (`footprint/…`, mirroring `request.*`) and ignores trailing options
 (e.g. `imbalance_percent`, `row_size`). At runtime the VM materializes the object
@@ -3133,11 +3132,20 @@ scans the footprint's rows and returns the first `volume_row` whose
 **Host-table backed.** The VM reads the per-bar sample from the optional table
 `MarketData::footprint_data: HashMap<String, Vec<Option<HostFootprint>>>`, keyed
 by the selector. A **missing** key or a `null`/absent bar entry (the default)
-makes `request.footprint()` build an object whose scalar fields are all `na`,
-whose imbalance flags are `false`, and whose `rows` array is empty — so a script
-using the footprint surface compiles and runs unchanged without an order-flow
-feed. A **present** `HostFootprint` (a per-bar sample with the seven scalars and
-a list of `HostVolumeRow`s) fills the object's fields (non-finite scalar → `na`).
+makes `request.footprint()` build an object with missing aggregates and
+levels and an empty array. Hosts still provide numeric level prices in
+`HostFootprint`. The VM chooses rows once when it builds the object, charging
+one extra instruction per host row. Clearing or reordering the returned
+array leaves the selected references intact.
+
+A finite level price must fall inside a row's inclusive, finite bounds.
+If several rows qualify, POC prefers the greatest finite total volume,
+VAH prefers a matching upper edge and VAL prefers a matching lower edge.
+Host order breaks ties. An unmatched level returns `na`. Guard it with
+`na()` before reading a field. For example, use
+`na(p) ? na : volume_row.up_price(p)` with `p = footprint.poc(fp)`.
+Cached programs using `BUILD_FOOTPRINT` keep their numeric fields.
+
 No real order-flow feed is involved — data sourcing stays a host concern. The
 names and signatures are listed in the coverage matrix; host-dependent
 behavior and unspecified edge cases remain matrix-noted assumptions.

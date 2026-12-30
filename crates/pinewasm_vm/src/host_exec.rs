@@ -183,8 +183,9 @@ impl Vm {
                 budget,
             ),
             CsilInstr::ReadRequest { func: _, selector } => self.exec_read_request(selector, pc),
-            CsilInstr::BuildFootprint { selector } => {
-                let value = self.build_footprint(selector, pc)?;
+            CsilInstr::BuildFootprint { selector } | CsilInstr::BuildFootprintRows { selector } => {
+                let levels = matches!(instr, CsilInstr::BuildFootprintRows { .. });
+                let value = self.build_footprint(selector, levels, pc, budget)?;
                 self.push(value, pc)
             }
             CsilInstr::ReadSecurityLowerTf { selector } => {

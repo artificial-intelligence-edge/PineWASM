@@ -1639,7 +1639,7 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> Option<HirExpr> {
         use pinewasm_hir::footprint::{
-            footprint_field, volume_row_field, FpFieldTy, FOOTPRINT_TYPE, VOLUME_ROW_TYPE,
+            footprint_field, volume_row_field, FOOTPRINT_TYPE, VOLUME_ROW_TYPE,
         };
 
         if callee.name == "request.footprint" {
@@ -1693,17 +1693,9 @@ impl<'r> Analyzer<'r> {
             );
             return Some(self.error_expr(span));
         }
-        let field_ty = match field.ty {
-            FpFieldTy::Float => Type::Float,
-            FpFieldTy::Bool => Type::Bool,
-            FpFieldTy::RowsArray => {
-                Type::Array(Box::new(Type::Object(VOLUME_ROW_TYPE.to_string())))
-            }
-        };
-        // Every numeric and bool `footprint.*` and `volume_row.*` accessor
-        // result is `series`: the footprint changes on every bar, so a value
-        // derived from it is per-bar, cannot fill a `simple` parameter, and
-        // `[]` on the call reads its history.
+        // Level accessors read the same handles as footprint.rows().
+        // Scalar values and object references both have series history.
+        let field_ty = field.ty.to_type();
         Some(HirExpr {
             kind: HirExprKind::GetField {
                 obj: Box::new(obj),

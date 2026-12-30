@@ -3149,6 +3149,7 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
         }
         CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::BuildFootprint { .. }
+        | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadDynamicSecurity { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. } => HostedAlloc::Unbounded,
@@ -5936,6 +5937,7 @@ impl<'p> TypeInference<'p> {
                 self.push_result(Some(VTy::I64), pc, stack, &mut results);
             }
             I::BuildFootprint { .. }
+            | I::BuildFootprintRows { .. }
             | I::ReadSecurityLowerTf { .. }
             | I::ReadPivotLevels { .. } => {
                 self.host_site[pc] = true;

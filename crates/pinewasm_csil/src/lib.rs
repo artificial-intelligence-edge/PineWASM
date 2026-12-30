@@ -344,6 +344,7 @@ fn instruction_bytes(instr: &CsilInstr, bytes: usize) -> Option<usize> {
             .checked_add(timeframe_expr.as_ref().map_or(0, String::capacity))?,
         CsilInstr::ReadRequest { selector, .. }
         | CsilInstr::BuildFootprint { selector }
+        | CsilInstr::BuildFootprintRows { selector }
         | CsilInstr::ReadSecurityLowerTf { selector } => selector.capacity(),
         CsilInstr::ReadRequestProgram { timeframe_expr, .. } => {
             timeframe_expr.as_ref().map_or(0, String::capacity)
@@ -836,6 +837,7 @@ pub enum CsilInstr {
     /// language surface complete and testable while data sourcing stays a host
     /// concern (see docs/ir.md and docs/runtime.md). Always pushes a `footprint`
     /// object reference. Metering: costs 1 unit.
+    /// This legacy instruction stores the three levels as prices.
     BuildFootprint {
         selector: String,
     },
@@ -1207,6 +1209,12 @@ pub enum CsilInstr {
     ReadDynamicSecurity {
         spec: pinewasm_hir::DynamicSecurity,
     },
+    /// Build a footprint whose POC, VAH and VAL fields are row handles.
+    /// Keep the earlier price constructor for serialized programs.
+    /// Each supplied row costs one extra unit before allocation.
+    BuildFootprintRows {
+        selector: String,
+    },
 }
 
 // Each instruction of a program takes the room of the largest one, and the limits on
@@ -1286,6 +1294,7 @@ impl CsilInstr {
             | CsilInstr::ReadRequestProgram { .. }
             | CsilInstr::ReadRequest { .. }
             | CsilInstr::BuildFootprint { .. }
+            | CsilInstr::BuildFootprintRows { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }
             | CsilInstr::ReadPivotLevels { .. }
             | CsilInstr::ReadTimeTf { .. }

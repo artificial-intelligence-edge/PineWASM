@@ -23484,14 +23484,7 @@ fn footprint_scalar_accessors_read_their_own_fields() {
         val: 100.0,
         rows: Vec::new(),
     };
-    for (member, want) in [
-        ("buy_volume", 30.0),
-        ("sell_volume", 20.0),
-        ("delta", 10.0),
-        ("poc", 101.0),
-        ("vah", 102.0),
-        ("val", 100.0),
-    ] {
+    for (member, want) in [("buy_volume", 30.0), ("sell_volume", 20.0), ("delta", 10.0)] {
         let src = format!(
             "//@version=6\nindicator(\"FP\")\nfp = request.footprint(\"XYZ\")\nplot(footprint.{member}(fp))\n"
         );
@@ -23501,6 +23494,77 @@ fn footprint_scalar_accessors_read_their_own_fields() {
             "footprint.{member}"
         );
     }
+}
+
+#[test]
+fn cached_footprint_builders_still_expose_numeric_levels() {
+    use pinewasm_csil::CsilInstr;
+    let mut data = data_from_close(&[10.0]);
+    let sample = HostFootprint {
+        poc: 101.0,
+        vah: 102.0,
+        val: 100.0,
+        ..HostFootprint::default()
+    };
+    data.footprint_data
+        .insert("footprint/XYZ".into(), vec![Some(sample)]);
+    for (index, expected) in [(4, 101.0), (5, 102.0), (6, 100.0)] {
+        // Recreate the numeric field read emitted before the row-valued opcode.
+        let mut program = compile(FP_SRC_TOTAL);
+        for instr in &mut program.functions[0].code {
+            match instr {
+                CsilInstr::BuildFootprintRows { selector } => {
+                    *instr = CsilInstr::BuildFootprint {
+                        selector: selector.clone(),
+                    }
+                }
+                CsilInstr::GetField { field_idx } => *field_idx = index,
+                _ => {}
+            }
+        }
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(floats(&outcome.plots[0].values), vec![Some(expected)]);
+    }
+}
+
+#[test]
+fn footprint_level_selection_is_budgeted_before_allocating_the_rows() {
+    let mut data = data_from_close(&[10.0]);
+    let sample = HostFootprint {
+        rows: vec![HostVolumeRow::default(); 100],
+        ..HostFootprint::default()
+    };
+    data.footprint_data
+        .insert("footprint/XYZ".into(), vec![Some(sample)]);
+    let program = compile(FP_SRC_TOTAL);
+    let outcome = run(
+        &program,
+        &data,
+        &RunOptions {
+            max_instructions_per_bar: 50,
+            max_collection_elements: 10,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(outcome.errors.len(), 1);
+    assert_eq!(
+        outcome.errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    let outcome = run(
+        &program,
+        &data,
+        &RunOptions {
+            max_collection_elements: 10,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(outcome.errors.len(), 1);
+    assert_eq!(
+        outcome.errors[0].kind,
+        RuntimeErrorKind::CollectionLimitExceeded
+    );
 }
 
 #[test]
