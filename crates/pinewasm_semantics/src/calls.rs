@@ -963,6 +963,22 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
+        // A nested call has its own staging area. Drop any unconsumed
+        // argument statements on errors, including a rejected signature.
+        let enclosing = std::mem::take(&mut self.method_arg_stmts);
+        let result = self.expand_method_overload(recv, key, found, args, span);
+        self.method_arg_stmts = enclosing;
+        result
+    }
+
+    fn expand_method_overload(
+        &mut self,
+        recv: &str,
+        key: &(String, String),
+        found: (Overloads, Option<usize>),
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
         let (defs, unit) = found;
         // Prepend the receiver as the first argument (binds the typed receiver
         // parameter). Method arguments are positional after the receiver.
@@ -980,6 +996,11 @@ impl<'r> Analyzer<'r> {
         // A distinct call-stack display name (`Type.method`) so a method that
         // recurses on itself is caught, without colliding with a plain function.
         let display = format!("{}.{}", key.0, key.1);
+        if let Some(result) =
+            self.builtin_method_overload(recv, &key.1, &defs, &mut full_args, span)
+        {
+            return result;
+        }
         let mut selected = self.select_overload(&defs, &full_args);
         if selected == Err(OverloadMiss::Ambiguous) {
             // Overloads such as `Scene.add(Mesh)` and `Scene.add(Label3D)` are
@@ -987,7 +1008,9 @@ impl<'r> Analyzer<'r> {
             // source alone (`s.add(Mesh.new())`, `s.add(f())`). Evaluate each
             // such argument once, in order, into a hidden variable whose type
             // is then known, and choose again.
-            full_args = self.bind_untyped_args(full_args, span);
+            if !self.stage_method_args(&mut full_args[1..]) {
+                return self.error_expr(span);
+            }
             selected = self.select_overload(&defs, &full_args);
         }
         let def = match selected {
@@ -1003,31 +1026,115 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// `args` with every argument whose type [`Self::inferred_arg_type`]
-    /// cannot tell (other than a bare `na`) evaluated once, in order, into a
-    /// hidden variable and replaced by a reference to it. Each binding runs
-    /// before the enclosing statement, as a method receiver's does, so every
-    /// argument is still evaluated exactly once and left to right.
-    fn bind_untyped_args(&mut self, args: Vec<ast::CallArg>, span: Span) -> Vec<ast::CallArg> {
-        args.into_iter()
-            .map(|arg| {
-                if self.inferred_arg_type(&arg.value).is_some()
-                    || matches!(arg.value, ast::Expr::Na { .. })
-                {
-                    return arg;
-                }
-                match self.bind_method_receiver(&arg.value, span) {
-                    Some((name, _)) => ast::CallArg {
-                        value: ast::Expr::Ident(ast::Ident {
-                            name,
-                            span: arg.value.span(),
-                        }),
-                        ..arg
-                    },
-                    None => arg,
-                }
+    /// A user method overrides a matching signature. Other argument lists
+    /// can still select a built-in method on the same receiver.
+    fn builtin_method_overload(
+        &mut self,
+        recv: &str,
+        method: &str,
+        defs: &[Rc<ast::FuncDef>],
+        args: &mut [ast::CallArg],
+        span: Span,
+    ) -> Option<HirExpr> {
+        let id = self.lookup_variable(recv)?;
+        let ty = self.symbols[id.0 as usize].ty.clone();
+        let namespace = match &ty {
+            Type::Array(_) => "array",
+            Type::Matrix(_) => "matrix",
+            Type::Map(..) => "map",
+            Type::Object(name) => name.as_str(),
+            _ => return None,
+        };
+        let name = format!("{namespace}.{method}");
+        let collection = if matches!(ty, Type::Object(_)) {
+            pinewasm_hir::drawing::drawing_function_spec(&name)?;
+            None
+        } else {
+            let BuiltinFunctionKind::Collection(func) = self.registry.lookup_function(&name)?.kind
+            else {
+                return None;
+            };
+            Some(func)
+        };
+        // Leave the built-in's ordinary argument analysis untouched if
+        // shape or known types already rule out every user method.
+        let compatible = |args: &[ast::CallArg], types: &[Option<Type>]| {
+            defs.iter().any(|def| {
+                accepts_call_args(def, args) && overload_type_score(def, args, types).is_some()
             })
-            .collect()
+        };
+        let mut types: Vec<_> = args
+            .iter()
+            .map(|arg| self.inferred_arg_type(&arg.value))
+            .collect();
+        if compatible(args, &types) {
+            if types.iter().all(Option::is_some) {
+                return None;
+            }
+            // An analysis error is final, never a signature mismatch.
+            if !self.stage_method_args(&mut args[1..]) {
+                return Some(self.error_expr(span));
+            }
+            for (ty, arg) in types.iter_mut().zip(args.iter()) {
+                if ty.is_none() {
+                    *ty = self.inferred_arg_type(&arg.value);
+                }
+            }
+            if compatible(args, &types) {
+                return None;
+            }
+        }
+        // The caller expected a user method, whose parameter stores
+        // normally sequence argument effects. Restore the builtin frame.
+        self.with_ordered_call_args(args, |this| match collection {
+            Some(func) => Some(this.analyze_collection_call(func, args, span)),
+            None => this.try_drawing_method_call(recv, span, &ty, method, &args[1..], span),
+        })
+    }
+
+    /// A bare `na` or a ternary with two `na` arms needs the selected
+    /// parameter's type. Staging it as an untyped assignment loses that
+    /// context. A single missing arm instead takes its sibling's type, so
+    /// the argument can still distinguish overloads.
+    fn method_arg_needs_context(expr: &ast::Expr) -> bool {
+        match Self::ungroup_expr(expr) {
+            ast::Expr::Na { .. } => true,
+            ast::Expr::Ternary { then_e, else_e, .. } => {
+                Self::na_literal_span(then_e).is_some() && Self::na_literal_span(else_e).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolve an unknown argument once into a typed hidden variable.
+    /// Delay its setup until the winning binder reads the variable. This
+    /// keeps an earlier inline read ahead of a later call, and lets named
+    /// arguments run in the signature's order, including built-in fallback.
+    fn stage_method_args(&mut self, args: &mut [ast::CallArg]) -> bool {
+        // Discovery is not consumption by the enclosing call. Nested
+        // expressions still build their own argument-order frames.
+        let frames = std::mem::take(&mut self.arg_order_frames);
+        let mark = self.diagnostics.mark();
+        let mut ok = true;
+        for arg in args {
+            if self.inferred_arg_type(&arg.value).is_some()
+                || Self::method_arg_needs_context(&arg.value)
+            {
+                continue;
+            }
+            let span = arg.value.span();
+            let saved = std::mem::take(&mut self.pending_stmts);
+            let bound = self.bind_method_receiver(&arg.value, span);
+            let setup = std::mem::replace(&mut self.pending_stmts, saved);
+            if let Some((name, _)) = bound {
+                self.method_arg_stmts.insert(name.clone(), setup);
+                arg.value = ast::Expr::Ident(ast::Ident { name, span });
+            } else {
+                ok = false;
+            }
+        }
+        self.arg_order_frames = frames;
+        ok && !self.diagnostics.errors_since(mark)
     }
 
     /// The methods (overloads) a receiver of key `key.0` calls as `key.1`. The current

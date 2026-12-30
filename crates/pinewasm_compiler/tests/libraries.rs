@@ -2344,3 +2344,438 @@ fn input_defaults_inside_imported_code_track_private_helpers() {
         );
     }
 }
+
+#[test]
+fn collection_methods_overload_the_builtin_by_argument_type_or_count() {
+    let source = r#"//@version=6
+indicator("Overloads")
+method get(array<int> self, string key) => self.size() + 100
+method size(array<int> self, int extra) => array.size(self) + extra
+a = array.from(4, 3)
+plot(a.get("first"))
+plot(a.get(0))
+plot(a.get(index=1))
+plot(a.size())
+plot(a.size(8))
+plot(array.from(5, 6).get(1))
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [102., 4., 3., 2., 10., 6.].map(Value::Float)
+    );
+}
+
+#[test]
+fn matching_user_methods_keep_precedence_over_builtins() {
+    let source = r#"//@version=6
+indicator("Overrides")
+method get(array<int> self, int index) => index + 100
+method get(array<int> self, string key) => 99
+method size(array<int> self) => 25
+a = array.from(4, 3)
+plot(a.get(1))
+plot(a.get("id"))
+plot(a.size())
+plot(array.get(a, 1))
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [101., 99., 25., 3.].map(Value::Float)
+    );
+}
+
+#[test]
+fn an_imported_method_leaves_other_builtin_signatures_available() {
+    let library = r#"//@version=6
+library("More")
+export method get(array<int> self, string key) => array.size(self) + 100
+"#;
+    let source = r#"//@version=6
+indicator("Library")
+import me/More/1 as lib
+a = array.from(8, 11)
+indices = array.from(1, 0)
+pick() => indices.pop()
+plot(a.get("two"))
+plot(a.get(pick()))
+plot(indices.size())
+"#;
+    let libs = [("me/More/1".to_owned(), library.to_owned())];
+    assert_eq!(
+        first_bar_values(source, &libs),
+        [102., 8., 1.].map(Value::Float)
+    );
+}
+
+#[test]
+fn map_matrix_and_drawing_methods_keep_their_builtin_overloads() {
+    let source = r#"//@version=6
+indicator("Methods")
+method get(map<int, int> self, string key) => 31
+method get(matrix<int> self, string key) => 32
+method get_y(label self, int extra) => 33 + extra
+m = map.new<int, int>()
+m.put(7, 1)
+rows = matrix.new<int>(1, 1, 2)
+lb = label.new(bar_index, 3)
+plot(m.get("k") + m.get(7))
+plot(rows.get("k") + rows.get(0, 0))
+plot(lb.get_y(0) + lb.get_y())
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [32., 34., 36.].map(Value::Float)
+    );
+}
+
+#[test]
+fn builtin_method_fallback_preserves_argument_order() {
+    let source = r#"//@version=6
+indicator("Argument order")
+method set(array<int> self, string name) => 99
+a = array.from(0, 0)
+xs = array.from(7, 1)
+next() => xs.pop()
+a.set(xs.pop(), next())
+plot(a.get(0))
+plot(a.get(1))
+plot(xs.size())
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [0., 7., 0.].map(Value::Float)
+    );
+}
+
+#[test]
+fn a_matching_method_error_is_not_retried_as_a_builtin() {
+    let source = r#"//@version=6
+indicator("Invalid body")
+method get(array<int> self, int i) => undefined_value
+a = array.from(4, 3)
+plot(a.get(0))
+"#;
+    assert!(fails_with(source, &[], "undefined_value"));
+}
+
+#[test]
+fn computed_method_arguments_choose_the_builtin_or_the_user_override_once() {
+    let source = r#"//@version=6
+indicator("Method order")
+method set(array<int> self, string index, string value) => 91
+a = array.from(0, 0)
+xs = array.from(7, 1, 8, 0)
+next() => xs.pop()
+tag() => "name"
+a.set(int(xs.pop()), next())
+a.set(next(), xs.pop())
+plot(a.get(0))
+plot(a.get(1))
+plot(xs.size())
+plot(a.set(tag(), tag()))
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [8., 7., 0., 91.].map(Value::Float)
+    );
+}
+
+#[test]
+fn computed_method_arguments_follow_bound_order_for_named_calls_and_defaults() {
+    let source = r#"//@version=6
+indicator("Named calls")
+method get(matrix<int> self, string row, string column) => 20
+method pick(matrix<int> self, int x, int y, int scale=10) => x*scale + y
+method pick(matrix<int> self, string x, string y, int scale=10) => 30
+m = matrix.new<int>(2,2,0)
+m.set(1,0,8)
+xs = array.from(7, 4, 0, 1)
+next() => xs.pop()
+plot(m.get(column=next(), row=next()))
+plot(m.pick(y=next(), x=next()))
+plot(xs.size())
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [8., 47., 0.].map(Value::Float)
+    );
+}
+
+#[test]
+fn computed_method_arguments_keep_nested_receivers_and_imports_in_scope() {
+    let lib = r#"//@version=6
+library("Tools")
+score(int x) => x + 100
+export method get(matrix<int> self, string row, string column) => score(matrix.rows(self))
+"#;
+    let source = r#"//@version=6
+indicator("Imports")
+import me/Tools/1 as tool
+score(int x) => x + 1
+coords = array.from(0, 0, 0, 0)
+take() => coords.pop()
+tag() => "key"
+m = matrix.new<int>(1, 1, 0)
+get() => m
+plot(get().get(take(),m.get(take(),take())))
+plot(m.get(tag(),tag()))
+plot(tool.get(m, tag(),tag()))
+plot(score(take()))
+plot(coords.size())
+"#;
+    let libs = [("me/Tools/1".to_owned(), lib.to_owned())];
+    assert_eq!(
+        first_bar_values(source, &libs),
+        [0., 101., 101., 1., 0.].map(Value::Float)
+    );
+}
+
+#[test]
+fn computed_method_arguments_preserve_history_and_lazy_branches() {
+    let source = r#"//@version=6
+indicator("History")
+method get(matrix<int> self, string row, string column) => 33
+m=matrix.new<int>(1,1,12)
+tick() =>
+    var int count=0
+    count += 1
+    count
+zero() => 0
+xs=array.new_int(0)
+method set(array<int> self, string index, string value) => 91
+a = array.from(0)
+a.set(zero(),tick()[1])
+plot(m.get(zero(),zero()) + nz(a.first()))
+plot(false ? m.get(xs.pop(), zero()) : 10)
+"#;
+    let run = compile_and_run_with_libraries(
+        source,
+        &[],
+        &flat_data(),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(
+        run.compile.as_ref().unwrap().success,
+        "{:?}",
+        run.diagnostics
+    );
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(run.plots[0].values, [12., 13., 14., 15.].map(Value::Float));
+    assert_eq!(run.plots[1].values, vec![Value::Float(10.); 4]);
+}
+
+#[test]
+fn computed_method_arguments_on_drawing_and_map_receivers() {
+    let source = r#"//@version=6
+indicator("Other receivers")
+method put(map<int,int> self, string key, string value) => 71
+method set_xy(label self, string x, string y) => 72
+m=map.new<int,int>()
+l=label.new(0,1.0)
+position() => 0
+amount() => 17
+tag() => "tag"
+m.put(position(),amount())
+l.set_xy(position(),amount())
+plot(m.get(0))
+plot(l.get_y())
+plot(m.put(tag(),tag()))
+plot(l.set_xy(tag(),tag()))
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [17., 17., 71., 72.].map(Value::Float)
+    );
+}
+
+#[test]
+fn computed_method_arguments_never_retry_an_error_or_the_selected_body() {
+    for (signature, first, missing) in [
+        ("string x, string y", "absent()", "absent"),
+        ("int x, int y", "zero()", "badBody"),
+    ] {
+        let source=format!("//@version=6\nindicator(\"No retry\")\nmethod set(array<int> self, {signature}) => badBody()\na = array.from(0)\nzero() => 0\na.set({first}, zero())\nplot(close)");
+        let result = compile(&source, CompileOptions::default());
+        assert!(!result.success);
+        let messages: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.is_error())
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains(missing), "{messages:?}");
+    }
+}
+
+#[test]
+fn computed_method_arguments_keep_grouped_na_context_and_exact_matches() {
+    let source = r#"//@version=6
+indicator("Context")
+method set(array<int> self, string index, int value) => 71
+method put(map<int,int> self, int key, int value) => value + 20
+method put(map<int,int> self, float key, float value) => 99
+a=array.from(3)
+m=map.new<int,int>()
+zero() => 0
+value() => 7
+a.set(zero(),(na))
+plot(na(a.first()) ? 1 : 0)
+plot(m.put(zero(),value()))
+plot(m.size())
+map.put(m, zero(), value())
+plot(m.get(0))
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [1., 27., 0., 7.].map(Value::Float)
+    );
+}
+
+#[test]
+fn computed_method_arguments_keep_an_earlier_typed_effect_before_an_unknown_call() {
+    let source = r#"//@version=6
+indicator("Order")
+method set(array<int> self, int index, string value) => 92
+method pair(array<int> self, int x, string y) => 93
+method pair(array<int> self, int x, int y) => 10 * x + y
+a = array.from(0, 0)
+xs = array.from(4, 5, 7, 1)
+next() => xs.pop()
+a.set(int(xs.pop()),next())
+plot(a.get(1))
+plot(a.pair(int(xs.pop()), next()))
+plot(xs.size())
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [7., 54., 0.].map(Value::Float)
+    );
+}
+
+#[test]
+fn computed_method_arguments_keep_qualifiers_and_do_not_erase_diagnostics() {
+    let prefix = "//@version=6\nindicator(\"Qualifiers\")\nmethod put(map<int,int> self, simple int key, simple int value) => key+value\nm=map.new<int,int>()\nf() => 1\ng() => bar_index\n";
+    let valid = format!("{prefix}plot(m.put(f(),f()))");
+    assert_eq!(first_bar_values(&valid, &[]), [Value::Float(2.)]);
+    let invalid = format!("{prefix}plot(m.put(f(),g()))");
+    let result = compile(&invalid, CompileOptions::default());
+    assert!(!result.success);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("E0206") && d.message.contains("simple")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn computed_method_arguments_keep_unresolved_calls_ambiguous() {
+    let source = r#"//@version=6
+indicator("Ambiguity")
+method pick(array<int> self, int id, int mark) => 1
+method pick(array<int> self, int id, string mark) => 2
+a=array.from(1)
+one() => 1
+plot(a.pick(one(), (na)))
+"#;
+    assert!(fails_with(source, &[], "cannot tell which overload"));
+}
+
+#[test]
+fn computed_method_arguments_report_a_single_argument_error_once() {
+    let source = r#"//@version=6
+indicator("Argument error")
+method get(array<int> self, string key) => 1
+a = array.from(1)
+plot(a.get(missingCall()))
+"#;
+    let out = compile(source, CompileOptions::default());
+    assert!(!out.success);
+    let errors: Vec<_> = out.diagnostics.iter().filter(|d| d.is_error()).collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code.as_deref(), Some("E0202"));
+    assert!(errors[0].message.contains("missingCall"));
+}
+
+#[test]
+fn method_context_types_both_missing_arms_after_builtin_fallback() {
+    let source = r#"//@version=6
+indicator("Contextual builtin")
+method set(array<int> self, string index, string value) => 42
+a = array.from(7, 8)
+xs = array.from(0, 1)
+next() => xs.pop()
+a.set(value=(next() > 0 ? (na) : na), index=next())
+plot(a.get(0))
+plot(na(a.get(1)) ? 1 : 0)
+plot(xs.size())
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [7., 1., 0.].map(Value::Float)
+    );
+}
+
+#[test]
+fn method_context_preserves_multiple_missing_arguments_and_bound_order() {
+    let source = r#"//@version=6
+indicator("Contextual pair")
+method pick(array<int> self, int x, int y, int z) => na(x) and na(y) ? z : -1
+method pick(array<int> self, string x, string y, string z) => 100
+a = array.from(7)
+xs = array.from(2, 1, 7)
+next() => xs.pop()
+plot(a.pick(z=next(), y=next() > 0 ? na : (na), x=((next() > 0 ? na : na))))
+plot(xs.size())
+"#;
+    assert_eq!(first_bar_values(source, &[]), [2., 0.].map(Value::Float));
+}
+
+#[test]
+fn method_context_keeps_imported_overrides_and_typed_ternary_arms_distinct() {
+    let library = r#"//@version=6
+library("Typed")
+export method push(array<int> self, string item) => na(item) ? 41 : 42
+"#;
+    let source = r#"//@version=6
+indicator("Contextual override")
+import me/Typed/1 as lib
+xs = array.from(1, 2, 3)
+cond() => xs.pop() > 0
+a = array.from(5)
+plot(a.push(cond() ? na : na))
+plot(a.push(cond() ? "present" : na))
+a.push(cond() ? 12 : na)
+plot(a.last())
+plot(a.size())
+plot(xs.size())
+"#;
+    assert_eq!(
+        first_bar_values(source, &[("me/Typed/1".into(), library.into())]),
+        [41., 42., 12., 2., 0.].map(Value::Float)
+    );
+}
+
+#[test]
+fn method_context_cannot_choose_between_conflicting_types_or_hide_errors() {
+    let source = r#"//@version=6
+indicator("Ambiguous")
+method pick(array<int> self, int i, int mark) => 1
+method pick(array<int> self, int i, string mark) => 2
+a = array.from(1)
+one() => 1
+plot(a.pick(one(), close > 0 ? na : na))
+"#;
+    assert!(fails_with(source, &[], "cannot tell which overload"));
+    let prefix = "//@version=6\nindicator(\"Check\")\nmethod push(array<int> self, bool flag) => 1\na = array.from(1)\n";
+    for (expr, message) in [
+        ("true ? na : na", "`na` cannot have type bool"),
+        ("absent() ? na : na", "absent"),
+    ] {
+        assert!(fails_with(&format!("{prefix}a.push({expr})"), &[], message));
+    }
+}

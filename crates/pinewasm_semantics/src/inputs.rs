@@ -2031,7 +2031,7 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    fn ungroup_expr(mut expr: &ast::Expr) -> &ast::Expr {
+    pub(super) fn ungroup_expr(mut expr: &ast::Expr) -> &ast::Expr {
         while let ast::Expr::Group { inner, .. } = expr {
             expr = inner;
         }

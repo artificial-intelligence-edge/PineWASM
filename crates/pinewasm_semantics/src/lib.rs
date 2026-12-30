@@ -326,6 +326,9 @@ struct Analyzer<'r> {
     /// Number of chained method-call receivers bound so far; used to mint the
     /// non-colliding `%recvN` synthetic names (method chaining).
     method_recv_counter: u32,
+    /// Stores for computed method arguments run on the first read of
+    /// their generated names in bound parameter order.
+    method_arg_stmts: HashMap<String, Vec<HirStmt>>,
     /// Engine-backed stateful call sites declared so far, in syntactic
     /// order; each successful site allocates the next `TaStateId`.
     ta_states: Vec<TaStateDecl>,
@@ -1355,6 +1358,7 @@ impl<'r> Analyzer<'r> {
             forin_counter: 0,
             timeframe_change_counter: 0,
             method_recv_counter: 0,
+            method_arg_stmts: HashMap::new(),
             ta_states: Vec::new(),
             ta_input_bindings: TaInputRows::default(),
             ta_input_formulas: TaInputRows::default(),
