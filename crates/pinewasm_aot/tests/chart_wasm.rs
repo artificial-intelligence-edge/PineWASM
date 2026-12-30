@@ -4373,6 +4373,54 @@ plot(chart.is_standard[lag] ? 1 : 0)
 }
 
 #[test]
+fn drawing_id_equality_observes_deletion_and_eviction_in_linked_chart_memory() {
+    use pinewasm_csil::CsilInstr;
+    let source = r#"//@version=6
+indicator("Drawing IDs", max_labels_count=2)
+var l = label.new(0, 5., "a")
+var copy = l.copy()
+var held = array.from(l)
+var a = line.new(0, 1., 1, 2.)
+var b = a.copy()
+var line missing = na
+if bar_index == 2
+    line.delete(a)
+    label.new(2, 7., "replacement")
+plot(l == held.get(0) ? 1 : 0)
+plot(copy != l ? 1 : 0)
+plot(a == a[1] ? 1 : 0)
+plot(a != b ? 1 : 0)
+plot(missing != b or missing == missing ? 1 : 0)
+"#;
+    let module = assert_source_matches(source, &RunOptions::default(), &[1, 2, 3, 5]);
+    let program = compile_csil(source);
+    let mut hosted = module
+        .layout
+        .host_sites
+        .iter()
+        .filter(|site| site.args == [pinewasm_aot::cell_tag::REF; 2])
+        .map(|site| &program.main().code[site.pc as usize]);
+    assert!(hosted.clone().any(|i| matches!(i, CsilInstr::CmpEq)));
+    assert!(hosted.any(|i| matches!(i, CsilInstr::CmpNe)));
+}
+
+#[test]
+fn drawing_id_equality_keeps_the_container_native_and_the_drawing_hosted() {
+    let source = r#"//@version=6
+indicator("Hosted drawing")
+type Holder
+    label member
+var id = label.new(0, 1.)
+var held = Holder.new(id)
+if bar_index == 2
+    label.delete(id)
+plot(id == held.member ? 1 : 0)
+"#;
+    let module = assert_source_matches(source, &RunOptions::default(), &[1, 4]);
+    assert!(module.layout.native_heap);
+}
+
+#[test]
 fn a_deleted_or_evicted_drawing_is_missing_in_linked_chart_memory() {
     let source = r#"//@version=6
 indicator("Drawing references", max_labels_count=1)
