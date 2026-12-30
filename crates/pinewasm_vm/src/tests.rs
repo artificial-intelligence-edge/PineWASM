@@ -25521,7 +25521,10 @@ fn request_quandl_stops_even_when_its_value_is_unused_or_requested() {
         assert_eq!(result.errors.len(), 1, "{body}");
         assert_eq!(result.errors[0].kind, RuntimeErrorKind::UserError, "{body}");
         assert_eq!(result.errors[0].bar_index, Some(0), "{body}");
-        assert!(result.errors[0].message.contains("request.quandl"), "{body}");
+        assert!(
+            result.errors[0].message.contains("request.quandl"),
+            "{body}"
+        );
     }
 }
 
