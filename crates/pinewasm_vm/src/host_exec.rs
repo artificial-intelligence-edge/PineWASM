@@ -462,14 +462,14 @@ impl Vm {
                 let extra = self.collection_extra_cost(func, args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
-            self.call_collection(func, args, pc)?
+            self.call_collection_with_budget(func, args, pc, budget)?
         } else {
             let args = self.take_call_args(n);
             if func.is_linear_cost() {
                 let extra = self.collection_extra_cost(func, &args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
-            let result = self.call_collection(func, &args, pc);
+            let result = self.call_collection_with_budget(func, &args, pc, budget);
             self.restore_call_args(args);
             result?
         };

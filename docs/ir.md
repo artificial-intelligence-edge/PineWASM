@@ -577,9 +577,13 @@ column counts, non-square `det`/`inv`, bad `reshape` element count) → the new
 on an `na` matrix → `NaMethodReceiver`; growth past the budget, or past the
 100 000 elements of one matrix, → `CollectionLimitExceeded`. Linear-algebra kernels use LU / Gauss-Jordan with
 partial pivoting; `matrix.eigenvalues`/`eigenvectors` use the cyclic Jacobi
-algorithm for **symmetric** matrices and `matrix.pinv` the normal equations for
-**full-rank** matrices (non-symmetric eigen / rank-deficient pinv →
-`MatrixDimensionMismatch`/`MatrixSingular`, never a panic). Optional removal
+algorithm for symmetric matrices. For other square matrices the VM uses
+shifted real QR. In addition to the initial cell scan, an order-`n` matrix
+costs `n³` for reduction, `n²` for each QR step (at most 96 between
+deflations) and `n³` for back substitution and residual checks when the
+script asks for eigenvectors. Complex pairs, unresolved blocks and invalid
+vectors produce a matrix dimension error. The VM computes `matrix.pinv`
+with the normal equations for full-rank matrices. Optional removal
 indices, in-place `matrix.sort`, numeric type-preserving overloads, and the
 broader numerical algorithms remain deferred, along with the `matrix.fill`
 invalid-range runtime errors and the `matrix.mult` matrix-vector overload (see

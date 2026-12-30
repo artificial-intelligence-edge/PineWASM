@@ -4,6 +4,9 @@
 
 use pinewasm_hir::CollectionFunc;
 
+mod schur;
+pub(crate) use schur::real_eigen;
+
 /// The `n × n` identity as a row-major `Vec<f64>`.
 pub(crate) fn identity_matrix(n: usize) -> Vec<f64> {
     let mut m = vec![0.0; n * n];

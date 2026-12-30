@@ -13557,7 +13557,42 @@ fn float_valued_matrix_operations_run_on_int_matrices() {
 }
 
 #[test]
-fn matrix_eigenvalues_non_symmetric_is_error() {
+fn matrix_eigenpairs_of_a_real_triangular_matrix() {
+    let src = r#"indicator("M")
+a = matrix.new_float(2, 2, 0.0)
+matrix.set(a, 0, 0, 3.0)
+matrix.set(a, 0, 1, 1.0)
+matrix.set(a, 1, 1, 2.0)
+e = matrix.eigenvalues(a)
+v = matrix.eigenvectors(a)
+x = matrix.get(v, 0, 1)
+y = matrix.get(v, 1, 1)
+plot(array.get(e, 0) * 100 + array.get(e, 1) + math.abs(x + y) + math.abs(x*x + y*y - 1))
+"#;
+    let value = run_plot(src, &[1.0])[0].unwrap();
+    assert!((value - 302.0).abs() < 1e-12, "{value}");
+}
+
+#[test]
+fn matrix_eigenvectors_charge_for_reduction_and_back_substitution() {
+    let src = "indicator('M')\na = matrix.new_float(10, 10, 0.0)\na.set(0, 1, 1.0)\na.set(0, 0, 1.0)\nplot(a.eigenvectors().get(0, 0))\n";
+    let starved = run_outcome(
+        src,
+        &[1.0],
+        &RunOptions {
+            max_instructions_per_bar: 1_500,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(
+        starved.errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(1.0)]);
+}
+
+#[test]
+fn matrix_eigenvalues_reject_complex_spectrum() {
     // [[0,1],[-1,0]] is non-symmetric (a rotation, complex spectrum).
     let src = "indicator(\"M\")\n\
                a = matrix.new_float(2, 2, 0.0)\n\

@@ -3822,10 +3822,8 @@ const MATRIX_SCALAR_TYPES: [(&str, ScalarTy); 5] = [
 /// generic [`CollectionFunc`] machinery; the typed constructors are distinct
 /// names (`matrix.new_<T>`), the targets of the parser's scalar
 /// `matrix.new<T>` rewrite.
-/// `matrix.eigenvalues` / `matrix.eigenvectors` are implemented for symmetric
-/// matrices (cyclic Jacobi) and `matrix.pinv` for full-rank matrices
-/// (normal-equations); non-symmetric eigen and rank-deficient pinv are
-/// structured errors.
+/// Square matrices with a real spectrum support `matrix.eigenvalues`
+/// and `matrix.eigenvectors`. The pseudo-inverse requires full rank.
 fn matrix_functions() -> Vec<BuiltinFunction> {
     use CollectionFunc::{
         MatrixAddCol, MatrixAddRow, MatrixAvg, MatrixCol, MatrixColumns, MatrixConcat, MatrixCopy,
