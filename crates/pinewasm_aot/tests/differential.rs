@@ -12560,7 +12560,7 @@ fn series_footprint_accessors_and_ticker_overloads_match_interpreter() {
         "plot(close, color = footprint.delta(fp) > 10 ? color.red : color.blue)\n",
         "plot(volume_row.total_volume(r)[1])\nplot(volume_row.delta(r)[1])\nplot(volume_row.has_buy_imbalance(r)[1] ? 1 : 0)\n",
         "plot(close, color = volume_row.has_sell_imbalance(r) ? color.green : color.gray)\n",
-        "s = close > open ? \"AAA\" : \"BBB\"\nplot(str.length(ticker.new(\"X\", s)))\nplot(ticker.heikinashi(s) == \"heikinashi:AAA\" ? 1 : 0)\nplot(str.length(ticker.renko(s, \"ATR\", bar_index % 5 + 1)))\n",
+        "s = close > open ? \"AAA\" : \"BBB\"\nplot(str.length(ticker.new(\"X\", s)))\nplot(ticker.heikinashi(s) == \"@ticker1+|AAA|||||heikinashi\" ? 1 : 0)\nplot(str.length(ticker.renko(s, \"ATR\", bar_index % 5 + 1)))\n",
     ] {
         let source = format!("{header}{body}");
         differential_with(&source, &data, body);

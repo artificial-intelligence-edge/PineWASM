@@ -982,6 +982,17 @@ mod tests {
             pinewasm_hir::PureFunc::Ticker(pinewasm_hir::TickerFunc::Inherit),
             pinewasm_hir::PureFunc::SyminfoPrefix,
             pinewasm_hir::PureFunc::SyminfoTicker,
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::New),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Modify),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Heikinashi),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Kagi),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Linebreak),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Pointfigure),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Renko),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Standard),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Inherit),
+            pinewasm_hir::PureFunc::TickerPrefix,
+            pinewasm_hir::PureFunc::TickerSymbol,
         ];
         let collections = [
             pinewasm_hir::CollectionFunc::ArrayNewFloat,

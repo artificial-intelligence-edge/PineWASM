@@ -1581,13 +1581,9 @@ pub enum PureFunc {
     /// `year`/`month`/... *variables* are separate `BuiltinSeries`.
     Calendar(CalendarField),
 
-    // ---- ticker.* interface functions ------------------------------------
-    // Each returns a **deterministic canonical ticker-id string** built from
-    // its arguments (a canonical form; real symbology resolution is a host
-    // concern). All arguments are `simple`/const strings
-    // or numbers; na propagates to na.
-    /// A `ticker.*` interface function. The [`TickerFunc`] payload names which
-    /// one, so the whole family shares a single `PureFunc` variant.
+    // Retain the three original discriminants for previously compiled
+    // programs that use colon-delimited ticker strings.
+    /// Earlier spelling of a ticker constructor in cached programs.
     Ticker(TickerFunc),
     /// `syminfo.prefix(symbol)`: the exchange prefix of a ticker id (the part
     /// before the first `:`), or `na` when the id carries none. The bare
@@ -1596,9 +1592,15 @@ pub enum PureFunc {
     /// `syminfo.ticker(symbol)`: the symbol name of a ticker id (the part
     /// after the first `:`), or the whole id when it carries no prefix.
     SyminfoTicker,
+    /// Compose a ticker ID while retaining its base and modifiers.
+    StructuredTicker(TickerFunc),
+    /// Exchange of a plain or constructed ticker ID.
+    TickerPrefix,
+    /// Instrument name of a plain or constructed ticker ID.
+    TickerSymbol,
 }
 
-/// Which `ticker.*` interface function a [`PureFunc::Ticker`] is. Each folds
+/// Which constructor a [`PureFunc::StructuredTicker`] executes. Each folds
 /// its arguments into a deterministic canonical ticker-id string; the exact
 /// argument surface per function is enforced by the registry signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1820,9 +1822,9 @@ impl PureFunc {
             PureFunc::CastColor => "color",
             PureFunc::WeekOfYear => "weekofyear",
             PureFunc::Calendar(f) => f.name(),
-            PureFunc::Ticker(f) => f.name(),
-            PureFunc::SyminfoPrefix => "syminfo.prefix",
-            PureFunc::SyminfoTicker => "syminfo.ticker",
+            PureFunc::Ticker(f) | PureFunc::StructuredTicker(f) => f.name(),
+            PureFunc::SyminfoPrefix | PureFunc::TickerPrefix => "syminfo.prefix",
+            PureFunc::SyminfoTicker | PureFunc::TickerSymbol => "syminfo.ticker",
         }
     }
 
@@ -1865,7 +1867,7 @@ impl PureFunc {
             | PureFunc::StrTrim
             // The `syminfo.*` ticker-id splitters take one id string.
             | PureFunc::SyminfoPrefix
-            | PureFunc::SyminfoTicker => (1, 1),
+            | PureFunc::SyminfoTicker | PureFunc::TickerPrefix | PureFunc::TickerSymbol => (1, 1),
             // tostring: (value) or (value, format).
             PureFunc::StrTostring => (1, 2),
             // substring: (source, begin) or (source, begin, end).
@@ -1931,10 +1933,10 @@ impl PureFunc {
             // Same shape as weekofyear: the timezone default is applied by the
             // VM (not materialized), so the CSIL form is 1 or 2 arguments.
             PureFunc::Calendar(_) => (1, 2),
-            // ticker.* interface functions. Optional trailing arguments are
-            // NOT materialized (the VM stringifies whatever it is given), so
-            // the CSIL argc range mirrors the surface signature min..=max.
-            PureFunc::Ticker(f) => match f {
+            // An omitted ticker.standard symbol materializes as a read of
+            // syminfo.tickerid. Cached colon-delimited calls accepted zero.
+            PureFunc::StructuredTicker(TickerFunc::Standard) => (1, 1),
+            PureFunc::Ticker(f) | PureFunc::StructuredTicker(f) => match f {
                 TickerFunc::Heikinashi => (1, 1),
                 TickerFunc::Standard => (0, 1),
                 TickerFunc::Linebreak | TickerFunc::Inherit => (2, 2),

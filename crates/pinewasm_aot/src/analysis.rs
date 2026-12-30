@@ -5218,6 +5218,8 @@ impl<'p> TypeInference<'p> {
                         | PureFunc::StrUpper
                         | PureFunc::StrLower
                         | PureFunc::StrTrim
+                        | PureFunc::TickerPrefix
+                        | PureFunc::TickerSymbol
                         | PureFunc::SyminfoPrefix
                         | PureFunc::SyminfoTicker => {
                             demand_pop!(VTy::Str);

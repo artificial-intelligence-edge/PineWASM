@@ -390,6 +390,36 @@ and bytes, and stop when the host cannot supply another pair. The script
 controls the names. Let the host decide which symbols and periods it can
 serve.
 
+## Constructed ticker IDs
+
+A `ticker.*` result is a string. Pass that same string as the symbol in
+a `requestData` key. For example, with a weekly close request for
+`ticker.heikinashi(ticker.new("Z", "A", session.extended))`, the host
+provides a price per chart bar under this key.
+
+```text
+security/@ticker1+Z|A|session.extended||||heikinashi/1W/close
+```
+
+The reserved `@ticker1+` form has seven fields followed by any chart arguments.
+
+```text
+@ticker1+prefix|ticker|session|adjustment|backadjustment|settlement|chart
+```
+
+Use empty fields for unspecified settings. Back-adjustment and settlement
+take `on` or `off`. An inherited setting preserves any existing value.
+Chart arguments follow the kind, separated by `|`, in call order after
+binding named arguments. Within a field, encode `%`, `|` and `/` as
+`%25`, `%7C` and `%2F` respectively. Only a well-formed versioned ID is
+decoded. Ordinary symbols such as `XYZ:A` stay ordinary.
+
+`ticker.standard` in this example gives `Z:A`. Supplying prices only for
+`Z:A` leaves the modified request missing. PineWASM does not infer a
+session, adjust a price or generate nonstandard bars from a symbol name.
+After recompiling a script that used the old colon-delimited constructors,
+update the host's keys to the new format.
+
 ## Series for symbols that are worked out in the run
 
 `MarketData.requestData` holds the series that `request.security` reads for other

@@ -197,16 +197,16 @@ fn footprint_accessors_do_not_satisfy_simple_parameters() {
 /// function forms, called with a `series string` that changes per bar.
 const TICKER_SERIES_BODY: &str = r#"s = close > open ? "AAA" : "BBB"
 n = close > open ? 2 : 3
-plot(ticker.new("X", s) == "new:X:AAA" ? 1 : 0)
-plot(ticker.new("X", "Y", session = s) == "new:X:Y:AAA" ? 1 : 0)
-plot(ticker.modify(s) == "modify:AAA" ? 1 : 0)
-plot(ticker.heikinashi(s) == "heikinashi:AAA" ? 1 : 0)
-plot(ticker.kagi(s, 3) == "kagi:AAA:3" ? 1 : 0)
-plot(ticker.linebreak("X", n) == "linebreak:X:2" ? 1 : 0)
-plot(ticker.pointfigure(s, "hl", "Traditional", 1, 3) == "pointfigure:AAA:hl:Traditional:1:3" ? 1 : 0)
-plot(ticker.renko("X", s, n) == "renko:X:AAA:2" ? 1 : 0)
-plot(ticker.standard(s) == "standard:AAA" ? 1 : 0)
-plot(ticker.inherit("X", s) == "inherit:X:AAA" ? 1 : 0)
+plot(ticker.new("X", s) == "@ticker1+X|AAA|||||" ? 1 : 0)
+plot(ticker.new("X", "Y", session = s) == "@ticker1+X|Y|AAA||||" ? 1 : 0)
+plot(ticker.modify(s) == "@ticker1+|AAA|||||" ? 1 : 0)
+plot(ticker.heikinashi(s) == "@ticker1+|AAA|||||heikinashi" ? 1 : 0)
+plot(ticker.kagi(s, 3) == "@ticker1+|AAA|||||kagi|3" ? 1 : 0)
+plot(ticker.linebreak("X", n) == "@ticker1+|X|||||linebreak|2" ? 1 : 0)
+plot(ticker.pointfigure(s, "hl", "Traditional", 1, 3) == "@ticker1+|AAA|||||pointfigure|hl|Traditional|1|3" ? 1 : 0)
+plot(ticker.renko("X", s, n) == "@ticker1+|X|||||renko|AAA|2" ? 1 : 0)
+plot(ticker.standard(s) == "AAA" ? 1 : 0)
+plot(ticker.inherit("X", s) == "AAA" ? 1 : 0)
 plot(syminfo.prefix(s + ":Z") == "AAA" ? 1 : 0)
 plot(syminfo.ticker("E:" + s) == "AAA" ? 1 : 0)
 plot(str.length(ticker.new("X", s)[1]))
@@ -224,7 +224,7 @@ fn ticker_functions_accept_series_arguments_and_evaluate_per_bar() {
             "plot {plot}:\n{source}"
         );
     }
-    assert_eq!(values(&result, 12), "[null,9.0,9.0,9.0]");
+    assert_eq!(values(&result, 12), "[null,19.0,19.0,19.0]");
 }
 
 #[test]

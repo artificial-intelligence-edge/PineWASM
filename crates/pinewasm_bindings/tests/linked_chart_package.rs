@@ -99,14 +99,14 @@ assert.deepEqual(
 // One run of the module, as a loader makes it: an instance runs once. The
 // instruction budgets go into the header as well as into the request.
 const instructionsPerBar = 1_000_000_000;
-const runLinked = (runOptions) => {
+const runLinked = (runOptions, chart = module, feed = data) => {
   const { memory, prepare, run, chartAlloc, chartInit, chartCommand } =
-    new WebAssembly.Instance(module, {}).exports;
+    new WebAssembly.Instance(chart, {}).exports;
   assert.equal(prepare(bars), 0);
   const view = new DataView(memory.buffer);
   const builtins = view.getUint32(0x10, true);
   ['open', 'high', 'low', 'close', 'volume', 'time'].forEach((lane, index) => {
-    new Float64Array(memory.buffer, builtins + index * 8 * bars, bars).set(data[lane]);
+    new Float64Array(memory.buffer, builtins + index * 8 * bars, bars).set(feed[lane]);
   });
   view.setBigUint64(0x30, BigInt(runOptions.maxInstructionsPerBar ?? instructionsPerBar), true);
   view.setBigUint64(view.getUint32(0x40, true), 1_000_000_000_000n, true); // per run
@@ -114,7 +114,7 @@ const runLinked = (runOptions) => {
   view.setBigUint64(0x48, 1_000_000n, true); // collection elements
   view.setBigUint64(0x50, 1_000_000n, true); // objects
 
-  const request = new TextEncoder().encode(JSON.stringify({ data, runOptions, bars }));
+  const request = new TextEncoder().encode(JSON.stringify({ data: feed, runOptions, bars }));
   const at = chartAlloc(request.length);
   assert.notEqual(at, 0);
   new Uint8Array(memory.buffer, at, request.length).set(request);
@@ -140,6 +140,46 @@ const plain = (value) =>
   );
 const interpret = (runOptions) =>
   plain(api.runProgram(program, { ...data, mintick: 0.01 }, runOptions));
+
+// A symbol evaluated at the call site needs the interpreter. A chart
+// can read the same series by its fixed key. Check that it also constructs
+// exactly that key and recovers the standard symbol.
+const modifiedId = '@ticker1+Z|A|session.extended||||heikinashi';
+const tickerSource = (symbol) => [
+  '//@version=6',
+  'indicator("Ticker")',
+  's = ticker.heikinashi(ticker.new("Z", "A", session.extended))',
+  `v = request.security(${symbol}, "1W", close)`,
+  `plot(s == "${modifiedId}" and ticker.standard(s) == "Z:A" ? v : -1)`,
+].join('\n');
+const dynamicSource = tickerSource('s');
+const ticker = api.compile(dynamicSource);
+assert.equal(ticker.success, true, JSON.stringify(ticker.diagnostics));
+assert.match(api.compileChartWasmProgram(ticker.program).unsupported, /symbol or timeframe/);
+const fixed = api.compile(tickerSource(JSON.stringify(modifiedId)));
+assert.equal(fixed.success, true, JSON.stringify(fixed.diagnostics));
+const tickerWasm = api.compileChartWasmProgram(fixed.program);
+assert.equal(tickerWasm.unsupported, undefined);
+assert.equal(tickerWasm.linkedVm, true);
+const tickerModule = new WebAssembly.Module(tickerWasm.wasm);
+for (const supply of [false, true]) {
+  const requestData = { 'security/Z:A/1W/close': Array(bars).fill(99) };
+  const prices = Array.from({length: bars}, (_, i) => i + 3);
+  if (supply) requestData[`security/${modifiedId}/1W/close`] = prices;
+  const feed = { ...data, requestData };
+  const expected = supply ? prices : Array(bars).fill(null);
+  for (const outcome of [api.runProgram(ticker.program, feed, null),
+                         api.compileAndRun(dynamicSource, feed, null, null),
+                         api.runProgram(fixed.program, feed, null)]) {
+    assert.deepEqual(outcome.runtimeErrors, []);
+    assert.deepEqual(outcome.plots[0].values, expected);
+  }
+  const r = runLinked({}, tickerModule, feed);
+  assert.equal(r.status, 0, JSON.stringify(r.command(1)));
+  const offset = new DataView(r.memory.buffer).getUint32(0x18, true);
+  const values = new Float64Array(r.memory.buffer, offset, bars);
+  assert.deepEqual(Array.from(values, n => Number.isNaN(n) ? null : n), expected);
+}
 
 const { status, command, memory } = runLinked({});
 assert.equal(status, 0, JSON.stringify(command(1)));

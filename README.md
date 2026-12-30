@@ -228,9 +228,9 @@ The [coverage matrix][coverage-url] lists PineWASM's Pine Script® v6 feature ro
 
 | Status | Meaning | Count |
 | --- | --- | ---: |
-| `verified` | Stated behavior has an end-to-end runtime-value assertion | **693** |
+| `verified` | Stated behavior has an end-to-end runtime-value assertion | **694** |
 | `supported` | Compiler-level test only | **3** |
-| `partial` | Part of the surface works; the row states the boundary | **134** |
+| `partial` | Part of the surface works; the row states the boundary | **133** |
 | `unsupported` | Not implemented; using it produces a diagnostic | 0 |
 |  | **Total enumerated rows** | **830** |
 

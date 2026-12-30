@@ -2936,7 +2936,7 @@ impl<'r> Analyzer<'r> {
         // treating these names as aliases would incorrectly accept `param`
         // without a style or `reversal` with one.
         let kagi_style_signature;
-        let func = if pure == PureFunc::Ticker(TickerFunc::Kagi)
+        let func = if pure == PureFunc::StructuredTicker(TickerFunc::Kagi)
             && (args.len() >= 3
                 || args.iter().any(|arg| {
                     arg.name
@@ -3295,7 +3295,7 @@ impl<'r> Analyzer<'r> {
             // result.
             qualifier = Qualifier::Simple;
         }
-        if pure == PureFunc::Ticker(TickerFunc::Kagi) {
+        if pure == PureFunc::StructuredTicker(TickerFunc::Kagi) {
             // Both `ticker.kagi` forms return at least simple. The style
             // argument accepts series in both forms; the first two arguments
             // set the result qualifier.
@@ -3304,7 +3304,7 @@ impl<'r> Analyzer<'r> {
                 .fold(Qualifier::Simple, |q, a| q.join(a.qualifier));
         } else if matches!(
             pure,
-            PureFunc::Ticker(_) | PureFunc::SyminfoPrefix | PureFunc::SyminfoTicker
+            PureFunc::StructuredTicker(_) | PureFunc::TickerPrefix | PureFunc::TickerSymbol
         ) {
             // `ticker.*`, `syminfo.prefix` and `syminfo.ticker` take string
             // arguments. Const or input arguments still give at least a simple

@@ -339,6 +339,9 @@ pub fn pure_row(func: PureFunc, argc: u8) -> PureRow {
         | PureFunc::StrFormatTime
         | PureFunc::TimeframeFromSeconds
         | PureFunc::Ticker(_)
+        | PureFunc::StructuredTicker(_)
+        | PureFunc::TickerPrefix
+        | PureFunc::TickerSymbol
         | PureFunc::SyminfoPrefix
         | PureFunc::SyminfoTicker => Fixed(Lane::Str),
         PureFunc::StrContains

@@ -63,7 +63,7 @@ fn every_pure_function_has_a_decision() {
     }
     // Four float accessors are added to the 69 pure-function families.
     // Enumeration and the decision match must still cover every variant.
-    assert_eq!(seen, 73);
+    assert_eq!(seen, 76);
 }
 
 #[test]
@@ -356,19 +356,20 @@ fn every_ticker_function_has_a_decision_per_operand() {
         TickerFunc::Standard,
         TickerFunc::Inherit,
     ] {
-        let actual = arities(func)
-            .map(|argc| {
-                describe(
-                    &CsilInstr::CallPure {
-                        func: PureFunc::Ticker(func),
-                        argc,
-                    },
-                    usize::from(argc),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(actual, decided(func), "{func:?}");
+        for constructor in [PureFunc::Ticker, PureFunc::StructuredTicker] {
+            let op = constructor(func);
+            let (argc, expected) = if op == PureFunc::StructuredTicker(TickerFunc::Standard) {
+                (1..=1, "1:Other[]")
+            } else {
+                (arities(func), decided(func))
+            };
+            assert_eq!(op.argc_bounds(), (*argc.start(), *argc.end()), "{op:?}");
+            let actual = argc
+                .map(|argc| describe(&CsilInstr::CallPure { func: op, argc }, usize::from(argc)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(actual, expected, "{op:?}");
+        }
     }
 }
 
@@ -499,7 +500,10 @@ fn next_purefunc(prev: Option<PureFunc>) -> Option<PureFunc> {
         Some(PureFunc::Calendar(_)) => PureFunc::Ticker(TickerFunc::New),
         Some(PureFunc::Ticker(_)) => PureFunc::SyminfoPrefix,
         Some(PureFunc::SyminfoPrefix) => PureFunc::SyminfoTicker,
-        Some(PureFunc::SyminfoTicker) => return None,
+        Some(PureFunc::SyminfoTicker) => PureFunc::StructuredTicker(TickerFunc::New),
+        Some(PureFunc::StructuredTicker(_)) => PureFunc::TickerPrefix,
+        Some(PureFunc::TickerPrefix) => PureFunc::TickerSymbol,
+        Some(PureFunc::TickerSymbol) => return None,
     })
 }
 
@@ -706,9 +710,11 @@ fn expected_purefunc(func: PureFunc) -> &'static str {
         PureFunc::CastColor => "1:Other[]",
         PureFunc::WeekOfYear => "1:Other[0] 2:Other[0]",
         PureFunc::Calendar(_) => "1:Other[0] 2:Other[0]",
-        PureFunc::Ticker(_) => "2:Other[] 3:Other[] 4:Other[] 5:Other[] 6:Other[]",
-        PureFunc::SyminfoPrefix => "1:Other[]",
-        PureFunc::SyminfoTicker => "1:Other[]",
+        PureFunc::Ticker(_) | PureFunc::StructuredTicker(_) => {
+            "2:Other[] 3:Other[] 4:Other[] 5:Other[] 6:Other[]"
+        }
+        PureFunc::SyminfoPrefix | PureFunc::TickerPrefix => "1:Other[]",
+        PureFunc::SyminfoTicker | PureFunc::TickerSymbol => "1:Other[]",
     }
 }
 
