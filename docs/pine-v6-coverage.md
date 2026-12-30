@@ -75,7 +75,7 @@ Computed from the rows below (one row = one feature; recount when editing).
 | 2.21 `log.*` | 0 | 3 | 0 | 0 | 3 |
 | 2.22 `ticker.*` | 0 | 1 | 0 | 8 | 9 |
 | 2.23 `barstate.*` | 0 | 0 | 0 | 7 | 7 |
-| 2.24 `syminfo.*` | 0 | 1 | 0 | 26 | 27 |
+| 2.24 `syminfo.*` | 0 | 1 | 0 | 27 | 28 |
 | 2.25 `timeframe.*` | 0 | 4 | 0 | 10 | 14 |
 | 2.26 `session.*` | 0 | 7 | 0 | 2 | 9 |
 | 2.27 `dayofweek.*` | 0 | 0 | 0 | 7 | 7 |
@@ -83,7 +83,7 @@ Computed from the rows below (one row = one feature; recount when editing).
 | 2.29 Misc constant namespaces | 0 | 0 | 0 | 39 | 39 |
 | 2.30 Newer v6 namespaces | 0 | 3 | 0 | 17 | 20 |
 | 3. Runtime idiosyncrasies | 0 | 1 | 0 | 13 | 14 |
-| **Total** | **0** | **134** | **3** | **693** | **830** |
+| **Total** | **0** | **134** | **3** | **694** | **831** |
 
 The counts describe evidence coverage for the scope stated in each row; they are not a
 percentage-complete or overall coverage score. The partial rows identify concrete
@@ -1204,7 +1204,13 @@ PineWASM provides a `simple` and a `series` overload of every `ticker.*` functio
 ### 2.24 `syminfo.*`
 
 <details>
-<summary>Variables (all verified; `syminfo.ticker`/`syminfo.tickerid` are the feed-alias tokens for `request.security`)</summary>
+<summary>Symbol variables and host defaults</summary>
+
+The values below describe the metadata PineWASM reads from the host and
+the defaults it uses for missing fields. For example, an unavailable
+`syminfo.isin` gives an empty string while an unavailable
+`syminfo.current_contract` gives `na`. The chart symbol aliases in
+`request.security` are covered [separately](runtime.md#requestsecurity-and-secondary-contexts).
 
 | Feature | Status | Tests | Notes |
 |---|---|---|---|
@@ -1213,6 +1219,7 @@ PineWASM provides a `simple` and a `series` overload of every `ticker.*` functio
 | `syminfo.currency` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`); the test asserts the default and a host-supplied `"USD"`. |
 | `syminfo.description` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`). |
 | `syminfo.industry` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`). |
+| `syminfo.isin` | verified | [`isin_uses_host_value_and_empty_unavailable_default`](../crates/pinewasm_vm/src/tests.rs), [`isin_host_string_matches_compiled_wasm`](../crates/pinewasm_aot/tests/differential.rs) | Reads the host's ISIN string. The default is `""`. |
 | `syminfo.main_tickerid` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`). |
 | `syminfo.current_contract` | verified | [`syminfo_current_contract_is_the_hosts_contract_or_na`](../crates/pinewasm_compiler/tests/v6_rejected_forms.rs) | Host-or-default `simple string`: the host's `current_contract`, or `na` when it supplies none. |
 | `syminfo.mincontract` | verified | [`syminfo_numeric_reads_defaults`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default float (default `1.0`). |
@@ -1239,6 +1246,11 @@ PineWASM provides a `simple` and a `series` overload of every `ticker.*` functio
 </details>
 
 ### 2.25 `timeframe.*`
+
+By default, the period is `1D` and the multiplier is 1. On a `30S` chart the
+multiplier is 30 and both `isseconds` and `isintraday` are true.
+The [predicate tests](../crates/pinewasm_vm/src/tests.rs) also check
+`isminutes` on `5`, `isweekly` on `1W` and `ismonthly` on `3M`.
 
 | Feature | Status | Tests | Notes |
 |---|---|---|---|
