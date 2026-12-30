@@ -12661,8 +12661,17 @@ impl Vm {
             F::ArrayView => {
                 let from = self.index_arg(func, &args[1], pc)?;
                 let to = self.index_arg(func, &args[2], pc)?;
+                if from >= to {
+                    return Err(self.fail(
+                        RuntimeErrorKind::CollectionIndexOutOfBounds,
+                        format!(
+                            "`{}` needs `index_from` below `index_to`, found {from} and {to}",
+                            func.name()
+                        ),
+                        pc,
+                    ));
+                }
                 let (from, to) = crate::array_get::checked_range(from, to, len)
-                    .filter(|(a, b)| a < b)
                     .ok_or_else(|| self.slice_error(func, from, to, len, pc))?;
                 let id = self
                     .heap

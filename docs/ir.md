@@ -475,11 +475,15 @@ abstract-stack checks (a new abstract type, `Ref`, never unifies with a
 scalar). The **metering** is: O(1) operations cost 1 unit
 (`push`/`pop`/`get`/`set`/`size`/`first`/`last`); O(n) operations that scan or
 duplicate the array cost their element count
-(`from`/`new_*`/`slice`/`copy`/`concat`/`fill`/`reverse`/`clear`/`shift`/
+(`from`/`new_*`/`copy`/`concat`/`fill`/`reverse`/`clear`/`shift`/
 `unshift`/`insert`/`remove`/`includes`/`indexof`/`lastindexof`/`join`, plus the
 aggregate, transform, and sort functions `sum`/`avg`/`min`/`max`/`median`/`range`/`mode`/
 `variance`/`stdev`/`abs`/`standardize`/`sort`/`sort_indices`, each charged the
-receiver's element count). The numeric aggregates skip `na` elements
+receiver's element count). `ArrayView`, which `array.slice` compiles to, costs
+1 unit. It returns a window into the receiver, and an insertion or removal
+through a window also moves the parent's later elements, so it costs the
+parent's element count. `slice` remains for programs compiled earlier: it
+copies, at one unit per element. The numeric aggregates skip `na` elements
 and return `float` regardless of element type (an `array<int>` sum is a float);
 `array.sum` of an empty array is `0`, while `avg`/`min`/`max`/`median`/`range`/
 `mode` of an empty (or all-`na`) array are `na`. The `mode` tie-break chooses the smallest of the equally-frequent values.
