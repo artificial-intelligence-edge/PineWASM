@@ -2439,6 +2439,9 @@ Shared rules:
     `options` that the length stays at 1 or more. It does not look through
     `-`, `*` or a sign.
 
+  `ta.change`, `ta.mom` and `ta.roc` also read the length when the call runs
+  if one of these is true.
+
   A length that is read when the call runs is also checked only then, so a
   selection of 0 can turn off `n > 0 ? ta.sma(close, nz(n)) : close`. A carried
   length follows the rule above: with `math.max(n, 1)` in that script,
