@@ -3204,10 +3204,15 @@ The **linear-algebra, aggregate, and numeric predicate** operations require an
 second operand of `sum`/`diff`/`mult` must be a same-element-type matrix **or** a
 scalar of the element type (`E0234` otherwise); a non-matrix receiver is `E0235`.
 `matrix.eigenvalues` and `matrix.eigenvectors` use cyclic Jacobi for
-symmetric matrices and bounded shifted QR otherwise. Complex spectra and
-unresolved real roots raise a runtime error. A repeated eigenvalue may
-have too few independent eigenvectors, so the vectors can fail even
-when the eigenvalues are available. Eigenvector signs and bases within
+symmetric matrices and bounded shifted QR otherwise. A matrix counts as
+symmetric when each pair of mirrored cells differs by at most
+`16 × rows × 2^-52` times the largest cell, which covers the rounding of a
+typical `matrix.inv` or `matrix.mult` result. The calculation then uses the
+mean of each pair. Complex spectra and unresolved real roots raise a runtime
+error. A repeated eigenvalue of a nonsymmetric matrix may have too few
+independent eigenvectors. Rounding can then make its roots look complex, and
+the vectors can fail even when the eigenvalues are available. Detection of that case is numerical: when rounding separates the
+repeated values far enough, the returned columns can be nearly parallel. Eigenvector signs and bases within
 repeated eigenspaces are implementation choices. `matrix.pinv` uses
 the normal equations and requires full rank. See [`ir.md`](ir.md) for the constructor's `ConstInt`
 element-type-tag lowering and per-function metering.

@@ -13573,6 +13573,72 @@ plot(array.get(e, 0) * 100 + array.get(e, 1) + math.abs(x + y) + math.abs(x*x + 
     assert!((value - 302.0).abs() < 1e-12, "{value}");
 }
 
+// An inverse of a symmetric matrix is symmetric except for rounding. It keeps
+// the orthogonal eigenvectors of a symmetric matrix.
+#[test]
+fn matrix_eigenvectors_of_a_rounded_inverse_are_orthogonal() {
+    for rho in [0.09, 0.39] {
+        let src = format!(
+            r#"indicator("M")
+m = matrix.new<float>(3, 3, {rho})
+for i = 0 to 2
+    m.set(i, i, 1.0)
+a = matrix.inv(m)
+v = matrix.eigenvectors(a)
+g = matrix.mult(matrix.transpose(v), v)
+worst = 0.0
+for i = 0 to 2
+    for j = 0 to 2
+        worst := math.max(worst, math.abs(g.get(i, j) - (i == j ? 1.0 : 0.0)))
+plot(worst)
+plot(matrix.eigenvalues(a).get(2))
+"#
+        );
+        let out = run_outcome(&src, &[1.0], &RunOptions::default());
+        assert!(out.errors.is_empty(), "{rho}: {:?}", out.errors);
+        let worst = floats(&out.plots[0].values)[0].unwrap();
+        assert!(worst < 1e-12, "{rho}: {worst}");
+        let least = floats(&out.plots[1].values)[0].unwrap();
+        assert!((least * (1.0 + 2.0 * rho) - 1.0).abs() < 1e-12, "{rho}");
+    }
+}
+
+#[test]
+fn matrix_eigenvectors_of_tiny_symmetric_cells_are_rotated() {
+    let src = r#"indicator("M")
+m = matrix.new<float>(2, 2, 1e-20)
+m.set(0, 0, 2e-20)
+m.set(1, 1, 2e-20)
+v = m.eigenvectors()
+plot(v.get(0, 0) * v.get(1, 0))
+plot(m.eigenvalues().get(0) * 1e20)
+"#;
+    let out = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!((floats(&out.plots[0].values)[0].unwrap() - 0.5).abs() < 1e-12);
+    assert!((floats(&out.plots[1].values)[0].unwrap() - 3.0).abs() < 1e-12);
+}
+
+#[test]
+fn matrix_eigenvectors_separate_repeated_from_defective() {
+    let run = |cells: [i32; 9]| {
+        let mut src = String::from("indicator('M')\nm = matrix.new<float>(3, 3, 0.0)\n");
+        for (i, x) in cells.iter().enumerate() {
+            src += &format!("m.set({}, {}, {x})\n", i / 3, i % 3);
+        }
+        src += "e = m.eigenvalues()\nv = m.eigenvectors()\nplot(math.abs(v.det()) > 0.01 ? e.get(2) : na)\n";
+        run_outcome(&src, &[1.0], &RunOptions::default())
+    };
+    let repeated = run([5, -6, 3, 3, -4, 3, 6, -12, 8]);
+    assert!(repeated.errors.is_empty(), "{:?}", repeated.errors);
+    assert!((floats(&repeated.plots[0].values)[0].unwrap() - 2.0).abs() < 1e-10);
+    let defective = run([0, 2, -1, 1, 1, 2, 6, -6, 8]);
+    assert_eq!(
+        defective.errors[0].kind,
+        RuntimeErrorKind::MatrixDimensionMismatch
+    );
+    assert!(defective.errors[0].message.contains("matrix.eigenvectors"));
+}
+
 #[test]
 fn matrix_eigenvectors_charge_for_reduction_and_back_substitution() {
     let src = "indicator('M')\na = matrix.new_float(10, 10, 0.0)\na.set(0, 1, 1.0)\na.set(0, 0, 1.0)\nplot(a.eigenvectors().get(0, 0))\n";

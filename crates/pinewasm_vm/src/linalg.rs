@@ -180,16 +180,38 @@ pub(crate) fn matrix_rank(a: &[f64], rows: usize, cols: usize) -> Option<usize> 
     Some(rank)
 }
 
-/// Whether a square `n × n` row-major matrix is symmetric within `tol`.
-pub(crate) fn is_symmetric(a: &[f64], n: usize, tol: f64) -> bool {
+/// A power of two no larger than `|x|`. It preserves the significands while
+/// scaling: rounding every cell by an arbitrary common divisor can change the
+/// sign of a nearly vanishing two-by-two discriminant.
+fn binary_scale(x: f64) -> f64 {
+    f64::from_bits((x.abs().to_bits() & 0x7ff0_0000_0000_0000).max(f64::MIN_POSITIVE.to_bits()))
+}
+
+fn largest_magnitude(a: &[f64]) -> f64 {
+    a.iter().fold(0.0_f64, |m, x| m.max(x.abs()))
+}
+
+/// The symmetric part of an `n × n` matrix whose asymmetry is only rounding,
+/// or `None` for a nonsymmetric matrix. An inverse or product of symmetric
+/// matrices differs from its transpose by about `n * EPSILON` times its
+/// largest cell. The factor of 16 leaves room for moderate conditioning. The
+/// tolerance is relative, so scaling a matrix never changes the answer.
+pub(crate) fn symmetric_part(a: &[f64], n: usize) -> Option<Vec<f64>> {
+    let tol = 16.0 * n as f64 * f64::EPSILON * largest_magnitude(a);
+    let mut out = a.to_vec();
     for i in 0..n {
         for j in (i + 1)..n {
-            if (a[i * n + j] - a[j * n + i]).abs() > tol {
-                return false;
+            let (upper, lower) = (a[i * n + j], a[j * n + i]);
+            let gap = lower - upper;
+            if gap.abs() > tol {
+                return None;
             }
+            let mean = upper + gap * 0.5;
+            out[i * n + j] = mean;
+            out[j * n + i] = mean;
         }
     }
-    true
+    Some(out)
 }
 
 /// The transpose of an `ar × ac` row-major matrix `a` (result is `ac × ar`).
@@ -214,7 +236,9 @@ pub(crate) fn transpose(a: &[f64], ar: usize, ac: usize) -> Vec<f64> {
 pub(crate) fn jacobi_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     // `d` accumulates the (rotated) matrix; `v` accumulates the rotations and
     // becomes the eigenvector matrix (columns are eigenvectors).
-    let mut d = a.to_vec();
+    // The thresholds below are absolute, so bring small matrices up to them.
+    let unit = binary_scale(largest_magnitude(a)).min(1.0);
+    let mut d: Vec<f64> = a.iter().map(|x| x / unit).collect();
     let mut v = identity_matrix(n);
     if n == 0 {
         return (Vec::new(), v);
@@ -272,7 +296,7 @@ pub(crate) fn jacobi_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     }
     // Eigenvalues are the diagonal of the rotated matrix.
     let mut idx: Vec<usize> = (0..n).collect();
-    let eig: Vec<f64> = (0..n).map(|i| d[i * n + i]).collect();
+    let eig: Vec<f64> = (0..n).map(|i| d[i * n + i] * unit).collect();
     // Descending order; ties keep the natural index.
     idx.sort_by(|&i, &j| {
         eig[j]

@@ -336,8 +336,8 @@ use format::{
 #[cfg(test)]
 use format::{format_number, format_pattern, format_pattern_int};
 use linalg::{
-    identity_matrix, is_symmetric, jacobi_eigen, lu_determinant, lu_inverse, matmul,
-    matrix_predicate, matrix_rank, pinv_full_rank,
+    identity_matrix, jacobi_eigen, lu_determinant, lu_inverse, matmul, matrix_predicate,
+    matrix_rank, pinv_full_rank, symmetric_part,
 };
 use session::{
     civil_from_epoch_ms, format_time_string, pine_timeframe_from_seconds, timeframe_parts,
@@ -11998,7 +11998,7 @@ impl Vm {
                 if a.iter().any(|x| !x.is_finite()) {
                     return Err(self.dim_err(func, "eigendecomposition requires finite cells", pc));
                 }
-                let (values, columns) = if is_symmetric(&a, rows, 0.0) {
+                let (values, columns) = if let Some(a) = symmetric_part(&a, rows) {
                     jacobi_eigen(&a, rows)
                 } else {
                     crate::linalg::real_eigen(&a, rows, vectors, |work| {

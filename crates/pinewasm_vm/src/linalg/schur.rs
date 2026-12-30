@@ -2,7 +2,7 @@
 //! Reduce to upper Hessenberg form, chase one shifted QR bulge at a time,
 //! then solve the triangular system for each right eigenvector.
 
-use super::identity_matrix;
+use super::{binary_scale, identity_matrix, largest_magnitude};
 
 struct Schur {
     n: usize,
@@ -18,13 +18,6 @@ fn norm(x: f64, y: f64) -> f64 {
     }
     let (a, b) = (x / scale, y / scale);
     scale * (a * a + b * b).sqrt()
-}
-
-// A power of two preserves the input significands while scaling. Rounding
-// every cell by an arbitrary common divisor can change the sign of a
-// nearly vanishing two-by-two discriminant.
-fn binary_scale(x: f64) -> f64 {
-    f64::from_bits((x.abs().to_bits() & 0x7ff0_0000_0000_0000).max(f64::MIN_POSITIVE.to_bits()))
 }
 
 // The off-diagonal product is negative. Near cancellation, rounding both
@@ -52,6 +45,12 @@ fn opposed_gap(a: f64, b: f64, c: f64, d: f64, half: f64, coupling: f64) -> Opti
     let rounding = u.mul_add(v, -product);
     let delta = hi.mul_add(hi, product) + (rounding + lo * (2.0 * hi + lo));
     (delta >= 0.0).then(|| unit * delta.sqrt())
+}
+
+// A bound on the rounding of a reduction, for a form whose largest input cell
+// is between 1 and 2.
+fn rounding(n: usize) -> f64 {
+    32.0 * n as f64 * f64::EPSILON
 }
 
 impl Schur {
@@ -161,6 +160,22 @@ impl Schur {
             let roots = self.roots(end - 2);
             if lo == end - 2 {
                 let Some((u, v)) = roots else {
+                    // Rounding can split a repeated root with independent
+                    // eigenvectors into a complex pair. The block is then a
+                    // multiple of the identity to working precision. A block
+                    // that rounding did not produce keeps its complex roots.
+                    let tol = rounding(n);
+                    let gap = self.h[last - n - 1] - d;
+                    if n > 2
+                        && [gap, self.h[last - n], self.h[last - 1]]
+                            .iter()
+                            .all(|x| x.abs() <= tol)
+                    {
+                        self.h[last - 1] = 0.0;
+                        end -= 2;
+                        steps = 0;
+                        continue;
+                    }
                     return Ok(false);
                 };
                 // Either row of H-uI determines a perpendicular vector.
@@ -207,19 +222,29 @@ impl Schur {
         Ok(true)
     }
 
-    fn eigenvector(&self, k: usize, lambda: f64, out: &mut [f64]) -> bool {
+    // Solve for the right eigenvector of diagonal entry `k`. `tol` bounds the
+    // rounding of the reduction, relative to the largest cell. `reduced` says
+    // that the form came from a general reduction, so entries within `tol` of
+    // each other cannot be told apart.
+    fn eigenvector(&self, k: usize, tol: f64, reduced: bool, out: &mut [f64]) -> bool {
         let n = self.n;
+        let lambda = self.h[k * (n + 1)];
         let mut x = vec![0.0; k + 1];
         x[k] = 1.0;
+        let mut nearest = f64::INFINITY;
         for i in (0..k).rev() {
             let rhs: f64 = (i + 1..=k).map(|j| self.h[i * n + j] * x[j]).sum();
             let pivot = lambda - self.h[i * n + i];
-            if pivot == 0.0 {
-                // A Jordan block may have no independent vector in this column.
-                if rhs != 0.0 {
-                    return false;
-                }
+            nearest = nearest.min(pivot.abs());
+            // The largest entry of `x` is 1. For a repeated eigenvalue, a
+            // coupling this small is rounding, and zero keeps the new vector
+            // independent of the earlier ones.
+            if rhs.abs() <= tol && (pivot == 0.0 || reduced && pivot.abs() <= tol) {
                 continue;
+            }
+            if pivot == 0.0 {
+                // A Jordan block has no independent vector in this column.
+                return false;
             }
             if rhs.abs() > pivot.abs() {
                 let scale = pivot.abs() / rhs.abs();
@@ -232,6 +257,15 @@ impl Schur {
             }
         }
         let length = x.iter().map(|t| t * t).sum::<f64>().sqrt();
+        // The earlier vectors span the first `k` axes, so this is the sine of
+        // the angle between the new vector and that span. Rounding splits an
+        // `m`-fold Jordan block into roots about `tol^(1/m)` apart and leaves
+        // a sine near `tol^((m-1)/m)`. A block with both signs is defective
+        // to working precision.
+        let sine = x[k].abs() / length;
+        if reduced && sine * sine <= tol && sine * nearest <= tol {
+            return false;
+        }
         for (v, row) in out.iter_mut().zip(self.q.as_ref().unwrap().chunks_exact(n)) {
             *v = row.iter().zip(&x).map(|(a, b)| a * b).sum::<f64>() / length;
         }
@@ -250,7 +284,7 @@ pub(crate) fn real_eigen<E>(
     let grid = a.len() as u64;
     let cubic = grid.saturating_mul(n as u64);
     charge(cubic)?;
-    let scale = binary_scale(a.iter().fold(0.0_f64, |m, x| m.max(x.abs())));
+    let scale = binary_scale(largest_magnitude(a));
     // The caller routes symmetric inputs (including zero) to Jacobi.
     let mut form = Schur {
         n,
@@ -274,11 +308,16 @@ pub(crate) fn real_eigen<E>(
     let mut result = Vec::new();
     if vectors {
         charge(cubic)?;
+        // A triangular input is used as given, and the two-by-two roots carry
+        // their own rounding errors. Every other form is a rounded reduction.
+        let triangular = (1..n).all(|i| a[i * n..i * (n + 1)].iter().all(|x| *x == 0.0));
+        let reduced = n > 2 && !triangular;
+        let tol = rounding(n);
         result.resize(a.len(), 0.0);
         let mut v = vec![0.0; n];
         for (col, &k) in order.iter().enumerate() {
             let lambda = diagonal(k);
-            if !form.eigenvector(k, lambda, &mut v) {
+            if !form.eigenvector(k, tol, reduced, &mut v) {
                 return Ok(None);
             }
             for (row, data) in a.chunks_exact(n).enumerate() {
@@ -350,5 +389,162 @@ mod tests {
         let roots = solve(&[0., 1., 1e-240, 0.], true).unwrap().0;
         assert!((roots[0] / 1e-120 - 1.0).abs() < 1e-12);
         assert!((roots[1] / 1e-120 + 1.0).abs() < 1e-12);
+    }
+
+    // A small xorshift generator keeps the sweeps deterministic.
+    struct Draw(u64);
+
+    impl Draw {
+        fn unit(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn signed(&mut self) -> f64 {
+            2.0 * self.unit() - 1.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.unit() * n as f64) as usize
+        }
+    }
+
+    // The largest `A·v - λ·v` entry, relative to the largest cell.
+    fn residual(a: &[f64], n: usize, values: &[f64], v: &[f64]) -> f64 {
+        let unit = largest_magnitude(a);
+        let mut worst = 0.0_f64;
+        for (col, lambda) in values.iter().enumerate() {
+            for (row, data) in a.chunks_exact(n).enumerate() {
+                let av: f64 = (0..n).map(|k| data[k] / unit * v[k * n + col]).sum();
+                worst = worst.max((av - lambda / unit * v[row * n + col]).abs());
+            }
+        }
+        worst
+    }
+
+    fn overlap(v: &[f64], n: usize, a: usize, b: usize) -> f64 {
+        (0..n).map(|k| v[k * n + a] * v[k * n + b]).sum()
+    }
+
+    #[test]
+    fn rounded_symmetric_matrices_keep_orthogonal_eigenvectors() {
+        use crate::linalg::{jacobi_eigen, lu_inverse, matmul, symmetric_part, transpose};
+        let mut draw = Draw(88_172_645_463_325_252);
+        let mut rounded = 0;
+        for case in 0..6_000 {
+            let n = 2 + draw.below(7);
+            let mut a: Vec<f64> = (0..n * n).map(|_| draw.signed()).collect();
+            let rho = draw.unit();
+            match case % 3 {
+                0 => {}
+                1 => a = matmul(&a, &transpose(&a, n, n), n, n, n),
+                _ => a.fill(rho),
+            }
+            for i in 0..n {
+                if case % 3 != 1 {
+                    // Dominant enough to keep the inverse well conditioned.
+                    a[i * (n + 1)] = if case % 3 == 0 { n as f64 } else { 1.0 };
+                } else {
+                    a[i * (n + 1)] += 1.0;
+                }
+                for j in 0..i {
+                    a[i * n + j] = a[j * n + i];
+                }
+            }
+            let inverse = lu_inverse(&a, n).unwrap();
+            let cube = matmul(&matmul(&a, &a, n, n, n), &a, n, n, n);
+            let scale = [1e-200, 1e-40, 1e-20, 1e-6, 1.0, 1e6, 1e40, 1e120][draw.below(8)];
+            for m in [a, inverse, cube] {
+                let m: Vec<f64> = m.iter().map(|x| x * scale).collect();
+                rounded += usize::from(m != transpose(&m, n, n));
+                let s = symmetric_part(&m, n).expect("rounding is not asymmetry");
+                assert_eq!(s, transpose(&s, n, n));
+                let (values, v) = jacobi_eigen(&s, n);
+                assert!(residual(&m, n, &values, &v) < 1e-12, "{m:?}");
+                for i in 0..n {
+                    for j in 0..n {
+                        let want = f64::from(u8::from(i == j));
+                        assert!((overlap(&v, n, i, j) - want).abs() < 1e-12, "{m:?}");
+                    }
+                }
+            }
+        }
+        assert!(rounded > 1_000, "{rounded}");
+    }
+
+    #[test]
+    fn small_nonsymmetric_matrices_are_not_treated_as_symmetric() {
+        use crate::linalg::symmetric_part;
+        let mut draw = Draw(2_463_534_242);
+        for _ in 0..5_000 {
+            let n = 2 + draw.below(7);
+            let scale = [1e-200, 1e-40, 1e-12, 1.0, 1e120][draw.below(5)];
+            let a: Vec<f64> = (0..n * n).map(|_| draw.signed() * scale).collect();
+            assert!(symmetric_part(&a, n).is_none(), "{a:?}");
+        }
+        for scale in [1e-200, 1e-12, 1.0] {
+            let a = [3.0 * scale, scale, 0.0, 2.0 * scale];
+            assert!(symmetric_part(&a, 2).is_none());
+            let (w, v) = real_eigen::<()>(&a, 2, true, |_| Ok(())).unwrap().unwrap();
+            assert!((w[0] / scale - 3.0).abs() < 1e-12 && (w[1] / scale - 2.0).abs() < 1e-12);
+            assert!((v[1] + v[3]).abs() < 1e-12);
+        }
+    }
+
+    // `P·D·P⁻¹` in exact integers, from row additions.
+    fn similar(draw: &mut Draw, n: usize, d: &[f64]) -> Vec<f64> {
+        let mut a = d.to_vec();
+        for _ in 0..n + 2 {
+            let i = draw.below(n);
+            let j = (i + 1 + draw.below(n - 1)) % n;
+            let f = [-2.0, -1.0, 1.0, 2.0][draw.below(4)];
+            for k in 0..n {
+                a[i * n + k] += f * a[j * n + k];
+            }
+            for k in 0..n {
+                a[k * n + j] -= f * a[k * n + i];
+            }
+        }
+        a
+    }
+
+    #[test]
+    fn repeated_eigenvalues_keep_their_independent_eigenvectors() {
+        let example = [5., -6., 3., 3., -4., 3., 6., -12., 8.];
+        let mut cases = vec![(3, example.to_vec())];
+        let mut draw = Draw(88_172_645_463_325_252);
+        for case in 0..2_000 {
+            let n = 3 + case % 4;
+            let mut d = vec![0.0; n * n];
+            for i in 0..n {
+                d[i * (n + 1)] = if i < 2 { 2.0 } else { 3.0 + i as f64 };
+            }
+            cases.push((n, similar(&mut draw, n, &d)));
+        }
+        for (n, a) in cases {
+            let (w, v) = real_eigen::<()>(&a, n, true, |_| Ok(()))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{a:?}"));
+            assert!((w[n - 1] - 2.0).abs() < 1e-7 && (w[n - 2] - 2.0).abs() < 1e-7);
+            assert!(residual(&a, n, &w, &v) < 1e-12, "{a:?}");
+            assert!(overlap(&v, n, n - 1, n - 2).abs() < 1.0 - 1e-9, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn a_defective_block_does_not_return_parallel_eigenvectors() {
+        let a = [0., 2., -1., 1., 1., 2., 6., -6., 8.];
+        assert!(real_eigen::<()>(&a, 3, true, |_| Ok(())).unwrap().is_none());
+        // Threefold blocks split further apart than twofold ones.
+        let mut draw = Draw(88_172_645_463_325_252);
+        for _ in 0..1_000 {
+            let mut d = vec![0.0; 16];
+            (d[0], d[5], d[10], d[15]) = (2.0, 2.0, 2.0, 7.0);
+            (d[1], d[6]) = (1.0, 1.0);
+            let a = similar(&mut draw, 4, &d);
+            if let Some((_, v)) = real_eigen::<()>(&a, 4, true, |_| Ok(())).unwrap() {
+                panic!("{a:?} {v:?}");
+            }
+        }
     }
 }
