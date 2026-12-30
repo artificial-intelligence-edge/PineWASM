@@ -658,6 +658,118 @@ fn projection_is_charged_before_the_first_calculation_bar() {
 }
 
 #[test]
+fn a_trading_day_lane_covers_a_period_whose_first_chart_bar_is_missing() {
+    const DAY: i64 = 24 * HOUR;
+    let day = |time: &i64| time - time.rem_euclid(DAY);
+    let p = program(
+        "timeframe='120'",
+        "plot(close)\nplot(time)\nplot(time_tradingday)",
+    );
+    let mut d = market(3);
+    d.time = [1, 2, 3].map(|h| START + h * HOUR).into();
+    d.time_close = d.time.iter().map(|t| t + HOUR).collect();
+    let bare = checked(&p, &d, &RunOptions::default());
+    d.trading_day = d.time.iter().map(day).collect();
+    let out = checked(&p, &d, &RunOptions::default());
+    assert_eq!(lane(&out, 0), [Some(1.), None, Some(3.)]);
+    assert_eq!(
+        lane(&out, 1),
+        [Some(START as f64), None, Some((START + 2 * HOUR) as f64)]
+    );
+    assert_eq!(
+        lane(&out, 2),
+        [Some(START as f64), None, Some(START as f64)]
+    );
+    assert_eq!(out.plots, bare.plots);
+
+    // Daily charts that start on Wednesday 2024-01-03: the week opened on
+    // Monday the first, and so did the month.
+    for (tf, days, closed) in [("W", 8, 4), ("M", 30, 28)] {
+        let p = program(
+            &format!("timeframe='{tf}'"),
+            "plot(open)\nplot(time)\nplot(time_tradingday)",
+        );
+        let mut d = market(days);
+        d.timeframe = "1D".into();
+        d.time = (0..i64::from(days))
+            .map(|i| START + (2 + i) * DAY)
+            .collect();
+        d.time_close = d.time.iter().map(|t| t + DAY).collect();
+        let bare = checked(&p, &d, &RunOptions::default());
+        d.trading_day.clone_from(&d.time);
+        let out = checked(&p, &d, &RunOptions::default());
+        assert_eq!(lane(&out, 0)[closed], Some(0.), "{tf}");
+        assert_eq!(lane(&out, 1)[closed], Some(START as f64), "{tf}");
+        assert_eq!(lane(&out, 2)[closed], Some(START as f64), "{tf}");
+        assert_eq!(out.plots, bare.plots, "{tf}");
+    }
+
+    // One session a day, whose first two hours did not trade.
+    let mut d = market(2);
+    d.syminfo.session_hours = "0900-1600:23456".into();
+    d.time = [11, 12].map(|h| START + h * HOUR).into();
+    d.time_close = [12, 16].map(|h| START + h * HOUR).into();
+    d.trading_day = vec![START; 2];
+    let p = program(
+        "timeframe='D'",
+        "plot(open)\nplot(time)\nplot(time_tradingday)",
+    );
+    let out = checked(&p, &d, &RunOptions::default());
+    assert_eq!(lane(&out, 0), [None, Some(0.)]);
+    assert_eq!(lane(&out, 1), [None, Some((START + 9 * HOUR) as f64)]);
+    assert_eq!(lane(&out, 2), [None, Some(START as f64)]);
+}
+
+#[test]
+fn equal_periods_keep_the_chart_bars_however_they_are_written() {
+    let every = [Some(1.), Some(2.), Some(3.)];
+    for (tf, chart) in [
+        ("1440", "1D"),
+        ("1440", "D"),
+        ("D", "1440"),
+        ("1D", "D"),
+        ("W", "1W"),
+        ("M", "1M"),
+        ("60", "60"),
+    ] {
+        let p = program(&format!("timeframe='{tf}'"), "plot(close)");
+        let mut d = market(3);
+        d.time.clear();
+        d.time_close.clear();
+        d.timeframe = chart.into();
+        let out = checked(&p, &d, &RunOptions::default());
+        assert_eq!(lane(&out, 0), every, "{tf} on {chart}");
+        assert!(IncrementalSession::new(&p, &d, &RunOptions::default()).is_ok());
+    }
+    // A week of the calendar and seven days are as long, not the same.
+    for (tf, chart) in [("7D", "1W"), ("W", "7D")] {
+        let p = program(&format!("timeframe='{tf}'"), "plot(close)");
+        let mut d = market(3);
+        d.timeframe = chart.into();
+        d.time = (0..3).map(|i| START + i * 7 * 24 * HOUR).collect();
+        d.time_close.clear();
+        let out = run_program(&p, &d, &RunOptions::default());
+        assert_eq!(
+            out.runtime_errors[0].kind,
+            Error::Unsupported,
+            "{tf} on {chart}"
+        );
+    }
+}
+
+#[test]
+fn a_plot_offset_leaves_the_projected_values_on_their_chart_rows() {
+    let p = program("timeframe='120'", "plot(close, offset=1)\nplot(close)");
+    let out = checked(&p, &market(5), &RunOptions::default());
+    assert_eq!(lane(&out, 0), [None, Some(2.), None, Some(4.), None]);
+    assert_eq!(out.plots[0].values, out.plots[1].values);
+    assert_ne!(
+        serde_json::to_value(&out.plots[0]).unwrap()["style"],
+        serde_json::to_value(&out.plots[1]).unwrap()["style"]
+    );
+}
+
+#[test]
 fn sparse_prices_do_not_move_calculation_opens() {
     let run = |d: &MarketData, tf: &str| {
         let p = program(

@@ -37,13 +37,21 @@ pub(super) fn validate(program: &CsilProgram) -> Result<(), RuntimeError> {
     })
 }
 
+/// Whether the script calculates on other bars than the chart's. The two
+/// periods can be the same one in different words: `1440`, `D` and `1D` all
+/// name a day. A calendar unit stays distinct from a fixed width that is as
+/// long (`1W` and `7D`), as it does in a request.
 pub(super) fn changes_frame(program: &CsilProgram, data: &MarketData) -> bool {
+    let chart = &data.timeframe;
     program
         .metadata
         .indicator
         .as_ref()
         .and_then(|info| info.timeframe.as_deref())
-        .is_some_and(|tf| pinewasm_hir::indicator_period(&data.timeframe).as_deref() != Some(tf))
+        .is_some_and(|tf| match resample::host_timeframe_key(tf) {
+            Some(period) => resample::host_timeframe_key(chart) != Some(period),
+            None => pinewasm_hir::indicator_period(chart).as_deref() != Some(tf),
+        })
 }
 
 // Include the resampling workspace, projected OHLCV and clock lanes,
@@ -101,10 +109,12 @@ fn reservation(p: &CsilProgram, d: &MarketData, groups: usize, rows: usize) -> O
 // A missing opening trade must not change the clock or the prices. Host
 // bars already have authoritative opens. A close-only host lane identifies
 // groups, but can place them off the exchange grid. Keep the first observed
-// chart open in that case.
+// chart open in that case. `days` holds the trading day on which each bar
+// opened as grouped, and follows the open to an earlier date.
 fn set_clock(
     data: &MarketData,
     buckets: &mut Resampled,
+    days: &mut [i64],
     seconds: i64,
     calendar: CalendarAlignment,
 ) -> Result<Vec<i64>, RuntimeError> {
@@ -116,7 +126,7 @@ fn set_clock(
         // continuous_closes verified the UTC grid. Work from the period
         // containing the trade, since the final period can be shortened.
         const DAY: i64 = 86_400_000;
-        for bar in &mut buckets.bars {
+        for (index, bar) in buckets.bars.iter_mut().enumerate() {
             let open = match calendar {
                 CalendarAlignment::Fixed => bar
                     .time
@@ -128,6 +138,10 @@ fn set_clock(
             };
             bar.time =
                 open.ok_or_else(|| unsupported("indicator timeframe open is out of range"))?;
+            // continuous_closes verified that a trading day is a UTC date.
+            if let Some(day) = days.get_mut(index) {
+                *day = bar.time - bar.time.rem_euclid(DAY);
+            }
         }
         return Ok(ends);
     }
@@ -264,10 +278,12 @@ impl Plan {
         {
             return Err(unsupported("indicator timeframe requires at least one chart bar in each supplied calculation bar"));
         }
-        let mut ends = set_clock(data, &mut buckets, seconds, calendar)?;
+        // The host's lane has the days of the bars that traded, so read it
+        // before the opens move to where their periods start.
         let mut days = request_program::trading_days(data, &buckets, seconds).map_err(|_| {
             unsupported("indicator timeframe needs a trading day for each calculation bar")
         })?;
+        let mut ends = set_clock(data, &mut buckets, &mut days, seconds, calendar)?;
         if ends.len() != count || ends.windows(2).any(|w| w[0] >= w[1]) {
             return Err(unsupported(
                 "indicator timeframe requires increasing close times",
