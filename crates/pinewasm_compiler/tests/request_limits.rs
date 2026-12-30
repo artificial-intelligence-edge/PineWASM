@@ -296,3 +296,63 @@ fn plotted_averages_and_extrema_keep_their_requested_sources() {
         }
     }
 }
+
+#[test]
+fn a_lower_timeframe_tuple_is_one_executed_call() {
+    use pinewasm_compiler::{compile_and_run, MarketData, RunOptions};
+    let data = MarketData {
+        open: vec![1.0; 2],
+        high: vec![1.0; 2],
+        low: vec![1.0; 2],
+        close: vec![1.0; 2],
+        volume: vec![1.0; 2],
+        ..MarketData::default()
+    };
+    // The changing symbols leave room for exactly one more call at 63.
+    for (symbols, over) in [(61, false), (63, false), (64, true)] {
+        let source = format!(
+            "{START}float t = 0.\nfor i = 0 to {}\n    t += nz(request.security('X:T' + str.tostring(i), 'D', close))\n[o, h, l, c] = request.security_lower_tf(syminfo.tickerid, '5', [open, high, low, close])\nplot(t + array.size(o) + array.size(h) + array.size(l) + array.size(c))\n",
+            symbols - 1
+        );
+        let result = compile_and_run(
+            &source,
+            &data,
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert!(
+            result.diagnostics.iter().all(|d| !d.is_error()),
+            "{:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            !result.runtime_errors.is_empty(),
+            over,
+            "{symbols}: {:?}",
+            result.runtime_errors
+        );
+    }
+    // Thirteen fixed calls with five fields each are 13 calls, not 65.
+    let mut source = START.to_owned();
+    let mut sum = String::from("0");
+    for i in 1..=13 {
+        writeln!(source, "[a{i}, b{i}, c{i}, d{i}, e{i}] = request.security_lower_tf(syminfo.tickerid, '{i}', [open, high, low, close, volume])").unwrap();
+        write!(sum, " + array.size(a{i}) + array.size(b{i}) + array.size(c{i}) + array.size(d{i}) + array.size(e{i})").unwrap();
+    }
+    writeln!(
+        source,
+        "x = request.security('X:' + str.tostring(bar_index), 'D', close)\nplot({sum} + nz(x))"
+    )
+    .unwrap();
+    let result = compile_and_run(
+        &source,
+        &data,
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(
+        result.runtime_errors.is_empty(),
+        "{:?}",
+        result.runtime_errors
+    );
+}

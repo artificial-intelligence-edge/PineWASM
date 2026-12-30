@@ -4,10 +4,11 @@
 use super::{RequestFeed, RequestedSeries};
 use crate::{
     chart_calendar_alignment, resample::CalendarAlignment, session::timeframe_in_seconds,
-    RuntimeError, RuntimeErrorKind, Vm,
+    vm_fault_location, RuntimeError, RuntimeErrorKind, Vm,
 };
 use pinewasm_csil::CsilInstr;
 use pinewasm_hir::{BuiltinSeries, DynamicSecurity, SecuritySymbol, MAX_UNIQUE_REQUESTS};
+use pinewasm_span::Span;
 use std::collections::{HashMap, HashSet};
 
 mod sites;
@@ -113,6 +114,9 @@ pub(super) struct Count {
     sites: Option<Vec<bool>>,
     external: HashSet<String>,
     intrabars: HashSet<(Context, String)>,
+    // Each field of a requested tuple has its own instruction, and all of
+    // them share the span of the one call.
+    intrabar_calls: HashSet<(Context, Option<Span>)>,
     events: HashMap<String, Tickers>,
     by_context: HashMap<Context, Symbols>,
     minimum: usize,
@@ -311,9 +315,15 @@ impl Vm {
         }
         let seconds = timeframe_in_seconds(period);
         let context = Context::new(seconds, chart_calendar_alignment(period), false, false);
-        self.reserve_vm_bytes(192usize.saturating_add(source.len()), pc)?;
+        self.reserve_vm_bytes(256usize.saturating_add(source.len()), pc)?;
+        let source_map = &self.program.main().source_map;
+        let (_, _, call) = vm_fault_location::fault_location(self.bar, pc, source_map);
         let prices = &mut self.request_feeds.count;
-        prices.minimum += usize::from(prices.intrabars.insert((context, source.to_owned())));
+        // Count a call by its first field. Two tuples that start with the
+        // same field share a count, which keeps this a lower bound.
+        if prices.intrabar_calls.insert((context, call)) {
+            prices.minimum += usize::from(prices.intrabars.insert((context, source.to_owned())));
+        }
         self.request_feeds.feeds.insert(pc, RequestFeed::Chart);
         self.check_request_total(pc)
     }
