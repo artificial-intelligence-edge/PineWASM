@@ -5112,6 +5112,11 @@ impl<'p> TypeInference<'p> {
                     .ta_states
                     .get(*state as usize)
                     .ok_or_else(|| AotError::InvalidProgram(format!("ta state {state}")))?;
+                // The parameters read on each call lie on top.
+                let parameters = decl.runtime_params.count_ones();
+                for _ in 0..parameters {
+                    demand_pop!(VTy::F64);
+                }
                 // Operands per the engine table, last on top.
                 let operands = decl.func.engine_operands();
                 for req in operands.iter().rev() {
@@ -5130,6 +5135,9 @@ impl<'p> TypeInference<'p> {
                         pinewasm_hir::TaOperand::Bool => VTy::Bool3,
                         pinewasm_hir::TaOperand::Color => VTy::Color,
                     });
+                }
+                for _ in 0..parameters {
+                    ops.push(VTy::F64);
                 }
                 let result_ty = match decl.func.engine_result() {
                     pinewasm_hir::TaResult::Float => VTy::F64,

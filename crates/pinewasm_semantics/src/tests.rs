@@ -2270,14 +2270,14 @@ fn ta_engine_const_argument_violations_are_e0219() {
     // valuewhen's occurrence must be >= 0.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.valuewhen(close > 0, close, -1))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
-    // alma's sigma must be a positive number literal.
+    // alma's sigma must be positive.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.alma(close, 9, 0.85, 0))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
     assert!(
         diagnostics[0].message.contains("greater than zero"),
         "diagnostics: {diagnostics:?}"
     );
-    // alma's offset must be a number literal.
+    // alma's offset must be a simple number.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.alma(close, 9, close, 6))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
     // tr's handle_na must be a bool literal.
@@ -3004,7 +3004,7 @@ fn an_illegal_pivot_width_from_a_variable_is_refused() {
 
 #[test]
 fn ta_extended_batch_const_argument_violations_are_e0219() {
-    // Percentages are number literals within 0..=100.
+    // Percentages are simple numbers within 0..=100.
     let (_, diagnostics) =
         check("indicator(\"TA\")\nplot(ta.percentile_linear_interpolation(close, 5, 150))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
@@ -3019,7 +3019,7 @@ fn ta_extended_batch_const_argument_violations_are_e0219() {
         check("indicator(\"TA\")\np = bar_index\nplot(ta.percentile_nearest_rank(close, 5, p))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 
-    // ta.sar's start/inc/max must be positive number literals.
+    // ta.sar's start/inc/max must be positive.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.sar(0, 0.02, 0.2))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 
@@ -11631,16 +11631,23 @@ mod calculated_fixed_arguments {
         assert_eq!(analyzer.ta_known_number(&read(temp, Type::Float)), None);
     }
 
-    /// `ta_const_float` on a parsed argument: the folded value and the
-    /// number of errors it reported.
+    /// `ta_float_argument` on a parsed argument: the fixed value, if the
+    /// argument has one, and the number of errors it reported.
     fn const_float(analyzer: &mut Analyzer<'_>, source: &str) -> (Option<f64>, usize) {
         let mark = analyzer.diagnostics.mark();
-        let value = analyzer
-            .ta_const_float("ta.alma", "offset", &ast_expr(source), false)
-            .map(|(value, input)| {
+        let parameter = crate::ta::FloatParameter {
+            positive: false,
+            limit: Qualifier::Simple,
+        };
+        let argument =
+            analyzer.ta_float_argument("ta.alma", "offset", &ast_expr(source), parameter);
+        let value = match argument {
+            Some(crate::ta::FloatArgument::Fixed(value, input)) => {
                 assert_eq!(input, None);
-                value
-            });
+                Some(value)
+            }
+            _ => None,
+        };
         let errors = analyzer
             .diagnostics
             .kept_since_mut(mark)
@@ -11671,7 +11678,8 @@ mod calculated_fixed_arguments {
                 float_ok: true,
             },
         );
-        assert_eq!(const_float(&mut analyzer, "-center"), (None, 1));
+        // The int negation is left to the call, which reads the value.
+        assert_eq!(const_float(&mut analyzer, "-center"), (None, 0));
         assert_eq!(const_float(&mut analyzer, "center"), (Some(5.0), 0));
         assert_eq!(const_float(&mut analyzer, "-c"), (Some(-0.5), 0));
         assert_eq!(const_float(&mut analyzer, "-(5 / 2)"), (Some(-2.5), 0));

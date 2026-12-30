@@ -4,8 +4,9 @@
 //!
 //! A value built from literals, constant variables, parameters bound to such
 //! values, variables that hold a numeric input, `+ - * / %` and a short list
-//! of pure built-ins folds to the number it computes. Everything else keeps
-//! reporting `E0219`, except a `ta.wma` length, which takes the run-time
+//! of pure built-ins folds to the number it computes. A number that is not a
+//! length is read on each call instead (`runtime_ta_parameters.rs`). Any other
+//! length keeps reporting `E0219`, except a `ta.wma` length, which takes the run-time
 //! length form when it has no compile-time value. The refusal tests below
 //! therefore check `ta.rma` and that the same `ta.wma` length is read
 //! at run time.
@@ -351,25 +352,18 @@ fn calculated_values_keep_their_range_and_sign_checks() {
             "[b, u, l] = ta.bb(close, 20, close * 0 + 2)\nplot(u)",
             &["mult"],
         ),
-        (
-            "n = 10\nplot(ta.alma(close, 9, -(n / 2), 6))",
-            &[
-                "offset",
-                "must be a number literal or unchanged numeric input",
-            ],
-        ),
     ];
     for (body, needles) in cases {
         assert_single_error(&script(body), None, "E0219", needles);
     }
-    assert_single_error(
-        &importer("plot(c.f(close, 10))"),
+    // A negated int calculation is left to the call, which reads the value.
+    assert_pairs_equal(
+        &script("n = 10\nplot(ta.alma(close, 9, -(n / 2), 6))\nplot(ta.alma(close, 9, -5, 6))"),
+        None,
+    );
+    assert_pairs_equal(
+        &importer("plot(c.f(close, 10))\nplot(ta.alma(close, 9, -5, 6))"),
         Some("export f(series float s, simple int n) =>\n    ta.alma(s, 9, -(n / 2), 6)\n"),
-        "E0219",
-        &[
-            "offset",
-            "must be a number literal or unchanged numeric input",
-        ],
     );
 }
 
@@ -401,6 +395,9 @@ fn negated_calculations_keep_their_sign() {
 const EFFECTS: &str = "var values = array.from(1, 2, 3)\n\
                        effect_int() =>\n    array.pop(values)\n    10\n\
                        effect() =>\n    array.pop(values)\n    0.85\n";
+
+const PUSHES: &str = "var values = array.new<int>()\n\
+                      effect() =>\n    array.push(values, 1)\n    0.85\n";
 
 #[test]
 fn calls_with_side_effects_are_never_folded() {
@@ -440,13 +437,13 @@ fn calls_with_side_effects_are_never_folded() {
         "E0219",
         &["length"],
     );
-    assert_single_error(
+    // A number that is not a length is read by the call, after its effects.
+    assert_pairs_equal(
         &script(&format!(
-            "{EFFECTS}o = effect()\nplot(ta.alma(close, 9, o, 6))"
+            "{PUSHES}o = effect()\nplot(ta.alma(close, 9, o, 6))\nplot(ta.alma(close, 9, 0.85, 6))\n\
+             plot(array.size(values))\nplot(bar_index + 1)"
         )),
         None,
-        "E0219",
-        &["offset"],
     );
 }
 
@@ -482,14 +479,12 @@ fn calls_with_side_effects_are_not_folded_through_parameters() {
             "{local}\n{found:?}"
         );
     }
-    let main = importer(&format!("{EFFECTS}plot(c.g(close, effect()))"));
-    let compiled = compile(&main, Some(helper));
-    assert!(!compiled.success, "{main}");
-    let found = errors(&compiled.diagnostics);
-    assert!(
-        found.iter().all(|e| e.code.as_deref() == Some("E0219"))
-            && found.iter().any(|e| e.message.contains("`offset`")),
-        "{main}\n{found:?}"
+    assert_pairs_equal(
+        &importer(&format!(
+            "{PUSHES}plot(c.g(close, effect()))\nplot(ta.alma(close, 9, 0.425, 6))\n\
+             plot(array.size(values))\nplot(bar_index + 1)"
+        )),
+        Some(helper),
     );
 }
 
@@ -535,26 +530,53 @@ fn values_calculated_from_an_input_variable_keep_the_default_with_w0010() {
         None,
         "10",
     );
+}
+
+/// A number that is not a length follows the selected input instead.
+#[test]
+fn a_calculated_float_parameter_follows_its_input() {
     for kind in ["float", "price"] {
-        assert_single_input_default_warning(
-            &script(&format!(
-                "o = input.{kind}(1.7)\nplot(ta.alma(close, 9, o / 2, 6))"
-            )),
-            None,
-            "0.85",
-        );
-        assert_single_input_default_warning(
-            &importer(&format!("o = input.{kind}(1.7)\nplot(c.a(close, o))")),
-            Some("export a(series float s, simple float o) =>\n    ta.alma(s, 9, o / 2, 6)\n"),
-            "0.85",
-        );
-        assert_single_input_default_warning(
-            &script(&format!(
-                "o = input.{kind}(1.7)\nh = o / 2\nplot(ta.alma(close, 9, h, 6))"
-            )),
-            None,
-            "0.85",
-        );
+        let input = format!("o = input.{kind}(1.7)\n");
+        for (body, library) in [
+            ("plot(ta.alma(close, 9, o / 2, 6))", None),
+            ("h = o / 2\nplot(ta.alma(close, 9, h, 6))", None),
+            (
+                "plot(c.a(close, o))",
+                Some("export a(series float s, simple float o) =>\n    ta.alma(s, 9, o / 2, 6)\n"),
+            ),
+        ] {
+            let write = |body: &str| {
+                if library.is_some() {
+                    importer(body)
+                } else {
+                    script(body)
+                }
+            };
+            let main = write(&format!("{input}{body}"));
+            assert_clean(&main, library);
+            for selected in [1.7, 0.6] {
+                let options = RunOptions {
+                    inputs: [(0, pinewasm_compiler::InputValue::Float(selected))].into(),
+                    ..RunOptions::default()
+                };
+                let selected_run = compile_and_run_with_libraries(
+                    &main,
+                    &libraries(library),
+                    &market(),
+                    CompileOptions::default(),
+                    &options,
+                );
+                let literal = run(
+                    &script(&format!("plot(ta.alma(close, 9, {selected} / 2, 6))")),
+                    None,
+                );
+                assert!(selected_run.runtime_errors.is_empty());
+                assert_eq!(
+                    selected_run.plots[0].values, literal.plots[0].values,
+                    "{main} {selected}"
+                );
+            }
+        }
     }
 }
 
@@ -571,14 +593,20 @@ fn direct_inputs_and_inline_input_calls_are_unchanged() {
     for body in [
         "plot(ta.rma(close, input.int(20) / 2))",
         "plot(ta.rma(close, input.int(20) + 1))",
-        "plot(ta.alma(close, 9, input.float(1.7) / 2, 6))",
-        "o = input.bool(true)\nplot(ta.alma(close, 9, o ? 1 : 0, 6))",
     ] {
         let compiled = compile(&script(body), None);
         let errors = errors(&compiled.diagnostics);
         assert_eq!(errors.len(), 1, "{body}\n{errors:?}");
         assert_eq!(errors[0].code.as_deref(), Some("E0219"), "{body}");
     }
+    assert_pairs_equal(
+        &script(
+            "o = input.bool(true)\n\
+             plot(ta.alma(close, 9, input.float(1.7) / 2, 6))\nplot(ta.alma(close, 9, 0.85, 6))\n\
+             plot(ta.alma(close, 9, o ? 1 : 0, 6))\nplot(ta.alma(close, 9, 1, 6))",
+        ),
+        None,
+    );
 }
 
 #[test]
@@ -646,8 +674,24 @@ fn reassignment_before_the_call_clears_a_folded_value() {
             compiled.diagnostics
         );
     }
-    for form in reassignment_forms("o", "2.0") {
-        let main = script(&format!("o = 1.7 / 2\n{form}plot(ta.alma(close, 9, o, 6))"));
+    // The first five forms write a value that is the same on every bar, which
+    // the call reads. The others write in a loop or under a condition that
+    // changes, so the variable is `series`.
+    let written = [
+        "2.0",
+        "1.7 / 2 + 1",
+        "1.7 / 2 - 1",
+        "1.7 / 2 * 2",
+        "1.7 / 2 / 2",
+    ];
+    for (index, form) in reassignment_forms("o", "2.0").iter().enumerate() {
+        let main = script(&format!(
+            "o = 1.7 / 2\n{form}plot(ta.alma(close, 9, o, 6))\n"
+        ));
+        if let Some(value) = written.get(index) {
+            assert_pairs_equal(&format!("{main}plot(ta.alma(close, 9, {value}, 6))"), None);
+            continue;
+        }
         let compiled = compile(&main, None);
         assert!(!compiled.success, "{main}");
         assert!(
@@ -658,11 +702,12 @@ fn reassignment_before_the_call_clears_a_folded_value() {
             compiled.diagnostics
         );
     }
-    assert_single_error(
-        &script("o = input.float(1.7)\no := 2.0\nplot(ta.alma(close, 9, o / 2, 6))"),
+    assert_pairs_equal(
+        &script(
+            "o = input.float(1.7)\no := 2.0\n\
+             plot(ta.alma(close, 9, o / 2, 6))\nplot(ta.alma(close, 9, 1, 6))",
+        ),
         None,
-        "E0219",
-        &["offset"],
     );
 }
 
@@ -762,11 +807,11 @@ fn tuple_destructuring_does_not_fold() {
         &["length"],
     );
     assert_runtime_wma(&script(&format!("{prefix}plot(ta.wma(close, n))")), None);
-    assert_single_error(
-        &script(&format!("{prefix}plot(ta.alma(close, 9, o, 6))")),
+    assert_pairs_equal(
+        &script(&format!(
+            "{prefix}plot(ta.alma(close, 9, o, 6))\nplot(ta.alma(close, 9, 0.85, 6))"
+        )),
         None,
-        "E0219",
-        &["offset"],
     );
 }
 
@@ -822,20 +867,18 @@ fn negative_values_round_half_away_from_zero() {
         ),
         None,
     );
-    for body in [
-        "plot(ta.alma(close, 9, -(0 - 9223372036854775807 - 1), 6))",
-        "n = 5\nplot(ta.alma(close, 9, -math.round(n / 2), 6))",
-    ] {
-        assert_single_error(
-            &script(body),
-            None,
-            "E0219",
-            &[
-                "offset",
-                "must be a number literal or unchanged numeric input",
-            ],
-        );
-    }
+    assert_single_error(
+        &script("plot(ta.alma(close, 9, -(0 - 9223372036854775807 - 1), 6))"),
+        None,
+        "E0219",
+        &["offset", "must be a finite number, found na"],
+    );
+    assert_pairs_equal(
+        &script(
+            "n = 5\nplot(ta.alma(close, 9, -math.round(n / 2), 6))\nplot(ta.alma(close, 9, -3, 6))",
+        ),
+        None,
+    );
 }
 
 #[test]
@@ -1216,16 +1259,33 @@ fn simple_numeric_initializers_keep_their_helper_scope() {
 
 #[test]
 fn simple_numeric_initializers_do_not_survive_mutation() {
+    // The value written is the same on every bar, and the call reads it.
+    for (body, value) in [
+        ("simple float o = 0.85\no := 0.4\nplot(ta.alma(close, 9, o, 6))", "0.4"),
+        ("simple float o = 0.85\no /= 2\nplot(ta.alma(close, 9, o, 6))", "0.425"),
+        (
+            "f() =>\n    simple float o = 0.85\n    o := 0.4\n    ta.alma(close, 9, o, 6)\nplot(f())",
+            "0.4",
+        ),
+        (
+            "simple float o = syminfo.mintick\nplot(ta.alma(close, 9, o, 6))",
+            "syminfo.mintick",
+        ),
+        ("simple float o = syminfo.mintick\nplot(ta.alma(close, 9, o, 6))", "0.01"),
+        // Nothing changes this variable.
+        ("varip simple float o = 0.85\nplot(ta.alma(close, 9, o, 6))", "0.85"),
+    ] {
+        assert_pairs_equal(
+            &script(&format!("{body}\nplot(ta.alma(close, 9, {value}, 6))")),
+            None,
+        );
+    }
     for body in [
-        "simple float o = 0.85\no := 0.4\nplot(ta.alma(close, 9, o, 6))",
-        "simple float o = 0.85\no /= 2\nplot(ta.alma(close, 9, o, 6))",
-        "f() =>\n    simple float o = 0.85\n    o := 0.4\n    ta.alma(close, 9, o, 6)\nplot(f())",
         "var simple float o = 0.85\nplot(ta.alma(close, 9, o, 6))\no := 0.4",
         "f() =>\n    var simple float o = 0.85\n    v = ta.alma(close, 9, o, 6)\n    o := 0.4\n    v\nplot(f())",
+        "varip simple float o = 0.85\nplot(ta.alma(close, 9, o, 6))\no := 0.4",
         "var simple float o = 0.85\nf() => ta.alma(close, 9, o, 6)\nplot(f())\no := 0.4",
-        "varip simple float o = 0.85\nplot(ta.alma(close, 9, o, 6))",
         "series float o = 0.85\nplot(ta.alma(close, 9, o, 6))",
-        "simple float o = syminfo.mintick\nplot(ta.alma(close, 9, o, 6))",
     ] {
         assert_not_fixed(&script(body));
     }

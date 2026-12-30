@@ -27,7 +27,7 @@ pub fn effect_in(ta_states: &[TaStateDecl], instr: &CsilInstr) -> Option<(usize,
         StackEffectRule::TaState { state } => {
             let decl = ta_states.get(state as usize)?;
             Some((
-                decl.func.engine_operands().len(),
+                decl.operand_count(),
                 decl.func.engine_result_arity() as usize,
             ))
         }

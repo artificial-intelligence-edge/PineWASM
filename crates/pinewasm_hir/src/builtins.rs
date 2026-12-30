@@ -1061,6 +1061,50 @@ pub struct TaStateDecl {
     /// program manifest documents only `inputs`/`metadata` as host-readable).
     #[serde(with = "ta_params_serde")]
     pub params: Vec<i64>,
+    /// The parameters that the call reads each time it runs, one bit each
+    /// (bit `i` is `params[i]`). `CALL_TA` pops their values as floats, in
+    /// parameter order, above the operands of the function. The entry in
+    /// `params` is then only a legal placeholder. Zero when every parameter
+    /// is fixed for the run.
+    #[serde(default, skip_serializing_if = "no_runtime_params")]
+    pub runtime_params: u8,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // The signature serde calls.
+fn no_runtime_params(mask: &u8) -> bool {
+    *mask == 0
+}
+
+impl TaStateDecl {
+    /// The Pine name of parameter `param` when a call of this function may
+    /// read it each time it runs. The engine uses these numbers only in the
+    /// step itself. A length, which sizes the state, is never among them.
+    pub fn runtime_param_name(&self, param: u32) -> Option<&'static str> {
+        Some(match (self.func, param) {
+            (TaFunc::Bb | TaFunc::Bbw | TaFunc::Kc | TaFunc::Kcw, 1) => "mult",
+            (TaFunc::Supertrend, 0) => "factor",
+            (TaFunc::Alma | TaFunc::Linreg, 1) => "offset",
+            (TaFunc::Alma, 2) => "sigma",
+            (TaFunc::Sar, 0) => "start",
+            (TaFunc::Sar, 1) => "inc",
+            (TaFunc::Sar, 2) => "max",
+            (TaFunc::PercentileLinearInterpolation | TaFunc::PercentileNearestRank, 1) => {
+                "percentage"
+            }
+            _ => return None,
+        })
+    }
+
+    /// The parameters read on each call, in the order `CALL_TA` takes them.
+    pub fn runtime_param_indexes(&self) -> impl DoubleEndedIterator<Item = u32> + '_ {
+        (0..u8::BITS).filter(|param| self.runtime_params & (1 << param) != 0)
+    }
+
+    /// The values `CALL_TA` pops: the operands of the function, then the
+    /// parameters read on each call.
+    pub fn operand_count(&self) -> usize {
+        self.func.engine_operand_count() + self.runtime_params.count_ones() as usize
+    }
 }
 
 /// A run-constant numeric input used by a TA call. Integer parameters carry

@@ -2442,6 +2442,45 @@ fn ta_length_sweeps_reuse_one_standalone_wasm_instance_and_match_changed_default
     }
 }
 
+/// A standalone module reads a calculated `ta.*` parameter from the parameters
+/// of each evaluation, and fails an evaluation whose value is out of range.
+#[test]
+fn runtime_ta_parameters_follow_each_evaluation() {
+    let script = |x: &str| {
+        format!(
+            "indicator(\"p\")\nx = {x}\n[m, u, l] = ta.bb(close, 5, x / 2)\n\
+             [s, d] = ta.supertrend(close > open ? x : x / 3, 4)\n\
+             a = ta.alma(close, 6, 0.85, x - 1)\nplot(close > u or d < 0 and close > a ? 1 : -1)\n"
+        )
+    };
+    let bars: Vec<_> = (0..120)
+        .map(|i| {
+            let close = 100.0 + f64::from((i * 17) % 31) + f64::from(i % 7) * 0.3;
+            bar(
+                1_700_000_000_000 + i64::from(i) * 60_000,
+                close - f64::from(i % 3) + 1.0,
+                close,
+            )
+        })
+        .collect();
+    let mut resident =
+        StandaloneWasm::new(&compile_standalone_wasm(&script("input.float(2.5, \"X\")")));
+    let mut seen = std::collections::BTreeSet::new();
+    for value in ["2.5", "1.25", "4.0", "2.5"] {
+        let params = format!("\"params\":{{\"x\":{value}}},");
+        let actual = resident.evaluate(&wire(&params, &bars)).expect("evaluates");
+        let expected = StandaloneWasm::new(&compile_standalone_wasm(&script(value)))
+            .evaluate(&wire_v1(&bars))
+            .expect("the literal evaluates");
+        assert_eq!(signals(&actual), signals(&expected), "{value}");
+        seen.insert(format!("{:?}", signals(&actual)));
+    }
+    assert_eq!(seen.len(), 3, "the parameter matters");
+    let illegal = resident.evaluate(&wire("\"params\":{\"x\":1.0},", &bars));
+    assert!(illegal.unwrap_err().contains("out of range"));
+    resident.evaluate(&wire_v1(&bars)).expect("evaluates again");
+}
+
 #[test]
 fn input_backed_history_does_not_reserve_maximum_rings_for_unrelated_slots() {
     // An indicator with hundreds of temporaries and two adjustable

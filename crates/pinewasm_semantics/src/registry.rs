@@ -46,13 +46,15 @@ pub enum TaParamKind {
         max: i64,
         default: Option<i64>,
     },
-    /// A numeric literal or input (int- or float-form), baked as `f64::to_bits`;
-    /// must be finite, and strictly positive when `positive`. Optional (trailing)
+    /// A number (int- or float-form), strictly positive when `positive`. A
+    /// literal, a calculation of constants or an input is baked as
+    /// `f64::to_bits`; every other value up to the parameter's
+    /// [`TaParam::max_qualifier`] is read on each call. Optional (trailing)
     /// when `optional` — an omitted argument bakes no param (`ta.vwap`'s
     /// `stdev_mult`, whose presence selects the banded tuple overload).
     ConstFloat { positive: bool, optional: bool },
-    /// A numeric literal or input within `0 ..= 100` inclusive, baked as
-    /// `f64::to_bits` (the `ta.percentile_*` percentage).
+    /// A number within `0 ..= 100` inclusive (the `ta.percentile_*`
+    /// percentage), baked or read as [`TaParamKind::ConstFloat`] is.
     ConstPercent,
     /// A const `true`/`false` literal, baked as 1/0; optional when `default`
     /// is set.
@@ -65,17 +67,17 @@ pub enum TaParamKind {
 }
 
 impl TaParamKind {
-    /// The strongest qualifier the analyzer bakes for this kind: runtime
-    /// operands take `series`, numeric values fixed before the first bar take
-    /// `input`, and a bool must be a `true`/`false` literal.
+    /// The strongest qualifier this kind takes unless its parameter says
+    /// otherwise: runtime operands take `series`, an int fixed before the first
+    /// bar takes `input`, a float that is not a length takes `simple`, and a
+    /// bool must be a `true`/`false` literal.
     pub const fn baked_max_qualifier(self) -> Qualifier {
         match self {
             TaParamKind::Source | TaParamKind::SourceDefaulted(_) | TaParamKind::Condition => {
                 Qualifier::Series
             }
-            TaParamKind::ConstInt { .. }
-            | TaParamKind::ConstFloat { .. }
-            | TaParamKind::ConstPercent => Qualifier::Input,
+            TaParamKind::ConstFloat { .. } | TaParamKind::ConstPercent => Qualifier::Simple,
+            TaParamKind::ConstInt { .. } => Qualifier::Input,
             TaParamKind::ConstBool { .. } | TaParamKind::ConstTimeframe { .. } => Qualifier::Const,
         }
     }
@@ -104,8 +106,8 @@ impl TaParam {
         }
     }
 
-    /// The same parameter with a different qualifier ceiling: a length that
-    /// also has a run-time route.
+    /// The same parameter with a different qualifier ceiling: a length or a
+    /// number that also has a run-time route.
     #[must_use]
     pub const fn accepting(mut self, max_qualifier: Qualifier) -> Self {
         self.max_qualifier = max_qualifier;
@@ -2511,7 +2513,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
                         max: 100_000,
                         default: None,
                     },
-                ),
+                )
+                .accepting(Qualifier::Simple),
             ],
         ),
         src_len("ta.rising", TaFunc::Rising),
@@ -2671,7 +2674,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             "ta.supertrend",
             TaFunc::Supertrend,
             vec![
-                any_float("factor"),
+                any_float("factor").accepting(Qualifier::Series),
                 TaParam::new("atrPeriod", length().kind),
             ],
         ),

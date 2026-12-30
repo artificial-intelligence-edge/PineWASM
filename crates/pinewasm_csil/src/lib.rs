@@ -119,6 +119,12 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
 
+/// A TA call that reads a numeric parameter each time it runs
+/// ([`TaStateDecl::runtime_params`]) requires this ABI. It includes everything
+/// the lower versions allow. Readers without it reject such programs instead
+/// of leaving the values on the stack and running the placeholders.
+pub const TA_RUNTIME_PARAMETER_ABI_VERSION: u32 = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
     pub magic: String,
@@ -1413,7 +1419,7 @@ impl CsilInstr {
                             state_count: ta_states.len(),
                         })?;
                 (
-                    declaration.func.engine_operand_count(),
+                    declaration.operand_count(),
                     declaration.func.engine_result_arity() as usize,
                 )
             }
@@ -1510,14 +1516,17 @@ mod stack_effect_tests {
             TaStateDecl {
                 func: TaFunc::Change,
                 params: vec![],
+                runtime_params: 0,
             },
             TaStateDecl {
                 func: TaFunc::VwapBands,
                 params: vec![],
+                runtime_params: 0,
             },
             TaStateDecl {
                 func: TaFunc::Supertrend,
                 params: vec![],
+                runtime_params: 0,
             },
         ];
         let expected = [(1, 1), (3, 3), (0, 2)];
@@ -1544,14 +1553,17 @@ mod stack_effect_tests {
                 TaStateDecl {
                     func: TaFunc::Change,
                     params: vec![],
+                    runtime_params: 0,
                 },
                 TaStateDecl {
                     func: TaFunc::VwapBands,
                     params: vec![],
+                    runtime_params: 0,
                 },
                 TaStateDecl {
                     func: TaFunc::Supertrend,
                     params: vec![],
+                    runtime_params: 0,
                 },
             ])
             .expect_err("missing state must not use a placeholder effect");
