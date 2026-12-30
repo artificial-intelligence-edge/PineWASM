@@ -1293,8 +1293,21 @@ impl<'r> Analyzer<'r> {
 
     /// Build [`Self::lib_functions`] from every library unit's functions.
     pub(crate) fn collect_library_functions(&mut self) {
-        // Do this during analysis so a bad input default still receives
-        // its own diagnostic. Function tables have no source order.
+        let shared = |defs: &Vec<ast::FuncDef>| defs.iter().cloned().map(Rc::new).collect();
+        let tables = self.libs.units.iter().map(|unit| {
+            let functions = unit.functions.iter();
+            functions
+                .map(|(name, defs)| (name.clone(), shared(defs)))
+                .collect()
+        });
+        self.lib_functions = tables.collect();
+    }
+
+    /// Report each library export that calls an input directly, once, whether
+    /// or not the script uses the export. This runs during analysis so that a
+    /// bad input default still receives its own diagnostic.
+    pub(crate) fn check_library_export_inputs(&mut self) {
+        // Function tables have no source order.
         for unit in &self.libs.units {
             let mut exports: Vec<_> = unit
                 .functions
@@ -1307,14 +1320,6 @@ impl<'r> Analyzer<'r> {
             self.diagnostics
                 .extend(exports.into_iter().filter_map(validate_exported_inputs));
         }
-        let shared = |defs: &Vec<ast::FuncDef>| defs.iter().cloned().map(Rc::new).collect();
-        let tables = self.libs.units.iter().map(|unit| {
-            let functions = unit.functions.iter();
-            functions
-                .map(|(name, defs)| (name.clone(), shared(defs)))
-                .collect()
-        });
-        self.lib_functions = tables.collect();
     }
 
     /// Build [`Self::lib_methods`] from every library unit's methods, keyed by

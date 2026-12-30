@@ -391,6 +391,8 @@ fn library_inputs_in_unused_exports_fail_at_declaration_in_both_source_kinds() {
             assert!(!result.success && result.program.is_none(), "{signature}");
             let error = result.diagnostics.iter().find(|d| d.code.as_deref() == Some("E0243") && d.message.contains("library input")).unwrap_or_else(|| panic!("{signature}: {:?}", result.diagnostics));
             assert!(error.message.contains("`bad`"));
+            let reports = result.diagnostics.iter().filter(|d| d.code.as_deref() == Some("E0243"));
+            assert_eq!(reports.count(), 1, "{signature}: {:?}", result.diagnostics);
             for name in [callee, "bad"] {
                 assert!(error.labels.iter().any(|label| {
                     let span = label.span;

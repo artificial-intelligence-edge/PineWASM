@@ -1964,6 +1964,7 @@ impl<'r> Analyzer<'r> {
         }
         self.seed_drawing_types();
         self.seed_footprint_types();
+        self.check_library_export_inputs();
         // The default of a field may be the name of a function, so the functions
         // are there before the types, and again once their signatures are resolved.
         self.collect_library_functions();
