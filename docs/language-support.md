@@ -1453,6 +1453,10 @@ The manual does not settle these points, so they are **assumed**:
 - A loop cannot return a plot or hline ID, a `text.format_*` value or a
   `display.*` value (`E0220`). It may run no iteration, and these types have no
   missing value.
+- An `na` that a loop returns takes its type from the variable that the loop
+  initializes. It cannot take it from another branch of an `if` or `switch`
+  around the loop, as a plain `na` can (`E0220`). Write the type there, for
+  example `int(na)`.
 
 **Loop body scoping and history (assumed).** A loop body is a nested scope,
 exactly like an `if` branch: declarations do not leak, shadowing is allowed,

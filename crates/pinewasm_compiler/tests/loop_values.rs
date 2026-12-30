@@ -395,3 +395,14 @@ fn a_request_uses_the_value_of_a_loop() {
         assert_eq!(plots(body), expected, "{body}");
     }
 }
+
+#[test]
+fn a_missing_loop_value_beside_another_branch_needs_a_written_type() {
+    let body = |element: &str| {
+        format!("[a, b] = if close > 0\n    for i = 0 to 1\n        [i, {element}]\nelse\n    [3, 4]\nplot(a)\nplot(na(b) ? 1 : 0)")
+    };
+    assert_eq!(first_error(&body("na")).0, "E0220");
+    let values = plots(&body("int(na)"));
+    assert_eq!(values[0].last(), Some(&Value::Float(1.0)));
+    assert_eq!(values[1].last(), Some(&Value::Float(1.0)));
+}
