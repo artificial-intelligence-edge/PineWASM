@@ -3020,8 +3020,15 @@ Mixed int and float values widen to float. Mixed unrelated types give
 **Operations** (receiver-first): `push`, `pop`, `get`, `set`, `size`, `clear`,
 `shift`, `unshift`, `insert`, `remove`, `includes`, `indexof`, `lastindexof`,
 `reverse`, `first`, `last`, `concat`, `slice`, `copy`, `fill`, `join`.
-`slice`/`copy` return an independent
-shallow copy, `concat` mutates and returns its receiver, and out-of-bounds
+`slice` creates a live window over the nonempty range `[from, to)`. Edits
+through either handle are visible through the other. Resizing the window
+moves the parent's suffix and changes the window's upper bound. Nested
+windows retain their own coordinates in the backing array. A shorter
+parent clips the visible window until the parent grows again. Inserting
+past the end of a shortened parent raises a bounds error. Use `copy` for
+an independent shallow copy. Previously compiled slice instructions retain
+their original copy behavior.
+`concat` mutates and returns its receiver. Out-of-bounds
 `get`/`set`/`insert`/`remove`/`slice`/`fill` and `pop`/`shift`/`first`/`last`
 on an empty array are structured runtime errors. `get`, `set` and `remove` take
 a negative index from the end (`-1` is the last element); `insert`, `slice` and

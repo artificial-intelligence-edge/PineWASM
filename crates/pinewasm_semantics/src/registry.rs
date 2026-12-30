@@ -3687,8 +3687,8 @@ fn collection_functions() -> Vec<BuiltinFunction> {
         ArrayMode, ArrayNewBool, ArrayNewColor, ArrayNewFloat, ArrayNewInt, ArrayNewString,
         ArrayPercentRank, ArrayPercentileLinearInterpolation, ArrayPercentileNearestRank, ArrayPop,
         ArrayPush, ArrayRange, ArrayRemove, ArrayReverse, ArraySet, ArrayShift, ArraySize,
-        ArraySlice, ArraySome, ArraySort, ArraySortIndices, ArrayStandardize, ArrayStdev, ArraySum,
-        ArrayUnshift, ArrayVariance, StrSplit,
+        ArraySome, ArraySort, ArraySortIndices, ArrayStandardize, ArrayStdev, ArraySum,
+        ArrayUnshift, ArrayVariance, ArrayView, StrSplit,
     };
     [
         ArrayNewFloat,
@@ -3716,7 +3716,7 @@ fn collection_functions() -> Vec<BuiltinFunction> {
         ArrayFirst,
         ArrayLast,
         ArrayConcat,
-        ArraySlice,
+        ArrayView,
         ArrayCopy,
         ArrayFill,
         ArrayJoin,

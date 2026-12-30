@@ -2765,6 +2765,7 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                         func,
                                         pinewasm_csil::CollectionFunc::ArrayCopy
                                             | pinewasm_csil::CollectionFunc::ArraySlice
+                                            | pinewasm_csil::CollectionFunc::ArrayView
                                     ) {
                                         receiver
                                     } else {

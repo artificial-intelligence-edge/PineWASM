@@ -4422,3 +4422,19 @@ plot(label.get_y(survivor))
 "#;
     assert_source_matches(source, &RunOptions::default(), &[1, 2, 5]);
 }
+
+#[test]
+fn array_views_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Array view")
+a = array.from(open, close, high, low)
+s = a.slice(1, 3)
+s.set(0, close + 1)
+s.push(low - 2)
+s.reverse()
+plot(a.get(1))
+plot(s.get(2))
+plot(a.size())
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 8]);
+}

@@ -1569,6 +1569,7 @@ pub(super) fn only_reads(func: CollectionFunc) -> bool {
                 | F::MatrixMin
                 | F::MatrixMax
                 | F::ArraySlice
+                | F::ArrayView
                 | F::MatrixDet
                 | F::MatrixTrace
                 | F::MatrixMedian

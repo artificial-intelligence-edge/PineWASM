@@ -1010,6 +1010,7 @@ mod tests {
             pinewasm_hir::CollectionFunc::ArrayLast,
             pinewasm_hir::CollectionFunc::ArrayConcat,
             pinewasm_hir::CollectionFunc::ArraySlice,
+            pinewasm_hir::CollectionFunc::ArrayView,
             pinewasm_hir::CollectionFunc::ArrayCopy,
             pinewasm_hir::CollectionFunc::ArrayFill,
             pinewasm_hir::CollectionFunc::ArrayJoin,
