@@ -155,3 +155,22 @@ fn formatting_history_charges_the_same_work_and_bytes_as_the_current_array() {
         }
     }
 }
+
+#[test]
+fn a_polyline_from_an_earlier_reference_owns_its_points() {
+    let program = compile(
+        r#"//@version=6
+indicator("Polyline history", overlay = true)
+var pts = array.new<chart.point>()
+pts.push(chart.point.from_index(bar_index, close))
+if bar_index == 2
+    polyline.new(pts[1])
+plot(close)
+"#,
+    );
+    let data = data_from_close(&[1., 2., 3., 4., 5., 6.]);
+    let out = run(&program, &data, &RunOptions::default());
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let line = &out.drawings.polylines[0];
+    assert_eq!(line.points.len(), 3);
+}

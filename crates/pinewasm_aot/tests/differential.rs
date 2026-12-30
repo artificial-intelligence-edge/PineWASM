@@ -46,8 +46,11 @@ fn historical_collection_writes_preserve_the_runtime_guard() {
         "b = bar_index > 1 ? a[1] : a\n    b.push(7)",
         "b = a\n    if bar_index > 1\n        b := a[1]\n    b.set(0, 7)",
         "b = a[d].slice(0, 1)\n    b.set(0, 7)",
+        "grow(a[d])",
+        "b = a[d]\n    c = b\n    for i = 0 to 1\n        c.push(i)",
+        "b = switch\n        bar_index % 2 == 0 => a\n        => a[d]\n    b.clear()",
     ] {
-        let source = format!("//@version=6\nindicator(\"History\")\nvar a = array.from(0)\nd = input.int(1)\nif bar_index > 0\n    {body}\nplot(a.size())\n");
+        let source = format!("//@version=6\nindicator(\"History\")\ngrow(array<int> x) =>\n    x.push(7)\nvar a = array.from(0)\nd = input.int(1)\nif bar_index > 0\n    {body}\nplot(a.size())\n");
         let program = compile_csil(&source);
         let expected = run(&program, &synthetic_data(4), &RunOptions::default());
         assert_eq!(expected.errors.len(), 1, "{body}: {:?}", expected.errors);
@@ -68,6 +71,8 @@ fn historical_collection_reads_allow_independent_writes() {
     for body in [
         "    a.push(bar_index)\n    n := a[1].size()",
         "    b = a[1].copy()\n    b.push(9)\n    n := b.size()",
+        "    b = a[1]\n    a.push(bar_index)\n    for i = 0 to b.size() - 1\n        n += b.get(i)",
+        "    b = bar_index % 2 == 0 ? a[1] : a\n    a.push(bar_index)\n    n := b.size() + b.last()",
     ] {
         let source = format!("//@version=6\nindicator(\"Read\")\nvar a = array.from(0)\nint n = 0\nif bar_index > 0\n{body}\nplot(n)\nplot(a.size())\n");
         let program = compile_csil(&source);
@@ -79,6 +84,45 @@ fn historical_collection_reads_allow_independent_writes() {
         let actual = run_aot(&module, &program, &data, &options);
         assert_eq!(actual.status, status::OK);
         assert_outcomes_match(&expected, &actual, 17, &source);
+    }
+}
+
+#[test]
+fn drawing_history_beside_collection_writes_stays_native() {
+    for body in [
+        "l = line.new(bar_index, high, bar_index + 1, low)\nline.delete(l[1])\n",
+        "l = label.new(bar_index, high, \"a\")\nif bar_index > 0\n    label.set_y(l[1], low)\n",
+        "b = box.new(bar_index, high, bar_index + 1, low)\nold = b[2]\nbox.delete(old)\n",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Drawings\", overlay = true)\nvar prices = array.new_float()\nprices.push(close)\n{body}plot(prices.size())\n");
+        let program = compile_csil(&source);
+        let module = compile_program(&program).unwrap_or_else(|error| panic!("{body}: {error}"));
+        let data = synthetic_data(17);
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{body}");
+        assert_outcomes_match(&expected, &actual, 17, &source);
+        assert_eq!(Some(expected.drawings), actual.vm_drawings, "{body}");
+    }
+}
+
+#[test]
+fn an_array_from_the_host_is_still_a_restricted_history() {
+    for value in [
+        "request.security_lower_tf(syminfo.tickerid, \"1\", close)",
+        "ta.pivot_point_levels(\"Traditional\", bar_index == 0)",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Host array\")\na = {value}\nd = input.int(1)\nif bar_index > 0\n    a[d].push(7)\nplot(a.size())\n");
+        let program = compile_csil(&source);
+        let expected = run(&program, &synthetic_data(4), &RunOptions::default());
+        assert_eq!(expected.errors.len(), 1, "{value}: {:?}", expected.errors);
+        let refused = compile_program(&program).unwrap_err();
+        assert!(
+            matches!(refused, AotError::UnsupportedOpcode(_)),
+            "{value}: {refused}"
+        );
     }
 }
 

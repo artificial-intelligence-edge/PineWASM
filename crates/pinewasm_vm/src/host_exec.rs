@@ -512,7 +512,7 @@ impl Vm {
                 .iter()
                 .position(|field| field.name == "points");
             if let Some(index) = point_field {
-                if let Some(Value::Ref(array)) = fields.get(index) {
+                if let Some(Value::Ref(array) | Value::HistoricalRef(array)) = fields.get(index) {
                     let count = match self.heap.get(*array) {
                         Some(HeapObj::Array { items, .. }) => items.len(),
                         _ => {
