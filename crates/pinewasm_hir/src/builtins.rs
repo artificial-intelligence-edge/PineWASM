@@ -2588,7 +2588,7 @@ impl CollectionFunc {
             F::ArraySet | F::ArrayInsert => (&["id", "index", "value"], 3),
             F::ArrayIncludes | F::ArrayIndexOf | F::ArrayLastIndexOf => (&["id", "value"], 2),
             F::ArrayBinarySearch | F::ArrayBinarySearchLeftmost | F::ArrayBinarySearchRightmost => {
-                (&["id", "val"], 2)
+                (&["id", "val", "sort_field"], 2)
             }
             F::ArrayConcat => (&["id1", "id2"], 2),
             F::ArraySlice => (&["id", "index_from", "index_to"], 3),
@@ -2601,7 +2601,7 @@ impl CollectionFunc {
             F::ArrayPercentileNearestRank | F::ArrayPercentileLinearInterpolation => {
                 (&["id", "percentage"], 2)
             }
-            F::ArraySort | F::ArraySortIndices => (&["id", "order"], 1),
+            F::ArraySort | F::ArraySortIndices => (&["id", "order", "sort_field"], 1),
 
             F::MapNew => (&[], 0),
             F::MapPut => (&["id", "key", "value"], 3),
@@ -2716,17 +2716,19 @@ impl CollectionFunc {
             | CollectionFunc::ArrayVariance
             | CollectionFunc::ArrayStdev => (2, 2),
             // sort / sort_indices: (id, order) — the order default is
-            // materialized by the checker, so CSIL argc is always 2.
-            CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => (2, 2),
+            // materialized by the checker. An array of user-defined objects
+            // adds the index of the compared field, and no other array does.
+            CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => (2, 3),
             // percentrank / percentile family: (id, x) where x is an index or a
             // percentage.
             CollectionFunc::ArrayPercentRank
             | CollectionFunc::ArrayPercentileNearestRank
             | CollectionFunc::ArrayPercentileLinearInterpolation => (2, 2),
-            // binary search variants: (id, val).
+            // binary search variants: (id, val), and the index of the compared
+            // field for an array of user-defined objects.
             CollectionFunc::ArrayBinarySearch
             | CollectionFunc::ArrayBinarySearchLeftmost
-            | CollectionFunc::ArrayBinarySearchRightmost => (2, 2),
+            | CollectionFunc::ArrayBinarySearchRightmost => (2, 3),
             // covariance: (id1, id2, biased) — the `biased` default (true) is
             // materialized by the checker, so CSIL argc is always 3.
             CollectionFunc::ArrayCovariance => (3, 3),
@@ -3001,6 +3003,10 @@ impl CollectionFunc {
             CollectionFunc::ArrayMin | CollectionFunc::ArrayMax => vec![Int, Ref],
             // variance / stdev: (id, biased:bool). Top is `biased`.
             CollectionFunc::ArrayVariance | CollectionFunc::ArrayStdev => vec![Bool, Ref],
+            // sort / sort_indices of objects: (id, order:int, field:int).
+            CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices if argc == 3 => {
+                vec![Int, Int, Ref]
+            }
             // sort / sort_indices: (id, order:int). Top is `order`.
             CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => vec![Int, Ref],
             // percentrank: (id, index:int). Top is index.
@@ -3008,6 +3014,15 @@ impl CollectionFunc {
             // percentile family: (id, percentage:float). Top is percentage.
             CollectionFunc::ArrayPercentileNearestRank
             | CollectionFunc::ArrayPercentileLinearInterpolation => vec![Float, Ref],
+            // binary search variants over objects: (id, val, field:int). `val`
+            // has the type of the field, which is not the element type.
+            CollectionFunc::ArrayBinarySearch
+            | CollectionFunc::ArrayBinarySearchLeftmost
+            | CollectionFunc::ArrayBinarySearchRightmost
+                if argc == 3 =>
+            {
+                vec![Int, Elem, Ref]
+            }
             // binary search variants: (id, val:elem). Top is val.
             CollectionFunc::ArrayBinarySearch
             | CollectionFunc::ArrayBinarySearchLeftmost

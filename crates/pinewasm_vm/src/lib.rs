@@ -5211,30 +5211,47 @@ enum BinarySearchMode {
 /// index (or `-1` for the not-found `Exact` case) — never panics on any input.
 fn binary_search(items: &[Value], target: f64, mode: BinarySearchMode) -> i64 {
     let key = |v: &Value| value_as_f64(v).unwrap_or(f64::INFINITY);
-    let n = items.len();
+    binary_search_by(
+        items.len(),
+        |i| {
+            key(&items[i])
+                .partial_cmp(&target)
+                .unwrap_or(std::cmp::Ordering::Greater)
+        },
+        mode,
+    )
+}
+
+/// [`binary_search`] over `n` elements, where `compare(i)` orders element `i`
+/// against the target.
+fn binary_search_by(
+    n: usize,
+    compare: impl Fn(usize) -> std::cmp::Ordering,
+    mode: BinarySearchMode,
+) -> i64 {
     if n == 0 {
         // No elements: -1 for the exact case and, honestly, for the leftmost /
         // rightmost cases too (there is no valid index to point at).
         return -1;
     }
-    // lower_bound: first index with key >= target.
+    // lower_bound: first index that is not below the target.
     let mut lo = 0usize;
     let mut hi = n;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if key(&items[mid]) < target {
+        if compare(mid).is_lt() {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
     let lower = lo;
-    // upper_bound: first index with key > target.
+    // upper_bound: first index above the target.
     let mut lo2 = lower;
     let mut hi2 = n;
     while lo2 < hi2 {
         let mid = lo2 + (hi2 - lo2) / 2;
-        if key(&items[mid]) <= target {
+        if compare(mid).is_le() {
             lo2 = mid + 1;
         } else {
             hi2 = mid;
@@ -5306,6 +5323,37 @@ fn sort_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => Ordering::Equal,
             },
+        },
+    };
+    if descending {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+/// Comparison for a sort or search that reads one field of each object, and
+/// for `matrix.sort`. `na` and empty strings are the greatest values, as in
+/// [`sort_cmp`]. Integers compare exactly. Values of different types, which
+/// one field cannot hold, are ordered by their type so that the order is total.
+fn sort_key_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let missing = |v: &Value| v.is_na() || matches!(v, Value::String(s) if s.is_empty());
+    let rank = |v: &Value| match v {
+        Value::Int(_) => 0,
+        Value::Float(_) => 1,
+        Value::String(_) => 2,
+        _ => 3,
+    };
+    let ord = match (missing(a), missing(b)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x.cmp(y),
+            (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+            (Value::String(x), Value::String(y)) => x.cmp(y),
+            _ => rank(a).cmp(&rank(b)),
         },
     };
     if descending {
@@ -12063,86 +12111,18 @@ impl Vm {
                         Some(Value::Int(index)) if *index >= 0 => *index as usize,
                         _ => 0,
                     };
-                    (0..rows)
-                        .map(|row| {
-                            let object_handle = match &a[row * cols + ci] {
-                                Value::Ref(handle) => *handle,
-                                Value::Na | Value::DisplacedTable(_) => {
-                                    return Err(self.fail(
-                                        RuntimeErrorKind::NaFieldAccess,
-                                        "`matrix.sort` cannot read a sort field from an na object".to_string(),
-                                        pc,
-                                    ));
-                                }
-                                _ => {
-                                    return Err(self.fail(
-                                        RuntimeErrorKind::TypeMismatch,
-                                        "`matrix.sort` expected a user-defined object in the sort column".to_string(),
-                                        pc,
-                                    ));
-                                }
-                            };
-                            match self.heap.get(object_handle) {
-                                Some(HeapObj::Object { type_id, fields, .. })
-                                    if *type_id == expected_type => fields
-                                        .get(sort_field)
-                                        .cloned()
-                                        .ok_or_else(|| {
-                                            self.fail(
-                                                RuntimeErrorKind::TypeMismatch,
-                                                "`matrix.sort` sort field is outside the object layout".to_string(),
-                                                pc,
-                                            )
-                                        }),
-                                _ => Err(self.fail(
-                                    RuntimeErrorKind::TypeMismatch,
-                                    "`matrix.sort` object type does not match the matrix element type".to_string(),
-                                    pc,
-                                )),
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
+                    self.object_sort_keys(
+                        func,
+                        (0..rows).map(|row| &a[row * cols + ci]),
+                        Some(expected_type),
+                        sort_field,
+                        pc,
+                    )?
                 } else {
-                    (0..rows).map(|row| a[row * cols + ci].clone()).collect()
+                    (0..rows).map(|row| &a[row * cols + ci]).collect()
                 };
                 let mut order: Vec<usize> = (0..rows).collect();
-                order.sort_by(|&r1, &r2| {
-                    let k1 = &keys[r1];
-                    let k2 = &keys[r2];
-                    let missing = |key: &Value| {
-                        key.is_na() || matches!(key, Value::String(value) if value.is_empty())
-                    };
-                    let na_order = match (missing(k1), missing(k2)) {
-                        (true, true) => Some(std::cmp::Ordering::Equal),
-                        (true, false) => Some(if descending {
-                            std::cmp::Ordering::Less
-                        } else {
-                            std::cmp::Ordering::Greater
-                        }),
-                        (false, true) => Some(if descending {
-                            std::cmp::Ordering::Greater
-                        } else {
-                            std::cmp::Ordering::Less
-                        }),
-                        (false, false) => None,
-                    };
-                    if let Some(cmp) = na_order {
-                        return cmp;
-                    }
-                    let cmp = match (k1, k2) {
-                        (Value::Int(a), Value::Int(b)) => a.cmp(b),
-                        (Value::Float(a), Value::Float(b)) => {
-                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                        }
-                        (Value::String(a), Value::String(b)) => a.cmp(b),
-                        _ => std::cmp::Ordering::Equal,
-                    };
-                    if descending {
-                        cmp.reverse()
-                    } else {
-                        cmp
-                    }
-                });
+                order.sort_by(|&r1, &r2| sort_key_cmp(keys[r1], keys[r2], descending));
                 let mut out = Vec::with_capacity(rows * cols);
                 for &src_row in &order {
                     out.extend_from_slice(&a[src_row * cols..src_row * cols + cols]);
@@ -12180,6 +12160,105 @@ impl Vm {
                 pc,
             )),
         }
+    }
+
+    /// The value of field `field` in each object of `objects`, for `func` to
+    /// compare. An `na` object is `NaFieldAccess`. `expected_type` is the type
+    /// id of the objects where the collection records it.
+    fn object_sort_keys<'v>(
+        &'v self,
+        func: CollectionFunc,
+        objects: impl Iterator<Item = &'v Value>,
+        expected_type: Option<u32>,
+        field: usize,
+        pc: usize,
+    ) -> Result<Vec<&'v Value>, RuntimeError> {
+        let name = func.name();
+        let mismatch = |what: &str| {
+            self.fail(
+                RuntimeErrorKind::TypeMismatch,
+                format!("`{name}` {what}"),
+                pc,
+            )
+        };
+        objects
+            .map(|object| {
+                let handle = match object {
+                    Value::Ref(handle) => *handle,
+                    Value::Na | Value::DisplacedTable(_) => {
+                        return Err(self.fail(
+                            RuntimeErrorKind::NaFieldAccess,
+                            format!("`{name}` cannot read a sort field from an na object"),
+                            pc,
+                        ));
+                    }
+                    _ => return Err(mismatch("expected a user-defined object")),
+                };
+                match self.heap.get(handle) {
+                    Some(HeapObj::Object {
+                        type_id, fields, ..
+                    }) if expected_type.is_none_or(|expected| *type_id == expected) => fields
+                        .get(field)
+                        .ok_or_else(|| mismatch("sort field is outside the object layout")),
+                    _ => Err(mismatch("object type does not match the element type")),
+                }
+            })
+            .collect()
+    }
+
+    /// The compared field of every object in array `h`, where `field` is the
+    /// field-index operand.
+    fn array_sort_keys(
+        &self,
+        func: CollectionFunc,
+        h: HandleId,
+        field: &Value,
+        pc: usize,
+    ) -> Result<Vec<&Value>, RuntimeError> {
+        let field = match field {
+            Value::Int(index) => usize::try_from(*index).unwrap_or(usize::MAX),
+            _ => usize::MAX,
+        };
+        match self.heap.get(h) {
+            Some(HeapObj::Array { items, .. }) => {
+                self.object_sort_keys(func, items.iter(), None, field, pc)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The stable permutation that sorts the objects of array `h` by a field.
+    fn object_sort_order(
+        &self,
+        func: CollectionFunc,
+        h: HandleId,
+        field: &Value,
+        descending: bool,
+        pc: usize,
+    ) -> Result<Vec<usize>, RuntimeError> {
+        let keys = self.array_sort_keys(func, h, field, pc)?;
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|&i, &j| sort_key_cmp(keys[i], keys[j], descending));
+        Ok(order)
+    }
+
+    /// Search array `h`, sorted ascending by a field, for the object whose
+    /// field equals `target`. A missing target matches nothing.
+    fn search_objects(
+        &self,
+        func: CollectionFunc,
+        h: HandleId,
+        target: &Value,
+        field: &Value,
+        mode: BinarySearchMode,
+        pc: usize,
+    ) -> Result<Value, RuntimeError> {
+        let keys = self.array_sort_keys(func, h, field, pc)?;
+        if target.is_na() || matches!(target, Value::String(text) if text.is_empty()) {
+            return Ok(Value::Int(-1));
+        }
+        let index = binary_search_by(keys.len(), |i| sort_key_cmp(keys[i], target, false), mode);
+        Ok(Value::Int(index))
     }
 
     /// Charge `count` cells for growing the collection `h` in place
@@ -12822,6 +12901,9 @@ impl Vm {
                     F::ArrayBinarySearchLeftmost => BinarySearchMode::Leftmost,
                     _ => BinarySearchMode::Rightmost,
                 };
+                if let Some(field) = args.get(2) {
+                    return self.search_objects(func, h, &args[1], field, mode, pc);
+                }
                 let target = match value_as_f64(&args[1]) {
                     Some(v) => v,
                     // A non-numeric / `na` target: nothing can match it.
@@ -12869,15 +12951,22 @@ impl Vm {
             // args = [id, order]; order 0 = ascending, else descending.
             F::ArraySort => {
                 let descending = matches!(&args[1], Value::Int(i) if *i != 0);
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                if let Some(field) = args.get(2) {
+                    let order = self.object_sort_order(func, h, field, descending, pc)?;
+                    if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                        // The elements are handles: this moves references.
+                        *items = order.iter().map(|&i| items[i].clone()).collect();
+                    }
+                } else if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
                     sort_values(items, descending);
                 }
                 Ok(Value::Na)
             }
             F::ArraySortIndices => {
                 let descending = matches!(&args[1], Value::Int(i) if *i != 0);
-                let indices = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => sort_indices(items, descending),
+                let indices = match (args.get(2), self.heap.get(h)) {
+                    (Some(field), _) => self.object_sort_order(func, h, field, descending, pc)?,
+                    (None, Some(HeapObj::Array { items, .. })) => sort_indices(items, descending),
                     _ => Vec::new(),
                 };
                 let items: Vec<Value> = indices.into_iter().map(|i| Value::Int(i as i64)).collect();

@@ -12512,6 +12512,43 @@ fn host_results_take_the_cell_type_of_the_value_the_host_returns() {
     }
 }
 
+/// Sorts and searches of an array of objects compare one field. The searched
+/// value has the type of that field, in a call whose array holds handles. The
+/// Wasm tier equals the interpreter for each field type, and fails on the same
+/// bar when an object is missing.
+#[test]
+fn sorts_and_searches_by_a_field_match_the_interpreter() {
+    let data = synthetic_data(40);
+    let header = "//@version=6\nindicator(\"t\")\ntype Entry\n    int val\n    float score\n    string name\n\
+                  var xs = array.new<Entry>()\n\
+                  xs.push(Entry.new(bar_index * 7 % 5, bar_index % 4 == 1 ? na : math.sin(bar_index), str.tostring(bar_index * 3 % 7)))\n";
+    for body in [
+        "xs.sort()\nplot(xs.get(0).score)\nplot(xs.binary_search(3))\nplot(xs.binary_search_leftmost(bar_index % 6))\n",
+        "xs.sort(order.descending, \"score\")\nplot(xs.get(0).val)\nplot(xs.last().val)\n",
+        "xs.sort(sort_field = \"score\")\nplot(xs.binary_search_rightmost(math.cos(bar_index), 1))\nplot(xs.binary_search_leftmost(1, 1))\n",
+        "xs.sort(sort_field = \"name\")\nplot(xs.binary_search(str.tostring(bar_index % 7), \"name\"))\nplot(xs.get(0).val)\n",
+        "ids = xs.sort_indices(bar_index % 2, 2)\nplot(ids.get(0))\nplot(ids.last())\n",
+    ] {
+        differential_with(&format!("{header}{body}"), &data, body);
+    }
+    for call in ["xs.sort()", "i = xs.binary_search(1)"] {
+        let program = compile_csil(&format!(
+            "{header}if bar_index == 20\n    xs.push(na)\n{call}\nplot(xs.size())\n"
+        ));
+        let aot = compile_program(&program).expect("native");
+        let options = RunOptions::default();
+        let outcome = run(&program, &data, &options);
+        assert_eq!(outcome.errors.len(), 1, "{call}: {:?}", outcome.errors);
+        assert_eq!(outcome.errors[0].bar_index, Some(20), "{call}");
+        let aot_run = run_aot(&aot, &program, &data, &options);
+        assert_eq!(
+            aot_run.host_error.as_ref(),
+            outcome.errors.first(),
+            "{call}"
+        );
+    }
+}
+
 /// The `footprint.*` and `volume_row.*` accessor results and the `ticker.*`
 /// overloads take `series` arguments
 /// (`crates/pinewasm_compiler/tests/v6_series_accessors.rs`). Each accessor

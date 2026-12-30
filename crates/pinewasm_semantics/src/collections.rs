@@ -44,6 +44,9 @@ impl<'r> Analyzer<'r> {
                     defaults[1] = Some(&zero);
                     defaults[2] = Some(&zero);
                 }
+                CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => {
+                    defaults[1] = Some(&zero);
+                }
                 // A bound skipped by name takes the sentinel the operation
                 // uses for a trailing omission: 0 for a start, -1 (to the
                 // last row or column) for an end.
@@ -627,119 +630,11 @@ impl<'r> Analyzer<'r> {
                 final_args.push(order);
 
                 if let Type::Object(type_name) = &elem_ty {
-                    let sort_field = if let Some(arg) = rest.get(2) {
-                        let field = self.analyze_expr(&arg.value);
-                        self.defer_temporal_fixedness_at(
-                            &field,
-                            "matrix.sort",
-                            "sort_field",
-                            arg.value.span(),
-                        );
-                        if field.qualifier != Qualifier::Const {
-                            self.error(
-                                codes::E0234,
-                                "`matrix.sort` argument `sort_field` must be const".to_string(),
-                                arg.value.span(),
-                                "use a const int field index or const string field name",
-                            );
-                            return self.error_expr(span);
-                        }
-                        let value = self.const_input_value_from_hir(&field);
-                        if self.report_long_const_string(&field, arg.value.span()) {
-                            return self.error_expr(span);
-                        }
-                        match (&field.ty, value) {
-                            (Type::Int, Some(InputValue::Int(index))) => {
-                                match usize::try_from(index) {
-                                    Ok(index) => index,
-                                    Err(_) => {
-                                        self.error(
-                                            codes::E0234,
-                                            "`matrix.sort` sort_field index must be non-negative"
-                                                .to_string(),
-                                            arg.value.span(),
-                                            "the first field has index 0",
-                                        );
-                                        return self.error_expr(span);
-                                    }
-                                }
-                            }
-                            (Type::String, Some(InputValue::String(name))) => {
-                                let Some((index, _)) =
-                                    self.types.get(type_name).and_then(|info| info.field(&name))
-                                else {
-                                    self.error(
-                                        codes::E0234,
-                                        format!("`{name}` is not a field of `{type_name}`"),
-                                        arg.value.span(),
-                                        "use the exact identifier of a declared field",
-                                    );
-                                    return self.error_expr(span);
-                                };
-                                index
-                            }
-                            (Type::Int, _) => {
-                                self.error(
-                                    codes::E0234,
-                                    "`matrix.sort` sort_field must be a const int field index"
-                                        .to_string(),
-                                    arg.value.span(),
-                                    "use a non-negative const int or a const string field name",
-                                );
-                                return self.error_expr(span);
-                            }
-                            (Type::String, _) => {
-                                self.error(
-                                    codes::E0234,
-                                    "`matrix.sort` sort_field must be a const string field name"
-                                        .to_string(),
-                                    arg.value.span(),
-                                    "use a const string that exactly matches a declared field",
-                                );
-                                return self.error_expr(span);
-                            }
-                            _ => {
-                                self.error(
-                                    codes::E0234,
-                                    format!(
-                                        "`matrix.sort` sort_field must be const int or const string, found {}",
-                                        field.ty.describe()
-                                    ),
-                                    arg.value.span(),
-                                    "use a const int field index or const string field name",
-                                );
-                                return self.error_expr(span);
-                            }
-                        }
-                    } else {
-                        0
-                    };
-                    let Some(field) = self
-                        .types
-                        .get(type_name)
-                        .and_then(|info| info.fields.get(sort_field))
+                    let Some((sort_field, _)) =
+                        self.const_sort_field(func, type_name, rest.get(2), span)
                     else {
-                        self.error(
-                            codes::E0234,
-                            format!("`matrix.sort` field index {sort_field} is out of range for `{type_name}`"),
-                            span,
-                            "the index must identify a declared field",
-                        );
                         return self.error_expr(span);
                     };
-                    if !matches!(field.ty, Type::Int | Type::Float | Type::String) {
-                        self.error(
-                            codes::E0234,
-                            format!(
-                                "`matrix.sort` cannot sort `{type_name}` by `{}` because it has type {}",
-                                field.name,
-                                field.ty.describe()
-                            ),
-                            span,
-                            "sort fields must be int, float, or string",
-                        );
-                        return self.error_expr(span);
-                    }
                     final_args.push(Self::const_int_expr(sort_field as i64, span));
                 } else if rest.len() > 2 {
                     self.error(
@@ -1869,9 +1764,10 @@ impl<'r> Analyzer<'r> {
             F::ArrayPercentRank
             | F::ArrayPercentileNearestRank
             | F::ArrayPercentileLinearInterpolation => (1, Type::Float),
-            // binary search variants: (val:elem) → int. Exactly one extra arg.
+            // binary search variants: (val:elem) → int, or (val[, sort_field])
+            // over user-defined objects. Custom-checked.
             F::ArrayBinarySearch | F::ArrayBinarySearchLeftmost | F::ArrayBinarySearchRightmost => {
-                (1, int_ty.clone())
+                (usize::MAX, int_ty.clone())
             }
             // covariance: (other) or (other, biased) → float. Custom-checked.
             F::ArrayCovariance => (usize::MAX, Type::Float),
@@ -2095,13 +1991,13 @@ impl<'r> Analyzer<'r> {
             // an int (`order.ascending`/`order.descending`); its default (0 =
             // ascending) is materialized so the emitted call is explicit.
             F::ArraySort | F::ArraySortIndices => {
-                // v6 sorts int, float and string arrays (`sort_field` for
-                // arrays of user-defined types is not implemented yet).
-                if *elem_ty != Type::String {
+                // v6 sorts int, float and string arrays, and arrays of
+                // user-defined objects by one field of each object.
+                if *elem_ty != Type::String && !self.is_declared_object(elem_ty) {
                     self.require_numeric_array(func, elem_ty, args, span)?;
                 }
-                if rest.len() > 1 {
-                    self.arity_error(func, "1 or 2", args, span);
+                if rest.len() > 2 {
+                    self.arity_error(func, "1 to 3", args, span);
                     return None;
                 }
                 let order = if let Some(arg) = rest.first() {
@@ -2110,6 +2006,9 @@ impl<'r> Analyzer<'r> {
                     Self::const_int_expr(0, span)
                 };
                 final_args.push(order);
+                if let Some((field, _)) = self.array_sort_field(func, elem_ty, rest.get(1), span)? {
+                    final_args.push(Self::const_int_expr(field as i64, span));
+                }
             }
 
             // percentrank: (index:int). Requires a numeric receiver.
@@ -2127,13 +2026,26 @@ impl<'r> Analyzer<'r> {
                 final_args.push(pct);
             }
 
-            // binary search variants: (val:elem). Requires a numeric receiver;
-            // the value coerces int → float against the element type.
+            // binary search variants: (val:elem) over a numeric receiver, or
+            // (val[, sort_field]) over user-defined objects, where `val` has
+            // the type of the field. The value coerces int → float.
             F::ArrayBinarySearch | F::ArrayBinarySearchLeftmost | F::ArrayBinarySearchRightmost => {
-                self.require_numeric_array(func, elem_ty, args, span)?;
-                let v = self.analyze_expr_expecting(&rest[0].value, Some(elem_ty));
-                let v = self.coerce_element_arg(func, elem_ty, v, rest[0].value.span())?;
+                let objects = self.is_declared_object(elem_ty);
+                if rest.is_empty() || rest.len() > 2 {
+                    self.arity_error(func, if objects { "2 or 3" } else { "2" }, args, span);
+                    return None;
+                }
+                if !objects {
+                    self.require_numeric_array(func, elem_ty, args, span)?;
+                }
+                let field = self.array_sort_field(func, elem_ty, rest.get(1), span)?;
+                let compared = field.as_ref().map_or(elem_ty, |(_, ty)| ty);
+                let v = self.analyze_expr_expecting(&rest[0].value, Some(compared));
+                let v = self.coerce_element_arg(func, compared, v, rest[0].value.span())?;
                 final_args.push(v);
+                if let Some((field, _)) = field {
+                    final_args.push(Self::const_int_expr(field as i64, span));
+                }
             }
 
             // covariance: (other) or (other, biased). Both arrays must be
@@ -2195,6 +2107,165 @@ impl<'r> Analyzer<'r> {
             _ => unreachable!("constructors handled elsewhere"),
         }
         Some((final_args, result))
+    }
+
+    /// Resolve the `sort_field` argument of `func`, which compares the objects
+    /// of user-defined type `type_name`: a const field index (0 when omitted)
+    /// or a const field name. Returns the field's index and type, which is int,
+    /// float or string, or `None` after an `E0234`.
+    fn const_sort_field(
+        &mut self,
+        func: CollectionFunc,
+        type_name: &str,
+        arg: Option<&ast::CallArg>,
+        span: Span,
+    ) -> Option<(usize, Type)> {
+        let callee = func.name();
+        let sort_field = if let Some(arg) = arg {
+            let field = self.analyze_expr(&arg.value);
+            self.defer_temporal_fixedness_at(&field, callee, "sort_field", arg.value.span());
+            if field.qualifier != Qualifier::Const {
+                self.error(
+                    codes::E0234,
+                    format!("`{callee}` argument `sort_field` must be const"),
+                    arg.value.span(),
+                    "use a const int field index or const string field name",
+                );
+                return None;
+            }
+            let value = self.const_input_value_from_hir(&field);
+            if self.report_long_const_string(&field, arg.value.span()) {
+                return None;
+            }
+            match (&field.ty, value) {
+                (Type::Int, Some(InputValue::Int(index))) => match usize::try_from(index) {
+                    Ok(index) => index,
+                    Err(_) => {
+                        self.error(
+                            codes::E0234,
+                            format!("`{callee}` sort_field index must be non-negative"),
+                            arg.value.span(),
+                            "the first field has index 0",
+                        );
+                        return None;
+                    }
+                },
+                (Type::String, Some(InputValue::String(name))) => {
+                    let Some((index, _)) =
+                        self.types.get(type_name).and_then(|info| info.field(&name))
+                    else {
+                        self.error(
+                            codes::E0234,
+                            format!("`{name}` is not a field of `{type_name}`"),
+                            arg.value.span(),
+                            "use the exact identifier of a declared field",
+                        );
+                        return None;
+                    };
+                    index
+                }
+                (Type::Int, _) => {
+                    self.error(
+                        codes::E0234,
+                        format!("`{callee}` sort_field must be a const int field index"),
+                        arg.value.span(),
+                        "use a non-negative const int or a const string field name",
+                    );
+                    return None;
+                }
+                (Type::String, _) => {
+                    self.error(
+                        codes::E0234,
+                        format!("`{callee}` sort_field must be a const string field name"),
+                        arg.value.span(),
+                        "use a const string that exactly matches a declared field",
+                    );
+                    return None;
+                }
+                _ => {
+                    self.error(
+                        codes::E0234,
+                        format!(
+                            "`{callee}` sort_field must be const int or const string, found {}",
+                            field.ty.describe()
+                        ),
+                        arg.value.span(),
+                        "use a const int field index or const string field name",
+                    );
+                    return None;
+                }
+            }
+        } else {
+            0
+        };
+        let Some(field) = self
+            .types
+            .get(type_name)
+            .and_then(|info| info.fields.get(sort_field))
+        else {
+            self.error(
+                codes::E0234,
+                format!("`{callee}` field index {sort_field} is out of range for `{type_name}`"),
+                span,
+                "the index must identify a declared field",
+            );
+            return None;
+        };
+        if !matches!(field.ty, Type::Int | Type::Float | Type::String) {
+            self.error(
+                codes::E0234,
+                format!(
+                    "`{callee}` cannot sort `{type_name}` by `{}` because it has type {}",
+                    field.name,
+                    field.ty.describe()
+                ),
+                span,
+                "sort fields must be int, float, or string",
+            );
+            return None;
+        }
+        let field_ty = field.ty.clone();
+        Some((sort_field, field_ty))
+    }
+
+    /// Whether `elem_ty` is a type that the script or a library declares, and
+    /// not a drawing, `chart.point`, `footprint` or `volume_row`.
+    fn is_declared_object(&self, elem_ty: &Type) -> bool {
+        matches!(elem_ty, Type::Object(name)
+            if self.types.get(name).is_some_and(|info| info.name_span != Span::dummy()))
+    }
+
+    /// The field that `sort_field` selects when `elem_ty` is a user-defined
+    /// type (`Some(Some(..))`), or `Some(None)` for another element type, which
+    /// takes no `sort_field`. `None` after an error.
+    #[allow(clippy::option_option)]
+    fn array_sort_field(
+        &mut self,
+        func: CollectionFunc,
+        elem_ty: &Type,
+        arg: Option<&ast::CallArg>,
+        span: Span,
+    ) -> Option<Option<(usize, Type)>> {
+        match elem_ty {
+            Type::Object(name) if self.is_declared_object(elem_ty) => {
+                self.const_sort_field(func, name, arg, span).map(Some)
+            }
+            _ => {
+                let Some(arg) = arg else {
+                    return Some(None);
+                };
+                self.error(
+                    codes::E0235,
+                    format!(
+                        "`{}` parameter `sort_field` is only valid for arrays of user-defined types",
+                        func.name()
+                    ),
+                    arg.value.span(),
+                    "other arrays are compared by their elements",
+                );
+                None
+            }
+        }
     }
 
     /// Require a numeric (`int`/`float`) array receiver for the aggregate and
