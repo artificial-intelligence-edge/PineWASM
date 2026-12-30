@@ -2920,6 +2920,13 @@ listed in `runtime_scalars` instead and the engine binds the one set it drew
 after the run. See the [focused contract
 tests](../crates/pinewasm_compiler/tests/v6_display_arithmetic_variables.rs).
 
+For `plot()` and `hline()`, a constant `linewidth` must be at least 1.
+The host uses the `linewidth` entry in `boundScalars` when present and
+`lineWidth` otherwise. Literal widths through 4,294,967,295 fit in
+`lineWidth`. Larger literals use the same exact integer binding as a named
+constant. In JavaScript its value is a `bigint`. See the
+[rendering tests](../crates/pinewasm_compiler/tests/frozen_render_contract.rs).
+
 ### The `input.*` interface — host overrides and controls
 
 Scripts declare their tunable parameters with `input.*` calls.

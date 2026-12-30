@@ -544,9 +544,8 @@ pub struct UnsupportedVisualOption {
     pub reason: String,
 }
 
-/// One style scalar the compiler could not fold to a literal, but which is
-/// side-effect-free over `input.*` declarations and therefore fixed for the
-/// whole run.
+/// A fixed style scalar carried as an expression. This includes literal
+/// stroke widths too large for [`DisplayStyle::line_width`].
 ///
 /// Pine's qualifier lattice is what makes this safe: an expression built only
 /// from constants, input reads, and pure functions is at most `input`-qualified,
@@ -847,7 +846,8 @@ pub struct DisplayStyle {
     pub plot_style: PlotStyleKind,
     /// Stroke pattern for line-like outputs.
     pub line_style: PlotLineStyle,
-    /// Stroke-width value retained for host rendering.
+    /// Stroke width when no `linewidth` binding overrides it. Larger literal
+    /// widths use an exact integer in [`DisplayStyle::bound_scalars`].
     pub line_width: u32,
     /// Requested chart destinations, such as the pane or price scale.
     pub display: PlotDisplay,
@@ -915,9 +915,8 @@ pub struct DisplayStyle {
     /// Requested options a portable host cannot reproduce exactly.
     pub unsupported: Vec<UnsupportedVisualOption>,
     /// Style scalars the host must resolve from the run's inputs before
-    /// creating the series. Empty for the overwhelmingly common case of an
-    /// all-literal style, and skipped on the wire so those programs serialize
-    /// exactly as they did before this field existed.
+    /// creating the series. A binding takes precedence over the corresponding
+    /// static field. Empty lists are omitted on the wire.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub bound_scalars: Vec<BoundStyleScalar>,
     /// Compiler-owned references, absent from resolved runtime snapshots.

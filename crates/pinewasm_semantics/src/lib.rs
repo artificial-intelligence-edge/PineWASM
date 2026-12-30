@@ -2808,18 +2808,26 @@ fn style_positive_u32(
     bind: &StyleBinder<'_>,
 ) -> u32 {
     bind_dynamic_style(style, field, supplied, expr, bind);
-    match expr.and_then(const_i64_hir) {
-        Some(value) if value > 0 && u32::try_from(value).is_ok() => value as u32,
-        Some(_) => {
-            push_unsupported(
-                style,
-                field,
-                "value is outside the positive 32-bit display range",
-            );
-            1
-        }
-        None => 1,
+    let Some(width) = expr.and_then(const_i64_hir) else {
+        return 1;
+    };
+    if width <= 0 {
+        push_unsupported(style, field, "line width must be positive");
+        return 1;
     }
+    if let Ok(width) = u32::try_from(width) {
+        return width;
+    }
+    // Preserve a wide literal in the same exact integer binding used by
+    // named constants. The binding overrides the static field on the host.
+    push_bound_scalar(
+        style,
+        field,
+        InputActiveExpr::Value {
+            value: InputValue::Int(width),
+        },
+    );
+    1
 }
 
 fn plotchar_literal_glyph(value: &str) -> String {
