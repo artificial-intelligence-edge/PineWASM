@@ -1102,8 +1102,9 @@ flow skips the statement the variable's cell for that bar stays `na`.
   `E0212`; `plot` and `hline` instead return compile-time handles that may be
   bound and passed to `fill`. Pine infers these distinct ID types and has
   no annotation keywords for them. A `fill` needs two IDs of the same
-  kind. An ID cannot be `na` (`E0220`), including on an omitted branch of
-  a conditional expression. A plot can still have missing samples, so
+  kind. An ID cannot be assigned `na` (`E0220`), and a conditional
+  expression needs an ID on every branch. A history reference such as
+  `p[1]` is not checked. A plot can still have missing samples, so
   `p = plot(na)` returns a valid ID.
 - Without an explicit annotation, a variable's type and qualifier are inferred
   from its initializer.
