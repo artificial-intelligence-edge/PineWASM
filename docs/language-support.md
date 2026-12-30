@@ -3196,7 +3196,7 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 | `matrix.is_square/is_identity/is_diagonal/is_antidiagonal/is_symmetric/is_antisymmetric/is_triangular/is_stochastic/is_binary/is_zero(id)` | `bool` | Shape/structure predicates (`1e-9` tolerance). |
 | `matrix.eigenvalues(id)` | `array<float>` | Eigenvalues of a **symmetric** matrix (cyclic Jacobi, iteration-capped) in descending order (assumed); non-symmetric/non-square → error. |
 | `matrix.eigenvectors(id)` | `matrix<float>` | Eigenvectors of a **symmetric** matrix as matrix columns, matched to the eigenvalue order; `A·v ≈ λ·v`. |
-| `matrix.pinv(id)` | `matrix<float>` | Moore-Penrose pseudo-inverse of a **full-rank** matrix (normal equations, reusing the LU inverse); rank-deficient → error. |
+| `matrix.pinv(id)` | `matrix<float>` | Moore-Penrose pseudoinverse of a numeric matrix, including rank-deficient and rectangular matrices. The result has the transposed shape. |
 | `matrix.sort(id, column = 0, order = order.ascending[, sort_field])` | `void` | Reorders rows in place by a primitive int/float/string column or by a UDT int/float/string field selected by const index/name. Missing primitive keys sort last ascending and first descending; UDT `na` objects produce a field-access runtime error. |
 
 The **linear-algebra, aggregate, and numeric predicate** operations require an
@@ -3204,10 +3204,10 @@ The **linear-algebra, aggregate, and numeric predicate** operations require an
 second operand of `sum`/`diff`/`mult` must be a same-element-type matrix **or** a
 scalar of the element type (`E0234` otherwise); a non-matrix receiver is `E0235`.
 `matrix.eigenvalues`/`eigenvectors` are implemented via the cyclic Jacobi
-algorithm for **symmetric** matrices and `matrix.pinv` via the normal equations
-for **full-rank** matrices; non-symmetric eigen and rank-deficient pinv are
-structured errors (general/complex spectra and the SVD-based general pinv are out
-of scope). See [`ir.md`](ir.md) for the constructor's `ConstInt`
+algorithm for **symmetric** matrices. `matrix.pinv` uses a one-sided
+Jacobi singular value decomposition. Singular values at or below
+`max(rows, columns) × f64::EPSILON × largest singular value` count as zero.
+The VM reports an error for non-finite input or output or failed convergence. See [`ir.md`](ir.md) for the constructor's `ConstInt`
 element-type-tag lowering and per-function metering.
 
 ### Qualifiers

@@ -287,30 +287,111 @@ pub(crate) fn jacobi_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (values, vectors)
 }
 
-/// The Moore-Penrose pseudo-inverse of a `rows × cols` full-rank row-major
-/// matrix via the normal-equations form (exact for full column/row rank):
-/// tall/square (rows ≥ cols) → `(AᵀA)⁻¹Aᵀ`; wide (rows < cols) → `Aᵀ(AAᵀ)⁻¹`.
-/// The `min(rows, cols) × min` Gram matrix inverse reuses the LU inverse, so a
-/// rank-deficient input (singular Gram) returns `None`. Result is `cols × rows`.
-pub(crate) fn pinv_full_rank(a: &[f64], rows: usize, cols: usize) -> Option<Vec<f64>> {
+/// Compute the Moore-Penrose inverse with a one-sided Jacobi SVD. Work on
+/// the taller orientation to keep the rotation matrix no larger than the
+/// input. Each column occupies one contiguous row in the work buffers.
+pub(crate) fn pseudoinverse<E>(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    mut charge: impl FnMut() -> Result<(), E>,
+) -> Result<Option<Vec<f64>>, E> {
     if a.iter().any(|x| !x.is_finite()) {
-        return None;
+        return Ok(None);
     }
-    if rows == 0 || cols == 0 {
-        return Some(vec![0.0; rows * cols]);
+    let scale = a.iter().fold(0.0_f64, |s, x| s.max(x.abs()));
+    if scale == 0.0 {
+        return Ok(Some(vec![0.0; a.len()]));
     }
-    let at = transpose(a, rows, cols);
-    if rows >= cols {
-        // (AᵀA)⁻¹ Aᵀ, with AᵀA an r×r = cols×cols Gram matrix.
-        let gram = matmul(&at, a, cols, rows, cols); // cols × cols
-        let inv = lu_inverse(&gram, cols)?;
-        Some(matmul(&inv, &at, cols, cols, rows)) // cols × rows
+    let (m, n) = (rows.max(cols), rows.min(cols));
+    let mut b = if rows >= cols {
+        transpose(a, rows, cols)
     } else {
-        // Aᵀ (AAᵀ)⁻¹, with AAᵀ an r×r = rows×rows Gram matrix.
-        let gram = matmul(a, &at, rows, cols, rows); // rows × rows
-        let inv = lu_inverse(&gram, rows)?;
-        Some(matmul(&at, &inv, cols, rows, rows)) // cols × rows
+        a.to_vec()
+    };
+    for x in &mut b {
+        *x /= scale;
     }
+    let mut v = identity_matrix(n);
+    // The largest singular value after scaling is at least one. Ignore
+    // columns below the absolute floor while rotating, then use the largest
+    // measured singular value for the final relative rank decision.
+    let tolerance = m as f64 * f64::EPSILON;
+    let floor = tolerance * tolerance;
+    let mut converged = n == 1;
+    if n > 1 {
+        for _ in 0..64 {
+            charge()?;
+            let mut rotated = false;
+            for p in 0..n {
+                for q in p + 1..n {
+                    let x = &b[p * m..(p + 1) * m];
+                    let y = &b[q * m..(q + 1) * m];
+                    let (mut xx, mut yy, mut xy) = (0.0, 0.0, 0.0);
+                    for (&u, &w) in x.iter().zip(y) {
+                        xx += u * u;
+                        yy += w * w;
+                        xy += u * w;
+                    }
+                    if xx <= floor || yy <= floor || xy.abs() <= tolerance * (xx * yy).sqrt() {
+                        continue;
+                    }
+                    let theta = (yy - xx) / (2.0 * xy);
+                    let t = theta.signum() / (theta.abs() + (1.0 + theta * theta).sqrt());
+                    let c = 1.0 / (1.0 + t * t).sqrt();
+                    let s = t * c;
+                    for (buf, width) in [(&mut b, m), (&mut v, n)] {
+                        for k in 0..width {
+                            let i = p * width + k;
+                            let j = q * width + k;
+                            (buf[i], buf[j]) = (c * buf[i] - s * buf[j], s * buf[i] + c * buf[j]);
+                        }
+                    }
+                    rotated = true;
+                }
+            }
+            if !rotated {
+                converged = true;
+                break;
+            }
+        }
+    }
+    if !converged {
+        return Ok(None);
+    }
+
+    // B = A V contains the left singular vectors multiplied by sigma.
+    // Form V diag(1/sigma²) Bᵀ, then undo the input scaling.
+    charge()?;
+    let norms: Vec<f64> = b
+        .chunks_exact(m)
+        .map(|x| x.iter().map(|u| u * u).sum())
+        .collect();
+    let cutoff = floor * norms.iter().copied().fold(0.0, f64::max);
+    let mut out = vec![0.0; a.len()];
+    for (k, &sigma_sq) in norms.iter().enumerate() {
+        if sigma_sq <= cutoff {
+            continue;
+        }
+        let column = &b[k * m..(k + 1) * m];
+        for (row, &right) in out.chunks_exact_mut(m).zip(&v[k * n..(k + 1) * n]) {
+            let coeff = right / sigma_sq;
+            for (element, &left) in row.iter_mut().zip(column) {
+                *element += coeff * left;
+            }
+        }
+    }
+    for x in &mut out {
+        *x /= scale;
+        if !x.is_finite() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(if rows >= cols {
+        out
+    } else {
+        transpose(&out, n, m)
+    }))
 }
 
 /// The tolerance for the near-zero / equality comparisons in the matrix

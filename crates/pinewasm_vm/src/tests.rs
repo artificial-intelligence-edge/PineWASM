@@ -13597,18 +13597,78 @@ fn matrix_pinv_satisfies_moore_penrose_identity() {
 }
 
 #[test]
-fn matrix_pinv_rank_deficient_is_error() {
-    // [[1,2],[2,4]] is rank-deficient (rows linearly dependent). The
-    // normal-equations Gram matrix is singular → structured error.
-    let src = "indicator(\"M\")\n\
+fn matrix_pinv_handles_rank_deficiency_and_small_singular_values() {
+    let src = "indicator('P')\n\
+               a = matrix.new_float(2, 2, 1.0)\n\
+               p = a.pinv()\n\
+               plot(p.get(1, 0))\n";
+    let got = run_plot(src, &[1.0])[0].unwrap();
+    assert!((got - 0.25).abs() < 1e-12, "{got}");
+    let src = "indicator('P')\n\
                a = matrix.new_float(2, 2, 0.0)\n\
-               matrix.set(a, 0, 0, 1.0)\nmatrix.set(a, 0, 1, 2.0)\n\
-               matrix.set(a, 1, 0, 2.0)\nmatrix.set(a, 1, 1, 4.0)\n\
-               p = matrix.pinv(a)\n\
-               plot(matrix.get(p, 0, 0))\n";
-    let outcome = run_outcome(src, &[1.0], &RunOptions::default());
-    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+               a.set(0, 0, 1.0)\na.set(1, 1, 0.000000001)\n\
+               p = matrix.pinv(a)\nplot(matrix.get(p, 1, 1))\n";
+    let got = run_plot(src, &[1.0])[0].unwrap();
+    assert!((got / 1e9 - 1.0).abs() < 1e-12, "{got}");
+}
+
+#[test]
+fn matrix_pinv_satisfies_all_four_identities_in_both_orientations() {
+    use crate::linalg::{matmul, pseudoinverse, transpose};
+    let inverse = |a: &[f64], r, c| {
+        pseudoinverse(a, r, c, || Ok::<(), ()>(()))
+            .unwrap()
+            .unwrap()
+    };
+    let close = |a: &[f64], b: &[f64]| {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-11, "{a:?} vs {b:?}");
+        }
+    };
+    for a in [
+        vec![1., -2., 3., -2., 4., -6.],
+        vec![1., 2., 3., 2., 4., 8.],
+        vec![0.; 6],
+    ] {
+        for (r, c, values) in [(3, 2, transpose(&a, 2, 3)), (2, 3, a)] {
+            let p = inverse(&values, r, c);
+            let ap = matmul(&values, &p, r, c, r);
+            let pa = matmul(&p, &values, c, r, c);
+            close(&matmul(&ap, &values, r, r, c), &values);
+            close(&matmul(&pa, &p, c, c, r), &p);
+            close(&ap, &transpose(&ap, r, r));
+            close(&pa, &transpose(&pa, c, c));
+        }
+    }
+    assert!(inverse(&[], 0, 17).is_empty());
+    for x in [1e-300, 1e300] {
+        assert!((inverse(&[x], 1, 1)[0] * x - 1.0).abs() < 1e-12);
+    }
+    assert!(pseudoinverse(&[1e-309], 1, 1, || Ok::<(), ()>(()))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn matrix_pinv_rejects_missing_cells_and_charges_sweeps() {
+    let missing = "indicator('P')\na = matrix.new_float(2, 2, na)\nplot(a.pinv().get(0, 0))\n";
+    let outcome = run_outcome(missing, &[1.0], &RunOptions::default());
     assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::MatrixSingular);
+    let src = "indicator('P')\na = matrix.new_float(10, 10, 1.0)\nplot(a.pinv().get(0, 0))\n";
+    let starved = run_outcome(
+        src,
+        &[1.0],
+        &RunOptions {
+            max_instructions_per_bar: 1_500,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(
+        starved.errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    assert!((run_plot(src, &[1.0])[0].unwrap() - 0.01).abs() < 1e-12);
 }
 
 #[test]

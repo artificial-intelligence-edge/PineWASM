@@ -577,9 +577,11 @@ column counts, non-square `det`/`inv`, bad `reshape` element count) → the new
 on an `na` matrix → `NaMethodReceiver`; growth past the budget, or past the
 100 000 elements of one matrix, → `CollectionLimitExceeded`. Linear-algebra kernels use LU / Gauss-Jordan with
 partial pivoting; `matrix.eigenvalues`/`eigenvectors` use the cyclic Jacobi
-algorithm for **symmetric** matrices and `matrix.pinv` the normal equations for
-**full-rank** matrices (non-symmetric eigen / rank-deficient pinv →
-`MatrixDimensionMismatch`/`MatrixSingular`, never a panic). Optional removal
+algorithm for **symmetric** matrices. The VM computes `matrix.pinv` with a
+one-sided Jacobi SVD. It charges the cell count for the scan and the cell
+count times the smaller dimension for each sweep and the final product.
+The limit is 64 sweeps. Missing or non-finite cells, nonconvergence and
+non-finite output produce `MatrixSingular`. Optional removal
 indices, in-place `matrix.sort`, numeric type-preserving overloads, and the
 broader numerical algorithms remain deferred, along with the `matrix.fill`
 invalid-range runtime errors and the `matrix.mult` matrix-vector overload (see

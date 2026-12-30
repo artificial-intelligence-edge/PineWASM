@@ -2409,8 +2409,8 @@ pub enum CollectionFunc {
     /// new matrix (columns are unit eigenvectors, matched to
     /// `matrix.eigenvalues`'s descending order).
     MatrixEigenvectors,
-    /// `matrix.pinv(id)` — the Moore-Penrose pseudo-inverse of a full-rank
-    /// matrix as a new matrix (normal-equations form; reuses the LU inverse).
+    /// `matrix.pinv(id)` returns a new Moore-Penrose pseudoinverse with
+    /// the transposed shape, including for rank-deficient input.
     MatrixPinv,
     /// `matrix.sort(id, column, order)` — reorder the receiver's rows in place.
     MatrixSort,
