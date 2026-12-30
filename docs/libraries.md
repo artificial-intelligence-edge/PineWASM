@@ -80,6 +80,18 @@ does not call are not checked. For example, a top-level
 returns `a.size()` would therefore see the wrong size. Pass the array as
 a parameter or create it inside the function.
 
+## Request policy
+
+A library that sets `dynamic_requests = false` cannot export a function
+or method that calls `request.*` directly. The compiler checks the body
+and default arguments of every export, including unused ones. It reports
+`E0242` at the request in the library's own source. The flag belongs to
+the declaring library, including when a script imports it indirectly.
+
+A top-level request or a call in a private helper does not by itself
+violate this export rule. When an export is called, the calling script's
+request restrictions still apply to its expansion.
+
 ## Library-oriented syntax
 
 Library linking exercises a wide slice of the language surface. The following

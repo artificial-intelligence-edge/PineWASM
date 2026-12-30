@@ -2668,3 +2668,111 @@ plot(unresolvedDemoOnly)
         );
     }
 }
+
+#[test]
+fn a_library_dynamic_requests_flag_controls_its_own_exports() {
+    for body in [
+        r#"export f() => request.security(syminfo.tickerid, "60", close)"#,
+        "export f() => close > 0 ? request.dividends(syminfo.tickerid, dividends.gross) : 0.0",
+        r#"export method f(float v) => v + array.size(request.security_lower_tf(syminfo.tickerid, "5", low))"#,
+    ] {
+        let library = format!("//@version=6\nconst bool disabled = false\nlibrary(\"L\", dynamic_requests = disabled)\n{body}\n");
+        let direct = compile(&library, CompileOptions::default());
+        let imported = compile_with_libraries(
+            "indicator(\"M\", dynamic_requests = true)\nimport me/L/1 as lib\nplot(close)\n",
+            &[("me/L/1".to_owned(), library)],
+            CompileOptions::default(),
+        );
+        for (result, id) in [(direct, 0), (imported, 1)] {
+            assert!(!result.success && result.program.is_none(), "{body}");
+            let error = result
+                .diagnostics
+                .iter()
+                .find(|d| d.code.as_deref() == Some("E0242"))
+                .unwrap_or_else(|| panic!("{body}: {:?}", result.diagnostics));
+            assert!(error.message.contains("dynamic_requests"));
+            assert!(error
+                .labels
+                .iter()
+                .any(|l| l.span.source == pinewasm_span::SourceId(id)));
+        }
+    }
+}
+
+#[test]
+fn a_library_dynamic_requests_flag_is_separate_from_the_importer() {
+    let main = "indicator(\"M\")\nimport me/L/1 as lib\nplot(lib.f())\n";
+    for (flag, succeeds) in [
+        ("", true),
+        (", dynamic_requests = true", true),
+        (", false, false", false),
+    ] {
+        let library = format!("library(\"L\"{flag})\nexport f() => request.security(syminfo.tickerid, \"60\", close)\n");
+        let result = compile_with_libraries(
+            main,
+            &[("me/L/1".to_owned(), library)],
+            CompileOptions::default(),
+        );
+        assert_eq!(result.success, succeeds, "{flag}: {:?}", result.diagnostics);
+    }
+    let library = "library(\"L\", dynamic_requests = false)\nx = request.security(syminfo.tickerid, \"60\", close)\nexport f() => 2\n";
+    let result = compile_with_libraries(
+        main,
+        &[("me/L/1".to_owned(), library.to_owned())],
+        CompileOptions::default(),
+    );
+    assert!(result.success, "{:?}", result.diagnostics);
+}
+
+#[test]
+fn disabled_library_checks_direct_calls_in_defaults_nested_blocks_and_transitive_exports() {
+    let main = "//@version=6\nindicator(\"Main\")\nimport me/Outer/1 as lib\nplot(lib.good())\n";
+    let outer = "library(\"Outer\")\nimport me/L/1 as dep\nexport good() => 7\n";
+    for (declaration, callee) in [
+        ("export f() => request.footprint(1)", "request.footprint"),
+        ("export f(float n = request.currency_rate(\"USD\", \"EUR\")) => n", "request.currency_rate"),
+        ("export f() =>\n    x = if true\n        request.seed(\"s\", \"t\", close)\n    else\n        1\n    x", "request.seed"),
+        ("export f() => request.financial(\"Z:A\", \"F\", \"FY\")", "request.financial"),
+    ] {
+        let source = format!("//@version=6\nconst bool enabled = true\nlibrary(dynamic_requests=not enabled, title=\"L\")\n{declaration}\n");
+        let libs = [
+            ("me/Outer/1".to_owned(), outer.to_owned()),
+            ("me/L/1".to_owned(), source.clone()),
+        ];
+        let out = compile_with_libraries(main, &libs, CompileOptions::default());
+        assert!(!out.success && out.program.is_none());
+        let errors: Vec<_> = out.diagnostics.iter().filter(|d| d.code.as_deref() == Some("E0242")).collect();
+        assert_eq!(errors.len(), 1, "{declaration}: {:?}", out.diagnostics);
+        let span = errors[0].labels[0].span;
+        assert_eq!(span.source, pinewasm_span::SourceId(2));
+        assert_eq!(&source[span.start as usize..span.end as usize], callee);
+    }
+}
+
+#[test]
+fn the_importer_keeps_its_own_request_policy() {
+    let allowed = r#"//@version=6
+library("L", dynamic_requests=true)
+export f() => request.security(syminfo.tickerid, "60", close)
+"#;
+    let libs = [("me/L/1".to_owned(), allowed.to_owned())];
+    for (enabled, success) in [(true, true), (false, false)] {
+        let source = format!("//@version=6\nindicator(\"M\", dynamic_requests={enabled})\nimport me/L/1 as lib\nv = 0.0\nif close > open\n    v := lib.f()\nplot(v)\n");
+        let out = compile_with_libraries(&source, &libs, CompileOptions::default());
+        assert_eq!(out.success, success, "{:?}", out.diagnostics);
+        if !success {
+            assert!(out
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0242")));
+        }
+    }
+    let local = r#"//@version=6
+library("L", dynamic_requests=false)
+privateRead() => request.security(syminfo.tickerid, "60", close)
+export f() => "request.security" + " is text"
+plot(privateRead())
+"#;
+    let out = compile(local, CompileOptions::default());
+    assert!(out.success, "{:?}", out.diagnostics);
+}
