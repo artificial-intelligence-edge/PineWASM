@@ -333,6 +333,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 && program.header.runtime_abi_version != crate::REQUEST_PROGRAM_ABI_VERSION
                 && program.header.runtime_abi_version != crate::REQUEST_SELECTOR_ABI_VERSION
                 && program.header.runtime_abi_version != crate::DYNAMIC_SECURITY_ABI_VERSION
+                && program.header.runtime_abi_version != crate::VARIP_FIELDS_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
@@ -1494,6 +1495,7 @@ mod tests {
             name: "T".into(),
             field_count: 2,
             field_lanes: Vec::new(),
+            varip_fields: Vec::new(),
         }];
         assert_eq!(
             messages(

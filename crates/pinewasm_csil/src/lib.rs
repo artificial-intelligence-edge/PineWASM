@@ -118,6 +118,8 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
+/// Per-field rollback for user-defined objects.
+pub const VARIP_FIELDS_ABI_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
@@ -488,6 +490,48 @@ pub struct CsilProgram {
     pub functions: Vec<CsilFunction>,
     /// Script declaration and runtime sizing metadata.
     pub metadata: ProgramMetadata,
+}
+
+// A varip slot can retain a user object directly or inside a collection.
+// Solving optional slot lanes after lowering must leave the header unchanged.
+fn may_retain_user_object(program: &CsilProgram) -> bool {
+    program.series_slots.iter().any(|slot| slot.varip)
+        && program
+            .object_types
+            .iter()
+            .any(ObjectTypeDecl::is_user_defined)
+}
+
+fn has_field_masks(program: &CsilProgram) -> bool {
+    program
+        .object_types
+        .iter()
+        .any(|ty| !ty.varip_fields.is_empty())
+}
+
+/// Validate the persistence masks before considering them as rollback roots.
+/// The VM also applies this check when a host borrows a program directly.
+pub fn validate_varip_fields(program: &CsilProgram) -> Result<(), &'static str> {
+    let abi = program.header.runtime_abi_version;
+    let mut has_mask = false;
+    for ty in &program.object_types {
+        if ty.varip_fields.is_empty() {
+            continue;
+        }
+        has_mask = true;
+        if !ty.is_user_defined()
+            || usize::try_from(ty.field_count) != Ok(ty.varip_fields.len())
+            || !ty.varip_fields.contains(&true)
+        {
+            return Err("invalid varip field mask");
+        }
+    }
+    if (has_mask && abi != VARIP_FIELDS_ABI_VERSION)
+        || (!has_mask && abi == VARIP_FIELDS_ABI_VERSION && !may_retain_user_object(program))
+    {
+        return Err("varip fields and runtime ABI do not agree");
+    }
+    Ok(())
 }
 
 impl CsilProgram {

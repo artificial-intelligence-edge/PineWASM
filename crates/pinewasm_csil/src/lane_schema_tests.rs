@@ -25,6 +25,7 @@ fn object(field_lanes: Vec<Option<Lane>>) -> ObjectTypeDecl {
         name: "T".into(),
         field_count: 2,
         field_lanes,
+        varip_fields: Vec::new(),
     }
 }
 

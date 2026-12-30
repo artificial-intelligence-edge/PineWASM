@@ -674,8 +674,15 @@ impl Vm {
         let h = self.object_handle(&obj, pc)?;
         let idx = field_idx as usize;
         match self.heap.get_mut(h) {
-            Some(HeapObj::Object { fields, .. }) => match fields.get_mut(idx) {
-                Some(slot) => *slot = value,
+            Some(HeapObj::Object {
+                type_id, fields, ..
+            }) => match fields.get_mut(idx) {
+                Some(slot) => {
+                    let previous = std::mem::replace(slot, value);
+                    if let Some(undo) = &mut self.field_undo {
+                        undo.record(&self.program, h, *type_id, idx, previous);
+                    }
+                }
                 None => {
                     return Err(self.fail(
                         RuntimeErrorKind::InvalidProgram,

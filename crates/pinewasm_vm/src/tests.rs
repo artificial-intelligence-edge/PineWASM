@@ -23,7 +23,7 @@ mod slot_pairs;
 mod store_read;
 mod table_displacement;
 
-fn compile(source: &str) -> CsilProgram {
+pub(super) fn compile(source: &str) -> CsilProgram {
     let parsed = parse(source);
     assert!(
         !has_errors(&parsed.diagnostics),
@@ -43,7 +43,7 @@ fn compile(source: &str) -> CsilProgram {
 }
 
 /// Market data where only `close` matters; other series mirror close.
-fn data_from_close(close: &[f64]) -> MarketData {
+pub(super) fn data_from_close(close: &[f64]) -> MarketData {
     MarketData {
         open: close.to_vec(),
         high: close.to_vec(),

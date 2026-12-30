@@ -203,6 +203,7 @@ impl<'r> Analyzer<'r> {
                 name: name.clone(),
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
+                varip_fields: Vec::new(),
             });
             self.types
                 .insert(name.clone(), TypeInfo::new(type_id, fields, Span::dummy()));
@@ -246,6 +247,7 @@ impl<'r> Analyzer<'r> {
                 name: name.to_string(),
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
+                varip_fields: Vec::new(),
             });
             self.types.insert(
                 name.to_string(),

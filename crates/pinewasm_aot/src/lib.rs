@@ -782,6 +782,11 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
         );
         return Err(AotError::InvalidProgram(first));
     }
+    if program.header.runtime_abi_version == pinewasm_csil::VARIP_FIELDS_ABI_VERSION {
+        return Err(AotError::UnsupportedOpcode(
+            "per-field rollback requires interpreter".into(),
+        ));
+    }
     if program
         .functions
         .iter()

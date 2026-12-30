@@ -1082,8 +1082,19 @@ it is structural data, not a resumable identity-preserving VM snapshot.
 
 **Realtime rollback.** The realtime segment (see below) snapshots mutable
 per-bar state before each re-executed tick. The VM clones the bar-start heap.
-On rollback it preserves the transitive object graph reachable from all
-`varip` reference-valued slot cells, overlays mutations to preexisting objects
+The roots include `varip` references and bar-start objects with marked
+fields reachable through ordinary variables. Before tracing these roots,
+the interpreter restores ordinary user-defined fields to their bar-start
+values. A reference restored this way retains its identity. Its target's
+mutations survive only when an independent persistent edge reaches it.
+For an object created during the open bar, the first write records the
+field's construction value. A newly allocated collection without committed
+contents remains reachable through that baseline. Built-in objects,
+collections and programs compiled before ABI 8 keep their transitive
+behavior. The first-write log and traversal scratch space share the
+snapshot's exclusion from `max_vm_bytes_per_run`.
+
+On rollback the VM preserves the resulting graph, overlays mutations to preexisting objects
 at their stable handles, and packs reachable post-snapshot objects into a dense
 suffix while rewriting their nested references. Other non-`varip` heap
 mutations are rolled back, and unreachable tick-local allocations are dropped.
@@ -1101,7 +1112,7 @@ type checker rejects them with `E0234` (tracked in the coverage matrix).
 **User-defined-type objects** are the fourth `HeapObj` shape,
 `Object { type_id, fields, table_identity }`, and are **reference values on the same heap** — so
 they inherit every property above for free. A `type Name` declaration records one
-`ObjectTypeDecl { name, field_count }` in the program's `object_types` table;
+`ObjectTypeDecl { name, field_count, field_lanes, varip_fields }` in the program's `object_types` table;
 `Name.new(...)` allocates a fresh `Object` whose `fields` vector holds the field
 values in declaration (slot) order and pushes a `Value::Ref`. Because objects are
 handles: assignment copies the handle (two variables alias one object — a
@@ -1993,8 +2004,8 @@ bar-close values.
 current-bar cell of every **non-`varip`** user slot, the per-slot `written`
 flags, every plot/color current-bar cell, every TA engine state, the bar-start
 collection heap, live drawing registry, alert-dedup set, and the `math.random`
-draw counter. Rollback restores these while retaining the heap graph named by
-`varip` cells. The start a re-run restores is the same snapshot, kept after
+draw counter. Rollback restores these while retaining the graph selected by
+`varip` slots and marked user-defined fields. The start a re-run restores is the same snapshot, kept after
 the bar commits, plus for a strategy a broker checkpoint. The checkpoint
 clones the live state of the bar's start: the pending orders, exit recipes
 and open lots, the risk rules, and the fixed-size metrics, risk counters and

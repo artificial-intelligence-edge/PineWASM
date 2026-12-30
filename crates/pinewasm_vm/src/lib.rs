@@ -3338,6 +3338,8 @@ struct Vm {
     /// committed run has filled and placed the bar's orders and sampled its
     /// equity, and the per-tick rollback deliberately leaves the broker alone.
     committed_bar_start: Option<CommittedBarStart>,
+    // Only objects created after the bar snapshot need an undo log.
+    field_undo: Option<udt_rollback::FieldUndo>,
     /// The broker's start of the open realtime bar, recorded when its first
     /// tick opens it and moved into `committed_bar_start` when it commits.
     /// Ticks on the open bar do not restore it: orders, fills and the
@@ -3744,6 +3746,8 @@ impl DrawingRegistry {
 /// [`RunOptions::max_vm_bytes_per_run`].
 #[derive(Clone)]
 struct StateSnapshot {
+    /// Objects visible at bar start whose `varip` fields survive rollback.
+    field_roots: Vec<HandleId>,
     base: vm_rollback::Snapshot<Value, ta::TaStates, Heap, DrawingRegistry, HashSet<usize>>,
     // Dynamic EMA state is restored alongside the other non-cell state; keep the
     // extracted rollback kernel's generic interface intact while restoring it.
@@ -3761,12 +3765,14 @@ struct CommittedBarStart {
     broker: Option<broker::BarStartCheckpoint>,
 }
 
+mod udt_rollback;
+
 /// The bodies of `Vm::snapshot` and `Vm::restore` as free functions, generic
 /// over the cell type and over the non-cell state (`Vm` itself is outside the
 /// Aeneas subset: it holds `f64`, `String`, `BTreeMap` and `dyn` state, and
 /// inherent methods cannot be extraction roots). `Vm::snapshot`/`Vm::restore`
-/// only pass their fields; the mask, the ring cell, the cell kernels and the
-/// non-cell restore are here.
+/// handle UDT field persistence separately. The slot mask, ring cell, cell
+/// kernels and non-cell restore are here.
 /// Extracted by Aeneas.
 pub(crate) mod vm_rollback {
     use crate::vm_snapshot::{self, CellSnapshot};
@@ -5946,6 +5952,9 @@ fn vm_program_bytes(program: &CsilProgram) -> Option<usize> {
         bytes = bytes.checked_add(constant.len())?;
     }
     bytes = bytes.checked_add(std::mem::size_of_val(program.series_slots.as_slice()))?;
+    for ty in &program.object_types {
+        bytes = bytes.checked_add(std::mem::size_of_val(ty.varip_fields.as_slice()))?;
+    }
     bytes = bytes.checked_add(std::mem::size_of_val(program.plots.as_slice()))?;
     bytes = bytes.checked_add(std::mem::size_of_val(program.visuals.as_slice()))?;
     bytes = bytes.checked_add(std::mem::size_of_val(program.fills.as_slice()))?;
@@ -6054,6 +6063,15 @@ impl Vm {
         data: &MarketData,
         options: &RunOptions,
     ) -> Result<Self, RuntimeError> {
+        if let Err(message) = pinewasm_csil::validate_varip_fields(program) {
+            return Err(RuntimeError {
+                kind: RuntimeErrorKind::InvalidProgram,
+                message: message.into(),
+                bar_index: None,
+                instruction_offset: None,
+                span: None,
+            });
+        }
         if vm_program_bytes(program).is_none_or(|bytes| bytes > options.max_vm_bytes_per_run) {
             return Err(vm_memory_limit_error(
                 options.max_vm_bytes_per_run,
@@ -6218,6 +6236,7 @@ impl Vm {
             realtime_bar: None,
             realtime_driver: RealtimeDriverState::default(),
             committed_bar_start: None,
+            field_undo: None,
             open_bar_broker_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: 0,
@@ -6398,6 +6417,7 @@ impl Vm {
 
     /// Start `bar`, a bar that has not run yet: its cells, then the heap.
     fn begin_bar(&mut self, bar: usize) {
+        self.field_undo = None;
         self.alert_fired_sites.clear();
         // Per-bar slot preamble. Persistent slots carry the previous
         // bar's value forward; everything else starts the bar as na.
@@ -16307,7 +16327,7 @@ impl Vm {
         out
     }
 
-    fn snapshot(&self, bar: usize) -> StateSnapshot {
+    fn snapshot(&mut self, bar: usize) -> StateSnapshot {
         // varip cells are NOT captured: they survive rollback. The kernel
         // stores a placeholder `Na` so indices line up; restore skips them.
         let base = vm_rollback::snapshot_state(
@@ -16329,6 +16349,7 @@ impl Vm {
             &self.alert_fired_sites,
         );
         StateSnapshot {
+            field_roots: self.snapshot_fields(),
             base,
             dynamic_ema: self.dynamic_ema.clone(),
             sma: self.sma.clone(),
@@ -16344,17 +16365,11 @@ impl Vm {
         self.distance_cache = distance_scan::Cache::default();
         // Prepare the merged heap and every root rewrite before changing any
         // VM field. A dangling edge or budget failure therefore leaves the
-        // pre-restore state intact. `varip` references survive rollback, and
-        // the objects reachable through them keep their state:
-        // only that graph is merged into the bar-start heap
-        // ([`pinewasm_mir::heap::restore_varip_heap`]).
-        let (restored_heap, remapped_roots) = pinewasm_mir::heap::restore_varip_heap(
-            &snap.base.heap,
-            &self.heap,
-            &vm_rollback::varip_mask(&self.program.series_slots),
-            &self.user_slots,
-        )
-        .map_err(|error| self.heap_restore_error(bar, error))?;
+        // pre-restore state intact. A `varip` slot preserves the reference,
+        // while UDT fields follow their individual declarations.
+        let (restored_heap, remapped_roots) = self
+            .restore_field_heap(snap)
+            .map_err(|error| self.heap_restore_error(bar, error))?;
         vm_rollback::restore_state(
             &self.program.series_slots,
             self.slot_mask,
@@ -17855,6 +17870,7 @@ impl Vm {
             realtime_bar: None,
             realtime_driver: RealtimeDriverState::default(),
             committed_bar_start: None,
+            field_undo: None,
             open_bar_broker_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: st.last_table_identity,

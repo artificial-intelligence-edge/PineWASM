@@ -984,11 +984,24 @@ use and reuses that resolution on later visits. The current bar determines
 the price. The [runtime contract](runtime.md#prices-selected-on-each-execution)
 covers discovery, host tables and realtime restrictions.
 
-A program containing this instruction requires runtime ABI 7. The validator
+A program containing this instruction requires at least runtime ABI 7. The validator
 also rejects ABI 7 without this instruction. The version is exposed as
 `renderingContract().programRuntimeAbi.dynamicSecurity`. The native AOT,
 linked chart and standalone WebAssembly compilers reject this opcode. Use
 the interpreter, including `runProgram` in the browser.
+
+#### User-defined field persistence
+
+`ObjectTypeDecl.varip_fields` is absent on ordinary declarations. A nonempty
+mask has one boolean per declared field in order, with at least one true
+entry. It is valid only on a user-defined type. Runtime ABI 8 covers these
+masks and the case where a `varip` slot can retain a user object. The compiler
+selects it conservatively for a user type together with any `varip` slot
+because a collection or an alias can carry the reference. Optional lane
+inference cannot change that decision. Older programs without masks keep
+their transitive rollback behavior. The rendering contract publishes
+`programRuntimeAbi.varipFields`. Native and WebAssembly AOT reject ABI 8
+until their rollback implementations support it.
 
 #### Scalar request interfaces
 

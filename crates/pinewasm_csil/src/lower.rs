@@ -901,7 +901,8 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
     finish_ta_input_tables(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 7 for per-bar prices,
+/// The lowest runtime ABI an assembled program needs: 8 for per-field rollback,
+/// 7 for per-bar prices,
 /// 6 for a request whose symbol the run works out, or whose timeframe
 /// older runtimes cannot, 5 for a request program, 4 for call-validated
 /// lengths, 3 for a calculated TA
@@ -909,6 +910,9 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
 /// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
 /// includes everything the lower ones allow.
 pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
+    if crate::has_field_masks(program) || crate::may_retain_user_object(program) {
+        return crate::VARIP_FIELDS_ABI_VERSION;
+    }
     let code = || {
         program
             .functions

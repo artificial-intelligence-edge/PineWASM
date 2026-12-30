@@ -106,6 +106,9 @@ pub struct TypeDecl {
 /// supplies it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypeField {
+    /// The field is exempt from intrabar rollback, independently of its receiver.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub varip: bool,
     pub ty: FieldType,
     pub name: Ident,
     pub default: Option<Expr>,
@@ -1148,7 +1151,8 @@ pub fn dump_program(program: &Program) -> String {
                     indent(&mut out, 2);
                     let _ = writeln!(
                         out,
-                        "Field `{}` : {} @ {}",
+                        "{}Field `{}` : {} @ {}",
+                        if f.varip { "varip " } else { "" },
                         f.name.name,
                         fmt_field_type(&f.ty),
                         fmt_span(f.span)

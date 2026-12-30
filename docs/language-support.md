@@ -68,7 +68,7 @@ enum-decl        ::= [ "export" ] "enum" IDENT NEWLINE INDENT enum-member+ DEDEN
 enum-member      ::= IDENT [ "=" STRING ] NEWLINE       (* optional title *)
 
 type-decl        ::= [ "export" ] "type" IDENT NEWLINE INDENT type-field+ DEDENT
-type-field       ::= field-type IDENT [ "=" expr ] NEWLINE
+type-field       ::= [ "varip" ] field-type IDENT [ "=" expr ] NEWLINE
 field-type       ::= type-base [ "[" "]" ]
 type-base        ::= "int" | "float" | "bool" | "string" | "color"
                    | "array" "<" field-type ">"
@@ -1250,6 +1250,16 @@ difference is realtime execution: a `varip` slot's current cell is excluded
 from the per-tick rollback, so it persists across the ticks of a realtime bar
 while a plain `var` rolls back to its bar-start value each tick. See
 [Realtime execution](runtime.md).
+
+A user-defined type can mark individual fields with `varip`, as in
+`varip int updates = 0`. The modifier goes before the field type.
+A marked field persists across ticks even when a plain `var` holds its
+owner. A `varip` reference can keep the object alive while ordinary fields
+return to their bar-start values. Drawing and table IDs are ineligible for
+marked fields, including in collection elements. Chart points are eligible.
+Use the interpreter for per-field rollback. The
+[objects guide](https://www.tradingview.com/pine-script-docs/language/objects/)
+illustrates these rules with a bar and tick counter.
 
 **Reassignment** — `x := expr` assigns a new value to an **existing**
 variable:

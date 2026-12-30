@@ -1295,11 +1295,12 @@ impl<'s> Parser<'s> {
         })
     }
 
-    /// Parse one field of a type declaration: `TYPE IDENT [= default]` on its
+    /// Parse one field of a type declaration: `[varip] TYPE IDENT [= default]` on its
     /// own line. `TYPE` is a scalar keyword (`int`/`float`/`bool`/`string`),
     /// `color`, `array<T>`, `matrix<T>`, `map<K, V>`, or a bare identifier naming another type. On error
     /// resynchronizes past the line and returns `None`.
     fn parse_type_field(&mut self) -> Option<TypeField> {
+        let varip = self.eat(TokenKind::KwVarip);
         let ty = self.parse_field_type()?;
         let name_token = match self.expect(TokenKind::Ident) {
             Some(t) => t,
@@ -1312,7 +1313,9 @@ impl<'s> Parser<'s> {
             name: self.text(name_token).to_string(),
             span: name_token.span,
         };
-        let mut span = ty.span.to(name_token.span);
+        let mut span = varip
+            .map_or(ty.span, |token| token.span)
+            .to(name_token.span);
         let default = if self.eat(TokenKind::Eq).is_some() {
             match self.parse_expr() {
                 Some(e) => {
@@ -1337,6 +1340,7 @@ impl<'s> Parser<'s> {
             self.expect_end_of_line();
         }
         Some(TypeField {
+            varip: varip.is_some(),
             ty,
             name,
             default,
