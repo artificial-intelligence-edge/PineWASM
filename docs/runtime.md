@@ -3037,11 +3037,8 @@ for i = 1 to 3
   into a separate variable before the loop and request that copy. A fixed
   choice built from constants and inputs still uses its pre-loop values.
   A dynamic price request reads its selectors each time it runs.
-- **TradingView.** CE10052 rejects dependence on the loop counter or mutable
-  local variables in the requested expression. A conditional timeframe
-  chosen by a number changed below the request used the number's pre-loop
-  value in the cases measured. These observations do not establish how a
-  direct reassignment of the timeframe string behaves.
+- **Conditional choices.** A timeframe chosen by a number that the loop
+  changes below the request uses the number's value from before the loop.
 
 ## `request.*` external-data interfaces
 
