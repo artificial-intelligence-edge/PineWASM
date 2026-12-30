@@ -248,7 +248,7 @@ Feed generation, result verification, profiling and extra compiles are
 outside this interval. `run_ns` times the execution call alone. Standalone
 execution includes result serialization. The linked chart returns its
 results through subsequent commands, outside the timer. Compare the same
-route and settings across builds. No matched TradingView timing is available.
+route and settings across builds.
 
 | Route | Compiled by | Executed |
 | --- | --- | --- |
