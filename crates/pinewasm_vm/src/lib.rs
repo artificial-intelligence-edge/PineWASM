@@ -14860,7 +14860,7 @@ impl Vm {
         Ok(())
     }
 
-    /// The error of a reached call whose selected int parameter is illegal.
+    /// The error of a reached call whose calculated parameter is refused.
     #[cold]
     #[inline(never)]
     fn refused_ta_param(
@@ -14886,6 +14886,9 @@ impl Vm {
         }
     }
 
+    /// The error of a reached call whose selected int parameter is illegal.
+    #[cold]
+    #[inline(never)]
     fn invalid_ta_length(
         &self,
         program: &CsilProgram,

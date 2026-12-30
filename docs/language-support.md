@@ -2688,14 +2688,17 @@ up to the qualifier that the [Pine reference](https://www.tradingview.com/pine-s
 | `percentage` of `ta.percentile_linear_interpolation` and `ta.percentile_nearest_rank` | `simple` | 0 to 100 | stops the run |
 | `offset` of `ta.linreg` | `simple int` | 0 to 100,000 | stops the run |
 
-A literal, a calculation of constants and an unchanged input keep the fixed form
-of the call. The call reads any other value each time it runs. So
-`ta.bb(close, 20, input.float(2.0) * 1.5)` follows the selected input,
-`ta.bb(close, 20, float(timeframe.multiplier) / 30.0)` uses the chart of the
-run, and `ta.supertrend(close > open ? 2 : 3, 10)` uses the factor of the bar. A
-`series` value for a `simple` parameter is `E0219`, and so is a calculation of
-constants that gives `na` or is out of range. A `simple` parameter whose
-variable can change between bars is `E0219` or `E0252`.
+A literal, a value that the compiler can calculate from constants and an
+unchanged input keep the fixed form of the call. The call reads any other value
+each time it runs. So `ta.bb(close, 20, input.float(2.0) * 1.5)` follows the
+selected input, `ta.bb(close, 20, float(timeframe.multiplier) / 30.0)` uses the
+chart of the run, and `ta.supertrend(close > open ? 2 : 3, 10)` uses the factor
+of the bar. A `series` value for a `simple` parameter is `E0219`, and so is a
+value that the compiler can calculate from constants, such as `-0.5 * 2`, if it
+is out of range. The compiler does not calculate every function of constants. A
+call such as `math.log(0.0)` is read when the `ta` call runs, so the rules below
+apply to its result. A `simple` parameter whose variable can change between bars
+is `E0219` or `E0252`.
 
 A value that is out of range where the call runs stops the run on that bar
 (`InvalidTaLength`), as a run-time length does. A call that does not run reads
