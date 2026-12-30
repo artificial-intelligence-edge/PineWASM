@@ -16152,10 +16152,12 @@ fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
             ("60 % n - 1", 7, 7, 0),
             ("math.max(n, m) * 2", -1, 9, -1),
         ] {
-            // `ta.sma` and `ta.vwma` read a guarded `math.max` at run time, so
-            // no input binding carries it. The call still checks it.
-            let read_at_run_time =
-                length.contains("math.max") && (site.contains("ta.sma") || site.contains("vwma"));
+            // `ta.sma`, `ta.vwma` and `ta.change` read a guarded `math.max` at
+            // run time, so no input binding carries it. The call still checks it.
+            let read_at_run_time = length.contains("math.max")
+                && ["ta.sma", "ta.vwma", "ta.change"]
+                    .iter()
+                    .any(|function| site.contains(function));
             for reached in [false, true] {
                 let guard = if reached { "bar_index >= 5" } else { "n > 0" };
                 let source = format!(

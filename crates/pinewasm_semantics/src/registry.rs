@@ -1198,8 +1198,8 @@ impl BuiltinRegistry {
 
         // Stateful ta.* functions. Adding one is a table entry: name, the
         // TaFunc tag, and whether the length is optional.
-        // The length qualifier is the analyzer's route: `ta.sma` also has a
-        // run-time window (`WINDOW_MEAN_DYNAMIC`), `ta.change` does not.
+        // The length qualifier is the analyzer's route: both functions also
+        // read a length that has no fixed value when the call runs.
         functions.insert(
             "ta.change",
             ta_function("ta.change", TaFunc::Change, Some(1), Qualifier::Series),
