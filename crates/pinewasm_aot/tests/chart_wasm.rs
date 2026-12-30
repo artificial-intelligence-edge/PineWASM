@@ -1240,7 +1240,7 @@ fn string_comparisons_are_native_and_match_the_interpreter() {
 mode = input.string(\"fast\", options=[\"fast\", \"slow\", \"off\"])\n\
 label_text = input.string(\"free text\")\n\
 built = str.tostring(bar_index % 3)\n\
-string missing = na\n\
+string missing = false ? \"\" : na\n\
 maybe = bar_index % 2 == 0 ? mode : missing\n\
 plot(mode == \"fast\" ? 1 : mode == \"slow\" ? 2 : 3)\n\
 plot(mode != \"off\" ? 1 : 0)\n\
@@ -1252,6 +1252,9 @@ plot(label_text == mode ? 1 : 0)\n\
 plot(maybe == \"fast\" ? 1 : 0)\n\
 plot(maybe != \"fast\" ? 1 : 0)\n\
 plot(missing == missing ? 1 : 0)\n\
+string empty = na\n\
+plot(empty == \"\" ? 1 : 0)\n\
+plot(empty == missing ? 1 : 0)\n\
 plot(str.upper(mode) == \"FAST\" ? 1 : 0)\n";
     let program = compile_csil(source);
     let module = compile_chart_wasm_program(&program).expect("compiles");
@@ -2178,7 +2181,7 @@ fn the_string_budget_stops_a_linked_module_where_it_stops_the_interpreter() {
         ),
         (
             "an alert condition whose message is na",
-            "//@version=6\nindicator(\"Na\")\nstring missing = na\nalertcondition(close > open, \"Up\", missing)\nplot(close)\n",
+            "//@version=6\nindicator(\"Na\")\nstring missing = false ? \"\" : na\nalertcondition(close > open, \"Up\", missing)\nplot(close)\n",
             12,
             &["PushStr", "AlertCondition"],
             false,

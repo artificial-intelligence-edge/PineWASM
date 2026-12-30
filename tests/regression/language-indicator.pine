@@ -351,7 +351,7 @@ lang_core_checks := lang_core_checks + lang_core_chk(lang_core_near(+close, clos
 // `+` string concatenation: series-capable, na-propagating.
 lang_core_cat = "a" + "b" + "c"
 lang_core_checks := lang_core_checks + lang_core_chk(lang_core_cat == "abc")
-string lang_core_naStr = na
+string lang_core_naStr = false ? "" : na
 lang_core_checks := lang_core_checks + lang_core_chk(na(lang_core_naStr + "x"))
 
 // Parenthesized grouping.
