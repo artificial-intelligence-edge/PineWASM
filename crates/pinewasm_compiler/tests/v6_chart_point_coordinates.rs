@@ -529,10 +529,158 @@ fn changing_anchor_evaluates_coordinates_then_mode_once() {
 }
 
 #[test]
-fn unchanged_old_endpoints_and_retired_drawings_are_left_alone() {
+fn unchanged_old_endpoints_copies_and_retired_drawings_are_left_alone() {
     run("var l = line.new(-10000, high, 0, low)\nl.set_y1(high)\nl.set_x2(bar_index)\nv = label.new(bar_index, close)\nv.delete()\nv.set_x(bar_index + 501)\nplot(close)");
-    assert_range_error(
-        "var l = line.new(-10000, high, 0, low)\nif barstate.islast\n    line.copy(l)\nplot(close)",
+    // The script gives a copy no coordinate. It keeps the ones that were
+    // checked when they were written, until a setter writes new ones.
+    let copy = |new: &str, update: &str| {
+        format!("var d = {new}\nif barstate.islast\n    c = d.copy()\n    {update}\nplot(close)")
+    };
+    for (new, far) in [
+        (
+            "line.new(-10000, high, 0, low)",
+            "c.set_x2(bar_index + 501)",
+        ),
+        ("box.new(-10000, high, 0, low)", "c.set_left(-10000)"),
+        ("label.new(-10000, high)", "c.set_x(-10000)"),
+    ] {
+        run(&copy(
+            new,
+            "c.set_xloc(PAIR xloc.bar_index)"
+                .replace(
+                    "PAIR",
+                    if new.starts_with("label") {
+                        "bar_index,"
+                    } else {
+                        "bar_index - 1, bar_index,"
+                    },
+                )
+                .as_str(),
+        ));
+        run(&copy(new, "log.info('copied')"));
+        assert_range_error(&copy(new, far));
+    }
+}
+
+/// The form in which earlier compilers stored `set_xloc`: one plain write per
+/// field in argument order, the anchor last, all with the span of the call.
+/// Each group of assignments in `body` becomes such a call.
+fn stored_program(body: &str, groups: usize) -> pinewasm_compiler::Program {
+    use pinewasm_csil::CsilInstr::{ReadUserSlot, SetField};
+    let source = format!("//@version=6\nindicator(\"Stored\", overlay=true)\n{body}");
+    let compiled = pinewasm_compiler::compile(&source, CompileOptions::default());
+    let mut program = compiled.program.expect("a valid program");
+    let main = &mut program.functions[0];
+    main.budget_reference = None;
+    let writes: Vec<_> = (0..main.code.len())
+        .filter(|&pc| matches!(main.code[pc], SetField { .. }))
+        .collect();
+    assert_eq!(writes.len() % groups, 0);
+    for call in writes.chunks(writes.len() / groups) {
+        let (first, last) = (call[0], *call.last().unwrap());
+        let span = main.source_map[first].to(main.source_map[last]);
+        for pc in first..=last {
+            if matches!(main.code[pc], SetField { .. } | ReadUserSlot { .. }) {
+                main.source_map[pc] = span;
+            }
+        }
+    }
+    let text = serde_json::to_string(&program).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn a_stored_program_that_writes_the_anchor_last_checks_the_new_pair() {
+    let bars = 4_usize;
+    let market = MarketData {
+        open: vec![10.0; bars],
+        high: vec![12.0; bars],
+        low: vec![9.0; bars],
+        close: vec![11.0; bars],
+        volume: vec![100.0; bars],
+        time: (0..4).map(|i| FIRST + i * STEP).collect(),
+        timeframe: "1D".into(),
+        ..MarketData::default()
+    };
+    let run = |program: &pinewasm_compiler::Program| {
+        pinewasm_compiler::run_program(program, &market, &RunOptions::default())
+    };
+    for (new, coordinates, anchor) in [
+        (
+            "line.new(bar_index, low, bar_index, high)",
+            ["x1", "x2"],
+            "xloc.bar_time",
+        ),
+        (
+            "box.new(bar_index, high, bar_index, low)",
+            ["left", "right"],
+            "xloc.bar_time",
+        ),
+        ("label.new(bar_index, high)", ["x", "x"], "xloc.bar_time"),
+    ] {
+        let [a, b] = coordinates;
+        let body = |mode: &str| {
+            format!("d = {new}\nd.{a} := time\nd.{b} := close > open ? time + 1 : time + 2\nd.xloc := {mode}\nplot(d.{b})\n")
+        };
+        let r = run(&stored_program(&body(anchor), 1));
+        assert!(r.runtime_errors.is_empty(), "{new}: {:?}", r.runtime_errors);
+        let expected: Vec<_> = (0..4)
+            .map(|i| Value::Float((FIRST + i * STEP + 1) as f64))
+            .collect();
+        assert_eq!(r.plots[0].values, expected, "{new}");
+        // An index anchor still checks the coordinates before it.
+        let r = run(&stored_program(&body("xloc.bar_index"), 1));
+        let error = &r.runtime_errors[0];
+        assert_eq!(error.kind, pinewasm_compiler::RuntimeErrorKind::Unsupported);
+        assert_eq!(error.bar_index, Some(0), "{new}");
+    }
+    // A write of one call never relies on the anchor of another.
+    let two = "d = line.new(bar_index, low, bar_index, high)\nd.x1 := time\nd.x2 := bar_index\nd.x1 := bar_index\nd.xloc := xloc.bar_time\nplot(close)\n";
+    assert_eq!(
+        run(&stored_program(two, 2)).runtime_errors[0].bar_index,
+        Some(0)
+    );
+}
+
+#[test]
+fn reading_numbers_of_a_polyline_does_not_copy_its_points() {
+    let market = MarketData {
+        open: vec![1.0],
+        high: vec![1.0],
+        low: vec![1.0],
+        close: vec![1.0],
+        volume: vec![1.0],
+        ..MarketData::default()
+    };
+    let options = RunOptions {
+        // Copying the 200 points on each of the 200 turns needs 160,000.
+        max_collection_elements: 10_000,
+        ..RunOptions::default()
+    };
+    let run = |body: &str| {
+        let source = format!("//@version=6\nindicator('Points')\na = array.new<chart.point>()\nfor i = 0 to 199\n    a.push(chart.point.from_index(i, i))\npl = polyline.new(a)\nfloat total = 0\nfor i = 0 to 199\n    {body}\nplot(total)\n");
+        compile_and_run(&source, &market, CompileOptions::default(), &options)
+    };
+    for (body, total) in [
+        ("total += pl.points.get(i).price", 19_900.0),
+        ("total += array.get(pl.points, i).index", 19_900.0),
+        ("total += pl.points.size()", 40_000.0),
+        ("total += pl.points.last().price", 39_800.0),
+        ("total += pl.points.first().index", 0.0),
+    ] {
+        let r = run(body);
+        assert!(
+            r.runtime_errors.is_empty(),
+            "{body}: {:?}",
+            r.runtime_errors
+        );
+        assert_eq!(r.plots[0].values, [Value::Float(total)], "{body}");
+    }
+    // A point that the script keeps can change, so it needs a copy.
+    let r = run("p = pl.points.get(i)\n    p.price := 0\n    total += pl.points.get(i).price");
+    assert_eq!(
+        r.runtime_errors[0].kind,
+        pinewasm_compiler::RuntimeErrorKind::CollectionLimitExceeded
     );
 }
 

@@ -91,6 +91,8 @@ pub(crate) struct StandaloneWasmProjection {
     pub canonical_string_cmp: BTreeSet<usize>,
     /// Host sites whose values/effects are proven chart-only.
     pub chart_only: BTreeSet<usize>,
+    /// The coordinate range check of each erased drawing constructor.
+    pub drawing_checks: BTreeMap<usize, DrawingCheck>,
     /// Signal-slice placeholders that carry no instruction-budget charge
     /// (see `slice::Sliced::budget_free`).
     pub budget_free: BTreeSet<usize>,
@@ -1284,6 +1286,7 @@ impl StandaloneWasmProjection {
         // error into a completed standalone run.
         let certified = certify(program, analysis, budget);
         self.finish_with(program, analysis, certified.classes)?;
+        self.drawing_checks = certified.drawing_checks;
         let code = &program.main().code;
         let erases_constructor = self
             .chart_only
@@ -1740,6 +1743,8 @@ pub(crate) struct Certified {
     /// The bar bound under which the `NewObject` certificates hold; `None`
     /// when no `NewObject` is certified.
     pub max_bars: Option<u32>,
+    /// The range check of each certified `NewObject`.
+    pub drawing_checks: BTreeMap<usize, DrawingCheck>,
 }
 
 /// No-failure certificates for erasure.
@@ -1763,8 +1768,9 @@ pub(crate) struct Certified {
 ///   removal is infallible, and a kind without a registry slot is a no-op.
 /// * `RegisterDrawing`: certify only after a matching `NewObject` in the
 ///   same basic block. Its operand is a fresh reference and pop-then-push
-///   cannot overflow. Coordinates must also pass `drawing_coordinates_safe`
-///   so erasing the site cannot hide a runtime drawing range error.
+///   cannot overflow. It also fails on an index coordinate out of range.
+///   Where [`drawing_check`] cannot rule that out, the erased `NewObject`
+///   makes the comparison and stops the run at the same bar and pc.
 /// * `NewObject` (that constructor pattern only) fails on fuel, on its push,
 ///   or on the heap caps. The erased site charges the same fuel extra
 ///   (`field_count - 1`, see `emit_projected_chart_site`), so fuel runs out
@@ -1809,12 +1815,16 @@ pub(crate) fn certify(program: &CsilProgram, analysis: &Analysis, budget: HeapBu
     let max_bars = if other_allocation {
         None
     } else {
-        drawing_heap_bound(code, &candidates, budget).filter(|&bars| {
-            candidates
-                .iter()
-                .all(|&pc| drawing_coordinates_safe(program, analysis, &block_start, pc, bars))
-        })
+        drawing_heap_bound(code, &candidates, budget)
     };
+    let drawing_checks = max_bars.and_then(|bars| {
+        let checked = candidates.iter().map(|&pc| {
+            let check = drawing_check(program, analysis, &block_start, pc, bars)?;
+            Some((pc, check))
+        });
+        checked.collect::<Option<BTreeMap<_, _>>>()
+    });
+    let max_bars = max_bars.filter(|_| drawing_checks.is_some());
 
     let classes = (0..n)
         .map(|pc| {
@@ -1836,25 +1846,46 @@ pub(crate) fn certify(program: &CsilProgram, analysis: &Analysis, budget: HeapBu
             }
         })
         .collect();
-    Certified { classes, max_bars }
+    Certified {
+        classes,
+        max_bars,
+        drawing_checks: drawing_checks.unwrap_or_default(),
+    }
 }
 
-/// The host checks index coordinates relative to the executing bar.
-/// Erase only literal time anchors or coordinates known to fit on every
-/// admitted bar. A polyline reads heap points, so it needs the host.
-fn drawing_coordinates_safe(
+/// What an erased drawing constructor still checks: the range that the VM
+/// requires of an index coordinate when it registers the drawing. Depth 1 is
+/// the top of the stack before the constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DrawingCheck {
+    /// The `xloc` operand, when it is not a literal, and the constant-pool
+    /// handles that name the time anchor, which needs no check.
+    pub anchor: Option<(u32, Vec<u32>)>,
+    /// The coordinates that are not known to fit on every admitted bar.
+    pub coordinates: Vec<u32>,
+}
+
+/// The range check that the constructor at `pc` needs on a run of at most
+/// `bars` bars, or `None` when it cannot be erased. A literal time anchor
+/// and coordinates known to fit need none. A polyline reads heap points, so
+/// one with points needs the host.
+fn drawing_check(
     program: &CsilProgram,
     analysis: &Analysis,
     block_start: &[bool],
     pc: usize,
     bars: u32,
-) -> bool {
+) -> Option<DrawingCheck> {
     use pinewasm_hir::drawing_options::DrawingOptionDomain;
     use pinewasm_hir::DrawKind;
     use CsilInstr::{
         IntAdd, IntSub, NewObject, PushI64, PushNa, PushStr, ReadBuiltin, RegisterDrawing,
     };
 
+    let mut check = DrawingCheck {
+        anchor: None,
+        coordinates: Vec::new(),
+    };
     let code = &program.main().code;
     let (
         NewObject {
@@ -1864,38 +1895,44 @@ fn drawing_coordinates_safe(
         RegisterDrawing { kind },
     ) = (&code[pc], &code[pc + 1])
     else {
-        return false;
+        return None;
     };
-    if program
-        .object_types
-        .get(*type_id as usize)
-        .is_none_or(|ty| ty.name != kind.type_name())
-        || *field_count as usize != kind.fields().len()
-    {
-        return false;
+    let ty = program.object_types.get(*type_id as usize)?;
+    if ty.name != kind.type_name() || *field_count as usize != kind.fields().len() {
+        return None;
     }
+    let depth = |name: &str| field_count.checked_sub(kind.field_index(name)?);
+    let producer =
+        |name: &str| operand_push(analysis, pc, depth(name)? as usize, |at| block_start[at]);
     let axes: &[&str] = match kind {
         DrawKind::Label => &["x"],
         DrawKind::Line => &["x1", "x2"],
         DrawKind::Box => &["left", "right"],
-        DrawKind::Polyline => return false,
-        _ => return true,
+        DrawKind::Polyline => {
+            return matches!(code[producer("points")?], PushNa).then_some(check);
+        }
+        _ => return Some(check),
     };
-    let producer = |name: &str| {
-        let depth = field_count.checked_sub(kind.field_index(name)?)?;
-        operand_push(analysis, pc, depth as usize, |at| block_start[at])
-    };
-    if let Some(PushStr(handle)) = producer("xloc").and_then(|at| code.get(at)) {
-        if program
-            .constants
-            .get(*handle as usize)
-            .and_then(|s| DrawingOptionDomain::XLoc.canonical_value(s))
-            == Some("xloc.bar_time")
-        {
-            return true;
+    let time_anchor =
+        |text: &String| DrawingOptionDomain::XLoc.canonical_value(text) == Some("xloc.bar_time");
+    match producer("xloc").map(|at| &code[at]) {
+        Some(PushStr(handle)) => {
+            if program
+                .constants
+                .get(*handle as usize)
+                .is_some_and(time_anchor)
+            {
+                return Some(check);
+            }
+        }
+        Some(PushNa) => {}
+        _ => {
+            let time = (0_u32..).zip(&program.constants);
+            let time = time.filter(|(_, text)| time_anchor(text));
+            check.anchor = Some((depth("xloc")?, time.map(|(handle, _)| handle).collect()));
         }
     }
-    axes.iter().all(|name| {
+    let fits = |name: &str| {
         let Some(at) = producer(name) else {
             return false;
         };
@@ -1926,7 +1963,11 @@ fn drawing_coordinates_safe(
             }
             _ => false,
         }
-    })
+    };
+    for name in axes.iter().filter(|name| !fits(name)) {
+        check.coordinates.push(depth(name)?);
+    }
+    Some(check)
 }
 
 /// The most bars a request may execute while the certified drawing

@@ -47,6 +47,64 @@ fn horizontal_field(kind: DrawKind, index: usize) -> bool {
     )
 }
 
+/// Whether the array on top of the stack before `code[at]` is used up for its
+/// size or for a field of one element. A point's fields are numbers. The
+/// compiler can pass the array through a slot of its own, which must have no
+/// other use, and evaluate the element's index in between.
+fn array_gives_a_number(code: &[CsilInstr], mut at: usize) -> bool {
+    use CollectionFunc::{ArrayFirst, ArrayGet, ArrayLast, ArraySize};
+    if let Some(CsilInstr::StoreUserSlotCurrent { slot }) = code.get(at) {
+        let mut uses = (0..code.len()).filter(|&pc| pc != at && names_slot(&code[pc], *slot));
+        let (Some(read), None) = (uses.next(), uses.next()) else {
+            return false;
+        };
+        if !matches!(code[read], CsilInstr::ReadUserSlot { offset: 0, .. }) {
+            return false;
+        }
+        at = read + 1;
+    }
+    let mut index = 0;
+    while let Some(instruction) = code.get(at) {
+        match instruction {
+            CsilInstr::PushI64(_)
+            | CsilInstr::ReadUserSlot { .. }
+            | CsilInstr::ReadBuiltin { .. } => index += 1,
+            CsilInstr::IntAdd | CsilInstr::IntSub | CsilInstr::IntMul if index > 1 => index -= 1,
+            CsilInstr::CallCollection { func, .. } => {
+                let field = matches!(code.get(at + 1), Some(CsilInstr::GetField { .. }));
+                return match func {
+                    ArraySize => index == 0,
+                    ArrayFirst | ArrayLast => index == 0 && field,
+                    ArrayGet => index == 1 && field,
+                    _ => false,
+                };
+            }
+            _ => return false,
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Whether `instruction` can read or write `slot` or its history.
+fn names_slot(instruction: &CsilInstr, slot: u32) -> bool {
+    use CsilInstr as I;
+    matches!(
+        instruction,
+        I::ReadUserSlot { slot: named, .. }
+            | I::ReadUserSlotDynamic { slot: named, .. }
+            | I::StoreUserSlotCurrent { slot: named, .. }
+            | I::JumpIfSlotWritten { slot: named, .. }
+            | I::WindowMean { slot: named, .. }
+            | I::WindowMeanDynamic { slot: named, .. }
+            | I::WindowExtremumDynamic { slot: named, .. }
+            | I::WindowStatisticDynamic { slot: named, .. }
+            | I::WindowPivotDynamic { slot: named, .. }
+            | I::EmaSimpleDynamic { slot: named, .. }
+        if *named == slot
+    )
+}
+
 /// Resolve references through the drawing schema, rather than assigning a
 /// pair identity to missing/na boundaries or exposing heap handles to a host.
 fn linefill_lines(heap: &Heap, handle: HandleId) -> [Option<HandleId>; 2] {
@@ -568,6 +626,33 @@ impl Vm {
         Ok(())
     }
 
+    /// Whether the write at `pc` belongs to a call that writes the drawing's
+    /// anchor after it, as `set_xloc` does in programs that do not first
+    /// switch to the time anchor. The instructions of one call share its
+    /// span, and no other call writes both a coordinate and an anchor.
+    fn anchor_follows(&self, kind: DrawKind, pc: usize) -> bool {
+        let main = self.program.main();
+        let Some(call) = main.source_map.get(pc) else {
+            return false;
+        };
+        let anchor = kind.field_index("xloc");
+        call.end > call.start
+            && main.code.iter().zip(&main.source_map).skip(pc + 1).any(|(instruction, span)| {
+                span == call
+                    && matches!(instruction, CsilInstr::SetField { field_idx } if Some(*field_idx) == anchor)
+            })
+    }
+
+    /// Whether the array that the `GetField` at `pc` reads serves only for its
+    /// size or for a number of one element ([`array_gives_a_number`]), so that
+    /// nothing can store or change it. A loop over the points then does not
+    /// copy them on every turn. The answer is kept for the run.
+    fn only_reads_a_number(&mut self, pc: usize) -> bool {
+        let code = &self.program.main().code;
+        let known = self.number_reads.entry(pc);
+        *known.or_insert_with(|| array_gives_a_number(code, pc + 1))
+    }
+
     pub(crate) fn is_polyline_points(&self, handle: HandleId, field_idx: u32) -> bool {
         matches!(self.heap.get(handle), Some(HeapObj::Object { type_id, .. })
             if self.program.object_types.get(*type_id as usize).is_some_and(|ty| ty.name == DrawKind::Polyline.type_name()))
@@ -784,7 +869,7 @@ impl Vm {
                 ))
             }
         };
-        if self.is_polyline_points(h, field_idx) {
+        if self.is_polyline_points(h, field_idx) && !self.only_reads_a_number(pc) {
             self.snapshot_polyline_points(&mut value, pc, budget)?;
         }
         self.push(value, pc)
@@ -838,7 +923,11 @@ impl Vm {
                     // ordinary field writes. Validate the stored pair here.
                     self.check_drawing_endpoints(kind, fields, pc)?;
                 } else if horizontal_field(kind, idx) && !time_anchored(kind, fields) {
-                    self.check_drawing_index(kind, &value, pc)?;
+                    let checked = self.check_drawing_index(kind, &value, pc);
+                    // The anchor that this call writes last judges the pair.
+                    if checked.is_err() && !self.anchor_follows(kind, pc) {
+                        return checked;
+                    }
                 }
             }
         }
@@ -900,12 +989,19 @@ impl Vm {
         // restore the replaced fill to the live registry.
         let obj = self.pop(pc)?;
         let h = self.object_handle(&obj, pc)?;
-        // Registration covers both constructors and copies, before either
-        // can evict an older drawing from the registry.
-        if matches!(
-            kind,
-            DrawKind::Line | DrawKind::Label | DrawKind::Box | DrawKind::Polyline
-        ) {
+        // Check a constructor before it can evict an older drawing from the
+        // registry. A copy keeps coordinates that were checked when they were
+        // written, however far back they lie now.
+        let copied = pc.checked_sub(1).is_some_and(|before| {
+            let code = &self.program.main().code;
+            matches!(code.get(before), Some(CsilInstr::CopyObject { .. }))
+        });
+        if !copied
+            && matches!(
+                kind,
+                DrawKind::Line | DrawKind::Label | DrawKind::Box | DrawKind::Polyline
+            )
+        {
             if let Some(HeapObj::Object { fields, .. }) = self.heap.get(h) {
                 if !time_anchored(kind, fields) {
                     if kind == DrawKind::Polyline {

@@ -1335,17 +1335,20 @@ An out-of-range index stops execution with an `Unsupported` runtime error.
 A missing coordinate (`na`) is allowed. The range does not apply to
 `xloc.bar_time` timestamps or to a free-standing `chart.point`.
 
-Registration checks both endpoints of lines and boxes and every available
-polyline vertex. Replacing a polyline's points or switching its anchor to
-bar indices checks the entire array, charging one extra work unit per
-element. A setter that replaces only one endpoint checks only that endpoint.
+Creating a drawing checks both endpoints of lines and boxes and every
+available polyline vertex. `line.copy()`, `box.copy()` and `label.copy()` are
+not checked: the copy keeps coordinates that were checked when they were
+written, however far back they lie by now. Replacing a polyline's points or
+switching its anchor to bar indices checks the entire array, charging one
+extra work unit per element. A setter that replaces only one endpoint checks
+only that endpoint.
 Older drawings can remain on the chart as the window moves. A setter that
 replaces both coordinates and the anchor checks against the new anchor.
 Assigning `xloc` directly rechecks all stored coordinates in index mode.
 
-Recompile cached CSIL that switches drawings from bar indices to time.
-Older programs may write a timestamp before installing the time anchor.
-Those separate field writes now check the timestamp as a bar index.
+Programs from earlier compilers write the coordinates of `set_xloc` before
+its anchor. The VM recognizes the writes of one call, leaves the coordinates
+to the anchor's own check, and needs no recompilation.
 
 ### Polyline vertices
 
@@ -1353,7 +1356,11 @@ A polyline owns a snapshot of its array and each chart point. Setting
 `points` takes a new snapshot. Reading `points` returns a separate snapshot,
 so editing that array or its vertices does not edit the drawing. Assign
 the edited array back to update the drawing and recheck its indices.
-Each snapshot consumes heap space and four extra work units per element.
+Each snapshot consumes heap space and four extra work units per element, so
+a loop that reads `pl.points` on every turn copies all points every time.
+Read the array once before such a loop. An expression that takes only the
+size or a number of one point, such as `pl.points.size()`,
+`pl.points.get(i).price` or `pl.points.last().index`, copies nothing.
 
 A `polyline`'s `points` field holds an `array<chart.point>` handle, and
 `Value::Ref` crosses the wire as `null` — hosts could not reconstruct the

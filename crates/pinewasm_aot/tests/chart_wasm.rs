@@ -4449,3 +4449,8 @@ fn drawing_index_errors_and_time_switches_match_the_linked_host() {
 fn linked_chart_polyline_vertex_snapshots_match_the_host() {
     assert_source_matches("indicator(\"Contour\")\na = array.from(chart.point.now(close))\npl = polyline.new(a)\npl.set_points(a)\na.push(chart.point.from_index(1500, low))\np = array.first(pl.points)\np.index := 1500\nplot(array.size(pl.points))\nplot(array.first(pl.points).index)\n", &RunOptions::default(), &[5]);
 }
+
+#[test]
+fn linked_chart_copies_and_single_point_reads_match_the_host() {
+    assert_source_matches("indicator(\"Copies\")\nvar l = line.new(-10000, high, 0, low)\nc = line.copy(l)\nc.set_x1(bar_index)\nc.set_x2(bar_index + 1)\npl = polyline.new(array.from(chart.point.now(close), chart.point.from_index(bar_index + 2, low)))\nfloat total = 0\nfor i = 0 to pl.points.size() - 1\n    total += pl.points.get(i).price\n    p = pl.points.get(i)\n    p.price := 0\nplot(total)\nplot(pl.points.last().index)\nplot(line.get_x1(c))\n", &RunOptions::default(), &[5]);
+}

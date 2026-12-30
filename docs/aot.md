@@ -1071,12 +1071,14 @@ runs; every other request is refused. The certificates
 - `RegisterDrawing`, only immediately after a certified drawing `NewObject`
   in the same basic block (the `*.new` lowering): its operand is the fresh
   reference that `NewObject` pushed, and pop-then-push cannot overflow.
-  For labels, lines and boxes, a literal `xloc.bar_time` or a proof that
-  every index fits the drawing window on every admitted bar is also
-  required. The proof accepts missing coordinates, in-range integer
-  literals and bounded offsets from `bar_index`. A polyline needs the host
-  to inspect its points. The separate signal slice described below can
-  still discard display-only code and its errors.
+  Labels, lines and boxes keep the VM's range check of `xloc.bar_index`
+  coordinates. A literal `xloc.bar_time`, a missing coordinate, an in-range
+  literal and a bounded offset from `bar_index` need none. For any other
+  coordinate the module compares the value with the bar itself and stops on
+  the VM's bar and instruction, with status 7 (`HEAP_REROUTE`) and the
+  message `Indicator failure: native heap error`. A polyline with points
+  needs the host. The separate signal slice described below can still
+  discard display-only code and its errors.
 - `NewObject` of that constructor pattern, as a program-level certificate.
   The erased site still charges `exec_new_object`'s fuel extra
   (`field_count - 1` after the dispatch unit), so fuel runs out at the same

@@ -3464,6 +3464,9 @@ struct Vm {
     /// How far the feed has been checked against its day session, for a chart
     /// bar past its end ([`Vm::session_bar_open`]).
     session_scan: resample::SessionScan,
+    /// Reads of a polyline's points that need no copy, by instruction
+    /// ([`Vm::only_reads_a_number`]).
+    number_reads: HashMap<usize, bool>,
     /// Memoized compiled regex patterns for `str.match`. Most patterns are
     /// const strings; caching keeps the per-bar pure-call path cheap while
     /// still allowing dynamic series string patterns.
@@ -6276,6 +6279,7 @@ impl Vm {
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
             session_scan: resample::SessionScan::default(),
+            number_reads: HashMap::new(),
             regex_memo: HashMap::new(),
             regex_memo_bytes: 0,
             string_bytes_allocated: 0,
@@ -17883,6 +17887,7 @@ impl Vm {
             pivot_states: std::mem::take(&mut st.pivot_states),
             time_func_memo: std::mem::take(&mut st.time_func_memo),
             session_scan: st.session_scan,
+            number_reads: HashMap::new(),
             regex_memo: std::mem::take(&mut st.regex_memo),
             regex_memo_bytes: st.regex_memo_bytes,
             string_bytes_allocated: st.string_bytes_allocated,

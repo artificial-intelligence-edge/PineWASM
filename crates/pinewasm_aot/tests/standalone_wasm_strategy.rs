@@ -6079,35 +6079,97 @@ fn mixing_result_formats_on_one_instance_leaks_nothing() {
     }
 }
 
+/// A strategy that is compiled whole erases its drawings, but not the range check
+/// of a drawing's coordinates. It compiles whatever the coordinates are, and stops on
+/// the interpreter's bar and instruction, or gives the interpreter's results.
 #[test]
-fn an_unsliced_standalone_projection_cannot_hide_a_drawing_index_error() {
-    for (drawing, safe) in [
-        ("label.new(bar_index, high)", true),
-        (
-            "line.new(bar_index - 10000, low, bar_index + 500, high)",
-            true,
-        ),
-        (
-            "box.new(time, high, time + 1000000, low, xloc=xloc.bar_time)",
-            true,
-        ),
-        ("line.new(bar_index - 10001, low, bar_index, high)", false),
-        ("line.new(bar_index, low, bar_index + 501, high)", false),
-        ("label.new(501, high)", false),
-        ("box.new(time, high, time + 1, low)", false),
-        ("label.new(bar_index + input.int(1), high)", false),
-        (
-            "label.new(close > open ? bar_index : bar_index + 501, high)",
-            false,
-        ),
+fn an_erased_drawing_still_checks_its_index_coordinates() {
+    let bars = &synthetic_bars()[..64];
+    let data = market_data(bars);
+    let mut input: serde_json::Value = serde_json::from_str(&wire(bars)).unwrap();
+    input["include_results"] = true.into();
+    for (drawing, stops) in [
+        ("label.new(bar_index, high)", None),
+        ("line.new(bar_index - 10000, low, bar_index + 500, high)", None),
+        ("box.new(time, high, time + 1000000, low, xloc=xloc.bar_time)", None),
+        ("label.new(bar_index + input.int(1), high)", None),
+        ("var int start = bar_index\nlabel.new(start, high)", None),
+        ("var int start = na\nif bar_index % 7 == 3\n    start := bar_index\nbox.new(start, high, bar_index, low)", None),
+        ("label.new(bar_index % 2 == 0 ? na : bar_index, high)", None),
+        ("t = bar_index % 2 == 0\nlabel.new(t ? time : bar_index, high, xloc=t ? xloc.bar_time : xloc.bar_index)", None),
+        // The interpreter drops the fraction that an int division keeps.
+        ("label.new(bar_index + 1001 / 2, high)", None),
+        ("label.new(bar_index + 1003 / 2, high)", Some(0)),
+        ("line.new(bar_index - 10001, low, bar_index, high)", Some(0)),
+        ("line.new(bar_index, low, bar_index + 501, high)", Some(0)),
+        ("label.new(501, high)", Some(0)),
+        ("label.new(505, high)\nplot(close)", Some(0)),
+        ("if bar_index == 9\n    label.new(510, high)", Some(9)),
+        ("box.new(time, high, time + 1, low)", Some(0)),
+        ("label.new(bar_index < 20 ? bar_index : bar_index + 501, high)", Some(20)),
+        ("label.new(bar_index < 20 ? bar_index : 9223372036854775807, high)", Some(20)),
+        ("label.new(bar_index < 20 ? bar_index : -9223372036854775807, high)", Some(20)),
+        ("t = bar_index < 20\nlabel.new(time, high, xloc=t ? xloc.bar_time : xloc.bar_index)", Some(20)),
+        ("t = bar_index < 20\nlabel.new(time, high, xloc=t ? xloc.bar_time : na)", Some(20)),
     ] {
         let program = compile_csil(&format!(
-            "strategy(\"Coordinates\")\n{drawing}\nif close > open\n    strategy.entry(\"L\", strategy.long)\n"
+            "strategy(\"Coordinates\")\n{drawing}\nif close > open\n    strategy.entry(\"L\", strategy.long)\nelse\n    strategy.close(\"L\")\n"
         ));
-        let result = compile_standalone_wasm_program(&program, &strategy_options());
-        assert_eq!(result.is_ok(), safe, "{drawing}: {:?}", result.err());
+        let expected = run(&program, &data, &RunOptions::default());
+        let error = expected.errors.first();
+        assert_eq!(error.and_then(|error| error.bar_index), stops, "{drawing}: {error:?}");
+        let wasm = compile_standalone_wasm_program(&program, &strategy_options())
+            .unwrap_or_else(|error| panic!("{drawing}: {error:?}"));
+        let mut instance = StandaloneWasm::new(&wasm);
+        let result = instance.evaluate(&input.to_string());
+        if let Some(error) = error {
+            assert_eq!(error.kind, pinewasm_vm::RuntimeErrorKind::Unsupported);
+            assert_eq!(result.expect_err(drawing), "Indicator failure: native heap error");
+            let header = |offset: u32| {
+                let memory = instance.memory.data(&instance.store);
+                let cell = &memory[offset as usize..offset as usize + 4];
+                u32::from_le_bytes(cell.try_into().unwrap())
+            };
+            assert_eq!(Some(header(pinewasm_aot::header::OFF_ERR_BAR)), error.bar_index);
+            // A module that carries a fraction has more instructions.
+            if !drawing.contains(" / ") {
+                assert_eq!(
+                    Some(header(pinewasm_aot::header::OFF_ERR_PC)),
+                    error.instruction_offset,
+                    "{drawing}"
+                );
+            }
+        } else {
+            let out = result.unwrap_or_else(|error| panic!("{drawing}: {error}"));
+            assert_full_strategy_results(&serde_json::from_slice(&out).unwrap(), &expected);
+        }
         // A signal slice intentionally discards display-only failures.
         compile_standalone_wasm_program_with_config(&program, &strategy_options(), &sliced())
             .unwrap_or_else(|error| panic!("sliced {drawing}: {error:?}"));
     }
+}
+
+#[test]
+fn an_erased_drawing_stops_when_a_fixed_coordinate_falls_out_of_range() {
+    let bars: Vec<Bar> = (0..10_003)
+        .map(|i| Bar {
+            time: BAR0_TIME + i * MS_PER_DAY,
+            open: 10.0,
+            high: 12.0,
+            low: 9.0,
+            close: 11.0,
+            volume: 1.0,
+        })
+        .collect();
+    let program = compile_csil(
+        "strategy(\"Old\")\nvar int start = bar_index\nlabel.new(start, high)\nif close > open\n    strategy.entry(\"L\", strategy.long)\n",
+    );
+    let expected = run(&program, &market_data(&bars), &RunOptions::default());
+    assert_eq!(expected.errors[0].bar_index, Some(10_001));
+    let wasm = compile_standalone_wasm_program(&program, &strategy_options()).unwrap();
+    let mut instance = StandaloneWasm::new(&wasm);
+    instance
+        .evaluate(&wire(&bars[..10_001]))
+        .expect("every coordinate fits");
+    assert!(instance.evaluate(&wire(&bars)).is_err());
 }
