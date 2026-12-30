@@ -526,3 +526,56 @@ fn a_realtime_tick_sorts_the_confirmed_order_again() {
     assert_eq!(last(&[9.0, 1.0]), last(&[1.0]));
     assert_eq!(last(&[1.0, 9.0, 1.0, 9.0]), last(&[9.0]));
 }
+
+#[test]
+fn field_errors_name_the_declared_type_and_mark_the_field() {
+    let library = "//@version=6\nlibrary(\"L\")\nexport type T\n    int n\n    bool b\n".to_owned();
+    let libraries = [("me/L/1".to_owned(), library)];
+    for (call, text, marked) in [
+        (
+            "a.sort(sort_field = \"zz\")",
+            "`zz` is not a field of `T`",
+            "\"zz\"",
+        ),
+        (
+            "a.sort(sort_field = \"b\")",
+            "cannot sort `T` by `b`",
+            "\"b\"",
+        ),
+        (
+            "i = a.binary_search(1, 1)",
+            "cannot search `T` by `b`",
+            "1)",
+        ),
+        ("a.sort(order.ascending, 9)", "out of range for `T`", "9"),
+    ] {
+        let script = format!("//@version=6\nindicator(\"T\")\nimport me/L/1 as l\na = array.from(l.T.new(1, true))\n{call}\nplot(1)\n");
+        let result = pinewasm_compiler::compile_with_libraries(
+            &script,
+            &libraries,
+            CompileOptions::default(),
+        );
+        let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
+        assert_eq!(errors.len(), 1, "{call}: {:?}", result.diagnostics);
+        assert!(
+            errors[0].message.contains(text),
+            "{call}: {}",
+            errors[0].message
+        );
+        let start = errors[0].primary_span().expect("a span").start as usize;
+        assert!(
+            script[start..].starts_with(marked),
+            "{call}: {}",
+            &script[start..]
+        );
+    }
+}
+
+#[test]
+fn an_untyped_missing_field_is_reported_once() {
+    rejected(
+        "xs = array.from(Entry.new(1))\nxs.sort(sort_field = na)",
+        "E0220",
+        "na",
+    );
+}

@@ -2121,8 +2121,17 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> Option<(usize, Type)> {
         let callee = func.name();
+        // A library type carries its unit in its name. Show what was declared.
+        let shown = type_name
+            .strip_prefix("@lib")
+            .and_then(|rest| rest.split_once('.'))
+            .map_or(type_name, |(_, declared)| declared);
+        let field_span = arg.map_or(span, |arg| arg.value.span());
         let sort_field = if let Some(arg) = arg {
             let field = self.analyze_expr(&arg.value);
+            if field.ty.is_error() {
+                return None;
+            }
             self.defer_temporal_fixedness_at(&field, callee, "sort_field", arg.value.span());
             if field.qualifier != Qualifier::Const {
                 self.error(
@@ -2156,7 +2165,7 @@ impl<'r> Analyzer<'r> {
                     else {
                         self.error(
                             codes::E0234,
-                            format!("`{name}` is not a field of `{type_name}`"),
+                            format!("`{name}` is not a field of `{shown}`"),
                             arg.value.span(),
                             "use the exact identifier of a declared field",
                         );
@@ -2205,21 +2214,26 @@ impl<'r> Analyzer<'r> {
         else {
             self.error(
                 codes::E0234,
-                format!("`{callee}` field index {sort_field} is out of range for `{type_name}`"),
-                span,
+                format!("`{callee}` field index {sort_field} is out of range for `{shown}`"),
+                field_span,
                 "the index must identify a declared field",
             );
             return None;
         };
         if !matches!(field.ty, Type::Int | Type::Float | Type::String) {
+            let action = if callee.contains("search") {
+                "search"
+            } else {
+                "sort"
+            };
             self.error(
                 codes::E0234,
                 format!(
-                    "`{callee}` cannot sort `{type_name}` by `{}` because it has type {}",
+                    "`{callee}` cannot {action} `{shown}` by `{}` because it has type {}",
                     field.name,
                     field.ty.describe()
                 ),
-                span,
+                field_span,
                 "sort fields must be int, float, or string",
             );
             return None;
