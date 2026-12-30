@@ -13279,7 +13279,10 @@ impl Vm {
                 }
             }
             PureFunc::StrMatch => Some(string_len(0)),
-            PureFunc::StrFormatTime => Some(string_len(1).saturating_mul(8).saturating_add(64)),
+            PureFunc::StrFormatTime => Some(match args.get(1) {
+                Some(Value::String(pattern)) => session::format_time_bytes(pattern),
+                _ => 64,
+            }),
             PureFunc::TimeframeFromSeconds => Some(64),
             PureFunc::Ticker(_) => Some(
                 args.iter()
@@ -13759,11 +13762,14 @@ impl Vm {
                     Some(_) => pinewasm_hir::STR_FORMAT_TIME_DEFAULT_FORMAT,
                 };
                 // timezone: optional; default `syminfo.timezone`. na -> na.
-                let off = match self.calendar_zone(args.get(2), pc)? {
-                    Some(zone) => session::offset_at_ms(&zone, time),
-                    None => return Ok(Value::Na),
+                let Some(zone) = self.calendar_zone(args.get(2), pc)? else {
+                    return Ok(Value::Na);
                 };
-                Value::String(format_time_string(time, format, off))
+                let name = match args.get(2) {
+                    Some(Value::String(id)) => id,
+                    _ => &self.data.syminfo.timezone,
+                };
+                Value::String(format_time_string(time, format, &zone, name))
             }
             PureFunc::StrSubstring => {
                 let source = self.pure_str(func, &args[0], pc)?;

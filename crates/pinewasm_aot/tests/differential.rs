@@ -2941,6 +2941,22 @@ fn cumulative_string_budget_persists_across_aot_host_calls() {
 }
 
 #[test]
+fn time_format_fields_track_the_instant_in_hosted_wasm() {
+    let source = r#"//@version=6
+indicator("Zone names")
+t = 1710053999000 + bar_index * 1000
+s = str.format_time(t, "EEE MMM d HH:mm z", "America/New_York")
+plot(s == "Sun Mar 10 01:59 EST" ? 1 : s == "Sun Mar 10 03:00 EDT" ? 2 : 0)
+plot(str.length(str.format_time(t, "YYYY-ww Z XXX zzzz", "Australia/Sydney")))
+"#;
+    differential_with(
+        source,
+        &synthetic_data(4),
+        "format_time across spring transition",
+    );
+}
+
+#[test]
 fn matrix_structural_array_results_cross_host_vm_without_type_loss() {
     let source = "indicator(\"M\")\n\
                   ints = matrix.new<int>(2, 2, 9007199254740993)\n\
