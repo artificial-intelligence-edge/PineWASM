@@ -3279,6 +3279,10 @@ pub struct HirExpr {
     pub span: Span,
 }
 
+/// The largest documented number of unique requests for one script.
+/// The portable compiler and runtime have no account tier to consult.
+pub const MAX_UNIQUE_REQUESTS: usize = 64;
+
 /// The longest timeframe of a request, 36,600 days, in seconds.
 pub const MAX_REQUEST_TIMEFRAME_SECONDS: i64 = 100 * 366 * 86_400;
 

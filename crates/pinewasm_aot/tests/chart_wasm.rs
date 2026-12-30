@@ -4422,3 +4422,26 @@ plot(label.get_y(survivor))
 "#;
     assert_source_matches(source, &RunOptions::default(), &[1, 2, 5]);
 }
+
+#[test]
+fn linked_unique_request_limit_follows_the_taken_branch() {
+    let calls = (0..64)
+        .map(|i| format!("request.security('X:T{i}','D',close)"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let source=format!("//@version=6\nindicator('Limit')\nplot({calls}+(bar_index>0?request.dividends('X:T0'):0.))\n");
+    let options = RunOptions::default();
+    let program = compile_csil(&source);
+    let module = compile_chart_wasm_program(&program).expect("linked chart");
+    for (bars, expected) in [(1, Agreement::Finished), (3, Agreement::Stopped)] {
+        let data = synthetic_data(bars);
+        let reference = run(&program, &data, &options);
+        if bars == 3 {
+            assert_eq!(reference.errors.len(), 1);
+            assert_eq!(reference.errors[0].bar_index, Some(1));
+            assert!(reference.errors[0].message.contains("64 unique"));
+        }
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, &source), expected);
+    }
+}

@@ -182,12 +182,15 @@ impl Vm {
                 pc,
                 budget,
             ),
-            CsilInstr::ReadRequest { func: _, selector } => self.exec_read_request(selector, pc),
+            CsilInstr::ReadRequest { func: _, selector } => {
+                self.exec_read_request(selector, pc, budget)
+            }
             CsilInstr::BuildFootprint { selector } => {
                 let value = self.build_footprint(selector, pc)?;
                 self.push(value, pc)
             }
             CsilInstr::ReadSecurityLowerTf { selector } => {
+                self.count_intrabars(selector, pc, budget)?;
                 let value = self.build_security_lower_tf(selector, pc)?;
                 self.push(value, pc)
             }
@@ -1495,10 +1498,20 @@ impl Vm {
             spec.calendar_months,
             pc,
         )?;
+        self.prepare_request_counts(pc, budget)?;
         if let Some(selector) = spec.selector {
             if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
                 return self.push(value, pc);
             }
+        } else {
+            self.count_chart_price(
+                Some(source),
+                htf_seconds,
+                calendar,
+                spec.gaps_on,
+                spec.lookahead_on,
+                pc,
+            )?;
         }
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security(
@@ -1528,10 +1541,20 @@ impl Vm {
             spec.calendar_months,
             pc,
         )?;
+        self.prepare_request_counts(pc, budget)?;
         if let Some(selector) = spec.selector {
             if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
                 return self.push(value, pc);
             }
+        } else {
+            self.count_chart_price(
+                None,
+                htf_seconds,
+                calendar,
+                spec.gaps_on,
+                spec.lookahead_on,
+                pc,
+            )?;
         }
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security_expr(
@@ -1555,7 +1578,9 @@ impl Vm {
         &mut self,
         selector: &str,
         pc: usize,
+        budget: &mut u64,
     ) -> Result<(), RuntimeError> {
+        self.prepare_request_counts(pc, budget)?;
         let value = self.read_host_series(selector, None, pc)?;
         self.push(value.unwrap_or(Value::Na), pc)
     }
@@ -1576,6 +1601,8 @@ impl Vm {
         let timeframe =
             self.security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
         self.check_security_timeframe(timeframe.0, pc)?;
+        self.prepare_request_counts(pc, budget)?;
+        self.count_chart_price(None, timeframe.0, timeframe.1, gaps_on, lookahead_on, pc)?;
         let (program, output) = read;
         let read = crate::request_program::RequestProgramRead {
             program,

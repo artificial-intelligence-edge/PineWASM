@@ -10,6 +10,31 @@ use crate::temporal_fixedness::visit_expr;
 use crate::*;
 use pinewasm_hir::{DynamicSecurity, SecuritySymbol};
 
+/// A scalar computation has one expression tree, or none if a
+/// requested program evaluates it. A tuple becomes separate reads.
+fn price_feed(values: &[SecExpr], tuple: bool) -> Option<request_limit::Feed> {
+    match values {
+        [SecExpr::Plain(source)] if !tuple => Some(request_limit::Feed::Price(*source)),
+        [SecExpr::Compound(_) | SecExpr::Either(_, _)] | [] if !tuple => {
+            Some(request_limit::Feed::Computation)
+        }
+        [_, _, ..] if tuple => {
+            let mut fields = Vec::new();
+            for value in values {
+                let SecExpr::Plain(source) = value else {
+                    return None;
+                };
+                if fields.contains(source) {
+                    return None;
+                }
+                fields.push(*source);
+            }
+            Some(request_limit::Feed::PriceTuple(fields))
+        }
+        _ => None,
+    }
+}
+
 /// Who evaluates a requested expression.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Evaluator {
@@ -1260,6 +1285,24 @@ impl<'r> Analyzer<'r> {
         if !ok {
             return self.error_expr(span);
         }
+        let site = price_feed(&sec_exprs, tuple_result).map(|feed| request_limit::Site {
+            identity: request_limit::Identity {
+                symbol: external_symbol
+                    .as_ref()
+                    .filter(|_| {
+                        evaluator == Evaluator::Host && matches!(symbol_arg, ast::Expr::Str { .. })
+                    })
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty()),
+                seconds: htf_seconds.max(0),
+                months: calendar_months,
+                gaps: gaps_on,
+                lookahead: lookahead_on,
+            },
+            feed,
+        });
+        self.record_request(span, site);
+
         if dynamic {
             // An expression that needs a program, or that a loop changes, was
             // refused above: neither has a tree here.
@@ -3189,6 +3232,19 @@ impl<'r> Analyzer<'r> {
         if !ok || !self.copy_request_text(timeframe.as_str().len(), span) {
             return self.error_expr(span);
         }
+        self.record_request(
+            span,
+            Some(request_limit::Site {
+                feed: request_limit::Feed::Intrabars(source),
+                identity: request_limit::Identity {
+                    symbol: None,
+                    seconds: timeframe_seconds(timeframe.as_str()).max(0),
+                    months: None,
+                    gaps: false,
+                    lookahead: false,
+                },
+            }),
+        );
         let selector = format!("security_lower_tf/{symbol}/{timeframe}/{source:?}");
         HirExpr {
             kind: HirExprKind::ReadSecurityLowerTf { selector },
@@ -3696,6 +3752,7 @@ impl<'r> Analyzer<'r> {
                 }
             }
         }
+        self.record_request(span, request_limit::Site::external(func, &selector, span));
         HirExpr {
             kind: HirExprKind::ReadRequest { func, selector },
             ty: Type::Float,

@@ -2310,6 +2310,34 @@ selector.
 - **`lookahead_on` repaints**; it is deterministic here but
   still leaks the forming bucket's close backward.
 
+### Counting distinct requests
+
+The [documented request limit](https://www.tradingview.com/pine-script-docs/writing/limitations/#request-calls)
+depends on the user's plan. PineWASM has no account information and uses
+the largest allowance, **64**. Repeating the same call on another bar
+does not spend another request. Changing its symbol or timeframe can.
+
+- The compiler reports `E0242` if unconditional plots require more than
+  64 distinct calls. For example, summing 65 prices for different explicit
+  exchange-qualified symbols exceeds the limit. The same request in an
+  imported source counts separately. Tuple fields belong to one call.
+- The VM also checks executed reads, including changing prices and
+  selectors supplied by inputs. It stops at the call that first establishes
+  an excess (`Unsupported`). The counter starts afresh on each run of a
+  prepared program. An untaken branch spends nothing. A missing host series
+  can still count as a request.
+- The count is a lower bound. A short ticker may name a fully qualified
+  symbol. Equivalent period spellings such as `D` and `1D` share a count.
+  Fixed reads of several fields in compiled code can represent one tuple,
+  and distinct calculations in the same context can share a count.
+  Calls with ambiguous aliases, dependencies through loops and outputs
+  other than plots can therefore go uncounted. The compiler does not
+  enforce account-specific limits or the separate footprint allowance.
+
+Discovering feeds and authorizing a live read still use exact host keys.
+Even a discarded result can cause the VM to discover a feed. Neither an
+alias nor a discarded result grants permission to open a new live pair.
+
 ### Prices selected on each execution
 
 With dynamic requests enabled (the default), a `series string` can select the

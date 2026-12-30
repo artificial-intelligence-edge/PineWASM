@@ -441,10 +441,26 @@ fn invalid_named_bars_are_rejected_before_any_execution() {
 #[test]
 fn discovery_is_bounded_with_a_new_symbol_on_every_bar() {
     let data = super::data_from_close(&vec![1.0; 4097]);
-    let program = request("'X:' + str.tostring(bar_index)", "'1D'", "close");
-    let outcome = run(&program, &data, &RunOptions::default());
+    let symbol = "'X:' + str.tostring(bar_index)";
+    let observed = request(symbol, "'1D'", "close");
+    let outcome = run(&observed, &data, &RunOptions::default());
+    assert_eq!(outcome.requested_feeds.len(), 64);
+    assert_eq!(outcome.errors.len(), 1);
+    assert!(outcome.errors[0].message.contains("64 unique"));
+    assert_eq!(outcome.errors[0].bar_index, Some(64));
+
+    // A discarded value is still reported to the host. The independent
+    // discovery bound must remain in force even without a plotted price.
+    let discarded = compile(&format!(
+        "{HEAD}unused = request.security({symbol}, '1D', close)\nplot(close)\n"
+    ));
+    let outcome = run(&discarded, &data, &RunOptions::default());
     assert_eq!(outcome.requested_feeds.len(), 4096);
+    assert_eq!(outcome.errors.len(), 1);
     assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::Unsupported);
+    assert!(outcome.errors[0]
+        .message
+        .contains("4096 distinct feed contexts"));
     assert_eq!(outcome.errors[0].bar_index, Some(4096));
 }
 
