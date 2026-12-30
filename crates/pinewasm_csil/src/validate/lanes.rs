@@ -502,6 +502,7 @@ pub fn lane_pushes(
             }]
         }
         CsilInstr::ReadDynamicSecurity { .. }
+        | CsilInstr::ReadDynamicRequest { .. }
         | CsilInstr::ReadSecurity { .. }
         | CsilInstr::ReadRequest { .. } => vec![Tag::Is(Lane::F64)],
         CsilInstr::ReadSecurityExpr { expr, .. } => vec![if expr.result_is_bool() {

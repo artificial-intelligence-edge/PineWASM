@@ -229,6 +229,7 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::RuntimeError
         | CsilInstr::FootprintRowByPrice
         | CsilInstr::ReadDynamicSecurity { .. }
+        | CsilInstr::ReadDynamicRequest { .. }
         | CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::CopyObject { .. }
         | CsilInstr::GetField { .. }

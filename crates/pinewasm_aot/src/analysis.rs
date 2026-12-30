@@ -3150,6 +3150,7 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
         CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::ReadDynamicSecurity { .. }
+        | CsilInstr::ReadDynamicRequest { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. } => HostedAlloc::Unbounded,
         // A request program has a heap of its own, with what the host counts as left
@@ -5908,6 +5909,11 @@ impl<'p> TypeInference<'p> {
             }
             I::ReadDynamicSecurity { .. } => {
                 return Err(AotError::UnsupportedOpcode(crate::CHANGING_REQUEST.into()));
+            }
+            I::ReadDynamicRequest { func } => {
+                return Err(AotError::UnsupportedOpcode(crate::changing_identifiers(
+                    *func,
+                )));
             }
             I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequest { .. } => {
                 self.host_site[pc] = true;

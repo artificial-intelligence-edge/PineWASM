@@ -3050,16 +3050,16 @@ The scalar `request.*` functions that source data external to the chart feed —
 This network-free VM cannot fetch corporate actions, fundamentals, macro series,
 or fx rates, so rather than omit them each accepts the canonical parameter
 list, is typed as a `series float`, and lowers to the `READ_REQUEST` opcode.
-The const-selector and host-table boundaries below are deliberate subsets, not
+The host-table boundary below is a deliberate subset, not
 a claim that PineWASM implements each function's complete feed semantics.
 
 **Selector folding.** The analyzer folds identifying arguments into a stable
 key `member/arg0/arg1/…` (e.g. `financial/<TICKER>/<ITEM>/<PERIOD>`). The first
 ticker/symbol argument of dividends, splits, earnings, and financial requests
 may be `syminfo.ticker` or `syminfo.tickerid`, including unchanged aliases; the
-VM resolves it against the chart's actual symbol for each run. Other
-identifying arguments must be constant string literals; an unsupported dynamic
-identifier is `E0242`. Positional and named arguments bind against each
+VM resolves it against the chart's actual symbol for each run. Any other string that
+the compiler does not know is [read each time the call
+runs](#identifiers-read-on-each-execution). Positional and named arguments bind against each
 function's parameter list in the coverage matrix, including maximum arity and scalar
 types. Optional merge/invalid-symbol/currency/history-cap arguments are
 type-checked but otherwise remain host concerns: this interface returns the
@@ -3075,10 +3075,70 @@ table is a host input, a caller (or test) that _does_ have the data can supply i
 and get real values back — the implemented interface is deterministic and
 testable while data sourcing stays a host concern (matrix status: partial).
 
+### Identifiers read on each execution
+
+With dynamic requests enabled (the default), every `request.*()` parameter that
+names the data takes a `series string`
+([dynamic requests](https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/#dynamic-requests)).
+For the scalar functions these are the leading arguments: `symbol`, `financial_id` and
+`period` of `request.financial`, `ticker` and `field` of `request.dividends`,
+`request.earnings` and `request.splits`, `country_code` and `field` of
+`request.economic`, `from` and `to` of `request.currency_rate`, and `source` and
+`symbol` of `request.seed`.
+
+```pine
+//@version=6
+indicator("Alternating companies")
+x = bar_index % 2 == 0 ? "AAA" : "BBB"
+plot(request.financial(x, "TOTAL_REVENUE", "FQ"))
+```
+
+**The name.** The call puts its strings together when it runs, and reads the current
+bar of the series that the same constants name: `financial/AAA/TOTAL_REVENUE/FQ` and
+`financial/BBB/TOTAL_REVENUE/FQ` here
+(`each_function_looks_up_the_name_that_its_constants_give`). A call in a loop, a
+function or a branch names the series of that pass or call, and one that does not
+run names none. The arguments that name the data run once, in the order of the
+parameters. A call whose identifiers the compiler knows keeps its fixed name and
+the runtime version of its program. That includes the name of a constant, unless a
+loop around the call changes it.
+
+**Empty and missing identifiers.** An empty string is a part of the name like any
+other. `na` written as the identifier is `E0242`. One that is `na` in the run
+names no data: the run stops at that bar with `Unsupported`, or the call gives `na` when
+its `ignore_invalid_symbol` (`ignore_invalid_currency`) is true. A series that the
+host did not supply is `na` in both cases, as for a constant name. The other
+optional arguments are type-checked and stay host concerns. Two equal currencies give 1
+and need no series.
+
+**Discovery.** `RunResult::requested_data` lists the names that these calls put
+together, in historical first-use order and each one once, with `supplied = false`
+for a series that `request_data` does not have. Supply it under that name and [run
+the program again](browser.md#supplying-named-series-on-demand). A call with a fixed
+name is not listed. A run lists at most 4,096 names, and a name takes at most 64
+KiB. More of either stops the run with `Unsupported`, and the memory limit of the
+run counts each name.
+
+**Realtime.** A live bar can read any name that a call of this kind put together on a
+historical bar. A new one stops the run with `Unsupported`, because a script must
+[request all of its data on historical
+bars](https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/#dynamic-requests).
+
+**Without dynamic requests.** `dynamic_requests = false` makes a `series string`
+`E0242`. A string that is fixed for the run, such as an `input.symbol()`, is accepted.
+
+These programs need runtime ABI 8 and the interpreter. The compiled routes refuse
+them with the name of the function. Three points are assumptions, because the manual
+does not settle them: that a missing identifier counts as an invalid symbol, that the
+strings are compared as they are (`"usd"` and `"USD"` are two currencies), and that a
+live bar may use a name that only another call has read.
+
+### `request.seed` and `request.security_lower_tf`
+
 **`request.seed` (MISC).** `request.seed(source, symbol, expression,
 ignore_invalid_symbol?, calc_bars_count?)` is a scalar
 host-or-default interface reusing the `READ_REQUEST` path: the `source`/`symbol`
-constant strings fold into a `seed/…` selector read from `request_data`
+strings form a `seed/…` selector read from `request_data`
 (host-or-default `na`); the required numeric `expression` and optional trailing
 parameters are type-checked, but the value comes from the host table (no
 second-`CsilFunction` execution — data sourcing is a host concern).

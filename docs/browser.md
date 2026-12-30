@@ -194,7 +194,9 @@ The authoritative field definitions and defaults live in
 visual lanes, fill bands, drawings, logs, alerts, optional strategy results,
 bar counts, optional realtime traces, and timing data. It includes
 [`requestedFeeds`](#supplying-feeds-on-demand) when the script runs a
-per-execution price request. A language-level `na` is serialized as `null`.
+per-execution price request, and
+[`requestedData`](#supplying-named-series-on-demand) when another request names its
+data while the script runs. A language-level `na` is serialized as `null`.
 
 ## Wire rules
 
@@ -389,6 +391,30 @@ The three-run limit is specific to this example. Set limits on attempts, rows
 and bytes, and stop when the host cannot supply another pair. The script
 controls the names. Let the host decide which symbols and periods it can
 serve.
+
+## Supplying named series on demand
+
+`request.financial`, `request.dividends`, `request.earnings`, `request.splits`,
+`request.economic`, `request.currency_rate` and `request.seed` can [take identifiers
+that change while the script runs](runtime.md#identifiers-read-on-each-execution). Each
+name is a key of `market.requestData`, the same one that constant identifiers
+give, such as `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`. The interpreter reads a
+missing one as `na` and reports it in `result.requestedData`, as `{ name, supplied }`. The
+field is absent when no call named its data in the run. Supply one number for each
+chart bar under that name and run the same program again:
+
+```ts
+const result = runProgram(program, { ...chart, requestData });
+for (const { name, supplied } of result.requestedData ?? []) {
+  if (!supplied) requestData.set(name, await loadSeries(name));
+}
+```
+
+A new value can change what the script asks for next, so repeat this with a limit on
+the attempts, as for [feeds](#supplying-feeds-on-demand). The script controls the names.
+Let the host decide which ones it can serve. A host that does not read
+`requestedData` sees the same `na` values as for a constant name that it does not
+supply. Requests with constant identifiers are not listed.
 
 ## Series for symbols that are worked out in the run
 

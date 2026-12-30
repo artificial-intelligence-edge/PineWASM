@@ -512,7 +512,7 @@ impl<'r> Analyzer<'r> {
     ///
     /// Every part that is looked at is added to `parts`. What an `if`, a `switch`, a
     /// loop or a method call holds is not: it hoists whatever that is.
-    fn finds_hoisting(&self, expr: &ast::Expr, parts: &mut HoistingParts) -> bool {
+    pub(crate) fn finds_hoisting(&self, expr: &ast::Expr, parts: &mut HoistingParts) -> bool {
         #[cfg(test)]
         tests::SEARCHED.set(tests::SEARCHED.get() + 1);
         // No operand is left out once one of them hoists, because each is looked
@@ -603,7 +603,11 @@ impl<'r> Analyzer<'r> {
     ///
     /// Each part is visited once, and none of those that `settled` says are
     /// done. Returns what is known about `value` now.
-    fn capture_order_sensitive(&mut self, value: &mut HirExpr, settled: Settled) -> Settled {
+    pub(crate) fn capture_order_sensitive(
+        &mut self,
+        value: &mut HirExpr,
+        settled: Settled,
+    ) -> Settled {
         if settled.is_whole() {
             #[cfg(test)]
             tests::assert_settled(value);

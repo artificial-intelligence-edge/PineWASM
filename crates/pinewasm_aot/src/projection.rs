@@ -1869,6 +1869,7 @@ fn may_allocate(instr: &CsilInstr) -> bool {
             | CsilInstr::CallCollection { .. }
             | CsilInstr::ReadDrawingsAll { .. }
             | CsilInstr::ReadDynamicSecurity { .. }
+            | CsilInstr::ReadDynamicRequest { .. }
             | CsilInstr::ReadSecurity { .. }
             | CsilInstr::ReadSecurityExpr { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }

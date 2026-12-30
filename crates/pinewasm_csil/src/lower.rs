@@ -901,7 +901,8 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
     finish_ta_input_tables(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 7 for per-bar prices,
+/// The lowest runtime ABI an assembled program needs: 8 for a scalar request
+/// whose identifiers are read per execution, 7 for per-bar prices,
 /// 6 for a request whose symbol the run works out, or whose timeframe
 /// older runtimes cannot, 5 for a request program, 4 for call-validated
 /// lengths, 3 for a calculated TA
@@ -915,6 +916,9 @@ pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
             .iter()
             .flat_map(|function| function.code.iter())
     };
+    if code().any(|instr| matches!(instr, CsilInstr::ReadDynamicRequest { .. })) {
+        return crate::DYNAMIC_REQUEST_ABI_VERSION;
+    }
     if code().any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. })) {
         return crate::DYNAMIC_SECURITY_ABI_VERSION;
     }
@@ -1715,6 +1719,9 @@ impl LowerCtx {
             | MirInstr::ReadDrawingsAll { dst, .. }
             | MirInstr::WindowMean { dst, .. } => self.check_fresh(0, *dst, span),
             MirInstr::ReadDynamicSecurity { dst, .. } => self.check_fresh(2, *dst, span),
+            MirInstr::ReadDynamicRequest { dst, args, .. } => {
+                self.check_fresh(args.len(), *dst, span)
+            }
             MirInstr::CallPivotPointLevels { dst, args, .. } => {
                 check_count(args.len(), span)?;
                 self.check_fresh(args.len(), *dst, span)
@@ -1938,6 +1945,13 @@ impl LowerCtx {
             } => {
                 self.pop_values_rev(args, span)?;
                 self.emit(CsilInstr::ReadDynamicSecurity { spec: *spec }, span);
+                self.push_value(*dst);
+            }
+            MirInstr::ReadDynamicRequest {
+                dst, func, args, ..
+            } => {
+                self.pop_values_rev(args, span)?;
+                self.emit(CsilInstr::ReadDynamicRequest { func: *func }, span);
                 self.push_value(*dst);
             }
             MirInstr::ReadSecurity {

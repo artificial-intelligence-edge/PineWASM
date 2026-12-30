@@ -62,7 +62,7 @@ surface lives at its crate root and is grouped as follows:
 | Artifact and version identity | `Program`, `COMPILER_VERSION`, `VersionInfo`, `version_info`, and `rendering_contract` |
 | Builtin metadata | `builtin_catalog`: the builtin tables the compiler consults (registry signatures, TA engine signatures, collection call surfaces, drawing-call overloads, builtin series, namespaced constants, type casts, `footprint`/`volume_row` accessors, `strategy()` declaration parameters) as one JSON document, each table under its own key. Calls analyzed without a table (`request.footprint`, `library()`, `footprint.get_row_by_price`) are not listed. Its layout is versioned by `formatVersion` and is tooling metadata, not a stable host contract |
 | Host inputs and controls | `MarketData`, `RequestTimeframeBars`, `SymInfo`, `UpcomingEvents`, `HostFootprint`, `HostVolumeRow`, `RunOptions`, `RealtimeSim`, `Tick`, input metadata/override types, external-source types, strategy overrides, and default resource-limit constants |
-| Host outputs and failures | `RequestedFeed`, diagnostics/source locations, `Value`/`HandleId`, plot/visual/fill metadata and lanes, drawings, logs, alerts, strategy outcomes/report types, VM profiles, and runtime error types |
+| Host outputs and failures | `RequestedFeed`, `RequestedData`, diagnostics/source locations, `Value`/`HandleId`, plot/visual/fill metadata and lanes, drawings, logs, alerts, strategy outcomes/report types, VM profiles, and runtime error types |
 
 `MarketData::validate` exposes the same lane and metadata checks that the
 interpreter and incremental-session constructors apply before execution. A
@@ -74,7 +74,9 @@ inspect `RunResult::requested_feeds` after a successful run. To supply a missing
 pair, add its `RequestTimeframeBars` under the exact symbol and timeframe in
 `MarketData::request_feeds` and call `run_program` again. Both collections
 default to empty on deserialization. Rust callers that spell out every field
-in a struct literal must add the new fields.
+in a struct literal must add the new fields. For [identifiers read on each
+execution](runtime.md#identifiers-read-on-each-execution), `RunResult::requested_data`
+names the missing entries of `MarketData::request_data` in the same way.
 
 <details>
 <summary>Exact supported compiler-root item manifest</summary>
@@ -154,6 +156,7 @@ reexport PolyPointDto = pinewasm_vm::PolyPointDto
 reexport Program = pinewasm_csil::CsilProgram
 reexport RealtimeSim = pinewasm_vm::RealtimeSim
 reexport RequestTimeframeBars = pinewasm_vm::RequestTimeframeBars
+reexport RequestedData = pinewasm_vm::RequestedData
 reexport RequestedFeed = pinewasm_vm::RequestedFeed
 reexport RunOptions = pinewasm_vm::RunOptions
 reexport RuntimeError = pinewasm_vm::RuntimeError
@@ -439,6 +442,8 @@ field RequestTimeframeBars::open
 field RequestTimeframeBars::time
 field RequestTimeframeBars::time_close
 field RequestTimeframeBars::volume
+field RequestedData::name
+field RequestedData::supplied
 field RequestedFeed::supplied
 field RequestedFeed::symbol
 field RequestedFeed::timeframe
@@ -465,6 +470,7 @@ field RunResult::logs
 field RunResult::plots
 field RunResult::profile
 field RunResult::realtime_trace
+field RunResult::requested_data
 field RunResult::requested_feeds
 field RunResult::run_ms
 field RunResult::runtime_errors

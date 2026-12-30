@@ -119,6 +119,10 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
 
+/// A scalar `request.*` call that reads its identifiers from the stack, and a run
+/// that lists the host series it asked for.
+pub const DYNAMIC_REQUEST_ABI_VERSION: u32 = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
     pub magic: String,
@@ -1207,6 +1211,12 @@ pub enum CsilInstr {
     ReadDynamicSecurity {
         spec: pinewasm_hir::DynamicSecurity,
     },
+
+    /// Pop a bool, then the strings of [`RequestFunc::identifiers`], last one first.
+    /// Push the current bar's value of the host series that they name.
+    ReadDynamicRequest {
+        func: RequestFunc,
+    },
 }
 
 // Each instruction of a program takes the room of the largest one, and the limits on
@@ -1296,6 +1306,10 @@ impl CsilInstr {
             CsilInstr::ReadDynamicSecurity { .. }
             | CsilInstr::EmaSimpleDynamic { .. }
             | CsilInstr::WindowPivotDynamic { .. } => Fixed { pops: 2, pushes: 1 },
+            CsilInstr::ReadDynamicRequest { func } => Fixed {
+                pops: func.identifiers().len() as u32 + 1,
+                pushes: 1,
+            },
             CsilInstr::Dup => Fixed { pops: 1, pushes: 2 },
             CsilInstr::Pop
             | CsilInstr::StoreUserSlotCurrent { .. }

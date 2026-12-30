@@ -844,8 +844,9 @@ An `CsilProgram` contains:
   the output count, an int or bool output whose plot takes anything but such a
   value, and an input that differs from the one it stands for. A program with an
   entry needs at least runtime ABI 5. Other requests in the same program
-  may require [ABI 6](#symbols-and-timeframes-that-are-worked-out-in-the-run)
-  or [ABI 7](#per-execution-price-requests). The field is absent when empty.
+  may require [ABI 6](#symbols-and-timeframes-that-are-worked-out-in-the-run),
+  [ABI 7](#per-execution-price-requests) or
+  [ABI 8](#per-execution-identifiers). The field is absent when empty.
   Bare `time_close` uses the existing `READ_BUILTIN` or
   `READ_BUILTIN_DYNAMIC` instruction on the requested clock. Older validators
   that disallow this series in a request reject these programs even at ABI 5.
@@ -1007,6 +1008,22 @@ The dedicated `READ_SECURITY_LOWER_TF` opcode builds its `array<float>` from
 `MarketData::security_lower_tf_data`; this network-free VM does not invent
 intrabar decomposition, so a missing host entry yields an empty array.
 
+#### Per-execution identifiers
+
+`READ_DYNAMIC_REQUEST { func }` (`ReadDynamicRequest` in a serialized program) is
+the form of `READ_REQUEST` for a call with an identifier that the compiler does not
+know. It consumes the strings that name the data, pushed in parameter order (three for
+`request.financial`, two for the others), and then a bool that says whether a missing
+one gives `na` instead of an error. It joins the strings to the key that `READ_REQUEST`
+has for the same constants, and returns a float or `na`. The [runtime
+contract](runtime.md#identifiers-read-on-each-execution) covers discovery and the
+limits.
+
+A program containing this instruction requires runtime ABI 8, also when it has a
+per-execution price request. The validator rejects ABI 8 without this instruction. The
+version is exposed as `renderingContract().programRuntimeAbi.dynamicRequests`. The
+native AOT, linked chart and standalone WebAssembly compilers reject this opcode.
+
 ### Opcode table (version 2)
 
 Conventions: binary operators pop `rhs` then `lhs` and push the result;
@@ -1033,6 +1050,7 @@ Semantics are as implemented by `pinewasm_vm`.
 | `READ_INPUT input` | input id | 0→1 | Push the value of `inputs[input]`, resolved from the host override map (`RunOptions.inputs`, keyed by id) or the declared default. The pushed abstract type is fixed by the declaration's kind (`Int`/`F64`/`Bool`/`Str`/`Color`, `F64` for `input.source`, `Int` for `input.time` and `input.enum`, `F64` for `input.price`); the validator reads it from the `inputs` table. An out-of-range `input` is rejected by the validator and is `InvalidProgram` at runtime. For `input.source` the value is the selected builtin series' current-bar sample. **Metering:** costs a push (no window scan). |
 | `READ_SECURITY selector source htf_seconds gaps_on lookahead_on` | optional host selector, builtin series, HTF length (s), two mode flags | 0→1 | Push the `request.security` value for the current bar. With no selector, read builtin series `source` over the chart feed resampled to `htf_seconds`, mapped back onto this chart bar honoring `gaps_on`/`lookahead_on`; `gaps_on` yields `na` between HTF closes and `lookahead_on` reads the still-forming bucket (repaints). With a selector, read `MarketData::request_data[selector]` for the current bar (`security/<symbol>/<timeframe>/<source>`), using `na` for missing/non-finite/out-of-range host samples; a symbol that is worked out to be the chart's reads the chart feed. Always a float. Only a float-producing `source` reaches here (the analyzer rejects the rest). The VM memoizes same-feed back-mapped series per `(source, htf_seconds, gaps_on, lookahead_on)` site, so same-feed resampling runs once per run. **Metering:** costs 1 unit. |
 | `READ_DYNAMIC_SECURITY spec` | price source, symbol kind, chart timeframe and two mode flags | 2→1 | Read the selected price at the current bar. Operand text, retained contexts and host bar mapping count against the run budgets. |
+| `READ_DYNAMIC_REQUEST func` | `request.*` interface tag | 3→1 or 4→1 | Read the current bar's value of the host series that the strings on the stack name. The text of the name counts against the execution budget at each call, and against the memory limit when it is new. |
 | `READ_SECURITY_EXPR selector expr htf_seconds gaps_on lookahead_on` | optional host selector, `HtfExpr` tree, HTF length (s), two mode flags | 0→1 | Evaluate the checked compound tree once per resampled bucket in a secondary context with independent TA and history slots, then map the results back to chart bars. Supports direct and stateful-expression history through `HtfExpr::History`; pushes float-or-`na`, or a bool for a `BoolResult` root. A selector is present when the run works the symbol out: another symbol than the chart's reads the host's series. **Metering:** costs 1 unit after the per-run memo is built. |
 | `READ_REQUEST_PROGRAM program.output htf_seconds gaps_on lookahead_on` | request program and its output, HTF length (s), two mode flags | 0→1 | Push the output's value for the current chart bar. The first read runs `request_programs[program]` over the resampled bars, with its own variables and state, and keeps every output for the run. After a live tick, the next read runs only the resampled bars that changed. The results map back to chart bars as for `READ_SECURITY`. The pushed type is the output's. An int output that an uneven `int / int` can reach carries the `fraction` mark, which the validator recomputes, and pushes the fraction. An int whose absolute value is 2^53 or more stops the run (`Unsupported`), because the program's float does not hold every int from there on. **Metering:** costs 1 unit after that first read, which costs what the program spent plus the mapping. |
 | `READ_REQUEST func selector` | `request.*` interface tag, selector string | 0→1 | Push the current bar's value from `MarketData::request_data` for scalar external-data calls, `request.seed`, or an external-symbol compound security expression. Selectors are canonical keys; corporate-action and financial requests may encode `syminfo.ticker`/`tickerid` for resolution against the current chart symbol per run. Missing, short, or non-finite host data yields `na`. The deprecated `request.quandl` tag is an accepted stub that always yields `na`. **Metering:** costs 1 unit. |

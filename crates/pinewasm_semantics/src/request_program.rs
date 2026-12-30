@@ -1978,6 +1978,7 @@ fn statement_effect(statement: &HirStmt) -> Option<String> {
 fn expression_effect(expr: &HirExpr) -> Option<String> {
     let name = match &expr.kind {
         HirExprKind::ReadDynamicSecurity { .. }
+        | HirExprKind::ReadDynamicRequest { .. }
         | HirExprKind::ReadSecurity { .. }
         | HirExprKind::ReadSecurityExpr { .. }
         | HirExprKind::ReadRequestProgram { .. }
@@ -2227,6 +2228,7 @@ impl Renumbered {
             | HirExprKind::Tuple { .. }
             // `check_request_statement` refused the others.
             | HirExprKind::ReadDynamicSecurity { .. } | HirExprKind::ReadSecurity { .. }
+            | HirExprKind::ReadDynamicRequest { .. }
             | HirExprKind::ReadSecurityExpr { .. }
             | HirExprKind::ReadRequestProgram { .. }
             | HirExprKind::ReadRequest { .. }

@@ -294,22 +294,24 @@ fn series_ticker_ids_require_dynamic_security() {
             "E0242",
         );
     }
-    for (body, code) in [
-        (
-            "plot(array.size(request.security_lower_tf(ticker.new(\"X\", s), \"1\", close)))",
-            "E0246",
+    rejected_with(
+        &format!(
+            "{prelude}plot(array.size(request.security_lower_tf(ticker.new(\"X\", s), \"1\", close)))\n"
         ),
-        ("plot(request.dividends(ticker.new(\"X\", s)))", "E0242"),
-        (
-            "plot(request.financial(ticker.new(\"X\", s), \"TOTAL_REVENUE\", \"FQ\"))",
-            "E0242",
-        ),
-        (
-            "plot(request.seed(\"src\", ticker.new(\"X\", s), close))",
-            "E0242",
-        ),
+        "E0246",
+    );
+    for body in [
+        "plot(request.dividends(ticker.new(\"X\", s)))",
+        "plot(request.financial(ticker.new(\"X\", s), \"TOTAL_REVENUE\", \"FQ\"))",
+        "plot(request.seed(\"src\", ticker.new(\"X\", s), close))",
     ] {
-        rejected_with(&format!("{prelude}{body}\n"), code);
+        let source = format!("{prelude}{body}\n");
+        let result = compile(&source, CompileOptions::default());
+        assert!(result.success, "{source} {:?}", result.diagnostics);
+        rejected_with(
+            &source.replace("indicator(\"t\")", "indicator('t', dynamic_requests=false)"),
+            "E0242",
+        );
     }
 }
 

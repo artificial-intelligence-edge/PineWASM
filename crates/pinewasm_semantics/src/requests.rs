@@ -3523,6 +3523,82 @@ impl<'r> Analyzer<'r> {
         hir
     }
 
+    /// Whether an identifier can have another value when the call runs again than
+    /// the one known here: a loop around the call changes it further down, or it
+    /// has a value from an earlier bar.
+    fn identifier_changes(&self, value: &HirExpr) -> bool {
+        self.temporal_dependencies(value)
+            || self.loop_changes_value(value)
+            || self.for_end_changes_value(value)
+    }
+
+    /// Whether the run can read the identifier `value` each time the call runs.
+    /// Reports why not.
+    fn identifier_in_the_run(
+        &mut self,
+        callee: &str,
+        param: &str,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        if value.ty != Type::String {
+            self.error(
+                codes::E0205,
+                format!(
+                    "`{callee}` argument `{param}` must be string, found {}",
+                    value.ty.describe()
+                ),
+                span,
+                "expected string",
+            );
+            return false;
+        }
+        if matches!(value.kind, HirExprKind::ConstNa) {
+            self.error(
+                codes::E0242,
+                format!("`{callee}` `{param}` cannot be `na`"),
+                span,
+                "pass the text that names the data",
+            );
+            return false;
+        }
+        if value.qualifier == Qualifier::Const && self.report_long_const_string(value, span) {
+            return false;
+        }
+        if self.dynamic_requests_enabled() {
+            return true;
+        }
+        if value.qualifier == Qualifier::Series {
+            self.error(
+                codes::E0242,
+                format!(
+                    "`{callee}` `{param}` cannot change when the declaration sets `dynamic_requests = false`"
+                ),
+                span,
+                "use a string that is the same on every bar, or enable `dynamic_requests`",
+            );
+            return false;
+        }
+        self.defer_temporal_fixedness_at(value, callee, param, span);
+        true
+    }
+
+    /// Store the parts of an operand that the statements of a `later` argument
+    /// could change. Those statements run before the whole call.
+    fn keep_ahead_of<'a>(
+        &mut self,
+        value: &mut HirExpr,
+        mut later: impl Iterator<Item = &'a ast::Expr>,
+    ) {
+        if arg_order::order_insensitive(value) {
+            return;
+        }
+        let mut parts = arg_order::HoistingParts::new();
+        if later.any(|arg| self.finds_hoisting(arg, &mut parts)) {
+            self.capture_order_sensitive(value, arg_order::Settled::Unknown);
+        }
+    }
+
     /// Parameter names and arity are fixed per function in this compiler's
     /// signature table. Identifying strings fold into deterministic host-table keys;
     /// the chart symbol in corporate-action and financial requests is resolved
@@ -3570,6 +3646,9 @@ impl<'r> Analyzer<'r> {
 
         let mut ok = true;
         let mut selector = String::from(member);
+        // The operands of a read whose identifiers are known only in the run.
+        let mut operands = Vec::new();
+        let mut in_the_run = false;
         for (idx, ((param, kind), arg)) in param_names
             .iter()
             .zip(param_kinds.iter())
@@ -3588,10 +3667,16 @@ impl<'r> Analyzer<'r> {
                 if let Some(value) = default_selector {
                     selector.push('/');
                     selector.push_str(value);
+                    operands.push(HirExpr {
+                        kind: HirExprKind::ConstString(value.into()),
+                        ty: Type::String,
+                        qualifier: Qualifier::Const,
+                        span,
+                    });
                 }
                 continue;
             };
-            let hir = self.analyze_expr_expecting(
+            let mut hir = self.analyze_expr_expecting(
                 arg,
                 match kind {
                     RequestParamKind::String | RequestParamKind::Selector => Some(&Type::String),
@@ -3606,10 +3691,17 @@ impl<'r> Analyzer<'r> {
             }
 
             if matches!(kind, RequestParamKind::Selector) {
-                if func != RequestFunc::Quandl {
-                    self.defer_temporal_fixedness_at(&hir, &callee, param, arg.span());
-                }
                 if let HirExprKind::ConstString(value) = &hir.kind {
+                    selector.push('/');
+                    selector.push_str(value.as_str());
+                } else if let Some(value) = self
+                    .constant_request_text(&hir)
+                    .filter(|_| !self.identifier_changes(&hir))
+                {
+                    // The program holds a copy of the text of the constant.
+                    if !self.copy_request_text(value.as_str().len(), span) {
+                        return self.error_expr(span);
+                    }
                     selector.push('/');
                     selector.push_str(value.as_str());
                 } else if idx == 0
@@ -3621,22 +3713,22 @@ impl<'r> Analyzer<'r> {
                             | RequestFunc::Financial
                     )
                     && self.current_feed_symbol_for_expr(&hir).is_some()
+                    && !(self.dynamic_requests_enabled() && self.identifier_changes(&hir))
                 {
+                    self.defer_temporal_fixedness_at(&hir, &callee, param, arg.span());
                     let series = self.current_feed_symbol_for_expr(&hir).unwrap();
                     selector.push_str(match series {
                         BuiltinSeries::SyminfoTicker => "_chart_ticker",
                         BuiltinSeries::SyminfoTickerid => "_chart_tickerid",
                         _ => unreachable!("chart symbol provenance has only two builtins"),
                     });
+                } else if self.identifier_in_the_run(&callee, param, &hir, arg.span()) {
+                    in_the_run = true;
                 } else {
-                    self.error(
-                        codes::E0242,
-                        format!("`request.{member}` `{param}` must be a constant string literal"),
-                        arg.span(),
-                        "pass a string literal (this interface reads from an optional host table)",
-                    );
                     ok = false;
                 }
+                self.keep_ahead_of(&mut hir, bound[idx + 1..].iter().flatten().copied());
+                operands.push(hir);
                 continue;
             }
 
@@ -3664,11 +3756,30 @@ impl<'r> Analyzer<'r> {
                     format!("expected {expected}"),
                 );
                 ok = false;
+            } else if matches!(kind, RequestParamKind::Bool) && in_the_run {
+                // The one bool: whether a request without data gives `na`.
+                self.keep_ahead_of(&mut hir, bound[idx + 1..].iter().flatten().copied());
+                operands.push(hir);
             }
         }
 
         if !ok {
             return self.error_expr(span);
+        }
+        if in_the_run {
+            if operands.len() == func.identifiers().len() {
+                operands.push(HirExpr {
+                    kind: HirExprKind::ConstBool(false),
+                    ty: Type::Bool,
+                    qualifier: Qualifier::Const,
+                    span,
+                });
+            }
+            let read = HirExprKind::ReadDynamicRequest {
+                func,
+                args: operands,
+            };
+            return Self::requested_value(read, Type::Float, span);
         }
         // `request.quandl` is deprecated. Its argument surface remains
         // type-checked, but it never reaches a host table and deterministically
