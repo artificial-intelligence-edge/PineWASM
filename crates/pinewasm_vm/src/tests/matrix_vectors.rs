@@ -163,14 +163,17 @@ fn forged_vector_calls_require_references_and_a_real_array() {
 
 #[test]
 fn forged_vector_with_a_wrong_heap_element_type_is_rejected() {
+    // A whole number in float storage is what a late write to an all-missing
+    // `array.from` leaves behind. A fraction can only come from a forged call.
     let mut program = compile(
-        "indicator(\"M\")\nm = matrix.new<int>(1,1,1)\nv = array.new<int>(1,3)\ny = m.mult(v)\nplot(y.get(0))\n",
+        "indicator(\"M\")\nm = matrix.new<int>(1,1,1)\nv = array.new<float>(1,3.5)\ny = m.mult(v)\nplot(y.get(0))\n",
     );
     program.functions[0].budget_reference = None;
     for instr in &mut program.functions[0].code {
+        // Hand the product the float vector instead of the integer one.
         if let CsilInstr::CallCollection { func, .. } = instr {
-            if *func == F::ArrayNewInt {
-                *func = F::ArrayNewFloat;
+            if *func == F::MatrixMultVectorFloat {
+                *func = F::MatrixMultVectorInt;
             }
         }
     }
@@ -178,4 +181,11 @@ fn forged_vector_with_a_wrong_heap_element_type_is_rejected() {
     let out = run(&program, &data_from_close(&[1.0]), &RunOptions::default());
     assert_eq!(out.errors[0].kind, RuntimeErrorKind::TypeMismatch);
     assert!(out.errors[0].message.contains("matrix.mult"));
+}
+
+#[test]
+fn an_integer_written_after_an_all_missing_constructor_still_multiplies() {
+    let body = "int x = na\nv = array.from(x, x)\nv.set(0, 3)\nm = matrix.new<int>(2, 2, 2)\n\
+                a = m.mult(v)\nv.set(1, -4)\nb = m.mult(v)\nplot(a.get(0))\nplot(b.get(1))";
+    assert_eq!(first_bar(body), vec![None, Some(-2.0)]);
 }

@@ -11800,13 +11800,26 @@ impl Vm {
                     ));
                 }
                 // array.from infers its runtime tag from the first non-na
-                // value and defaults to float when every value is missing.
+                // value and defaults to float when every value is missing. An
+                // integer written to such an array later is stored as a float.
                 let integer = func == F::MatrixMultVectorInt;
+                let whole = |value: &Value| match value {
+                    Value::Int(n) => Some(*n),
+                    // 2^63 is exact as a float and one past the largest i64.
+                    Value::Float(x)
+                        if x.fract() == 0.0
+                            && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+                                .contains(x) =>
+                    {
+                        Some(*x as i64)
+                    }
+                    _ => None,
+                };
                 let valid = if integer {
                     elem_ty == ElemType::Int
                         && (*vector_ty == ElemType::Int
                             || (*vector_ty == ElemType::Float
-                                && values.iter().all(|v| matches!(v, Value::Na))))
+                                && values.iter().all(|v| v.is_na() || whole(v).is_some())))
                 } else {
                     matches!(
                         (elem_ty, *vector_ty),
@@ -11831,11 +11844,8 @@ impl Vm {
                     // overflow makes that row na. Keep integer products exact.
                     let value = if integer {
                         pairs
-                            .try_fold(0_i64, |sum, (a, b)| match (a, b) {
-                                (Value::Int(a), Value::Int(b)) => {
-                                    sum.checked_add(a.checked_mul(*b)?)
-                                }
-                                _ => None,
+                            .try_fold(0_i64, |sum, (a, b)| {
+                                sum.checked_add(whole(a)?.checked_mul(whole(b)?)?)
                             })
                             .map_or(Value::Na, Value::Int)
                     } else {
