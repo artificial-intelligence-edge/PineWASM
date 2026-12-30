@@ -466,6 +466,12 @@ result may be **references** — a `Value::Ref(HandleId)` into the per-run heap
 (see [runtime.md](runtime.md) *Collections*). Because the receiver handle is the
 first argument, it is deepest on the stack.
 
+For `array.from`, `ArrayFromTyped` carries the element type and any object type
+index in the operation itself. All 255 argument positions remain available.
+A non-missing literal fixes the storage even if every other input is missing,
+so those calls keep the original `ArrayFrom` representation. Earlier programs
+retain their original first-non-missing inference rule.
+
 A data table keyed by `CollectionFunc` (in `pinewasm_hir`) gives each
 function its arity bounds (`argc_bounds`), abstract operand categories
 (`operand_reqs` — `Ref`/`Elem`/`Int`/`Str`, top-of-stack first), abstract

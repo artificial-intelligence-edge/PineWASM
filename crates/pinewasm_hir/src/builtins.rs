@@ -2085,6 +2085,18 @@ pub enum CollectionAbstract {
     Void,
 }
 
+/// Static storage for an array.from call. An enum is stored as its integer
+/// index. A user-defined object keeps its index into the object-type table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ArrayFromType {
+    Float,
+    Int,
+    Bool,
+    String,
+    Color,
+    Object(u32),
+}
+
 /// A reference-typed collection builtin (`array.*`, `map.*`, `matrix.*`). Dispatched through
 /// the generic `CALL_COLLECTION { func, argc }` opcode, mirroring the
 /// [`PureFunc`] / `CALL_PURE` pattern. The registry, MIR/CSIL lowering, CSIL
@@ -2425,6 +2437,9 @@ pub enum CollectionFunc {
     /// Compiler-internal ordered scan over numeric arrays; returns the final
     /// threshold and mutates the two existing arrays. Metered inside the VM.
     InternalDistanceScan,
+    /// Carry the inferred type independently of the values. A tag in
+    /// the operation leaves all 255 argument slots available for elements.
+    ArrayFromTyped(ArrayFromType),
 }
 
 impl CollectionFunc {
@@ -2438,7 +2453,7 @@ impl CollectionFunc {
             CollectionFunc::ArrayNewString => "array.new_string",
             CollectionFunc::ArrayNewColor => "array.new_color",
             CollectionFunc::ArrayNewObject => "array.new_object",
-            CollectionFunc::ArrayFrom => "array.from",
+            CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_) => "array.from",
             CollectionFunc::StrSplit => "str.split",
             CollectionFunc::ArrayPush => "array.push",
             CollectionFunc::ArrayPop => "array.pop",
@@ -2564,7 +2579,7 @@ impl CollectionFunc {
             | F::ArrayNewString
             | F::ArrayNewColor
             | F::ArrayNewObject => (&["size", "initial_value"], 0),
-            F::ArrayFrom => (&["arg0", "..."], 1),
+            F::ArrayFrom | F::ArrayFromTyped(_) => (&["arg0", "..."], 1),
             F::StrSplit => (&["string", "separator"], 2),
             F::ArrayPush | F::ArrayUnshift => (&["id", "value"], 2),
             F::ArrayPop
@@ -2685,7 +2700,7 @@ impl CollectionFunc {
             // Object constructor: (size, initial, type_tag).
             CollectionFunc::ArrayNewObject => (3, 3),
             // from: at least one element.
-            CollectionFunc::ArrayFrom => (1, ARRAY_FROM_MAX_ARGS),
+            CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_) => (1, ARRAY_FROM_MAX_ARGS),
             // str.split: (source, separator).
             CollectionFunc::StrSplit => (2, 2),
             // (id) unary operations.
@@ -2835,6 +2850,7 @@ impl CollectionFunc {
         matches!(
             self,
             CollectionFunc::ArrayFrom
+            | CollectionFunc::ArrayFromTyped(_)
                 | CollectionFunc::StrSplit
                 | CollectionFunc::ArrayNewObject
                 | CollectionFunc::ArrayNewFloat
@@ -2976,7 +2992,9 @@ impl CollectionFunc {
             // is `type_tag`.
             CollectionFunc::ArrayNewObject => vec![Int, Elem, Int],
             // from: all elements (any count).
-            CollectionFunc::ArrayFrom => vec![Elem; argc as usize],
+            CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_) => {
+                vec![Elem; argc as usize]
+            }
             // str.split: (source:string, separator:string). Top is separator.
             CollectionFunc::StrSplit => vec![Str, Str],
             // Unary (id).
@@ -3141,6 +3159,7 @@ impl CollectionFunc {
             | CollectionFunc::ArrayNewColor
             | CollectionFunc::ArrayNewObject
             | CollectionFunc::ArrayFrom
+            | CollectionFunc::ArrayFromTyped(_)
             | CollectionFunc::StrSplit
             | CollectionFunc::ArraySlice
             | CollectionFunc::ArrayCopy

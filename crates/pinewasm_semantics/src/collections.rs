@@ -1555,7 +1555,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// `array.from(v0, v1, ...)` — element type inferred from the args; all
-    /// must share one scalar element type (int widening to float when mixed).
+    /// share one scalar, enum or object type (int widens to float when mixed).
     pub(crate) fn analyze_array_from(
         &mut self,
         func: CollectionFunc,
@@ -1571,9 +1571,17 @@ impl<'r> Analyzer<'r> {
             self.arity_error(func, "at most 255", args, span);
             return self.error_expr(span);
         }
-        let mut checked: Vec<HirExpr> = Vec::with_capacity(args.len());
+        // Delay only bare na literals. All expressions with observable
+        // effects are checked once, in argument order. A typed value that
+        // happens to be missing still contributes its declared element type.
+        let mut checked = Vec::with_capacity(args.len());
+        let mut elem_ty: Option<Type> = None;
         let mut ok = true;
         for arg in args {
+            if Self::na_literal_span(&arg.value).is_some() {
+                checked.push(None);
+                continue;
+            }
             let hir = self.analyze_expr(&arg.value);
             if hir.ty.is_text_format() {
                 self.error(
@@ -1595,77 +1603,97 @@ impl<'r> Analyzer<'r> {
             }
             if hir.ty.is_error() {
                 ok = false;
+            } else if hir.ty.is_collection() {
+                self.error(
+                    codes::E0234,
+                    format!("`array.from` cannot store {} directly", hir.ty.describe()),
+                    arg.value.span(),
+                    "store the collection in a user-defined object's field instead",
+                );
+                ok = false;
+            } else {
+                match &elem_ty {
+                    None => elem_ty = Some(hir.ty.clone()),
+                    Some(prev) if prev != &hir.ty && Self::numeric_pair(prev, &hir.ty) => {
+                        elem_ty = Some(Type::Float);
+                    }
+                    Some(prev) if prev != &hir.ty => {
+                        self.error(
+                            codes::E0234,
+                            format!(
+                                "`array.from` elements must share one type, found {} and {}",
+                                prev.describe(),
+                                hir.ty.describe()
+                            ),
+                            arg.value.span(),
+                            "use elements of the same type",
+                        );
+                        ok = false;
+                    }
+                    _ => {}
+                }
             }
-            checked.push(hir);
+            checked.push(Some(hir));
         }
         if !ok {
             return self.error_expr(span);
         }
-        // Infer the element type: the first concrete (non-`na`) argument. Mixed
-        // int/float promotes to float. `na`-only is rejected (no inferable
-        // type).
-        let mut elem_ty: Option<Type> = None;
-        let mut any_float = false;
-        let mut any_int = false;
-        for hir in &checked {
-            match &hir.ty {
-                Type::Float => any_float = true,
-                Type::Int => any_int = true,
-                _ => {}
+        let Some(elem_ty) = elem_ty else {
+            // Preserve the untyped-literal diagnostic when no argument
+            // supplies a type.
+            for arg in args {
+                self.analyze_na_literal(arg.value.span(), None);
             }
-            if !matches!(hir.kind, HirExprKind::ConstNa) && !hir.ty.is_error() {
-                match &elem_ty {
-                    None => elem_ty = Some(hir.ty.clone()),
-                    Some(prev) => {
-                        if prev != &hir.ty && !Self::numeric_pair(prev, &hir.ty) {
-                            self.error(
-                                codes::E0234,
-                                format!(
-                                    "`array.from` elements must share one type, found {} and {}",
-                                    prev.describe(),
-                                    hir.ty.describe()
-                                ),
-                                span,
-                                "all elements of an array must have the same type",
-                            );
-                            return self.error_expr(span);
-                        }
-                    }
-                }
-            }
-        }
-        let elem_ty = match elem_ty {
-            Some(t) if any_float && any_int && (t == Type::Int || t == Type::Float) => Type::Float,
-            Some(t) => t,
-            None => {
-                self.error(
-                    codes::E0234,
-                    "`array.from` cannot infer an element type from all-`na` arguments",
-                    span,
-                    "provide at least one non-`na` element, or use a typed constructor",
-                );
+            return self.error_expr(span);
+        };
+        use pinewasm_hir::ArrayFromType as A;
+        let element = match &elem_ty {
+            Type::Float => Some(A::Float),
+            Type::Int | Type::Enum(_) | Type::Plot | Type::Hline => Some(A::Int),
+            Type::Bool => Some(A::Bool),
+            Type::String => Some(A::String),
+            Type::Color => Some(A::Color),
+            Type::Object(name) => self.types.get(name).map(|info| A::Object(info.type_id)),
+            _ => None,
+        };
+        let Some(element) = element else {
+            self.error(
+                codes::E0234,
+                format!("`array.from` cannot store {} elements", elem_ty.describe()),
+                span,
+                "use supported scalar, enum or object values",
+            );
+            return self.error_expr(span);
+        };
+        let mut final_args = Vec::with_capacity(checked.len());
+        for (hir, arg) in checked.into_iter().zip(args) {
+            let hir =
+                hir.unwrap_or_else(|| self.analyze_expr_expecting(&arg.value, Some(&elem_ty)));
+            if hir.ty.is_error() {
                 return self.error_expr(span);
             }
-        };
-        // Coerce int elements to float when the inferred type is float, and
-        // adopt the element type for `na` arguments.
-        let mut final_args = Vec::with_capacity(checked.len());
-        for hir in checked {
-            let coerced = if elem_ty == Type::Float {
+            final_args.push(if elem_ty == Type::Float {
                 Self::coerce_int_to_float(hir)
             } else {
                 hir
-            };
-            let coerced = if matches!(coerced.kind, HirExprKind::ConstNa) {
-                HirExpr {
-                    ty: elem_ty.clone(),
-                    ..coerced
-                }
-            } else {
-                coerced
-            };
-            final_args.push(coerced);
+            });
         }
+        // A non-missing literal fixes the runtime storage even when every
+        // other argument is missing. Keep these programs byte-compatible.
+        let func = if final_args.iter().any(|arg| {
+            matches!(
+                arg.kind,
+                HirExprKind::ConstInt(_)
+                    | HirExprKind::ConstFloat(_)
+                    | HirExprKind::ConstBool(_)
+                    | HirExprKind::ConstString(_)
+                    | HirExprKind::ConstColor { .. }
+            )
+        }) {
+            func
+        } else {
+            CollectionFunc::ArrayFromTyped(element)
+        };
         let qualifier = final_args
             .iter()
             .fold(Qualifier::Const, |q, a| q.join(a.qualifier))

@@ -83,7 +83,7 @@ fn every_collection_function_has_a_decision() {
         seen += 1;
         func = next_collectionfunc(func);
     }
-    assert_eq!(seen, 113);
+    assert_eq!(seen, 114);
 }
 
 /// One instruction of every variant that pops at least one value. The
@@ -624,7 +624,10 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::MatrixPinv) => CollectionFunc::MatrixSort,
         Some(CollectionFunc::MatrixSort) => CollectionFunc::InternalDistanceScanEligible,
         Some(CollectionFunc::InternalDistanceScanEligible) => CollectionFunc::InternalDistanceScan,
-        Some(CollectionFunc::InternalDistanceScan) => return None,
+        Some(CollectionFunc::InternalDistanceScan) => {
+            CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int)
+        }
+        Some(CollectionFunc::ArrayFromTyped(_)) => return None,
     })
 }
 
@@ -722,6 +725,7 @@ fn expected_collectionfunc(func: CollectionFunc) -> &'static str {
         CollectionFunc::ArrayNewString => "2:Other[0,1]",
         CollectionFunc::ArrayNewColor => "2:Other[0,1]",
         CollectionFunc::ArrayNewObject => "3:Other[0,1,2]",
+        CollectionFunc::ArrayFromTyped(_) => expected_collectionfunc(CollectionFunc::ArrayFrom),
         CollectionFunc::ArrayFrom => "1:Stored[0] 2:Stored[0,1] 3:Stored[0,1,2] 4:Stored[0,1,2,3] 5:Stored[0,1,2,3,4] 6:Stored[0,1,2,3,4,5] 7:Stored[0,1,2,3,4,5,6]",
         CollectionFunc::StrSplit => "2:Other[]",
         CollectionFunc::ArrayPush => "2:Other[1]",

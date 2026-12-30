@@ -807,7 +807,10 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::MatrixPinv) => CollectionFunc::MatrixSort,
         Some(CollectionFunc::MatrixSort) => CollectionFunc::InternalDistanceScanEligible,
         Some(CollectionFunc::InternalDistanceScanEligible) => CollectionFunc::InternalDistanceScan,
-        Some(CollectionFunc::InternalDistanceScan) => return None,
+        Some(CollectionFunc::InternalDistanceScan) => {
+            CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int)
+        }
+        Some(CollectionFunc::ArrayFromTyped(_)) => return None,
     })
 }
 

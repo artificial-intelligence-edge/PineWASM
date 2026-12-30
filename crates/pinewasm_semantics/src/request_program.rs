@@ -1497,6 +1497,7 @@ fn makes_new(func: CollectionFunc) -> bool {
             | F::ArrayNewColor
             | F::ArrayNewObject
             | F::ArrayFrom
+            | F::ArrayFromTyped(_)
             | F::StrSplit
             | F::ArrayCopy
             | F::ArrayAbs

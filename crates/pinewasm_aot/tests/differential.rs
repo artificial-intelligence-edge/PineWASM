@@ -16415,3 +16415,16 @@ fn ordered_collection_helpers_in_loop_headers_match_the_interpreter() {
         assert_eq!(outcome.plots[1].values, vec![Value::Float(3.0); 8]);
     }
 }
+
+#[test]
+fn array_from_preserves_the_static_lane_for_missing_and_dynamic_values() {
+    for (name, body) in [
+        ("missing_int", "int x = na\na = array.from(x)\na.set(0,9007199254740993)\nplot(a.get(0)-9007199254740992)"),
+        ("missing_string", "string x = bar_index < 0 ? \"hello\" : na\na = array.from(x)\na.set(0,\"hello\")\nplot(str.length(a.get(0)))"),
+        ("missing_color", "color x = na\na = array.from(x)\na.set(0,color.red)\nplot(color.r(a.get(0)))"),
+        ("missing_object", "type Sample\n    float price\nSample x = na\na = array.from(x)\na.set(0,Sample.new(close))\nplot(a.get(0).price)"),
+        ("dynamic_int", "a = array.from(bar_index,bar_index+1)\nplot(a.get(1))"),
+    ] {
+        differential_with(&format!("//@version=6\nindicator(\"Array\")\n{body}\n"), &synthetic_data(4), name);
+    }
+}
