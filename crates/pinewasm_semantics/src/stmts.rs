@@ -3,6 +3,7 @@
 //! variable declarations and (re)assignment, tuple destructuring, expression
 //! statements, and the `if`/`switch`/`for`/`while` statement forms.
 
+use crate::loop_value::LoopValue;
 use crate::while_condition::{ConditionStatements, LoopTest};
 use crate::*;
 
@@ -1561,11 +1562,20 @@ impl<'r> Analyzer<'r> {
     /// buffer left by an outer statement is saved and restored so nested
     /// analysis cannot leak pending statements across boundaries.
     pub(crate) fn analyze_stmt_into(&mut self, stmt: &ast::Stmt, out: &mut Vec<HirStmt>) {
+        self.analyze_into(out, |this| this.analyze_stmt(stmt));
+    }
+
+    /// [`Self::analyze_stmt_into`] for the statement that `analyze` makes.
+    fn analyze_into(
+        &mut self,
+        out: &mut Vec<HirStmt>,
+        analyze: impl FnOnce(&mut Self) -> Option<HirStmt>,
+    ) {
         let saved = std::mem::take(&mut self.pending_stmts);
         let (held, noted) = (self.held_requests.len(), self.earlier_changes.len());
         // This statement's pending statements run just before it, so call
         // arguments may be captured in order again (see `arg_order.rs`).
-        let produced = self.with_arg_order_captures(|this| this.analyze_stmt(stmt));
+        let produced = self.with_arg_order_captures(analyze);
         // Record origins before any later statement can flatten them.
         self.observe_temporal_pending(&self.pending_stmts);
         if let Some(statement) = &produced {
@@ -1635,8 +1645,8 @@ impl<'r> Analyzer<'r> {
             ast::Stmt::If(if_stmt) => self.analyze_if(if_stmt),
             ast::Stmt::Once(once) => self.analyze_once(once),
             ast::Stmt::For(for_stmt) => self.analyze_for(for_stmt),
-            ast::Stmt::ForIn(for_in) => self.analyze_for_in(for_in),
-            ast::Stmt::While(while_stmt) => self.analyze_while(while_stmt),
+            ast::Stmt::ForIn(for_in) => self.analyze_for_in(for_in, None),
+            ast::Stmt::While(while_stmt) => self.analyze_while(while_stmt, None),
             ast::Stmt::Switch(switch) => self.analyze_switch_stmt(switch),
             ast::Stmt::Break { span } => self.analyze_break_continue(true, *span),
             ast::Stmt::Continue { span } => self.analyze_break_continue(false, *span),
@@ -1712,6 +1722,7 @@ impl<'r> Analyzer<'r> {
         // still runs only when that initializer does.
         let outer_var_initializer = self.in_var_initializer;
         self.in_var_initializer = outer_var_initializer || is_var || is_varip;
+        self.first_iteration_only = (is_var || is_varip) && matches!(value, ast::Expr::Loop(_));
         let hoisted_start = self.pending_stmts.len();
         let outputs_before = self.initializer_outputs;
         let functions_before = self.user_function_values;
@@ -1719,6 +1730,7 @@ impl<'r> Analyzer<'r> {
         // The initializer guard below covers both the captures and the helper.
         let value_hir = self.analyze_expr_expecting(value, annotated_ty.as_ref());
         self.in_var_initializer = outer_var_initializer;
+        self.first_iteration_only = false;
         // An initializer that contains a `plot`/`hline` handle call (`var p =
         // plot(...)`, or one passed to a helper) stays unguarded as a whole,
         // so the output and every statement the initializer hoists run on
@@ -3698,6 +3710,22 @@ impl<'r> Analyzer<'r> {
         control_qualifier: Qualifier,
         request_control: bool,
     ) -> Vec<HirStmt> {
+        self.analyze_block_with(control_qualifier, request_control, |this, result| {
+            for (index, stmt) in stmts.iter().enumerate() {
+                this.block_tail = index + 1 == stmts.len();
+                this.analyze_stmt_into(stmt, result);
+            }
+            this.block_tail = false;
+        })
+    }
+
+    /// The statements that `analyze` makes in a block of its own.
+    fn analyze_block_with(
+        &mut self,
+        control_qualifier: Qualifier,
+        request_control: bool,
+        analyze: impl FnOnce(&mut Self, &mut Vec<HirStmt>),
+    ) -> Vec<HirStmt> {
         self.scopes.push(HashMap::new());
         self.assignment_controls.push(control_qualifier);
         if request_control {
@@ -3708,11 +3736,7 @@ impl<'r> Analyzer<'r> {
             self.branch_depth += 1;
         }
         let mut result = Vec::new();
-        for (index, stmt) in stmts.iter().enumerate() {
-            self.block_tail = index + 1 == stmts.len();
-            self.analyze_stmt_into(stmt, &mut result);
-        }
-        self.block_tail = false;
+        analyze(self, &mut result);
         if series_control {
             self.branch_depth -= 1;
         }
@@ -3734,18 +3758,15 @@ impl<'r> Analyzer<'r> {
     /// body are `E0222` (strict divergence: per-call-site state assumes
     /// once-per-bar execution).
     pub(crate) fn analyze_for(&mut self, for_stmt: &ast::ForStmt) -> Option<HirStmt> {
-        self.analyze_for_inner(for_stmt, false)
-            .map(|(stmt, _)| stmt)
+        self.analyze_for_inner(for_stmt, None)
     }
 
-    /// When a counted loop is the tail of a value block, retain its final
-    /// expression from the latest iteration in a hidden slot. A loop that
-    /// never evaluates that expression leaves the slot at `na`.
+    /// [`Self::analyze_for`], or a counted loop used as a value (`wanted`).
     pub(crate) fn analyze_for_inner(
         &mut self,
         for_stmt: &ast::ForStmt,
-        return_value: bool,
-    ) -> Option<(HirStmt, Option<HirExpr>)> {
+        wanted: Option<&mut LoopValue>,
+    ) -> Option<HirStmt> {
         // The counter is not in scope for any of the three operands.
         // Separate their statements so that the end's can run at each test.
         let names = self.names_found();
@@ -3891,7 +3912,7 @@ impl<'r> Analyzer<'r> {
         self.loops_around.push(around.with_counter(counter_id));
         // The body's last expression is the loop's value whether or not
         // anything reads it, so it is a block tail in statement position too.
-        let mut body = self.analyze_block_no_scope(&for_stmt.body);
+        let body = self.analyze_loop_body(&for_stmt.body, for_stmt.span, wanted);
         self.end_loop_around(&body);
         self.branch_depth -= 1;
         self.loop_depth -= 1;
@@ -3924,48 +3945,6 @@ impl<'r> Analyzer<'r> {
         }
         self.pending_stmts.extend(placed.ahead);
 
-        let result = if return_value {
-            let tail = match body.last() {
-                Some(HirStmt::Eval { expr, .. }) => Some(expr.clone()),
-                Some(HirStmt::Assign { symbol, span, .. }) => {
-                    let assigned = &self.symbols[symbol.0 as usize];
-                    Some(HirExpr {
-                        kind: HirExprKind::ReadVar {
-                            symbol: *symbol,
-                            offset: 0,
-                        },
-                        ty: assigned.ty.clone(),
-                        qualifier: assigned.qualifier,
-                        span: *span,
-                    })
-                }
-                _ => None,
-            };
-            tail.filter(|expr| !expr.ty.is_error() && expr.ty != Type::Void)
-                .map(|expr| {
-                    if matches!(body.last(), Some(HirStmt::Eval { .. })) {
-                        body.pop();
-                    }
-                    let slot = self.allocate_synthetic_slot(expr.ty.clone(), expr.span);
-                    let symbol = SymbolId(slot.0);
-                    let span = expr.span;
-                    body.push(HirStmt::Assign {
-                        symbol,
-                        value: expr.clone(),
-                        init: false,
-                        span,
-                    });
-                    HirExpr {
-                        kind: HirExprKind::ReadVar { symbol, offset: 0 },
-                        ty: expr.ty,
-                        qualifier: Qualifier::Series,
-                        span,
-                    }
-                })
-        } else {
-            None
-        };
-
         if !ok {
             return None;
         }
@@ -3981,8 +3960,7 @@ impl<'r> Analyzer<'r> {
             body,
             span: for_stmt.span,
         };
-        let statement = self.counted_loop(counted, placed.every_test, before_step);
-        Some((statement, result))
+        Some(self.counted_loop(counted, placed.every_test, before_step))
     }
 
     /// `for … in` iteration:
@@ -4008,7 +3986,11 @@ impl<'r> Analyzer<'r> {
     /// error when they differ. A change in the last iteration, or a remove
     /// and re-put that keeps the size, is not detected.
     /// Any other iterable is `E0235`.
-    pub(crate) fn analyze_for_in(&mut self, for_in: &ast::ForInStmt) -> Option<HirStmt> {
+    pub(crate) fn analyze_for_in(
+        &mut self,
+        for_in: &ast::ForInStmt,
+        mut wanted: Option<&mut LoopValue>,
+    ) -> Option<HirStmt> {
         let span = for_in.span;
         let names = self.names_found();
         // Analyze the iterable to check it is a collection. (This
@@ -4356,18 +4338,36 @@ impl<'r> Analyzer<'r> {
             body,
             span,
         };
-        let guard = ast::IfStmt {
-            cond: ast::Expr::Binary {
-                op: ast::BinaryOp::Gt,
-                lhs: Box::new(length()),
-                rhs: Box::new(int_lit(0)),
-                span,
-            },
-            then_branch: vec![ast::Stmt::For(Box::new(counted))],
-            else_branch: None,
+        let not_empty = ast::Expr::Binary {
+            op: ast::BinaryOp::Gt,
+            lhs: Box::new(length()),
+            rhs: Box::new(int_lit(0)),
             span,
         };
-        self.analyze_if(&guard)
+        let cond = self.analyze_expr(&not_empty);
+        let rendering_condition = self.rendering_inline.last(&cond);
+        let request_control = self.unresolved_request_control(&cond);
+        let then_branch = self.analyze_block_with(cond.qualifier, request_control, |this, out| {
+            this.analyze_into(out, |this| {
+                if !this.enter_nesting(2, span) {
+                    return None;
+                }
+                let counted = this.analyze_for_inner(&counted, wanted.take());
+                this.leave_nesting(2);
+                counted
+            });
+        });
+        self.rendering_inline.attach(
+            rendering_inline_provenance::Anchor::Condition(span),
+            &cond,
+            rendering_condition,
+        );
+        Some(HirStmt::If {
+            cond,
+            then_branch,
+            else_branch: Vec::new(),
+            span,
+        })
     }
 
     /// Whether `body` may write the entries of any map: a `map.put`,
@@ -4555,7 +4555,11 @@ impl<'r> Analyzer<'r> {
     /// `continue` in the body then starts with the hoisted statements again.
     /// Stateful `ta.*` calls / compound history in the body are `E0222`,
     /// exactly as in `for`.
-    pub(crate) fn analyze_while(&mut self, while_stmt: &ast::WhileStmt) -> Option<HirStmt> {
+    pub(crate) fn analyze_while(
+        &mut self,
+        while_stmt: &ast::WhileStmt,
+        wanted: Option<&mut LoopValue>,
+    ) -> Option<HirStmt> {
         let span = while_stmt.span;
         let saved_pending = std::mem::take(&mut self.pending_stmts);
         let looped = self.looped_arguments.len();
@@ -4569,7 +4573,7 @@ impl<'r> Analyzer<'r> {
         self.branch_depth += 1;
         let around = self.loop_around(span, &while_stmt.cond, &while_stmt.body);
         self.loops_around.push(around);
-        let mut body = self.analyze_block_no_scope(&while_stmt.body);
+        let mut body = self.analyze_loop_body(&while_stmt.body, span, wanted);
         self.branch_depth -= 1;
         self.loop_depth -= 1;
         self.scopes.pop();

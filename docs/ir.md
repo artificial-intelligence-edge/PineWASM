@@ -279,6 +279,11 @@ explicit. Lowering is infallible: it requires an error-free
   operand stack on every edge). See the `for_loop`/`while_loop` snapshots in the MIR and CSIL
   crates and `nested_loops_validator_worklist_converges` in
   `pinewasm_csil`.
+- **A loop used as a value stores into hidden slots.** The analyzer resets one
+  slot per value to `na` (`false` for a bool) before the loop and stores the
+  value of the body's last statement at the end of each iteration that reaches
+  it. The expression reads the slots after the loop. A loop that initializes a
+  `var` also ends its body with a `break`. MIR and CSIL see an ordinary loop.
 - **`var` declarations become initialize-once diamonds.** A persistent
   declaration ends the current block with
   `Terminator::BranchIfSlotWritten { slot, written_block,

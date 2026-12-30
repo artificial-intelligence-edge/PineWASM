@@ -56,7 +56,10 @@ impl<'r> Analyzer<'r> {
         // A method call and an `if`/`switch` used as a value hold more stack
         // per level than an operator does.
         let cost = match expr {
-            ast::Expr::MethodCall { .. } | ast::Expr::If(_) | ast::Expr::Switch(_) => 2,
+            ast::Expr::MethodCall { .. }
+            | ast::Expr::If(_)
+            | ast::Expr::Switch(_)
+            | ast::Expr::Loop(_) => 2,
             _ => 1,
         };
         let span = expr.span();
@@ -195,21 +198,7 @@ impl<'r> Analyzer<'r> {
             }
             ast::Expr::If(if_expr) => self.analyze_if_expr(if_expr, expected),
             ast::Expr::Switch(switch) => self.analyze_switch_expr(switch, expected),
-            ast::Expr::Loop(stmt) => {
-                let span = stmt.span();
-                self.error(
-                    codes::E0250,
-                    "loop-result expressions are not yet supported by the PineWASM compiler",
-                    span,
-                    "this loop form is not lowered by this compiler yet",
-                );
-                HirExpr {
-                    kind: HirExprKind::ConstNa,
-                    ty: Type::Error,
-                    qualifier: Qualifier::Series,
-                    span,
-                }
-            }
+            ast::Expr::Loop(stmt) => self.analyze_loop_expr(stmt, expected),
             // Handled by the early return above.
             ast::Expr::Tuple { .. } => unreachable!("tuple handled before the dispatch"),
         }
@@ -1945,7 +1934,7 @@ impl<'r> Analyzer<'r> {
     /// (executed for effect, in a fresh scope) plus a trailing expression or
     /// assignment that supplies the branch's value. A final variable
     /// declaration or reassignment supplies its assigned value, and a final
-    /// counted loop can supply the value of its last assignment. Returns the
+    /// loop the value of its latest iteration that has one. Returns the
     /// block's HIR statements and the analyzed value expression. The value
     /// expression's `na` literal (if any) adopts `expected`. Returns `None`
     /// after reporting when the block is empty or has an unsupported trailing
@@ -1960,7 +1949,21 @@ impl<'r> Analyzer<'r> {
         block_span: Span,
         expected: Option<&Type>,
     ) -> Option<(Vec<HirStmt>, HirExpr)> {
-        // A tuple tail is legal in a function or conditional value block.
+        self.scopes.push(HashMap::new());
+        let analyzed = self.analyze_value_block_no_scope(stmts, block_span, expected);
+        self.scopes.pop();
+        analyzed
+    }
+
+    /// [`Self::analyze_value_block`] in the scope that the caller pushed. A
+    /// loop pushes it so that its counter lives in the same scope as its body.
+    pub(crate) fn analyze_value_block_no_scope(
+        &mut self,
+        stmts: &[ast::Stmt],
+        block_span: Span,
+        expected: Option<&Type>,
+    ) -> Option<(Vec<HirStmt>, HirExpr)> {
+        // A tuple tail is legal in a function, conditional or loop value block.
         // Their callers set the flag for this block's return position.
         // Capture it here and reapply it *only* around the tail expression, so
         // leading statements and nested analysis never see a stray permission.
@@ -1975,47 +1978,9 @@ impl<'r> Analyzer<'r> {
             );
             return None;
         };
-        if let ast::Stmt::For(for_stmt) = last {
-            self.scopes.push(HashMap::new());
-            let mut block = Vec::new();
-            for stmt in leading {
-                self.analyze_stmt_into(stmt, &mut block);
-            }
-            // What the bounds and the step hoist runs after the statements above the loop.
-            let saved = std::mem::take(&mut self.pending_stmts);
-            let loop_result = self.analyze_for_inner(for_stmt, true);
-            block.append(&mut self.pending_stmts);
-            self.pending_stmts = saved;
-            self.scopes.pop();
-            if let Some((loop_stmt, Some(value))) = loop_result {
-                let HirExprKind::ReadVar { symbol, .. } = &value.kind else {
-                    unreachable!("counted-loop result must read its synthetic slot")
-                };
-                block.push(HirStmt::Assign {
-                    symbol: *symbol,
-                    value: HirExpr {
-                        kind: HirExprKind::ConstNa,
-                        ty: value.ty.clone(),
-                        qualifier: Qualifier::Const,
-                        span: last.span(),
-                    },
-                    init: false,
-                    span: last.span(),
-                });
-                block.push(loop_stmt);
-                return Some((block, value));
-            }
-            self.error(
-                codes::E0227,
-                "the last statement of a value branch must produce a value",
-                last.span(),
-                "give the loop body a final value expression",
-            );
-            return None;
-        }
         // The value comes from the block's last statement: an expression
-        // statement, the value stored by an assignment, or a nested `if`/
-        // `switch` written in statement position. An assignment must execute
+        // statement, the value stored by an assignment, or a nested `if`,
+        // `switch` or loop written in statement position. An assignment must execute
         // before its target is read, including declarations local to the block.
         let assignment_tail = matches!(last, ast::Stmt::Assign { .. } | ast::Stmt::Reassign { .. });
         let value_expr: ast::Expr = match last {
@@ -2028,12 +1993,10 @@ impl<'r> Analyzer<'r> {
                     last.span(),
                     "end the block with an expression, or call the helper as a statement",
                 );
-                self.scopes.push(HashMap::new());
                 let mut throwaway = Vec::new();
                 for stmt in stmts {
                     self.analyze_stmt_into(stmt, &mut throwaway);
                 }
-                self.scopes.pop();
                 return None;
             }
             ast::Stmt::Assign { name, .. } | ast::Stmt::Reassign { name, .. } => {
@@ -2046,6 +2009,9 @@ impl<'r> Analyzer<'r> {
                 span: if_stmt.span,
             })),
             ast::Stmt::Switch(switch) => ast::Expr::Switch(Box::new(switch.clone())),
+            ast::Stmt::For(_) | ast::Stmt::ForIn(_) | ast::Stmt::While(_) => {
+                ast::Expr::Loop(Box::new(last.clone()))
+            }
             _ => {
                 self.error(
                     codes::E0227,
@@ -2054,17 +2020,14 @@ impl<'r> Analyzer<'r> {
                     "this statement does not produce a value",
                 );
                 // Still analyze the whole block so inner errors surface.
-                self.scopes.push(HashMap::new());
                 let mut throwaway = Vec::new();
                 for stmt in stmts {
                     self.analyze_stmt_into(stmt, &mut throwaway);
                 }
-                self.scopes.pop();
                 return None;
             }
         };
 
-        self.scopes.push(HashMap::new());
         let mut block = Vec::new();
         for stmt in leading {
             self.analyze_stmt_into(stmt, &mut block);
@@ -2081,7 +2044,6 @@ impl<'r> Analyzer<'r> {
         self.defer_tuple_na = false;
         block.append(&mut self.pending_stmts);
         self.pending_stmts = saved;
-        self.scopes.pop();
         Some((block, value))
     }
 
@@ -2661,7 +2623,7 @@ impl<'r> Analyzer<'r> {
 
     /// What a path without a value gives: false for a bool, and `na` for any other
     /// type.
-    fn missing_value(ty: &Type, span: Span) -> HirExpr {
+    pub(crate) fn missing_value(ty: &Type, span: Span) -> HirExpr {
         HirExpr {
             kind: if *ty == Type::Bool {
                 HirExprKind::ConstBool(false)
@@ -2710,7 +2672,7 @@ impl<'r> Analyzer<'r> {
 
     /// The unmatched path supplies one missing value per tuple component
     /// ([`Self::missing_value`]).
-    fn missing_tuple_value(value: &HirExpr, span: Span) -> HirExpr {
+    pub(crate) fn missing_tuple_value(value: &HirExpr, span: Span) -> HirExpr {
         let HirExprKind::Tuple { elements } = &value.kind else {
             unreachable!("tuple shape required")
         };
@@ -2729,7 +2691,7 @@ impl<'r> Analyzer<'r> {
 
     /// Lower a conditional tuple to component slots filled by one selected
     /// block. Conditions and block effects must not be repeated per element.
-    fn prepare_tuple_value_blocks(
+    pub(crate) fn prepare_tuple_value_blocks(
         &mut self,
         branches: &mut [(Vec<HirStmt>, HirExpr)],
         mut qualifier: Qualifier,

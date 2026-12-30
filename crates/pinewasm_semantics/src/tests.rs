@@ -64,14 +64,12 @@ fn core_example_hir_snapshot() {
 }
 
 #[test]
-fn loop_result_expression_reports_compiler_lowering_gap() {
-    let (_, diagnostics) = check(
-        "//@version=6\nindicator(\"Loop result\")\nvalues = array.from(1, 2)\nresult = for value in values\n    value * 2\nplot(result)\n",
+fn a_loop_used_as_a_value_resets_a_hidden_slot_before_the_loop() {
+    let (dump, diagnostics) = check(
+        "//@version=6\nindicator(\"Loop result\")\nresult = for value = 1 to 2\n    value * 2\nplot(result)\n",
     );
-    assert!(
-        error_codes(&diagnostics).contains(&"E0250"),
-        "{diagnostics:?}"
-    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    insta::assert_snapshot!(dump);
 }
 
 #[test]

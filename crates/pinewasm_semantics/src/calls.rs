@@ -2272,6 +2272,7 @@ impl<'r> Analyzer<'r> {
             // rejected by the caller.
             let mut tails = Vec::new();
             Self::branch_tails(&def.body, &mut tails);
+            Self::loop_tails(&def.body, &mut tails);
             let outer = std::mem::replace(&mut self.discarded_tails, tails);
             // Where this call ends a branch, the other branches can still type
             // an `na` that it returns.
@@ -2395,7 +2396,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Whether a helper called as a statement runs its body as statements:
-    /// its tail is a loop (loop results are not yet modeled as scalar values),
+    /// its tail is a loop (nothing uses its value, so its body needs none),
     /// a `once` structure, a declaration of `_`, a call to a void runtime
     /// effect (`log.*`, `alert`, `runtime.error`, `strategy.*` orders), a call
     /// to a user function, method or library function, or an `if`/`switch`
@@ -2445,7 +2446,7 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Whether a body can end in a loop, which supplies no tuple.
+    /// Whether a body can end in a loop, whose value a statement call drops.
     fn block_has_loop_tail(stmts: &[ast::Stmt]) -> bool {
         match stmts.last() {
             Some(ast::Stmt::For(_) | ast::Stmt::ForIn(_) | ast::Stmt::While(_)) => true,
@@ -2589,6 +2590,32 @@ impl<'r> Analyzer<'r> {
             }
             _ => {}
         }
+    }
+
+    /// The same for each loop that `stmts`, or a branch of it, ends in.
+    fn loop_tails(stmts: &[ast::Stmt], tails: &mut Vec<Span>) {
+        match stmts.last() {
+            Some(ast::Stmt::For(looped)) => Self::loop_body_tails(&looped.body, tails),
+            Some(ast::Stmt::ForIn(looped)) => Self::loop_body_tails(&looped.body, tails),
+            Some(ast::Stmt::While(looped)) => Self::loop_body_tails(&looped.body, tails),
+            Some(ast::Stmt::If(branch)) => {
+                Self::loop_tails(&branch.then_branch, tails);
+                if let Some(otherwise) = &branch.else_branch {
+                    Self::loop_tails(otherwise, tails);
+                }
+            }
+            Some(ast::Stmt::Switch(switch)) => {
+                for arm in &switch.arms {
+                    Self::loop_tails(&arm.body, tails);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn loop_body_tails(body: &[ast::Stmt], tails: &mut Vec<Span>) {
+        Self::branch_tails(body, tails);
+        Self::loop_tails(body, tails);
     }
 }
 

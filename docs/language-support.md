@@ -1346,24 +1346,12 @@ Each branch body is an indented block. `else if` chains desugar to an
   either limit is `E0253`.
 
 **`for` loop** — `for counter = start to end [by step]` runs its indented
-body once for each value the counter takes. A loop header may also be used as
-an expression, e.g. `result = for item in values`, with the loop's final body
-expression supplying the result. The migrator parses and preserves these value
-loops; the compiler currently reports `E0250` because it does not lower them.
+body once for each value the counter takes.
 
-- **A counted loop at the end of a value block** (including a user function)
-  returns its final expression or assignment from the latest iteration that
-  reaches it. If no iteration reaches that line, the result is `na`. A
-  `continue` skips the line; a `break` retains the previous result. The start, the
-  end and the step of the loop are worked out after the statements above it, and in
-  a branch only when the branch runs
+- **A counted loop at the end of a value block** works out its start, end and
+  step after the statements above it, and in a branch only when the branch runs
   ([`a_loop_that_ends_a_block_works_out_its_header_after_the_statements_above_it`](../crates/pinewasm_vm/src/tests.rs)).
-  Focused local regression tests and
-  [`loop_tailed_function_returns_last_evaluated_value_or_na`](../crates/pinewasm_vm/src/tests.rs)
-  cover this form. Direct loop-result declarations and `while` result
-  evaluation remain unsupported by the compiler; loop-body tails that are
-  nested conditionals also remain untested.
-
+  Its value follows the [rules for loop values](#loop-values).
 - **Bounds and evaluation timing.** `start`, `end` and `step` must be numeric
   (`E0222`). The loop evaluates them in that order. The initial bounds set
   the direction. Each subsequent check evaluates the end again, including
@@ -1416,6 +1404,55 @@ otherwise, including inside an `if` that is not itself inside a loop). They
 affect the **innermost** enclosing loop: `break` exits it, `continue` skips
 to its next step (the counter advance for a `for`, the condition re-check for
 a `while`).
+
+<a id="loop-values"></a>
+
+**Loops used as values.** A `for`, `for...in` or `while` loop can stand on the
+right of `=`, `:=` or `+=`, on the right of a tuple declaration, and at the end
+of a function, a branch or another loop:
+
+```pine
+x = for i = 0 to 2
+    i * 3
+plot(x) // 6
+[last, twice] = for v in array.from(1, 2, 3)
+    [v, 2 * v]
+```
+
+The [Pine manual](https://www.tradingview.com/pine-script-docs/language/loops/#keywords-and-return-expressions)
+gives the rules:
+
+- The value is what the last statement of the body gave in the latest iteration
+  that ran it. A `break` or `continue` before that statement keeps the earlier
+  value ([`break_and_continue_keep_the_latest_value`](../crates/pinewasm_compiler/tests/loop_values.rs)).
+- When no iteration ran it, the value is `na`, or `false` for a `bool`
+  ([`without_a_finished_value_the_result_is_missing`](../crates/pinewasm_compiler/tests/loop_values.rs)).
+- The last statement can be an expression, a tuple, a declaration, a
+  reassignment, an `if`, a `switch` or another loop. Each iteration evaluates
+  it once. If it has no value, a loop used as a value is `E0227`
+  ([`a_body_without_a_value_is_refused`](../crates/pinewasm_compiler/tests/loop_values.rs)).
+  The same body is allowed where nothing uses the value.
+- A loop that initializes a `var` or `varip` variable ends after its first
+  iteration, as the manual's
+  [note](https://www.tradingview.com/pine-script-docs/language/loops/#structure-and-syntax)
+  says. To run every iteration, reassign the variable with `:=`, or put the
+  loop in a function
+  ([`a_loop_that_initializes_a_var_ends_after_one_iteration`](../crates/pinewasm_compiler/tests/loop_values.rs)).
+
+The manual does not settle these points, so they are **assumed**:
+
+- The value is always a `series`, also when every iteration gives the same
+  constant.
+- A `continue` ends the first iteration, so it also ends a loop that
+  initializes a `var`. A loop inside the body of that loop, or inside an `if` or
+  `switch` that initializes the variable, runs all its iterations.
+- A trailing `if` or `switch` with a branch that ends in `break` or `continue`
+  has no value (`E0227`), as in any other value position. So does a trailing
+  tuple declaration such as `[a, b] = f()`, and a tuple with an element that is
+  a call without a value.
+- A loop cannot return a plot or hline ID, a `text.format_*` value or a
+  `display.*` value (`E0220`). It may run no iteration, and these types have no
+  missing value.
 
 **Loop body scoping and history (assumed).** A loop body is a nested scope,
 exactly like an `if` branch: declarations do not leak, shadowing is allowed,
@@ -1954,8 +1991,8 @@ Rules:
   each element from left to right, and nothing reads its values. The branches
   of a function's last `if` or `switch` still have to return tuples of one size
   (`E0225`) with elements of matching types (`E0207`). A branch that ends in a
-  loop is not compared: it has no tuple to return, so such a function can only
-  be called as a statement.
+  loop can end it in a tuple too, but is not compared in such a statement, because nothing uses the
+  [value of the loop](#loop-values).
 - **An element without a value.** An element may be a call that returns
   nothing, such as `array.push` or a setter: `f(x) => [array.push(a, x), x]`.
   It runs in its place, before the elements to its right. The target it is
@@ -3299,7 +3336,7 @@ assignment.
 | E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (all calls and objects together expand to more than 1 048 576 nodes, or to a program that is too large to check, see [Instantiation-size guard](#functions-user-defined)), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
 | E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used where a single value is needed |
 | E0226 | error | Type-annotated declaration mismatch: the initializer's type is incompatible with the declared annotation (`int n = 1.5`, `bool b = 1`, `string s = 3`). Only a `float` annotation may take an `int` initializer (coerced); a bare `na` adopts the annotation |
-| E0227 | error | A value-producing `if`/`switch` branch is empty or lacks a value-producing tail; this also applies when its trailing counted loop has no final expression or assignment |
+| E0227 | error | A value-producing `if`/`switch` branch is empty or lacks a value-producing tail, or the body of a [loop used as a value](#loop-values) does |
 | E0228 | error | Named-argument binding error at a registry-bound built-in, declaration, scalar request interface, typed matrix constructor, or user-function call: an argument bound twice or an unknown parameter name (with a did-you-mean over the signature). A positional argument after a named one is a parse error; dedicated positional-only interfaces use their own diagnostic codes. |
 | E0229 | error | Color literal/value error. Currently emitted by the lexer for a malformed hex color literal — a `#` followed by anything other than exactly 6 (`#RRGGBB`) or 8 (`#RRGGBBAA`) hex digits. (Reserved for the remaining `color.*` function/value errors as they land.) |
 | E0230 | error | `input.*` declaration error: a non-constant argument (`input.int(close)`), a wrong-typed default (`input.int("x")`), a numeric default outside its declared `minval`/`maxval` or absent from its `options` list, `minval`/`maxval`/`step` combined with `options`, a malformed `options` list, a missing `defval`, too many arguments, an `input.source` default that does not name a builtin series, or an `active` condition with more than 256 parts or 64 nested levels once the variables it reads are replaced by their values. One with more than 64 parts is refused as well after such values have 1,048,576 parts together in one script. (Named-argument binding errors for `input.*` are `E0228`, shared with every other call.) |
@@ -3322,7 +3359,6 @@ assignment.
 | E0247 | error | `ta.pivot_point_levels` pivot-system argument error: the type argument is not a constant string literal, or names an unsupported pivot system |
 | E0248 | error | Numeric builtin argument is statically outside its valid range, such as `math.round` precision outside `[0, 100]`; runtime precision values are clamped |
 | E0249 | error | `//@version=` below 6. PineWASM implements version 6 semantics only, so the script must be migrated first; `pinewasm migrate` rewrites older source (see [migration.md](migration.md)) |
-| E0250 | error | A `for`, `for...in`, or `while` loop used as an expression is preserved by the migrator but is not yet lowered by the compiler |
 | E0251 | error | A `strategy.risk.*` argument cannot be evaluated ahead of the script. Either it is too large: with the variables it reads replaced by the expressions that define them, it has more than 4096 expression nodes or 256 nested levels, or the risk arguments of the script have more than 262144 nodes together. Or it has no single value: it stands in a loop and reads a variable that the same loop changes |
 | E0252 | error | The compiler cannot prove that a persistent value or request control is fixed before a metadata or other weak-qualified consumer. A possible later write can reach an earlier read across executions. This is a local compiler limitation, not a claim that the script is invalid; data and per-bar paint keep their runtime meaning. |
 | E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,000 variables declared in one scope. |
@@ -3738,4 +3774,4 @@ on its own (see "Integer `ta.median`").
 
 Parenthesised expressions may continue on wrapped lines; the test below lists the layouts covered. [`parentheses_wrap_at_any_indent_without_changing_block_scope`](../crates/pinewasm_compiler/tests/block_return_values.rs) checks calls, function parameters, local expressions, and following statements.
 
-Functions called only for effects can end in loops or conditionals containing loops; [`statement_helpers_execute_trailing_loops_and_nested_effects`](../crates/pinewasm_compiler/tests/block_return_values.rs) asserts their state changes and preserves value-producing argument calls. Returning a loop result as a scalar remains unsupported.
+Functions called only for effects can end in loops or conditionals containing loops; [`statement_helpers_execute_trailing_loops_and_nested_effects`](../crates/pinewasm_compiler/tests/block_return_values.rs) asserts their state changes and preserves value-producing argument calls. A helper whose value is used returns the [value of its loop](#loop-values).
