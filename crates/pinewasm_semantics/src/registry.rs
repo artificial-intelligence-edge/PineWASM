@@ -719,6 +719,17 @@ pub struct BuiltinFunction {
 }
 
 impl BuiltinFunction {
+    /// TA functions that also have a variable form, such as `ta.tr` and
+    /// `ta.obv`. A method receiver must be readable as a value on its own.
+    pub(crate) fn variable_ta(&self) -> Option<TaFunc> {
+        let BuiltinFunctionKind::Ta(ta) = self.kind else {
+            return None;
+        };
+        (matches!(ta, TaFunc::Tr | TaFunc::Vwap)
+            || self.ta_engine.as_ref().is_some_and(Vec::is_empty))
+        .then_some(ta)
+    }
+
     /// The strongest qualifier the `length` parameter of a stateful `ta.*`
     /// function accepts, from whichever table declares it. `simple` and
     /// `series` select the analyzer's run-time routes.

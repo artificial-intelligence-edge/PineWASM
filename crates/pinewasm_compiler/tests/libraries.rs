@@ -2344,3 +2344,114 @@ fn input_defaults_inside_imported_code_track_private_helpers() {
         );
     }
 }
+
+#[test]
+fn built_in_values_dispatch_user_methods_without_parentheses() {
+    let source = r#"//@version=6
+indicator("Receivers")
+method twice(float x) => 2 * x
+method twice(int x) => x + 7
+method point(bool x) => x ? 1 : 0
+method characters(string x) => str.length(x)
+method red(color x) => color.r(x)
+method pair(float x) => [x, x + 1]
+[a, b] = close.pair()
+plot(close.twice().twice())
+plot(bar_index.twice())
+plot(barstate.isfirst.point())
+plot(timeframe.period.characters() - str.length(timeframe.period))
+plot(color.blue.red() - color.r(color.blue))
+plot(math.pi.twice() - (math.pi).twice())
+plot(10 * a + b)
+plot(ta.vwap.twice())
+plot(na(ta.tr.twice()) ? 1 : 0)
+plot(nz(ta.obv.twice(), -1))
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [4., 7., 1., 0., 0., 0., 12., 2., 1., -1.].map(Value::Float)
+    );
+}
+
+#[test]
+fn built_in_receiver_methods_preserve_order_and_lazy_execution() {
+    let source = r#"//@version=6
+indicator("Order")
+xs = array.from(7, 5, 2)
+method take(float x) =>
+    t = xs.pop()
+    t
+method forward(float x, int y) => y
+plot(xs.pop() * 10 + close.take())
+plot(false ? close.take() : xs.size())
+plot(xs.pop())
+ys = array.from(7, 5, 2)
+plot(ys.pop() * 10 + close.forward(ys.pop()))
+plot(ys.size())
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [25., 1., 7., 25., 1.].map(Value::Float)
+    );
+}
+
+#[test]
+fn built_in_receiver_resolution_respects_bindings_and_imports() {
+    let library = r#"//@version=6
+library("L")
+export method twice(float x) => x * 2
+export read() => close.twice()
+export score() => 42
+"#;
+    let libs = [("me/L/1".to_owned(), library.to_owned())];
+    let importer = r#"//@version=6
+indicator("Importer")
+import me/L/1 as lib
+method twice(int x) => x * 3
+f(int close) => close.twice()
+plot(close.twice())
+plot(lib.read())
+plot(f(7))
+"#;
+    assert_eq!(
+        first_bar_values(importer, &libs),
+        [2., 2., 21.].map(Value::Float)
+    );
+    let alias = r#"//@version=6
+indicator("Alias")
+import me/L/1 as close
+method score(float x) => -1
+plot(close.score())
+"#;
+    assert_eq!(first_bar_values(alias, &libs), [42.].map(Value::Float));
+}
+
+#[test]
+fn built_in_receiver_dispatch_keeps_script_and_namespace_checks() {
+    let prefix = "//@version=6\nindicator(\"Bad\")\nmethod twice(float x) => 2*x\n";
+    for (body, code) in [
+        ("plot(strategy.position_size.twice())", "E0241"),
+        ("plot(ta.sma.twice())", "E0202"),
+        ("plot(close.unknown())", "E0202"),
+        ("plot(close.twice())\nclose = 1.0\nplot(close)", "E0211"),
+        (
+            "method monday(int x) => x\nplot(dayofweek.monday())",
+            "E0203",
+        ),
+        (
+            "method broken(float x) => unknown_value\nplot(close.broken())",
+            "E0201",
+        ),
+    ] {
+        let result = compile(&format!("{prefix}{body}"), CompileOptions::default());
+        assert!(!result.success, "{body}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some(code)),
+            "{body}: {:?}",
+            result.diagnostics
+        );
+    }
+}

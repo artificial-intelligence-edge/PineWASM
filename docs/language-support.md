@@ -1833,8 +1833,8 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
 ```
 
 - **Declaration.** The `method` keyword precedes the name. The first parameter
-  carries an explicit receiver type (a UDT name, or a collection form such as
-  `array<float>`); the remaining parameters use the same optional
+  carries an explicit receiver type such as `float`, `array<float>` or a UDT
+  name. The remaining parameters use the same optional
   qualifier/type/default syntax as plain-function parameters. Single-line
   (`=> expr`) and multi-line (indented block) bodies are both allowed.
 - **Call.** `obj.f(args)` resolves to the method registered for `obj`'s type and
@@ -1843,8 +1843,14 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   `ta.*` therefore gets **fresh per-call-site state**, and reference semantics on
   the receiver object flow through (a mutating method's field writes are visible
   to the caller).
-- **Chaining.** A method that returns an object enables `obj.a().b()`; the
-  `.b()` chains off the result of `.a()`.
+- **Built-in values.** Given `method twice(float x) => 2 * x`, both
+  `close.twice()` and `(close).twice()` pass the current close as the
+  receiver. Dotted values such as `math.pi` and `ta.vwap` also work.
+  A registered namespace function or import alias keeps its meaning.
+  The drawing registry arrays such as `line.all` still require a local
+  variable or a parenthesized receiver.
+- **Chaining.** A method can operate on a call result, for example
+  `obj.a().b()` or `close.twice().twice()`.
 - **Function form.** `f(obj, args)` calls the method as a function, with the
   receiver as its first argument, when no function of that name exists. The
   receiver is evaluated once and its type picks the method, exactly as for
@@ -1852,11 +1858,12 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   also works on the right of a tuple destructure (`[a, b] = f(obj)`).
 - **Dispatch** keys on the receiver's concrete type, so the same method name may
   be declared on two different types without collision (`(type, name)` is the
-  key). Overloading one name across arities on the same type is not yet
-  supported.
+  key). Methods with the same receiver type and name can also overload
+  by argument count or type.
 - **Errors.** An unknown method on an object receiver is `E0237` (with a
   did-you-mean over that type's methods); a `method` whose receiver names an
-  unknown type is `E0237`; a duplicate method for one receiver type is `E0224`.
+  unknown type is `E0237`. A duplicate method signature for one receiver
+  type is `E0224`.
 
 ### Collections of UDTs
 
