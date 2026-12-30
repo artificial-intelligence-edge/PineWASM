@@ -165,7 +165,7 @@ impl<'r> Analyzer<'r> {
                 method,
                 args,
                 span,
-            } => self.analyze_method_call_expr(receiver, method, args, *span),
+            } => self.analyze_method_call_expr(receiver, method, args, *span, false),
             ast::Expr::FieldAccess {
                 receiver,
                 field,

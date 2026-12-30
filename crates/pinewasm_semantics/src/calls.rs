@@ -56,6 +56,7 @@ impl<'r> Analyzer<'r> {
                 },
                 args,
                 span,
+                false,
             ));
         }
         let symbol_id = self.lookup_variable(prefix)?;
@@ -68,7 +69,7 @@ impl<'r> Analyzer<'r> {
         // (`array<float>` receivers).
         let method_key = (Self::value_type_key(&recv_ty), method.to_string());
         if let Some(found) = self.find_method(&method_key) {
-            return Some(self.expand_method_call(prefix, &method_key, found, args, span));
+            return Some(self.expand_method_call(prefix, &method_key, found, args, span, false));
         }
 
         if let Some(result) =
@@ -565,6 +566,7 @@ impl<'r> Analyzer<'r> {
         method: &ast::Ident,
         args: &[ast::CallArg],
         span: Span,
+        function_form: bool,
     ) -> HirExpr {
         let Some((recv_name, recv_ty)) = self.bind_method_receiver(receiver, span) else {
             for arg in args {
@@ -574,7 +576,7 @@ impl<'r> Analyzer<'r> {
         };
         let key = (Self::value_type_key(&recv_ty), method.name.clone());
         if let Some(found) = self.find_method(&key) {
-            return self.expand_method_call(&recv_name, &key, found, args, span);
+            return self.expand_method_call(&recv_name, &key, found, args, span, function_form);
         }
         if let Some(result) = self.try_drawing_method_call(
             &recv_name,
@@ -834,7 +836,7 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        self.expand_method_call(&recv_name, &key, (defs, Some(unit)), rest, span)
+        self.expand_method_call(&recv_name, &key, (defs, Some(unit)), rest, span, true)
     }
 
     /// Return the library unit's global scope, analyzing its top-level
@@ -954,7 +956,8 @@ impl<'r> Analyzer<'r> {
     /// function — so a method body gets fresh per-call-site state (`var`/`ta.*`)
     /// and reference semantics on the receiver object flow through the ordinary
     /// argument temp. A method imported from a library runs in that library's
-    /// namespace, like `alias.fn(...)`.
+    /// namespace, like `alias.fn(...)`. In the `function_form`, `f(obj, args)`,
+    /// the name is the user's alone and never falls back to a built-in method.
     pub(crate) fn expand_method_call(
         &mut self,
         recv: &str,
@@ -962,11 +965,12 @@ impl<'r> Analyzer<'r> {
         found: (Overloads, Option<usize>),
         args: &[ast::CallArg],
         span: Span,
+        function_form: bool,
     ) -> HirExpr {
         // A nested call has its own staging area. Drop any unconsumed
         // argument statements on errors, including a rejected signature.
         let enclosing = std::mem::take(&mut self.method_arg_stmts);
-        let result = self.expand_method_overload(recv, key, found, args, span);
+        let result = self.expand_method_overload(recv, key, found, args, span, function_form);
         self.method_arg_stmts = enclosing;
         result
     }
@@ -978,6 +982,7 @@ impl<'r> Analyzer<'r> {
         found: (Overloads, Option<usize>),
         args: &[ast::CallArg],
         span: Span,
+        function_form: bool,
     ) -> HirExpr {
         let (defs, unit) = found;
         // Prepend the receiver as the first argument (binds the typed receiver
@@ -996,10 +1001,12 @@ impl<'r> Analyzer<'r> {
         // A distinct call-stack display name (`Type.method`) so a method that
         // recurses on itself is caught, without colliding with a plain function.
         let display = format!("{}.{}", key.0, key.1);
-        if let Some(result) =
-            self.builtin_method_overload(recv, &key.1, &defs, &mut full_args, span)
-        {
-            return result;
+        if !function_form {
+            if let Some(result) =
+                self.builtin_method_overload(recv, &key.1, &defs, &mut full_args, span)
+            {
+                return result;
+            }
         }
         let mut selected = self.select_overload(&defs, &full_args);
         if selected == Err(OverloadMiss::Ambiguous) {
@@ -1058,16 +1065,16 @@ impl<'r> Analyzer<'r> {
         };
         // Leave the built-in's ordinary argument analysis untouched if
         // shape or known types already rule out every user method.
-        let compatible = |args: &[ast::CallArg], types: &[Option<Type>]| {
+        let compatible = |this: &Self, args: &[ast::CallArg], types: &[Option<Type>]| {
             defs.iter().any(|def| {
-                accepts_call_args(def, args) && overload_type_score(def, args, types).is_some()
+                accepts_call_args(def, args) && this.overload_type_score(def, args, types).is_some()
             })
         };
         let mut types: Vec<_> = args
             .iter()
             .map(|arg| self.inferred_arg_type(&arg.value))
             .collect();
-        if compatible(args, &types) {
+        if compatible(self, args, &types) {
             if types.iter().all(Option::is_some) {
                 return None;
             }
@@ -1080,7 +1087,7 @@ impl<'r> Analyzer<'r> {
                     *ty = self.inferred_arg_type(&arg.value);
                 }
             }
-            if compatible(args, &types) {
+            if compatible(self, args, &types) {
                 return None;
             }
         }
@@ -1219,7 +1226,7 @@ impl<'r> Analyzer<'r> {
             }
             return Some(self.error_expr(span));
         };
-        Some(self.analyze_method_call_expr(&receiver.value, callee, rest, span))
+        Some(self.analyze_method_call_expr(&receiver.value, callee, rest, span, true))
     }
 
     /// The overload in `defs` that a call with `args` resolves to. A lone
@@ -1255,7 +1262,7 @@ impl<'r> Analyzer<'r> {
             .collect();
         let scored: Vec<(usize, u32)> = fitting
             .iter()
-            .filter_map(|&i| Some((i, overload_type_score(&defs[i], args, &types)?)))
+            .filter_map(|&i| Some((i, self.overload_type_score(&defs[i], args, &types)?)))
             .collect();
         let Some(top) = scored.iter().map(|&(_, score)| score).max() else {
             return Err(OverloadMiss::NoneFits);
@@ -1273,8 +1280,11 @@ impl<'r> Analyzer<'r> {
             let mut declared = scored
                 .iter()
                 .map(|&(i, _)| param_for_arg(&defs[i], j, arg).and_then(|p| p.ty.as_ref()));
-            let first = declared.next().flatten().map(fmt_field_type_key);
-            if declared.any(|ty| ty.map(fmt_field_type_key) != first) {
+            let first = declared
+                .next()
+                .flatten()
+                .map(|ty| self.declared_type_key(ty));
+            if declared.any(|ty| ty.map(|ty| self.declared_type_key(ty)) != first) {
                 return Err(OverloadMiss::Ambiguous);
             }
         }

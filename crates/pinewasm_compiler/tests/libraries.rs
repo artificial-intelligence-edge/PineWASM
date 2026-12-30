@@ -2779,3 +2779,85 @@ plot(a.pick(one(), close > 0 ? na : na))
         assert!(fails_with(&format!("{prefix}a.push({expr})"), &[], message));
     }
 }
+
+const TYPES: &str =
+    "//@version=6\nlibrary(\"L\")\nexport type T\n    int n\nexport enum Side\n    buy\n    sell\n";
+
+fn with_types() -> [(String, String); 1] {
+    [("me/L/1".to_owned(), TYPES.to_owned())]
+}
+
+#[test]
+fn imported_parameter_types_select_the_user_method_over_the_builtin() {
+    let source = r#"//@version=6
+indicator("Imported types")
+import me/L/1 as l
+method push(array<l.T> self, l.T item) =>
+    array.push(self, item)
+    array.push(self, item)
+    self.size()
+method get(array<int> self, l.T key) => key.n
+method get(array<int> self, l.Side side) => side == l.Side.buy ? 21 : 22
+xs = array.new<l.T>()
+xs.push(l.T.new(1))
+a = array.from(4, 3)
+k = l.T.new(7)
+side = l.Side.sell
+plot(xs.size())
+plot(a.get(k))
+plot(a.get(side))
+plot(a.get(l.T.new(8)))
+plot(a.get(1))
+"#;
+    assert_eq!(
+        first_bar_values(source, &with_types()),
+        [2., 7., 22., 8., 3.].map(Value::Float)
+    );
+}
+
+#[test]
+fn imported_types_distinguish_function_overloads() {
+    let source = r#"//@version=6
+indicator("Imported types")
+import me/L/1 as l
+f(l.T x) => x.n
+f(array<l.T> x) => x.size() + 10
+f(l.Side x) => x == l.Side.sell ? 30 : 40
+f(int x) => x + 50
+t = l.T.new(7)
+ts = array.from(t, t)
+s = l.Side.sell
+plot(f(t))
+plot(f(ts))
+plot(f(s))
+plot(f(1))
+"#;
+    assert_eq!(
+        first_bar_values(source, &with_types()),
+        [7., 12., 30., 51.].map(Value::Float)
+    );
+}
+
+#[test]
+fn a_method_called_as_a_function_never_selects_a_builtin() {
+    let library = "//@version=6\nlibrary(\"More\")\nexport method get(array<int> self, string key) => array.size(self) + 100\n";
+    let libraries = [("me/More/1".to_owned(), library.to_owned())];
+    for (head, call) in [
+        ("method get(array<int> self, string key) => 99", "get(a, 0)"),
+        ("import me/More/1 as lib", "lib.get(a, 0)"),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"Form\")\n{head}\na = array.from(4, 3)\nplot({call})\n"
+        );
+        let result = compile_with_libraries(&source, &libraries, CompileOptions::default());
+        assert!(!result.success, "{source}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0205")),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+}
