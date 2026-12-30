@@ -25036,10 +25036,7 @@ fn ticker_heikinashi_returns_deterministic_string() {
     );
     // new joins prefix + ticker.
     assert_eq!(
-        str_eq_check(
-            "ticker.new(\"EXCHANGE\", \"ACME\")",
-            "@ticker1+EXCHANGE|ACME|||||"
-        ),
+        str_eq_check("ticker.new(\"EXCHANGE\", \"ACME\")", "EXCHANGE:ACME"),
         Some(1.0)
     );
 }
@@ -27074,16 +27071,10 @@ fn ticker_optional_arguments_fill_gaps_without_changing_trailing_ids() {
         Some(1.0)
     );
     assert_eq!(
-        str_eq_check(
-            "ticker.new(\"EXCHANGE\", \"ACME\")",
-            "@ticker1+EXCHANGE|ACME|||||"
-        ),
+        str_eq_check("ticker.new(\"EXCHANGE\", \"ACME\")", "EXCHANGE:ACME"),
         Some(1.0)
     );
-    assert_eq!(
-        str_eq_check("ticker.modify(\"ACME\")", "@ticker1+|ACME|||||"),
-        Some(1.0)
-    );
+    assert_eq!(str_eq_check("ticker.modify(\"ACME\")", "ACME"), Some(1.0));
 }
 
 #[test]

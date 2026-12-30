@@ -139,7 +139,31 @@ impl Id {
         })
     }
 
+    /// The ordinary spelling, when it says everything: no option or chart
+    /// kind is set, and it splits into the same exchange and ticker again.
+    fn plain(&self) -> Option<String> {
+        if self.chart.is_some()
+            || self.back.is_some()
+            || self.settlement.is_some()
+            || !self.session.is_empty()
+            || !self.adjustment.is_empty()
+        {
+            return None;
+        }
+        let text = if self.prefix.is_empty() {
+            self.ticker.clone()
+        } else {
+            format!("{}:{}", self.prefix, self.ticker)
+        };
+        let again = Self::of(&text);
+        (!text.starts_with(PREFIX) && again.prefix == self.prefix && again.ticker == self.ticker)
+            .then_some(text)
+    }
+
     fn encode(&self) -> String {
+        if let Some(plain) = self.plain() {
+            return plain;
+        }
         let mut out = PREFIX.to_owned();
         for text in [
             self.prefix.as_str(),

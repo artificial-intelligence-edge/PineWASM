@@ -407,6 +407,9 @@ The reserved `@ticker1+` form has seven fields followed by any chart arguments.
 @ticker1+prefix|ticker|session|adjustment|backadjustment|settlement|chart
 ```
 
+A ticker with no setting and no chart kind keeps its ordinary spelling, so
+`ticker.new("Z", "A")` is `Z:A` and uses the same host keys.
+
 Use empty fields for unspecified settings. Back-adjustment and settlement
 take `on` or `off`. An inherited setting preserves any existing value.
 Chart arguments follow the kind, separated by `|`, in call order after
