@@ -486,9 +486,14 @@ duplicate the array cost their element count
 aggregate, transform, and sort functions `sum`/`avg`/`min`/`max`/`median`/`range`/`mode`/
 `variance`/`stdev`/`abs`/`standardize`/`sort`/`sort_indices`, each charged the
 receiver's element count). The numeric aggregates skip `na` elements
-and return `float` regardless of element type (an `array<int>` sum is a float);
-`array.sum` of an empty array is `0`, while `avg`/`min`/`max`/`median`/`range`/
-`mode` of an empty (or all-`na`) array are `na`. The `mode` tie-break chooses the smallest of the equally-frequent values.
+and give `na` for an empty (or all-`na`) array. The plain functions return
+`float` for either element type. For a receiver declared with `int` elements,
+the compiler instead emits `IntAggregate(..)` for `array.sum`, `min`, `max`,
+`range`, `mode` and `percentile_nearest_rank` and for `matrix.min`, `max`,
+`mode`, `trace` and `det`. These return an exact `int`, or `na` if the result
+does not fit in 64 bits, and reject a receiver whose elements are not `int`.
+`ArrayAbsInt` likewise builds an `array<int>`. A stored program that holds the
+plain function over an integer array keeps its float result. The `mode` tie-break chooses the smallest of the equally-frequent values.
 `variance`/`stdev` use the population
 form (denominator `n`); `sort`/`sort_indices` order `na` elements last
 and take an `order.ascending` (0) / `order.descending` (1) argument.
@@ -571,7 +576,8 @@ moved without cloning the target object. The four `CollectionFunc` tags keep the
 removals return the detached array rather than a placeholder `na`. A removal
 whose result is discarded stays stack-compatible. The numeric
 `sum`/`diff`/`mult`/`inv`/`pow`/`kron` operations allocate a **fresh float
-matrix**; `det`/`trace`/the aggregates reduce to a scalar `float`; the `is_*`
+matrix**; `det`/`trace`/the aggregates reduce to a scalar `float`, or to an
+`int` in the `IntAggregate` forms above; the `is_*`
 predicates push a `bool`. **Metering:** every
 `matrix.*` op is in the linear-cost class, charged the receiver's cell count
 (`matrix.new` charges `rows * columns`; `matrix.concat`/`matrix.kron` additionally

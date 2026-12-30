@@ -465,14 +465,10 @@ fn native_heap_int_collection_site(heap: Option<&HeapPlan>, pc: usize) -> bool {
         | NativeCollOp::Push
         | NativeCollOp::Set
         | NativeCollOp::Clear
-        // The integer extrema return a present element. A truncated mean
-        // is bounded by the extrema, so neither can create the sentinel.
+        // The integer extrema return a present element, so they cannot
+        // create the sentinel.
         | NativeCollOp::Min
-        | NativeCollOp::Max
-        | NativeCollOp::Avg
-        // A present integer variance or standard deviation is nonnegative.
-        | NativeCollOp::Variance
-        | NativeCollOp::Stdev => true,
+        | NativeCollOp::Max => true,
         _ => false,
     }
 }
@@ -2270,12 +2266,13 @@ pub enum NativeCollOp {
     Last,
     /// `(recv)`.
     Clear,
-    /// `(recv)` → numeric aggregate (na-skipping, element order).
+    /// `(recv)` → numeric aggregate (na-skipping, element order). The
+    /// integer forms of the sum and the extrema give an `int`.
     Sum,
     Avg,
     Min,
     Max,
-    /// `(recv, biased)` → numeric aggregate (na-skipping, element order).
+    /// `(recv, biased)` → float aggregate (na-skipping, element order).
     Stdev,
     Variance,
 }
@@ -2354,12 +2351,12 @@ pub(crate) fn native_coll_op(
         (F::ArrayLast, 1) => NativeCollOp::Last,
         (F::ArrayClear, 1) => NativeCollOp::Clear,
         (F::ArraySum | F::IntAggregate(IA::ArraySum), 1) => NativeCollOp::Sum,
-        (F::ArrayAvg | F::IntAggregate(IA::ArrayAvg), 1) => NativeCollOp::Avg,
+        (F::ArrayAvg, 1) => NativeCollOp::Avg,
         (F::ArrayMin, 1) => NativeCollOp::Min,
         (F::ArrayMax, 1) => NativeCollOp::Max,
         // `biased` is always materialized (default `true`).
-        (F::ArrayStdev | F::IntAggregate(IA::ArrayStdev), 2) => NativeCollOp::Stdev,
-        (F::ArrayVariance | F::IntAggregate(IA::ArrayVariance), 2) => NativeCollOp::Variance,
+        (F::ArrayStdev, 2) => NativeCollOp::Stdev,
+        (F::ArrayVariance, 2) => NativeCollOp::Variance,
         // `(ArrayMin | ArrayMax, 2)` without `default_tail` falls through:
         // native only when `nth` is the materialized default.
         _ => return None,
@@ -5664,21 +5661,19 @@ impl<'p> TypeInference<'p> {
                             results.push(elem);
                             stack.push(Cell::Ty(elem));
                         }
-                        N::Sum | N::Avg | N::Min | N::Max | N::Stdev | N::Variance => {
-                            // Statistics carry a materialized biased flag.
-                            // The native extrema admit only the default nth = 0.
-                            let tail = if matches!(op, N::Stdev | N::Variance) {
-                                VTy::Bool3
-                            } else {
-                                VTy::I64
-                            };
+                        N::Sum | N::Avg | N::Min | N::Max => {
+                            // `array.min`/`max` carry a materialized `nth = 0`
+                            // the native op does not read (the plan only
+                            // admits the literal-zero form); pop it so the
+                            // receiver lines up, and record its lane so
+                            // emission truncates the right stack depth.
                             if *argc == 2 {
-                                demand_pop!(tail);
+                                demand_pop!(VTy::I64);
                             }
                             demand_pop!(VTy::Ref);
                             ops.push(VTy::Ref);
                             if *argc == 2 {
-                                ops.push(tail);
+                                ops.push(VTy::I64);
                             }
                             let lane =
                                 if matches!(func, pinewasm_hir::CollectionFunc::IntAggregate(_)) {
@@ -5688,6 +5683,15 @@ impl<'p> TypeInference<'p> {
                                 };
                             results.push(lane);
                             stack.push(Cell::Ty(lane));
+                        }
+                        N::Stdev | N::Variance => {
+                            // `biased` is a materialized bool: only `false`
+                            // selects the sample form, as the interpreter's stdev handler does.
+                            demand_pop!(VTy::Bool3);
+                            demand_pop!(VTy::Ref);
+                            ops.extend([VTy::Ref, VTy::Bool3]);
+                            results.push(VTy::F64);
+                            stack.push(Cell::Ty(VTy::F64));
                         }
                     }
                     return Ok(Some((ops, results)));

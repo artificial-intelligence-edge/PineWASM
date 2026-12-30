@@ -946,7 +946,6 @@ fn full_width_array_reductions_match_in_both_standalone_modules() {
 strategy("Arrays", initial_capital = 100000)
 b = 9007199254740992
 a = array.from(b+1, int(na), b+bar_index)
-plot(a.avg()-b)
 plot(a.min()-b)
 plot(a.max()-b)
 plot(a.sum()-2*b)

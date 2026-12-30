@@ -1174,26 +1174,27 @@ fn emit_module(
     // Heap helpers: types + function entries after `run`, bodies
     // appended after `run`'s in the same order.
     let mut next_idx = run_idx + 1;
-    // Only include the helpers used by this module. Legacy variance
-    // and stdev over integer arrays still return floats.
-    let (mut uses_exact, mut uses_exact_var, mut uses_var) = (false, false, false);
-    if let Some(plan) = &analysis.heap {
-        use crate::analysis::NativeCollOp;
-        for (&pc, (op, _)) in &plan.coll {
-            let exact = matches!(
+    // `array.stdev`/`array.variance` helpers only for a plan that uses them.
+    let uses_var = analysis.heap.as_ref().is_some_and(|plan| {
+        plan.coll.values().any(|(op, _)| {
+            matches!(
+                op,
+                crate::analysis::NativeCollOp::Stdev | crate::analysis::NativeCollOp::Variance
+            )
+        })
+    });
+    // Likewise the integer reduction, for a native `IntAggregate` site.
+    let uses_exact = analysis.heap.as_ref().is_some_and(|plan| {
+        plan.coll.keys().any(|&pc| {
+            matches!(
                 program.main().code[pc],
                 CsilInstr::CallCollection {
                     func: pinewasm_hir::CollectionFunc::IntAggregate(_),
                     ..
                 }
-            );
-            uses_exact |= exact;
-            if matches!(op, NativeCollOp::Stdev | NativeCollOp::Variance) {
-                uses_exact_var |= exact;
-                uses_var |= !exact;
-            }
-        }
-    }
+            )
+        })
+    });
     let heap_fns = if layout.native_heap {
         let helper = |params: &[ValType],
                       results: &[ValType],
@@ -1336,16 +1337,6 @@ fn emit_module(
                 helper(
                     &[ValType::I32, ValType::I32],
                     &[ValType::I64, ValType::I32],
-                    &mut types,
-                    &mut funcs,
-                    &mut next_type,
-                    &mut next_idx,
-                )
-            }),
-            exact_var: uses_exact_var.then(|| {
-                helper(
-                    &[ValType::I32, ValType::I32, ValType::I32],
-                    &[ValType::I64],
                     &mut types,
                     &mut funcs,
                     &mut next_type,
@@ -1906,11 +1897,8 @@ fn emit_module(
         code.function(&heap::pop_fn(g, heap::LANE_I32));
         code.function(&heap::agg_fn(false));
         code.function(&heap::agg_fn(true));
-        if let Some(exact) = fns.exact {
+        if fns.exact.is_some() {
             code.function(&heap::exact_agg_fn());
-            if fns.exact_var.is_some() {
-                code.function(&heap::exact_var_fn(exact));
-            }
         }
         if fns.var.is_some() {
             code.function(&heap::var_fn(false));
@@ -2003,7 +1991,6 @@ fn emit_module(
                 + match &hosts.heap {
                     Some(fns) => {
                         15 + u32::from(fns.exact.is_some())
-                            + u32::from(fns.exact_var.is_some())
                             + if fns.var.is_some() { 2 } else { 0 }
                             + u32::from(fns.collect.is_some())
                     }

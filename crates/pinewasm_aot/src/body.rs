@@ -1354,13 +1354,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                         self.emit_extra_or_reroute(l.ti2, pcu);
                         let exact = matches!(func, pinewasm_hir::CollectionFunc::IntAggregate(_));
                         if matches!(op, N::Stdev | N::Variance) {
-                            let helper = if exact {
-                                fns.exact_var
-                            } else {
-                                fns.var
-                                    .map(|(float, int)| if elem == VTy::I64 { int } else { float })
-                            }
-                            .ok_or_else(|| {
+                            let (var_f64, var_i64) = fns.var.ok_or_else(|| {
                                 AotError::InvalidProgram(format!(
                                     "array.stdev/variance at pc {pc} without its helper"
                                 ))
@@ -1372,7 +1366,10 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                                 .instruction(&I::LocalGet(recv))
                                 .instruction(&I::LocalGet(biased))
                                 .instruction(&I::I32Const(i32::from(matches!(op, N::Stdev))))
-                                .instruction(&I::Call(helper));
+                                .instruction(&I::Call(match elem {
+                                    VTy::I64 => var_i64,
+                                    _ => var_f64,
+                                }));
                         } else {
                             let agg = if exact {
                                 fns.exact.ok_or_else(|| {

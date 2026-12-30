@@ -1472,7 +1472,10 @@ collection calls are the constructors (`array.new_float`/`new_int`/`new_bool`/
 `stdev` and `variance`. With an `na` index, `get` returns `na` and `set`
 leaves the array unchanged, even when it is empty.
 The aggregates need an `int` or `float` lane; they skip
-`na` and add in element order, as the interpreter does. The heap is all or
+`na` and add in element order, as the interpreter does. The integer forms of
+`sum`, `min` and `max` need an `int` lane and return an exact `int`. A present
+sum equal to the smallest 64-bit integer stops the module, because its integer
+lane uses that value for `na`. The heap is all or
 nothing: one collection call outside this list keeps every heap operation of
 the program on `host.vm`. So does a request whose
 [program](runtime.md#requested-expressions-that-run-as-programs) has collections or

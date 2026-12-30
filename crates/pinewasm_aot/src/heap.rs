@@ -34,9 +34,6 @@
 //! own collection is observable only by the budget; this keeps a module's
 //! memory near what is live when temporaries are its latest allocations).
 
-mod exact_var;
-pub use exact_var::exact_var_fn;
-
 use crate::analysis::GcRef;
 use crate::heap_defaults;
 use std::collections::BTreeMap;
@@ -132,12 +129,12 @@ pub struct HeapFns {
     pub pop_i32: u32,
     pub agg_f64: u32,
     pub agg_i64: u32,
-    /// Full-width integer reductions, emitted only when used.
+    /// Full-width integer sum and extrema, emitted only when the plan has an
+    /// `IntAggregate` site.
     pub exact: Option<u32>,
-    /// Exact integer variance and standard deviation, using `exact` for the mean.
-    pub exact_var: Option<u32>,
-    /// Float-result variance and standard deviation, including legacy
-    /// calls over integer arrays.
+    /// `var_f64`/`var_i64`, emitted only when the plan has an
+    /// `array.stdev`/`array.variance` site, so every other module keeps its
+    /// bytes.
     pub var: Option<(u32, u32)>,
     /// `collect(bar) -> status`, the collector, for a plan with one.
     pub collect: Option<u32>,
@@ -760,15 +757,15 @@ pub fn agg_fn(int_lane: bool) -> Function {
     f
 }
 
-/// Integer sum, average and extrema. Return a second flag for a genuine
+/// Integer sum and extrema. Return a second flag for a genuine
 /// `i64::MIN` sum so the caller can distinguish it from missing or overflow.
 /// The heap stores the sentinel only for missing operands. The producer
 /// gate excludes genuine `i64::MIN` inputs before they reach this helper.
 pub fn exact_agg_fn() -> Function {
     let (h, op) = (0, 1);
     let (buf, end) = (2, 3);
-    let (v, count, hi, lo, best, sign) = (4, 5, 6, 7, 8, 9);
-    let mut f = Function::new([(2, ValType::I32), (6, ValType::I64)]);
+    let (v, count, hi, lo, best) = (4, 5, 6, 7, 8);
+    let mut f = Function::new([(2, ValType::I32), (5, ValType::I64)]);
     let mask = i64::from(u32::MAX);
     f.instruction(&I::LocalGet(h))
         .instruction(&I::I32Load(m32(ARR_BUF)))
@@ -794,8 +791,8 @@ pub fn exact_agg_fn() -> Function {
     // Accumulate signed upper and unsigned lower limbs separately. Each
     // sum fits in 64 bits even with u32::MAX elements.
     f.instruction(&I::LocalGet(op))
-        .instruction(&I::I32Const(agg_op::AVG))
-        .instruction(&I::I32LeU)
+        .instruction(&I::I32Const(agg_op::SUM))
+        .instruction(&I::I32Eq)
         .instruction(&I::If(BlockType::Empty))
         .instruction(&I::LocalGet(hi))
         .instruction(&I::LocalGet(v))
@@ -865,10 +862,6 @@ pub fn exact_agg_fn() -> Function {
         .instruction(&I::I64Const(mask))
         .instruction(&I::I64And)
         .instruction(&I::LocalSet(lo))
-        .instruction(&I::LocalGet(op))
-        .instruction(&I::I32Const(agg_op::SUM))
-        .instruction(&I::I32Eq)
-        .instruction(&I::If(BlockType::Empty))
         .instruction(&I::LocalGet(hi))
         .instruction(&I::LocalGet(hi))
         .instruction(&I::I32WrapI64)
@@ -888,52 +881,6 @@ pub fn exact_agg_fn() -> Function {
         .instruction(&I::LocalGet(v))
         .instruction(&I::I64Const(i64::MIN))
         .instruction(&I::I64Eq)
-        .instruction(&I::Return)
-        .instruction(&I::End);
-    // Average by long division on the absolute sum, then restore the
-    // sign for truncation toward zero. Each remainder is below 2^32.
-    f.instruction(&I::LocalGet(hi))
-        .instruction(&I::I64Const(63))
-        .instruction(&I::I64ShrS)
-        .instruction(&I::LocalTee(sign))
-        .instruction(&I::I32WrapI64)
-        .instruction(&I::If(BlockType::Empty))
-        .instruction(&I::I64Const(0))
-        .instruction(&I::LocalGet(hi))
-        .instruction(&I::I64Sub)
-        .instruction(&I::LocalGet(lo))
-        .instruction(&I::I64Const(0))
-        .instruction(&I::I64Ne)
-        .instruction(&I::I64ExtendI32U)
-        .instruction(&I::I64Sub)
-        .instruction(&I::LocalSet(hi))
-        .instruction(&I::I64Const(0))
-        .instruction(&I::LocalGet(lo))
-        .instruction(&I::I64Sub)
-        .instruction(&I::I64Const(mask))
-        .instruction(&I::I64And)
-        .instruction(&I::LocalSet(lo))
-        .instruction(&I::End)
-        .instruction(&I::LocalGet(hi))
-        .instruction(&I::LocalGet(count))
-        .instruction(&I::I64DivU)
-        .instruction(&I::I64Const(32))
-        .instruction(&I::I64Shl)
-        .instruction(&I::LocalGet(hi))
-        .instruction(&I::LocalGet(count))
-        .instruction(&I::I64RemU)
-        .instruction(&I::I64Const(32))
-        .instruction(&I::I64Shl)
-        .instruction(&I::LocalGet(lo))
-        .instruction(&I::I64Or)
-        .instruction(&I::LocalGet(count))
-        .instruction(&I::I64DivU)
-        .instruction(&I::I64Or)
-        .instruction(&I::LocalGet(sign))
-        .instruction(&I::I64Xor)
-        .instruction(&I::LocalGet(sign))
-        .instruction(&I::I64Sub)
-        .instruction(&I::I32Const(0))
         .instruction(&I::End);
     f
 }

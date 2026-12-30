@@ -1765,30 +1765,8 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
         "array.mode"
     );
     assert_eq!(
-        feature_of(&gated("xs = array.from(2, 3)\nx = array.median(xs)\n")),
-        "array.median"
-    );
-    assert_eq!(
         feature_of(&gated("xs = array.from(-2, 3)\nx = array.abs(xs).get(0)\n")),
         "array.abs"
-    );
-    assert_eq!(
-        feature_of(&gated(
-            "xs = array.from(2, 3)\nx = array.percentrank(xs, 1)\n"
-        )),
-        "array.percentrank"
-    );
-    assert_eq!(
-        feature_of(&gated(
-            "xs = array.from(2, 3)\nx = array.percentile_linear_interpolation(xs, 50)\n"
-        )),
-        "array.percentile_linear_interpolation"
-    );
-    assert_eq!(
-        feature_of(&gated(
-            "xs = array.from(2, 3)\nx = array.standardize(xs).get(0)\n"
-        )),
-        "array.standardize"
     );
     // A drawing read back into the signal, was "NewObject".
     assert_eq!(

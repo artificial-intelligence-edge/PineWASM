@@ -677,16 +677,9 @@ plot(m.min() - b)
 plot(matrix.max(m) - b)
 plot(matrix.mode(m) - b)
 plot(array.abs(array.from(-b-1, -b)).get(0)-b)
-plot(array.standardize(array.from(b,b+1)).get(0))
-plot(array.percentile_linear_interpolation(array.from(b+1,b+3),25)-b)
-plot(array.percentrank(array.from(b, b+1), 1))
-plot(a.median() - b)
 plot(array.range(a))
-plot(matrix.median(m) - b)
-plot(m.avg() - b)
 plot(matrix.trace(m) - b)
-plot(array.median(array.from(-4, -1)))
-plot(a.avg() - b)
+plot(matrix.new<int>(1, 1, b+1).det() - b)
 plot(a.min(2) - b)
 plot(a.max() - b)
 plot(array.sum(array.from(b, 1, -b)))
@@ -697,13 +690,13 @@ plot(array.sum(array.from(-9223372036854775807, -2)))
 
 #[test]
 fn full_width_array_sum_preserves_the_linked_host_sentinel_guard() {
-    // The median keeps the array on the checked host heap. A present
+    // The mode keeps the array on the checked host heap. A present
     // minimum cannot cross the result lane, so the loader must rerun it.
     let program = compile_csil(
         r#"//@version=6
 indicator("Integer sum guard")
 a = array.from(-9223372036854775807, -1)
-plot(a.median())
+plot(a.mode())
 plot(a.sum() + 9223372036854775807)
 "#,
     );

@@ -2108,17 +2108,9 @@ pub enum IntAggregate {
     MatrixMode,
     ArrayRange,
     MatrixTrace,
-    ArrayMedian,
-    MatrixMedian,
-    MatrixAvg,
     ArrayMin,
     ArrayMax,
     ArraySum,
-    ArrayAvg,
-    ArrayVariance,
-    ArrayStdev,
-    ArrayPercentRank,
-    ArrayPercentileLinearInterpolation,
     MatrixDet,
 }
 
@@ -2467,9 +2459,9 @@ pub enum CollectionFunc {
     ArrayFromTyped(ArrayFromType),
     /// An integer reduction chosen by the declared element type.
     IntAggregate(IntAggregate),
-    /// Integer transforms produce new arrays and preserve missing cells.
+    /// Absolute values of an integer array, as a new integer array that
+    /// keeps missing cells.
     ArrayAbsInt,
-    ArrayStandardizeInt,
 }
 
 impl CollectionFunc {
@@ -2509,48 +2501,38 @@ impl CollectionFunc {
             CollectionFunc::ArraySum | CollectionFunc::IntAggregate(IntAggregate::ArraySum) => {
                 "array.sum"
             }
-            CollectionFunc::ArrayAvg | CollectionFunc::IntAggregate(IntAggregate::ArrayAvg) => {
-                "array.avg"
-            }
+            CollectionFunc::ArrayAvg => "array.avg",
             CollectionFunc::ArrayMin | CollectionFunc::IntAggregate(IntAggregate::ArrayMin) => {
                 "array.min"
             }
             CollectionFunc::ArrayMax | CollectionFunc::IntAggregate(IntAggregate::ArrayMax) => {
                 "array.max"
             }
-            CollectionFunc::ArrayMedian
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayMedian) => "array.median",
+            CollectionFunc::ArrayMedian => "array.median",
             CollectionFunc::ArrayRange | CollectionFunc::IntAggregate(IntAggregate::ArrayRange) => {
                 "array.range"
             }
             CollectionFunc::ArrayMode | CollectionFunc::IntAggregate(IntAggregate::ArrayMode) => {
                 "array.mode"
             }
-            CollectionFunc::ArrayVariance
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayVariance) => "array.variance",
-            CollectionFunc::ArrayStdev | CollectionFunc::IntAggregate(IntAggregate::ArrayStdev) => {
-                "array.stdev"
-            }
+            CollectionFunc::ArrayVariance => "array.variance",
+            CollectionFunc::ArrayStdev => "array.stdev",
             CollectionFunc::ArrayCovariance => "array.covariance",
             CollectionFunc::ArrayEvery => "array.every",
             CollectionFunc::ArraySome => "array.some",
-            CollectionFunc::ArrayPercentRank
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentRank) => "array.percentrank",
+            CollectionFunc::ArrayPercentRank => "array.percentrank",
             CollectionFunc::ArrayPercentileNearestRank
             | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentileNearestRank) => {
                 "array.percentile_nearest_rank"
             }
-            CollectionFunc::ArrayPercentileLinearInterpolation
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentileLinearInterpolation) => {
+            CollectionFunc::ArrayPercentileLinearInterpolation => {
                 "array.percentile_linear_interpolation"
             }
             CollectionFunc::ArrayBinarySearch => "array.binary_search",
             CollectionFunc::ArrayBinarySearchLeftmost => "array.binary_search_leftmost",
             CollectionFunc::ArrayBinarySearchRightmost => "array.binary_search_rightmost",
             CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt => "array.abs",
-            CollectionFunc::ArrayStandardize | CollectionFunc::ArrayStandardizeInt => {
-                "array.standardize"
-            }
+            CollectionFunc::ArrayStandardize => "array.standardize",
             CollectionFunc::ArraySort => "array.sort",
             CollectionFunc::ArraySortIndices => "array.sort_indices",
             CollectionFunc::MapNew => "map.new",
@@ -2594,17 +2576,14 @@ impl CollectionFunc {
             | CollectionFunc::IntAggregate(IntAggregate::MatrixTrace) => "matrix.trace",
             CollectionFunc::MatrixPow => "matrix.pow",
             CollectionFunc::MatrixKron => "matrix.kron",
-            CollectionFunc::MatrixAvg | CollectionFunc::IntAggregate(IntAggregate::MatrixAvg) => {
-                "matrix.avg"
-            }
+            CollectionFunc::MatrixAvg => "matrix.avg",
             CollectionFunc::MatrixMin | CollectionFunc::IntAggregate(IntAggregate::MatrixMin) => {
                 "matrix.min"
             }
             CollectionFunc::MatrixMax | CollectionFunc::IntAggregate(IntAggregate::MatrixMax) => {
                 "matrix.max"
             }
-            CollectionFunc::MatrixMedian
-            | CollectionFunc::IntAggregate(IntAggregate::MatrixMedian) => "matrix.median",
+            CollectionFunc::MatrixMedian => "matrix.median",
             CollectionFunc::MatrixMode | CollectionFunc::IntAggregate(IntAggregate::MatrixMode) => {
                 "matrix.mode"
             }
@@ -2656,21 +2635,18 @@ impl CollectionFunc {
             | F::ArrayLast
             | F::ArrayCopy
             | F::ArraySum
-            | F::IntAggregate(IntAggregate::ArraySum)
             | F::ArrayAvg
-            | F::IntAggregate(IntAggregate::ArrayAvg)
             | F::ArrayMedian
-            | F::IntAggregate(IntAggregate::ArrayMedian)
             | F::ArrayRange
-            | F::IntAggregate(IntAggregate::ArrayRange)
             | F::ArrayMode
-            | F::IntAggregate(IntAggregate::ArrayMode)
             | F::ArrayAbs
             | F::ArrayAbsInt
             | F::ArrayStandardize
-            | F::ArrayStandardizeInt
             | F::ArrayEvery
-            | F::ArraySome => (&["id"], 1),
+            | F::ArraySome
+            | F::IntAggregate(
+                IntAggregate::ArraySum | IntAggregate::ArrayRange | IntAggregate::ArrayMode,
+            ) => (&["id"], 1),
             F::ArrayGet | F::ArrayRemove => (&["id", "index"], 2),
             F::ArraySet | F::ArrayInsert => (&["id", "index", "value"], 3),
             F::ArrayIncludes | F::ArrayIndexOf | F::ArrayLastIndexOf => (&["id", "value"], 2),
@@ -2682,23 +2658,16 @@ impl CollectionFunc {
             F::ArrayFill => (&["id", "value", "index_from", "index_to"], 2),
             F::ArrayJoin => (&["id", "separator"], 1),
             F::ArrayMin
-            | F::IntAggregate(IntAggregate::ArrayMin)
             | F::ArrayMax
-            | F::IntAggregate(IntAggregate::ArrayMax) => (&["id", "nth"], 1),
-            F::ArrayVariance
-            | F::IntAggregate(IntAggregate::ArrayVariance)
-            | F::ArrayStdev
-            | F::IntAggregate(IntAggregate::ArrayStdev) => (&["id", "biased"], 1),
-            F::ArrayCovariance => (&["id1", "id2", "biased"], 2),
-            F::ArrayPercentRank | F::IntAggregate(IntAggregate::ArrayPercentRank) => {
-                (&["id", "index"], 2)
+            | F::IntAggregate(IntAggregate::ArrayMin | IntAggregate::ArrayMax) => {
+                (&["id", "nth"], 1)
             }
+            F::ArrayVariance | F::ArrayStdev => (&["id", "biased"], 1),
+            F::ArrayCovariance => (&["id1", "id2", "biased"], 2),
+            F::ArrayPercentRank => (&["id", "index"], 2),
             F::ArrayPercentileNearestRank
             | F::IntAggregate(IntAggregate::ArrayPercentileNearestRank)
-            | F::ArrayPercentileLinearInterpolation
-            | F::IntAggregate(IntAggregate::ArrayPercentileLinearInterpolation) => {
-                (&["id", "percentage"], 2)
-            }
+            | F::ArrayPercentileLinearInterpolation => (&["id", "percentage"], 2),
             F::ArraySort | F::ArraySortIndices => (&["id", "order"], 1),
 
             F::MapNew => (&[], 0),
@@ -2717,20 +2686,13 @@ impl CollectionFunc {
             | F::MatrixReverse
             | F::MatrixTranspose
             | F::MatrixDet
-            | F::IntAggregate(IntAggregate::MatrixDet)
             | F::MatrixInv
             | F::MatrixTrace
-            | F::IntAggregate(IntAggregate::MatrixTrace)
             | F::MatrixAvg
-            | F::IntAggregate(IntAggregate::MatrixAvg)
             | F::MatrixMin
-            | F::IntAggregate(IntAggregate::MatrixMin)
             | F::MatrixMax
-            | F::IntAggregate(IntAggregate::MatrixMax)
             | F::MatrixMedian
-            | F::IntAggregate(IntAggregate::MatrixMedian)
             | F::MatrixMode
-            | F::IntAggregate(IntAggregate::MatrixMode)
             | F::MatrixIsSquare
             | F::MatrixIsIdentity
             | F::MatrixIsDiagonal
@@ -2744,7 +2706,14 @@ impl CollectionFunc {
             | F::MatrixRank
             | F::MatrixEigenvalues
             | F::MatrixEigenvectors
-            | F::MatrixPinv => (&["id"], 1),
+            | F::MatrixPinv
+            | F::IntAggregate(
+                IntAggregate::MatrixDet
+                | IntAggregate::MatrixTrace
+                | IntAggregate::MatrixMin
+                | IntAggregate::MatrixMax
+                | IntAggregate::MatrixMode,
+            ) => (&["id"], 1),
             F::MatrixFill => (
                 &[
                     "id",
@@ -2803,31 +2772,33 @@ impl CollectionFunc {
             | CollectionFunc::ArrayLast
             | CollectionFunc::ArrayCopy
             // Aggregates and transforms are unary `(id)`.
-            | CollectionFunc::ArraySum | CollectionFunc::IntAggregate(IntAggregate::ArraySum)
-            | CollectionFunc::ArrayAvg | CollectionFunc::IntAggregate(IntAggregate::ArrayAvg)
-            | CollectionFunc::ArrayMedian | CollectionFunc::IntAggregate(IntAggregate::ArrayMedian)
-            | CollectionFunc::ArrayRange | CollectionFunc::IntAggregate(IntAggregate::ArrayRange)
-            | CollectionFunc::ArrayMode | CollectionFunc::IntAggregate(IntAggregate::ArrayMode)
+            | CollectionFunc::ArraySum
+            | CollectionFunc::ArrayAvg
+            | CollectionFunc::ArrayMedian
+            | CollectionFunc::ArrayRange
+            | CollectionFunc::ArrayMode
             | CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt
-            | CollectionFunc::ArrayStandardize | CollectionFunc::ArrayStandardizeInt
+            | CollectionFunc::ArrayStandardize
             // Boolean reductions are unary `(id)`.
             | CollectionFunc::ArrayEvery
-            | CollectionFunc::ArraySome => (1, 1),
+            | CollectionFunc::ArraySome
+            | CollectionFunc::IntAggregate(IntAggregate::ArraySum | IntAggregate::ArrayRange | IntAggregate::ArrayMode) => (1, 1),
             // min / max: (id, nth) and variance / stdev: (id, biased): the
             // second argument's default is materialized by the checker, so CSIL
             // argc is always 2.
-            CollectionFunc::ArrayMin | CollectionFunc::IntAggregate(IntAggregate::ArrayMin)
-            | CollectionFunc::ArrayMax | CollectionFunc::IntAggregate(IntAggregate::ArrayMax)
-            | CollectionFunc::ArrayVariance | CollectionFunc::IntAggregate(IntAggregate::ArrayVariance)
-            | CollectionFunc::ArrayStdev | CollectionFunc::IntAggregate(IntAggregate::ArrayStdev) => (2, 2),
+            CollectionFunc::ArrayMin
+            | CollectionFunc::ArrayMax
+            | CollectionFunc::ArrayVariance
+            | CollectionFunc::ArrayStdev
+            | CollectionFunc::IntAggregate(IntAggregate::ArrayMin | IntAggregate::ArrayMax) => (2, 2),
             // sort / sort_indices: (id, order) — the order default is
             // materialized by the checker, so CSIL argc is always 2.
             CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => (2, 2),
             // percentrank / percentile family: (id, x) where x is an index or a
             // percentage.
-            CollectionFunc::ArrayPercentRank | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentRank)
+            CollectionFunc::ArrayPercentRank
             | CollectionFunc::ArrayPercentileNearestRank | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentileNearestRank)
-            | CollectionFunc::ArrayPercentileLinearInterpolation | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentileLinearInterpolation) => (2, 2),
+            | CollectionFunc::ArrayPercentileLinearInterpolation => (2, 2),
             // binary search variants: (id, val).
             CollectionFunc::ArrayBinarySearch
             | CollectionFunc::ArrayBinarySearchLeftmost
@@ -2879,14 +2850,14 @@ impl CollectionFunc {
             | CollectionFunc::MatrixCopy
             | CollectionFunc::MatrixReverse
             | CollectionFunc::MatrixTranspose
-            | CollectionFunc::MatrixDet | CollectionFunc::IntAggregate(IntAggregate::MatrixDet)
+            | CollectionFunc::MatrixDet
             | CollectionFunc::MatrixInv
-            | CollectionFunc::MatrixTrace | CollectionFunc::IntAggregate(IntAggregate::MatrixTrace)
-            | CollectionFunc::MatrixAvg | CollectionFunc::IntAggregate(IntAggregate::MatrixAvg)
-            | CollectionFunc::MatrixMin | CollectionFunc::IntAggregate(IntAggregate::MatrixMin)
-            | CollectionFunc::MatrixMax | CollectionFunc::IntAggregate(IntAggregate::MatrixMax)
-            | CollectionFunc::MatrixMedian | CollectionFunc::IntAggregate(IntAggregate::MatrixMedian)
-            | CollectionFunc::MatrixMode | CollectionFunc::IntAggregate(IntAggregate::MatrixMode)
+            | CollectionFunc::MatrixTrace
+            | CollectionFunc::MatrixAvg
+            | CollectionFunc::MatrixMin
+            | CollectionFunc::MatrixMax
+            | CollectionFunc::MatrixMedian
+            | CollectionFunc::MatrixMode
             | CollectionFunc::MatrixIsSquare
             | CollectionFunc::MatrixIsIdentity
             | CollectionFunc::MatrixIsDiagonal
@@ -2900,7 +2871,8 @@ impl CollectionFunc {
             | CollectionFunc::MatrixEigenvalues
             | CollectionFunc::MatrixEigenvectors
             | CollectionFunc::MatrixPinv
-            | CollectionFunc::MatrixRank => (1, 1),
+            | CollectionFunc::MatrixRank
+            | CollectionFunc::IntAggregate(IntAggregate::MatrixDet | IntAggregate::MatrixTrace | IntAggregate::MatrixMin | IntAggregate::MatrixMax | IntAggregate::MatrixMode) => (1, 1),
             // matrix.sort: (id, column, order) — the column/order defaults are
             // materialized by the checker, so CSIL argc is always 3.
             CollectionFunc::MatrixSort => (4, 4),
@@ -2984,7 +2956,7 @@ impl CollectionFunc {
                 | CollectionFunc::ArrayBinarySearchLeftmost
                 | CollectionFunc::ArrayBinarySearchRightmost
                 | CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt
-                | CollectionFunc::ArrayStandardize | CollectionFunc::ArrayStandardizeInt
+                | CollectionFunc::ArrayStandardize
                 | CollectionFunc::ArraySort
                 | CollectionFunc::ArraySortIndices
                 // Map operations that touch every entry.
@@ -3098,43 +3070,34 @@ impl CollectionFunc {
             | CollectionFunc::ArrayLast
             | CollectionFunc::ArrayCopy
             | CollectionFunc::ArraySum
-            | CollectionFunc::IntAggregate(IntAggregate::ArraySum)
             | CollectionFunc::ArrayAvg
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayAvg)
             | CollectionFunc::ArrayMedian
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayMedian)
             | CollectionFunc::ArrayRange
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayRange)
             | CollectionFunc::ArrayMode
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayMode)
             | CollectionFunc::ArrayAbs
             | CollectionFunc::ArrayAbsInt
             | CollectionFunc::ArrayStandardize
-            | CollectionFunc::ArrayStandardizeInt
             | CollectionFunc::ArrayEvery
-            | CollectionFunc::ArraySome => vec![Ref],
+            | CollectionFunc::ArraySome
+            | CollectionFunc::IntAggregate(
+                IntAggregate::ArraySum | IntAggregate::ArrayRange | IntAggregate::ArrayMode,
+            ) => vec![Ref],
             // min / max: (id, nth:int). Top is `nth`.
             CollectionFunc::ArrayMin
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayMin)
             | CollectionFunc::ArrayMax
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayMax) => vec![Int, Ref],
+            | CollectionFunc::IntAggregate(IntAggregate::ArrayMin | IntAggregate::ArrayMax) => {
+                vec![Int, Ref]
+            }
             // variance / stdev: (id, biased:bool). Top is `biased`.
-            CollectionFunc::ArrayVariance
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayVariance)
-            | CollectionFunc::ArrayStdev
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayStdev) => vec![Bool, Ref],
+            CollectionFunc::ArrayVariance | CollectionFunc::ArrayStdev => vec![Bool, Ref],
             // sort / sort_indices: (id, order:int). Top is `order`.
             CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => vec![Int, Ref],
             // percentrank: (id, index:int). Top is index.
-            CollectionFunc::ArrayPercentRank
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentRank) => vec![Int, Ref],
+            CollectionFunc::ArrayPercentRank => vec![Int, Ref],
             // percentile family: (id, percentage:float). Top is percentage.
             CollectionFunc::ArrayPercentileNearestRank
             | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentileNearestRank)
-            | CollectionFunc::ArrayPercentileLinearInterpolation
-            | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentileLinearInterpolation) => {
-                vec![Float, Ref]
-            }
+            | CollectionFunc::ArrayPercentileLinearInterpolation => vec![Float, Ref],
             // binary search variants: (id, val:elem). Top is val.
             CollectionFunc::ArrayBinarySearch
             | CollectionFunc::ArrayBinarySearchLeftmost
@@ -3198,20 +3161,13 @@ impl CollectionFunc {
             | CollectionFunc::MatrixReverse
             | CollectionFunc::MatrixTranspose
             | CollectionFunc::MatrixDet
-            | CollectionFunc::IntAggregate(IntAggregate::MatrixDet)
             | CollectionFunc::MatrixInv
             | CollectionFunc::MatrixTrace
-            | CollectionFunc::IntAggregate(IntAggregate::MatrixTrace)
             | CollectionFunc::MatrixAvg
-            | CollectionFunc::IntAggregate(IntAggregate::MatrixAvg)
             | CollectionFunc::MatrixMin
-            | CollectionFunc::IntAggregate(IntAggregate::MatrixMin)
             | CollectionFunc::MatrixMax
-            | CollectionFunc::IntAggregate(IntAggregate::MatrixMax)
             | CollectionFunc::MatrixMedian
-            | CollectionFunc::IntAggregate(IntAggregate::MatrixMedian)
             | CollectionFunc::MatrixMode
-            | CollectionFunc::IntAggregate(IntAggregate::MatrixMode)
             | CollectionFunc::MatrixIsSquare
             | CollectionFunc::MatrixIsIdentity
             | CollectionFunc::MatrixIsDiagonal
@@ -3225,7 +3181,14 @@ impl CollectionFunc {
             | CollectionFunc::MatrixEigenvalues
             | CollectionFunc::MatrixEigenvectors
             | CollectionFunc::MatrixPinv
-            | CollectionFunc::MatrixRank => vec![Ref],
+            | CollectionFunc::MatrixRank
+            | CollectionFunc::IntAggregate(
+                IntAggregate::MatrixDet
+                | IntAggregate::MatrixTrace
+                | IntAggregate::MatrixMin
+                | IntAggregate::MatrixMax
+                | IntAggregate::MatrixMode,
+            ) => vec![Ref],
             // (id, index:int). Top is index.
             CollectionFunc::MatrixRemoveRow
             | CollectionFunc::MatrixRemoveCol
@@ -3284,7 +3247,7 @@ impl CollectionFunc {
             | CollectionFunc::ArrayConcat
             // abs / standardize / sort_indices build a new array handle.
             | CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt
-            | CollectionFunc::ArrayStandardize | CollectionFunc::ArrayStandardizeInt
+            | CollectionFunc::ArrayStandardize
             | CollectionFunc::ArraySortIndices
             // Map constructors, key/value array projections, and copy.
             | CollectionFunc::MapNew

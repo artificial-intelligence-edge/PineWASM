@@ -1503,7 +1503,6 @@ fn makes_new(func: CollectionFunc) -> bool {
             | F::ArrayAbs
             | F::ArrayAbsInt
             | F::ArrayStandardize
-            | F::ArrayStandardizeInt
             | F::ArraySortIndices
             | F::MapNew
             | F::MapKeys

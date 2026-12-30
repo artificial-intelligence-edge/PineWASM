@@ -3035,17 +3035,34 @@ non-array receiver is `E0235`.
 
 **Aggregates, transforms, and ordering:** the numeric
 aggregates `sum`, `avg`, `min`, `max`, `median`, `range`, `mode`, `variance`,
-`stdev` reduce a numeric (`int`/`float`) array to a `float`, skipping `na`
-elements; `sum` of an empty array is `0`, while `avg`/`min`/`max`/`median`/
-`range`/`mode` of an empty (or all-`na`) array are `na`. `variance`/`stdev` use
+`stdev` reduce a numeric (`int`/`float`) array to one value, skipping `na`
+elements; all of them give `na` for an empty (or all-`na`) array. On an
+`array<int>`, `sum`, `min`, `max`, `range` and `mode` return an exact `int`,
+which is `na` if it does not fit in 64 bits. `avg`, `median`, `variance` and
+`stdev` can have a fraction, so they always return `float`, as does every
+aggregate of an `array<float>`. `variance`/`stdev` use
 the population form (denominator `n`); `mode` breaks ties toward the smallest
 equally-frequent value (assumed). The transforms `abs` and `standardize` build a
-new `array<float>` (`na` elements stay `na`); `standardize` is
-`(x - mean) / stdev`. `sort(id, order = order.ascending)` sorts in place (void)
+new array (`na` elements stay `na`): `abs` keeps the element type, and
+`standardize`, which is `(x - mean) / stdev`, always gives `array<float>`. `sort(id, order = order.ascending)` sorts in place (void)
 and `sort_indices(id, order)` returns a new `array<int>` sorting permutation;
 `order.ascending` (0) / `order.descending` (1) pick the direction and `na`
 elements sort last (assumed). A non-numeric receiver for any of these is
 `E0235`.
+
+A variable takes its type from the first value, so one that starts from an
+integer result rejects a `float` later (`E0218`). Declare it `float` to
+allow both:
+
+```pine
+float width = array.from(1, 4).range()
+width := 0.5
+```
+
+The same applies to the integer results of `array.percentile_nearest_rank` and
+of `matrix.min`, `max`, `mode`, `trace` and `det` below. The `array<int>` that
+`array.abs` returns for an `array<int>` accepts only `int` elements and cannot
+be assigned to an `array<float>` variable.
 
 **Statistics, percentiles, and binary search.** These receiver-first operations
 complete the numeric `array.*` surface:
@@ -3054,7 +3071,7 @@ complete the numeric `array.*` surface:
 |---|---|---|
 | `array.covariance(id1, id2, biased = true)` | `float` | Covariance of two equal-length numeric arrays, pairing elements by index (a pair with an `na` on either side is skipped). `biased = true` divides by `n` (population); `false` by `n − 1` (sample). `cov(x, x)` equals `array.variance(x)`. Both arrays must be numeric. |
 | `array.percentrank(id, index)` | `float` | Percentile rank of the element at `index`: `100 ·` (fraction of the *other* non-`na` elements that are `≤` it). Out-of-range `index` is a structured error; a lone non-`na` element → `na`. (Denominator assumed.) |
-| `array.percentile_nearest_rank(id, percentage)` | `float` | The value at the given `percentage` (0–100) using the nearest-rank method: sort ascending, take ordinal rank `ceil(percentage/100 · n)`. `0` → min, `100` → max. |
+| `array.percentile_nearest_rank(id, percentage)` | `int` for `array<int>`, otherwise `float` | The value at the given `percentage` (0–100) using the nearest-rank method: sort ascending, take ordinal rank `ceil(percentage/100 · n)`. `0` → min, `100` → max. |
 | `array.percentile_linear_interpolation(id, percentage)` | `float` | The value at `percentage` (0–100), linearly interpolating between the two nearest ranks at position `percentage/100 · (n − 1)`. (Position assumed.) |
 | `array.binary_search(id, val)` | `int` | Index of `val` in the **ascending-sorted** receiver, or `-1` if absent (never a negative index — the not-found convention). |
 | `array.binary_search_leftmost(id, val)` | `int` | Leftmost matching index, or (if absent) the index just left of the insertion point, clamped to `0` (see the array search tests). Always valid for a non-empty array. |
@@ -3189,13 +3206,14 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 | `matrix.concat(id1, id2)` | `matrix<T>` | Append `id2`'s rows to `id1` (same column count); returns `id1`. |
 | `matrix.sum(id, matrix\|scalar)` / `matrix.diff(id, matrix\|scalar)` | `matrix<float>` | Elementwise (shape-checked) or scalar-broadcast add/subtract. |
 | `matrix.mult(id, matrix\|scalar)` | `matrix<float>` | Matrix product (inner-dimension check) or scalar scaling. |
-| `matrix.det(id)` / `matrix.trace(id)` | `float` | Determinant (LU, partial pivoting) / diagonal sum. |
+| `matrix.det(id)` / `matrix.trace(id)` | `int` for `matrix<int>`, otherwise `float` | Determinant (LU with partial pivoting; exact elimination for integers) / diagonal sum. An integer result that does not fit in 64 bits is `na`, and so is a determinant whose elimination needs more than 128 bits. |
 | `matrix.rank(id)` | `int` | Numerical rank via Gaussian elimination with partial pivoting. |
 | `matrix.row(id, row)` / `matrix.col(id, column)` | `array<T>` | Extract a row / column as a fresh shallow array; supported scalar cells keep their exact representation. Reference cells keep the same handle. User-defined cells are constructible from source (`matrix.new<MyType>()`), but handle identity through this call is tested only at VM level. Out-of-range index → error. |
 | `matrix.inv(id)` | `matrix<float>` | Inverse (Gauss-Jordan, partial pivoting); `inv(A)·A ≈ I` within `1e-3`; singular → error. |
 | `matrix.pow(id, power)` | `matrix<float>` | Integer matrix power (square only). |
 | `matrix.kron(id1, id2)` | `matrix<float>` | Kronecker product. |
-| `matrix.avg/min/max/median/mode(id)` | `float` | Aggregate over the non-`na` cells (skip-`na`; `mode` tie-break = smallest, assumed). |
+| `matrix.min/max/mode(id)` | `int` for `matrix<int>`, otherwise `float` | Aggregate over the non-`na` cells (skip-`na`; `mode` tie-break = smallest, assumed). |
+| `matrix.avg/median(id)` | `float` | Aggregate over the non-`na` cells (skip-`na`). |
 | `matrix.is_square/is_identity/is_diagonal/is_antidiagonal/is_symmetric/is_antisymmetric/is_triangular/is_stochastic/is_binary/is_zero(id)` | `bool` | Shape/structure predicates (`1e-9` tolerance). |
 | `matrix.eigenvalues(id)` | `array<float>` | Eigenvalues of a **symmetric** matrix (cyclic Jacobi, iteration-capped) in descending order (assumed); non-symmetric/non-square → error. |
 | `matrix.eigenvectors(id)` | `matrix<float>` | Eigenvectors of a **symmetric** matrix as matrix columns, matched to the eigenvalue order; `A·v ≈ λ·v`. |

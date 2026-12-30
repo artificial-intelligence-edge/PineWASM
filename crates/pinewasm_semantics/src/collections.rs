@@ -17,19 +17,9 @@ fn integer_aggregate(func: CollectionFunc, elem: &Type) -> Option<CollectionFunc
         CollectionFunc::MatrixMode => IntAggregate::MatrixMode,
         CollectionFunc::ArrayRange => IntAggregate::ArrayRange,
         CollectionFunc::MatrixTrace => IntAggregate::MatrixTrace,
-        CollectionFunc::ArrayMedian => IntAggregate::ArrayMedian,
-        CollectionFunc::MatrixMedian => IntAggregate::MatrixMedian,
-        CollectionFunc::MatrixAvg => IntAggregate::MatrixAvg,
         CollectionFunc::ArrayMin => IntAggregate::ArrayMin,
         CollectionFunc::ArrayMax => IntAggregate::ArrayMax,
         CollectionFunc::ArraySum => IntAggregate::ArraySum,
-        CollectionFunc::ArrayAvg => IntAggregate::ArrayAvg,
-        CollectionFunc::ArrayVariance => IntAggregate::ArrayVariance,
-        CollectionFunc::ArrayStdev => IntAggregate::ArrayStdev,
-        CollectionFunc::ArrayPercentRank => IntAggregate::ArrayPercentRank,
-        CollectionFunc::ArrayPercentileLinearInterpolation => {
-            IntAggregate::ArrayPercentileLinearInterpolation
-        }
         CollectionFunc::MatrixDet => IntAggregate::MatrixDet,
         _ => return None,
     };
@@ -1851,10 +1841,6 @@ impl<'r> Analyzer<'r> {
             .join(Qualifier::Series);
         let (func, ty) = match integer_aggregate(func, &elem_ty) {
             Some(overload) => (overload, Type::Int),
-            None if func == CollectionFunc::ArrayStandardize && elem_ty == Type::Int => (
-                CollectionFunc::ArrayStandardizeInt,
-                Type::Array(Box::new(Type::Int)),
-            ),
             None if func == CollectionFunc::ArrayAbs && elem_ty == Type::Int => (
                 CollectionFunc::ArrayAbsInt,
                 Type::Array(Box::new(Type::Int)),

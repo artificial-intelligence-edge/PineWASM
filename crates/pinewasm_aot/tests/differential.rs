@@ -7037,19 +7037,15 @@ hi=9223372036854775807
 a=array.from(b+3, b+1, int(na), b+2)
 plot(a.min()-b)
 plot(a.max()-b)
-plot(a.avg()-b)
 plot(a.sum()-3*b)
 plot(array.sum(array.from(b, 1, -b)))
 plot(array.sum(array.from(hi, 1)))
 plot(array.sum(array.from(-hi, -2)))
 plot(array.sum(array.from(hi, hi, -hi))-hi)
-plot(array.avg(array.from(hi, hi))-hi)
-plot(array.avg(array.from(-hi, -hi))+hi)
-plot(array.avg(array.from(-hi, hi)))
-plot(array.avg(array.from(-4, -1)))
-plot(array.avg(array.from(-4294967296, -4294967296)))
 plot(array.new_int(0).sum())
-plot(array.new_int(2).avg())
+plot(array.new_int(2).max())
+plot(array.from(5, -7, int(na), 2).min())
+plot(array.from(-5, -7, int(na)).max())
 "#;
     native_heap_differential(source, &synthetic_data(3), "exact array reductions");
 }
@@ -7193,131 +7189,26 @@ fn native_heap_variance_and_stdev() {
 }
 
 #[test]
-fn native_heap_full_width_integer_variance_and_stdev() {
-    // Subtract expected large answers before plotting so an f64 conversion
-    // cannot hide a missing low bit. The last array's sum of squares needs
-    // more than 128 bits even though its population deviation fits.
-    let source = r#"//@version=6
-indicator("Integer statistics")
-hi = 9223372036854775807
-small = array.from(hi, hi-1, int(na), hi-3)
-plot(small.variance())
-plot(small.variance(false))
-plot(array.variance(array.from(-hi, -hi+1, -hi+3)))
-plot(array.variance(array.from(0, 0, 2)))
-plot(array.stdev(array.from(0, 0, 2), false))
-plot(array.variance(array.from(-3037000499, 3037000499))-9223372030926249001)
-plot(array.variance(array.from(-3037000500, 3037000500)))
-plot(array.stdev(array.from(0,18014398509481986))-9007199254740993)
-skew = array.from(-hi, hi, hi, hi)
-plot(skew.stdev()-7987674492471257549)
-plot(skew.stdev(false)-hi)
-wide = array.from(-hi, hi, -hi, hi, -hi, hi)
-plot(wide.variance())
-plot(wide.stdev()-hi)
-plot(wide.stdev(false))
-"#;
-    let program = compile_csil(source);
-    let aot = compile_program(&program).expect("native integer statistics");
-    assert!(aot.layout.native_heap && !aot.layout.vm_heap_residual);
-    let out = differential_program(&program, &synthetic_data(1), "exact integer statistics");
-    let values: Vec<_> = out
-        .plots
-        .iter()
-        .map(|plot| plot.values[0].clone())
-        .collect();
-    use Value::{Float, Na};
-    assert_eq!(
-        values,
-        [
-            Float(1.0),
-            Float(2.0),
-            Float(1.0),
-            Float(0.0),
-            Float(1.0),
-            Float(0.0),
-            Na,
-            Float(0.0),
-            Float(0.0),
-            Float(0.0),
-            Na,
-            Float(0.0),
-            Na
-        ]
-    );
-}
-
-#[test]
-fn native_heap_integer_spread_counts_only_present_elements() {
-    native_heap_differential(
-        r#"//@version=6
-indicator("Sparse statistics")
-plot(array.new_int().variance())
-plot(array.new_int(3).stdev(false))
-xs = array.from(int(na), 7, int(na))
-plot(xs.variance())
-plot(xs.stdev())
-plot(xs.stdev(false))
-plot(xs.variance(false))
-xs.push(bar_index / 2)
-plot(xs.stdev(bar_index % 2 == 0))
-plot(xs.variance(bar_index % 2 != 0))
-"#,
-        &synthetic_data(12),
-        "sparse integer statistics and whole-part conversion",
-    );
-}
-
-#[test]
-fn native_heap_integer_spread_stops_before_storing_a_present_minimum() {
-    let program =
-        compile_csil("indicator(\"guard\")\nplot(array.variance(array.from(input.int(1), 3)))\n");
-    let aot = guarded_native(&program, "integer variance");
-    assert!(aot.layout.native_heap && !aot.layout.vm_heap_residual);
-    let mut options = RunOptions::default();
-    options.inputs.insert(0, InputValue::Int(i64::MIN));
-    let run = assert_present_min_stops(
-        &aot,
-        &program,
-        &synthetic_data(1),
-        &options,
-        0,
-        "integer variance",
-    );
-    assert_eq!(
-        int_min_guards(&program).get(&(run.err_pc as usize)),
-        Some(&IntMinGuard::InputRead)
-    );
-}
-
-#[test]
-fn native_heap_legacy_float_spread_tags_stay_float_over_integer_arrays() {
-    use pinewasm_csil::CsilInstr;
-    let mut program = compile_csil(
+fn native_heap_mixes_float_statistics_with_integer_reductions() {
+    let program = compile_csil(
         r#"//@version=6
 indicator("Mixed statistics")
-plot(array.variance(array.from(0.0, 3.0)))
-plot(array.stdev(array.from(0.0, 3.0)))
-plot(array.variance(array.from(0, 3)))
-plot(array.stdev(array.from(0, 3)))
+xs = array.from(0, 3, int(na))
+plot(xs.variance())
+plot(xs.stdev(false) * xs.stdev(false))
+plot(xs.avg())
+plot(xs.sum())
+plot(xs.max())
 "#,
     );
-    // Recreate old array.from cells while retaining the original float
-    // result tags alongside two new integer result tags in the same module.
-    let mut replaced = 0;
-    for instr in &mut program.functions[0].code {
-        if let CsilInstr::PushF64(value) = instr {
-            *instr = CsilInstr::PushI64(if value.get() == 0.0 { 0 } else { 3 });
-            replaced += 1;
-        }
-    }
-    assert_eq!(replaced, 4);
-    pinewasm_csil::validate(&program).expect("valid mixed tags");
     let aot = compile_program(&program).expect("native mixed statistics");
     assert!(aot.layout.native_heap && !aot.layout.vm_heap_residual);
-    let out = differential_program(&program, &synthetic_data(1), "legacy float statistics");
-    for (plot, expected) in out.plots.iter().zip([2.25, 1.5, 2.0, 1.0]) {
-        assert_eq!(plot.values, [Value::Float(expected)]);
+    let out = differential_program(&program, &synthetic_data(1), "mixed statistics");
+    for (plot, expected) in out.plots.iter().zip([2.25, 4.5, 1.5, 3.0, 3.0]) {
+        let Value::Float(actual) = plot.values[0] else {
+            panic!("{:?}", plot.values);
+        };
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
     }
 }
 
@@ -7335,22 +7226,14 @@ plot(m.min() - b)
 plot(matrix.max(m) - b)
 plot(matrix.mode(m) - b)
 plot(array.abs(array.from(-b-1, -b)).get(0)-b)
-plot(array.standardize(array.from(b,b+1)).get(0))
-plot(array.percentile_linear_interpolation(array.from(b+1,b+3),25)-b)
-plot(array.percentrank(array.from(b, b+1), 1))
-plot(a.median() - b)
 plot(array.range(a))
-plot(matrix.median(m) - b)
-plot(m.avg() - b)
 plot(matrix.trace(m) - b)
-plot(array.median(array.from(-4, -1)))
+plot(matrix.new<int>(1, 1, b+1).det() - b)
 "#;
     let program = compile_csil(source);
     assert!(compile_program(&program).unwrap().layout.vm_heap_residual);
     let result = differential_program(&program, &synthetic_data(3), "integer selections");
-    let expected = [
-        1., 1., 1., 3., 1., 1., -1., 1., 100., 1., 2., 1., 1., 1., -2.,
-    ];
+    let expected = [1., 1., 1., 3., 1., 1., 2., 1., 1.];
     assert_eq!(result.plots.len(), expected.len());
     for (plot, expected) in result.plots.iter().zip(expected) {
         assert_eq!(plot.values, vec![Value::Float(expected); 3]);

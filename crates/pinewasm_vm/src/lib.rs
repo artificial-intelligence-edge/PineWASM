@@ -5156,21 +5156,15 @@ fn percentrank(items: &[Value], index: usize) -> f64 {
 /// `ceil(percentage/100 * n)` (1-based), clamped to `1..=n`. Empty → `NaN`.
 /// Rounding: nearest-rank ordinal `ceil(p/100 * n)`.
 fn percentile_nearest_rank(mut xs: Vec<f64>, percentage: f64) -> f64 {
-    let Some(index) = nearest_rank_index(xs.len(), percentage) else {
+    if xs.is_empty() || !percentage.is_finite() {
         return f64::NAN;
-    };
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    xs[index]
-}
-
-fn nearest_rank_index(n: usize, percentage: f64) -> Option<usize> {
-    if n == 0 || !percentage.is_finite() {
-        return None;
     }
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = xs.len();
     let p = percentage.clamp(0.0, 100.0);
     // 1-based ordinal rank; `ceil`, with rank 0 promoted to 1.
     let rank = (p / 100.0 * n as f64).ceil().max(1.0) as usize;
-    Some(rank.min(n) - 1)
+    xs[rank.min(n) - 1]
 }
 
 /// The value at `percentage` (0..=100) by linear interpolation between the two
@@ -12923,32 +12917,6 @@ impl Vm {
                     _ => Vec::new(),
                 };
                 self.alloc_float_array(items, pc)
-            }
-            F::ArrayStandardizeInt => {
-                let invalid = || {
-                    self.fail(
-                        RuntimeErrorKind::TypeMismatch,
-                        "`array.standardize` requires an integer array for this overload"
-                            .to_owned(),
-                        pc,
-                    )
-                };
-                let Some(HeapObj::Array {
-                    elem_ty: ElemType::Int,
-                    items,
-                }) = self.heap.get(h)
-                else {
-                    return Err(invalid());
-                };
-                self.check_capacity(CollectionKind::Array, items.len(), pc)?;
-                let values = crate::int_aggregate::standardize(items).ok_or_else(invalid)?;
-                self.heap
-                    .alloc(HeapObj::Array {
-                        elem_ty: ElemType::Int,
-                        items: values,
-                    })
-                    .map(Value::Ref)
-                    .map_err(|e| self.heap_limit_err(e, pc))
             }
             F::ArrayStandardize => {
                 let xs = self.numeric_elements(h);

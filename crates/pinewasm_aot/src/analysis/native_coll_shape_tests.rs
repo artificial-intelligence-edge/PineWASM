@@ -93,12 +93,6 @@ fn native_collection_shapes_table() {
             Some(Op::Sum),
         ),
         (
-            F::IntAggregate(pinewasm_hir::IntAggregate::ArrayAvg),
-            1,
-            false,
-            Some(Op::Avg),
-        ),
-        (
             F::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin),
             2,
             true,
@@ -126,30 +120,6 @@ fn native_collection_shapes_table() {
         (F::ArrayStdev, 2, false, Some(Op::Stdev)),
         (F::ArrayVariance, 2, false, Some(Op::Variance)),
         (F::ArrayStdev, 1, false, None),
-        (
-            F::IntAggregate(pinewasm_hir::IntAggregate::ArrayStdev),
-            2,
-            false,
-            Some(Op::Stdev),
-        ),
-        (
-            F::IntAggregate(pinewasm_hir::IntAggregate::ArrayVariance),
-            2,
-            false,
-            Some(Op::Variance),
-        ),
-        (
-            F::IntAggregate(pinewasm_hir::IntAggregate::ArrayStdev),
-            1,
-            false,
-            None,
-        ),
-        (
-            F::IntAggregate(pinewasm_hir::IntAggregate::ArrayVariance),
-            3,
-            false,
-            None,
-        ),
         (F::ArraySum, 2, true, None),
     ];
     for (func, argc, default_tail, expected) in cases {
@@ -163,14 +133,14 @@ fn native_collection_shapes_table() {
 
 /// Five forms of `array.from` (legacy and four native scalar lanes) at
 /// every argc from 1 (5 * 255 shapes), four constructors, thirteen fixed
-/// receiver shapes, the two `biased` aggregates and the four integer
-/// overloads of the sum, the average and the two spreads are native either
-/// way (1298). With a materialized tail, `array.min`/`array.max` with `nth`
-/// add two, and so do their integer overloads.
+/// receiver shapes, the two `biased` aggregates and the integer overload of
+/// the sum are native either way (1295). With a materialized tail,
+/// `array.min`/`array.max` with `nth` add two, and so do their integer
+/// overloads (1299).
 #[test]
 fn the_native_shape_count_is_exact() {
     let funcs = all_collection_funcs();
-    for (default_tail, expected) in [(false, 1298usize), (true, 1302)] {
+    for (default_tail, expected) in [(false, 1295usize), (true, 1299)] {
         let native = funcs
             .iter()
             .flat_map(|&func| (0..=u8::MAX).map(move |argc| (func, argc)))

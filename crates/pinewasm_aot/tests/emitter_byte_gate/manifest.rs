@@ -36,7 +36,7 @@ WindowExtremumDynamic	0	0
 WindowStatisticDynamic	1	0
 WindowPivotDynamic	0	0
 EmaSimpleDynamic	0	4
-CallPure	16	5067
+CallPure	15	5067
 CallCollection	13	495
 CallTa	10	430
 IntAdd	20	776
@@ -155,7 +155,7 @@ TimeOpen	0	0
 TimeClose	0	0
 Timestamp	0	0
 TimestampTz	0	0
-CastInt	4	441
+CastInt	3	441
 CastFloat	1	338
 CastBool	0	95
 CastColor	0	0
@@ -186,7 +186,7 @@ chart	native	7a3b8def6ef93e67ac706036662d577dce8967baa97ebce3adc569a14cc5d420	6	
 strategy	refused:StandaloneWasmNotStandalone
 indicator	refused:StandaloneWasmNotStandalone
 P	fixture:compile-pass/arrays_methods.pine
-chart	native	88b677c5b4dd19b327afd253700f4f9494a74934bf515b842ca51e60064fe5be	6	66a318558a599f50a3cbe8e96fe9363cbc54d901dafa4fb08532bce56983eea0
+chart	native	3d505bb768231253e65f0d7202472539ea997fe33c9b4d0f17cdf4f920f39ddc	6	fa8a37ab6856d5617d3b3a86cb00cd9138c307c7e117d923f120d89f27271eba
 strategy	refused:StandaloneWasmNotStandalone
 indicator	refused:StandaloneWasmNotStandalone
 P	fixture:compile-pass/arrays_search_stats.pine
@@ -33873,7 +33873,7 @@ F	fixture:compile-pass/arrays_methods.pine	chart
 2	25	dc0e4a2bbcf119bf
 3	18	146b21f9c7ecba6b
 4	46	00bb8c0c8d2b23ea
-5	9315	2d8b73c867baafec
+5	9225	3f054508a7a8050b
 F	fixture:compile-pass/arrays_search_stats.pine	chart
 0	488	8ebb253710d069bd
 1	123	309a620e54b84fd1

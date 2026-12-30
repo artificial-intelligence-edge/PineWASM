@@ -829,15 +829,6 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
             CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace)
         }
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMedian)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMedian)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMedian)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMedian)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixAvg)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixAvg)) => {
             CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin)
         }
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin)) => {
@@ -847,30 +838,12 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
             CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)
         }
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayAvg)
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)
         }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayAvg)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayVariance)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayVariance)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayStdev)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayStdev)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentRank)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentRank)) => {
-            CollectionFunc::IntAggregate(
-                pinewasm_hir::IntAggregate::ArrayPercentileLinearInterpolation,
-            )
-        }
-        Some(CollectionFunc::IntAggregate(
-            pinewasm_hir::IntAggregate::ArrayPercentileLinearInterpolation,
-        )) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet),
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)) => {
             CollectionFunc::ArrayAbsInt
         }
-        Some(CollectionFunc::ArrayAbsInt) => CollectionFunc::ArrayStandardizeInt,
-        Some(CollectionFunc::ArrayStandardizeInt) => {
+        Some(CollectionFunc::ArrayAbsInt) => {
             CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int)
         }
         Some(CollectionFunc::ArrayFromTyped(_)) => return None,

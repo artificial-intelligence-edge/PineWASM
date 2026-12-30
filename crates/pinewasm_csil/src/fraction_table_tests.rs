@@ -83,7 +83,8 @@ fn every_collection_function_has_a_decision() {
         seen += 1;
         func = next_collectionfunc(func);
     }
-    assert_eq!(seen, 135);
+    // 11 `IntAggregate` overloads and `ArrayAbsInt` bring 114 to 126.
+    assert_eq!(seen, 126);
 }
 
 /// One instruction of every variant that pops at least one value. The
@@ -646,15 +647,6 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
             CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace)
         }
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMedian)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMedian)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMedian)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMedian)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixAvg)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixAvg)) => {
             CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin)
         }
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin)) => {
@@ -664,30 +656,12 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
             CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)
         }
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayAvg)
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)
         }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayAvg)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayVariance)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayVariance)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayStdev)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayStdev)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentRank)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentRank)) => {
-            CollectionFunc::IntAggregate(
-                pinewasm_hir::IntAggregate::ArrayPercentileLinearInterpolation,
-            )
-        }
-        Some(CollectionFunc::IntAggregate(
-            pinewasm_hir::IntAggregate::ArrayPercentileLinearInterpolation,
-        )) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet),
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)) => {
             CollectionFunc::ArrayAbsInt
         }
-        Some(CollectionFunc::ArrayAbsInt) => CollectionFunc::ArrayStandardizeInt,
-        Some(CollectionFunc::ArrayStandardizeInt) => {
+        Some(CollectionFunc::ArrayAbsInt) => {
             CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int)
         }
         Some(CollectionFunc::ArrayFromTyped(_)) => return None,
@@ -813,25 +787,25 @@ fn expected_collectionfunc(func: CollectionFunc) -> &'static str {
         CollectionFunc::ArrayFill => "2:Other[1] 3:Other[1,2] 4:Other[1,2,3]",
         CollectionFunc::ArrayJoin => "1:Other[] 2:Other[]",
         CollectionFunc::ArraySum | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum) => "1:Other[]",
-        CollectionFunc::ArrayAvg | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayAvg) => "1:Other[]",
+        CollectionFunc::ArrayAvg => "1:Other[]",
         CollectionFunc::ArrayMin | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin) => "2:Other[1]",
         CollectionFunc::ArrayMax | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax) => "2:Other[1]",
-        CollectionFunc::ArrayMedian | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMedian) => "1:Other[]",
+        CollectionFunc::ArrayMedian => "1:Other[]",
         CollectionFunc::ArrayRange | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayRange) => "1:Other[]",
         CollectionFunc::ArrayMode | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode) => "1:Other[]",
-        CollectionFunc::ArrayVariance | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayVariance) => "2:Other[]",
-        CollectionFunc::ArrayStdev | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayStdev) => "2:Other[]",
+        CollectionFunc::ArrayVariance => "2:Other[]",
+        CollectionFunc::ArrayStdev => "2:Other[]",
         CollectionFunc::ArrayCovariance => "3:Other[]",
         CollectionFunc::ArrayEvery => "1:Other[]",
         CollectionFunc::ArraySome => "1:Other[]",
-        CollectionFunc::ArrayPercentRank | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentRank) => "2:Other[1]",
+        CollectionFunc::ArrayPercentRank => "2:Other[1]",
         CollectionFunc::ArrayPercentileNearestRank | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileNearestRank) => "2:Other[]",
-        CollectionFunc::ArrayPercentileLinearInterpolation | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileLinearInterpolation) => "2:Other[]",
+        CollectionFunc::ArrayPercentileLinearInterpolation => "2:Other[]",
         CollectionFunc::ArrayBinarySearch => "2:Other[1]",
         CollectionFunc::ArrayBinarySearchLeftmost => "2:Other[1]",
         CollectionFunc::ArrayBinarySearchRightmost => "2:Other[1]",
         CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt => "1:Other[]",
-        CollectionFunc::ArrayStandardize | CollectionFunc::ArrayStandardizeInt => "1:Other[]",
+        CollectionFunc::ArrayStandardize => "1:Other[]",
         CollectionFunc::ArraySort => "2:Other[1]",
         CollectionFunc::ArraySortIndices => "2:Other[1]",
         CollectionFunc::MapNew => "2:Other[0,1]",
@@ -872,10 +846,10 @@ fn expected_collectionfunc(func: CollectionFunc) -> &'static str {
         CollectionFunc::MatrixTrace | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace) => "1:Other[]",
         CollectionFunc::MatrixPow => "2:Other[1]",
         CollectionFunc::MatrixKron => "2:Other[]",
-        CollectionFunc::MatrixAvg | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixAvg) => "1:Other[]",
+        CollectionFunc::MatrixAvg => "1:Other[]",
         CollectionFunc::MatrixMin | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin) => "1:Other[]",
         CollectionFunc::MatrixMax | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax) => "1:Other[]",
-        CollectionFunc::MatrixMedian | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMedian) => "1:Other[]",
+        CollectionFunc::MatrixMedian => "1:Other[]",
         CollectionFunc::MatrixMode | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode) => "1:Other[]",
         CollectionFunc::MatrixIsSquare => "1:Other[]",
         CollectionFunc::MatrixIsIdentity => "1:Other[]",
