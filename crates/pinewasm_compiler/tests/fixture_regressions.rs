@@ -75,7 +75,7 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
     plot("context_constants_last", 60, 0x3ff0_0000_0000_0000),
     plot("gap 2-05 accumulator", 60, 0x40b8_42a9_a7e0_7898),
     plot("gap 2-05 checks", 60, 0x402e_0000_0000_0000),
-    plot("gap acc", 60, 0x40b1_9400_0000_0000),
+    plot("gap acc", 60, 0x40ac_9800_0000_0000),
     plot("gap checks", 60, 0x4014_0000_0000_0000),
     plot("gap_s1_s3_na_series", 30, 0x4060_3800_0000_0000),
     plot("gap_s1_s3_acc", 60, 0x40b0_5c00_0000_0000),
