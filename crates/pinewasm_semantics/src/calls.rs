@@ -3039,6 +3039,9 @@ impl<'r> Analyzer<'r> {
                         !matches!(hir.ty, Type::Void | Type::Bool) && !hir.ty.is_text_format()
                     }
                     ParamTypeRule::StringOnly => hir.ty == Type::String,
+                    ParamTypeRule::Stringable if pure == PureFunc::StrFormat => {
+                        format_substitution(&hir.ty)
+                    }
                     ParamTypeRule::Stringable => {
                         is_numeric(&hir.ty)
                             || matches!(hir.ty, Type::Bool | Type::String)

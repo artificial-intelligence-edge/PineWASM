@@ -3872,7 +3872,7 @@ pub enum HirStmt {
     /// Desugared `log.info/warning/error(formatString, arg0, ...)`. The
     /// message is built with `str.format` placeholder rules from `format` and
     /// `args`; the VM records `(level, bar, message)` into the run outcome's
-    /// `logs` stream. `format` is a `string`; each `arg` is a scalar value.
+    /// `logs` stream. `format` is a `string`; each `arg` is a scalar or array.
     Log {
         level: LogLevel,
         format: HirExpr,

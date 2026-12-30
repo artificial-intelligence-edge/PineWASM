@@ -4422,3 +4422,53 @@ plot(label.get_y(survivor))
 "#;
     assert_source_matches(source, &RunOptions::default(), &[1, 2, 5]);
 }
+
+#[test]
+fn array_substitutions_match_on_linked_charts_and_stop_at_the_same_limits() {
+    let source = r#"//@version=6
+indicator("Formatted arrays")
+a = array.from(bar_index, bar_index + 1)
+log.info("{0} {1}", a, array.from(true, false))
+log.warning("{0,number,000}", a)
+log.error("{0}", array.from("水", "x"))
+text = str.format("{0,number,#.00} {1}", array.from(open, close), a)
+log.info(text)
+plot(str.length(text))
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[3, 10]);
+    use pinewasm_vm::RuntimeErrorKind::{InstructionLimitExceeded, StringLimitExceeded};
+    for (statement, kind) in [
+        (
+            r#"log.warning("{0}{0}", array.from(str.repeat("é", 20479)))"#,
+            StringLimitExceeded,
+        ),
+        (
+            r#"s = str.format("{0}{0}", array.from(str.repeat("é", 20479)))"#,
+            StringLimitExceeded,
+        ),
+        (
+            r##"log.error("{0,number," + str.repeat("#", 30000) + "}", array.new<int>(10000, 1))"##,
+            InstructionLimitExceeded,
+        ),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Arrays\")\nif bar_index == 1\n    {statement}\nplot(close)\n");
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("linked chart");
+        let data = synthetic_data(3);
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        let error = expected.errors.first().expect("array formatting must stop");
+        assert_eq!(error.bar_index, Some(1));
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(error.kind, kind, "{statement}");
+        let agreement = assert_agrees(&expected, &chart, statement);
+        if kind == InstructionLimitExceeded {
+            // The linked host returns the instruction stop for the interpreter's
+            // reference run to place (VmHost::budget_stop_needs_interpreter).
+            assert_eq!(chart.status, status::ABI_MISMATCH);
+            assert_eq!(agreement, Agreement::HandedBack);
+        } else {
+            assert_eq!(agreement, Agreement::Stopped);
+        }
+    }
+}

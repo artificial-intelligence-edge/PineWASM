@@ -2377,6 +2377,13 @@ fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Float)
 }
 
+/// Substitutions for `str.format` and the formatted overload of `log.*`.
+/// One array is one argument. Matrices and enums belong to `str.tostring`.
+fn format_substitution(ty: &Type) -> bool {
+    let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool | Type::String);
+    scalar(ty) || matches!(ty, Type::Array(elem) if scalar(elem))
+}
+
 fn const_string_hir(expr: &HirExpr) -> Option<String> {
     match &expr.kind {
         HirExprKind::ConstString(value) => Some(value.to_string()),

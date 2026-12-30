@@ -272,13 +272,17 @@ pub(crate) fn group_separated(digits: &str, group: usize) -> String {
 }
 
 /// Substitute `{N}` and `{N,number[,style]}` placeholders in a format string
-/// with stringified args (see `render_placeholder` for the `MessageFormat`
+/// with stringified args (see `placeholder` for the `MessageFormat`
 /// subset). Apostrophes quote literal text (`'{'` is a `{`, `''` an
 /// apostrophe), and `{{`/`}}` escape literal braces. Out-of-range indices, malformed
 /// bodies, and unsupported format types are left verbatim — Java throws on
 /// most of those; degrading to the literal text keeps rendering total. `na`
 /// args stringify to `"NaN"`.
-pub(crate) fn format_placeholders(fmt: &str, subs: &[Value], mintick: f64) -> String {
+pub(crate) fn format_placeholders<E>(
+    fmt: &str,
+    subs: &[Value],
+    mut append: impl FnMut(&mut String, &Value, Option<&str>) -> Result<(), E>,
+) -> Result<String, E> {
     let mut out = String::with_capacity(fmt.len());
     let bytes = fmt.as_bytes();
     let mut i = 0;
@@ -321,10 +325,12 @@ pub(crate) fn format_placeholders(fmt: &str, subs: &[Value], mintick: f64) -> St
                 // Parse `{` index [`,` type [`,` style]] `}`.
                 if let Some(close) = fmt[i..].find('}') {
                     let body = &fmt[i + 1..i + close];
-                    if let Some(text) = render_placeholder(body, subs, mintick) {
-                        out.push_str(&text);
-                        i += close + 1;
-                        continue;
+                    if let Some((index, pattern)) = placeholder(body) {
+                        if let Some(value) = subs.get(index) {
+                            append(&mut out, value, pattern)?;
+                            i += close + 1;
+                            continue;
+                        }
                     }
                 }
                 // Malformed/unsupported placeholder: copy the brace verbatim
@@ -340,10 +346,10 @@ pub(crate) fn format_placeholders(fmt: &str, subs: &[Value], mintick: f64) -> St
             }
         }
     }
-    out
+    Ok(out)
 }
 
-/// Render one `{…}` placeholder body (the text between the braces) for
+/// Parse one `{…}` placeholder body (the text between the braces) for
 /// `format_placeholders`. Supports `N`, `N,number`, and `N,number,style`
 /// where style is `integer`/`currency`/`percent` (Java's en-US keyword
 /// formats, expressed as their `DecimalFormat` patterns) or a custom pattern
@@ -353,14 +359,14 @@ pub(crate) fn format_placeholders(fmt: &str, subs: &[Value], mintick: f64) -> St
 /// the text verbatim — for malformed or out-of-range indices and for
 /// non-`number` format types (`date`, `time` and `choice` are not
 /// supported).
-pub(crate) fn render_placeholder(body: &str, subs: &[Value], mintick: f64) -> Option<String> {
+fn placeholder(body: &str) -> Option<(usize, Option<&str>)> {
     let (index, spec) = match body.split_once(',') {
         Some((index, spec)) => (index, Some(spec)),
         None => (body, None),
     };
-    let value = subs.get(index.parse::<usize>().ok()?)?;
+    let index = index.parse::<usize>().ok()?;
     let Some(spec) = spec else {
-        return Some(tostring_value(value, None, mintick));
+        return Some((index, None));
     };
     let (ty, style) = match spec.split_once(',') {
         Some((ty, style)) => (ty, Some(style)),
@@ -381,11 +387,18 @@ pub(crate) fn render_placeholder(body: &str, subs: &[Value], mintick: f64) -> Op
             _ => style,
         },
     };
-    Some(match value {
-        Value::Float(v) => format_pattern(*v, pattern),
-        Value::Int(i) => format_pattern_int(*i, pattern),
-        _ => tostring_value(value, Some(pattern), mintick),
-    })
+    Some((index, Some(pattern)))
+}
+
+/// An array element uses exactly the same number patterns as a scalar.
+/// In particular an integer is never rounded through a float.
+pub(crate) fn append_scalar(out: &mut String, value: &Value, pattern: Option<&str>, mintick: f64) {
+    match (value, pattern) {
+        (Value::String(s), _) => out.push_str(s),
+        (Value::Float(v), Some(pattern)) => out.push_str(&format_pattern(*v, pattern)),
+        (Value::Int(i), Some(pattern)) => out.push_str(&format_pattern_int(*i, pattern)),
+        _ => out.push_str(&tostring_value(value, pattern, mintick)),
+    }
 }
 
 /// Byte length of the UTF-8 character whose leading byte is `b`.

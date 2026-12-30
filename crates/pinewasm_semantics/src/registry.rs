@@ -387,7 +387,7 @@ pub enum BuiltinFunctionKind {
     /// name; the analyzer materializes the element-type tag.
     MatrixConstructor { elem: ScalarTy },
     /// A `log.info/warning/error(formatString, arg0, ...)` call. Variadic
-    /// like `str.format`: a required format string plus scalar substitution
+    /// like `str.format`: a required format string plus scalar or array substitution
     /// args. Records a `(level, bar, message)` event; produces void.
     Log(LogLevel),
     /// An `alert(message, freq?)` call. Records a `(bar, message, freq)`
@@ -511,7 +511,7 @@ pub enum ParamTypeRule {
     NonBooleanValue,
     /// Exactly `string` (the `str.*` string parameters).
     StringOnly,
-    /// Any scalar the `str.*` stringifiers accept: int, float, bool, or
+    /// Scalars and arrays of int, float, bool, or
     /// string (`str.tostring`'s value, `str.format`'s substitution args).
     Stringable,
 }
@@ -526,7 +526,7 @@ impl ParamTypeRule {
             ParamTypeRule::AnyValue => "any value",
             ParamTypeRule::NonBooleanValue => "a non-boolean value",
             ParamTypeRule::StringOnly => "string",
-            ParamTypeRule::Stringable => "int, float, bool, or string",
+            ParamTypeRule::Stringable => "int, float, bool, string, or an array of them",
         }
     }
 }
@@ -934,7 +934,7 @@ impl BuiltinRegistry {
             },
         );
 
-        // log.* event stream. Variadic (format string + scalar args) like
+        // log.* event stream. Variadic (format string + substitutions) like
         // `str.format`; each records a `(level, bar, message)` event.
         for level in [LogLevel::Info, LogLevel::Warning, LogLevel::Error] {
             let name: &'static str = match level {
@@ -2103,7 +2103,7 @@ fn string_param(name: &'static str, required: bool) -> ParamSpec {
     }
 }
 
-/// A `series`-accepting stringable parameter (int/float/bool/string) —
+/// A `series`-accepting stringable parameter, scalar or collection, for
 /// `str.tostring`'s value, `str.format`'s substitution args.
 fn stringable_param(name: &'static str, required: bool) -> ParamSpec {
     ParamSpec {
