@@ -1458,6 +1458,17 @@ declares (**assumed**;
 A bar on which the loop does not run the call records nothing, as in an `if`
 branch. Each such call warns `W0004`.
 
+In a loop, `ta.wma`, `ta.highest` and `ta.lowest` read their length each time
+they run, also when it is constant. This has three effects:
+
+- A length calculated from an input, such as `ta.wma(close, n / 2)`, follows the
+  selected input. Outside a loop that call keeps the input default (`W0010`).
+- An illegal length from an input stops the run where the call runs. The message
+  does not name the input.
+- Each call reserves a window for the whole run (up to 100,000 bars), not for its
+  length. A script with hundreds of these calls in loops can reach the memory
+  limit of the run. A constant `ta.sma` length in a loop does not have this cost.
+
 A `var` in a function that the loop calls is not a history. It advances in every
 iteration
 ([`a_function_called_in_a_loop_has_one_scope`](../crates/pinewasm_compiler/tests/loop_state.rs)).
