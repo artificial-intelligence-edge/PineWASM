@@ -57,7 +57,7 @@ fn assert_native_shared_slot(body: &str, expected: &[Option<f64>], shared: bool)
             if !long {
                 use pinewasm_mir::Value;
                 let data = synthetic_data(expected.len());
-                let output = pinewasm_vm::run(&program, &data, &Default::default());
+                let output = pinewasm_vm::run(&program, &data, &pinewasm_vm::RunOptions::default());
                 assert!(output.errors.is_empty(), "{body}: {:?}", output.errors);
                 let values: Vec<_> = expected
                     .iter()
