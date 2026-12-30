@@ -346,7 +346,7 @@ fn external_sources_keep_physical_identity_and_validation() {
 }
 
 #[test]
-fn chart_clocks_are_trimmed_but_independent_candles_keep_their_time_axis() {
+fn requests_read_the_full_chart_and_independent_candles_keep_their_time_axis() {
     let mut data = market(6);
     data.time_close = (1..=6).map(time).collect();
     data.request_time_close
@@ -360,13 +360,16 @@ plot(time_close)
 plot(request.security(syminfo.tickerid, "", ta.sma(close,2)))"#,
     );
     let out = checked(&p, &data, &RunOptions::default());
-    assert_eq!(&samples(&out, 0)[3..], &[None, Some(13.), Some(14.)]);
-    assert_eq!(&samples(&out, 1)[3..], &[Some(13.), Some(14.), Some(14.)]);
+    assert_eq!(&samples(&out, 0)[3..], &[Some(12.), Some(13.), Some(14.)]);
+    assert_eq!(&samples(&out, 1)[3..], &[Some(12.), Some(14.), Some(14.)]);
     assert_eq!(
         &samples(&out, 2)[3..],
         &[4, 5, 6].map(|i| Some(time(i) as f64))
     );
-    assert_eq!(&samples(&out, 3)[3..], &[None, Some(13.5), Some(14.5)]);
+    assert_eq!(
+        &samples(&out, 3)[3..],
+        &[Some(12.5), Some(13.5), Some(14.5)]
+    );
     data.request_bars.insert(
         "2".into(),
         pinewasm_compiler::RequestTimeframeBars {
@@ -381,7 +384,7 @@ plot(request.security(syminfo.tickerid, "", ta.sma(close,2)))"#,
     );
     let out = checked(&p, &data, &RunOptions::default());
     assert_eq!(&samples(&out, 1)[3..], &[Some(2.), Some(3.), Some(3.)]);
-    assert_eq!(&samples(&out, 0)[3..], &[None, Some(13.), Some(14.)]);
+    assert_eq!(&samples(&out, 0)[3..], &[Some(12.), Some(13.), Some(14.)]);
 }
 
 #[test]
@@ -400,9 +403,238 @@ plot(b)
 plot(ta.sma(close, n+1))",
     );
     let out = checked(&p, &market(6), &RunOptions::default());
-    assert_eq!(&samples(&out, 0)[3..], &[Some(13.), Some(27.), Some(42.)]);
-    assert_eq!(&samples(&out, 1)[3..], &[Some(0.), Some(1.), Some(2.)]);
+    assert_eq!(&samples(&out, 0)[3..], &[Some(46.), Some(60.), Some(75.)]);
+    assert_eq!(&samples(&out, 1)[3..], &[Some(3.), Some(4.), Some(5.)]);
     assert_eq!(&samples(&out, 2)[3..], &[None, None, Some(14.)]);
+}
+
+#[test]
+fn a_requested_bar_that_straddles_the_window_start_is_whole() {
+    let p = program(
+        "indicator('Straddle',calc_bars_count=2)",
+        r#"
+plot(request.security(syminfo.tickerid, "3", open))
+plot(request.security(syminfo.tickerid, "3", close))
+plot(time("3"))
+plot(time_close("3"))
+plot(close[1])
+plot(bar_index)"#,
+    );
+    let out = checked(&p, &market(6), &RunOptions::default());
+    let at = |i| Some(time(i) as f64);
+    assert_eq!(&samples(&out, 0)[4..], &[Some(10.), Some(13.)]);
+    assert_eq!(&samples(&out, 1)[4..], &[Some(12.), Some(15.)]);
+    assert_eq!(&samples(&out, 2)[4..], &[at(3), at(3)]);
+    assert_eq!(&samples(&out, 3)[4..], &[at(6), at(6)]);
+    assert_eq!(&samples(&out, 4)[4..], &[None, Some(14.)]);
+    assert_eq!(&samples(&out, 5)[4..], &[Some(0.), Some(1.)]);
+}
+
+/// Everything here comes from the chart's bars, never from the script's own
+/// history, so a declaration window must not change it.
+const FEED_READS: &str = r#"
+running(float x) =>
+    var float total = 0.0
+    total += x
+    [total, bar_index, time, close[2]]
+plot(request.security(syminfo.tickerid, TF, open))
+plot(request.security(syminfo.tickerid, TF, high, lookahead=barmerge.lookahead_on))
+plot(request.security(syminfo.tickerid, TF, close, barmerge.gaps_on))
+plot(request.security(syminfo.tickerid, TF, low, barmerge.gaps_on, barmerge.lookahead_on))
+plot(request.security(syminfo.tickerid, TF, ta.sma(close, 3)))
+plot(request.security(syminfo.tickerid, TF, ta.ema(close, 2)[1], lookahead=barmerge.lookahead_on))
+plot(request.security(syminfo.tickerid, TF, barstate.islast ? 1 : 0))
+[a, b, c, d] = request.security(syminfo.tickerid, TF, running(close))
+plot(a)
+plot(b)
+plot(c)
+plot(d)
+[e, f, g, h] = request.security(syminfo.tickerid, TF, running(volume), barmerge.gaps_on, barmerge.lookahead_on)
+plot(e)
+plot(f)
+plot(g)
+plot(h)
+plot(request.security(ticks % 2 == 0 ? syminfo.tickerid : "", TF, close))
+plot(time(TF))
+plot(time_close(TF))
+plot(time(TF, bars_back = -1))
+plot(time(TF, bars_back = -2, timeframe_bars_back = -1))
+"#;
+
+/// Compare a window of 1, 2, 5 and 8 bars with the run over the whole chart.
+fn assert_windows_read_the_same_feed(data: &MarketData, timeframe: &str, options: &RunOptions) {
+    let body = format!(
+        "ticks = minute\n{}",
+        FEED_READS.replace("TF", &format!("{timeframe:?}"))
+    );
+    for kind in [
+        "indicator('F'",
+        "strategy('F'",
+        "strategy('F',calc_on_order_fills=true",
+    ] {
+        let whole = checked(&program(&format!("{kind})"), &body), data, options);
+        for count in [1, 2, 5, 8] {
+            let p = program(&format!("{kind},calc_bars_count={count})"), &body);
+            let out = checked(&p, data, options);
+            let start = data.bars().saturating_sub(count);
+            for slot in 0..whole.plots.len() {
+                let (own, full) = (samples(&out, slot), samples(&whole, slot));
+                assert!(own[..start].iter().all(Option::is_none));
+                assert_eq!(
+                    own[start..],
+                    full[start..],
+                    "{kind} {timeframe} {count} lane {slot}"
+                );
+            }
+            let Some(sim) = &options.realtime else {
+                continue;
+            };
+            let mut session = IncrementalSession::new(&p, data, options).unwrap();
+            for tick in &sim.ticks {
+                let out = session.advance(std::slice::from_ref(tick));
+                assert!(out.runtime_errors.is_empty(), "{:?}", out.runtime_errors);
+            }
+            assert_eq!(
+                session.result().plots,
+                out.plots,
+                "{kind} {timeframe} {count}"
+            );
+        }
+    }
+}
+
+/// Bars of `minutes`, from `from` on, whose prices go up and down.
+fn waves(n: usize, from: i64, minutes: i64, timeframe: &str) -> MarketData {
+    let mut data = market(n);
+    let price = |i: usize, salt: usize| 100. + ((i * 7 + salt) % 11) as f64;
+    data.open = (0..n).map(|i| price(i, 0)).collect();
+    data.close = (0..n).map(|i| price(i, 3)).collect();
+    data.high = (0..n).map(|i| price(i, 0).max(price(i, 3)) + 1.).collect();
+    data.low = (0..n).map(|i| price(i, 0).min(price(i, 3)) - 1.).collect();
+    data.time = (0..n).map(|i| from + i as i64 * minutes * 60_000).collect();
+    data.timeframe = timeframe.into();
+    data
+}
+
+/// Two ticks on the last bar of `data`, then three on each of four new bars.
+fn live_ticks(data: &MarketData, days: bool) -> RunOptions {
+    let (last, step) = (data.bars() - 1, data.time[1] - data.time[0]);
+    let mut ticks = Vec::new();
+    for bar in last..last + 5 {
+        let count = if bar == last { 2 } else { 3 };
+        for at in 0..count {
+            let close = 104. + ((bar * 5 + at * 3) % 7) as f64;
+            let open = if bar == last { data.open[last] } else { 104. };
+            let time = data.time[last] + (bar - last) as i64 * step;
+            ticks.push(Tick {
+                bar_index: bar,
+                open,
+                high: close.max(open) + 1.,
+                low: close.min(open) - 1.,
+                close,
+                volume: 1. + at as f64,
+                time,
+                trading_day: (days && bar > last).then(|| time.div_euclid(86_400_000) * 86_400_000),
+                is_bar_close: at + 1 == count,
+            });
+        }
+    }
+    RunOptions {
+        realtime: Some(RealtimeSim { ticks }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_window_does_not_change_what_requests_and_clocks_read() {
+    let history = RunOptions::default();
+    let minutes = waves(20, time(0), 1, "1");
+    for timeframe in ["", "1", "3", "7", "60"] {
+        assert_windows_read_the_same_feed(&minutes, timeframe, &history);
+        let live = live_ticks(&minutes, false);
+        assert_windows_read_the_same_feed(&minutes, timeframe, &live);
+    }
+    // Wednesday 2024-01-03, so that weeks and months straddle the start too.
+    let days = waves(40, 1_704_240_000_000, 1440, "1D");
+    for timeframe in ["1W", "1M", "2D"] {
+        assert_windows_read_the_same_feed(&days, timeframe, &history);
+        // The first appended day brings a trading-day lane to the chart.
+        for lane in [false, true] {
+            let live = live_ticks(&days, lane);
+            assert_windows_read_the_same_feed(&days, timeframe, &live);
+        }
+    }
+}
+
+#[test]
+fn a_window_keeps_session_buckets_trading_days_and_supplied_clocks() {
+    // 09:30 to 16:00 in New York, thirteen half hours a day.
+    let mut data = waves(39, 0, 30, "30");
+    data.time = (0..39)
+        .map(|i| 1_704_205_800_000 + (i / 13) * 86_400_000 + (i % 13) * 1_800_000)
+        .collect();
+    data.syminfo.timezone = "America/New_York".into();
+    data.syminfo.session_hours = "0930-1600".into();
+    let options = RunOptions::default();
+    for timeframe in ["60", "120", "1D"] {
+        assert_windows_read_the_same_feed(&data, timeframe, &options);
+    }
+    data.trading_day = data
+        .time
+        .iter()
+        .map(|time| time.div_euclid(86_400_000) * 86_400_000)
+        .collect();
+    assert_windows_read_the_same_feed(&data, "1D", &options);
+    let mut data = waves(12, time(0), 1, "1");
+    data.time_close = (1..=12).map(time).collect();
+    let closes = (0..12).map(|i| time(i / 5 * 5 + 5)).collect();
+    data.request_time_close.insert("5".into(), closes);
+    assert_windows_read_the_same_feed(&data, "5", &options);
+}
+
+#[test]
+fn replayed_history_ticks_do_not_leak_into_a_windowed_request() {
+    let body = "plot(request.security(syminfo.tickerid, '3', close))
+plot(request.security(syminfo.tickerid, '3', ta.sma(high, 2), lookahead=barmerge.lookahead_on))
+plot(time('3'))
+if bar_index % 2 == 0
+    strategy.entry('L', strategy.long)
+else
+    strategy.close_all()";
+    let data = waves(20, time(0), 1, "1");
+    for ticks in ["calc_on_order_fills=true", "calc_on_every_tick=true"] {
+        let mut options = RunOptions::default();
+        options.strategy.calc_on_every_history_tick = Some(ticks.contains("every"));
+        let whole = checked(
+            &program(&format!("strategy('T',{ticks})"), body),
+            &data,
+            &options,
+        );
+        let p = program(&format!("strategy('T',{ticks},calc_bars_count=7)"), body);
+        let out = checked(&p, &data, &options);
+        for slot in 0..3 {
+            assert_eq!(
+                samples(&out, slot)[13..],
+                samples(&whole, slot)[13..],
+                "{ticks} {slot}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_failing_request_names_the_chart_bar() {
+    let p = program(
+        "indicator('Below',calc_bars_count=2)",
+        "f() =>\n    if bar_index == 3\n        runtime.error('stop')\n    close\nplot(barstate.isfirst ? 0.0 : request.security(syminfo.tickerid, '1', f()))",
+    );
+    let out = run_program(&p, &market(6), &RunOptions::default());
+    assert_eq!(
+        out.runtime_errors[0].bar_index,
+        Some(5),
+        "{:?}",
+        out.runtime_errors
+    );
 }
 
 #[test]

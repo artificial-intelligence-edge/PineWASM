@@ -1,9 +1,12 @@
 //! A declaration window is a chart-feed boundary, fixed before history runs.
 //! Internally every kernel, slot, broker and tick uses local coordinates. Only
-//! host input, output and admission use the full chart's coordinates.
+//! host input, output and admission use the full chart's coordinates. Requested
+//! bars and `time(timeframe)` buckets also do: the declaration limits what the
+//! script executes on, and their bars can open before the first of those.
 
 use crate::{
-    CsilProgram, DrawKind, MarketData, PolyPointDto, RunOptions, StrategyOutcome, Value, Vm,
+    CsilProgram, DrawKind, MarketData, PolyPointDto, RunOptions, RuntimeError, StrategyOutcome,
+    Value, Vm,
 };
 use std::collections::BTreeMap;
 
@@ -11,6 +14,16 @@ use std::collections::BTreeMap;
 pub(super) struct Window {
     pub(super) start: usize,
     idle_rates: Vec<Option<f64>>,
+    feed: Option<Box<ChartFeed>>,
+}
+
+/// The whole chart, for the readers that group its bars.
+struct ChartFeed {
+    data: MarketData,
+    /// The first bar of the script whose prices can differ from `data`'s.
+    changed: usize,
+    /// Whether the VM reads `data` now ([`Vm::on_chart_feed`]).
+    active: bool,
 }
 
 pub(super) fn start(program: &CsilProgram, options: &RunOptions, bars: usize) -> usize {
@@ -36,10 +49,132 @@ pub(super) fn start(program: &CsilProgram, options: &RunOptions, bars: usize) ->
     }
 }
 
+/// What the VM holds for the whole chart in addition to its working copy of
+/// the feed, once `bars` of them are the script's.
+pub(super) fn feed_bytes(data: &MarketData, bars: usize) -> Option<usize> {
+    let lanes = 6 + usize::from(!data.time_close.is_empty()) // OHLCV and time.
+        + usize::from(!data.trading_day.is_empty());
+    let clock = if data.time.is_empty() { data.bars() } else { 0 };
+    bars.checked_mul(lanes)?
+        .checked_add(clock)?
+        .checked_mul(size_of::<i64>())
+}
+
+/// What one appended bar adds to the whole chart: OHLCV, time and trading day.
+pub(super) const APPENDED_FEED_BYTES: usize = 7 * size_of::<i64>();
+
+impl ChartFeed {
+    /// Take the lanes that a request or a clock groups, and leave `data` its
+    /// bars from `start` on. The host's rows for single chart bars stay with
+    /// the script. The requested clocks and candles, which only a request
+    /// reads, move here.
+    fn split(data: &mut MarketData, start: usize) -> Self {
+        fn split<T: Clone>(lane: &mut Vec<T>, start: usize) -> Vec<T> {
+            let own = lane[start.min(lane.len())..].to_vec();
+            std::mem::replace(lane, own)
+        }
+        if data.time.is_empty() {
+            // Preserve synthetic timestamps at their original positions.
+            data.time = (0..data.bars()).map(|bar| data.time_at(bar)).collect();
+        }
+        let feed = MarketData {
+            open: split(&mut data.open, start),
+            high: split(&mut data.high, start),
+            low: split(&mut data.low, start),
+            close: split(&mut data.close, start),
+            volume: split(&mut data.volume, start),
+            time: split(&mut data.time, start),
+            time_close: split(&mut data.time_close, start),
+            trading_day: split(&mut data.trading_day, start),
+            request_time_close: std::mem::take(&mut data.request_time_close),
+            request_bars: std::mem::take(&mut data.request_bars),
+            mintick: data.mintick,
+            timeframe: data.timeframe.clone(),
+            syminfo: data.syminfo.clone(),
+            ..MarketData::default()
+        };
+        ChartFeed {
+            data: feed,
+            changed: 0,
+            active: false,
+        }
+    }
+
+    /// Bring over what changed since the last read. Only the bar that runs
+    /// changes its prices, and only appended bars come after it.
+    fn refresh(&mut self, script: &MarketData, start: usize, bar: usize) {
+        let data = &mut self.data;
+        if data.trading_day.is_empty() && !script.trading_day.is_empty() {
+            data.trading_day = (0..data.bars()).map(|i| data.trading_day_at(i)).collect();
+        }
+        let known = data.bars() - start;
+        for from in (self.changed..known.min(bar + 1)).chain(known..script.bars()) {
+            let to = start + from;
+            if to == data.bars() {
+                for lane in [
+                    &mut data.open,
+                    &mut data.high,
+                    &mut data.low,
+                    &mut data.close,
+                    &mut data.volume,
+                ] {
+                    lane.push(0.0);
+                }
+                data.time.push(script.time[from]);
+                data.trading_day.extend(script.trading_day.get(from));
+            }
+            data.open[to] = script.open[from];
+            data.high[to] = script.high[from];
+            data.low[to] = script.low[from];
+            data.close[to] = script.close[from];
+            data.volume[to] = script.volume[from];
+        }
+        self.changed = bar;
+    }
+}
+
 impl Vm {
-    /// The caller has validated and budgeted the entire input. Drain the VM's
-    /// existing clone in place. Independent requested candles keep their own
-    /// clock and coverage; requestTimeClose is indexed by chart row instead.
+    /// Run `read` on the whole chart, whose bars it groups or counts. The
+    /// current bar, the bar count and the feed are the chart's meanwhile, and
+    /// the memos that `read` keeps hold chart positions.
+    pub(super) fn on_chart_feed<R>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<R, RuntimeError>,
+    ) -> Result<R, RuntimeError> {
+        let start = self.window.start;
+        let Some(mut feed) = self.window.feed.take() else {
+            return read(self);
+        };
+        feed.refresh(&self.data, start, self.bar);
+        feed.active = true;
+        std::mem::swap(&mut self.data, &mut feed.data);
+        self.window.feed = Some(feed);
+        self.bar += start;
+        self.bars += start;
+        if let Some(replayed) = &mut self.replayed_history_bar {
+            replayed.bar += start;
+        }
+        let result = read(self);
+        if let Some(replayed) = &mut self.replayed_history_bar {
+            replayed.bar -= start;
+        }
+        self.bars -= start;
+        self.bar -= start;
+        if let Some(mut feed) = self.window.feed.take() {
+            std::mem::swap(&mut self.data, &mut feed.data);
+            feed.active = false;
+            self.window.feed = Some(feed);
+        }
+        // The caller adds the origin again, as for every error of the script.
+        result.map_err(|mut error| {
+            let local = |bar: u32| (bar as usize).saturating_sub(start) as u32;
+            error.bar_index = error.bar_index.map(local);
+            error
+        })
+    }
+
+    /// The caller has validated and budgeted the entire input. Divide the VM's
+    /// existing clone between the script and what requests and clocks group.
     pub(super) fn install_window(&mut self, start: usize) {
         if start == 0 {
             return;
@@ -50,36 +185,18 @@ impl Vm {
                 .map(|bar| self.symbol_to_account_rate_at(bar, false))
                 .collect();
         }
-        trim_chart(&mut self.data, start);
+        self.window.feed = Some(Box::new(ChartFeed::split(&mut self.data, start)));
+        trim_rows(&mut self.data, start);
     }
 }
 
-fn trim_chart(data: &mut MarketData, start: usize) {
+/// Drop the host's rows for the chart bars before the window.
+fn trim_rows(data: &mut MarketData, start: usize) {
     fn trim<T>(lane: &mut Vec<T>, start: usize) {
         lane.drain(..start.min(lane.len()));
     }
-    // Preserve synthetic timestamps at their original physical positions.
-    if data.time.is_empty() {
-        data.time = (start..data.bars()).map(|bar| data.time_at(bar)).collect();
-    } else {
-        trim(&mut data.time, start);
-    }
-    for lane in [
-        &mut data.open,
-        &mut data.high,
-        &mut data.low,
-        &mut data.close,
-        &mut data.volume,
-        &mut data.bid,
-        &mut data.ask,
-    ] {
-        trim(lane, start);
-    }
-    trim(&mut data.time_close, start);
-    trim(&mut data.trading_day, start);
-    for lane in data.request_time_close.values_mut() {
-        trim(lane, start);
-    }
+    trim(&mut data.bid, start);
+    trim(&mut data.ask, start);
     for lane in data.request_data.values_mut() {
         trim(lane, start);
     }
@@ -92,6 +209,22 @@ fn trim_chart(data: &mut MarketData, start: usize) {
 }
 
 impl Window {
+    /// The first bar, in the coordinates that apply now, that the script can
+    /// refer to.
+    pub(super) fn first_bar(&self) -> usize {
+        match &self.feed {
+            Some(feed) if feed.active => self.start,
+            _ => 0,
+        }
+    }
+
+    /// Whether the host supplied requested clocks or candles.
+    pub(super) fn has_requested_feed(&self) -> bool {
+        self.feed.as_ref().is_some_and(|feed| {
+            !feed.data.request_time_close.is_empty() || !feed.data.request_bars.is_empty()
+        })
+    }
+
     pub(super) fn chart(&self, bar: usize) -> usize {
         self.start.saturating_add(bar)
     }

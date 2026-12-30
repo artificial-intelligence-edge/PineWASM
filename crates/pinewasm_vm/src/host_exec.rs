@@ -1501,16 +1501,18 @@ impl Vm {
             }
         }
         self.check_security_timeframe(htf_seconds, pc)?;
-        let value = self.read_security(
-            source,
-            htf_seconds,
-            calendar,
-            chart_relative,
-            spec.gaps_on,
-            spec.lookahead_on,
-            pc,
-            budget,
-        )?;
+        let value = self.on_chart_feed(|vm| {
+            vm.read_security(
+                source,
+                htf_seconds,
+                calendar,
+                chart_relative,
+                spec.gaps_on,
+                spec.lookahead_on,
+                pc,
+                budget,
+            )
+        })?;
         self.push(value, pc)
     }
 
@@ -1534,16 +1536,18 @@ impl Vm {
             }
         }
         self.check_security_timeframe(htf_seconds, pc)?;
-        let value = self.read_security_expr(
-            expr,
-            htf_seconds,
-            calendar,
-            chart_relative,
-            spec.gaps_on,
-            spec.lookahead_on,
-            pc,
-            budget,
-        )?;
+        let value = self.on_chart_feed(|vm| {
+            vm.read_security_expr(
+                expr,
+                htf_seconds,
+                calendar,
+                chart_relative,
+                spec.gaps_on,
+                spec.lookahead_on,
+                pc,
+                budget,
+            )
+        })?;
         self.push(value, pc)
     }
 
@@ -1583,7 +1587,7 @@ impl Vm {
             gaps_on,
             lookahead_on,
         };
-        self.read_request_program(read, output, pc, budget)
+        self.on_chart_feed(|vm| vm.read_request_program(read, output, pc, budget))
     }
 }
 

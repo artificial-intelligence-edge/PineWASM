@@ -1284,6 +1284,20 @@ trade accessors use those same indices. Timestamps keep their original
 values and separately supplied requested candles keep their own clocks.
 Rerunning the last bar or appending realtime bars preserves the origin.
 
+The count limits the script, not its requests. Pine gives each
+[`request.*()` call a count of its own](https://www.tradingview.com/pine-script-docs/release-notes/#may-2024),
+which by default covers all available data. `request.security` therefore
+groups the full chart feed, evaluates its expression there, and is read
+from inside the window. A requested bar that opened before the window keeps
+its early chart bars. Completed requested bars, `ta.*` state, variables and
+`bar_index` inside the request match a run without the count. This includes
+requests on the chart's own timeframe. `time(timeframe)` and
+`time_close(timeframe)` read the same full buckets, but a positive
+`bars_back` cannot reach a chart bar before the window. Functions that
+calculate on the script's bars, such as `ta.pivot_point_levels`, stay inside
+the window. A windowed run keeps the full price and time lanes for requests
+beside the script's shorter ones, and the memory limit counts both.
+
 The host uses full chart positions for ticks, traces, error locations,
 events, drawings, trades and committed bar counts. Plot, color and palette
 lanes carry missing values before the first execution. Idle strategy rows

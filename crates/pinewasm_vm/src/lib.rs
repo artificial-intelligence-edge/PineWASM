@@ -5655,16 +5655,22 @@ fn vm_preallocation_bytes_for_rings(
         .checked_add(fill_roles)?;
 
     let mut bytes = 0usize;
-    // The full chart and both output copies remain charged. Also budget
-    // synthetic physical timestamps and preserved idle broker rates.
+    // The full chart and both output copies remain charged. Also budget the
+    // script's own copy of its bars and preserved idle broker rates.
     let origin = calculation_window::start(program, options, bars);
     if origin > 0 {
-        if data.time.is_empty() {
-            add_product(
-                &mut bytes,
-                data.bars().checked_sub(origin)?,
-                size_of::<i64>(),
-            )?;
+        let script_bars = data.bars().checked_sub(origin)?;
+        bytes = bytes.checked_add(calculation_window::feed_bytes(data, script_bars)?)?;
+        add_product(
+            &mut bytes,
+            realtime_ticks,
+            calculation_window::APPENDED_FEED_BYTES,
+        )?;
+        let days = |tick: &Tick| tick.trading_day.is_some();
+        if data.trading_day.is_empty()
+            && (options.realtime.as_ref()).is_some_and(|sim| sim.ticks.iter().any(days))
+        {
+            add_product(&mut bytes, data.bars(), size_of::<i64>())?;
         }
         if program.metadata.strategy.is_some() {
             add_product(&mut bytes, origin, size_of::<Option<f64>>())?;
@@ -7051,6 +7057,13 @@ impl Vm {
         if self.broker.is_some() {
             bytes = bytes.checked_add(STRATEGY_BAR_RESERVATION_BYTES)?;
         }
+        if self.window.start > 0 {
+            bytes = bytes.checked_add(calculation_window::APPENDED_FEED_BYTES)?;
+            if self.data.trading_day.is_empty() && tick_trading_day {
+                let lane = self.window.chart(self.bars).checked_mul(size_of::<i64>())?;
+                bytes = bytes.checked_add(lane)?;
+            }
+        }
         let synthesized_identity_lanes = usize::from(self.data.time.is_empty()).checked_add(
             usize::from(self.data.trading_day.is_empty() && tick_trading_day),
         )?;
@@ -7166,7 +7179,9 @@ impl Vm {
         self.request_program_memo.clear();
         self.request_memo.used = 0;
         self.request_memo.idle = self.live_security.next_tick();
-        self.request_runs.forget_first_reads(self.bar);
+        // Requests count the bars of the chart.
+        let bar = self.window.chart(self.bar);
+        self.request_runs.forget_first_reads(bar);
     }
 
     /// Strategies that recalculate on every historical tick have only the
@@ -9130,14 +9145,10 @@ impl Vm {
         if !Self::valid_time_offset(bars_back) || !Self::valid_time_offset(timeframe_bars_back) {
             return Ok(Value::Na);
         }
-        let Some((open, nominal_close)) = self.time_function_open_close(
-            requested_tf,
-            bars_back,
-            timeframe_bars_back,
-            pc,
-            budget,
-        )?
-        else {
+        let times = self.on_chart_feed(|vm| {
+            vm.time_function_open_close(requested_tf, bars_back, timeframe_bars_back, pc, budget)
+        })?;
+        let Some((open, nominal_close)) = times else {
             return Ok(Value::Na);
         };
         let close = match self.session_close_for_open(open, nominal_close, session, timezone, pc)? {
@@ -9401,7 +9412,7 @@ impl Vm {
 
     fn chart_open_for_offset(&self, bars_back: i64, step_ms: i64) -> Option<(Option<usize>, i64)> {
         let target_index = i64::try_from(self.bar).ok()?.checked_sub(bars_back)?;
-        if target_index < 0 {
+        if target_index < i64::try_from(self.window.first_bar()).ok()? {
             return None;
         }
         if let Ok(index) = usize::try_from(target_index) {
@@ -16773,9 +16784,13 @@ impl Vm {
                     });
                 };
                 let first_tick_on_bar = start != vm_tick::TickStart::Rollback;
+                // Requests count the bars of the chart.
+                let chart_bars = self.window.chart(self.bars);
                 self.live_bars
-                    .get_or_insert_with(|| request_program::LiveBars::new(bar, self.bars))
-                    .tick(bar, first_tick_on_bar);
+                    .get_or_insert_with(|| {
+                        request_program::LiveBars::new(tick.bar_index, chart_bars)
+                    })
+                    .tick(tick.bar_index, first_tick_on_bar);
 
                 if first_tick_on_bar {
                     let opening_new_bar = start == vm_tick::TickStart::Append;
@@ -17102,6 +17117,7 @@ impl Vm {
             || !self.data.request_time_close.is_empty()
             || !self.data.request_bars.is_empty()
             || !self.data.request_feeds.is_empty()
+            || self.window.has_requested_feed()
         {
             return Err(RuntimeError {
                 kind: RuntimeErrorKind::MalformedMarketData,

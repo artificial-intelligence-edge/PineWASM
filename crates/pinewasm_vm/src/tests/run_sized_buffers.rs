@@ -469,6 +469,10 @@ fn calculated_bars_charge_the_original_feed_and_materialized_clock() {
         assert_eq!(vm.run_cells, 16);
         assert_eq!(vm.bars, 3);
         assert_eq!(vm.bytes_reserved, expected);
+        // The script holds only its own bars. The full chart is held once.
+        assert_eq!([vm.data.close.capacity(), vm.data.time.capacity()], [3, 3]);
+        let whole = crate::calculation_window::feed_bytes(&data, 3);
+        assert_eq!(whole, Some((3 * 6 + data.bars()) * 8));
         options.max_vm_bytes_per_run -= 1;
         assert!(
             matches!(Vm::new(&program,&data,&options),Err(e) if e.kind==RuntimeErrorKind::VmMemoryLimitExceeded)
