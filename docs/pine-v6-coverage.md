@@ -1287,22 +1287,33 @@ The chart-timeframe values and predicates above carry Pine's `simple` qualifier.
 
 ### 2.28 Plot & display constants
 
+`plot.style_*`, `hline.style_*` and `display.*` values have types of their own:
+a string, a number or another family is `E0205` in their place, and they are
+refused where a string or a number is needed
+([`styles_and_displays_are_not_strings_or_numbers`](../crates/pinewasm_compiler/tests/v6_output_style_types.rs),
+[`a_style_or_display_argument_takes_its_own_family_only`](../crates/pinewasm_compiler/tests/v6_output_style_types.rs)).
+Untyped variables, parameters and conditional expressions keep the type
+([`styles_and_displays_keep_their_type_through_untyped_code`](../crates/pinewasm_compiler/tests/v6_output_style_types.rs)),
+and `na` cannot stand for one
+([`na_cannot_stand_for_a_style_or_a_display`](../crates/pinewasm_compiler/tests/v6_output_style_types.rs)).
+See [the rules](language-support.md#constants-with-their-own-types).
+
 <details>
 <summary>Constants</summary>
 
 | Feature | Status | Tests | Notes |
 |---|---|---|---|
-| `plot.style_line` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | Const-string token. Const-string token; the plot rendering style it selects is not modeled by the headless VM. |
-| `plot.style_linebr` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | Const-string token; rendering not modeled by the VM. |
-| `plot.style_stepline` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | Const-string token; rendering not modeled by the VM. |
-| `plot.style_stepline_diamond` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | Const-string token; rendering not modeled by the VM. |
-| `plot.style_steplinebr` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs), [`plot_style_steplinebr_is_a_usable_const_token`](../crates/pinewasm_vm/src/tests.rs) | Const-string token; rendering not modeled by the VM. |
-| `plot.style_histogram` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | Const-string token; rendering not modeled by the VM. |
-| `plot.style_cross` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | Const-string token; rendering not modeled by the VM. |
-| `plot.style_area` | verified | [`display_style_constants_are_const_strings`](../crates/pinewasm_semantics/src/tests.rs) | Const-string token; rendering not modeled by the VM. |
-| `plot.style_areabr` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | Const-string token; rendering not modeled by the VM. |
-| `plot.style_columns` | verified | [`display_style_constants_are_const_strings`](../crates/pinewasm_semantics/src/tests.rs) | Const-string token; rendering not modeled by the VM. |
-| `plot.style_circles` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | Const-string token; rendering not modeled by the VM. |
+| `plot.style_line` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
+| `plot.style_linebr` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
+| `plot.style_stepline` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
+| `plot.style_stepline_diamond` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
+| `plot.style_steplinebr` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs), [`plot_style_steplinebr_is_a_usable_const_token`](../crates/pinewasm_vm/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
+| `plot.style_histogram` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
+| `plot.style_cross` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
+| `plot.style_area` | verified | [`display_style_constants_are_const_strings`](../crates/pinewasm_semantics/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
+| `plot.style_areabr` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
+| `plot.style_columns` | verified | [`display_style_constants_are_const_strings`](../crates/pinewasm_semantics/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
+| `plot.style_circles` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs) | `const plot_style` value, encoded by its member name. The host draws the style. |
 | `plot.linestyle_solid` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs), [`display_and_selector_tokens_round_trip`](../crates/pinewasm_vm/src/tests.rs) | Const-string token; line-style alias. |
 | `plot.linestyle_dotted` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs), [`display_and_selector_tokens_round_trip`](../crates/pinewasm_vm/src/tests.rs) | Const-string token; line-style alias. |
 | `plot.linestyle_dashed` | verified | [`display_style_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs), [`display_and_selector_tokens_round_trip`](../crates/pinewasm_vm/src/tests.rs) | Const-string token; line-style alias. |

@@ -860,7 +860,7 @@ impl BuiltinRegistry {
                     declared_param("title", Type::String, Qualifier::Const, false),
                     declared_param("color", Type::Color, Qualifier::Series, false),
                     declared_param("linewidth", Type::Int, Qualifier::Input, false),
-                    declared_param("style", Type::String, Qualifier::Input, false),
+                    declared_param("style", Type::PlotStyle, Qualifier::Input, false),
                     declared_param("trackprice", Type::Bool, Qualifier::Input, false),
                     declared_param("histbase", Type::Float, Qualifier::Input, false),
                     declared_param("offset", Type::Int, Qualifier::Simple, false),
@@ -1405,6 +1405,10 @@ impl BuiltinRegistry {
                 Type::PlotSimpleDisplay
             } else if name.starts_with("display.") {
                 Type::PlotDisplay
+            } else if name.starts_with("plot.style_") {
+                Type::PlotStyle
+            } else if name.starts_with("hline.style_") {
+                Type::HlineStyle
             } else {
                 Type::String
             },
@@ -1923,8 +1927,11 @@ fn display_params(kind: DisplayKind) -> Vec<ParamSpec> {
                 "color" | "colorup" | "colordown" | "textcolor" | "wickcolor" | "bordercolor" => {
                     declared_param(name, Type::Color, qualifier, required)
                 }
-                "title" | "text" | "style" | "char" | "location" | "size" | "format"
-                | "linestyle" => declared_param(name, Type::String, qualifier, required),
+                "title" | "text" | "style" | "char" | "location" | "size" | "format" => {
+                    declared_param(name, Type::String, qualifier, required)
+                }
+                // Only `hline` has this parameter here; `plot` is declared above.
+                "linestyle" => declared_param(name, Type::HlineStyle, qualifier, required),
                 "display" => {
                     declared_param(name, display_destination_type(kind), qualifier, required)
                 }

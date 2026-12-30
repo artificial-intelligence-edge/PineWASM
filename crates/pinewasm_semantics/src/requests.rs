@@ -583,6 +583,30 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Report a style or a display set where a request needs a string. Both are
+    /// constant text in the program, so their type is what tells them apart.
+    fn refuse_option_as_string(
+        &mut self,
+        callee: &str,
+        param: &str,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        if !value.ty.is_output_option() {
+            return false;
+        }
+        self.error(
+            codes::E0205,
+            format!(
+                "`{callee}` argument `{param}` must be string, found {}",
+                value.ty.describe()
+            ),
+            span,
+            "expected string",
+        );
+        true
+    }
+
     /// An empty or chart-symbol string resolves to the chart's own feed
     /// (`syminfo.tickerid`). A constant empty symbol, written directly or
     /// through a const binding, is read as `syminfo.tickerid`, so every later
@@ -908,7 +932,13 @@ impl<'r> Analyzer<'r> {
         );
         let chart_alias = self.chart_symbol_for_empty(&symbol_hir);
         let fixed_symbol = chart_alias.as_ref().unwrap_or(&symbol_hir);
-        let mut ok = !symbol_hir.ty.is_error();
+        let mut ok = !symbol_hir.ty.is_error()
+            && !self.refuse_option_as_string(
+                "request.security",
+                "symbol",
+                &symbol_hir,
+                symbol_arg.span(),
+            );
         let mut external_symbol: Option<String> = None;
         let mut symbol_input = None;
         let mut evaluator = Evaluator::Chart;
@@ -3106,7 +3136,10 @@ impl<'r> Analyzer<'r> {
             "timeframe",
             timeframe_arg.span(),
         );
-        let timeframe = match self.known_request_text(&tf_hir) {
+        let timeframe = match self
+            .known_request_text(&tf_hir)
+            .filter(|_| !tf_hir.ty.is_output_option())
+        {
             Some(tf) => tf,
             None => {
                 if !tf_hir.ty.is_error() && tf_hir.ty != Type::String {
@@ -3600,7 +3633,7 @@ impl<'r> Analyzer<'r> {
                     RequestParamKind::Numeric => Some(&Type::Float),
                 },
             );
-            if hir.ty.is_error() {
+            if hir.ty.is_error() || self.refuse_option_as_string(&callee, param, &hir, arg.span()) {
                 ok = false;
                 continue;
             }

@@ -1593,6 +1593,18 @@ impl<'r> Analyzer<'r> {
                 );
                 ok = false;
             }
+            if hir.ty.is_output_style() {
+                self.error(
+                    codes::E0234,
+                    format!(
+                        "array elements cannot have built-in {} type",
+                        hir.ty.describe()
+                    ),
+                    arg.value.span(),
+                    "style constants are not string or numeric array elements",
+                );
+                ok = false;
+            }
             if hir.ty.is_error() {
                 ok = false;
             }

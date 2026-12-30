@@ -1268,9 +1268,11 @@ impl<'r> Analyzer<'r> {
         let expected: Option<Type> = match pname {
             "color" | "colorup" | "colordown" | "textcolor" | "wickcolor" | "bordercolor"
             | "top_color" | "bottom_color" => Some(Type::Color),
-            "title" | "text" | "style" | "char" | "location" | "size" | "format" | "linestyle" => {
+            "title" | "text" | "style" | "char" | "location" | "size" | "format" => {
                 Some(Type::String)
             }
+            // Only `hline` has this parameter here.
+            "linestyle" => Some(Type::HlineStyle),
             "display" => Some(crate::registry::display_destination_type(kind)),
             "editable" | "force_overlay" | "fillgaps" => Some(Type::Bool),
             // `show_last` is a *count* of trailing bars, not a flag.

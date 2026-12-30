@@ -314,6 +314,17 @@ impl<'r> Analyzer<'r> {
                 );
                 self.error_expr(span)
             }
+            // Pine v6 takes no `na` for the constants of `plot.style_*` and
+            // `hline.style_*` either.
+            Some(ty) if ty.is_output_style() => {
+                self.error(
+                    codes::E0220,
+                    format!("`na` cannot have built-in {} type", ty.describe()),
+                    span,
+                    "supply a style on every branch or omit the parameter",
+                );
+                self.error_expr(span)
+            }
             Some(ty) => HirExpr {
                 kind: HirExprKind::ConstNa,
                 ty: ty.clone(),
@@ -1424,6 +1435,7 @@ impl<'r> Analyzer<'r> {
                 // side. Two distinct enum types never compare (nominal typing).
                 if both_numeric
                     || (lhs_hir.ty.is_plot_display() && rhs_hir.ty.is_plot_display())
+                    || (lhs_hir.ty == rhs_hir.ty && lhs_hir.ty.is_output_style())
                     || (lhs_hir.ty == rhs_hir.ty
                         && matches!(
                             lhs_hir.ty,
@@ -2569,6 +2581,10 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         }
 
+        if !has_default && result_ty.is_output_option() {
+            return self.analyze_na_literal(span, Some(&result_ty));
+        }
+
         // Build the chain. Each arm stores its coerced value into the result
         // slot; the tail else stores the default arm's value or `na`.
         let slot = self.allocate_synthetic_slot(result_ty.clone(), span);
@@ -2876,7 +2892,7 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         if is_na {
-            if result_ty.is_text_format() || result_ty.is_plot_display() {
+            if result_ty.is_text_format() || result_ty.is_output_option() {
                 return self.analyze_na_literal(span, Some(result_ty));
             }
             return HirExpr {
@@ -2888,6 +2904,10 @@ impl<'r> Analyzer<'r> {
         }
         if *result_ty == Type::Float && value.ty == Type::Int {
             return Self::coerce_int_to_float(value);
+        }
+        // The value of a path that gives none.
+        if result_ty.is_output_option() && matches!(value.kind, HirExprKind::ConstNa) {
+            return self.analyze_na_literal(value.span, Some(result_ty));
         }
         value
     }
@@ -2925,6 +2945,12 @@ impl<'r> Analyzer<'r> {
                 "provide an explicit text.format_none result",
             );
             return None;
+        }
+        for value in [&then_val, &else_val] {
+            if value.ty.is_output_option() && matches!(value.kind, HirExprKind::ConstNa) {
+                self.analyze_na_literal(value.span, Some(&value.ty));
+                return None;
+            }
         }
         let ty = if then_val.ty == else_val.ty {
             then_val.ty.clone()
@@ -3015,6 +3041,23 @@ impl<'r> Analyzer<'r> {
         true
     }
 
+    /// The bars before the first one have no value, and a style is never `na`.
+    fn reject_output_style_history(&mut self, value: &HirExpr, span: Span) -> bool {
+        if !value.ty.is_output_style() {
+            return false;
+        }
+        self.error(
+            codes::E0209,
+            format!(
+                "history references are not defined for built-in {} values",
+                value.ty.describe()
+            ),
+            span,
+            "use the value of the current bar",
+        );
+        true
+    }
+
     /// A field read is series-qualified, but `[]` written directly on one
     /// (`obj.field[n]`, `arr.get(0).field[1]`) is `E0209`: the field keeps no
     /// per-bar history of its own. The test is on the source `target`, not on
@@ -3080,6 +3123,9 @@ impl<'r> Analyzer<'r> {
                 if self.reject_object_field_history(target_expr, &base) {
                     return self.error_expr(span);
                 }
+                if self.reject_output_style_history(&base, span) {
+                    return self.error_expr(span);
+                }
                 if self.reject_unmaterializable_history_target(target_expr) {
                     return self.error_expr(span);
                 }
@@ -3109,6 +3155,9 @@ impl<'r> Analyzer<'r> {
                     return self.error_expr(span);
                 }
                 if self.reject_object_field_history(other, &target_hir) {
+                    return self.error_expr(span);
+                }
+                if self.reject_output_style_history(&target_hir, span) {
                     return self.error_expr(span);
                 }
                 if self.reject_unmaterializable_history_target(other) {
@@ -3198,6 +3247,9 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         }
         if self.reject_object_field_history(target_expr, &base) {
+            return self.error_expr(span);
+        }
+        if self.reject_output_style_history(&base, span) {
             return self.error_expr(span);
         }
         // Direct reads already have storage; computed values receive a hidden
