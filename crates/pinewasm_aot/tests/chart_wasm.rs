@@ -2743,6 +2743,62 @@ fn a_history_stop_is_the_interpreters() {
     }
 }
 
+/// The series that keep 10,000 bars answer up to there in the module's own
+/// code, and the others stop at 5,000, each with the interpreter's error.
+#[test]
+fn deep_history_limits_are_the_interpreters() {
+    let options = RunOptions::default();
+    let bars = 10_020;
+    let data = synthetic_data(bars);
+    let loaded_run = |source: &str| {
+        let program = compile_csil(source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        assert!(module.layout.host_sites.is_empty(), "{source}");
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        let agreement = assert_agrees(&reference, &chart, source);
+        // With fewer bars than the offset every read is `na`, in both.
+        let few = synthetic_data(64);
+        let short = run(&program, &few, &options);
+        assert_eq!(
+            assert_agrees(
+                &short,
+                &run_chart(&module, &program, &few, &options),
+                source
+            ),
+            if short.errors.is_empty() {
+                Agreement::Finished
+            } else {
+                Agreement::Stopped
+            }
+        );
+        (agreement, reference.errors)
+    };
+    let literals = [4_999, 5_000, 5_001, 9_999, 10_000]
+        .map(|offset| format!("plot(close[{offset}])\nplot(time[{offset}])\n"))
+        .concat();
+    let (agreement, _) = loaded_run(&format!("//@version=6\nindicator(\"Deep\")\n{literals}"));
+    assert_eq!(agreement, Agreement::Finished);
+
+    for offset in [4_999, 5_000, 5_001, 9_999, 10_000, 10_001] {
+        for (target, limit) in [("close", 10_000), ("volume", 5_000), ("doubled", 5_000)] {
+            let source = format!(
+                "//@version=6\nindicator(\"Deep\", max_bars_back=5000)\ndoubled = close * 2\nplot({target}[bar_index < 10005 ? 2 : {offset}])\n"
+            );
+            let (agreement, errors) = loaded_run(&source);
+            if offset > limit {
+                assert_eq!(agreement, Agreement::Stopped, "{source}");
+                assert_eq!(
+                    errors[0].message,
+                    format!("history offset {offset} exceeds the max_bars_back limit of {limit}")
+                );
+            } else {
+                assert_eq!(agreement, Agreement::Finished, "{source}");
+            }
+        }
+    }
+}
+
 /// A carried offset is a float, and the interpreter reads a float offset
 /// below 2^64 as that many bars. One of 2^63 or more does not fit the cell
 /// the module reads its offsets from. It is past every `max_bars_back`, so

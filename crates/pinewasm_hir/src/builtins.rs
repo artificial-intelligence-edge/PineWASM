@@ -895,6 +895,38 @@ impl BuiltinSeries {
         )
     }
 
+    /// Whether the series keeps a longer history than the others: up to
+    /// [`EXTENDED_BARS_BACK_LIMIT`](crate::EXTENDED_BARS_BACK_LIMIT) bars
+    /// instead of [`MAX_BARS_BACK_LIMIT`](crate::MAX_BARS_BACK_LIMIT). These
+    /// are the five series that the Pine manual names
+    /// (<https://www.tradingview.com/pine-script-docs/writing/limitations/#maximum-bars-back>).
+    /// Its list is open-ended, so any other built-in keeps the common limit.
+    pub fn has_extended_history(self) -> bool {
+        matches!(
+            self,
+            BuiltinSeries::Open
+                | BuiltinSeries::High
+                | BuiltinSeries::Low
+                | BuiltinSeries::Close
+                | BuiltinSeries::Time
+        )
+    }
+
+    /// The deepest offset computed at run time that may read this series in a
+    /// program whose history ceiling is `max_bars_back`.
+    ///
+    /// A script cannot declare more than
+    /// [`MAX_BARS_BACK_LIMIT`](crate::MAX_BARS_BACK_LIMIT), so a ceiling at
+    /// that limit asks for all the history there is. The series with a longer
+    /// history then answer up to their own limit.
+    pub fn history_limit(self, max_bars_back: u32) -> u32 {
+        if self.has_extended_history() && max_bars_back >= crate::MAX_BARS_BACK_LIMIT {
+            max_bars_back.max(crate::EXTENDED_BARS_BACK_LIMIT)
+        } else {
+            max_bars_back
+        }
+    }
+
     /// Complete built-in-series registry in the compiler-defined iteration
     /// order.
     pub const ALL: [BuiltinSeries; 135] = [

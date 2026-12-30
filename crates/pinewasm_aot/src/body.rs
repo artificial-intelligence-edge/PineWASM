@@ -2660,7 +2660,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                     .or_else(|| strategy_snap_field(*source).map(|(_, ty)| ty))
                     .or_else(|| self.chart_builtin_vty(pc, *source))
                     .ok_or_else(|| self.unsup(instr))?;
-                self.emit_dynamic_offset_guard(pc, ty, |this| {
+                let limit = source.history_limit(self.ctx.program.metadata.max_bars_back);
+                self.emit_dynamic_offset_guard(pc, ty, limit, |this| {
                     // index = bar - off (off in ti0, already ≤ bar)
                     this.f
                         .instruction(&I::LocalGet(l.bar))
@@ -2715,7 +2716,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             }
             Csil::ReadUserSlotDynamic { slot } => {
                 let ty = self.ctx.analysis.slot_ty[*slot as usize];
-                self.emit_dynamic_offset_guard(pc, ty, |this| {
+                let limit = self.ctx.program.metadata.max_bars_back;
+                self.emit_dynamic_offset_guard(pc, ty, limit, |this| {
                     this.push_slot_addr(*slot, SlotIndex::DynamicTi0);
                     this.emit_typed_load(ty);
                     Ok(())
@@ -3363,17 +3365,17 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
     }
 
     /// Shared guard for the dynamic-offset reads: pops the i64 offset, maps
-    /// na/negative → na, offsets beyond `max_bars_back` → structured error,
+    /// na/negative → na, offsets beyond `limit` → structured error,
     /// beyond available history → na; otherwise runs `read` with the offset
     /// in `ti0` (0 ≤ off ≤ bar).
     fn emit_dynamic_offset_guard(
         &mut self,
         pc: usize,
         ty: VTy,
+        limit: u32,
         read: impl FnOnce(&mut Self) -> Result<(), AotError>,
     ) -> Result<(), AotError> {
         let l = self.ctx.locals;
-        let mbb = i64::from(self.ctx.program.metadata.max_bars_back);
         self.want(1);
         self.consumed();
         self.f.instruction(&I::LocalSet(l.ti0));
@@ -3386,10 +3388,10 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         self.na_const(ty);
         self.f.instruction(&I::Else);
         {
-            // beyond max_bars_back → structured runtime error
+            // beyond the limit → structured runtime error
             self.f
                 .instruction(&I::LocalGet(l.ti0))
-                .instruction(&I::I64Const(mbb))
+                .instruction(&I::I64Const(i64::from(limit)))
                 .instruction(&I::I64GtS)
                 .instruction(&I::If(BlockType::Empty));
             if self.ctx.hosts.linked.is_some() {

@@ -56,8 +56,8 @@ use pinewasm_hir::{
     MarkerSize, ObjectTypeDecl, OhlcField, OrderKind, PlotColorRole, PlotDisplay, PlotInfo,
     PlotLineStyle, PlotSlot, PlotStyleKind, PureFunc, Qualifier, RequestFunc, SeriesSlot,
     StrategyInfo, Symbol, SymbolId, TaFunc, TaStateDecl, Text, Type, UnOp, UnsupportedVisualOption,
-    VisualInfo, VisualSlot, MAX_INPUT_ACTIVE_STRING_BYTES, STRATEGY_DECL_PARAMS,
-    STR_FORMAT_MAX_ARGS,
+    VisualInfo, VisualSlot, EXTENDED_BARS_BACK_LIMIT, MAX_BARS_BACK_LIMIT,
+    MAX_INPUT_ACTIVE_STRING_BYTES, STRATEGY_DECL_PARAMS, STR_FORMAT_MAX_ARGS,
 };
 use pinewasm_span::{codes, Diagnostic, Diagnostics, Span};
 use pinewasm_syntax as ast;
@@ -308,7 +308,7 @@ struct Analyzer<'r> {
     /// `max_bars_back(source, n)` call or the `indicator(max_bars_back=n)`
     /// declaration may appear anywhere in the source, so the ceiling they
     /// settle together is only final once every item has been visited.
-    max_bars_back_offsets: Vec<(u32, Span)>,
+    max_bars_back_offsets: Vec<HistoryOffset>,
     /// The "did you mean" searches of this analysis, and the bound on the
     /// work they may do.
     suggestions: suggestions::Suggestions,
@@ -1123,9 +1123,18 @@ const MAX_REQUEST_STEPS_PER_SCRIPT: usize = 1 << 23;
 /// its expression. Only a script that has such an error already can reach it.
 const MAX_REFUSED_EXPRESSIONS: usize = 1 << 18;
 
+/// A literal history offset of the script.
+struct HistoryOffset {
+    offset: u32,
+    span: Span,
+    /// Whether it reads a built-in series that keeps more history than the
+    /// others ([`BuiltinSeries::has_extended_history`]).
+    extended: bool,
+}
+
 /// The default history ceiling: how far back a history offset computed at run
 /// time may reach in a script that asks for nothing more. A script raises it,
-/// up to [`MAX_BARS_BACK_LIMIT`], with `indicator(max_bars_back=N)`, a
+/// up to [`MAX_BARS_BACK_LIMIT`] (an explicit request for more is `E0219`), with `indicator(max_bars_back=N)`, a
 /// top-level `max_bars_back(source, N)` call, or simply a deeper literal
 /// offset, which states its own requirement.
 ///
@@ -1141,11 +1150,6 @@ const MAX_PLOT_COUNTS: u32 = 64;
 
 /// Variables one scope may declare.
 const MAX_VARIABLES_PER_SCOPE: usize = 1_000;
-
-/// The hard maximum of the history ceiling is 5000 bars. An
-/// explicit `max_bars_back` request for more is `E0219`; a literal history
-/// offset past it is `E0233`.
-const MAX_BARS_BACK_LIMIT: u32 = 5000;
 
 /// `E0209` for `[]` written directly on an object field (`obj.field[1]`,
 /// `(arr.get(0).field)[1]`). A field read is `series`, so the generic "must be
@@ -2196,7 +2200,12 @@ impl<'r> Analyzer<'r> {
     /// `max_bars_back` is for the offsets it cannot see. The deepest literal
     /// therefore counts as one more request, and the ceiling rises to it when
     /// it is deeper than the ceiling so far. Only an offset past
-    /// [`MAX_BARS_BACK_LIMIT`] cannot be met by any buffer; that is `E0233`.
+    /// the most history its series keeps cannot be met by any buffer; that is
+    /// `E0233`. The limit is [`EXTENDED_BARS_BACK_LIMIT`] for the few built-in
+    /// series that keep more, and [`MAX_BARS_BACK_LIMIT`] for the rest. The
+    /// ceiling itself never passes the second: a deeper offset raises it to
+    /// there, from where those series answer up to their own limit
+    /// ([`BuiltinSeries::history_limit`]).
     ///
     /// Raising the ceiling, and not merely admitting the offset, keeps what
     /// the stages after this one may rely on: no literal offset in an
@@ -2206,22 +2215,32 @@ impl<'r> Analyzer<'r> {
     fn check_max_bars_back_offsets(&mut self) {
         let offsets = std::mem::take(&mut self.max_bars_back_offsets);
         let mut deepest = 0;
-        for (offset, span) in offsets {
-            if offset > MAX_BARS_BACK_LIMIT {
+        for HistoryOffset {
+            offset,
+            span,
+            extended,
+        } in offsets
+        {
+            let limit = if extended {
+                EXTENDED_BARS_BACK_LIMIT
+            } else {
+                MAX_BARS_BACK_LIMIT
+            };
+            if offset > limit {
                 self.error(
                     codes::E0233,
                     format!(
                         "history offset {offset} exceeds the max_bars_back limit of \
-                         {MAX_BARS_BACK_LIMIT}"
+                         {limit}"
                     ),
                     span,
                     format!(
-                        "the history buffer cannot exceed {MAX_BARS_BACK_LIMIT} bars \
+                        "the history buffer cannot exceed {limit} bars \
                          (the compiler's history ceiling); offset {offset} is unreachable"
                     ),
                 );
             } else {
-                deepest = deepest.max(offset);
+                deepest = deepest.max(offset.min(MAX_BARS_BACK_LIMIT));
             }
         }
         self.raise_max_bars_back(deepest);

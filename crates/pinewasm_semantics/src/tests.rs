@@ -4968,7 +4968,8 @@ fn input_string_rejected_as_plot_title_by_lattice() {
 }
 
 // ---------------------------------------------------------------------------
-// max_bars_back + the history ceiling literal offsets settle (E0233 past 5000)
+// max_bars_back + the history ceiling literal offsets settle (E0233 past the
+// limit of the series: 10000 for open, high, low, close and time, else 5000)
 // ---------------------------------------------------------------------------
 
 /// Analyze `source`, asserting it parses cleanly, and return the HIR + diags.
@@ -5272,21 +5273,22 @@ fn strategy_history_offset_raises_the_ceiling() {
 
 #[test]
 fn offset_beyond_hard_limit_is_e0233() {
-    // 5000 bars is the most any buffer holds, so no request can reach 5001.
-    let result = analyze_ok("indicator(\"I\")\nplot(close[5001])\n");
+    // 5000 bars is the most the buffer of most series holds, so no request
+    // can reach 5001.
+    let result = analyze_ok("indicator(\"I\")\nplot(volume[5001])\n");
     assert_eq!(error_codes(&result.diagnostics), ["E0233"]);
     // The unreachable offset asks for nothing: the ceiling stays the default.
     assert_eq!(result.hir.max_bars_back, 500);
 
     // Reachable offsets beside it still count.
-    let mixed = analyze_ok("indicator(\"I\")\nplot(close[9000])\nplot(open[800])\n");
+    let mixed = analyze_ok("indicator(\"I\")\nplot(volume[9000])\nplot(open[800])\n");
     assert_eq!(error_codes(&mixed.diagnostics), ["E0233"]);
     assert_eq!(mixed.hir.max_bars_back, 800);
 }
 
 #[test]
 fn e0233_error_names_the_offset_and_the_limit() {
-    let result = analyze_ok("indicator(\"I\")\nplot(close[7000])\n");
+    let result = analyze_ok("indicator(\"I\")\nplot(volume[7000])\n");
     let diag = result
         .diagnostics
         .iter()
@@ -5336,9 +5338,9 @@ fn indicator_max_bars_back_is_capped_at_5000() {
 
 #[test]
 fn offset_beyond_hard_limit_is_e0233_even_when_declared() {
-    // An offset past 5000 can never be satisfied, whatever is declared; E0233
+    // An offset past the limit can never be satisfied, whatever is declared; E0233
     // fires and the hint mentions the hard ceiling.
-    let result = analyze_ok("indicator(\"I\", max_bars_back=5000)\nplot(close[5001])\n");
+    let result = analyze_ok("indicator(\"I\", max_bars_back=5000)\nplot(volume[5001])\n");
     let diag = result
         .diagnostics
         .iter()
@@ -5352,8 +5354,17 @@ fn offset_beyond_hard_limit_is_e0233_even_when_declared() {
 }
 
 #[test]
-fn indicator_max_bars_back_must_be_positive() {
+fn indicator_max_bars_back_zero_declares_nothing() {
+    // The argument is the least history to keep, from 0 to 5000.
     let result = analyze_ok("indicator(\"I\", max_bars_back=0)\nplot(close)\n");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.hir.max_bars_back, 500);
+    assert_eq!(result.hir.indicator.unwrap().max_bars_back, None);
+}
+
+#[test]
+fn indicator_max_bars_back_must_not_be_negative() {
+    let result = analyze_ok("indicator(\"I\", max_bars_back=-1)\nplot(close)\n");
     assert!(
         error_codes(&result.diagnostics).contains(&"E0219"),
         "{:?}",
