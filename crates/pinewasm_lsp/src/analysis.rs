@@ -1148,35 +1148,41 @@ fn collect_stmt_symbols(
                 is_var,
                 is_varip,
                 value,
-            } => collector.symbols.push(LocalSymbol {
-                name: name.name.clone(),
-                kind: LocalSymbolKind::Variable,
-                detail: annotation.as_ref().map_or_else(
-                    || {
-                        if let ast::Expr::Call { callee, .. } = value {
-                            if let Some(owner) = callee.name.strip_suffix(".new") {
-                                collector
-                                    .documentation
-                                    .receivers
-                                    .insert(name.span.start, owner.to_owned());
+            } => {
+                collector
+                    .documentation
+                    .single_declarations
+                    .insert(name.span.start);
+                collector.symbols.push(LocalSymbol {
+                    name: name.name.clone(),
+                    kind: LocalSymbolKind::Variable,
+                    detail: annotation.as_ref().map_or_else(
+                        || {
+                            if let ast::Expr::Call { callee, .. } = value {
+                                if let Some(owner) = callee.name.strip_suffix(".new") {
+                                    collector
+                                        .documentation
+                                        .receivers
+                                        .insert(name.span.start, owner.to_owned());
+                                }
                             }
-                        }
-                        if *is_varip {
-                            "varip series".to_string()
-                        } else if *is_var {
-                            "persistent series".to_string()
-                        } else {
-                            "series variable".to_string()
-                        }
-                    },
-                    |annotation| annotation.kind.describe(),
-                ),
-                span: name.span,
-                full_span: *span,
-                container: container.map(str::to_string),
-                signature: None,
-                scope,
-            }),
+                            if *is_varip {
+                                "varip series".to_string()
+                            } else if *is_var {
+                                "persistent series".to_string()
+                            } else {
+                                "series variable".to_string()
+                            }
+                        },
+                        |annotation| annotation.kind.describe(),
+                    ),
+                    span: name.span,
+                    full_span: *span,
+                    container: container.map(str::to_string),
+                    signature: None,
+                    scope,
+                });
+            }
             Stmt::Destructure { targets, span, .. } => {
                 for target in targets {
                     collector.symbols.push(LocalSymbol {

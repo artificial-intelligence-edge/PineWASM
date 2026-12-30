@@ -93,7 +93,12 @@ on hover. Put a comment block directly above its declaration. Use
 `//@description` for the local `library` keyword, `//@function`, `//@param name`
 and `//@returns` for functions and methods, `//@type` or `//@enum` with
 `//@field name` for types and their members, and `//@variable` for variables.
-A blank source line ends the association. Native completion and signature
+A blank source line ends the association. `//@variable` applies to a
+statement that declares one variable, so it has no effect above a tuple
+declaration or a loop. When a block repeats a tag, the editor shows the first
+`//@param` for each name and the last of every other tag. Code spans that close
+on their own line appear as written. The editor shows links, images, HTML,
+tables and fenced code blocks as plain text. Native completion and signature
 help also show attached descriptions. The editor omits member descriptions
 when it cannot identify the receiver and omits ambiguous overload descriptions
 at call sites. Imported source documentation stays in its own document.

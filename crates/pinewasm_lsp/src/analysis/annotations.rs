@@ -3,7 +3,7 @@
 use super::{
     ast, DocumentAnalysis, Item, LineIndex, LocalSymbol, LocalSymbolKind as Kind, Span, Token,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default)]
 pub(super) struct Documentation {
@@ -12,6 +12,9 @@ pub(super) struct Documentation {
     // Direct constructor results and method receivers whose type isn't in
     // the public symbol detail. Do not change the symbols payload for hover.
     pub(super) receivers: HashMap<u32, String>,
+    // Names declared by a statement of their own. A tuple or a loop header
+    // introduces its names together, so a comment above it names none of them.
+    pub(super) single_declarations: HashSet<u32>,
 }
 
 impl Documentation {
@@ -56,7 +59,9 @@ impl Documentation {
                 _ => {}
             }
         }
-        for symbol in symbols.iter().filter(|s| s.kind == Kind::Variable) {
+        for symbol in symbols.iter().filter(|s| {
+            s.kind == Kind::Variable && self.single_declarations.contains(&s.span.start)
+        }) {
             if let Some(text) = blocks
                 .remove(&symbol.full_span.start)
                 .and_then(|mut b| b.take("variable", ""))
@@ -200,8 +205,8 @@ impl<'a> Block<'a> {
             };
             let key = (tag, name);
             self.current = None;
-            // Pine keeps the first @param for each name and the last
-            // @function and @returns in the same block.
+            // For repeated tags in one block, this editor shows the first
+            // @param for each name and the last of every other tag.
             if tag == "param" && self.entries.contains_key(&key) {
                 return;
             }
@@ -216,14 +221,86 @@ impl<'a> Block<'a> {
     fn take(&mut self, tag: &'a str, name: &'a str) -> Option<String> {
         let text = self.entries.remove(&(tag, name))?;
         let text = text.trim();
-        // Comments are untrusted input, not links or HTML supplied by the server.
-        (!text.is_empty()).then(|| {
-            text.replace('\\', "\\\\")
-                .replace('[', "\\[")
-                .replace(']', "\\]")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-        })
+        (!text.is_empty()).then(|| inert_markdown(text))
+    }
+}
+
+/// Comments are untrusted input. Keep emphasis, lists and code spans, but let
+/// no link, image, HTML, table or fence start from the text.
+///
+/// A code span counts only when it closes on its own line. A Markdown block
+/// can end between two lines, and the opening backtick is then plain text to
+/// the renderer. Inside a line only a table could split a span, at a `|`, so
+/// no line may form the delimiter row that every table needs.
+fn inert_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    for (number, line) in text.split('\n').enumerate() {
+        if number > 0 {
+            out.push('\n');
+        }
+        if line.contains('-')
+            && line
+                .chars()
+                .all(|c| matches!(c, '-' | ':' | '|' | ' ' | '\t'))
+        {
+            out.push('\\');
+        }
+        push_inert_line(&mut out, line);
+    }
+    out
+}
+
+fn push_inert_line(out: &mut String, line: &str) {
+    let run_length = |at: usize| line[at..].bytes().take_while(|b| *b == b'`').count();
+    // The last run of each length shows whether a span can still close, so
+    // an unclosed run is not searched for.
+    let mut last_run = HashMap::new();
+    let mut at = 0;
+    while let Some(next) = line[at..].find('`') {
+        let start = at + next;
+        let length = run_length(start);
+        last_run.insert(length, start);
+        at = start + length;
+    }
+    let mut at = 0;
+    while let Some(c) = line[at..].chars().next() {
+        if c == '`' {
+            let length = run_length(at);
+            let body = at + length;
+            if last_run.get(&length).is_some_and(|last| *last > at) {
+                let mut end = body;
+                while let Some(next) = line[end..].find('`') {
+                    end += next;
+                    let closing = run_length(end);
+                    end += closing;
+                    if closing == length {
+                        break;
+                    }
+                }
+                out.push_str(&line[at..end]);
+                at = end;
+            } else {
+                out.extend(std::iter::repeat_n("\\`", length));
+                at = body;
+            }
+            continue;
+        }
+        let rest = &line[at + c.len_utf8()..];
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\\' | '[' | ']' | '~' | '@' => out.extend(['\\', c]),
+            // Editors turn `https://` and `www.` into links on their own.
+            ':' if rest.starts_with("//") => out.push_str("\\:"),
+            '.' if line.as_bytes()[..at]
+                .last_chunk::<3>()
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"www")) =>
+            {
+                out.push_str("\\.");
+            }
+            _ => out.push(c),
+        }
+        at += c.len_utf8();
     }
 }
 

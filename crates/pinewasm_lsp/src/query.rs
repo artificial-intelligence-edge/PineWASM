@@ -885,7 +885,7 @@ indicator("😀")
     }
 
     #[test]
-    fn annotation_continuations_and_duplicates_follow_pine_precedence() {
+    fn annotation_continuations_and_repeated_tags_pick_one_description() {
         let text = annotated_hover(concat!(
             "// Unrelated\r\n//@function Replaced\r\n// @function First line 🌱\r\n// Next line.\r\n",
             "//@param x First parameter\r\n//@param x Ignored\r\n// Also ignored\r\n",
@@ -941,6 +941,82 @@ indicator("😀")
             text.contains("\\[open\\](command:run) &lt;tag&gt;"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn annotation_code_spans_stay_readable_and_everything_else_stays_inert() {
+        let show = |lines: &str| {
+            // The comments contain `|`, the cursor mark of `annotated_hover`.
+            let source =
+                format!("//@version=6\nindicator(\"Notes\")\n{lines}\nx = close\nplot(x)\n");
+            let cursor = source.rfind("x)").unwrap();
+            let analysis = DocumentAnalysis::new("notes.pine", source, Vec::new());
+            let text = hover(&analysis, u32::try_from(cursor).unwrap())
+                .unwrap()
+                .markdown;
+            let (_, shown) = text.split_once("Declared on line ").unwrap();
+            shown.split_once("\n\n").unwrap().1.to_owned()
+        };
+        for (comment, shown) in [
+            (
+                "Sums `array<float>` and returns `[sum, count]`.",
+                "Sums `array<float>` and returns `[sum, count]`.",
+            ),
+            ("``a ` <b>`` then <b>", "``a ` <b>`` then &lt;b&gt;"),
+            ("`a\\` [x](y:z)", "`a\\` \\[x\\](y:z)"),
+            // Unclosed runs, including a run of another length.
+            ("odd ` then [x](y:z)", "odd \\` then \\[x\\](y:z)"),
+            ("``a` <b>", "\\`\\`a\\` &lt;b&gt;"),
+            ("``` <b>", "\\`\\`\\` &lt;b&gt;"),
+            ("~~~", "\\~\\~\\~"),
+            ("![i](z) <img src=q>", "!\\[i\\](z) &lt;img src=q&gt;"),
+            (
+                "https://a.test WWW.b.test me@c.test `http://d.test`",
+                "https\\://a.test WWW\\.b.test me\\@c.test `http://d.test`",
+            ),
+        ] {
+            assert_eq!(show(&format!("//@variable {comment}")), shown, "{comment}");
+        }
+        // A span may not open on one line and close on another: a block can
+        // end between them. A table could split a span at its `|`.
+        for (lines, shown) in [
+            (
+                "//@variable a ` b\n//\n// [x](y:z) `",
+                "a \\` b\n\n\\[x\\](y:z) \\`",
+            ),
+            (
+                "//@variable h | `i|j`\n// ---|---\n// `a|b` `[x](y:z)`",
+                "h | `i|j`\n\\---|---\n`a|b` `[x](y:z)`",
+            ),
+            (
+                "//@variable ```\n// <b>\n// ```",
+                "\\`\\`\\`\n&lt;b&gt;\n\\`\\`\\`",
+            ),
+        ] {
+            assert_eq!(show(lines), shown, "{lines}");
+        }
+    }
+
+    #[test]
+    fn variable_annotations_skip_statements_that_declare_several_names() {
+        for body in [
+            "//@variable Stray\n[a, b] = ta.supertrend(3, 10)\nplot(a|)",
+            "//@variable Stray\n[a, b] = ta.supertrend(3, 10)\nplot(b|)",
+            "//@variable Stray\nfor i = 0 to 3\n    label.new(i|, close)",
+            "xs = array.from(1, 2)\n//@variable Stray\nfor x in xs\n    label.new(x|, close)",
+            "xs = array.from(1, 2)\n//@variable Stray\nfor [i, x] in xs\n    label.new(i|, close)",
+        ] {
+            let text = annotated_hover(body);
+            assert!(!text.contains("Stray"), "{body}: {text}");
+        }
+        for declaration in [
+            "x = for i = 0 to 3\n    i",
+            "var float x = close",
+            "varip int x = 0",
+        ] {
+            let text = annotated_hover(&format!("//@variable Kept\n{declaration}\nplot(x|)"));
+            assert!(text.contains("Kept"), "{declaration}: {text}");
+        }
     }
 
     #[test]
