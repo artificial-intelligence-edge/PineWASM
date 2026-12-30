@@ -80,6 +80,7 @@ impl<'r> Analyzer<'r> {
             .get(&type_name)
             .expect("object type is always collected");
         let Some((idx, field)) = info.field(segment) else {
+            let type_name = ObjectTypeDecl::display_name(&type_name);
             self.error(
                 codes::E0237,
                 format!("type `{type_name}` has no field `{segment}`"),
@@ -157,6 +158,7 @@ impl<'r> Analyzer<'r> {
             .get(&type_name)
             .expect("object type is always collected");
         let Some((idx, field)) = info.field(last) else {
+            let type_name = ObjectTypeDecl::display_name(&type_name);
             self.error(
                 codes::E0237,
                 format!("type `{type_name}` has no field `{last}`"),
@@ -2257,14 +2259,15 @@ impl<'r> Analyzer<'r> {
         }
 
         let name_refs: Vec<&str> = field_names.iter().map(String::as_str).collect();
-        let Some((bound, overflow)) = self.bind_call_args(type_name, &name_refs, args) else {
+        let display_name = ObjectTypeDecl::display_name(type_name);
+        let Some((bound, overflow)) = self.bind_call_args(display_name, &name_refs, args) else {
             return self.error_expr(span);
         };
         if !overflow.is_empty() {
             self.error(
                 codes::E0237,
                 format!(
-                    "too many arguments for `{type_name}.new` (type `{type_name}` has {} field(s))",
+                    "too many arguments for `{display_name}.new` (type `{display_name}` has {} field(s))",
                     field_names.len()
                 ),
                 span,
@@ -2393,6 +2396,8 @@ impl<'r> Analyzer<'r> {
             .get(type_name)
             .expect("caller checked membership")
             .type_id;
+        let expected = Type::Object(type_name.to_string());
+        let type_name = ObjectTypeDecl::display_name(type_name);
         let callee = format!("{type_name}.copy");
         let Some((bound, overflow)) = self.bind_call_args(&callee, &["id"], args) else {
             return self.error_expr(span);
@@ -2402,7 +2407,7 @@ impl<'r> Analyzer<'r> {
                 codes::E0237,
                 format!("`{type_name}.copy` takes exactly one argument"),
                 span,
-                "call it as `{type_name}.copy(id)`",
+                format!("call it as `{type_name}.copy(id)`"),
             );
             for expr in overflow {
                 let _ = self.analyze_expr(expr);
@@ -2418,7 +2423,6 @@ impl<'r> Analyzer<'r> {
             );
             return self.error_expr(span);
         };
-        let expected = Type::Object(type_name.to_string());
         let obj = self.analyze_expr_expecting(obj_expr, Some(&expected));
         if obj.ty.is_error() {
             return self.error_expr(span);

@@ -225,7 +225,10 @@ impl<'r> Analyzer<'r> {
     ) -> HirExpr {
         let mut diag = Diagnostic::error(
             codes::E0237,
-            format!("type `{type_name}` has no method `{method}`"),
+            format!(
+                "type `{}` has no method `{method}`",
+                ObjectTypeDecl::display_name(type_name)
+            ),
         )
         .with_label(callee.span, "unknown method on this object type");
         let methods = &self.methods;
@@ -301,6 +304,20 @@ impl<'r> Analyzer<'r> {
                 .type_id;
             return self.analyze_object_array_constructor(type_id, type_name, args, span);
         }
+        // A record can shadow a built-in namespace. Only resolve the
+        // written constructor and copy here. A method on an actual drawing
+        // still dispatches by its receiver's type, even across imports.
+        if let Some((name, member @ ("new" | "copy"))) = callee.name.rsplit_once('.') {
+            if ObjectTypeDecl::is_builtin_name(name) {
+                if let Some(record) = self.object_type_name(name).filter(|ty| ty != name) {
+                    return if member == "new" {
+                        self.analyze_object_new(&record, args, span)
+                    } else {
+                        self.analyze_object_copy(&record, args, span)
+                    };
+                }
+            }
+        }
         // Stateful drawing namespaces (`chart.point.*`, `line.*`, `label.*`,
         // `box.*`): intercepted before the user-defined-type path and the registry lookup so
         // the drawing member forms (`new`/setters/getters/`delete`/`copy`) win
@@ -345,7 +362,10 @@ impl<'r> Analyzer<'r> {
                     _ => {
                         self.error(
                             codes::E0237,
-                            format!("type `{type_name}` has no method `{method}`"),
+                            format!(
+                                "type `{}` has no method `{method}`",
+                                ObjectTypeDecl::display_name(type_name)
+                            ),
                             callee.span,
                             "a user-defined type supports `.new(...)` and `.copy(obj)`",
                         );

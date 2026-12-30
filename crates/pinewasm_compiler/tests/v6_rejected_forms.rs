@@ -1,6 +1,7 @@
 //! Rules about where calls may appear and what a script may declare,
 //! checked by these tests:
 //!
+//! - a UDT cannot reuse a fundamental type name;
 //! - an enum may not take the name of a built-in type or namespace;
 //! - a library must export at least one definition, and `library()` binds
 //!   `title`, `overlay` and `dynamic_requests` by name;
@@ -50,6 +51,42 @@ fn has_message(result: &CompileResult, text: &str) -> bool {
 
 fn repeat(n: usize, line: &str) -> String {
     (0..n).map(|_| format!("{line}\n")).collect()
+}
+
+#[test]
+fn udt_names_cannot_reuse_fundamental_types_even_in_libraries() {
+    for name in ["int", "float", "bool", "string", "color"] {
+        let local = format!("indicator(\"Types\")\ntype {name}\n    float x\nplot(close)");
+        assert_rejected(&local, "E0236");
+        let body = format!("library(\"Types\")\nexport type {name}\n    float x");
+        assert_rejected(&body, "E0236");
+
+        let library = format!("//@version=6\n{body}\nexport f() => 3\n");
+        let main = "//@version=6\nindicator(\"Caller\")\nimport me/Types/1 as t\nplot(t.f())\n";
+        let result = compile_with_libraries(
+            main,
+            &[("me/Types/1".to_string(), library.clone())],
+            CompileOptions::default(),
+        );
+        assert!(!result.success);
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code.as_deref() == Some("E0236")
+                    && d.labels.iter().any(|label| {
+                        let span = label.span;
+                        span.source == pinewasm_span::SourceId(1)
+                            && library.get(span.start as usize..span.end as usize) == Some(name)
+                    })
+            }),
+            "{name}: {:?}",
+            result.diagnostics
+        );
+    }
+    for name in ["Color", "Int", "ta", "math"] {
+        assert_compiles(&format!(
+            "indicator(\"Types\")\ntype {name}\n    float x\nv = {name}.new(3.0)\nplot(v.x)"
+        ));
+    }
 }
 
 #[test]

@@ -627,6 +627,7 @@ impl<'r> Analyzer<'r> {
                 final_args.push(order);
 
                 if let Type::Object(type_name) = &elem_ty {
+                    let display_name = ObjectTypeDecl::display_name(type_name);
                     let sort_field = if let Some(arg) = rest.get(2) {
                         let field = self.analyze_expr(&arg.value);
                         self.defer_temporal_fixedness_at(
@@ -670,7 +671,7 @@ impl<'r> Analyzer<'r> {
                                 else {
                                     self.error(
                                         codes::E0234,
-                                        format!("`{name}` is not a field of `{type_name}`"),
+                                        format!("`{name}` is not a field of `{display_name}`"),
                                         arg.value.span(),
                                         "use the exact identifier of a declared field",
                                     );
@@ -721,7 +722,7 @@ impl<'r> Analyzer<'r> {
                     else {
                         self.error(
                             codes::E0234,
-                            format!("`matrix.sort` field index {sort_field} is out of range for `{type_name}`"),
+                            format!("`matrix.sort` field index {sort_field} is out of range for `{display_name}`"),
                             span,
                             "the index must identify a declared field",
                         );
@@ -731,7 +732,7 @@ impl<'r> Analyzer<'r> {
                         self.error(
                             codes::E0234,
                             format!(
-                                "`matrix.sort` cannot sort `{type_name}` by `{}` because it has type {}",
+                                "`matrix.sort` cannot sort `{display_name}` by `{}` because it has type {}",
                                 field.name,
                                 field.ty.describe()
                             ),
@@ -1278,6 +1279,8 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
+        let obj_ty = Type::Object(type_name.to_string());
+        let type_name = ObjectTypeDecl::display_name(type_name);
         let Some(args) =
             self.bind_array_constructor_args(&format!("array.new<{type_name}>"), args, span)
         else {
@@ -1299,7 +1302,6 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        let obj_ty = Type::Object(type_name.to_string());
         let mut ok = true;
 
         // size argument (int, default 0).
@@ -1387,8 +1389,9 @@ impl<'r> Analyzer<'r> {
             self.error(
                 codes::E0204,
                 format!(
-                    "`map.new<{}, {val_name}>` expects 0 arguments, found {}",
+                    "`map.new<{}, {}>` expects 0 arguments, found {}",
                     key_ty.describe(),
+                    ObjectTypeDecl::display_name(val_name),
                     args.len()
                 ),
                 span,

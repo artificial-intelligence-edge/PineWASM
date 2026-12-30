@@ -1329,10 +1329,18 @@ impl<'r> Analyzer<'r> {
             let ast::Item::TypeDef(decl) = item else {
                 continue;
             };
-            let type_name = self.lib_ctx.last().map_or_else(
-                || decl.name.name.clone(),
-                |frame| format!("@lib{}.{}", frame.unit, decl.name.name),
-            );
+            // Unlike enums, a UDT can share a namespace name, but the five
+            // fundamental type keywords are reserved. Check the source name
+            // before qualifying a library type. Keep it for error recovery.
+            if scalar_type_from_name(&decl.name.name).is_some() {
+                self.error(
+                    codes::E0236,
+                    format!("a user-defined type cannot be named `{}`", decl.name.name),
+                    decl.name.span,
+                    "choose a name other than int, float, bool, string or color",
+                );
+            }
+            let type_name = self.declared_object_name(&decl.name.name);
             // Duplicate type name (or a name already taken by an enum).
             if let Some(existing) = self.types.get(&type_name) {
                 self.diagnostics.push(
@@ -1437,10 +1445,10 @@ impl<'r> Analyzer<'r> {
             ast::FieldTypeKind::Named(name) => {
                 // The owning type is in scope for self-reference even though it
                 // is not yet inserted into `self.types` (it is being collected).
-                if let Some(resolved) = self.object_type_name(name) {
+                if name == owner {
+                    Some(Type::Object(self.declared_object_name(name)))
+                } else if let Some(resolved) = self.object_type_name(name) {
                     Some(Type::Object(resolved))
-                } else if name == owner {
-                    Some(Type::Object(name.clone()))
                 } else if let Some(resolved) = self.enum_type_name(name) {
                     Some(Type::Enum(resolved))
                 } else {

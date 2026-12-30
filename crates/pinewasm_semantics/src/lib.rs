@@ -1190,7 +1190,18 @@ enum TupleRhs {
 }
 
 impl<'r> Analyzer<'r> {
-    /// Resolve source spellings to a stable library-qualified object identity.
+    /// Keep a declaration distinct from a seeded drawing or order-flow
+    /// layout. As with a library identity, the prefix cannot occur in a
+    /// source identifier. Ordinary script type names keep their wire form.
+    fn declared_object_name(&self, name: &str) -> String {
+        match self.lib_ctx.last() {
+            Some(frame) => format!("@lib{}.{name}", frame.unit),
+            None if ObjectTypeDecl::is_builtin_name(name) => format!("@script.{name}"),
+            None => name.to_owned(),
+        }
+    }
+
+    /// Resolve source spellings to a stable object identity.
     /// Bare library types never leak into the importer; aliases expose exports only.
     pub(crate) fn object_type_name(&self, name: &str) -> Option<String> {
         if let Some((alias, member)) = name.split_once('.') {
@@ -1214,12 +1225,13 @@ impl<'r> Analyzer<'r> {
                 return Some(format!("@lib{}.{name}", frame.unit));
             }
             // A library cannot capture an importer type with the same bare name.
-            if !name.starts_with("@lib")
-                && !DrawKind::all().iter().any(|kind| kind.type_name() == name)
-                && name != "footprint"
-                && name != "volume_row"
-            {
+            if !name.starts_with("@lib") && !ObjectTypeDecl::is_builtin_name(name) {
                 return None;
+            }
+        } else if ObjectTypeDecl::is_builtin_name(name) {
+            let local = self.declared_object_name(name);
+            if self.types.contains_key(&local) {
+                return Some(local);
             }
         }
         self.types.contains_key(name).then(|| name.to_string())
