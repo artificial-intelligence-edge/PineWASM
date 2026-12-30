@@ -1757,16 +1757,17 @@ impl BuiltinRegistry {
     }
 
     /// Whether `name` is a built-in type or the namespace of a built-in
-    /// function, variable or constant (`ta`, `color`, `syminfo`, ...). The
-    /// An enum may not take such a name. The drawing,
-    /// collection and order-flow types are listed explicitly because some of
-    /// their calls are analyzed outside the registry.
+    /// function, variable or constant (`ta`, `color`, `syminfo`, ...).
+    /// An enum may not take such a name.
     pub fn is_builtin_type_or_namespace(&self, name: &str) -> bool {
-        const TYPES_AND_NAMESPACES: &[&str] = &[
-            "int",
-            "float",
-            "bool",
-            "string",
+        matches!(name, "int" | "float" | "bool" | "string") || self.is_builtin_namespace(name)
+    }
+
+    /// A namespace can be obscured by the fields of a UDT variable.
+    /// Drawing, collection and order-flow calls can bypass the registry,
+    /// so their namespaces are also listed explicitly.
+    pub(crate) fn is_builtin_namespace(&self, name: &str) -> bool {
+        const NAMESPACES: &[&str] = &[
             "color",
             "array",
             "matrix",
@@ -1782,7 +1783,7 @@ impl BuiltinRegistry {
             "volume_row",
         ];
         let in_namespace = |full: &str| full.split_once('.').is_some_and(|(ns, _)| ns == name);
-        TYPES_AND_NAMESPACES.contains(&name)
+        NAMESPACES.contains(&name)
             || self.series.keys().any(|full| in_namespace(full))
             || self.functions.keys().any(|full| in_namespace(full))
             || self.constants.keys().any(|full| in_namespace(full))

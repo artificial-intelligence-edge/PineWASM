@@ -1756,6 +1756,12 @@ type Point
     array<float> samples
 ```
 
+A **variable** holding a user-defined object cannot share a
+built-in namespace name (`E0211`). For example, `Point ta = Point.new()`
+is invalid even if the script never calls a `ta.*` function. This rule
+applies to inferred variable types too. A scalar variable named `barstate`
+can coexist with `barstate.isfirst`.
+
 Each field declares a type, a name, and an optional `= default` value. Field
 types may be a scalar (`int`/`float`/`bool`/`string`), `color`, `array<T>`, or a
 bare name referring to another declared type or enum — **including the owning
@@ -3283,7 +3289,7 @@ assignment.
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
 | E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format` value; computed weak-qualifier values can materialize history |
 | E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets truncate toward zero |
-| E0211 | error | Duplicate declaration in the same scope, or shadowing a built-in variable the script also uses |
+| E0211 | error | Duplicate declaration in the same scope, shadowing a built-in variable the script also uses, or a UDT variable with a built-in namespace name |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
 | E0213 | error | Duplicate declaration of the same script kind (`indicator`, `strategy`, or `library`) |
 | E0214 | error | A script-global declaration/configuration call (`indicator(...)` or `max_bars_back(...)`) appears in local scope |

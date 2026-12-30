@@ -2117,6 +2117,7 @@ impl<'r> Analyzer<'r> {
             }
             _ => Vec::new(),
         };
+        self.check_udt_variable_name(name, &declared_ty);
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
         self.add_symbol(Symbol {
@@ -2867,6 +2868,31 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Only variables of a script-declared object type can obscure a
+    /// namespace this way. Drawing and order-flow objects also use
+    /// `Type::Object`, but their synthetic types have no source declaration.
+    fn check_udt_variable_name(&mut self, name: &ast::Ident, ty: &Type) {
+        let Type::Object(type_name) = ty else {
+            return;
+        };
+        if self
+            .types
+            .get(type_name)
+            .is_some_and(|info| !info.name_span.is_empty())
+            && self.registry.is_builtin_namespace(&name.name)
+        {
+            self.error(
+                codes::E0211,
+                format!(
+                    "user-defined object variable `{}` obscures a built-in namespace",
+                    name.name
+                ),
+                name.span,
+                "use a different variable name to keep the namespace accessible",
+            );
+        }
+    }
+
     /// Declare one destructuring target as a fresh variable of the given type
     /// and qualifier (the same rules as `=`: `E0211` on a redeclaration or a
     /// built-in collision, after which a placeholder symbol is still returned
@@ -2898,6 +2924,7 @@ impl<'r> Analyzer<'r> {
                 .with_note("to change an existing variable, reassign with `:=`"),
             );
         }
+        self.check_udt_variable_name(name, &ty);
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
         self.add_symbol(Symbol {

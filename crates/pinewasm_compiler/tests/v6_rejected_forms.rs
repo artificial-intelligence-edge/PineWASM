@@ -2,6 +2,7 @@
 //! checked by these tests:
 //!
 //! - an enum may not take the name of a built-in type or namespace;
+//! - a variable of a UDT cannot obscure a built-in namespace;
 //! - a library must export at least one definition, and `library()` binds
 //!   `title`, `overlay` and `dynamic_requests` by name;
 //! - when any declaration sets `dynamic_requests = false`, a `request.*()`
@@ -50,6 +51,48 @@ fn has_message(result: &CompileResult, text: &str) -> bool {
 
 fn repeat(n: usize, line: &str) -> String {
     (0..n).map(|_| format!("{line}\n")).collect()
+}
+
+#[test]
+fn udt_variables_cannot_obscure_namespaces() {
+    let prefix = "indicator(\"Objects\")\ntype T\n    int n\n";
+    for body in [
+        "T ta = T.new(3)\nplot(ta.n)",
+        "ta = T.new(3)\nplot(ta.sma(close, 1))",
+        "T syminfo = T.new(3)\nplot(close)",
+        "var T barstate = na\nplot(close)",
+        "if bar_index == 0\n    T line = T.new(3)\nplot(close)",
+        "f() => [T.new(1), 2]\n[math, x] = f()\nplot(x)",
+        "for request in array.from(T.new(1))\n    log.info(str.tostring(request.n))\nplot(close)",
+    ] {
+        let rejected = assert_rejected(&format!("{prefix}{body}"), "E0211");
+        assert!(has_message(&rejected, "namespace"), "{body}");
+    }
+    for body in [
+        "T Ta = T.new(3)\nplot(Ta.n)",
+        "barstate = 1\nplot(barstate.isfirst ? barstate : 0)",
+        "line ta = line.new(0, 1., 1, 1.)\nplot(ta.sma(close, 1))",
+        "ta = array.new<T>()\nplot(ta.sma(close, 1))",
+        "type U\n    int ta\nx = U.new(1)\nplot(x.ta)",
+    ] {
+        assert_compiles(&format!("{prefix}{body}"));
+    }
+    let library = "//@version=6\nlibrary(\"Types\")\nexport type T\n    int n\n";
+    for (name, success) in [("ta", false), ("Ta", true)] {
+        let main = format!("//@version=6\nindicator(\"Caller\")\nimport me/Types/1 as t\n{name} = t.T.new(1)\nplot(close)\n");
+        let result = compile_with_libraries(
+            &main,
+            &[("me/Types/1".to_string(), library.to_string())],
+            CompileOptions::default(),
+        );
+        assert_eq!(result.success, success, "{name}: {:?}", result.diagnostics);
+        if !success {
+            assert!(result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0211")));
+        }
+    }
 }
 
 #[test]
