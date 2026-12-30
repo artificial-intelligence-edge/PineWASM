@@ -298,6 +298,16 @@ impl<'r> Analyzer<'r> {
                 );
                 self.error_expr(span)
             }
+            Some(ty @ (Type::Plot | Type::Hline)) => {
+                let kind = ty.describe();
+                self.error(
+                    codes::E0220,
+                    format!("a `{kind}` ID cannot be `na`"),
+                    span,
+                    format!("provide an ID returned by `{kind}()` on every branch"),
+                );
+                self.error_expr(span)
+            }
             Some(ty) if ty.is_text_format() => {
                 self.diagnostics.push(
                     Diagnostic::error(codes::E0220, "`na` cannot have built-in text_format type")
@@ -2265,6 +2275,12 @@ impl<'r> Analyzer<'r> {
                 if na_ty.is_error() {
                     return self.error_expr(span);
                 }
+                if matches!(na_ty, Type::Plot | Type::Hline) {
+                    if then_val.ty.is_error() {
+                        return self.error_expr(span);
+                    }
+                    return self.analyze_na_literal(span, Some(&na_ty));
+                }
                 let na = if matches!(then_val.kind, HirExprKind::Tuple { .. }) {
                     Self::missing_tuple_value(&then_val, span)
                 } else {
@@ -2559,6 +2575,9 @@ impl<'r> Analyzer<'r> {
                 return self.error_expr(span);
             }
         };
+        if !has_default && matches!(result_ty, Type::Plot | Type::Hline) {
+            return self.analyze_na_literal(span, Some(&result_ty));
+        }
         if result_ty.is_text_format() && !arms.iter().any(|arm| arm.is_default) {
             self.error(
                 codes::E0220,
@@ -2875,6 +2894,13 @@ impl<'r> Analyzer<'r> {
         result_ty: &Type,
         span: Span,
     ) -> HirExpr {
+        // A missing tuple default already has the component type, while
+        // an explicit `na` arm only acquires it during unification.
+        if matches!(result_ty, Type::Plot | Type::Hline)
+            && (is_na || matches!(value.kind, HirExprKind::ConstNa))
+        {
+            return self.analyze_na_literal(value.span, Some(result_ty));
+        }
         if is_na {
             if result_ty.is_text_format() || result_ty.is_plot_display() {
                 return self.analyze_na_literal(span, Some(result_ty));
