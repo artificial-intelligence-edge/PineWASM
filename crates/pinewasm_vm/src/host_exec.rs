@@ -1317,6 +1317,10 @@ impl Vm {
                 ))
             }
         };
+        if self.realtime_active && !self.bar_is_confirmed && freq == "alert.freq_once_per_bar_close"
+        {
+            return Ok(());
+        }
         let once_per_bar = freq != "alert.freq_all";
         // Dedup per call site (keyed by this instruction's pc), not
         // globally: distinct `alert()` calls each fire, while one
@@ -1350,6 +1354,10 @@ impl Vm {
         let msg_val = self.pop(pc)?;
         let _title = self.pop(pc)?;
         let cond_val = self.pop(pc)?;
+        if self.realtime_active && (!self.bar_is_confirmed || self.alert_fired_sites.contains(&pc))
+        {
+            return Ok(());
+        }
         let fires = matches!(cond_val, Value::Bool(true));
         if fires {
             let message = match msg_val {
@@ -1373,6 +1381,11 @@ impl Vm {
                 std::mem::size_of::<AlertEvent>().saturating_add(text_bytes),
                 pc,
             )?;
+            // A strategy can recalculate more than once on the closing
+            // tick. Mark the site only after both reservations succeeded.
+            if self.realtime_active {
+                self.alert_fired_sites.insert(pc);
+            }
             self.alerts.push(AlertEvent {
                 bar: self.bar as u32,
                 message,

@@ -2029,14 +2029,25 @@ setting. There is no structural sharing.
 **Log observations.** Recorded `log.*()` events remain in creation order,
 including messages from non-closing realtime ticks. Rollback does not remove
 those observations when it restores script state. One-shot realtime runs and
-persistent incremental sessions use the same retention policy. The existing
-alert rollback/dedup policy is separate and is not changed by log retention.
+persistent incremental sessions use the same retention policy.
 String-allocation and event-entry memory limits still constrain cumulative
 log growth; a failed append leaves previously recorded events intact.
 The regressions in `crates/pinewasm_vm/src/realtime_log_retention_tests.rs`
 check complete event contents and ordering, state/drawing rollback, and
 resource stops. The current log retention policy is covered by these tests
 and compares complete outcomes.
+
+**Fired alerts.** The VM keeps fired script alerts across updates to an open
+realtime bar, in execution order. On these updates, `alert.freq_all` records every call, including
+identical messages. Each `alert.freq_once_per_bar` call site keeps its first
+message. `alert.freq_once_per_bar_close` and true `alertcondition()` sites
+fire once per site on a confirming update, including when a strategy
+recalculates after fills. A new bar resets the sites. Explicitly replacing a
+committed bar first removes that bar's old alerts, then starts its replacement
+from the same per-bar marker. Order-fill alerts still come from the broker,
+after script alerts on the same bar. Event bytes and string bytes remain
+charged across rollbacks. A failed reservation leaves earlier events intact.
+See `crates/pinewasm_vm/src/realtime_alert_retention_tests.rs`.
 
 **What rollback does not restore.** The run's cumulative meters are not part
 of the snapshot: the runtime string bytes counted against

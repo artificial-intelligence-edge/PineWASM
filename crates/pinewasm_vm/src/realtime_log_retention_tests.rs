@@ -60,11 +60,14 @@ fn incremental_ticks_retain_exact_log_events_while_state_rolls_back() {
         floats(&result.plots[1].values),
         vec![Some(1.0), Some(2.0), Some(5.0)]
     );
-    // Drawings still roll back, and the alert policy is deliberately unchanged.
+    // Drawings roll back. Every freq_all event survives, even identical messages.
     assert_eq!(result.drawings.lines.len(), 1);
-    assert_eq!(result.alerts.len(), 1);
-    assert_eq!(result.alerts[0].bar, 2);
-    assert_eq!(result.alerts[0].message, "tick");
+    assert_eq!(result.alerts.len(), 3);
+    for event in &result.alerts {
+        assert_eq!(event.bar, 2);
+        assert_eq!(event.message, "tick");
+        assert_eq!(event.freq, "alert.freq_all");
+    }
 }
 
 #[test]
