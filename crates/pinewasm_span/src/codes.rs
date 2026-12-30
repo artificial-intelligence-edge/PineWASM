@@ -171,9 +171,8 @@ pub const E0244: &str = "E0244";
 /// wrong arity, wrong receiver object type, or named arguments after the
 /// leading string of the host form of `request.footprint`.
 pub const E0245: &str = "E0245";
-/// `request.*` order-flow interface restriction (`request.footprint`):
-/// named arguments, or a symbol other than `syminfo.tickerid` (the chart's
-/// own feed).
+/// `request.*` order-flow interface restriction (`request.footprint`): a
+/// symbol other than `syminfo.tickerid` (the chart's own feed).
 pub const E0246: &str = "E0246";
 /// `ta.pivot_point_levels` pivot-system argument error: not a constant
 /// string literal, or not a supported system name.

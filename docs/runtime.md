@@ -3153,8 +3153,9 @@ behavior and unspecified edge cases remain matrix-noted assumptions.
 | `imbalance_percent` | `simple float` | 300 | 0 or more |
 
 Arguments may be positional or named. An `int` is accepted where a `float` is
-expected. A `series` argument is `E0206`. A constant outside the accepted values
-is `E0248`, and a value that only the run knows, such as an input, is a runtime
+expected. A `series` argument is `E0206`. A number the compiler can work out that
+is outside the accepted values is `E0248`, and so is the literal `na`. Any other
+value outside them, such as an input or a constant that holds `na`, is a runtime
 error on the bar where the call runs. The manual gives the range of
 `ticks_per_row` only. The other two ranges are PineWASM's reading of what the
 manual says the percentages mean, and so is the refusal of `na`.
@@ -3177,7 +3178,7 @@ accepts more.
 
 **The form that starts with a string.** A call without arguments, or whose first
 argument is positional and a string, is PineWASM's own host form. Its leading
-constant strings make the key: `request.footprint()` reads `footprint` and
+string literals make the key: `request.footprint()` reads `footprint` and
 `request.footprint("XYZ")` reads `footprint/XYZ`. The other arguments are ignored
 and cannot be named. The two forms share the entry `footprint` and no other key.
 The documented form lowers to the `BUILD_FOOTPRINT_REQUEST` opcode, which works out
