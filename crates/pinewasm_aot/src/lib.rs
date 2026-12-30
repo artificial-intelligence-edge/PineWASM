@@ -782,6 +782,13 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
         );
         return Err(AotError::InvalidProgram(first));
     }
+    // The emitted loop and direct feed loads use absolute bar numbers.
+    // Strategies have more specific preflight errors in both tiers.
+    if program.metadata.rebase_calculated_bars && program.metadata.strategy.is_none() {
+        return Err(AotError::UnsupportedOpcode(
+            "indicator calc_bars_count requires interpreter".into(),
+        ));
+    }
     if program
         .functions
         .iter()

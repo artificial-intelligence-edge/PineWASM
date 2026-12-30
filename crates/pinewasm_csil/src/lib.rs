@@ -119,6 +119,11 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
 
+/// Positive declaration windows start the script on logical bar zero.
+/// Earlier readers skip strategy executions without fencing chart history
+/// and ignore indicator counts. They must refuse these programs.
+pub const CALCULATED_BARS_ABI_VERSION: u32 = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
     pub magic: String,
@@ -407,6 +412,10 @@ pub struct ProgramMetadata {
     /// when the field is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<StrategyInfo>,
+    /// Distinguish a rebased declaration window from the absolute bar
+    /// numbers of a cached strategy. Required exactly for runtime ABI 8.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebase_calculated_bars: bool,
     /// The `indicator(max_*_count=)` per-kind drawing GC caps. Consumed
     /// by the VM's `DrawingRegistry`. Defaults to all-`None`.
     #[serde(default, skip_serializing_if = "DrawingCaps::is_empty")]
@@ -488,6 +497,35 @@ pub struct CsilProgram {
     pub functions: Vec<CsilFunction>,
     /// Script declaration and runtime sizing metadata.
     pub metadata: ProgramMetadata,
+}
+
+/// Check the declaration capability independently of code validation. The
+/// low-level VM also uses this gate when called with a borrowed program.
+///
+/// # Errors
+///
+/// Returns an error for an unsupported or inconsistent declaration marker.
+/// Before ABI 8 a strategy count skipped executions but kept absolute indices.
+/// Old indicators did not carry a count at all.
+pub fn validate_calculated_bars(program: &CsilProgram) -> Result<(), &'static str> {
+    let meta = &program.metadata;
+    let abi = program.header.runtime_abi_version;
+    let count = meta
+        .indicator
+        .as_ref()
+        .and_then(|info| info.calc_bars_count);
+    if !meta.rebase_calculated_bars && abi < CALCULATED_BARS_ABI_VERSION && count.is_none() {
+        return Ok(());
+    }
+    let positive = match (&meta.indicator, &meta.strategy) {
+        (Some(_), None) => matches!(count, Some(1..)),
+        (None, Some(info)) => info.calc_bars_count > 0,
+        _ => false,
+    };
+    if meta.rebase_calculated_bars && abi == CALCULATED_BARS_ABI_VERSION && positive {
+        return Ok(());
+    }
+    Err("a rebased positive calc_bars_count requires a single chart declaration and runtime ABI 8")
 }
 
 impl CsilProgram {

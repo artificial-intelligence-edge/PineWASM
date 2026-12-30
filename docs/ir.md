@@ -356,7 +356,16 @@ Every `CsilProgram` begins with a `CsilHeader`:
 | `magic`                       | `"CSIL"` | identifies a CSIL program                           |
 | `csil_version` (`il_version`) | `2`      | bytecode format version                             |
 | `language_version`            | `6`      | source-language semantics implemented (the implemented subset of the Pine v6 language) |
-| `runtime_abi_version`         | `0` to `7` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, and [per-execution price requests](#per-execution-price-requests) `7`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
+| `runtime_abi_version`         | `0` to `8` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, [per-execution price requests](#per-execution-price-requests) `7`, and rebased calculation windows `8`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
+
+A positive `calc_bars_count` on a newly compiled indicator or strategy
+sets `metadata.rebase_calculated_bars` and selects runtime ABI 8. The
+validator requires the marker, version and a positive count on exactly
+one chart declaration together. Requested subprograms cannot declare a
+chart window. `renderingContract().programRuntimeAbi.calculatedBars`
+identifies this capability. An older strategy without the marker retains
+absolute bar indices. Earlier indicator artifacts omitted the count.
+Recompile the source to use [calculation windows](runtime.md#historical-calculation-windows).
 
 The stable CSIL v2 JSON representation keeps the `il_version` key so existing
 serialized programs remain readable. Rust APIs and PineWASM-facing terminology
@@ -984,7 +993,7 @@ use and reuses that resolution on later visits. The current bar determines
 the price. The [runtime contract](runtime.md#prices-selected-on-each-execution)
 covers discovery, host tables and realtime restrictions.
 
-A program containing this instruction requires runtime ABI 7. The validator
+A program containing this instruction requires at least runtime ABI 7. The validator
 also rejects ABI 7 without this instruction. The version is exposed as
 `renderingContract().programRuntimeAbi.dynamicSecurity`. The native AOT,
 linked chart and standalone WebAssembly compilers reject this opcode. Use

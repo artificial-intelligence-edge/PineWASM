@@ -877,6 +877,16 @@ fn assemble_program(mir: &MirBody, ctx: LowerCtx) -> CsilProgram {
             title: mir.metadata.title.clone(),
             overlay: mir.metadata.overlay,
             strategy: mir.metadata.strategy.clone(),
+            rebase_calculated_bars: mir
+                .metadata
+                .indicator
+                .as_ref()
+                .is_some_and(|i| i.calc_bars_count.is_some())
+                || mir
+                    .metadata
+                    .strategy
+                    .as_ref()
+                    .is_some_and(|s| s.calc_bars_count > 0),
             drawing_caps: mir.metadata.drawing_caps,
             max_bars_back: mir.metadata.max_bars_back,
         },
@@ -909,6 +919,9 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
 /// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
 /// includes everything the lower ones allow.
 pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
+    if program.metadata.rebase_calculated_bars {
+        return crate::CALCULATED_BARS_ABI_VERSION;
+    }
     let code = || {
         program
             .functions

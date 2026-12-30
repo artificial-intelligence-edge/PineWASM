@@ -1613,6 +1613,10 @@ pub struct IndicatorInfo {
     pub explicit_plot_zorder: bool,
     #[serde(default = "input_active_default_true")]
     pub behind_chart: bool,
+    /// Positive declaration window for historical calculations. Zero and
+    /// omission both mean all available bars and omit this metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calc_bars_count: Option<u32>,
     /// The declared `max_bars_back=N` argument, when present: a request for a
     /// history ceiling of `N` bars. `None` means the script did not declare
     /// one. The effective ceiling, which also counts top-level

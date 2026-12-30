@@ -1134,6 +1134,9 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
             let (plots, outputs) = (child.plots.len(), request.outputs.len());
             bad(format!("{plots} plot(s) for {outputs} output(s)"));
         }
+        if child.metadata.rebase_calculated_bars {
+            bad("a calculation window belongs on the chart declaration".into());
+        }
         if !child.request_programs.is_empty() {
             bad("holds a request program itself".into());
         }
@@ -3905,7 +3908,9 @@ fn validate_ta_input_formulas(
         .iter()
         .flat_map(|f| &f.code)
         .any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }));
-    let required = if dynamic {
+    let required = if program.metadata.rebase_calculated_bars {
+        Some(crate::CALCULATED_BARS_ABI_VERSION)
+    } else if dynamic {
         Some(crate::DYNAMIC_SECURITY_ABI_VERSION)
     } else if crate::request_selectors::needs_selector_abi(program) {
         Some(crate::REQUEST_SELECTOR_ABI_VERSION)
@@ -4228,6 +4233,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::REQUEST_PROGRAM_ABI_VERSION,
             crate::REQUEST_SELECTOR_ABI_VERSION,
             crate::DYNAMIC_SECURITY_ABI_VERSION,
+            crate::CALCULATED_BARS_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
         {
@@ -4303,6 +4309,11 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
     }
 }
 fn validate_ta_input_bindings(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
+    if program.header.runtime_abi_version <= crate::CALCULATED_BARS_ABI_VERSION {
+        if let Err(detail) = crate::validate_calculated_bars(program) {
+            errors.push(ValidationError::Header(detail.into()));
+        }
+    }
     let context = BindingContext::new(program);
     binding_state::run(&context, errors);
     validate_ta_input_formulas(program, &context.formulas, errors);

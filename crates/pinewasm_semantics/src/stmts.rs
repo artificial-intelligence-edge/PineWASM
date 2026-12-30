@@ -273,7 +273,9 @@ impl<'r> Analyzer<'r> {
         let max_polylines_count = const_int_at(self, "max_polylines_count", 1, 100);
         // The int-valued display params carry their own bounds.
         let precision = const_int_at(self, "precision", 0, 16).map(|value| value as u8);
-        let _ = const_int_at(self, "calc_bars_count", 0, MAX_BARS_BACK_LIMIT as i64);
+        // This limits the dataset independently of the history reference limit.
+        let calc_bars_count = const_int_at(self, "calc_bars_count", 0, i64::from(u32::MAX))
+            .filter(|count| *count > 0);
         // Compatibility field for the wire/API. The host supplies realtime updates.
         let calc_on_every_tick = false;
         // `overlay` — draw on the price pane (`true`) vs a separate pane
@@ -441,6 +443,7 @@ impl<'r> Analyzer<'r> {
             scale,
             explicit_plot_zorder,
             behind_chart,
+            calc_bars_count,
             max_bars_back,
             max_lines_count,
             max_labels_count,
