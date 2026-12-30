@@ -2735,9 +2735,23 @@ fn math_abs_preserves_int_and_float() {
 }
 
 #[test]
+fn legacy_math_sign_integer_operands_keep_their_lane() {
+    // Earlier compilers emitted integer operands directly. Current
+    // compilers insert a conversion before the same operation.
+    let program = compile("indicator('Sign')\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let mut budget = u64::MAX;
+    for (input, expected) in [(i64::MIN, -1), (0, 0), (i64::MAX, 1)] {
+        let result = vm.call_pure(PureFunc::MathSign, &[Value::Int(input)], 0, &mut budget);
+        assert_eq!(result.unwrap(), Value::Int(expected));
+    }
+}
+
+#[test]
 fn math_sign_hand_computed() {
-    // sign(-5) is int -1: exact int remainder proves the type (the result
-    // takes the sign of the dividend).
+    // An integer source also produces a floating-point sign. The
+    // remainder takes the sign of the dividend.
     assert_eq!(
         plot_one_bar("indicator(\"S\")\nplot(math.sign(-5) % 3)\n"),
         vec![Some(-1.0)]

@@ -127,7 +127,7 @@ name resolution, type checking, and qualifier checking, and produces a
   where `func` is a `PureFunc` tag (one variant per function) and the
   argument list is fully explicit: the checker inserts `IntToFloat`
   coercions per the function's result rule (float-only functions coerce
-  int arguments; `math.abs`/`math.sign` preserve the numeric type;
+  int arguments; `math.abs` preserves the numeric type and `math.sign` returns float;
   `math.min`/`math.max` stay int only when every argument is int) and
   materializes optional-argument defaults as ordinary constants —
   `nz(x)` gains its typed zero (`0`, `0.0`, `false`) and `math.random()`
