@@ -740,11 +740,37 @@ pub struct IfExpr {
     pub span: Span,
 }
 
+impl FuncDef {
+    /// Named calls in defaults and the body, including nested expressions.
+    /// A read of a variable with the same spelling is not a call.
+    pub fn for_each_named_call(&self, f: &mut dyn FnMut(&Ident)) {
+        let mut visit = |name: &Ident, callee: bool| {
+            if callee {
+                f(name);
+            }
+        };
+        for default in self
+            .params
+            .iter()
+            .filter_map(|param| param.default.as_ref())
+        {
+            default.visit_reads(&mut visit);
+        }
+        for statement in &self.body {
+            statement.visit_reads(&mut visit);
+        }
+    }
+}
+
 impl Expr {
     /// Walk every identifier *read* in this expression tree — variable
     /// references and call callees, dotted names unsplit — in source order.
     /// Used for dependency analysis (e.g. pruning unused library globals).
     pub fn for_each_ident(&self, f: &mut dyn FnMut(&Ident)) {
+        self.visit_reads(&mut |ident, _| f(ident));
+    }
+
+    fn visit_reads(&self, f: &mut dyn FnMut(&Ident, bool)) {
         match self {
             Expr::Int { .. }
             | Expr::Float { .. }
@@ -752,11 +778,11 @@ impl Expr {
             | Expr::Na { .. }
             | Expr::Str { .. }
             | Expr::Color { .. } => {}
-            Expr::Ident(ident) => f(ident),
-            Expr::Unary { operand, .. } => operand.for_each_ident(f),
+            Expr::Ident(ident) => f(ident, false),
+            Expr::Unary { operand, .. } => operand.visit_reads(f),
             Expr::Binary { lhs, rhs, .. } => {
-                lhs.for_each_ident(f);
-                rhs.for_each_ident(f);
+                lhs.visit_reads(f);
+                rhs.visit_reads(f);
             }
             Expr::Ternary {
                 cond,
@@ -764,54 +790,54 @@ impl Expr {
                 else_e,
                 ..
             } => {
-                cond.for_each_ident(f);
-                then_e.for_each_ident(f);
-                else_e.for_each_ident(f);
+                cond.visit_reads(f);
+                then_e.visit_reads(f);
+                else_e.visit_reads(f);
             }
             Expr::Call { callee, args, .. } => {
-                f(callee);
+                f(callee, true);
                 for arg in args {
-                    arg.value.for_each_ident(f);
+                    arg.value.visit_reads(f);
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
-                receiver.for_each_ident(f);
+                receiver.visit_reads(f);
                 for arg in args {
-                    arg.value.for_each_ident(f);
+                    arg.value.visit_reads(f);
                 }
             }
-            Expr::FieldAccess { receiver, .. } => receiver.for_each_ident(f),
+            Expr::FieldAccess { receiver, .. } => receiver.visit_reads(f),
             Expr::History { target, offset, .. } => {
-                target.for_each_ident(f);
-                offset.for_each_ident(f);
+                target.visit_reads(f);
+                offset.visit_reads(f);
             }
-            Expr::Group { inner, .. } => inner.for_each_ident(f),
+            Expr::Group { inner, .. } => inner.visit_reads(f),
             Expr::If(if_expr) => {
-                if_expr.cond.for_each_ident(f);
+                if_expr.cond.visit_reads(f);
                 for s in &if_expr.then_branch {
-                    s.for_each_read_ident(f);
+                    s.visit_reads(f);
                 }
                 for s in if_expr.else_branch.iter().flatten() {
-                    s.for_each_read_ident(f);
+                    s.visit_reads(f);
                 }
             }
             Expr::Switch(switch) => {
                 if let Some(subject) = &switch.subject {
-                    subject.for_each_ident(f);
+                    subject.visit_reads(f);
                 }
                 for arm in &switch.arms {
                     if let Some(label) = &arm.label {
-                        label.for_each_ident(f);
+                        label.visit_reads(f);
                     }
                     for s in &arm.body {
-                        s.for_each_read_ident(f);
+                        s.visit_reads(f);
                     }
                 }
             }
-            Expr::Loop(stmt) => stmt.for_each_read_ident(f),
+            Expr::Loop(stmt) => stmt.visit_reads(f),
             Expr::Tuple { elements, .. } => {
                 for e in elements {
-                    e.for_each_ident(f);
+                    e.visit_reads(f);
                 }
             }
         }
@@ -823,59 +849,63 @@ impl Stmt {
     /// blocks), in source order. Assignment/loop-binding targets are not
     /// reads and are not visited (see [`Stmt::for_each_assigned_name`]).
     pub fn for_each_read_ident(&self, f: &mut dyn FnMut(&Ident)) {
+        self.visit_reads(&mut |ident, _| f(ident));
+    }
+
+    fn visit_reads(&self, f: &mut dyn FnMut(&Ident, bool)) {
         match self {
-            Stmt::Assign { value, .. } | Stmt::Reassign { value, .. } => value.for_each_ident(f),
-            Stmt::Destructure { value, .. } => value.for_each_ident(f),
-            Stmt::Expr { expr, .. } => expr.for_each_ident(f),
+            Stmt::Assign { value, .. } | Stmt::Reassign { value, .. } => value.visit_reads(f),
+            Stmt::Destructure { value, .. } => value.visit_reads(f),
+            Stmt::Expr { expr, .. } => expr.visit_reads(f),
             Stmt::If(if_stmt) => {
-                if_stmt.cond.for_each_ident(f);
+                if_stmt.cond.visit_reads(f);
                 for s in &if_stmt.then_branch {
-                    s.for_each_read_ident(f);
+                    s.visit_reads(f);
                 }
                 for s in if_stmt.else_branch.iter().flatten() {
-                    s.for_each_read_ident(f);
+                    s.visit_reads(f);
                 }
             }
             Stmt::Once(once) => {
                 if let Some(cond) = &once.cond {
-                    cond.for_each_ident(f);
+                    cond.visit_reads(f);
                 }
                 for s in &once.body {
-                    s.for_each_read_ident(f);
+                    s.visit_reads(f);
                 }
             }
             Stmt::For(for_stmt) => {
-                for_stmt.start.for_each_ident(f);
-                for_stmt.end.for_each_ident(f);
+                for_stmt.start.visit_reads(f);
+                for_stmt.end.visit_reads(f);
                 if let Some(step) = &for_stmt.step {
-                    step.for_each_ident(f);
+                    step.visit_reads(f);
                 }
                 for s in &for_stmt.body {
-                    s.for_each_read_ident(f);
+                    s.visit_reads(f);
                 }
             }
             Stmt::ForIn(for_in) => {
-                for_in.iterable.for_each_ident(f);
+                for_in.iterable.visit_reads(f);
                 for s in &for_in.body {
-                    s.for_each_read_ident(f);
+                    s.visit_reads(f);
                 }
             }
             Stmt::While(while_stmt) => {
-                while_stmt.cond.for_each_ident(f);
+                while_stmt.cond.visit_reads(f);
                 for s in &while_stmt.body {
-                    s.for_each_read_ident(f);
+                    s.visit_reads(f);
                 }
             }
             Stmt::Switch(switch) => {
                 if let Some(subject) = &switch.subject {
-                    subject.for_each_ident(f);
+                    subject.visit_reads(f);
                 }
                 for arm in &switch.arms {
                     if let Some(label) = &arm.label {
-                        label.for_each_ident(f);
+                        label.visit_reads(f);
                     }
                     for s in &arm.body {
-                        s.for_each_read_ident(f);
+                        s.visit_reads(f);
                     }
                 }
             }

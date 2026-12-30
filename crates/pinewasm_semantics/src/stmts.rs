@@ -1068,6 +1068,9 @@ impl<'r> Analyzer<'r> {
             };
             self.diagnostics
                 .extend(validate_function_parameter_declarations(def));
+            if self.library.is_some() {
+                self.diagnostics.extend(validate_exported_inputs(def));
+            }
             // A `method` definition is collected separately (keyed by receiver
             // type + name) so `obj.f(args)` resolves; it does not occupy the
             // bare-name function namespace.
@@ -2876,7 +2879,7 @@ impl<'r> Analyzer<'r> {
         name: &ast::Ident,
         ty: Type,
         qualifier: Qualifier,
-        names: usize,
+        names: request_names::NameMark,
     ) -> SymbolId {
         self.note_builtin_shadowing(name);
         if let Some(existing) = self

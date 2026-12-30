@@ -2333,6 +2333,42 @@ impl<'r> Analyzer<'r> {
     }
 }
 
+/// An exported definition cannot declare library inputs. Check every
+/// definition, including methods that never get called. Dependencies through
+/// other names need the resolved library scope at the call site.
+fn validate_exported_inputs(def: &ast::FuncDef) -> Option<Diagnostic> {
+    if !def.exported {
+        return None;
+    }
+    let mut input = None;
+    def.for_each_named_call(&mut |callee| {
+        if input.is_none()
+            && matches!(
+                BuiltinRegistry::standard_ref()
+                    .lookup_function(&callee.name)
+                    .map(|f| f.kind),
+                Some(BuiltinFunctionKind::Input(_) | BuiltinFunctionKind::InputGeneric)
+            )
+        {
+            input = Some(callee.span);
+        }
+    });
+    input.map(|span| export_input_error(def, span))
+}
+
+fn export_input_error(def: &ast::FuncDef, input: Span) -> Diagnostic {
+    Diagnostic::error(
+        codes::E0243,
+        format!(
+            "library export `{}` cannot depend on a library input",
+            def.name.name
+        ),
+    )
+    .with_label(input, "library input declared here")
+    .with_label(def.name.span, "exported here")
+    .with_note("declare the input in the importing script and pass its value as an argument")
+}
+
 /// Validate parameter declaration rules shared by local scripts and imported
 /// library sources. These rules apply even when no call expands the body.
 pub fn validate_function_parameter_declarations(def: &ast::FuncDef) -> Vec<Diagnostic> {

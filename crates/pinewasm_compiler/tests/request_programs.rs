@@ -704,28 +704,30 @@ averaged() =>
     for j = 0 to 1
         s += nz(request.security(syminfo.tickerid, \"60\", ta.sma(close, 2)))
     s
-length = input.int(3)
+length = 3
 float size = request.security(syminfo.tickerid, \"60\", count(array.from(1.0, 2.0)))
-float mean = request.security(syminfo.tickerid, \"60\", nz(length > 0 ? ta.sma(close, length) : 7))
-float own = length > 0 ? ta.sma(close, length) : 8
+float mean = request.security(syminfo.tickerid, \"60\", nz(ta.sma(close, length)))
+float own = ta.sma(close, length)
 float looped = averaged()
-export sum() => size * 100 + mean * 10 + own + looped * 0
+export sum(bool enabled) => size * 100 + (enabled ? mean : 7) * 10 + (enabled ? own : 8) + looped * 0
 export twice(float x) => x * 2
 export grow(array<float> levels) =>
     levels.push(1)
     1
 ";
     let libraries = [("user/lib/1".to_owned(), library.to_owned())];
-    let values = |first: &str| -> Vec<Option<f64>> {
+    // Keep the input in the caller. The library's global requests and
+    // calculations must work for the default and the overridden value.
+    let values = |first: &str, selected: i64| -> Vec<Option<f64>> {
         let source = format!(
-            "//@version=6\nindicator(\"t\")\nimport user/lib/1 as lib\na = array.from(1.0, 2.0)\nint n = 0\n{}\nplot(lib.sum())\nplot(n)\n",
+            "//@version=6\nindicator(\"t\")\nimport user/lib/1 as lib\na = array.from(1.0, 2.0)\nint n = 0\nselected = input.int(3)\n{}\nplot(lib.sum(selected > 0))\nplot(n)\n",
             requesting(first)
         );
         let result = compile_with_libraries(&source, &libraries, CompileOptions::default());
         assert!(result.success, "{first}\n{:?}", result.diagnostics);
         let program = result.program.expect("a compiled program");
         let mut options = RunOptions::default();
-        options.inputs.insert(0, InputValue::Int(0));
+        options.inputs.insert(0, InputValue::Int(selected));
         let run = run_program(&program, &chart(), &options);
         assert!(
             run.runtime_errors.is_empty(),
@@ -742,7 +744,9 @@ export grow(array<float> levels) =>
             .map(number)
             .collect()
     };
-    let expected = values("");
+    let expected = values("", 0);
+    let active = values("", 3);
+    assert_ne!(active.last(), expected.last());
     assert_eq!(expected.last(), Some(&Some(278.0)));
     for first in [
         "plot(R(lib.twice(close)))",
@@ -754,7 +758,36 @@ export grow(array<float> levels) =>
         // The chart works out what stands to the left of an offset first.
         "n := int((lib.grow(a) + close)[int(lib.twice(0))])",
     ] {
-        assert_eq!(values(first), expected, "{first}");
+        assert_eq!(values(first, 0), expected, "{first}");
+        assert_eq!(values(first, 3), active, "{first}");
+    }
+}
+
+#[test]
+fn an_export_cannot_read_a_library_input_through_a_requested_average() {
+    let library = r#"//@version=6
+library("lib")
+length = input.int(3)
+float mean = request.security(syminfo.tickerid, "60", nz(length > 0 ? ta.sma(close, length) : 7))
+export sum() => mean * 10
+export twice(float x) => x * 2
+"#;
+    let libraries = [("user/lib/1".to_owned(), library.to_owned())];
+    for first in ["", "plot(R(lib.twice(close)))"] {
+        let source = format!(
+            "//@version=6\nindicator(\"t\")\nimport user/lib/1 as lib\n{}\nplot(lib.sum())\n",
+            requesting(first)
+        );
+        let result = compile_with_libraries(&source, &libraries, CompileOptions::default());
+        assert!(!result.success && result.program.is_none(), "{first}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0243") && d.message.contains("library input")),
+            "{first}: {:?}",
+            result.diagnostics
+        );
     }
 }
 

@@ -377,8 +377,9 @@ Notes on the grammar:
   library-internal name never leaks into the importer. A library global is
   analyzed once (its init runs before any call site), giving it library-scoped
   state shared across sites. An imported function or method that depends
-  on a [library-global object](libraries.md#top-level-statement-pruning)
-  reports `E0243` when expanded. The exported function still inlines at each call
+  on a [library input or global object](libraries.md#top-level-statement-pruning)
+  reports `E0243` when expanded. The compiler checks direct input calls even
+  in unused exports. An importer can pass the value of its own input. The exported function still inlines at each call
   site exactly like a local one (per-call-site instantiation, so a `series`
   argument recomputes per bar and `var`/`ta.*` state is per site) — linking adds
   no CSIL opcode. Imports resolve **transitively** (a library may itself `import`
