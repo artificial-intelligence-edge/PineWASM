@@ -2274,7 +2274,9 @@ impl<'r> Analyzer<'r> {
                 } else {
                     then_val.ty.clone()
                 };
-                if na_ty.is_error() {
+                if na_ty.is_error()
+                    || self.refuse_missing_option(&then_val, "`if` has no `else`", span)
+                {
                     return self.error_expr(span);
                 }
                 let na = if matches!(then_val.kind, HirExprKind::Tuple { .. }) {
@@ -2511,13 +2513,19 @@ impl<'r> Analyzer<'r> {
                     branches.push((arm.block, arm.value));
                 }
             }
-            let default = default.unwrap_or_else(|| {
-                let value = branches
-                    .iter()
-                    .find(|(_, value)| matches!(value.kind, HirExprKind::Tuple { .. }))
-                    .expect("tuple arm");
-                (Vec::new(), Self::missing_tuple_value(&value.1, span))
-            });
+            let default = match default {
+                Some(default) => default,
+                None => {
+                    let (_, value) = branches
+                        .iter()
+                        .find(|(_, value)| matches!(value.kind, HirExprKind::Tuple { .. }))
+                        .expect("tuple arm");
+                    if self.refuse_missing_option(value, "`switch` has no default arm", span) {
+                        return self.error_expr(span);
+                    }
+                    (Vec::new(), Self::missing_tuple_value(value, span))
+                }
+            };
             branches.push(default);
             let Some(value) = self.prepare_tuple_value_blocks(&mut branches, qualifier, span)
             else {
@@ -2581,8 +2589,9 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         }
 
-        if !has_default && result_ty.is_output_option() {
-            return self.analyze_na_literal(span, Some(&result_ty));
+        if !has_default && self.refuse_missing_type(&result_ty, "`switch` has no default arm", span)
+        {
+            return self.error_expr(span);
         }
 
         // Build the chain. Each arm stores its coerced value into the result
@@ -2673,6 +2682,34 @@ impl<'r> Analyzer<'r> {
                 else_e: Box::new(when_false),
             },
         }
+    }
+
+    /// Report a branch that is `missing` where the others give a style or a display
+    /// set, alone or in a tuple: nothing can stand for its value.
+    fn refuse_missing_option(&mut self, value: &HirExpr, missing: &str, span: Span) -> bool {
+        match &value.kind {
+            HirExprKind::Tuple { elements } => elements
+                .iter()
+                .any(|element| self.refuse_missing_type(&element.ty, missing, span)),
+            _ => self.refuse_missing_type(&value.ty, missing, span),
+        }
+    }
+
+    /// [`Self::refuse_missing_option`] for a value of type `ty`.
+    fn refuse_missing_type(&mut self, ty: &Type, missing: &str, span: Span) -> bool {
+        if !ty.is_output_option() {
+            return false;
+        }
+        self.error(
+            codes::E0220,
+            format!(
+                "this {missing}, and a {} value cannot be missing",
+                ty.describe()
+            ),
+            span,
+            "give a value on every branch",
+        );
+        true
     }
 
     /// What a path without a value gives: false for a bool, and `na` for any other

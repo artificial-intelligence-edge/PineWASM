@@ -2864,7 +2864,10 @@ the constants.
 `na` cannot stand for a style or a display set, and a choice of one needs every branch
 ([migration guide](https://www.tradingview.com/pine-script-docs/migration-guides/to-pine-version-6/)):
 `style = na`, an `na` branch, an `if` without `else` and a `switch` without a default
-arm are `E0220`. See the
+arm are `E0220`. The last statement of a function is its value, also where a script calls
+the function as a statement and does not use it. So a function that ends in an `if`
+without `else` around a style is refused, although the same `if` at the top level of the
+script is accepted. See the
 [focused tests](../crates/pinewasm_compiler/tests/v6_output_style_types.rs).
 
 Four points are assumptions, because the manual does not settle them:

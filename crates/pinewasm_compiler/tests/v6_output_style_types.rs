@@ -165,6 +165,37 @@ fn na_cannot_stand_for_a_style_or_a_display() {
 }
 
 #[test]
+fn a_missing_branch_is_named_in_the_message() {
+    for (value, _, _) in FAMILIES {
+        for (body, missing) in [
+            ("x = if enabled\n    VALUE", "`if` has no `else`"),
+            ("[x, y] = if enabled\n    [1, VALUE]", "`if` has no `else`"),
+            (
+                "x = switch\n    enabled => VALUE",
+                "`switch` has no default arm",
+            ),
+            (
+                "[x, y] = switch\n    enabled => [VALUE, 1]",
+                "`switch` has no default arm",
+            ),
+            // The last statement of a function is its value, used or not.
+            (
+                "f(c) =>\n    if c\n        VALUE\nf(enabled)",
+                "`if` has no `else`",
+            ),
+        ] {
+            let body = body.replace("VALUE", value);
+            rejected(&body, "E0220");
+            let message = &compiled(&body).diagnostics[0].message;
+            assert!(message.contains(missing), "{body}: {message}");
+            assert!(!message.contains("`na`"), "{body}: {message}");
+        }
+        // At the top level the same `if` is a statement without a value.
+        accepted(&format!("if enabled\n    {value}"));
+    }
+}
+
+#[test]
 fn a_style_has_no_history_and_no_missing_value_to_test() {
     for (value, _, _) in &FAMILIES[..2] {
         for (body, code) in [
