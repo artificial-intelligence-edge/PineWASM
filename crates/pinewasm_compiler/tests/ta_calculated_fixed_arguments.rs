@@ -191,9 +191,7 @@ fn length_bodies(func: &str, source: &str) -> Vec<String> {
         .iter()
         .map(|expr| format!("ta.{func}({source}, {expr})"))
         .collect();
-    // The fixed variant requires a stable alias even for WMA, which also
-    // accepts a series length. Keep the runtime alias case separate.
-    bodies.push(format!("simple int h = n / 2\n    ta.{func}({source}, h)"));
+    bodies.push(format!("h = n / 2\n    ta.{func}({source}, h)"));
     bodies
 }
 

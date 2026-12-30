@@ -1565,14 +1565,27 @@ Other rules:
   allowed count but binds `a`, so it reports `` `f` is missing required
   argument `b` ``.
 - **Parameter qualifiers.** An untyped parameter inherits the argument's
-  qualifier. A typed value parameter without a qualifier is `series` unless a
-  use in the function body requires `simple`. A use outside the function
-  cannot narrow a returned value. For example, `pass(int n) => n` returns a
-  series even for a literal. Use `pass(simple int n) => n` to forward an EMA
-  length. A declared `series int` is too strong for `ta.ema` and `ta.rsi`
-  lengths even when a literal or an input supplies its value (`E0219`).
-  These rules also apply to value method receivers. See the
-  [parameter tests](../crates/pinewasm_compiler/tests/inferred_parameter_qualifiers.rs).
+  qualifier. A typed value parameter without a qualifier is `series`, unless a
+  use in the function body requires `simple`
+  ([the Pine manual](https://www.tradingview.com/pine-script-docs/language/user-defined-functions/#qualifier-keywords)
+  describes the rule). A use outside the function cannot narrow a returned
+  value. For example, `pass(int n) => n` returns a series even for a literal,
+  so `ta.ema(close, pass(3))` is `E0219`. Use `pass(simple int n) => n` or
+  `pass(n) => n` to forward an EMA length. A place that requires `const`
+  accepts neither a `series` nor a `simple` value, so a typed parameter needs a
+  written `const` there. These rules also apply to value method receivers.
+  See the [parameter tests](../crates/pinewasm_compiler/tests/inferred_parameter_qualifiers.rs).
+
+  The rule limits where a value may go. It does not change the value or how it
+  is worked out. A length passed through `f(int len) => ta.sma(close, len)`
+  behaves as if it were written in the call: `f(n + 1)` follows the selected
+  input. `f(int len) => ta.rsi(close, len)` does too, because `ta.rsi` makes
+  the parameter `simple`.
+
+  A written `series int` is stricter. It cannot supply a length that must be
+  `simple`, such as that of `ta.ema` or `ta.rsi`, even when a literal or an
+  input is its value (`E0219`). Where a `series int` length is allowed, it
+  keeps a calculated length at the inputs' defaults (`W0010`).
 - **Recursion is `E0224`.** Direct (`f` calls `f`) or mutual (`a` calls `b`
   calls `a`) recursion cannot be inlined and is rejected. Functions may call
   other **acyclic** functions, which are expanded transitively.
@@ -2400,8 +2413,9 @@ Shared rules:
   - in a function without a run-time length, such as `ta.rsi`, and in
     `ta.wma`, a calculation that divides, rounds, casts or uses `math.abs`
     or `math.sqrt` (`n / 2`);
-  - in those functions and `ta.ema`, an input held in a variable declared
-    `series int` (`series int l = n`).
+  - in those of these functions that accept a `series int` length, such as
+    `ta.stdev` and `ta.wma`, an input held in a variable declared `series int`
+    (`series int l = n`). `ta.rsi` and `ta.ema` refuse such a variable.
 
   Every other parameter is checked before the first bar. So with
   `len = input.int(20, minval=1)`, a selection above 100000 rejects a run of

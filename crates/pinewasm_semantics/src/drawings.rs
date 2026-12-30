@@ -643,7 +643,9 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                 );
             }
-            if *name == "force_overlay" && hir.qualifier != Qualifier::Const {
+            if *name == "force_overlay"
+                && self.limited_qualifier(&hir, Qualifier::Const) != Qualifier::Const
+            {
                 self.error(
                     codes::E0206,
                     format!(
@@ -2316,7 +2318,7 @@ impl<'r> Analyzer<'r> {
                     }
                     if is_drawing_object
                         && field_names[i] == "force_overlay"
-                        && hir.qualifier != Qualifier::Const
+                        && self.limited_qualifier(&hir, Qualifier::Const) != Qualifier::Const
                     {
                         self.error(
                             codes::E0206,

@@ -695,9 +695,8 @@ fn accepts_fractional_int_division_in_an_int_initializer() {
 #[test]
 fn accepts_fractional_int_division_in_int_reassignment() {
     // Checks that a fractional int division in an int reassignment compiles.
-    let (dump, diagnostics) = check(
-        "indicator(\"DIV\")\nf(const int a) =>\n    int x = a\n    x /= 2\n    x\nplot(f(5))\n",
-    );
+    let (dump, diagnostics) =
+        check("indicator(\"DIV\")\nf(int a) =>\n    int x = a\n    x /= 2\n    x\nplot(f(5))\n");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert!(dump.contains("Binary `/` : const int"), "{dump}");
 }
@@ -2813,7 +2812,7 @@ const SETTLED_PIVOT_WIDTHS: &[(&str, usize)] = &[
     ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if close > open and go\n        v := v + 1\n    x\nplot(f(false))\n", 0),
     ("f(bool stay) =>\n    var v = 2\n    x = h(v)\n    if not (stay or close > open)\n        v := v + 1\n    x\nplot(f(true))\n", 0),
     ("f(bool stay) =>\n    var v = 2\n    x = h(v)\n    if stay\n        x := x + 1\n    else\n        v := v + 1\n    x\nplot(f(true))\n", 0),
-    ("up(x) =>\n    y = x[1]\n    x > y\nf(const bool go) =>\n    var v = 2\n    x = h(v)\n    if go and up(close)\n        v := v + 1\n    x\nplot(f(false))\n", 0),
+    ("up(x) =>\n    y = x[1]\n    x > y\nf(bool go) =>\n    var v = 2\n    x = h(v)\n    if go and up(close)\n        v := v + 1\n    x\nplot(f(false))\n", 0),
     ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if go ? close > open : false\n        v := v + 1\n    x\nplot(f(false))\n", 0),
     ("f(int step) =>\n    var v = 2\n    x = h(v)\n    if step > 0\n        v := v + step\n    x\nplot(f(0))\n", 0),
     ("f(float step) =>\n    var v = 2.5\n    x = h(int(v))\n    if step != 0\n        v := v + step\n    x\nplot(f(0))\n", 0),
@@ -2824,7 +2823,7 @@ const SETTLED_PIVOT_WIDTHS: &[(&str, usize)] = &[
     ("f() =>\n    var v = 2\n    x = g(v)\n    k = 0\n    while k > 0\n        v := v + 1\n    x\nplot(f())\n", 0),
     // The block around the guard, or around the whole call, never runs.
     ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if go\n        if close > open\n            v := v + 1\n    x\nplot(f(false))\n", 0),
-    ("f(const bool grows) =>\n    float x = 0\n    if grows\n        var v = 2\n        x := h(v)\n        v := v + 1\n    else\n        x := h(5)\n    x\nplot(f(false))\n", 0),
+    ("f(bool grows) =>\n    float x = 0\n    if grows\n        var v = 2\n        x := h(v)\n        v := v + 1\n    else\n        x := h(5)\n    x\nplot(f(false))\n", 0),
     // The guard's own write is dead, so the guard keeps its first value.
     (
         "f(bool allow) =>\n    var grown = false\n    var v = 2\n    x = ta.pivothigh(close, v, 1)\n    if allow\n        grown := true\n    if grown\n        v := 5\n    x\nplot(f(false))\n",
@@ -2903,7 +2902,7 @@ fn a_pivot_width_whose_variable_no_write_changes_keeps_the_pivot_state() {
 #[test]
 fn each_call_of_a_helper_settles_its_own_pivot_width() {
     let (dump, diagnostics) = check(&format!(
-        "{PIVOT_WIDTH_HELPERS}f(simple int start, const bool go) =>\n    var v = start\n    x = h(v)\n    if go\n        v := v + 1\n    x\nplot(f(3, false))\nplot(f(4, true))\nplot(f(5, false))\nplot(h(6))\n"
+        "{PIVOT_WIDTH_HELPERS}f(int start, bool go) =>\n    var v = start\n    x = h(v)\n    if go\n        v := v + 1\n    x\nplot(f(3, false))\nplot(f(4, true))\nplot(f(5, false))\nplot(h(6))\n"
     ));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(dump.matches("TaPivotDynamic").count(), 1, "{dump}");

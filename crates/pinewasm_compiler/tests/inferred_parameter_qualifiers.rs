@@ -194,3 +194,143 @@ plot(avg.delegated(n))
     }
     assert_ne!(results[0], results[1]);
 }
+
+/// The plots of a script on 40 bars with input 0 at `n`. It has no diagnostics.
+fn plots(body: &str, n: i64) -> Vec<Vec<Value>> {
+    let close: Vec<f64> = (0..40)
+        .map(|bar| f64::from(50 + bar * bar * 7 % 31))
+        .collect();
+    let data = MarketData {
+        open: close.iter().map(|x| x - 0.5).collect(),
+        high: close.iter().map(|x| x + 1.0).collect(),
+        low: close.iter().map(|x| x - 1.0).collect(),
+        volume: vec![1.; close.len()],
+        close,
+        ..MarketData::default()
+    };
+    let mut options = RunOptions::default();
+    options.inputs.insert(0, InputValue::Int(n));
+    let source = script(&format!("n = input.int(5)\n{body}"));
+    let result =
+        compile_and_run_with_libraries(&source, &[], &data, CompileOptions::default(), &options);
+    assert!(
+        result.diagnostics.is_empty() && result.runtime_errors.is_empty(),
+        "{source}{:?}\n{:?}",
+        result.diagnostics,
+        result.runtime_errors
+    );
+    result.plots.into_iter().map(|plot| plot.values).collect()
+}
+
+#[test]
+fn lengths_through_typed_helpers_behave_as_written_in_the_call() {
+    for call in [
+        "ta.sma(close, L)",
+        "ta.stdev(close, L)",
+        "math.sum(close, L)",
+        "ta.wma(close, L)",
+        "ta.ema(close, L)",
+        "ta.rsi(close, L)",
+        "ta.atr(L)",
+        "ta.valuewhen(close > open, close, L)",
+        "ta.linreg(close, 9, L)",
+        "ta.pivothigh(close, L, 2)",
+    ] {
+        for (body, length) in [("p", "A"), ("m", "A"), ("p + 1", "A + 1"), ("k", "A + 1")] {
+            let helper = call.replace('L', body);
+            for argument in ["5", "n", "n + 1"] {
+                let direct = call.replace('L', &length.replace('A', argument));
+                let source = format!(
+                    "f(int p) =>\n    m = p\n    k = p + 1\n    {helper}\nplot(f({argument}))\nplot({direct})"
+                );
+                let defaults = plots(&source, 5);
+                assert_eq!(defaults[0], defaults[1], "{source}");
+                let selected = plots(&source, 2);
+                assert_eq!(selected[0], selected[1], "{source}");
+                if argument != "5" {
+                    assert_ne!(defaults[0], selected[0], "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_typed_parameter_still_selects_known_values() {
+    for (typed, direct) in [
+        (
+            "f(int i) => i == 0 ? close : ta.valuewhen(close > open, close, i - 1)\nplot(f(0))\nplot(f(1))",
+            "plot(close)\nplot(ta.valuewhen(close > open, close, 0))",
+        ),
+        (
+            "b = input.int(9)\nf(int i) =>\n    length = i == 0 ? n : b\n    ta.rsi(close, length)\nplot(f(0))\nplot(f(1))",
+            "b = input.int(9)\nplot(ta.rsi(close, n))\nplot(ta.rsi(close, b))",
+        ),
+        (
+            "f(int i) =>\n    length = switch i\n        0 => n\n        => 9\n    ta.ema(close, length)\nplot(f(0))\nplot(f(1))",
+            "plot(ta.ema(close, n))\nplot(ta.ema(close, 9))",
+        ),
+    ] {
+        for n in [5, 3] {
+            assert_eq!(plots(typed, n), plots(direct, n), "{typed}");
+        }
+    }
+}
+
+#[test]
+fn values_chosen_by_a_typed_parameter_carry_its_qualifier() {
+    const TWICE: &str = "twice(x) =>\n    y = x * 2\n    y\n";
+    for value in [
+        "n > 1 ? 2 : 3",
+        "if n > 1\n        2\n    else\n        3",
+        "switch n\n        1 => 2\n        => 3",
+        "n > 1 and n < 9 ? 2 : 3",
+        // The right side runs statements, so hidden variables hold both sides.
+        "true and twice(n) > 1 ? 2 : 3",
+        "n > 5 or twice(4) > 1 ? 2 : 3",
+        "math.max(n, 2)",
+        "int(n / 1.5)",
+    ] {
+        // Inside the function the value makes the parameter `simple`, so the
+        // function gives a `simple` value too.
+        accepts(&format!(
+            "{TWICE}f(int n) =>\n    v = {value}\n    simple int s = v\n    n\nplot(ta.ema(close, f(3)))"
+        ));
+        let outside = format!("{TWICE}f(int n) =>\n    v = {value}\n    v\n");
+        rejects(&format!("{outside}plot(ta.ema(close, f(3)))"), "E0219");
+        rejects(&format!("{outside}simple int s = f(3)\nplot(s)"), "E0226");
+        accepts(&format!("{outside}plot(ta.sma(close, f(3)))"));
+        accepts(&format!(
+            "{}plot(ta.ema(close, f(3)))",
+            outside.replace("int n", "simple int n")
+        ));
+    }
+}
+
+#[test]
+fn a_place_for_constants_refuses_a_typed_parameter_without_const() {
+    for (body, code) in [
+        ("f(string t) => t\nplot(close, title = f(\"A\"))", "E0206"),
+        ("f(int w) => w\nplot(close, linewidth = f(2))", "E0206"),
+        (
+            "f(bool on) => label.new(bar_index, high, force_overlay = on)\nf(true)\nplot(close)",
+            "E0206",
+        ),
+    ] {
+        rejects(body, code);
+        for allowed in ["const ", ""] {
+            // An untyped parameter passes the constant on.
+            let source = ["string", "int", "bool"]
+                .iter()
+                .fold(body.to_owned(), |s, ty| {
+                    let written = if allowed.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{allowed}{ty} ")
+                    };
+                    s.replace(&format!("f({ty} "), &format!("f({written}"))
+                });
+            accepts(&source);
+        }
+    }
+}

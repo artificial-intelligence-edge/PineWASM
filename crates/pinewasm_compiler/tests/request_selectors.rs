@@ -263,11 +263,11 @@ fn a_variable_stands_for_the_value_that_it_was_declared_with() {
         format!("x = switch\n    close > 0 =>\n        tf = {choice}\n        {request}\n    => 0.0\nplot(x)"),
         format!("f() =>\n    tf = {choice}\n    {request}\nplot(f())"),
         format!("f() =>\n    tf = {choice}\n    y = 0.0\n    if close > 0\n        y := {request}\n    y\nplot(f())"),
-        format!("f(simple int m) =>\n    s = timeframe.in_seconds()\n    t = s * m\n    timeframe.from_seconds(t)\ntf = f(7)\nplot({request})"),
+        format!("f(int m) =>\n    s = timeframe.in_seconds()\n    t = s * m\n    timeframe.from_seconds(t)\ntf = f(7)\nplot({request})"),
         format!("f(x) => x ? \"1W\" : \"1D\"\ntf = f(timeframe.isdaily)\nplot({request})"),
         format!("u = input.string(\"a\")\nk = switch u\n    \"a\" => \"1W\"\n    => \"1D\"\ntf = timeframe.isdaily ? k : \"1D\"\nplot({request})"),
         // The right side of `and` runs statements.
-        format!("g(k) =>\n    q = k + 1\n    q > 1\ntf = timeframe.isdaily and g(2) ? \"1W\" : \"1D\"\nplot({request})"),
+        format!("g(int k) =>\n    q = k + 1\n    q > 1\ntf = timeframe.isdaily and g(2) ? \"1W\" : \"1D\"\nplot({request})"),
     ] {
         assert_eq!(plotted(&body), weekly, "{body}");
     }
@@ -286,7 +286,7 @@ fn a_variable_stands_for_the_value_that_it_was_declared_with() {
 /// statements belong to the arm. A series choice uses a per-execution read.
 #[test]
 fn a_function_stands_for_its_value_in_an_arm_of_a_choice() {
-    const FUNCTIONS: &str = "times(simple int m) => timeframe.from_seconds(timeframe.in_seconds() * m)\nsame(x) => x\nwhole(simple string x) =>\n    w = x + \"\"\n    w\ndays(simple int m) => m * 7\nover(simple int m) => m > 1\npick(simple bool c) => c ? times(7) : \"1D\"\nbranch(int m) =>\n    if m > 1\n        \"1W\"\n    else\n        \"1D\"\n";
+    const FUNCTIONS: &str = "times(int m) => timeframe.from_seconds(timeframe.in_seconds() * m)\nsame(string x) => x\nwhole(string x) =>\n    w = x + \"\"\n    w\ndays(int m) => m * 7\nover(int m) => m > 1\npick(bool c) => c ? times(7) : \"1D\"\nbranch(int m) =>\n    if m > 1\n        \"1W\"\n    else\n        \"1D\"\n";
     let weekly = plotted("plot(request.security(syminfo.tickerid, \"1W\", close))");
     let daily = plotted("plot(request.security(syminfo.tickerid, timeframe.period, close))");
     let body = |string: &str| {
@@ -455,7 +455,7 @@ fn an_expression_that_is_too_large_is_refused() {
         "w19, close",
         "timeframe.isdaily ? same(w19) : \"1D\", close",
     );
-    let arm = format!("same(x) => x\n{arm}");
+    let arm = format!("same(string x) => x\n{arm}");
     for body in [choice(deepest + 1), long, wide, arm] {
         let error = error(&body);
         assert_eq!(error.code.as_deref(), Some("E0242"));
@@ -530,9 +530,9 @@ fn a_loop_may_not_change_what_a_new_form_reads() {
     let of_days = |timeframe: &str| TIMEFRAME.replace("timeframe.from_seconds(secs)", timeframe);
     let days_compared = of_days("days == 2 ? t : \"1W\"");
     let days_chosen = of_days("str.tostring(u ? days : 7) + \"D\"");
-    let skipped = "g(k) =>\n    q = k + 1\n    q > 1";
+    let skipped = "g(int k) =>\n    q = k + 1\n    q > 1";
     let of_flag = "sum += nz(request.security(syminfo.tickerid, b ? \"1W\" : \"1D\", close))";
-    let arms = "on = input.bool(true)\nsame(x) => x";
+    let arms = "on = input.bool(true)\nsame(string x) => x";
     for (shared, before, body, reads) in [
         (
             "",
@@ -863,7 +863,7 @@ fn a_loop_that_does_not_change_the_string_is_accepted() {
     };
     let elsewhere = "h() =>\n    int secs = 5\n    secs := 6\n    secs";
     let earlier = format!("int n = 0\nfor i = 1 to 2\n    n += 1\n{WEEK}");
-    let skipped = "g(k) =>\n    q = k + 1\n    q > 1";
+    let skipped = "g(int k) =>\n    q = k + 1\n    q > 1";
     for (shared, before, body) in [
         ("", WEEK, vec![TIMEFRAME]),
         ("", WEEK, vec!["int other = 1", TIMEFRAME, "other := 5"]),
@@ -964,9 +964,8 @@ fn a_loop_that_does_not_change_the_string_is_accepted() {
             ],
         ),
     ] {
-        let functions = format!(
-            "{READER}\ntimes(simple int m) => timeframe.from_seconds(timeframe.in_seconds() * m)"
-        );
+        let functions =
+            format!("{READER}\ntimes(int m) => timeframe.from_seconds(timeframe.in_seconds() * m)");
         for body in loops(&functions, before, &body) {
             assert_eq!(plotted(&body), twice("1W"), "{body}");
         }

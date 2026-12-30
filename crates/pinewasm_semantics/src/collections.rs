@@ -635,7 +635,7 @@ impl<'r> Analyzer<'r> {
                             "sort_field",
                             arg.value.span(),
                         );
-                        if field.qualifier != Qualifier::Const {
+                        if self.limited_qualifier(&field, Qualifier::Const) != Qualifier::Const {
                             self.error(
                                 codes::E0234,
                                 "`matrix.sort` argument `sort_field` must be const".to_string(),

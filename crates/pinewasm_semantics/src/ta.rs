@@ -734,8 +734,14 @@ impl<'r> Analyzer<'r> {
                 if hir.ty.is_error() {
                     return None;
                 }
-                if param.max_qualifier == Qualifier::Simple {
-                    self.require_simple(&hir);
+                if param.max_qualifier == Qualifier::Simple
+                    && self.limited_qualifier(&hir, Qualifier::Simple) == Qualifier::Series
+                {
+                    return e0219(
+                        self,
+                        format!("must be a simple int, found series {}", hir.ty.describe()),
+                        "expected a simple, input, or const int",
+                    );
                 }
                 if !allow_dynamic {
                     self.defer_baked_value_at(&hir, func.name, param.name, arg.span());
@@ -1399,18 +1405,18 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         };
         let length = self.analyze_expr(args[1]);
-        self.require_simple(&length);
+        let found = self.limited_qualifier(&length, Qualifier::Simple);
         self.defer_temporal_fixedness_at(&length, func.name, "length", args[1].span());
         if length.ty.is_error() {
             return self.error_expr(span);
         }
-        if length.ty != Type::Int || length.qualifier > Qualifier::Simple {
+        if length.ty != Type::Int || found > Qualifier::Simple {
             self.error(
                 codes::E0219,
                 format!(
                     "invalid `{}` argument `length`: must be a simple int, found {} {}",
                     func.name,
-                    length.qualifier.describe(),
+                    found.describe(),
                     length.ty.describe()
                 ),
                 args[1].span(),
@@ -2610,24 +2616,23 @@ impl<'r> Analyzer<'r> {
                 if hir.ty.is_error() {
                     return IntArgument::Rejected;
                 }
-                if Self::simple_ta_argument(func_name, param_name) {
-                    self.require_simple(&hir);
-                    if hir.ty == Type::Int
-                        && hir.qualifier == Qualifier::Series
-                        && (self.ast_known_int(other).is_some()
-                            || self.ast_ta_input(other).is_some()
-                            || self.selected_ta_int_input(&hir).is_some()
-                            || (self.ast_foldable_number(other)
-                                && self.ta_known_number(&hir).is_some()))
-                    {
-                        self.e0219(
-                            func_name,
-                            param_name,
-                            "must be a simple int, found series int".to_owned(),
-                            arg.span(),
-                        );
-                        return IntArgument::Rejected;
-                    }
+                if Self::simple_ta_argument(func_name, param_name)
+                    && hir.ty == Type::Int
+                    && self.limited_qualifier(&hir, Qualifier::Simple) == Qualifier::Series
+                    && (hir.qualifier < Qualifier::Series
+                        || self.ast_known_int(other).is_some()
+                        || self.ast_ta_input(other).is_some()
+                        || self.selected_ta_int_input(&hir).is_some()
+                        || (self.ast_foldable_number(other)
+                            && self.ta_known_number(&hir).is_some()))
+                {
+                    self.e0219(
+                        func_name,
+                        param_name,
+                        "must be a simple int, found series int".to_owned(),
+                        arg.span(),
+                    );
+                    return IntArgument::Rejected;
                 }
                 // A run-time length is not a fixed use, so with a run-time
                 // route the use is recorded only for a fixed or rejected
@@ -2868,17 +2873,17 @@ impl<'r> Analyzer<'r> {
                 if hir.ty.is_error() {
                     return None;
                 }
-                if Self::simple_ta_argument(func_name, param_name) {
-                    self.require_simple(&hir);
-                    if is_numeric(&hir.ty) && hir.qualifier == Qualifier::Series {
-                        self.e0219(
-                            func_name,
-                            param_name,
-                            "must be a simple number, found series".to_owned(),
-                            arg.span(),
-                        );
-                        return None;
-                    }
+                if Self::simple_ta_argument(func_name, param_name)
+                    && is_numeric(&hir.ty)
+                    && self.limited_qualifier(&hir, Qualifier::Simple) == Qualifier::Series
+                {
+                    self.e0219(
+                        func_name,
+                        param_name,
+                        "must be a simple number, found series".to_owned(),
+                        arg.span(),
+                    );
+                    return None;
                 }
                 let input = self.input_origin_for_expr(&hir).and_then(|origin| {
                     let decl = self.inputs.get(origin.input as usize)?;

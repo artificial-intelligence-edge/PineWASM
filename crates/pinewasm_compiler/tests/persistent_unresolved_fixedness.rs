@@ -140,7 +140,7 @@ fn alias_parameter_ternary_and_switch_results_cannot_erase_pending_roots() {
     for (prelude, read) in [
         ("", "shift"),
         ("alias = shift\n", "alias"),
-        ("forward(value) => value\n", "forward(shift)"),
+        ("forward(int value) => value\n", "forward(shift)"),
         ("", "shift == 1 ? 1 : 0"),
         (
             "alias = switch true\n    true => shift\n    => 0\n",

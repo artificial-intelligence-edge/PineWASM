@@ -1639,7 +1639,9 @@ impl<'r> Analyzer<'r> {
     /// statements that store the slot. The inputs it reads are kept even when
     /// the value cannot be described for the host, so `active =` still lists
     /// them, as it does for the same expression written in place.
+    /// So are the typed parameters that the value depends on.
     fn keep_run_constant_facts(&mut self, slot: SymbolId, value: &HirExpr) {
+        self.parameter_source(slot, value);
         let origin = self.active_origin(value);
         let source_closed = self.source_closed_active_expr_is_proven(value);
         if let Some(request) = self.request_input_expr_origin(value, &origin) {

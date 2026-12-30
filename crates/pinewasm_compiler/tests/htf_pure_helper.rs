@@ -488,7 +488,7 @@ lenA = input.int(2, minval=1)
 lenB = input.int(9, minval=1)
 requested(series string tf) => request.security(syminfo.tickerid, tf, close)
 weighted(int length) => ta.wma(close, length)
-selected(const int index) =>
+selected(int index) =>
     tf = switch index
         0 => tfA
         1 => tfB

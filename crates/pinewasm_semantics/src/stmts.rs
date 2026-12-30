@@ -126,6 +126,7 @@ impl<'r> Analyzer<'r> {
             if expr.ty.is_error() {
                 continue;
             }
+            let found = self.limited_qualifier(&expr, Qualifier::Const);
             if !matches!(expr.ty, Type::Bool) {
                 self.error(
                     codes::E0205,
@@ -136,13 +137,10 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                     "expected `true` or `false`",
                 );
-            } else if expr.qualifier != Qualifier::Const {
+            } else if found != Qualifier::Const {
                 self.error(
                     codes::E0206,
-                    format!(
-                        "`library` {name} must be const, found {}",
-                        expr.qualifier.describe()
-                    ),
+                    format!("`library` {name} must be const, found {}", found.describe()),
                     arg.span(),
                     "expected a const value",
                 );
@@ -371,6 +369,7 @@ impl<'r> Analyzer<'r> {
             if hir.ty.is_error() {
                 continue;
             }
+            let found = self.limited_qualifier(&hir, Qualifier::Const);
             if hir.ty != *pty {
                 self.error(
                     codes::E0205,
@@ -382,12 +381,12 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                     format!("expected {}", pty.describe()),
                 );
-            } else if hir.qualifier != Qualifier::Const {
+            } else if found != Qualifier::Const {
                 self.error(
                     codes::E0206,
                     format!(
                         "`indicator` argument `{pname}` must be const or weaker, found {}",
-                        hir.qualifier.describe()
+                        found.describe()
                     ),
                     arg.span(),
                     "expected a const value",
@@ -1926,22 +1925,20 @@ impl<'r> Analyzer<'r> {
         .then(|| self.ta_known_number(&value_hir))
         .flatten();
         let mut value_hir = value_hir;
-        if declared_qualifier == Some(Qualifier::Simple) {
-            self.require_simple(&value_hir);
-        }
         if let Some(qualifier) = declared_qualifier {
             // `const` on a reference prevents rebinding, but its contents and
             // all expressions using the reference remain series-qualified.
             let const_reference = qualifier == Qualifier::Const
                 && (declared_ty.is_collection() || matches!(declared_ty, Type::Object(_)));
-            if !const_reference && !value_hir.ty.is_error() && value_hir.qualifier > qualifier {
+            let found = self.limited_qualifier(&value_hir, qualifier);
+            if !const_reference && !value_hir.ty.is_error() && found > qualifier {
                 self.error(
                     codes::E0226,
                     format!(
                         "cannot initialize `{}` declared as {} with a {} value",
                         name.name,
                         qualifier.describe(),
-                        value_hir.qualifier.describe()
+                        found.describe()
                     ),
                     value.span(),
                     "the initializer has a stronger qualifier than the declaration",
@@ -2410,7 +2407,7 @@ impl<'r> Analyzer<'r> {
             .skip(control_depth)
             .copied()
             .fold(Qualifier::Const, Qualifier::join);
-        self.parameter_controlled_write(
+        let series_parameter = self.parameter_controlled_write(
             symbol_id,
             control_depth,
             matches!(
@@ -2420,9 +2417,6 @@ impl<'r> Analyzer<'r> {
         );
         if let Some((qualifier, declared_depth)) = self.declared_qualifiers.get(&symbol_id).copied()
         {
-            if qualifier == Qualifier::Simple {
-                self.require_simple(&value_hir);
-            }
             if qualifier == Qualifier::Const {
                 self.error(
                     codes::E0217,
@@ -2434,10 +2428,11 @@ impl<'r> Analyzer<'r> {
             }
             // A write in a block nested below the declaration makes the
             // variable series, so check the qualifier it would end with.
-            let written = if self.branch_depth > declared_depth {
-                value_hir.qualifier.join(Qualifier::Series)
+            let found = self.limited_qualifier(&value_hir, qualifier);
+            let written = if self.branch_depth > declared_depth || series_parameter {
+                found.join(Qualifier::Series)
             } else {
-                value_hir.qualifier
+                found
             }
             .join(control_qualifier);
             if written > qualifier {

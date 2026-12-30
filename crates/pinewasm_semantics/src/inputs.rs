@@ -815,13 +815,14 @@ impl<'r> Analyzer<'r> {
             self.inputs.truncate(input_count);
             return None;
         }
-        if !hir.ty.is_plot_display() || hir.qualifier != Qualifier::Const {
+        let found = self.limited_qualifier(&hir, Qualifier::Const);
+        if !hir.ty.is_plot_display() || found != Qualifier::Const {
             self.inputs.truncate(input_count);
             self.error(
                 codes::E0230,
                 format!("`{callee}` argument `display` must be a const plot display"),
                 arg.span(),
-                format!("found {} {}", hir.qualifier.describe(), hir.ty.describe()),
+                format!("found {} {}", found.describe(), hir.ty.describe()),
             );
             return None;
         }
@@ -914,12 +915,13 @@ impl<'r> Analyzer<'r> {
             );
             return None;
         }
-        if hir.qualifier > Qualifier::Input {
+        let found = self.limited_qualifier(&hir, Qualifier::Input);
+        if found > Qualifier::Input {
             self.error(
                 codes::E0230,
                 format!("`{callee}` argument `active` must be const or input bool"),
                 arg.span(),
-                format!("found {} bool", hir.qualifier.describe()),
+                format!("found {} bool", found.describe()),
             );
             return None;
         }
@@ -2093,12 +2095,13 @@ impl<'r> Analyzer<'r> {
         if hir.ty.is_text_format() || hir.ty.is_plot_display() {
             return (None, hir.ty, hir.qualifier);
         }
-        if hir.qualifier != Qualifier::Const {
+        let found = self.limited_qualifier(&hir, Qualifier::Const);
+        if found != Qualifier::Const {
             // A nested input declaration is not a const expression. The outer
             // declaration will fail, so do not leave an unreachable manifest
             // entry behind.
             self.inputs.truncate(input_count);
-            return (None, hir.ty, hir.qualifier);
+            return (None, hir.ty, found);
         }
         if hir.ty == Type::Color {
             if let Some(t) = self.const_color_transparency(&hir) {
