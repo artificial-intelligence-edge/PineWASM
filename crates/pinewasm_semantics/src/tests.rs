@@ -11927,3 +11927,29 @@ fn var_method_call_on_a_plain_variable_is_not_guarded() {
         "a method call on a plain variable must not be guarded"
     );
 }
+
+#[test]
+fn library_declarations_keep_folded_settings_in_their_own_scope() {
+    for (header, title, overlay, dynamic_requests) in [
+        (r#"library("Test")"#, "Test", false, true),
+        (
+            r#"const bool flag = false
+const string prefix = "T"
+library(dynamic_requests = flag, title = prefix + "ools_2", overlay = not flag)"#,
+            "Tools_2",
+            true,
+            false,
+        ),
+    ] {
+        let program = parse(&format!("//@version=6\n{header}\nexport f() => 2\n")).program;
+        let expected = Some(crate::LibraryDeclaration {
+            title: title.into(),
+            overlay,
+            dynamic_requests,
+        });
+        assert_eq!(analyze(&program).library, expected);
+        let (actual, diagnostics) = crate::analyze_library_declaration(&program);
+        assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+        assert_eq!(actual, expected);
+    }
+}

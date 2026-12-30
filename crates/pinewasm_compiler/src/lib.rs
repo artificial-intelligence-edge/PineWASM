@@ -921,6 +921,10 @@ fn resolve_library(
         return None;
     }
 
+    let (declaration, diagnostics) =
+        pinewasm_semantics::analyze_library_declaration(&parsed.program);
+    errors.extend(diagnostics);
+
     // Reserve the arena slot and cache it before resolving this library's own
     // imports, so an import cycle (A imports B imports A) terminates.
     let idx = arena.len();
@@ -988,6 +992,7 @@ fn resolve_library(
     let globals = prune_library_globals(&bodies, globals);
 
     arena[idx] = LibUnit {
+        declaration,
         functions,
         exported,
         methods,

@@ -38,10 +38,7 @@ impl ConstArgType {
 }
 
 impl<'r> Analyzer<'r> {
-    /// Analyze a `library("Title", overlay?)` declaration. The title must
-    /// be a constant string; the optional second argument is an `overlay`
-    /// boolean. Enforces the `library()`/`indicator()`/`strategy()`
-    /// mutual-exclusion rule (`E0240`) and rejects a duplicate (`E0213`).
+    /// Bind and fold a library declaration before any chart imports it.
     pub(crate) fn analyze_library_decl(&mut self, decl: &ast::LibraryDecl) {
         if self.indicator.is_some() || self.strategy.is_some() {
             self.error(
@@ -78,79 +75,72 @@ impl<'r> Analyzer<'r> {
                 "remove the extra arguments",
             );
         }
-        // Title: a `const string`. A literal, a `const` alias or any
-        // const-folding string expression is accepted; a wrong type is
-        // `E0205` and a non-const string `E0206`.
-        match bound[0] {
-            Some(ast::Expr::Str { .. }) => {}
-            Some(other) => {
-                let diagnostics = self.diagnostics.mark();
-                match self.const_declaration_argument(
-                    "library",
-                    "title",
-                    ConstArgType::String,
-                    other,
-                ) {
-                    Some(InputValue::String(_)) => {}
-                    _ => {
-                        if !self.diagnostics.errors_since(diagnostics) {
-                            self.error(
-                                codes::E0205,
-                                "`library` title must be a constant string",
-                                other.span(),
-                                "expected a const string expression",
-                            );
-                        }
-                        return;
-                    }
-                }
-            }
-            None => {
-                self.error(
-                    codes::E0204,
-                    "`library` requires a title argument",
-                    decl.span,
-                    "add a title: library(\"MyLib\")",
-                );
-                return;
-            }
-        }
-        // `overlay` and `dynamic_requests` are const bools. `overlay` carries
-        // no runtime effect in the headless runtime; `dynamic_requests = false`
-        // forbids requests in local scopes.
-        for (index, name) in [(1, "overlay"), (2, "dynamic_requests")] {
-            let Some(arg) = bound[index] else {
-                continue;
-            };
-            let expr = self.analyze_expr(arg);
-            if expr.ty.is_error() {
-                continue;
-            }
-            if !matches!(expr.ty, Type::Bool) {
+        let Some(arg) = bound[0] else {
+            self.error(
+                codes::E0204,
+                "`library` requires a title argument",
+                decl.span,
+                r#"add a title such as library("MyLib")"#,
+            );
+            return;
+        };
+        let diagnostics = self.diagnostics.mark();
+        let Some(InputValue::String(title)) =
+            self.const_declaration_argument("library", "title", ConstArgType::String, arg)
+        else {
+            if !self.diagnostics.errors_since(diagnostics) {
                 self.error(
                     codes::E0205,
-                    format!(
-                        "`library` {name} must be a boolean, found {}",
-                        expr.ty.describe()
-                    ),
+                    "`library` title must be a constant string",
                     arg.span(),
-                    "expected `true` or `false`",
+                    "expected a const string expression",
                 );
-            } else if expr.qualifier != Qualifier::Const {
-                self.error(
-                    codes::E0206,
-                    format!(
-                        "`library` {name} must be const, found {}",
-                        expr.qualifier.describe()
-                    ),
-                    arg.span(),
-                    "expected a const value",
-                );
-            } else if name == "dynamic_requests" {
-                if let Some(InputValue::Bool(value)) = self.eval_const_input_expr(arg) {
-                    self.declared_dynamic_requests = Some(value);
+            }
+            return;
+        };
+        // A library title also serves as its import identifier.
+        if title.is_empty()
+            || title.as_bytes()[0].is_ascii_digit()
+            || !title
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            self.error(
+                codes::E0243,
+                "the library title must be a valid identifier",
+                arg.span(),
+                "start with an ASCII letter or underscore and use only ASCII letters, digits and underscores",
+            );
+        }
+        let mut flag = |index: usize, name: &str, default| {
+            let Some(arg) = bound[index] else {
+                return default;
+            };
+            let before = self.diagnostics.mark();
+            match self.const_declaration_argument("library", name, ConstArgType::Bool, arg) {
+                Some(InputValue::Bool(value)) => value,
+                _ => {
+                    if !self.diagnostics.errors_since(before) {
+                        self.error(
+                            codes::E0206,
+                            format!("cannot evaluate library argument `{name}` at compile time"),
+                            arg.span(),
+                            "expected a constant boolean",
+                        );
+                    }
+                    default
                 }
             }
+        };
+        let overlay = flag(1, "overlay", false);
+        let dynamic_requests = flag(2, "dynamic_requests", true);
+        if !self.diagnostics.errors_since(diagnostics) {
+            self.declared_dynamic_requests = Some(dynamic_requests);
+            self.library_declaration = Some(crate::LibraryDeclaration {
+                title,
+                overlay,
+                dynamic_requests,
+            });
         }
         self.library = Some(decl.span);
     }
