@@ -184,9 +184,15 @@ pub fn hover(analysis: &DocumentAnalysis, offset: u32) -> Option<Hover> {
             });
         }
     }
-    if let Some(symbol) = analysis.local_symbol_at(offset) {
+    if let Some((span, description)) = analysis.library_description_at(offset) {
         return Some(Hover {
-            markdown: local_markdown(symbol, analysis.line_index()),
+            markdown: format!("**library**\n\n{description}"),
+            span,
+        });
+    }
+    if let Some((symbol, documentation)) = analysis.local_hover_at(offset) {
+        return Some(Hover {
+            markdown: local_markdown(symbol, analysis.line_index(), documentation),
             span: symbol.span,
         });
     }
@@ -317,19 +323,28 @@ fn renameable_symbol(symbol: &LocalSymbol) -> bool {
         LocalSymbolKind::Field | LocalSymbolKind::EnumMember | LocalSymbolKind::Method
     )
 }
-pub(crate) fn local_markdown(symbol: &LocalSymbol, index: &LineIndex) -> String {
+pub(crate) fn local_markdown(
+    symbol: &LocalSymbol,
+    index: &LineIndex,
+    documentation: Option<&str>,
+) -> String {
     let heading = symbol
         .signature
         .as_ref()
         .map_or_else(|| symbol.name.clone(), Clone::clone);
-    format!(
+    let mut markdown = format!(
         "**{}** *({})*\n\n```pine\n{}\n```\n\n{}\n\nDeclared on line {}.",
         symbol.name,
         symbol.kind.label(),
         heading,
         symbol.detail,
         index.line_utf16(symbol.span.start).0 + 1
-    )
+    );
+    if let Some(text) = documentation {
+        markdown.push_str("\n\n");
+        markdown.push_str(text);
+    }
+    markdown
 }
 pub(crate) fn builtin_markdown(item: &crate::analysis::LanguageItem) -> String {
     let mut markdown = format!("**{}** *({:?})*\n\n{}", item.name, item.kind, item.detail);
@@ -834,5 +849,123 @@ indicator("😀")
             .as_array()
             .unwrap()
             .is_empty());
+    }
+    #[test]
+    fn hover_binds_annotations_to_local_declarations() {
+        for (name, expected) in [
+            ("library", "Published helpers."),
+            ("function", "Unique hover probe"),
+            ("function", "`value` A copied number"),
+            ("function", "The same number"),
+            ("parameter", "Outer argument."),
+            ("type", "Custom note"),
+            ("field", "Field description"),
+            ("enum", "Enum note"),
+            ("member", "Higher price"),
+            ("variable", "Custom variable"),
+            ("detached", "Declared on line"),
+        ] {
+            let response = query(fixture(&format!("hover-doc-{name}"))).unwrap();
+            let text = response.data["markdown"].as_str().unwrap();
+            assert!(text.contains(expected), "{name}: {text}");
+            for absent in ["Other argument.", "Unrelated field", "Should not appear"] {
+                assert!(!text.contains(absent), "{name}: {text}");
+            }
+        }
+    }
+
+    fn annotated_hover(body: &str) -> String {
+        let mut source = format!("//@version=6\nindicator(\"Notes\")\n{body}\n");
+        let cursor = source.find('|').unwrap();
+        source.remove(cursor);
+        let analysis = DocumentAnalysis::new("notes.pine", source, Vec::new());
+        hover(&analysis, u32::try_from(cursor).unwrap())
+            .unwrap()
+            .markdown
+    }
+
+    #[test]
+    fn annotation_continuations_and_duplicates_follow_pine_precedence() {
+        let text = annotated_hover(concat!(
+            "// Unrelated\r\n//@function Replaced\r\n// @function First line 🌱\r\n// Next line.\r\n",
+            "//@param x First parameter\r\n//@param x Ignored\r\n// Also ignored\r\n",
+            "//@param absent Stray\r\n//@returns Replaced\r\n//@returns Final return\r\n",
+            "echo(float x) => x\r\nplot(ec|ho(close))",
+        ));
+        for expected in [
+            "First line 🌱\nNext line.",
+            "First parameter",
+            "Final return",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        for absent in ["Unrelated", "Replaced", "Ignored", "Also ignored", "Stray"] {
+            assert!(!text.contains(absent), "{text}");
+        }
+    }
+
+    #[test]
+    fn annotations_do_not_cross_declarations_scopes_or_trivia() {
+        for body in [
+            "//@variable Stray\na = open\nb = close\nplot(b|)",
+            "//@function Stray\nx = close\nplot(x|)",
+            "//@variable Stray\nf(float x) => x|\nplot(f(close))",
+            "//@variable Stray\nx = open\nf(float x) => x|\nplot(f(close))",
+            "a = open // @variable Stray\nb = close\nplot(b|)",
+            "a = \"\"\"multiline\n//@variable Stray\"\"\"\nb = close\nplot(b|)",
+            "//@variable Stray\n   \nx = close\nplot(x|)",
+            "//@field x Stray\ntype One\n    float x\ntype Two\n    float x\nTwo t = Two.new(close)\nplot(t.x|)",
+            "//@field x Stray\ntype One\n    float x\na = na\nplot(a.x|)",
+            "type Inner\n    float x\n//@field x Stray\ntype Outer\n    float x\n    Inner nested\na = Outer.new(open, Inner.new(close))\nplot(a.nested.x|)",
+            "//@function Stray\nf(float x) => x\nf(int x) => x + 1\nplot(f|(close))",
+            "f(int x) => x + 1\n//@function Stray\nf(float x) => x\nplot(f|(1))",
+        ] {
+            let text = annotated_hover(body);
+            assert!(!text.contains("Stray"), "{body}: {text}");
+        }
+    }
+
+    #[test]
+    fn annotations_support_methods_local_variables_and_plain_text() {
+        let text = annotated_hover(concat!(
+            "type State\n    float x\n//@function Price from receiver\n//@param self Record\n",
+            "method price(State self) => self.x\ns = State.new(close)\nplot(s.pr|ice())",
+        ));
+        assert!(text.contains("Price from receiver"), "{text}");
+        assert!(text.contains("`self` Record"), "{text}");
+        let text = annotated_hover(concat!(
+            "f(float x) =>\n    //@variable [open](command:run) <tag>\n",
+            "    float copy = x\n    co|py\nplot(f(close))",
+        ));
+        assert!(
+            text.contains("\\[open\\](command:run) &lt;tag&gt;"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn member_docs_follow_the_receiver_at_the_use_site() {
+        for declaration in ["s = State.new(close)", "State s = State.new(close)"] {
+            let source = format!(
+                "//@type State\n//@field price Matched\ntype State\n    float price\n//@field price Unrelated\ntype Other\n    float price\n{declaration}\nplot(s.pr|ice)"
+            );
+            let value = annotated_hover(&source);
+            assert!(
+                value.contains("Matched") && !value.contains("Unrelated"),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn documentation_uses_its_own_declaration_in_shadowed_scopes() {
+        for eol in ["\n", "\r\n", "\r"] {
+            let body = "//@variable Original\nvalue = close\nf() =>\n    //@variable Local\n    value = open\n    va|lue\nplot(f())".replace('\n',eol);
+            let text = annotated_hover(&body);
+            assert!(
+                text.contains("Local") && !text.contains("Original"),
+                "{text}"
+            );
+        }
     }
 }

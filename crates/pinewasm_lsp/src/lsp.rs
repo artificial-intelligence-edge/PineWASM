@@ -553,7 +553,11 @@ fn completion(state: &ServerState, params: CompletionParams) -> RequestResult {
                 ),
                 documentation: Some(Documentation::MarkupContent(MarkupContent {
                     kind: MarkupKind::Markdown,
-                    value: local_markdown(symbol, analysis.line_index()),
+                    value: local_markdown(
+                        symbol,
+                        analysis.line_index(),
+                        analysis.local_documentation(symbol),
+                    ),
                 })),
                 insert_text: Some(
                     if matches!(
@@ -693,7 +697,15 @@ fn signature_help(state: &ServerState, params: SignatureHelpParams) -> RequestRe
         return to_value(Some(SignatureHelp {
             signatures: vec![SignatureInformation {
                 label: symbol.signature.clone().unwrap_or_default(),
-                documentation: Some(Documentation::String(symbol.detail.clone())),
+                documentation: Some(analysis.call_documentation(symbol).map_or_else(
+                    || Documentation::String(symbol.detail.clone()),
+                    |text| {
+                        Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: text.to_owned(),
+                        })
+                    },
+                )),
                 parameters: None,
                 active_parameter: Some(call.argument as u32),
             }],
@@ -2178,5 +2190,51 @@ mod tests {
         };
         assert!(shutdown.response_result.is_ok());
         server_thread.join().unwrap();
+    }
+    fn annotation_request(body: &str, method: &str) -> Value {
+        let (sandbox, root) = scratch_workspace("docs");
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.join("main.pine")).unwrap();
+        let mut source = format!("//@version=6\nindicator(\"Editor\")\n{body}\n");
+        let byte = source.find('|').unwrap();
+        source.remove(byte);
+        state.update_document(uri.clone(), 1, source);
+        let position = state
+            .analysis(&uri)
+            .unwrap()
+            .line_index()
+            .position(u32::try_from(byte).unwrap());
+        let params = json!({"textDocument":{"uri":uri},"position":position});
+        let value = match method {
+            "completion" => completion(&state, serde_json::from_value(params).unwrap()),
+            "signature" => signature_help(&state, serde_json::from_value(params).unwrap()),
+            _ => hover(&state, serde_json::from_value(params).unwrap()),
+        }
+        .unwrap();
+        std::fs::remove_dir_all(sandbox).unwrap();
+        value
+    }
+    #[test]
+    fn local_help_and_completion_share_the_hover_documentation() {
+        let source = "//@function Echoes the price.\n//@param x Input series.\n//@returns Unchanged price.\necho(float x) => x";
+        let signature = annotation_request(&format!("{source}\nplot(echo(|close))"), "signature");
+        let completion = annotation_request(&format!("{source}\nplot(ec|)"), "completion");
+        let item = completion
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["label"] == "echo")
+            .unwrap();
+        let hover = annotation_request(&format!("{source}\nplot(ec|ho(close))"), "hover");
+        for value in [
+            &signature["signatures"][0]["documentation"]["value"],
+            &item["documentation"]["value"],
+            &hover["contents"]["value"],
+        ] {
+            let text = value.as_str().unwrap();
+            for phrase in ["Echoes the price.", "Input series.", "Unchanged price."] {
+                assert!(text.contains(phrase), "{text}");
+            }
+        }
     }
 }
