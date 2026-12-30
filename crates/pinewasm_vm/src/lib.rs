@@ -6412,6 +6412,19 @@ impl Vm {
             let row = &mut self.user_slots[slot];
             let mask = vm_layout::ring_mask(row.len());
             vm_history_step::history_cell_current(row, def.persistent, bar, mask, Value::Na);
+            // Rollback scans all varip cells, but the collector marks only
+            // readable offsets. Retire the one reference that just left
+            // that window after carrying its value into the current cell.
+            // If the ring is full, the preamble already overwrote it.
+            if def.varip {
+                let depth = self.gc_history_depths[slot] as usize;
+                if depth < mask && bar > depth {
+                    let expired = vm_layout::ring_cell(bar - depth - 1, row.len());
+                    if matches!(row[expired], Value::Ref(_)) {
+                        row[expired] = Value::Na;
+                    }
+                }
+            }
         }
         // Collect here and nowhere else: the preamble has just dropped the
         // last reference to every bar-local collection the previous bar
@@ -16718,32 +16731,11 @@ impl Vm {
                     // Only carry a varip slot forward on a genuine append, where
                     // its fresh cell is `na`.
                     if opening_new_bar {
-                        // A genuinely fresh bar, so its ring cell still holds
-                        // bar - ring and must be cleared or carried, exactly
-                        // like a historical bar.
-                        for (slot, def) in self.program.series_slots.iter().enumerate() {
-                            let row = &mut self.user_slots[slot];
-                            let mask = vm_layout::ring_mask(row.len());
-                            let (cur, prev) = (bar & mask, bar.wrapping_sub(1) & mask);
-                            row[cur] = if def.persistent && bar > 0 {
-                                row[prev].clone()
-                            } else {
-                                Value::Na
-                            };
-                        }
-                        // Same collection point as the historical loop, for the
-                        // same reason: an incremental session runs up to
-                        // MAX_INCREMENTAL_BARS appended bars, so a per-bar
-                        // collection would otherwise stay charged for the
-                        // session the way it used to for a chart. Only on a
-                        // genuine append: re-running the last committed bar is
-                        // owned by the per-tick snapshot, whose heap clone must
-                        // not be collected out from under it. The collector
-                        // keeps the history cells the current bar can read, so
-                        // the bar number comes first: with the previous one it
-                        // would keep one bar more than the historical loop.
+                        // Use the historical preamble on a genuine append. It
+                        // retires unreadable references before collection.
+                        // A rerun below restores its own snapshot instead.
                         self.bar = bar;
-                        self.maybe_collect_heap();
+                        self.begin_bar(bar);
                     } else if let Some(snapshot) = committed_start.as_ref() {
                         // Re-running the last committed bar from its start.
                         // Its committed state already holds the bar's effects
