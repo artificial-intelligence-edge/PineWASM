@@ -330,8 +330,8 @@ pub use pinewasm_broker::strategy_metrics;
 
 use broker::Broker;
 use format::{
-    default_num_string, format_placeholders, parse_pine_number, str_repeat, str_replace_all,
-    str_replace_nth, str_substring, tostring_value, MAX_STRING_LEN,
+    default_num_string, parse_pine_number, str_repeat, str_replace_all, str_replace_nth,
+    str_substring, tostring_value, MAX_STRING_LEN,
 };
 #[cfg(test)]
 use format::{format_number, format_pattern, format_pattern_int};
@@ -14434,16 +14434,22 @@ impl Vm {
         Some(if bytes > MAX_STRING_LEN { 0 } else { bytes })
     }
 
-    /// `str.format(formatString, arg0, ...)`: `{N}` placeholder substitution.
-    /// A `na` format string yields `na`; individual `na` args stringify to
-    /// `"NaN"`. Implements plain `{N}` plus the `MessageFormat` `number`
-    /// type (`{0,number,#.##}`, `integer`/`currency`/`percent` keywords —
-    /// see `render_placeholder`); `date`/`time`/`choice` types are not
-    /// implemented.
+    /// Shared by log calls and string formatting. Limit a single
+    /// expanded result even if the cumulative run limit is larger.
+    fn format_message(&self, fmt: &str, subs: &[Value], pc: usize) -> Result<String, RuntimeError> {
+        format::message(fmt, subs, self.data.mintick).ok_or_else(|| {
+            self.fail(
+                RuntimeErrorKind::StringLimitExceeded,
+                format!("formatted message exceeds {MAX_STRING_LEN} bytes"),
+                pc,
+            )
+        })
+    }
+
     fn str_format(&self, args: &[Value], pc: usize) -> Result<Value, RuntimeError> {
         let fmt = match &args[0] {
             Value::Na | Value::DisplacedTable(_) => return Ok(Value::Na),
-            Value::String(f) => f.clone(),
+            Value::String(f) => f,
             other => {
                 return Err(self.fail(
                     RuntimeErrorKind::TypeMismatch,
@@ -14455,12 +14461,7 @@ impl Vm {
                 ))
             }
         };
-        let subs = &args[1..];
-        Ok(Value::String(format_placeholders(
-            &fmt,
-            subs,
-            self.data.mintick,
-        )))
+        self.format_message(fmt, &args[1..], pc).map(Value::String)
     }
 
     /// Order arguments already occupy a contiguous stack tail in slot order.

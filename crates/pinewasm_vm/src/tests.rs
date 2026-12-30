@@ -7167,6 +7167,427 @@ fn str_format_substitutes_placeholders() {
 }
 
 #[test]
+fn plain_numeric_placeholders_group_and_round_without_changing_tostring() {
+    let src = r#"//@version=6
+indicator("Numeric defaults")
+float x = 1234.56789
+int big = 9007199254740991 + 2
+log.info("{0}|{0,number}|{1}|{2}", x, -x, big)
+log.warning("{0}", str.format("{0}/{1}/{2}", 0.5, 0, 1000))
+log.info("{0}|{1}|{2}", str.tostring(x), str.tostring(big), "1234.56789")
+log.info("{0,choice,0#empty|1#{1}}", 1, big)
+log.info("{0}|{1}|{2}", true, float(na), "hi")
+plot(close)"#;
+    let result = run(
+        &compile(src),
+        &data_from_close(&[1.0]),
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "1,234.568|1,234.568|-1,234.568|9,007,199,254,740,993",
+            "0.5/0/1,000",
+            "1234.56789|9007199254740993|1234.56789",
+            "9,007,199,254,740,993",
+            "true|NaN|hi",
+        ]
+    );
+}
+
+#[test]
+fn str_format_numeric_affixes_and_exact_scaled_integers() {
+    for (pattern, n, expected) in [
+        ("'$',###.0000", 1234.56789, "$1,234.5679"),
+        ("'$',###.0000", 0.25, "$.2500"),
+        ("'#0,.'#,##0.0' pts'", -1234.56789, "-#0,.1,234.6 pts"),
+        ("#,##0.##'%'", 1234.56789, "1,234.57%"),
+        ("'test''s '0.00", 12.0, "test's 12.00"),
+        ("#,##0.00;(#,##0.00)", -1234.5, "(1,234.50)"),
+        ("'x;y '#,##0.00'!';'minus '#,##0.00", -12.0, "minus 12.00"),
+        ("0.00‰", 0.25, "250.00‰"),
+        ("0.00'‰'", 0.25, "0.25‰"),
+    ] {
+        let expr = format!(r#"str.format("{{0,number,{pattern}}}", {n:?})"#);
+        assert_eq!(str_eq_check(&expr, expected), Some(1.0), "{expr}");
+    }
+    assert_eq!(
+        crate::format_pattern_int(i64::MAX, "#,##0%"),
+        "922,337,203,685,477,580,700%"
+    );
+    assert_eq!(
+        crate::format_pattern_int(i64::MIN, "#,##0‰;(#,##0‰)"),
+        "(9,223,372,036,854,775,808,000‰)"
+    );
+    assert_eq!(crate::format_pattern_int(0, "0%"), "0%");
+}
+
+#[test]
+fn str_format_currency_signs_respect_quoted_affixes() {
+    let src = r#"//@version=6
+indicator("Currency signs")
+log.info("{0,number,¤#,##0.00}|{0,number,#,##0.00 ¤¤}", 1234.5)
+log.info("{0,number,'¤'0}|{0,number,0'¤¤'}|{0,number,'q''¤'¤0}|{0,number,''¤0}", 1)
+log.info("{0,number,¤0.;(¤¤0.)}|{1,number,¤0.}", -12, 3)
+log.info("{0}", str.format("{0,number,¤¤0}", 9007199254740991 + 2))
+log.info("{0}|{1}", str.tostring(1, "¤0"), str.tostring(1.0, "¤¤0"))
+plot(close)"#;
+    let result = run(
+        &compile(src),
+        &data_from_close(&[1.0]),
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "$1,234.50|1,234.50 USD",
+            "¤1|1¤¤|q'¤$1|'$1",
+            "(USD12.)|$3.",
+            "USD9007199254740993",
+            "¤1|¤¤1"
+        ]
+    );
+}
+
+#[test]
+fn str_format_decimal_points_distinguish_optional_digit_slots() {
+    let src = r#"//@version=6
+indicator("Fraction slots")
+log.info("{0,number,0.}|{0,number,.##}|{0,number,#.##}|{0,number,#.00}", 0)
+log.info("{0}", str.format("{0,number,.##}|{0,number,#.##}|{0,number,#.00}", 0.25))
+log.info("{0,number,.##}|{1,number,0.' pts'}", -0.003, 1.9)
+log.info("{0}|{1}|{2}", str.tostring(1, "0."), str.tostring(1.0, ".##"), str.tostring(0.25, ".##"))
+plot(close)"#;
+    let result = run(
+        &compile(src),
+        &data_from_close(&[1.0]),
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["0.|.0|0|.00", ".25|0.25|.25", "-.0|2. pts", "1|1|0.25"]
+    );
+}
+
+#[test]
+fn str_format_scientific_keeps_scale_sign_and_exponent_width() {
+    let src = r#"//@version=6
+indicator("Scientific")
+log.info("{0,number,0.00E00}|{1,number,##0.###E0}", 0.00125, 12345)
+log.info("{0,number,0.0E0;(0.0E0)}|{1,number,0.0E0}|{2,number,0.0E0}", -125, 0, 140)
+log.info("{0,number,0.0E0}|{1,number,0.0E0}", 125, 125.0)
+log.info("{0,number,0.00E0%}|{0,number,'E '0.00E0' E0'}", 0.25)
+log.info("{0,number,0.0'E0'}|{1}", 12, str.tostring(125, "0.0E0"))
+plot(close)"#;
+    let result = run(
+        &compile(src),
+        &data_from_close(&[1.0]),
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "1.25E-03|12.345E3",
+            "(1.2E2)|0.0E0|1.4E2",
+            "1.2E2|1.3E2",
+            "2.50E1%|E 2.50E-1 E0",
+            "12.0E0|125.00"
+        ]
+    );
+}
+
+#[test]
+fn unit_format_scientific_rounds_before_grouping_and_preserves_large_integers() {
+    for (v, pattern, expected) in [
+        (0.0, "0.##E00", "0E00"),
+        (-0.0, "0.E0", "-0.E0"),
+        (1.25, "0.0E0", "1.2E0"),
+        (0.01, "##0.###E0", "10E-3"),
+        (999.99, "##0.0E0", "1.0E3"),
+        (1.0, "00.0E0", "10.0E-1"),
+        (0.003, "0.000000000000000000E0", "3.000000000000000000E-3"),
+        (f64::from_bits(1), "0.00E0", "4.90E-324"),
+        (f64::MAX, "0.00E0%", "∞%"),
+    ] {
+        assert_eq!(crate::format_pattern(v, pattern), expected, "{pattern}");
+    }
+    for (v, pattern, expected) in [
+        (995, "0.0E0", "1.0E3"),
+        (125, "0.0E0", "1.2E2"),
+        (135, "0.0E0", "1.4E2"),
+        (
+            9007199254740993,
+            "0.000000000000000E0",
+            "9.007199254740993E15",
+        ),
+        (
+            i64::MIN,
+            "0.000000000000000000E0",
+            "-9.223372036854775808E18",
+        ),
+    ] {
+        assert_eq!(crate::format_pattern_int(v, pattern), expected, "{pattern}");
+    }
+}
+
+#[test]
+fn unit_format_large_fixed_messages_pad_decimal_digits_and_keep_quoted_e() {
+    let max = format!("17976931348623157{}", "0".repeat(292));
+    for (value, pattern, expected) in [
+        (-3.125e42, "0.0'E0'", format!("-3125{}.0E0", "0".repeat(39))),
+        (1.1e231, "0.0'E0'", format!("11{}.0E0", "0".repeat(230))),
+        (f64::MAX, "0.0'E0'", format!("{max}.0E0")),
+        (f64::MAX, "0.0' kg E0'", format!("{max}.0 kg E0")),
+        (1.0e231, "#,##0.##", format!("1{}", ",000".repeat(77))),
+    ] {
+        assert_eq!(crate::format_pattern(value, pattern), expected, "{pattern}");
+    }
+    assert_eq!(
+        crate::format_pattern_int(i64::MAX, "0.0'E0'"),
+        "9223372036854775807.0E0"
+    );
+    assert_eq!(
+        crate::format_number(1.1e231, "0.0", 0.01),
+        format!("{:.1}", 1.1e231)
+    );
+    // Duplicate scale markers stay on the previous fallback path.
+    assert_eq!(crate::format_pattern_int(125, "0E0%%"), "12500%%");
+    assert_eq!(crate::format_pattern_int(125, "0E0%‰"), "125000%‰");
+}
+
+#[test]
+fn str_format_charges_large_scalar_results_beyond_the_projection() {
+    let program = compile("indicator(\"Bytes\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let fmt = "{0,number,0.0'E0'}";
+    let bytes = 309 + ".0E0".len();
+    for argc in [2, pinewasm_hir::STR_FORMAT_MAX_ARGS] {
+        for (max, short, expected) in [
+            (bytes, 0, None),
+            (bytes - 1, 0, Some(RuntimeErrorKind::StringLimitExceeded)),
+            (bytes, 1, Some(RuntimeErrorKind::InstructionLimitExceeded)),
+        ] {
+            let options = RunOptions {
+                max_string_bytes_per_run: max,
+                ..RunOptions::default()
+            };
+            let mut vm = crate::Vm::new(&program, &data, &options).unwrap();
+            vm.stack = vec![Value::String(fmt.into()), Value::Float(f64::MAX)];
+            vm.stack.resize(usize::from(argc), Value::Int(0));
+            // The dispatch unit pays for the first inspected byte.
+            let mut budget = u64::try_from(fmt.len() - 1 + bytes - short).unwrap();
+            let result = vm.exec_call_pure_op(PureFunc::StrFormat, argc, 0, &mut budget);
+            assert_eq!(result.err().map(|err| err.kind), expected);
+            if expected.is_none() {
+                assert_eq!(budget, 0);
+                assert_eq!(vm.string_bytes_allocated, bytes);
+                assert!(matches!(&vm.stack[..], [Value::String(text)] if text.len() == bytes));
+            } else {
+                assert!(vm.stack.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn str_format_and_logs_use_utc_for_date_and_time_patterns() {
+    let src = r#"//@version=6
+indicator("UTC")
+t = timestamp("2024-02-29T00:03:04+00:00") + 56
+msg = str.format("{0,date,yyyy-MM-dd}T{0,time,HH:mm:ss.SSSZ}", t)
+log.info(msg)
+log.warning("{0,date,EEEE, MMMM d} {0,time,HH:mm}", t)
+log.error("{0,date,yyyy-MM-dd} {0,time,HH:mm:ss.SSS}", -1)
+plot(str.length(msg))
+"#;
+    let mut data = data_from_close(&[1.0]);
+    data.syminfo.timezone = "America/New_York".into();
+    let result = run(&compile(src), &data, &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "2024-02-29T00:03:04.056+0000",
+            "Thursday, February 29 00:03",
+            "1969-12-31 23:59:59.999",
+        ]
+    );
+}
+
+#[test]
+fn str_format_timestamp_patterns_preserve_quoting_and_wrong_types() {
+    let src = r#"//@version=6
+indicator("Date")
+int missing = na
+log.info("'{0,date,yyyy}' {0, date,yyyy 'year'} {0,time,HH:mm}", 0)
+log.info("{0,date,yyyy} {1,time,HH:mm} {2,choice,invalid}", "abc", 2.5, 0)
+log.info("{0,date,yyyy}", missing)
+plot(close)
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.logs[0].message, "{0,date,yyyy} 1970 year 00:00");
+    assert_eq!(
+        result.logs[1].message,
+        "{0,date,yyyy} {1,time,HH:mm} {2,choice,invalid}"
+    );
+    assert_eq!(result.logs[2].message, "NaN");
+}
+
+#[test]
+fn str_format_utc_uses_english_styles_for_timestamps() {
+    let src = r#"//@version=6
+indicator("Styles")
+log.info("{0,date} / {0,date,short} / {0, DATE , Medium }", 0)
+log.info("{0,date,long} / {0,date,full}", 0)
+log.info("{0,time} / {0,time,short} / {0,time,medium}", -1)
+log.info("{0,time,long} / {0,time,full}", 0)
+log.info("{0,time} / {1,date,short}", 1.5, "text")
+plot(str.format("{0,time,short}", 0) == "12:00 AM" ? 1 : 0)
+"#;
+    let mut data = data_from_close(&[1.0]);
+    data.syminfo.timezone = "Asia/Tokyo".into();
+    let result = run(&compile(src), &data, &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.plots[0].values[0], Value::Float(1.0));
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "Jan 1, 1970 / 1/1/70 / Jan 1, 1970",
+            "January 1, 1970 / Thursday, January 1, 1970",
+            "11:59:59 PM / 11:59 PM / 11:59:59 PM",
+            "12:00:00 AM UTC / 12:00:00 AM Coordinated Universal Time",
+            "{0,time} / {1,date,short}",
+        ]
+    );
+}
+
+#[test]
+fn str_format_choice_selects_one_message_and_reuses_arguments() {
+    let src = r#"//@version=6
+indicator("Choice")
+log.info("{0,choice,0#none|1#one|1<{0,number,integer} bars}", 2)
+log.info("{0,choice,0#none|1#one|1<many}", 1)
+log.info("{0,choice,0#none|1#one|1<many}", -3)
+log.info("{0,choice,-∞#below|0≤flat|0<above}", 0.01)
+log.info("{0,choice,0#A'|'B|2#test''s}", 1)
+log.info("{0,choice,0#A'|'B|2#test''s}", 2)
+log.info("{0,choice,0#start|1<on {1,date,short}}", 1.5, 0)
+log.info("{0,choice,0#start|1<on {1,date,short}}", 1, 0)
+log.info("{0,choice,2#bad|1#order} {0,choice,invalid} {1,choice,0#X}", 3, "text")
+plot(str.format("{0,choice,0#x|1#✓}", 1) == "✓" ? 1 : 0)
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.plots[0].values[0], Value::Float(1.0));
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "2 bars",
+            "one",
+            "none",
+            "above",
+            "A|B",
+            "test's",
+            "on 1/1/70",
+            "start",
+            "{0,choice,2#bad|1#order} {0,choice,invalid} {1,choice,0#X}"
+        ]
+    );
+}
+
+#[test]
+fn str_format_choice_limits_depth_and_keeps_unselected_fields_lazy() {
+    let wrap = |n: usize| format!("{}done{}", "{0,choice,0#".repeat(n), "}".repeat(n));
+    let render = |pattern: &str| {
+        crate::format::format_placeholders(pattern, &[Value::Int(0)], |_, _, _| {
+            Err::<bool, _>("no extra substitutions expected")
+        })
+        .unwrap()
+    };
+    for n in [1, 16, 17, 2048] {
+        assert_eq!(render(&wrap(n)), wrap(n.saturating_sub(16)));
+    }
+    for pattern in [
+        "{0,choice,0#x|0#y}",
+        "{0,choice,0#a|1#missing",
+        "{0,choice,0#x|bad}",
+    ] {
+        assert_eq!(render(pattern), pattern);
+    }
+    assert_eq!(render("{0,choice,0#x|1#{1}}"), "x");
+    assert_eq!(render("{0,choice,0#x|1#{0,choice,0#y|1#z}}"), "x");
+}
+
+#[test]
+fn unit_format_scaled_overflow_preserves_only_sign_and_affixes() {
+    for (value, pattern, expected) in [
+        (f64::MAX, "0.00%", "∞%"),
+        (-f64::MAX, "0.00%", "-∞%"),
+        (-f64::MAX, "¤000,000.000‰;(¤000,000.000‰)", "($∞‰)"),
+        (f64::MAX, "'gain '0.00%' net'", "gain ∞% net"),
+        (f64::MAX, "0.00E0%", "∞%"),
+    ] {
+        assert_eq!(crate::format_pattern(value, pattern), expected, "{pattern}");
+    }
+    // Only a live scale token can overflow. str.tostring has its own rules.
+    assert_eq!(crate::format_pattern(0.125, "0.000'%'"), "0.125%");
+    assert_eq!(crate::format_number(f64::MAX, "0.00%", 0.01), "inf%");
+}
+
+#[test]
+fn unit_format_fixed_decimal_padding_and_whole_digit_boundaries() {
+    for (value, pattern, expected) in [
+        (0.1, "0.000000000000000000", "0.100000000000000000"),
+        (1e15_f64.next_down(), "#,##0.00", "999,999,999,999,999.90"),
+        (2_f64.powi(58), "0", "288230376151711740"),
+        (2_f64.powi(61), "0", "2305843009213694000"),
+        (2_f64.powi(63).next_down(), "0", "9223372036854774800"),
+        (2_f64.powi(69), "0", "590295810358705650000"),
+        (1e23, "0", "99999999999999990000000"),
+        (-1e21, "0.00%", "-99999999999999990000000.00%"),
+    ] {
+        assert_eq!(crate::format_pattern(value, pattern), expected, "{value}");
+    }
+    assert_eq!(
+        crate::format_pattern_int(1_i64 << 58, "0"),
+        "288230376151711744"
+    );
+}
+
+#[test]
+fn messages_bound_wide_fields_and_repeated_arguments() {
+    let zeros = "0".repeat(70_000);
+    let fixed = crate::format_pattern(0.125, &format!("0.{zeros}"));
+    assert_eq!(fixed.len(), 70_002);
+    assert!(fixed.starts_with("0.125"));
+    assert!(fixed[5..].bytes().all(|b| b == b'0'));
+    let time = crate::session::format_message_time(123, &"S".repeat(70_000));
+    assert_eq!(time.len(), 70_000);
+    assert!(time.ends_with("123"));
+
+    let args = [Value::String("é".repeat(1_000))];
+    assert_eq!(
+        crate::format::message(&"{0}".repeat(500), &args, 0.01)
+            .unwrap()
+            .len(),
+        1_000_000
+    );
+    assert!(crate::format::message(&"{0}".repeat(501), &args, 0.01).is_none());
+}
+
+#[test]
 fn str_format_number_placeholder_custom_pattern() {
     // MessageFormat number styles format rather than passing through
     // verbatim (the label/alert number-format regression case).
@@ -7247,9 +7668,9 @@ fn str_format_number_placeholder_keeps_big_ints_exact() {
 
 #[test]
 fn str_format_unsupported_or_malformed_placeholders_stay_verbatim() {
-    // Non-`number` format types are a documented gap: the text is preserved.
+    // A malformed date field must not consume an argument.
     assert_eq!(
-        str_eq_check("str.format(\"{0,date,yyyy}\", 0)", "{0,date,yyyy}"),
+        str_eq_check("str.format(\"{0,dat,yyyy}\", 0)", "{0,dat,yyyy}"),
         Some(1.0)
     );
     // Out-of-range indices stay verbatim even with a number style.
@@ -7328,12 +7749,16 @@ fn unit_format_pattern_int_is_exact_beyond_f64_range() {
     assert_eq!(crate::format_pattern_int(42, "#.##"), "42");
     assert_eq!(crate::format_pattern_int(7, "0000"), "0007");
     assert_eq!(crate::format_pattern_int(-4, "#"), "-4");
-    // Percent multiplies exactly in i64; overflow falls back to the f64
-    // path rather than wrapping.
+    // Message formatting preserves the scaled integer even beyond i64.
+    // str.tostring retains the old floating-point fallback.
     assert_eq!(crate::format_pattern_int(3, "#%"), "300%");
     assert_eq!(
         crate::format_pattern_int(i64::MAX, "#%"),
-        crate::format_pattern(i64::MAX as f64, "#%")
+        "922337203685477580700%"
+    );
+    assert_eq!(
+        crate::format::format_number_int(i64::MAX, "#%", 0.01),
+        crate::format_number(i64::MAX as f64, "#%", 0.01)
     );
 }
 

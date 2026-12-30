@@ -1103,7 +1103,16 @@ fn iso_weekday(days: i64) -> Option<i64> {
 /// field-letter runs pass through literally. IANA zone names and DST are not
 /// handled.
 pub(crate) fn format_time_string(epoch_ms: i64, format: &str, tz_offset_seconds: i64) -> String {
-    let (year, month, day, hour, minute, second, _dow) =
+    render_time(epoch_ms, format, tz_offset_seconds, false)
+}
+
+/// Date and time arguments in a message use English text and UTC.
+pub(crate) fn format_message_time(epoch_ms: i64, format: &str) -> String {
+    render_time(epoch_ms, format, 0, true)
+}
+
+fn render_time(epoch_ms: i64, format: &str, tz_offset_seconds: i64, message: bool) -> String {
+    let (year, month, day, hour, minute, second, dow) =
         civil_from_epoch_ms(epoch_ms, tz_offset_seconds);
     // Whole-second offsets never change the millisecond.
     let millisecond = epoch_ms.rem_euclid(1000);
@@ -1142,6 +1151,45 @@ pub(crate) fn format_time_string(epoch_ms: i64, format: &str, tz_offset_seconds:
             let replaced = match (c, n) {
                 ('y', 2) => Some(format!("{:02}", year.rem_euclid(100))),
                 ('y', _) => Some(format!("{year:04}")),
+                ('M' | 'E', _) if message && (c == 'E' || n >= 3) => {
+                    const MONTHS: [&str; 12] = [
+                        "January",
+                        "February",
+                        "March",
+                        "April",
+                        "May",
+                        "June",
+                        "July",
+                        "August",
+                        "September",
+                        "October",
+                        "November",
+                        "December",
+                    ];
+                    const DAYS: [&str; 7] = [
+                        "Sunday",
+                        "Monday",
+                        "Tuesday",
+                        "Wednesday",
+                        "Thursday",
+                        "Friday",
+                        "Saturday",
+                    ];
+                    let name = if c == 'E' {
+                        DAYS[(dow - 1) as usize]
+                    } else {
+                        MONTHS[(month - 1) as usize]
+                    };
+                    Some(if n < 4 { &name[..3] } else { name }.to_owned())
+                }
+                ('z', _) if message => Some(
+                    if n < 4 {
+                        "UTC"
+                    } else {
+                        "Coordinated Universal Time"
+                    }
+                    .to_owned(),
+                ),
                 ('M', 2) => Some(format!("{month:02}")),
                 ('M', 1) => Some(format!("{month}")),
                 ('d', 2) => Some(format!("{day:02}")),
@@ -1151,7 +1199,10 @@ pub(crate) fn format_time_string(epoch_ms: i64, format: &str, tz_offset_seconds:
                 ('h', 2) => Some(format!("{hour12:02}")),
                 ('h', 1) => Some(format!("{hour12}")),
                 ('a', _) => Some(if hour < 12 { "AM" } else { "PM" }.to_string()),
-                ('S', n) => Some(format!("{millisecond:0n$}")),
+                ('S', n) => {
+                    let digits = millisecond.to_string();
+                    Some("0".repeat(n.saturating_sub(digits.len())) + &digits)
+                }
                 ('m', 2) => Some(format!("{minute:02}")),
                 ('m', 1) => Some(format!("{minute}")),
                 ('s', 2) => Some(format!("{second:02}")),

@@ -677,12 +677,21 @@ lexicographic ordering, so `<`/`<=`/`>`/`>=` on strings are rejected
 `str.tostring`, `str.tonumber`, `str.format`, `str.length`, `str.substring`,
 `str.replace`, `str.replace_all`, `str.contains`, `str.startswith`,
 `str.endswith`, `str.pos`, `str.upper`, `str.lower`, `str.trim`, `str.repeat`,
-`str.match`, `str.split`, and `str.format_time`. All are na-propagating, except
-`str.trim`, which returns an empty string for `na`. String
-length/position count Unicode **code points**; `str.upper`/`str.lower` change
-ASCII letters only. Notable subsets and limits (also tracked in
-`docs/pine-v6-coverage.md`): `str.format` handles plain `{N}` index placeholders
-(no typed `{0,number,...}`/date modifiers); `str.match` uses Rust's
+`str.match`, `str.split`, and `str.format_time`. Most propagate `na`. The
+`str.trim` function returns an empty string for `na`. A missing format string
+produces `na`, while a missing substitution renders as `NaN`. String
+length and position count Unicode **code points**. The case conversions
+`str.upper` and `str.lower` change ASCII letters only.
+
+The indexed fields in `str.format` and formatted `log.*` messages share
+the same rules. A numeric `{0}` groups thousands and rounds to at most
+three fractional digits. For example, `str.format("{0}", 1234.56789)`
+returns `"1,234.568"`. Use `str.tostring` for its separate numeric defaults.
+The formatter also supports `number` patterns, English `date` and `time`
+fields in UTC for integer milliseconds, and `choice` fields with up to
+16 levels of nesting. See [coverage](pine-v6-coverage.md) for the limits.
+
+`str.match` uses Rust's
 `fancy-regex` engine to return the first matched substring, including
 lookbehind patterns (see the `str.match` tests);
 `str.tonumber` accepts sign + digits + one `.` (no exponents). `str.split(source,
