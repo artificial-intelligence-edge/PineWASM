@@ -87,6 +87,7 @@ impl Analyzer<'_> {
         expr: &HirExpr,
         span: Span,
     ) -> Result<String, Unworkable> {
+        self.require_simple(expr);
         // String overloads can promote input-only expressions to simple. The
         // qualifier alone is not proof: the tree must hold what the VM knows.
         if expr.ty != Type::String || expr.qualifier == Qualifier::Series {
@@ -161,6 +162,7 @@ impl Analyzer<'_> {
         symbol: &HirExpr,
         span: Span,
     ) -> Result<RequestSymbol, Unworkable> {
+        self.require_simple(symbol);
         if self.current_feed_symbol_for_expr(symbol).is_some() {
             return Ok(RequestSymbol::Chart);
         }

@@ -191,7 +191,9 @@ fn length_bodies(func: &str, source: &str) -> Vec<String> {
         .iter()
         .map(|expr| format!("ta.{func}({source}, {expr})"))
         .collect();
-    bodies.push(format!("h = n / 2\n    ta.{func}({source}, h)"));
+    // The fixed variant requires a stable alias even for WMA, which also
+    // accepts a series length. Keep the runtime alias case separate.
+    bodies.push(format!("simple int h = n / 2\n    ta.{func}({source}, h)"));
     bodies
 }
 
@@ -1115,7 +1117,11 @@ fn a_series_parameter_cannot_freeze_the_previous_bars_length() {
                 "g(series int q) => ta.{name}(close, q)\nh(series int r) => g(r)\n\
                  f() =>\n    var int v = 3\n    x = {inner}\n    if bar_index == 9\n        v := 6\n    x\nplot(f())\n"
             );
-            if matches!(name, "ema" | "rsi" | "stdev") {
+            if matches!(name, "ema" | "rsi") {
+                // These lengths reject a declared series before the
+                // temporal check for a mutable value is needed.
+                assert_single_error(&script(&source), None, "E0219", &[name, "length", "series"]);
+            } else if name == "stdev" {
                 assert_single_error(&script(&source), None, "E0252", &[name, "length"]);
             } else {
                 assert_pairs_equal(

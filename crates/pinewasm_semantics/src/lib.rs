@@ -69,6 +69,7 @@ mod arrow_static_colors;
 mod automatic_colors;
 mod ohlc_body_style;
 mod pivots;
+mod qualifier_inference;
 mod rendering_inline_provenance;
 mod temporal_fixedness;
 mod while_condition;
@@ -108,8 +109,9 @@ pub fn analyze_with_libraries(
 /// list with other limits to check that nothing but the list depends on
 /// them.
 ///
-/// The script is analyzed a second time when the first analysis took a pivot
-/// width as fixed that is not (`pivots.rs`).
+/// Typed parameter inference may replay the analysis once. Keep those
+/// qualifiers for any subsequent replay that corrects the set of fixed pivot
+/// widths (`pivots.rs`). Each pass starts with the original diagnostics.
 fn analyze_into(
     program: &ast::Program,
     registry: &BuiltinRegistry,
@@ -120,11 +122,19 @@ fn analyze_into(
     let mut analyzer = Analyzer::new(registry, libs);
     analyzer.diagnostics = diagnostics.clone();
     let mut body = analyzer.analyze_script(program);
+    if let Some(series) = analyzer.inference.get_mut().promoted() {
+        analyzer = Analyzer::new(registry, std::mem::take(&mut analyzer.libs));
+        analyzer.diagnostics = diagnostics.clone();
+        analyzer.series_parameters = Some(series);
+        body = analyzer.analyze_script(program);
+    }
     if let Some(settled) = analyzer.settled_widths(&body) {
         // An analysis writes nothing into the libraries but the full names of
         // the types in their signatures, and those stay the same when it is
         // done again.
+        let series = analyzer.series_parameters.take();
         analyzer = Analyzer::new(registry, std::mem::take(&mut analyzer.libs));
+        analyzer.series_parameters = series;
         analyzer.diagnostics = diagnostics;
         analyzer.kept_widths = Some(settled);
         body = analyzer.analyze_script(program);
@@ -658,6 +668,8 @@ struct Analyzer<'r> {
     /// The pivot widths that a second analysis of the script may fold; `None`
     /// in the first one.
     kept_widths: Option<HashSet<Site>>,
+    inference: std::cell::RefCell<qualifier_inference::Inference>,
+    series_parameters: Option<HashSet<Site>>,
     /// Definition-only lexical scans are independent of call-site arguments.
     temporal_summarized_functions: HashSet<Span>,
     /// Built-in variables the script declares a variable over, by name, at
@@ -1449,6 +1461,8 @@ impl<'r> Analyzer<'r> {
             temporal_fixedness: std::cell::RefCell::default(),
             folded_widths: Vec::new(),
             kept_widths: None,
+            inference: std::cell::RefCell::default(),
+            series_parameters: None,
             temporal_summarized_functions: HashSet::new(),
             shadowed_builtins: HashMap::new(),
             builtin_reads: HashMap::new(),

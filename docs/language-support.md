@@ -1564,10 +1564,15 @@ Other rules:
   has no default: in `f(a = 1.0, b) => a + b`, the call `f(5.0)` has an
   allowed count but binds `a`, so it reports `` `f` is missing required
   argument `b` ``.
-- **Auto-qualifier.** Each parameter takes the join of its argument's
-  qualifier; the return qualifier is the body result's qualifier. Type-checking
-  is per instantiation — a function called with a `float` at one site and an
-  `int` at another produces two independently checked instantiations.
+- **Parameter qualifiers.** An untyped parameter inherits the argument's
+  qualifier. A typed value parameter without a qualifier is `series` unless a
+  use in the function body requires `simple`. A use outside the function
+  cannot narrow a returned value. For example, `pass(int n) => n` returns a
+  series even for a literal. Use `pass(simple int n) => n` to forward an EMA
+  length. A declared `series int` is too strong for `ta.ema` and `ta.rsi`
+  lengths even when a literal or an input supplies its value (`E0219`).
+  These rules also apply to value method receivers. See the
+  [parameter tests](../crates/pinewasm_compiler/tests/inferred_parameter_qualifiers.rs).
 - **Recursion is `E0224`.** Direct (`f` calls `f`) or mutual (`a` calls `b`
   calls `a`) recursion cannot be inlined and is rejected. Functions may call
   other **acyclic** functions, which are expanded transitively.
@@ -2355,8 +2360,7 @@ Shared rules:
   `W0010`: a request for another symbol (its host series is chosen by a
   fixed key before the run), also when the run works the symbol out and finds
   another one than the chart's; a calculation of more than 32 operations or
-  with a constant above 2^53 - 1; a calculated `ta.ema` length that
-  reads a `series` name, such as a `series int` helper parameter; and a
+  with a constant above 2^53 - 1; and a
   negated input as a requested `ta.atr` length (`ta.atr(-n)`), outside a
   program. A function with a fixed length also keeps the defaults' value, with
   `W0010`, for a calculation that divides, rounds or casts
@@ -3337,7 +3341,7 @@ assignment.
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |
 | W0008 | warning | A stateful call is guarded by the lazily evaluated right-hand side of `and` or `or`, so some bars can skip it and its history can drift. Evaluate the call once before the boolean expression and reference its result. |
 | W0009 | warning | A stateful call appears in a ternary branch. Only the selected arm runs, so the call's history can advance unevenly; evaluate it before the conditional and select its saved result. |
-| W0010 | warning | A compile-time argument of a stateful call, such as a window length or a fixed float parameter like the `ta.alma` offset, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, `math.max`, `math.min`, `nz`, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`) or for one that the run works out (there the length keeps the default only when it is another symbol than the chart's), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for `nz` of a calculation with a sign, `+`, `-`, `*` or `%` (`ta.rsi(close, nz(n + 1))`), for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length (`ta.atr(-n)`) inside a request that does not run as a [program](runtime.md#requested-expressions-that-run-as-programs). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`) and fixed float parameters (`ta.alma(close, 9, o / 2, 6)` with `o = input.float(1.7)`). A function that can read a length with `math.max`, `math.min` or `nz` when the call runs, such as `ta.sma`, does that instead, on the chart and in a request that runs as a program. Reported once for each argument and value, and for a request only when the script has no error. |
+| W0010 | warning | A compile-time argument of a stateful call, such as a window length or a fixed float parameter like the `ta.alma` offset, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, `math.max`, `math.min`, `nz`, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`) or for one that the run works out (there the length keeps the default only when it is another symbol than the chart's), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for `nz` of a calculation with a sign, `+`, `-`, `*` or `%` (`ta.rsi(close, nz(n + 1))`), for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length (`ta.atr(-n)`) inside a request that does not run as a [program](runtime.md#requested-expressions-that-run-as-programs). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`) and fixed float parameters (`ta.alma(close, 9, o / 2, 6)` with `o = input.float(1.7)`). A function that can read a length with `math.max`, `math.min` or `nz` when the call runs, such as `ta.sma`, does that instead, on the chart and in a request that runs as a program. Reported once for each argument and value, and for a request only when the script has no error. |
 | W0011 | warning | The `active` condition of an input has no description for the host, so the input always stays enabled, also where the condition is false. Examples are a value taken from a destructured tuple, from a variable that an `if` changes, and from a built-in call that hosts do not evaluate (`math.round(x, 1)`) |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its

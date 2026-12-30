@@ -282,7 +282,9 @@ impl Writer {
 /// and stop the request, so those strings are only counted.
 #[test]
 fn a_request_works_out_the_string_that_the_script_has() {
-    const INPUTS: &str = "s0 = input.string(\"1D\")\ns1 = input.string(\"\")\nt0 = input.timeframe(\"60\")\ny0 = input.symbol(\"NASDAQ:AAPL\")\nn0 = input.int(5)\nn1 = input.int(0)\nn2 = input.time(86400)\nb0 = input.bool(true)\nb1 = input.bool(false)\ntext(string x) => x\nnumber(int x) =>\n    y = x + 0\n    y\ntruth(bool x) =>\n    y = not x\n    not y\n";
+    // This oracle compares fixed request trees. Keep each generated helper
+    // simple, since a typed identity without a qualifier produces a series.
+    const INPUTS: &str = "s0 = input.string(\"1D\")\ns1 = input.string(\"\")\nt0 = input.timeframe(\"60\")\ny0 = input.symbol(\"NASDAQ:AAPL\")\nn0 = input.int(5)\nn1 = input.int(0)\nn2 = input.time(86400)\nb0 = input.bool(true)\nb1 = input.bool(false)\ntext(simple string x) => x\nnumber(simple int x) =>\n    y = x + 0\n    y\ntruth(simple bool x) =>\n    y = not x\n    not y\n";
     const LINES: usize = 16;
     let mut writer = Writer(7);
     let (mut strings, mut missing, mut unworkable) = (0, 0, 0);
@@ -357,6 +359,36 @@ fn a_request_works_out_the_string_that_the_script_has() {
         strings > 4_000 && missing > 500 && unworkable > 100,
         "{strings} strings, {missing} na, {unworkable} not worked out"
     );
+}
+
+#[test]
+fn an_unconstrained_string_parameter_selects_a_per_bar_request() {
+    // A direct input identity needs no computed selector. Passing that
+    // identity through a choice exercises the actual result qualifier.
+    let direct = compile(&format!(
+        "{HEAD}same(string x) => x\nt = input.timeframe(\"1D\")\nplot(request.security(syminfo.tickerid, same(t), close))\n"
+    ));
+    assert_eq!(timeframe_trees(&direct).len(), 1);
+    for (parameter, dynamic) in [("string x", true), ("simple string x", false), ("x", false)] {
+        let source = format!(
+            "{HEAD}same({parameter}) => x\nt = input.timeframe(\"1D\")\npick = input.bool(true)\nchosen = same(t)\nplot(request.security(syminfo.tickerid, pick ? chosen : \"1W\", close))\n"
+        );
+        let program = compile(&source);
+        assert_eq!(
+            program
+                .main()
+                .code
+                .iter()
+                .any(|op| matches!(op, CsilInstr::ReadDynamicSecurity { .. })),
+            dynamic,
+            "{source}"
+        );
+        assert_eq!(
+            timeframe_trees(&program).len(),
+            usize::from(!dynamic),
+            "{source}"
+        );
+    }
 }
 
 /// The properties that a symbol or a timeframe can be built from. Each is the same

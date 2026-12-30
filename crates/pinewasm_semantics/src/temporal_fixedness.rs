@@ -318,6 +318,7 @@ impl Analyzer<'_> {
     }
 
     pub(crate) fn temporal_binding(&self, symbol: SymbolId, value: &HirExpr) {
+        self.parameter_source(symbol, value);
         let user_symbol = self
             .symbols
             .get(symbol.0 as usize)
@@ -348,6 +349,7 @@ impl Analyzer<'_> {
     }
 
     pub(crate) fn temporal_reassignment(&self, symbol: SymbolId, value: &HirExpr) {
+        self.parameter_source(symbol, value);
         let user_symbol = self
             .symbols
             .get(symbol.0 as usize)
@@ -386,6 +388,7 @@ impl Analyzer<'_> {
     }
 
     pub(crate) fn temporal_declaration(&self, symbol: SymbolId, value: &HirExpr) {
+        self.parameter_source(symbol, value);
         let declaration = &self.symbols[symbol.0 as usize];
         let is_temporal_root = declaration.qualifier < Qualifier::Series
             && self

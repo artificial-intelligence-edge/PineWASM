@@ -354,10 +354,10 @@ fn a_width_that_the_caller_leaves_out_is_not_read() {
     assert_ne!(fixed(5), fixed(2));
     assert_ne!(fixed(5), fixed(3));
     for helper in [
-        "f(int len = na) => na(len) ? ta.pivothigh(close, 5, 5) : ta.pivothigh(close, len, len)",
-        "f(int len = na) =>\n    if na(len)\n        ta.pivothigh(close, 5, 5)\n    else\n        ta.pivothigh(close, len, len)",
-        "f(int len = na) =>\n    w = na(len) ? 5 : len\n    ta.pivothigh(close, w, w)",
-        "piv(series int q) => ta.pivothigh(close, q, q)\nf(int len = na) =>\n    var int w = len\n    na(w) ? piv(5) : piv(w)",
+        "f(simple int len = na) => na(len) ? ta.pivothigh(close, 5, 5) : ta.pivothigh(close, len, len)",
+        "f(simple int len = na) =>\n    if na(len)\n        ta.pivothigh(close, 5, 5)\n    else\n        ta.pivothigh(close, len, len)",
+        "f(simple int len = na) =>\n    w = na(len) ? 5 : len\n    ta.pivothigh(close, w, w)",
+        "piv(series int q) => ta.pivothigh(close, q, q)\nf(simple int len = na) =>\n    var int w = len\n    na(w) ? piv(5) : piv(w)",
     ] {
         for (call, width) in [("f()", 5), ("f(na)", 5), ("f(2)", 2), ("f(3)", 3)] {
             let (found, _) = pivots(&[], &format!("{helper}\nplot({call})"));

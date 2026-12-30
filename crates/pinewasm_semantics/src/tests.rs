@@ -695,8 +695,9 @@ fn accepts_fractional_int_division_in_an_int_initializer() {
 #[test]
 fn accepts_fractional_int_division_in_int_reassignment() {
     // Checks that a fractional int division in an int reassignment compiles.
-    let (dump, diagnostics) =
-        check("indicator(\"DIV\")\nf(int a) =>\n    int x = a\n    x /= 2\n    x\nplot(f(5))\n");
+    let (dump, diagnostics) = check(
+        "indicator(\"DIV\")\nf(const int a) =>\n    int x = a\n    x /= 2\n    x\nplot(f(5))\n",
+    );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert!(dump.contains("Binary `/` : const int"), "{dump}");
 }
@@ -2812,7 +2813,7 @@ const SETTLED_PIVOT_WIDTHS: &[(&str, usize)] = &[
     ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if close > open and go\n        v := v + 1\n    x\nplot(f(false))\n", 0),
     ("f(bool stay) =>\n    var v = 2\n    x = h(v)\n    if not (stay or close > open)\n        v := v + 1\n    x\nplot(f(true))\n", 0),
     ("f(bool stay) =>\n    var v = 2\n    x = h(v)\n    if stay\n        x := x + 1\n    else\n        v := v + 1\n    x\nplot(f(true))\n", 0),
-    ("up(x) =>\n    y = x[1]\n    x > y\nf(bool go) =>\n    var v = 2\n    x = h(v)\n    if go and up(close)\n        v := v + 1\n    x\nplot(f(false))\n", 0),
+    ("up(x) =>\n    y = x[1]\n    x > y\nf(const bool go) =>\n    var v = 2\n    x = h(v)\n    if go and up(close)\n        v := v + 1\n    x\nplot(f(false))\n", 0),
     ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if go ? close > open : false\n        v := v + 1\n    x\nplot(f(false))\n", 0),
     ("f(int step) =>\n    var v = 2\n    x = h(v)\n    if step > 0\n        v := v + step\n    x\nplot(f(0))\n", 0),
     ("f(float step) =>\n    var v = 2.5\n    x = h(int(v))\n    if step != 0\n        v := v + step\n    x\nplot(f(0))\n", 0),
@@ -2823,7 +2824,7 @@ const SETTLED_PIVOT_WIDTHS: &[(&str, usize)] = &[
     ("f() =>\n    var v = 2\n    x = g(v)\n    k = 0\n    while k > 0\n        v := v + 1\n    x\nplot(f())\n", 0),
     // The block around the guard, or around the whole call, never runs.
     ("f(bool go) =>\n    var v = 2\n    x = h(v)\n    if go\n        if close > open\n            v := v + 1\n    x\nplot(f(false))\n", 0),
-    ("f(bool grows) =>\n    float x = 0\n    if grows\n        var v = 2\n        x := h(v)\n        v := v + 1\n    else\n        x := h(5)\n    x\nplot(f(false))\n", 0),
+    ("f(const bool grows) =>\n    float x = 0\n    if grows\n        var v = 2\n        x := h(v)\n        v := v + 1\n    else\n        x := h(5)\n    x\nplot(f(false))\n", 0),
     // The guard's own write is dead, so the guard keeps its first value.
     (
         "f(bool allow) =>\n    var grown = false\n    var v = 2\n    x = ta.pivothigh(close, v, 1)\n    if allow\n        grown := true\n    if grown\n        v := 5\n    x\nplot(f(false))\n",
@@ -2902,7 +2903,7 @@ fn a_pivot_width_whose_variable_no_write_changes_keeps_the_pivot_state() {
 #[test]
 fn each_call_of_a_helper_settles_its_own_pivot_width() {
     let (dump, diagnostics) = check(&format!(
-        "{PIVOT_WIDTH_HELPERS}f(int start, bool go) =>\n    var v = start\n    x = h(v)\n    if go\n        v := v + 1\n    x\nplot(f(3, false))\nplot(f(4, true))\nplot(f(5, false))\nplot(h(6))\n"
+        "{PIVOT_WIDTH_HELPERS}f(simple int start, const bool go) =>\n    var v = start\n    x = h(v)\n    if go\n        v := v + 1\n    x\nplot(f(3, false))\nplot(f(4, true))\nplot(f(5, false))\nplot(h(6))\n"
     ));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(dump.matches("TaPivotDynamic").count(), 1, "{dump}");
@@ -4693,14 +4694,11 @@ fn a_request_w0010_says_why_the_length_keeps_its_default() {
 }
 
 #[test]
-fn a_series_helper_parameter_keeps_the_fixed_ema_length_and_warns_w0010() {
-    // A `series int` parameter is not a `simple int`, so a calculated
-    // argument cannot become a run-time `ta.ema` length there. The call keeps
-    // compiling with the value the argument has at compile time.
-    let source = "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.ema(close, len)\nplot(f(n + 1))\nplot(f(n + 1))\nplot(f(n * 2))\n";
+fn a_series_helper_parameter_keeps_the_fixed_sma_length_and_warns_w0010() {
+    let source = "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.sma(close, len)\nplot(f(n + 1))\nplot(f(n + 1))\nplot(f(n * 2))\n";
     let (dump, diagnostics) = check(source);
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
-    assert!(!dump.contains("TaCallDynamic ta.ema"), "{dump}");
+    assert!(!dump.contains("TaCallDynamic ta.sma"), "{dump}");
     // One warning for each value: the second `f(n + 1)` adds nothing.
     let warnings = w0010_warnings(&diagnostics);
     assert_eq!(warnings.len(), 2, "{diagnostics:?}");
@@ -4708,32 +4706,37 @@ fn a_series_helper_parameter_keeps_the_fixed_ema_length_and_warns_w0010() {
     assert!(warnings[1].message.ends_with("(20)"), "{diagnostics:?}");
     for warning in &warnings {
         assert!(
-            warning.message.starts_with("`ta.ema` argument `length`"),
+            warning.message.starts_with("`ta.sma` argument `length`"),
             "{diagnostics:?}"
         );
         assert_diagnostic_source(source, warning, "len", 4, 36);
     }
+}
 
-    // A literal or a direct input through the same parameter has one meaning.
-    for call in ["f(6)", "f(n)"] {
+#[test]
+fn a_series_parameter_cannot_supply_a_simple_ema_length() {
+    for arg in ["6", "n", "input.int(4)", "n + 1", "n * 2", "bar_index"] {
         let source = format!(
-            "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.ema(close, len)\nplot({call})\n"
+            "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.ema(close, len)\nplot(f({arg}))\n"
         );
         let (_, diagnostics) = check(&source);
-        assert!(!has_errors(&diagnostics), "{call}: {diagnostics:?}");
-        assert!(
-            w0010_warnings(&diagnostics).is_empty(),
-            "{call}: {diagnostics:?}"
+        assert_eq!(
+            error_codes(&diagnostics),
+            ["E0219"],
+            "{source}\n{diagnostics:?}"
         );
+        let error = diagnostic_with_code(&diagnostics, "E0219");
+        assert_eq!(
+            error.message,
+            "invalid `ta.ema` argument `length`: must be a simple int, found series int"
+        );
+        assert_diagnostic_source(&source, error, "len", 4, 36);
+        assert_eq!(
+            error.labels[0].message,
+            "expected a simple, input, or const int"
+        );
+        assert!(w0010_warnings(&diagnostics).is_empty(), "{diagnostics:?}");
     }
-
-    // A parameter that varies by bar still is not a length.
-    let source = "//@version=6\nindicator(\"Series parameter\")\nf(series int len) => ta.ema(close, len)\nplot(f(bar_index))\n";
-    let (_, diagnostics) = check(source);
-    assert!(
-        error_codes(&diagnostics).contains(&"E0219"),
-        "{diagnostics:?}"
-    );
 }
 
 #[test]
@@ -10301,6 +10304,32 @@ fn method_receiver_qualifier_and_default_are_accepted() {
          v = close\ns = \"a\"\nt = s.tag()\nplot(v.twice())\n",
     );
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+}
+
+#[test]
+fn value_method_receivers_keep_the_declared_qualifier_and_argument_limit() {
+    for (body, expected) in [
+        (
+            "method pass(series int x) => x\nn = 2\nsimple int k = n.pass()",
+            "E0226",
+        ),
+        (
+            "method pass(simple int x) => x\nn = bar_index\nk = n.pass()",
+            "E0206",
+        ),
+        (
+            "method pass(const int x) => x\nn = input.int(2)\nk = n.pass()",
+            "E0206",
+        ),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Receiver\")\n{body}\nplot(close)\n");
+        let (_, diagnostics) = check(&source);
+        assert_eq!(
+            error_codes(&diagnostics),
+            [expected],
+            "{source}\n{diagnostics:?}"
+        );
+    }
 }
 
 #[test]

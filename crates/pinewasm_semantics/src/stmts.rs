@@ -1926,6 +1926,9 @@ impl<'r> Analyzer<'r> {
         .then(|| self.ta_known_number(&value_hir))
         .flatten();
         let mut value_hir = value_hir;
+        if declared_qualifier == Some(Qualifier::Simple) {
+            self.require_simple(&value_hir);
+        }
         if let Some(qualifier) = declared_qualifier {
             // `const` on a reference prevents rebinding, but its contents and
             // all expressions using the reference remain series-qualified.
@@ -2407,8 +2410,19 @@ impl<'r> Analyzer<'r> {
             .skip(control_depth)
             .copied()
             .fold(Qualifier::Const, Qualifier::join);
+        self.parameter_controlled_write(
+            symbol_id,
+            control_depth,
+            matches!(
+                self.declared_qualifiers.get(&symbol_id),
+                Some((Qualifier::Simple, _))
+            ),
+        );
         if let Some((qualifier, declared_depth)) = self.declared_qualifiers.get(&symbol_id).copied()
         {
+            if qualifier == Qualifier::Simple {
+                self.require_simple(&value_hir);
+            }
             if qualifier == Qualifier::Const {
                 self.error(
                     codes::E0217,
@@ -2641,6 +2655,7 @@ impl<'r> Analyzer<'r> {
                 // declaration store per target. The pending block (the expanded
                 // function body) already ran before this statement.
                 for (id, element) in target_ids.into_iter().zip(elements) {
+                    self.parameter_source(id, &element);
                     self.pending_stmts.push(HirStmt::Assign {
                         symbol: id,
                         value: element,
@@ -3310,6 +3325,8 @@ impl<'r> Analyzer<'r> {
         // stateful calls do not have the intermittent gaps W0004 describes.
         let control_qualifier = cond.qualifier;
         let request_control = self.unresolved_request_control(&cond);
+        self.begin_parameter_control();
+        self.parameter_control(&cond);
         let then_branch =
             self.analyze_block(&if_stmt.then_branch, control_qualifier, request_control);
         let else_branch = match &if_stmt.else_branch {
@@ -3323,6 +3340,7 @@ impl<'r> Analyzer<'r> {
             }
             None => Vec::new(),
         };
+        self.end_parameter_control();
         self.rendering_inline.attach(
             rendering_inline_provenance::Anchor::Condition(if_stmt.span),
             &cond,
@@ -3587,6 +3605,7 @@ impl<'r> Analyzer<'r> {
         );
         let mut request_control = false;
         let mut links = 0;
+        self.begin_parameter_control();
         for (index, arm) in switch.arms.iter().enumerate() {
             if !self.enter_switch_link(index, arm, &mut links) {
                 ok = false;
@@ -3601,6 +3620,7 @@ impl<'r> Analyzer<'r> {
                 request_control,
             );
             if let Some(condition) = &cond {
+                self.parameter_control(condition);
                 control_qualifier = control_qualifier.join(condition.qualifier);
                 request_control |= self.unresolved_request_control(condition);
             }
@@ -3620,6 +3640,7 @@ impl<'r> Analyzer<'r> {
                 None => ok = false,
             }
         }
+        self.end_parameter_control();
         self.leave_nesting(links);
         if !ok {
             return None;

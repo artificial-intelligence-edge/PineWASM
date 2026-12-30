@@ -10,7 +10,7 @@ use pinewasm_compiler::{
 use std::collections::HashMap;
 
 const DEFINITIONS: &str = "f(x) =>\n    y = x * 2\n    y\nshort(x) => x * 2\n\
-    method twice(int x) =>\n    y = x * 2\n    y\n\
+    method twice(simple int x) =>\n    y = x * 2\n    y\n\
     int three = 3\nshown = input.bool(true)\n";
 
 fn market() -> MarketData {

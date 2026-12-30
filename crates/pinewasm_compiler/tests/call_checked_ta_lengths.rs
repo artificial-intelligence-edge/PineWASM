@@ -259,11 +259,45 @@ fn every_guarded_length_skips_and_follows_in_a_block() {
 /// Inside a helper that the script calls behind the guard, for a `simple int`
 /// and a `series int` parameter. A calculation reaches the `simple` one only:
 /// a `series` parameter keeps a calculated length at the default (`W0010`).
+/// A simple-only argument rejects a series even behind a false guard.
 #[test]
 fn every_guarded_length_skips_and_follows_in_a_helper() {
     for site in sites() {
         for form in FORMS {
             for qualifier in ["simple int", "series int"] {
+                if qualifier == "series int"
+                    && matches!(
+                        site.name.as_str(),
+                        "ta.ema.length"
+                            | "ta.rma.length"
+                            | "ta.rsi.length"
+                            | "ta.hma.length"
+                            | "ta.atr.length"
+                            | "ta.rci.length"
+                            | "ta.kc.length"
+                            | "ta.kcw.length"
+                            | "ta.linreg.offset"
+                            | "ta.valuewhen.occurrence"
+                            | "ta.supertrend.atrPeriod"
+                            | "ta.tsi.short_length"
+                            | "ta.tsi.long_length"
+                            | "ta.macd.fastlen"
+                            | "ta.macd.slowlen"
+                            | "ta.macd.siglen"
+                            | "ta.dmi.diLength"
+                            | "ta.dmi.adxSmoothing"
+                    )
+                {
+                    let source = format!(
+                        "{}f(series int l) =>\n    float x = close\n{}    x\nplot({} ? f({}) : close)\n",
+                        header(form.selected[0].0),
+                        site.assign("l", "    "),
+                        form.guard,
+                        form.length,
+                    );
+                    assert_eq!(codes(&source, &Vec::new()), ["E0219"], "{source}");
+                    continue;
+                }
                 if qualifier == "series int" && form.length == "n * 2" {
                     continue;
                 }
@@ -283,6 +317,29 @@ fn every_guarded_length_skips_and_follows_in_a_helper() {
             }
         }
     }
+}
+
+#[test]
+fn ema_rejects_forwarded_series_lengths_before_folding_or_binding_inputs() {
+    for body in [
+        "f(series int l) => ta.ema(close, math.max(l, 2))\nplot(f(n + 1))",
+        "f(series int l) => ta.ema(length = l, source = close)\nplot(f(l = n))",
+        "f(series int l = 2) => ta.ema(close, l)\nplot(f())",
+        "g(x) => ta.ema(close, x)\nf(series int l) => g(l)\nplot(f(2))",
+        "method avg(series int l) => ta.ema(close, l)\nplot(n.avg())",
+        "f(series int l) => ta.ema(close, l)\nplot(request.security(syminfo.tickerid, \"D\", f(2)))",
+    ] {
+        let source = format!("{}{body}\n", header(2));
+        assert_eq!(codes(&source, &Vec::new()), ["E0219"], "{source}");
+        let simple = source.replace("series int", "simple int");
+        assert!(codes(&simple, &Vec::new()).is_empty(), "{simple}");
+    }
+
+    let library =
+        "//@version=6\nlibrary(\"lengths\")\nexport avg(series int l) => ta.ema(close, l)\n";
+    let source = "//@version=6\nindicator(\"EMA\")\nimport u/lengths/1 as m\nplot(m.avg(2))\n";
+    let libraries = vec![("u/lengths/1".into(), library.into())];
+    assert_eq!(codes(source, &libraries), ["E0219"]);
 }
 
 /// Inside an exported library function that holds the guard.
@@ -380,7 +437,7 @@ fn an_illegal_default_without_a_carried_calculation_is_refused() {
     let helper = "f(series int l) =>\n    ta.F(close, l)\n";
     for (prelude, call, refused) in [
         (helper, "f(n * 2)", EVERY.to_vec()),
-        (helper, "f(n)", vec![]),
+        (helper, "f(n)", vec!["ema", "rsi", "rma", "hma"]),
         (
             "",
             long.as_str(),

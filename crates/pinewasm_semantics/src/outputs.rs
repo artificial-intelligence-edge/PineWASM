@@ -133,6 +133,9 @@ impl<'r> Analyzer<'r> {
                         ok = false;
                     }
                 }
+                if param.max_qualifier == Qualifier::Simple {
+                    self.require_simple(&hir);
+                }
                 if param.max_qualifier < Qualifier::Series {
                     self.defer_temporal_fixedness_at(&hir, func.name, param.name, arg.span());
                 }
@@ -805,6 +808,9 @@ impl<'r> Analyzer<'r> {
             let max_qualifier = kind.param_qualifier(pname);
             if max_qualifier < Qualifier::Series {
                 self.defer_temporal_fixedness_at(&checked_arg, kind.name(), pname, arg.span());
+            }
+            if max_qualifier == Qualifier::Simple {
+                self.require_simple(&checked_arg);
             }
             if !checked_arg.ty.is_error() && checked_arg.qualifier > max_qualifier {
                 self.error(
@@ -1657,6 +1663,7 @@ impl<'r> Analyzer<'r> {
                     name,
                     bound[index].map_or(operand.span, ast::Expr::span),
                 );
+                self.require_simple(operand);
                 if !operand.ty.is_error() && operand.qualifier > Qualifier::Simple {
                     self.error(
                         codes::E0206,
@@ -1958,6 +1965,9 @@ impl<'r> Analyzer<'r> {
                         );
                         ok = false;
                     }
+                }
+                if param.max_qualifier == Qualifier::Simple {
+                    self.require_simple(&hir);
                 }
                 if param.max_qualifier < Qualifier::Series {
                     self.defer_temporal_fixedness_at(&hir, func.name, param.name, arg.span());

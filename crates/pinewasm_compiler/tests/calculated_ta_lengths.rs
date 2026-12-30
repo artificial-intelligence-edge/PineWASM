@@ -1111,11 +1111,12 @@ fn a_float_input_in_int_arithmetic_is_not_frozen() {
 }
 
 #[test]
-fn a_series_parameter_forwarding_a_direct_input_preserves_the_length_guard() {
+fn a_parameter_forwarding_a_direct_input_preserves_the_length_guard() {
     for func in ["wma", "ema", "hma", "rma"] {
+        let qualifier = if func == "wma" { "series" } else { "simple" };
         let source = format!(
             "//@version=6\nindicator('Guarded length')\nn = input.int(0)\n\
-             f(series int len) => len >= 2 ? ta.{func}(close, len) : close\nplot(f(n))\n"
+             f({qualifier} int len) => len >= 2 ? ta.{func}(close, len) : close\nplot(f(n))\n"
         );
         let reference = plots(&run(
             &script("", &format!("plot(close)\nplot(ta.{func}(close, 3))")),
@@ -2379,8 +2380,8 @@ fn a_formula_at_the_defaults_equals_the_compile_time_fold() {
 fn a_series_helper_parameter_keeps_the_default_and_warns() {
     for (call, default) in [
         ("ta.sma(close, len)", 11),
-        ("ta.rsi(close, len)", 11),
-        ("ta.ema(close, math.max(len, 2))", 11),
+        ("ta.cci(close, len)", 11),
+        ("ta.cci(close, math.max(len, 2))", 11),
     ] {
         let source = script(&format!("f(series int len) => {call}\n"), "plot(f(n + 1))");
         let program = program(&source);

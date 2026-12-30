@@ -734,6 +734,9 @@ impl<'r> Analyzer<'r> {
                 if hir.ty.is_error() {
                     return None;
                 }
+                if param.max_qualifier == Qualifier::Simple {
+                    self.require_simple(&hir);
+                }
                 if !allow_dynamic {
                     self.defer_baked_value_at(&hir, func.name, param.name, arg.span());
                 }
@@ -930,19 +933,22 @@ impl<'r> Analyzer<'r> {
         }
         if length_qualifier == Some(Qualifier::Simple) && ta == TaFunc::Ema && args.len() == 2 {
             let length = &args[1];
+            // A series parameter can carry a literal or an input binding
+            // after inlining. Check its actual qualifier before either fixed
+            // route can turn that value into an engine length.
+            if self.ast_reads_series_name(length) {
+                return self.analyze_simple_length_ema(func, args, span);
+            }
             // Direct inputs bind to the engine. Calculated lengths depending
-            // on input defaults use the simple-int EMA path when eligible; it
-            // checks the length when the call runs. Keep fixed analysis for
-            // series reads and, for a request's secondary context or the host,
-            // for out-of-range calculated defaults so it can issue the
-            // corresponding diagnostic.
+            // on input defaults use the simple-int EMA path when eligible.
+            // Keep the fixed diagnostic for out-of-range calculated defaults
+            // in a request's secondary context or on the host.
             let fixed = match self.ast_known_int(length) {
                 Some((value, uses_input_default)) => {
-                    self.ast_reads_series_name(length)
-                        || (!self.keeps_runtime_length(length, TA_LENGTH_RANGE)
-                            && (!uses_input_default
-                                || (self.in_request_expression
-                                    && !(TA_LENGTH_RANGE.0..=TA_LENGTH_RANGE.1).contains(&value))))
+                    !self.keeps_runtime_length(length, TA_LENGTH_RANGE)
+                        && (!uses_input_default
+                            || (self.in_request_expression
+                                && !(TA_LENGTH_RANGE.0..=TA_LENGTH_RANGE.1).contains(&value)))
                 }
                 None => false,
             };
@@ -1393,20 +1399,22 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         };
         let length = self.analyze_expr(args[1]);
+        self.require_simple(&length);
         self.defer_temporal_fixedness_at(&length, func.name, "length", args[1].span());
         if length.ty.is_error() {
             return self.error_expr(span);
         }
         if length.ty != Type::Int || length.qualifier > Qualifier::Simple {
-            self.e0219(
-                func.name,
-                "length",
+            self.error(
+                codes::E0219,
                 format!(
-                    "must be a simple int, found {} {}",
+                    "invalid `{}` argument `length`: must be a simple int, found {} {}",
+                    func.name,
                     length.qualifier.describe(),
                     length.ty.describe()
                 ),
                 args[1].span(),
+                "expected a simple, input, or const int",
             );
             return self.error_expr(span);
         }
@@ -2514,6 +2522,38 @@ impl<'r> Analyzer<'r> {
         self.resolve_int_argument(func_name, param_name, arg, hir, bounds, bind_input, mode)
     }
 
+    /// A fixed engine parameter can support a narrower set of expressions
+    /// than its Pine type. Only the documented simple arguments constrain
+    /// function inference. A series length stays series even if it folds.
+    fn simple_ta_argument(function: &str, parameter: &str) -> bool {
+        matches!(
+            (function, parameter),
+            (
+                "ta.ema"
+                    | "ta.rma"
+                    | "ta.rsi"
+                    | "ta.hma"
+                    | "ta.atr"
+                    | "ta.rci"
+                    | "ta.kc"
+                    | "ta.kcw",
+                "length"
+            ) | ("ta.linreg", "offset")
+                | ("ta.valuewhen", "occurrence")
+                | ("ta.supertrend", "atrPeriod")
+                | ("ta.tsi", "short_length" | "long_length")
+                | ("ta.macd", "fastlen" | "slowlen" | "siglen")
+                | ("ta.dmi", "diLength" | "adxSmoothing")
+                | ("ta.bb" | "ta.bbw" | "ta.kc" | "ta.kcw", "mult")
+                | ("ta.alma", "offset" | "sigma")
+                | ("ta.sar", "start" | "inc" | "max")
+                | (
+                    "ta.percentile_linear_interpolation" | "ta.percentile_nearest_rank",
+                    "percentage"
+                )
+        )
+    }
+
     /// Resolve an int argument of a stateful builtin. `hir` is the analyzed
     /// argument without its sign; a number literal needs none. A compile-time
     /// value (a literal, a known binding, a value folded from input defaults,
@@ -2569,6 +2609,25 @@ impl<'r> Analyzer<'r> {
                 let hir = hir.expect("an argument that is no literal is analyzed");
                 if hir.ty.is_error() {
                     return IntArgument::Rejected;
+                }
+                if Self::simple_ta_argument(func_name, param_name) {
+                    self.require_simple(&hir);
+                    if hir.ty == Type::Int
+                        && hir.qualifier == Qualifier::Series
+                        && (self.ast_known_int(other).is_some()
+                            || self.ast_ta_input(other).is_some()
+                            || self.selected_ta_int_input(&hir).is_some()
+                            || (self.ast_foldable_number(other)
+                                && self.ta_known_number(&hir).is_some()))
+                    {
+                        self.e0219(
+                            func_name,
+                            param_name,
+                            "must be a simple int, found series int".to_owned(),
+                            arg.span(),
+                        );
+                        return IntArgument::Rejected;
+                    }
                 }
                 // A run-time length is not a fixed use, so with a run-time
                 // route the use is recorded only for a fixed or rejected
@@ -2808,6 +2867,18 @@ impl<'r> Analyzer<'r> {
                 self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
                 if hir.ty.is_error() {
                     return None;
+                }
+                if Self::simple_ta_argument(func_name, param_name) {
+                    self.require_simple(&hir);
+                    if is_numeric(&hir.ty) && hir.qualifier == Qualifier::Series {
+                        self.e0219(
+                            func_name,
+                            param_name,
+                            "must be a simple number, found series".to_owned(),
+                            arg.span(),
+                        );
+                        return None;
+                    }
                 }
                 let input = self.input_origin_for_expr(&hir).and_then(|origin| {
                     let decl = self.inputs.get(origin.input as usize)?;

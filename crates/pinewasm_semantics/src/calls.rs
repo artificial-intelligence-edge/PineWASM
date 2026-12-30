@@ -2067,7 +2067,10 @@ impl<'r> Analyzer<'r> {
             // Reference parameters retain reference qualification regardless
             // of a written qualifier. Only scalar/color/enum declarations enter
             // this value-type branch.
-            let qualified_value_parameter = param.ty.as_ref().is_some_and(|ty| {
+            // The parser stores a method's first parameter type on the
+            // definition. Its explicit qualifier still applies to the receiver.
+            let receiver = if i == 0 { def.receiver.as_ref() } else { None };
+            let qualified_value_parameter = param.ty.as_ref().or(receiver).is_some_and(|ty| {
                 matches!(
                     &ty.kind,
                     ast::FieldTypeKind::Scalar(_) | ast::FieldTypeKind::Color
@@ -2089,6 +2092,9 @@ impl<'r> Analyzer<'r> {
                         ast::ParamQualifier::Simple => Qualifier::Simple,
                         ast::ParamQualifier::Series => Qualifier::Series,
                     };
+                    if qualifier == Qualifier::Simple {
+                        self.require_simple(&value);
+                    }
                     if qualifier < Qualifier::Series {
                         self.defer_temporal_fixedness_at(
                             &value,
@@ -2134,8 +2140,9 @@ impl<'r> Analyzer<'r> {
             self.assignment_declaration_depths
                 .insert(temp_id, self.assignment_controls.len());
             self.arrow_inline_parameters.insert(temp_id);
-            // The temp adopts the argument's qualifier (parameters take the
-            // join of their argument qualifiers).
+            if qualified_value_parameter && param.qualifier.is_none() {
+                self.infer_parameter(&mut value, temp_id, span, param.span);
+            }
             self.symbols[temp_id.0 as usize].qualifier = value.qualifier;
             // An int-literal argument (or one forwarded through another
             // literal-bound parameter) stamps its value on the temp, so
@@ -2232,6 +2239,9 @@ impl<'r> Analyzer<'r> {
             bindings.push((param.name.name.clone(), temp_id));
         }
         if !ok {
+            for (_, id) in bindings {
+                self.inference.get_mut().close(id);
+            }
             return self.error_expr(span);
         }
 
@@ -2305,6 +2315,7 @@ impl<'r> Analyzer<'r> {
         self.call_stack.pop();
         self.leave_definition_scope(caller_scopes);
         for (_, id) in &bindings {
+            self.inference.get_mut().close(*id);
             self.function_parameters.remove(id);
         }
 
@@ -3009,6 +3020,9 @@ impl<'r> Analyzer<'r> {
             let param = &func.params[i.min(func.params.len() - 1)];
             let expected = param.expected_type();
             let hir = self.analyze_expr_expecting(arg, Some(&expected));
+            if param.max_qualifier == Qualifier::Simple {
+                self.require_simple(&hir);
+            }
             if param.max_qualifier < Qualifier::Series {
                 self.defer_temporal_fixedness_at(&hir, func.name, param.name, arg.span());
             }
