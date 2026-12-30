@@ -14,6 +14,7 @@ mod array_math;
 mod array_math_store_read;
 mod constant_pow;
 mod dispatch_profile;
+mod int_aggregate;
 mod kernel_edges;
 mod loop_bound;
 mod math_chain;
@@ -10588,8 +10589,9 @@ fn array_sum_of_empty_is_na_like_the_others() {
 }
 
 #[test]
-fn array_sum_over_int_array_returns_float() {
-    let src = "indicator(\"C\")\na = array.from(1, 2, 3, 4)\nplot(array.sum(a))\n";
+fn array_sum_over_int_array_widens_at_plot() {
+    let src =
+        "indicator(\"C\")\na = array.from(1, 2, 3, 4)\nint total = array.sum(a)\nplot(total)\n";
     assert_eq!(run_plot(src, &[1.0]), vec![Some(10.0)]);
 }
 

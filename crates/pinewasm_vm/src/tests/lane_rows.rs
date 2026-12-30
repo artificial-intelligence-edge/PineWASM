@@ -807,7 +807,28 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::MatrixPinv) => CollectionFunc::MatrixSort,
         Some(CollectionFunc::MatrixSort) => CollectionFunc::InternalDistanceScanEligible,
         Some(CollectionFunc::InternalDistanceScanEligible) => CollectionFunc::InternalDistanceScan,
-        Some(CollectionFunc::InternalDistanceScan) => {
+        Some(CollectionFunc::InternalDistanceScan) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileNearestRank),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileNearestRank)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayRange),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayRange)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMedian),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMedian)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMedian),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMedian)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixAvg),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixAvg)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayAvg),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayAvg)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayVariance),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayVariance)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayStdev),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayStdev)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentRank),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentRank)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileLinearInterpolation),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileLinearInterpolation)) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)) => CollectionFunc::ArrayAbsInt,
+        Some(CollectionFunc::ArrayAbsInt) => CollectionFunc::ArrayStandardizeInt,
+        Some(CollectionFunc::ArrayStandardizeInt) => {
             CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int)
         }
         Some(CollectionFunc::ArrayFromTyped(_)) => return None,
@@ -900,7 +921,8 @@ fn every_collection_row_holds_in_the_vm() {
     let mut produced: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     let mut calls = 0u64;
     // Calls a drawn tuple will not hit: a fresh invertible 2x2 float matrix
-    // and the operations that need one.
+    // and the operations that need one, and the integer extrema, which need
+    // an integer array beside a rank inside it.
     {
         let float_tag = Value::Int(pinewasm_mir::ElemType::Float.to_tag());
         let int = Value::Int;
@@ -942,6 +964,21 @@ fn every_collection_row_holds_in_the_vm() {
             CollectionFunc::MatrixSubmatrix,
             vec![matrix, int(0), int(1), int(0), int(1)],
         );
+        let integers = witness(
+            &mut vm,
+            CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int),
+            vec![int(3), int(5)],
+        );
+        for extremum in [
+            pinewasm_hir::IntAggregate::ArrayMin,
+            pinewasm_hir::IntAggregate::ArrayMax,
+        ] {
+            witness(
+                &mut vm,
+                CollectionFunc::IntAggregate(extremum),
+                vec![integers.clone(), int(1)],
+            );
+        }
     }
     // Three passes: the first builds handles out of scalars, the later ones
     // draw operands from scalars and live handles alike.

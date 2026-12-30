@@ -941,6 +941,28 @@ fn a_calendar_timeframe_change_still_needs_a_host() {
 }
 
 #[test]
+fn full_width_array_reductions_match_in_both_standalone_modules() {
+    let source = r#"//@version=6
+strategy("Arrays", initial_capital = 100000)
+b = 9007199254740992
+a = array.from(b+1, int(na), b+bar_index)
+plot(a.avg()-b)
+plot(a.min()-b)
+plot(a.max()-b)
+plot(a.sum()-2*b)
+plot(array.sum(array.from(9223372036854775807, 1)))
+"#;
+    let bars = walk(10, JAN_2024, HOUR);
+    for kind in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let wasm = build_as(source, kind).unwrap();
+        assert_matches_interpreter(source, &wasm, &bars, "60");
+    }
+}
+
+#[test]
 fn every_served_form_matches_the_interpreter_in_either_module_type() {
     let hourly = walk(120, JAN_2024 - 5 * HOUR, HOUR);
     let edges = calendar_bars();

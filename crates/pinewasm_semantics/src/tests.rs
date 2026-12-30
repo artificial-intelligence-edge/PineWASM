@@ -5619,6 +5619,49 @@ fn array_result_types_are_correct() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn integer_selections_follow_the_static_receiver() {
+    for (kind, op) in [
+        ("array", "mode()"),
+        ("array", "percentile_nearest_rank(50)"),
+        ("matrix", "min()"),
+        ("matrix", "max()"),
+        ("array", "range()"),
+        ("matrix", "trace()"),
+        ("array", "median()"),
+        ("matrix", "median()"),
+        ("matrix", "avg()"),
+        ("array", "percentrank(0)"),
+        ("matrix", "mode()"),
+        ("array", "range()"),
+        ("matrix", "trace()"),
+        ("array", "median()"),
+        ("matrix", "median()"),
+        ("matrix", "avg()"),
+        ("array", "min()"),
+        ("array", "max()"),
+        ("array", "sum()"),
+        ("array", "avg()"),
+    ] {
+        for (ty, expected) in [
+            ("int", None),
+            ("float", Some("E0226")),
+            (
+                "string",
+                Some(if kind == "array" { "E0235" } else { "E0234" }),
+            ),
+        ] {
+            let size = if kind == "array" { "3" } else { "1, 3" };
+            let (_, diagnostics)=check(&format!("//@version=6\nindicator(\"T\")\na = {kind}.new<{ty}>({size})\nint n = a.{op}\nplot(close)\n"));
+            assert_eq!(
+                error_codes(&diagnostics),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{kind}<{ty}>.{op}: {diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn array_aggregates_check_clean_and_return_float() {
     let (dump, diagnostics) = check(
         "indicator(\"C\")\na = array.from(1.0, 2.0, 3.0)\ns = array.sum(a)\nplot(s + array.avg(a) + array.stdev(a))\n",
@@ -5647,13 +5690,37 @@ fn array_aggregate_on_string_array_is_e0235() {
 }
 
 #[test]
-fn array_abs_returns_float_array() {
-    // array.abs on an int array yields array<float>; get is float.
-    let (dump, diagnostics) = check(
-        "indicator(\"C\")\na = array.from(-1, 2, -3)\nb = array.abs(a)\nplot(array.get(b, 0))\n",
-    );
-    assert!(diagnostics.is_empty(), "unexpected: {diagnostics:?}");
-    assert!(dump.contains("array<float>"), "dump: {dump}");
+fn array_abs_preserves_the_element_type() {
+    for (a, ty, wrong) in [
+        ("array.from(-1, 2, -3)", "int", "float"),
+        ("array.from(-1.0, 2.0, -3.0)", "float", "int"),
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\na = {a}\narray<{ty}> b = array.abs(a)\nplot(b.get(0))\n"
+        ));
+        assert!(diagnostics.is_empty(), "unexpected: {diagnostics:?}");
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\na = {a}\narray<{wrong}> b = a.abs()\nplot(close)\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), vec!["E0226"]);
+    }
+}
+
+#[test]
+fn array_standardize_preserves_the_element_type() {
+    for (a, ty, wrong) in [
+        ("array.from(-1, 2, -3)", "int", "float"),
+        ("array.from(-1.0, 2.0, -3.0)", "float", "int"),
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\na = {a}\narray<{ty}> b = array.standardize(a)\nplot(b.get(0))\n"
+        ));
+        assert!(diagnostics.is_empty(), "unexpected: {diagnostics:?}");
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\na = {a}\narray<{wrong}> b = a.standardize()\nplot(close)\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), vec!["E0226"]);
+    }
 }
 
 #[test]

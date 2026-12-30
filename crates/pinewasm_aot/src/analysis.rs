@@ -464,7 +464,15 @@ fn native_heap_int_collection_site(heap: Option<&HeapPlan>, pc: usize) -> bool {
         | NativeCollOp::Last
         | NativeCollOp::Push
         | NativeCollOp::Set
-        | NativeCollOp::Clear => true,
+        | NativeCollOp::Clear
+        // The integer extrema return a present element. A truncated mean
+        // is bounded by the extrema, so neither can create the sentinel.
+        | NativeCollOp::Min
+        | NativeCollOp::Max
+        | NativeCollOp::Avg
+        // A present integer variance or standard deviation is nonnegative.
+        | NativeCollOp::Variance
+        | NativeCollOp::Stdev => true,
         _ => false,
     }
 }
@@ -1213,6 +1221,8 @@ pub enum IntMinGuard {
     /// already answers a present `i64::MIN` with the same status instead of
     /// encoding it as `na`, so the emitter adds nothing.
     HostCell,
+    /// The native integer sum reports a genuine minimum separately from missing.
+    ArraySum,
 }
 
 /// The guard for a producer [`can_produce_valid_i64_min`] flagged, or `None`
@@ -1228,6 +1238,10 @@ fn producer_guard(
         return (results == [VTy::I64]).then_some(IntMinGuard::HostCell);
     }
     match instr {
+        CsilInstr::CallCollection {
+            func: pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum),
+            argc: 1,
+        } if results == [VTy::I64] => Some(IntMinGuard::ArraySum),
         CsilInstr::ReadBuiltin {
             source: BuiltinSeries::Time | BuiltinSeries::LastBarTime,
             ..
@@ -2256,12 +2270,12 @@ pub enum NativeCollOp {
     Last,
     /// `(recv)`.
     Clear,
-    /// `(recv)` → float aggregate (na-skipping, element order).
+    /// `(recv)` → numeric aggregate (na-skipping, element order).
     Sum,
     Avg,
     Min,
     Max,
-    /// `(recv, biased)` → float aggregate (na-skipping, element order).
+    /// `(recv, biased)` → numeric aggregate (na-skipping, element order).
     Stdev,
     Variance,
 }
@@ -2285,7 +2299,7 @@ impl NativeCollOp {
         )
     }
 
-    /// The float aggregates, which read their elements as numbers and so
+    /// The numeric aggregates, which read their elements as numbers and so
     /// need an `int` or `float` lane.
     fn numeric_aggregate(self) -> bool {
         matches!(
@@ -2319,10 +2333,11 @@ pub(crate) fn native_coll_op(
 ) -> Option<NativeCollOp> {
     use pinewasm_csil::CollectionFunc as F;
     use pinewasm_hir::ArrayFromType as A;
+    use pinewasm_hir::IntAggregate as IA;
     // One flat match (no `CollectionFunc` equality) keeps this Aeneas-extractable.
     Some(match (func, argc) {
-        (F::ArrayMin, 2) if default_tail => NativeCollOp::Min,
-        (F::ArrayMax, 2) if default_tail => NativeCollOp::Max,
+        (F::ArrayMin | F::IntAggregate(IA::ArrayMin), 2) if default_tail => NativeCollOp::Min,
+        (F::ArrayMax | F::IntAggregate(IA::ArrayMax), 2) if default_tail => NativeCollOp::Max,
         (F::ArrayNewFloat | F::ArrayNewInt | F::ArrayNewBool | F::ArrayNewColor, 2) => {
             NativeCollOp::NewArray
         }
@@ -2338,13 +2353,13 @@ pub(crate) fn native_coll_op(
         (F::ArrayFirst, 1) => NativeCollOp::First,
         (F::ArrayLast, 1) => NativeCollOp::Last,
         (F::ArrayClear, 1) => NativeCollOp::Clear,
-        (F::ArraySum, 1) => NativeCollOp::Sum,
-        (F::ArrayAvg, 1) => NativeCollOp::Avg,
+        (F::ArraySum | F::IntAggregate(IA::ArraySum), 1) => NativeCollOp::Sum,
+        (F::ArrayAvg | F::IntAggregate(IA::ArrayAvg), 1) => NativeCollOp::Avg,
         (F::ArrayMin, 1) => NativeCollOp::Min,
         (F::ArrayMax, 1) => NativeCollOp::Max,
         // `biased` is always materialized (default `true`).
-        (F::ArrayStdev, 2) => NativeCollOp::Stdev,
-        (F::ArrayVariance, 2) => NativeCollOp::Variance,
+        (F::ArrayStdev | F::IntAggregate(IA::ArrayStdev), 2) => NativeCollOp::Stdev,
+        (F::ArrayVariance | F::IntAggregate(IA::ArrayVariance), 2) => NativeCollOp::Variance,
         // `(ArrayMin | ArrayMax, 2)` without `default_tail` falls through:
         // native only when `nth` is the materialized default.
         _ => return None,
@@ -2659,9 +2674,15 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                 Some(op) => {
                                     match site_elem.get(&pc).copied().unwrap_or(Elem::Unset) {
                                         Elem::Known(e) if native_lane(e) => {
-                                            if op.numeric_aggregate()
-                                                && !matches!(e, VTy::F64 | VTy::I64)
-                                            {
+                                            let allowed = if matches!(
+                                                func,
+                                                pinewasm_hir::CollectionFunc::IntAggregate(_)
+                                            ) {
+                                                e == VTy::I64
+                                            } else {
+                                                matches!(e, VTy::F64 | VTy::I64)
+                                            };
+                                            if op.numeric_aggregate() && !allowed {
                                                 *flow_ok = violate(
                                                     violations,
                                                     GateViolation {
@@ -2669,7 +2690,16 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                                         operand: takes_receiver.then_some(0),
                                                         pops,
                                                     },
-                                                    "aggregate over a non-numeric lane",
+                                                    if matches!(
+                                                        func,
+                                                        pinewasm_hir::CollectionFunc::IntAggregate(
+                                                            _
+                                                        )
+                                                    ) {
+                                                        "integer aggregate over a non-integer lane"
+                                                    } else {
+                                                        "aggregate over a non-numeric lane"
+                                                    },
                                                 );
                                             }
                                         }
@@ -5634,31 +5664,30 @@ impl<'p> TypeInference<'p> {
                             results.push(elem);
                             stack.push(Cell::Ty(elem));
                         }
-                        N::Sum | N::Avg | N::Min | N::Max => {
-                            // `array.min`/`max` carry a materialized `nth = 0`
-                            // the native op does not read (the plan only
-                            // admits the literal-zero form); pop it so the
-                            // receiver lines up, and record its lane so
-                            // emission truncates the right stack depth.
+                        N::Sum | N::Avg | N::Min | N::Max | N::Stdev | N::Variance => {
+                            // Statistics carry a materialized biased flag.
+                            // The native extrema admit only the default nth = 0.
+                            let tail = if matches!(op, N::Stdev | N::Variance) {
+                                VTy::Bool3
+                            } else {
+                                VTy::I64
+                            };
                             if *argc == 2 {
-                                demand_pop!(VTy::I64);
+                                demand_pop!(tail);
                             }
                             demand_pop!(VTy::Ref);
                             ops.push(VTy::Ref);
                             if *argc == 2 {
-                                ops.push(VTy::I64);
+                                ops.push(tail);
                             }
-                            results.push(VTy::F64);
-                            stack.push(Cell::Ty(VTy::F64));
-                        }
-                        N::Stdev | N::Variance => {
-                            // `biased` is a materialized bool: only `false`
-                            // selects the sample form, as the interpreter's stdev handler does.
-                            demand_pop!(VTy::Bool3);
-                            demand_pop!(VTy::Ref);
-                            ops.extend([VTy::Ref, VTy::Bool3]);
-                            results.push(VTy::F64);
-                            stack.push(Cell::Ty(VTy::F64));
+                            let lane =
+                                if matches!(func, pinewasm_hir::CollectionFunc::IntAggregate(_)) {
+                                    VTy::I64
+                                } else {
+                                    VTy::F64
+                                };
+                            results.push(lane);
+                            stack.push(Cell::Ty(lane));
                         }
                     }
                     return Ok(Some((ops, results)));

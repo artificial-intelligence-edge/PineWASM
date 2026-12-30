@@ -267,6 +267,7 @@ mod array_math;
 mod constant_pow;
 mod display_binding;
 mod format;
+mod int_aggregate;
 mod linalg;
 mod live_security;
 mod loop_bound;
@@ -5155,15 +5156,21 @@ fn percentrank(items: &[Value], index: usize) -> f64 {
 /// `ceil(percentage/100 * n)` (1-based), clamped to `1..=n`. Empty → `NaN`.
 /// Rounding: nearest-rank ordinal `ceil(p/100 * n)`.
 fn percentile_nearest_rank(mut xs: Vec<f64>, percentage: f64) -> f64 {
-    if xs.is_empty() || !percentage.is_finite() {
+    let Some(index) = nearest_rank_index(xs.len(), percentage) else {
         return f64::NAN;
-    }
+    };
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = xs.len();
+    xs[index]
+}
+
+fn nearest_rank_index(n: usize, percentage: f64) -> Option<usize> {
+    if n == 0 || !percentage.is_finite() {
+        return None;
+    }
     let p = percentage.clamp(0.0, 100.0);
     // 1-based ordinal rank; `ceil`, with rank 0 promoted to 1.
     let rank = (p / 100.0 * n as f64).ceil().max(1.0) as usize;
-    xs[rank.min(n) - 1]
+    Some(rank.min(n) - 1)
 }
 
 /// The value at `percentage` (0..=100) by linear interpolation between the two
@@ -10413,7 +10420,7 @@ impl Vm {
             // The LU-elimination family (determinant, inverse, rank) is
             // O(rows * cols * min(rows, cols)) — n^3 for square matrices —
             // so charge cells * min-dimension, not just the grid size.
-            F::MatrixDet | F::MatrixInv | F::MatrixRank => {
+            F::MatrixDet | F::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet) | F::MatrixInv | F::MatrixRank => {
                 let cells = recv_len(&args[0]).max(1);
                 let min_dim = matrix_dims(&args[0]).map_or(1, |(r, c)| r.min(c).max(1));
                 cells.saturating_mul(min_dim)
@@ -10449,6 +10456,7 @@ impl Vm {
     ) -> Result<Value, RuntimeError> {
         use CollectionFunc as F;
         match func {
+            F::IntAggregate(kind) => self.int_aggregate(kind, args, pc),
             F::InternalDistanceScanEligible => Ok(Value::Bool(self.distance_scan_eligible(args))),
             F::InternalDistanceScan => Err(self.fail(
                 RuntimeErrorKind::InvalidProgram,
@@ -12347,8 +12355,8 @@ impl Vm {
         let (elem_ty, len) = self.array_meta(func, h, pc)?;
 
         match func {
-            F::InternalDistanceScanEligible | F::InternalDistanceScan => {
-                unreachable!("internal scan has its own dispatcher")
+            F::InternalDistanceScanEligible | F::InternalDistanceScan | F::IntAggregate(_) => {
+                unreachable!("handled by the collection dispatcher")
             }
             F::ArraySize => Ok(Value::Int(len as i64)),
 
@@ -12865,6 +12873,37 @@ impl Vm {
             }
 
             // ---- numeric transforms --------------------------------------
+            F::ArrayAbsInt => {
+                let Some(HeapObj::Array { elem_ty: ElemType::Int, items }) = self.heap.get(h) else {
+                    return Err(self.fail(
+                        RuntimeErrorKind::TypeMismatch,
+                        "`array.abs` requires an integer array for this overload".to_owned(),
+                        pc,
+                    ));
+                };
+                self.check_capacity(CollectionKind::Array, items.len(), pc)?;
+                let mut values = Vec::with_capacity(items.len());
+                for value in items {
+                    values.push(match value {
+                        Value::Int(n) => n.checked_abs().map_or(Value::Na, Value::Int),
+                        v if v.is_na() => Value::Na,
+                        _ => {
+                            return Err(self.fail(
+                                RuntimeErrorKind::TypeMismatch,
+                                "`array.abs` found a non-integer element".to_owned(),
+                                pc,
+                            ))
+                        }
+                    });
+                }
+                self.heap
+                    .alloc(HeapObj::Array {
+                        elem_ty: ElemType::Int,
+                        items: values,
+                    })
+                    .map(Value::Ref)
+                    .map_err(|e| self.heap_limit_err(e, pc))
+            }
             F::ArrayAbs => {
                 let items: Vec<Value> = match self.heap.get(h) {
                     Some(HeapObj::Array { items, .. }) => items
@@ -12877,6 +12916,28 @@ impl Vm {
                     _ => Vec::new(),
                 };
                 self.alloc_float_array(items, pc)
+            }
+            F::ArrayStandardizeInt => {
+                let invalid = || {
+                    self.fail(
+                        RuntimeErrorKind::TypeMismatch,
+                        "`array.standardize` requires an integer array for this overload"
+                            .to_owned(),
+                        pc,
+                    )
+                };
+                let Some(HeapObj::Array { elem_ty: ElemType::Int, items }) = self.heap.get(h) else {
+                    return Err(invalid());
+                };
+                self.check_capacity(CollectionKind::Array, items.len(), pc)?;
+                let values = crate::int_aggregate::standardize(items).ok_or_else(invalid)?;
+                self.heap
+                    .alloc(HeapObj::Array {
+                        elem_ty: ElemType::Int,
+                        items: values,
+                    })
+                    .map(Value::Ref)
+                    .map_err(|e| self.heap_limit_err(e, pc))
             }
             F::ArrayStandardize => {
                 let xs = self.numeric_elements(h);

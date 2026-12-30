@@ -1066,7 +1066,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         let pcu = pc as u32;
 
         match &code[pc] {
-            CsilInstr::CallCollection { .. } => {
+            CsilInstr::CallCollection { func, .. } => {
                 let (op, elem) = *plan.coll.get(&pc).ok_or_else(|| {
                     AotError::InvalidProgram(format!("no native plan for collection at pc {pc}"))
                 })?;
@@ -1352,8 +1352,15 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                             .instruction(&I::End)
                             .instruction(&I::LocalSet(l.ti2));
                         self.emit_extra_or_reroute(l.ti2, pcu);
+                        let exact = matches!(func, pinewasm_hir::CollectionFunc::IntAggregate(_));
                         if matches!(op, N::Stdev | N::Variance) {
-                            let (var_f64, var_i64) = fns.var.ok_or_else(|| {
+                            let helper = if exact {
+                                fns.exact_var
+                            } else {
+                                fns.var
+                                    .map(|(float, int)| if elem == VTy::I64 { int } else { float })
+                            }
+                            .ok_or_else(|| {
                                 AotError::InvalidProgram(format!(
                                     "array.stdev/variance at pc {pc} without its helper"
                                 ))
@@ -1365,14 +1372,18 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                                 .instruction(&I::LocalGet(recv))
                                 .instruction(&I::LocalGet(biased))
                                 .instruction(&I::I32Const(i32::from(matches!(op, N::Stdev))))
-                                .instruction(&I::Call(match elem {
-                                    VTy::I64 => var_i64,
-                                    _ => var_f64,
-                                }));
+                                .instruction(&I::Call(helper));
                         } else {
-                            let agg = match elem {
-                                VTy::I64 => fns.agg_i64,
-                                _ => fns.agg_f64,
+                            let agg = if exact {
+                                fns.exact.ok_or_else(|| {
+                                    AotError::InvalidProgram(format!(
+                                        "integer aggregate at pc {pc} without its helper"
+                                    ))
+                                })?
+                            } else if elem == VTy::I64 {
+                                fns.agg_i64
+                            } else {
+                                fns.agg_f64
                             };
                             let sel = match op {
                                 N::Sum => agg_op::SUM,
@@ -1384,9 +1395,16 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                                 .instruction(&I::LocalGet(recv))
                                 .instruction(&I::I32Const(sel))
                                 .instruction(&I::Call(agg));
+                            if exact {
+                                if self.int_min_guard(pc) == Some(IntMinGuard::ArraySum) {
+                                    self.emit_int_min_exit(pc);
+                                } else {
+                                    self.f.instruction(&I::Drop);
+                                }
+                            }
                         }
                         self.vstack.truncate(base);
-                        self.pushed(VTy::F64);
+                        self.pushed(if exact { VTy::I64 } else { VTy::F64 });
                     }
                 }
             }
