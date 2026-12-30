@@ -557,8 +557,11 @@ ops that take a second operand (`sum`/`diff`/`mult`) accept **either** a matrix
 handle **or** a scalar — the CSIL-level operand category is `Elem` (any value), and
 the checker owns the static disambiguation (same-shape matrix, or a scalar of the
 element type). Structural `transpose`/`submatrix` results preserve `matrix<T>`;
-`row`/`col` preserve `array<T>`; and explicit-index `remove_row`/`remove_col`
-mutate the receiver while returning the removed `array<T>`. Those arrays are
+`row`/`col` preserve `array<T>`; and `remove_row`/`remove_col`
+mutate the receiver while returning the removed `array<T>`. Omitted removal
+indices lower to the current dimension minus one. Omitted submatrix bounds
+lower to zero or the current dimension. The compiler binds the receiver
+and supplied indices once before reading the dimensions. These arrays are
 shallow for reference-valued cells: their `Value::Ref` handles are copied or
 moved without cloning the target object. The four `CollectionFunc` tags keep their one-result stack discipline.
 `row`/`col` keep the cell type instead of widening to float, and the two
@@ -579,8 +582,8 @@ on an `na` matrix → `NaMethodReceiver`; growth past the budget, or past the
 partial pivoting; `matrix.eigenvalues`/`eigenvectors` use the cyclic Jacobi
 algorithm for **symmetric** matrices and `matrix.pinv` the normal equations for
 **full-rank** matrices (non-symmetric eigen / rank-deficient pinv →
-`MatrixDimensionMismatch`/`MatrixSingular`, never a panic). Optional removal
-indices, in-place `matrix.sort`, numeric type-preserving overloads, and the
+`MatrixDimensionMismatch`/`MatrixSingular`, never a panic). In-place
+`matrix.sort`, numeric type-preserving overloads, and the
 broader numerical algorithms remain deferred, along with the `matrix.fill`
 invalid-range runtime errors and the `matrix.mult` matrix-vector overload (see
 the coverage matrix).

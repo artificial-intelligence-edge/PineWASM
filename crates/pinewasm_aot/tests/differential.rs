@@ -2941,6 +2941,26 @@ fn cumulative_string_budget_persists_across_aot_host_calls() {
 }
 
 #[test]
+fn matrix_optional_bounds_match_the_vm_after_mutation() {
+    let source = "indicator(\"M\")\n\
+                  m = matrix.new<int>(2, 2, 4)\n\
+                  matrix.add_row(m, array_id = array.from(8, 9))\n\
+                  tail = m.submatrix(from_row = 2)\n\
+                  last = m.remove_col()\n\
+                  plot(last.get(2) + tail.get(0, 0) * 10 + m.columns() * 100)\n";
+    let program = compile_csil(source);
+    let aot = guarded_native(&program, "matrix optional bounds");
+    let data = synthetic_data(4);
+    let options = RunOptions::default();
+    let outcome = run(&program, &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let aot_run = run_aot(&aot, &program, &data, &options);
+    assert_eq!(aot_run.status, status::OK, "{:?}", aot_run.host_error);
+    assert!(aot_run.mismatch.is_none(), "{:?}", aot_run.mismatch);
+    assert_outcomes_match(&outcome, &aot_run, data.bars(), "matrix optional bounds");
+}
+
+#[test]
 fn matrix_structural_array_results_cross_host_vm_without_type_loss() {
     let source = "indicator(\"M\")\n\
                   ints = matrix.new<int>(2, 2, 9007199254740993)\n\
