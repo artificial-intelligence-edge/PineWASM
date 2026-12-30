@@ -411,8 +411,8 @@ Notes on the grammar:
   carries no runtime effect.
 - Calls chain only directly off an identifier: `(f)(x)` is a parse error.
 - **Named arguments.** Registry-bound built-ins, declaration calls, scalar
-  `request.*` interfaces, typed matrix constructors, and user functions may
-  write `name = value` after positional arguments
+  requests, `request.security_lower_tf`, and user functions accept
+  `name = value` after positional arguments
   (`ta.sma(close, length = 14)`, `indicator(title = "X")`,
   `matrix.new<float>(rows = 2, columns = 3)`). A positional argument
   following a named one is a parse error. Semantic analysis binds arguments by
@@ -429,7 +429,11 @@ Notes on the grammar:
   `array.new<UDT>`, `array.new<MyEnum>` and drawing array constructors bind
   `size` and `initial_value` by name
   ([`typed_and_object_array_constructors_bind_named_arguments`](../crates/pinewasm_vm/src/tests.rs)). Generic
-  matrix constructors bind their supported names. A parameter bound twice (once
+  matrix constructors bind their supported names. Collection functions and
+  their methods also bind names, as in `array.sort(order = order.ascending, id = a)`
+  and `a.sort(order = order.ascending)`
+  ([collection tests](../crates/pinewasm_compiler/tests/v6_collection_binding.rs)).
+  A parameter bound twice (once
   positionally and once by name, or the same name twice) and an unknown
   parameter name are both `E0228` (unknown names carry a did-you-mean over the
   signature); a named argument that leaves an earlier required parameter
@@ -3300,7 +3304,7 @@ assignment.
 | E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used where a single value is needed |
 | E0226 | error | Type-annotated declaration mismatch: the initializer's type is incompatible with the declared annotation (`int n = 1.5`, `bool b = 1`, `string s = 3`). Only a `float` annotation may take an `int` initializer (coerced); a bare `na` adopts the annotation |
 | E0227 | error | A value-producing `if`/`switch` branch is empty or lacks a value-producing tail; this also applies when its trailing counted loop has no final expression or assignment |
-| E0228 | error | Named-argument binding error at a registry-bound built-in, declaration, scalar request interface, typed matrix constructor, or user-function call: an argument bound twice or an unknown parameter name (with a did-you-mean over the signature). A positional argument after a named one is a parse error; dedicated positional-only interfaces use their own diagnostic codes. |
+| E0228 | error | A call with a bound signature supplies the same parameter twice or uses an unknown parameter name. The compiler may suggest a similar name from the signature. A positional argument after a named one is a parse error. Positional-only interfaces have dedicated diagnostics. |
 | E0229 | error | Color literal/value error. Currently emitted by the lexer for a malformed hex color literal — a `#` followed by anything other than exactly 6 (`#RRGGBB`) or 8 (`#RRGGBBAA`) hex digits. (Reserved for the remaining `color.*` function/value errors as they land.) |
 | E0230 | error | `input.*` declaration error: a non-constant argument (`input.int(close)`), a wrong-typed default (`input.int("x")`), a numeric default outside its declared `minval`/`maxval` or absent from its `options` list, `minval`/`maxval`/`step` combined with `options`, a malformed `options` list, a missing `defval`, too many arguments, an `input.source` default that does not name a builtin series, or an `active` condition with more than 256 parts or 64 nested levels once the variables it reads are replaced by their values. One with more than 64 parts is refused as well after such values have 1,048,576 parts together in one script. (Named-argument binding errors for `input.*` are `E0228`, shared with every other call.) |
 | E0231 | error | Reserved for deferred time-argument errors; never emitted |
