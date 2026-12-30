@@ -445,7 +445,7 @@ fn a_live_bar_reads_what_a_fixed_call_read_in_history() {
 }
 
 #[test]
-fn a_program_with_fixed_calls_alone_costs_the_same_on_live_bars() {
+fn a_program_with_fixed_calls_alone_lists_nothing_on_live_bars() {
     let data = market(&[("financial/C/F/FQ", 3.0)]);
     let options = RunOptions {
         realtime: Some(RealtimeSim {
