@@ -267,6 +267,7 @@ mod array_math;
 mod constant_pow;
 mod display_binding;
 mod format;
+mod indicator_timeframe;
 mod linalg;
 mod live_security;
 mod loop_bound;
@@ -2643,7 +2644,37 @@ fn run_owned(
         });
     }
 
-    let mut vm = match Vm::new_owned(program, owner, data, options) {
+    if let Err(error) = indicator_timeframe::validate(program) {
+        return empty_outcome(error);
+    }
+    if let Some(info) = program
+        .metadata
+        .indicator
+        .as_ref()
+        .filter(|i| i.timeframe.is_some())
+    {
+        match indicator_timeframe::Plan::prepare(program, info, data, options) {
+            Ok(Some(plan)) => {
+                let outcome = run_frame(program, owner, &plan.data, options, plan.reserved);
+                return plan.project(outcome);
+            }
+            Ok(None) => {}
+            Err(error) => return empty_outcome(error),
+        }
+    }
+    run_frame(program, owner, data, options, 0)
+}
+
+// A budget replay evaluates the same frame. Projection onto chart bars
+// happens only after comparing the committed prefixes of those executions.
+fn run_frame(
+    program: &CsilProgram,
+    owner: Option<&Arc<CsilProgram>>,
+    data: &MarketData,
+    options: &RunOptions,
+    reserved: usize,
+) -> RunOutcome {
+    let mut vm = match Vm::new_reserved(program, owner, data, options, reserved) {
         Ok(vm) => vm,
         Err(error) => return empty_outcome(error),
     };
@@ -2688,7 +2719,7 @@ fn run_owned(
         main.code = reference.code;
         main.source_map = reference.source_map;
         main.max_stack = reference.max_stack;
-        let reference_outcome = run_owned(&original, None, data, options);
+        let reference_outcome = run_frame(&original, None, data, options, reserved);
         let matching_failure = reference_outcome.errors.len() == 1
             && reference_outcome.errors[0].kind == outcome.errors[0].kind
             && reference_outcome.errors[0].bar_index == outcome.errors[0].bar_index;
@@ -6054,6 +6085,22 @@ impl Vm {
         data: &MarketData,
         options: &RunOptions,
     ) -> Result<Self, RuntimeError> {
+        indicator_timeframe::validate(program)?;
+        if indicator_timeframe::changes_frame(program, data) {
+            return Err(indicator_timeframe::unsupported(
+                "indicator timeframe projection requires a historical batch",
+            ));
+        }
+        Self::new_reserved(program, owner, data, options, 0)
+    }
+
+    fn new_reserved(
+        program: &CsilProgram,
+        owner: Option<&Arc<CsilProgram>>,
+        data: &MarketData,
+        options: &RunOptions,
+        reserved: usize,
+    ) -> Result<Self, RuntimeError> {
         if vm_program_bytes(program).is_none_or(|bytes| bytes > options.max_vm_bytes_per_run) {
             return Err(vm_memory_limit_error(
                 options.max_vm_bytes_per_run,
@@ -6118,6 +6165,7 @@ impl Vm {
         });
         let invalid_ta_calls = resolver.invalid_calls();
         let state_bytes = planned_bytes
+            .and_then(|bytes| bytes.checked_add(reserved))
             .and_then(|bytes| {
                 invalid_ta_calls
                     .reserved_bytes()

@@ -464,6 +464,12 @@ lower eligible strategy sources natively by linking the shared broker and
 emitting posture events. Other blockers are reported by `AotError` and recorded
 as `nativeBlocker` by the universal path.
 
+A nonempty `indicator(timeframe = ...)` declaration requires the
+[interpreter's calculation and publication schedule](runtime.md#indicator-calculation-periods).
+The universal artifact stays interpreter-hosted. Native, linked chart
+and standalone exports reject this declaration even if a future host
+might supply a chart with a matching period.
+
 The reproducible fixture census classifies compiler-valid programs as
 native or interpreter-hosted, then separates standalone modules from bounded
 `host.vm` residuals and records use of the `ta.*` engine. These are

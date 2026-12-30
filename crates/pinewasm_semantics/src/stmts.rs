@@ -37,7 +37,80 @@ impl ConstArgType {
     }
 }
 
+/// Check the finished body so inlined helpers and library calls count, even
+/// in conditional blocks. A declaration or an unused helper has no effect.
+fn first_timeframe_conflict(body: &[HirStmt]) -> Option<(Span, &'static str)> {
+    fn drawing(obj: &HirExpr) -> bool {
+        matches!(&obj.ty, Type::Object(name) if DrawKind::all().iter().any(|kind|
+            kind.is_registered() && kind.type_name() == name))
+    }
+
+    // The finished program may contain long chains of nested branches.
+    // Keep the walk in source order without recursing through statement blocks.
+    let mut pending = vec![body.iter()];
+    while let Some(block) = pending.last_mut() {
+        let Some(stmt) = block.next() else {
+            pending.pop();
+            continue;
+        };
+        if let HirStmt::Alert { span, .. } = stmt {
+            return Some((*span, "`alert()` call"));
+        }
+        if let HirStmt::SetField { obj, span, .. } = stmt {
+            if drawing(obj) {
+                return Some((*span, "drawing update"));
+            }
+        }
+        let mut effect = None;
+        request_program::own_expressions(stmt, &mut |value| {
+            temporal_fixedness::visit_expr(value, &mut |expr| {
+                let draws = match &expr.kind {
+                    HirExprKind::RegisterDrawing { .. }
+                    | HirExprKind::DeleteDrawing { .. }
+                    | HirExprKind::SetCell { .. }
+                    | HirExprKind::ClearCells { .. }
+                    | HirExprKind::MergeCells { .. } => true,
+                    HirExprKind::SetFieldExpr { obj, .. } | HirExprKind::SetFields { obj, .. } => {
+                        drawing(obj)
+                    }
+                    _ => false,
+                };
+                if draws && effect.is_none() {
+                    effect = Some((expr.span, "drawing operation"));
+                }
+            });
+        });
+        if effect.is_some() {
+            return effect;
+        }
+        for child in request_program::blocks(stmt).into_iter().rev() {
+            if !child.is_empty() {
+                pending.push(child.iter());
+            }
+        }
+    }
+    None
+}
+
 impl<'r> Analyzer<'r> {
+    pub(super) fn check_indicator_timeframe(&mut self, body: &[HirStmt]) {
+        let Some(timeframe) = self.indicator_timeframe else {
+            return;
+        };
+        let Some((span, effect)) = first_timeframe_conflict(body) else {
+            return;
+        };
+        self.diagnostics.push(
+            Diagnostic::error(
+                codes::E0204,
+                "`indicator` cannot specify `timeframe` when the script draws objects or calls `alert()`",
+            )
+            .with_label(timeframe, "this argument selects a calculation timeframe")
+            .with_label(span, effect)
+            .with_note("remove the `timeframe` and `timeframe_gaps` arguments to keep these outputs on the chart timeframe"),
+        );
+    }
+
     /// Analyze a `library("Title", overlay?)` declaration. The title must
     /// be a constant string; the optional second argument is an `overlay`
     /// boolean. Enforces the `library()`/`indicator()`/`strategy()`
@@ -360,8 +433,14 @@ impl<'r> Analyzer<'r> {
         for (i, slot) in bound.iter().enumerate() {
             let Some(arg) = slot else { continue };
             let (pname, pty) = &indicator_params[i.min(indicator_params.len() - 1)];
-            // Skip parameters already folded and validated above.
-            if *pty == Type::Int || pname == "title" || pname == "scale" {
+            // These arguments have dedicated validation, including the
+            // calculation settings that must fold to executable metadata.
+            if *pty == Type::Int
+                || matches!(
+                    pname.as_str(),
+                    "title" | "scale" | "timeframe" | "timeframe_gaps"
+                )
+            {
                 continue;
             }
             // One diagnostic per argument: a wrong type (`E0205`) first, else
@@ -424,6 +503,48 @@ impl<'r> Analyzer<'r> {
                 Some(InputValue::Bool(value)) => Some(value),
                 _ => None,
             });
+        // A const-qualified call need not have a compile-time evaluator.
+        // Never drop a requested clock or silently substitute the gaps default.
+        let mut setting = |name: &str, expected| {
+            let arg = named(name)?;
+            let diagnostics = self.diagnostics.mark();
+            let value = self.const_declaration_argument("indicator", name, expected, arg);
+            if value.is_none() && !self.diagnostics.errors_since(diagnostics) {
+                self.e0219(
+                    "indicator",
+                    name,
+                    "the compiler cannot evaluate this calculation setting".to_owned(),
+                    arg.span(),
+                );
+            }
+            value
+        };
+        let period = setting("timeframe", ConstArgType::String);
+        let gaps = setting("timeframe_gaps", ConstArgType::Bool);
+        let timeframe = named("timeframe").and_then(|arg| {
+            let Some(InputValue::String(text)) = period else {
+                return None;
+            };
+            if text.is_empty() {
+                return None;
+            }
+            let period = pinewasm_hir::indicator_period(&text);
+            if period.is_none() {
+                self.e0219(
+                    "indicator",
+                    "timeframe",
+                    "invalid calculation timeframe".to_owned(),
+                    arg.span(),
+                );
+            }
+            period
+        });
+        let timeframe_gaps = timeframe
+            .as_ref()
+            .map(|_| !matches!(gaps, Some(InputValue::Bool(false))));
+        self.indicator_timeframe = timeframe
+            .as_ref()
+            .and_then(|_| named("timeframe").map(ast::Expr::span));
         // `timeframe_gaps` is allowed only alongside a `timeframe` argument.
         if let (Some(gaps), None) = (named("timeframe_gaps"), named("timeframe")) {
             self.error(
@@ -441,6 +562,8 @@ impl<'r> Analyzer<'r> {
             scale,
             explicit_plot_zorder,
             behind_chart,
+            timeframe,
+            timeframe_gaps,
             max_bars_back,
             max_lines_count,
             max_labels_count,

@@ -1270,6 +1270,43 @@ OS entropy, so `run` stays a pure function of
   take it as a per-tick sample instead of a full-lane snapshot, which is what
   keeps the cost of one realtime tick independent of the resident history.
 
+### Indicator calculation periods
+
+With `indicator("Two hours", timeframe = "120")`, the batch interpreter
+evaluates the script once per confirmed two-hour bar on a shorter chart.
+OHLCV, history, state, `bar_index` and `timeframe.period` all belong to
+that calculation feed. Omitting the period, setting it to `""` or choosing
+the chart's own period keeps chart execution. A nonempty declaration
+cannot draw objects or call `alert()`.
+
+The chart still determines the output length. A calculation bar becomes
+visible on the first supplied chart close that reaches its end. By default
+the intervening rows are missing. With `timeframe_gaps = false`, values
+and colors repeat from the last publication. Events such as logs and
+`alertcondition()` triggers appear only once. If two bars become observable
+together, both events survive and the newer plot value wins. A `maxBars`
+cutoff cannot reveal the developing bar. Runtime errors point to the
+chart row where the failed calculation would first appear.
+
+Supply chart timestamps and an unambiguous closing clock. The VM uses
+same-symbol `requestBars` when supplied. Otherwise it groups chart OHLCV
+and uses `requestTimeClose`, a continuous session, or supported daytime
+session boundaries for fixed periods up to one day. On a known grid, a
+late first trade leaves the calculation bar's opening timestamp unchanged.
+A `requestTimeClose` lane alone supplies no opening time. Its groups use
+the first observed chart open. Supply `requestBars` to specify both clocks.
+Chart bars must fit
+inside their calculation bars. Each supplied calculation bar through the
+last chart bucket must contain a chart bar. The resampling workspace and
+the expanded result count toward the VM memory limit.
+
+Changing periods currently requires historical batch execution on a
+time-based chart. The VM rejects lower periods, realtime or incremental
+projection, external source lanes and requests that need host rows in
+the new frame. Fixed same-symbol price requests and request expressions
+can run over confirmed calculation bars when the host supplies no custom
+request clock or request bars.
+
 ### `indicator(...)` display parameters
 
 `indicator(...)` accepts the parameter names listed in the coverage matrix, in the positions listed there.
@@ -1277,7 +1314,7 @@ Covered display values are const-folded during analysis
 (`indicator_display_params_compile_and_max_counts_const_fold`). Full parameter
 semantics remain tracked in the coverage matrix.
 Most are display/metadata-only in this headless VM (a matrix note flags each):
-`shorttitle`/`overlay`/`format`/`precision`/`scale`/`timeframe`/`timeframe_gaps`/
+`shorttitle`/`overlay`/`format`/`precision`/`scale`/
 `explicit_plot_zorder`/`calc_bars_count`/`behind_chart`. `timeframe_gaps` is
 accepted only with a `timeframe` argument. `dynamic_requests = false` keeps
 `request.*()` calls out of local scopes and requires fixed symbols and

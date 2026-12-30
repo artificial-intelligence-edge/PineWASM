@@ -30,7 +30,7 @@ use pinewasm_tz::{
 };
 
 mod time_offsets;
-pub(crate) use time_offsets::{calendar_bucket_end, ChartGrid};
+pub(crate) use time_offsets::{calendar_bucket_dates, ChartGrid};
 
 use crate::{
     chart_calendar_alignment, session::civil_from_epoch_ms, timeframe_in_seconds, MarketData,

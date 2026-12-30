@@ -739,6 +739,10 @@ pub fn rendering_contract() -> serde_json::Value {
                     "dynamicSecurity",
                     json(pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION),
                 ),
+                (
+                    "indicatorTimeframe",
+                    json(pinewasm_csil::INDICATOR_TIMEFRAME_ABI_VERSION),
+                ),
             ]),
         ),
         (
@@ -1072,6 +1076,8 @@ mod tests {
                 "scale",
                 "shorttitle",
                 "span",
+                "timeframe",
+                "timeframe_gaps",
                 "title"
             ]
             .into_iter()
@@ -1321,7 +1327,8 @@ mod tests {
                 "taLengthCalls": pinewasm_csil::TA_LENGTH_CALL_ABI_VERSION,
                 "requestPrograms": pinewasm_csil::REQUEST_PROGRAM_ABI_VERSION,
                 "requestSelectors": pinewasm_csil::REQUEST_SELECTOR_ABI_VERSION,
-                "dynamicSecurity":pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION
+                "dynamicSecurity":pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION,
+                "indicatorTimeframe":pinewasm_csil::INDICATOR_TIMEFRAME_ABI_VERSION
             })
         );
         assert_eq!(

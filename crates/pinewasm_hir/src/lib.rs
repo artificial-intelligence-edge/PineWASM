@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 mod signed_decimal;
 mod timeframe;
-pub use timeframe::check_script_timeframe;
+pub use timeframe::{check_script_timeframe, indicator_period};
 
 /// Parse optional ASCII `+` or `-` followed by one or more ASCII decimal
 /// digits, returning `None` for malformed input or a value outside `i64`.
@@ -1613,6 +1613,12 @@ pub struct IndicatorInfo {
     pub explicit_plot_zorder: bool,
     #[serde(default = "input_active_default_true")]
     pub behind_chart: bool,
+    /// Canonical nonempty calculation period, absent for the chart period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<String>,
+    /// Whether to leave gaps between the confirmed calculation bars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe_gaps: Option<bool>,
     /// The declared `max_bars_back=N` argument, when present: a request for a
     /// history ceiling of `N` bars. `None` means the script did not declare
     /// one. The effective ceiling, which also counts top-level

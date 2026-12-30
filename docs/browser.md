@@ -167,6 +167,10 @@ when present, it must be strictly increasing and bar-aligned.
 specification (`"24x7"`, `"0930-1600"`) or empty; market data with anything
 else is refused. Higher-timeframe buckets on a non-UTC exchange need the
 session declared (see [exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
+For an [indicator calculation period](runtime.md#indicator-calculation-periods)
+use `runProgram` with historical data. A nonempty declaration publishes
+`programRuntimeAbi.indicatorTimeframe` in `renderingContract()` as the
+required ABI. The chart module compiler declines these declarations.
 `timeClose` supplies authoritative chart closing instants. `requestTimeClose`
 maps time-based Pine timeframe keys to bar-aligned requested closing instants
 for the chart symbol and requires a complete `timeClose` lane. These clocks
