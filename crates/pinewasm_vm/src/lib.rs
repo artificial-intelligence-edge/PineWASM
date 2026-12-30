@@ -6729,6 +6729,18 @@ impl Vm {
         }
     }
 
+    #[cold]
+    fn string_length_error(&self, pc: usize) -> RuntimeError {
+        self.fail(
+            RuntimeErrorKind::StringLimitExceeded,
+            format!(
+                "string exceeds the limit of {} characters",
+                format::MAX_STRING_CHARS
+            ),
+            pc,
+        )
+    }
+
     /// The `StringLimitExceeded` error for a failed cumulative-string charge.
     #[cold]
     fn string_limit_error(&self, attempted: usize, pc: usize) -> RuntimeError {
@@ -7266,6 +7278,11 @@ impl Vm {
 
     #[inline(always)]
     fn push(&mut self, value: Value, pc: usize) -> Result<(), RuntimeError> {
+        if let Value::String(s) = &value {
+            if format::exceeds_string_limit(s) {
+                return Err(self.string_length_error(pc));
+            }
+        }
         if !vm_stack_push::push_within_limit(&mut self.stack, self.options.max_stack_depth, value) {
             return Err(self.overflow(pc));
         }
@@ -12655,9 +12672,9 @@ impl Vm {
                 } else {
                     ""
                 };
-                // `render_join_element` allocates one temporary string per
-                // cell and `join` then allocates the result. Reserve an upper
-                // bound for both before either allocation. Direct string
+                // Charge the rendered elements and the final string before
+                // allocating either. Preserve the existing conservative
+                // charge even for elements we can borrow. Direct string
                 // cells use their exact byte length; floats are counted without
                 // allocation. Remaining scalar variants fit in 64 bytes.
                 let (item_count, rendered_bytes) = match self.heap.get(h) {
@@ -12701,14 +12718,29 @@ impl Vm {
                         )
                     })?;
                 self.reserve_string_bytes(allocation_bytes, pc)?;
-                let joined = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
-                        .iter()
-                        .map(render_join_element)
-                        .collect::<Vec<_>>()
-                        .join(sep),
-                    _ => String::new(),
-                };
+                // The reservation can overestimate numbers and the host may
+                // allow a very large byte budget. Bound the actual output as
+                // it grows, without collecting temporary copies of the array.
+                let byte_limit = format::MAX_STRING_CHARS * 4;
+                let mut joined = String::with_capacity(joined_bytes.min(byte_limit));
+                if let Some(HeapObj::Array { items, .. }) = self.heap.get(h) {
+                    for (index, item) in items.iter().enumerate() {
+                        let rendered;
+                        let text = match item {
+                            Value::String(text) => text.as_str(),
+                            _ => {
+                                rendered = render_join_element(item);
+                                rendered.as_str()
+                            }
+                        };
+                        let separator = if index == 0 { "" } else { sep };
+                        if joined.len() + separator.len() + text.len() > byte_limit {
+                            return Err(self.string_length_error(pc));
+                        }
+                        joined.push_str(separator);
+                        joined.push_str(text);
+                    }
+                }
                 Ok(Value::String(joined))
             }
 
@@ -13599,7 +13631,8 @@ impl Vm {
                 (Value::Ref(handle), Some(Value::String(format))) => {
                     let (text, written) = self.collection_string(*handle, Some(format), pc)?;
                     self.charge_extra_work(budget, written as u64, pc)?;
-                    text.map_or(Value::Na, Value::String)
+                    text.map(Value::String)
+                        .ok_or_else(|| self.string_length_error(pc))?
                 }
                 _ => self.str_tostring(&args[0], args.get(1), pc)?,
             },
@@ -13785,7 +13818,13 @@ impl Vm {
                     self.pure_str(func, &args[1], pc)?,
                     self.pure_str(func, &args[2], pc)?,
                 ) {
-                    (Some(src), Some(target), Some(rep)) => str_replace_all(src, target, rep),
+                    (Some(src), Some(target), Some(rep)) => {
+                        let replaced = str_replace_all(src, target, rep);
+                        if matches!(replaced, Value::Na) {
+                            return Err(self.string_length_error(pc));
+                        }
+                        replaced
+                    }
                     _ => Value::Na,
                 }
             }
@@ -13811,7 +13850,17 @@ impl Vm {
                     Some(v) => self.pure_str(func, v, pc)?.map(str::to_string),
                 };
                 match (source, count, separator) {
-                    (Some(s), Some(n), Some(sep)) => str_repeat(s, n, &sep),
+                    (Some(s), Some(n), Some(sep)) => {
+                        let count = n as usize;
+                        if s.len()
+                            .saturating_mul(count)
+                            .saturating_add(sep.len().saturating_mul(count.saturating_sub(1)))
+                            > crate::format::MAX_STRING_CHARS * 4
+                        {
+                            return Err(self.string_length_error(pc));
+                        }
+                        str_repeat(s, n, &sep)
+                    }
                     _ => Value::Na,
                 }
             }
@@ -14300,7 +14349,10 @@ impl Vm {
         if let Value::Ref(handle) = value {
             return self
                 .collection_string(*handle, fmt, pc)
-                .map(|(text, _)| text.map_or(Value::Na, Value::String));
+                .and_then(|(text, _)| {
+                    text.map(Value::String)
+                        .ok_or_else(|| self.string_length_error(pc))
+                });
         }
         Ok(Value::String(tostring_value(value, fmt, self.data.mintick)))
     }
@@ -14308,8 +14360,8 @@ impl Vm {
     /// `str.tostring` of an array (`[1, 22, -3]`) or a matrix (one
     /// bracketed row per line). Each element is written as `str.tostring`
     /// writes that scalar, with the same format; `na` elements read "NaN".
-    /// Like the other string-growing operations, a result longer than
-    /// [`MAX_STRING_LEN`] is `na` (`None`). Without a format the length is
+    /// A result past the defensive byte cap returns `None`, which the
+    /// caller turns into a length error. Without a format the length is
     /// known exactly beforehand, so an over-long result is not written at
     /// all; with one, the length is checked after each element, so the text
     /// never grows past the cap by more than one element. Also returns the
@@ -14345,7 +14397,7 @@ impl Vm {
         let complete = match self.heap.get(handle) {
             Some(HeapObj::Array { items, .. }) => write_line(&mut out, items),
             // As in `collection_string_len`: every row writes at least three
-            // bytes, so a taller matrix is `na` without writing.
+            // bytes, so reject taller matrices without writing.
             Some(HeapObj::Matrix { rows, .. })
                 if rows.saturating_mul(3) > MAX_STRING_LEN.saturating_add(1) =>
             {
@@ -14423,7 +14475,7 @@ impl Vm {
 
     /// The bytes `collection_string` writes, projected before allocation: the
     /// exact length, 0 when that exceeds [`MAX_STRING_LEN`] (the result is
-    /// then `na` and nothing is written, as for `str.repeat`), or `None` with
+    /// rejected before allocation), or `None` with
     /// a `format`, whose output grows with the value (digit grouping on a
     /// large float). A formatted result is charged at the bytes written.
     fn collection_string_bytes(&self, handle: HandleId, format: Option<&Value>) -> Option<usize> {
@@ -14443,7 +14495,7 @@ impl Vm {
     fn str_format(&self, args: &[Value], pc: usize) -> Result<Value, RuntimeError> {
         let fmt = match &args[0] {
             Value::Na | Value::DisplacedTable(_) => return Ok(Value::Na),
-            Value::String(f) => f.clone(),
+            Value::String(f) => f,
             other => {
                 return Err(self.fail(
                     RuntimeErrorKind::TypeMismatch,
@@ -14456,11 +14508,9 @@ impl Vm {
             }
         };
         let subs = &args[1..];
-        Ok(Value::String(format_placeholders(
-            &fmt,
-            subs,
-            self.data.mintick,
-        )))
+        format_placeholders(fmt, subs, self.data.mintick)
+            .map(Value::String)
+            .ok_or_else(|| self.string_length_error(pc))
     }
 
     /// Order arguments already occupy a contiguous stack tail in slot order.

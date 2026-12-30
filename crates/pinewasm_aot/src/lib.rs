@@ -782,6 +782,18 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
         );
         return Err(AotError::InvalidProgram(first));
     }
+    // A native string push is only a handle. It does not run the VM
+    // length check, so keep oversized literals in the interpreter. A
+    // dead branch must still be allowed to skip the offending push.
+    if program
+        .constants
+        .iter()
+        .any(|text| pinewasm_hir::exceeds_string_limit(text))
+    {
+        return Err(AotError::UnsupportedOpcode(
+            "string literal above the character limit requires interpreter".into(),
+        ));
+    }
     if program
         .functions
         .iter()

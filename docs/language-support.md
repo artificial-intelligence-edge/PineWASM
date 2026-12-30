@@ -665,6 +665,11 @@ escape ::= "\n" | "\t" | "\"" | "\'" | "\\"
   An ordinary statement newline or end of input before the closing quote is
   `E0102` (unterminated string literal).
 
+A [Pine string](https://www.tradingview.com/pine-script-docs/concepts/strings/)
+holds at most 40,960 Unicode code points. This limit applies when the
+script evaluates a string and is independent of the
+[run's allocation budget](runtime.md#string-length-and-the-allocation-budget).
+
 **String operators and the `str.*` namespace.** The `+` operator
 concatenates two strings (series-capable, na-propagating; `string + number`
 is `E0207`). The compiler joins constant strings itself only up to 65,536

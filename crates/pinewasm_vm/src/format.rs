@@ -277,8 +277,9 @@ pub(crate) fn group_separated(digits: &str, group: usize) -> String {
 /// apostrophe), and `{{`/`}}` escape literal braces. Out-of-range indices, malformed
 /// bodies, and unsupported format types are left verbatim — Java throws on
 /// most of those; degrading to the literal text keeps rendering total. `na`
-/// args stringify to `"NaN"`.
-pub(crate) fn format_placeholders(fmt: &str, subs: &[Value], mintick: f64) -> String {
+/// args stringify to `"NaN"`. Return `None` for an oversized result,
+/// including messages sent directly to the log without a VM stack push.
+pub(crate) fn format_placeholders(fmt: &str, subs: &[Value], mintick: f64) -> Option<String> {
     let mut out = String::with_capacity(fmt.len());
     let bytes = fmt.as_bytes();
     let mut i = 0;
@@ -322,6 +323,11 @@ pub(crate) fn format_placeholders(fmt: &str, subs: &[Value], mintick: f64) -> St
                 if let Some(close) = fmt[i..].find('}') {
                     let body = &fmt[i + 1..i + close];
                     if let Some(text) = render_placeholder(body, subs, mintick) {
+                        // Repeated references to a single large substitution
+                        // must stop before building an unbounded temporary.
+                        if out.len().saturating_add(text.len()) > MAX_STRING_CHARS * 4 {
+                            return None;
+                        }
                         out.push_str(&text);
                         i += close + 1;
                         continue;
@@ -340,7 +346,7 @@ pub(crate) fn format_placeholders(fmt: &str, subs: &[Value], mintick: f64) -> St
             }
         }
     }
-    out
+    (!exceeds_string_limit(&out)).then_some(out)
 }
 
 /// Render one `{…}` placeholder body (the text between the braces) for
@@ -461,6 +467,8 @@ pub(crate) fn str_substring(source: &str, begin: f64, end: Option<f64>) -> Resul
 /// `str.replace[_all]`, …) can never allocate unboundedly — e.g. a doubling
 /// loop like `s := s + s` yields `na` instead of exhausting memory.
 pub(crate) const MAX_STRING_LEN: usize = 1_000_000;
+
+pub(crate) use pinewasm_hir::{exceeds_string_limit, MAX_STRING_CHARS};
 
 /// `str.replace_all`: replace every non-overlapping occurrence. An empty
 /// target is a no-op (avoids an infinite match). A result that would exceed

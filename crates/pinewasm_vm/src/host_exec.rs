@@ -1262,7 +1262,8 @@ impl Vm {
             Value::Na | Value::DisplacedTable(_) => String::new(),
             // The one-argument overload is literal text, not a format string.
             Value::String(f) if subs.is_empty() => f.clone(),
-            Value::String(f) => format_placeholders(f, subs, self.data.mintick),
+            Value::String(f) => format_placeholders(f, subs, self.data.mintick)
+                .ok_or_else(|| self.string_length_error(pc))?,
             other => {
                 return Err(self.fail(
                     RuntimeErrorKind::TypeMismatch,
