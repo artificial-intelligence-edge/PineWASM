@@ -7012,6 +7012,59 @@ fn negative_array_indices_count_from_the_end_natively() {
 }
 
 #[test]
+fn negative_array_insert_and_remove_use_the_checked_host_heap() {
+    let source = r#"//@version=6
+indicator("Insertion")
+a = array.from(1, 2, 3)
+a.insert(-(bar_index % 3) - 1, 7)
+plot(array.remove(a, -2))
+array.insert(a, -a.size(), 8)
+plot(a.first())
+plot(a.last())
+"#;
+    let program = compile_csil(source);
+    assert!(compile_program(&program).unwrap().layout.vm_heap_residual);
+    let result = differential_program(&program, &synthetic_data(3), "negative insert");
+    assert_eq!(
+        result.plots[0].values,
+        [Value::Float(7.0), Value::Float(2.0), Value::Float(2.0)]
+    );
+    assert_eq!(result.plots[1].values, vec![Value::Float(8.0); 3]);
+    assert_eq!(result.plots[2].values, vec![Value::Float(3.0); 3]);
+}
+
+#[test]
+fn negative_array_insert_refusals_match_the_interpreter() {
+    let options = RunOptions::default();
+    let data = synthetic_data(4);
+    for (size, index) in [
+        (3, "-4"),
+        (3, "-4294967297"),
+        (3, "4294967297"),
+        (0, "-1"),
+        (3, "int(na)"),
+    ] {
+        let source = format!("//@version=6\nindicator('Bounds')\na = array.new_float({size}, close)\nif bar_index == 2\n    a.insert({index}, high)\nplot(a.size())\n");
+        let p = compile_csil(&source);
+        let module = compile_program(&p).unwrap();
+        assert!(module.layout.vm_heap_residual);
+        let reference = run(&p, &data, &options);
+        let actual = run_aot(&module, &p, &data, &options);
+        assert_eq!(
+            reference.errors[0].kind,
+            pinewasm_vm::RuntimeErrorKind::CollectionIndexOutOfBounds
+        );
+        assert_eq!(reference.errors[0].bar_index, Some(2));
+        assert_eq!(actual.err_bar, 2, "{source}");
+        assert_eq!(
+            actual.host_error.as_ref(),
+            reference.errors.first(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn integer_heap_arrays_run_natively_behind_the_minimum_guard() {
     guarded_integer_differential(
         "indicator(\"IB\")\n\

@@ -11434,6 +11434,53 @@ fn array_get_set_and_remove_count_negative_indices_from_the_end() {
 }
 
 #[test]
+fn array_insert_counts_from_the_original_end_and_preserves_append() {
+    let src = r#"//@version=6
+indicator("Insertion")
+a = array.from(1, 2, 3)
+alias = a
+a.insert(-1, 7)
+array.insert(index = -a.size(), value = 8, id = a)
+a.insert(a.size(), 9)
+plot(alias.first() * 100 + alias.get(1) * 10 + alias.get(2))
+plot(alias.get(-3) * 100 + alias.get(-2) * 10 + alias.last())
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    // [8, 1, 2, 7, 3, 9] through the original alias.
+    assert_eq!(floats(&result.plots[0].values), [Some(812.0)]);
+    assert_eq!(floats(&result.plots[1].values), [Some(739.0)]);
+}
+
+#[test]
+fn negative_insert_charges_for_shifting_and_growing_the_array() {
+    let src = "indicator('Growth')\na = array.new_float(100, 1.0)\na.insert(-100, 2.0)\nplot(a.first())\n";
+    let outcome = |work, cells| {
+        run_outcome(
+            src,
+            &[1.0],
+            &RunOptions {
+                max_instructions_per_bar: work,
+                max_collection_elements: cells,
+                ..RunOptions::default()
+            },
+        )
+    };
+    // Enough for construction alone. The insert charges the original length.
+    assert_eq!(
+        outcome(165, 101).errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    assert_eq!(
+        outcome(265, 100).errors[0].kind,
+        RuntimeErrorKind::CollectionLimitExceeded
+    );
+    let ok = outcome(265, 101);
+    assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+    assert_eq!(floats(&ok.plots[0].values), [Some(2.0)]);
+}
+
+#[test]
 fn array_negative_indices_beyond_the_start_are_out_of_bounds() {
     for call in ["array.get(a, -4)", "array.remove(a, -4)"] {
         let src = format!(
