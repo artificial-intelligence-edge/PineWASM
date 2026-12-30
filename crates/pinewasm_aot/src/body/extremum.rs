@@ -11,7 +11,7 @@ impl BodyEmitter<'_, '_> {
         let state = self.ctx.slots.sma(slot);
         self.emit_window_length(pc as u32);
         self.begin_observation(slot);
-        self.record_observation(slot, true);
+        self.record_observation(slot);
 
         // ti0 is the validated length, t32b the number of observations.
         self.f

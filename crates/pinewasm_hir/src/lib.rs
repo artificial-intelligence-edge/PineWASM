@@ -3598,8 +3598,7 @@ pub enum HirExprKind {
     /// `ta.sma`, `ta.highest`, `ta.lowest`, `ta.median`, `ta.mode`,
     /// `ta.range`, `ta.wma`, or `ta.ema` with a runtime int length. The
     /// source and length are evaluated on every execution of the call site.
-    /// `ta.median`, `ta.mode` and `ta.range` retain source history; the
-    /// averages and extrema keep a per-site ring of observed values; EMA uses the slot as a state
+    /// Windows keep a per-site ring of present observations. EMA uses the slot as a state
     /// identity. Fixed literals and direct inputs keep their existing
     /// specialized paths.
     TaCallDynamic {

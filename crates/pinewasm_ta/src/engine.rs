@@ -934,6 +934,18 @@ macro_rules! stdev_arm {
     }};
 }
 
+/// Only callers whose window counts observations use this push. Missing
+/// sources leave the ring intact, including its warm-up and write position.
+/// The production and generic arms read the same window afterwards.
+macro_rules! push_present {
+    ($op:ident, $push:ident, $ring:expr, $cells:expr, $x:expr) => {{
+        let x = $x;
+        if $op!(present x) {
+            $ring.$push($cells, x);
+        }
+    }};
+}
+
 /// The `ta.bbw` case of `window_value` once the window is ready:
 /// `((basis + dev) - (basis - dev)) / basis * 100` with basis = sma, dev =
 /// mult * stdev (population).
@@ -1601,7 +1613,7 @@ pub(crate) fn median_arm_generic<F: FloatOps>(
     scratch: &mut [F],
     x: F,
 ) -> F {
-    ring.push_generic(cells, x);
+    push_present!(generic_op, push_generic, ring, cells, x);
     let ring = *ring;
     let cells: &[F] = cells;
     if !ring.window_ready_generic(cells) {
@@ -2154,7 +2166,7 @@ pub(crate) fn supertrend_arm_generic<F: FloatOps>(
 /// (both source types).
 #[cfg(feature = "aeneas")]
 pub(crate) fn range_arm_generic<F: FloatOps>(ring: &mut Ring, cells: &mut [F], x: F) -> F {
-    ring.push_generic(cells, x);
+    push_present!(generic_op, push_generic, ring, cells, x);
     let ring = *ring;
     let cells: &[F] = cells;
     if !ring.window_ready_generic(cells) {
@@ -2350,7 +2362,8 @@ fn vwma_independent(
     )
 }
 
-/// The `State::Hma` arm (`ta.hma(source, length)`): push the source; the
+/// The `State::Hma` arm (`ta.hma(source, length)`). Only present source
+/// observations advance either ring. For each such observation the
 /// inner series `2·wma(source, length/2) − wma(source, length)` (na unless
 /// both windows are ready and the value finite) is pushed to the second
 /// ring, whose full-window wma is the output. `$push`/`$ready`/`$last_ready`
@@ -2361,21 +2374,24 @@ macro_rules! hma_arm {
         $op:ident, $push:ident, $ready:ident, $last_ready:ident, $wml:ident, $src:expr,
         $inter:expr, $cells:expr, $x:expr
     ) => {{
-        $src.$push($cells, $x);
-        let half = ($src.cap() / 2).max(1);
-        let inter_value = if $src.$last_ready($cells, half) && $src.$ready($cells) {
-            let v = $op!(sub
-                $op!(mul $op!(two), $wml(*$src, $cells, half)),
-                $wml(*$src, $cells, $src.cap()));
-            if $op!(is_finite v) {
-                v
+        let x = $x;
+        if $op!(present x) {
+            $src.$push($cells, x);
+            let half = ($src.cap() / 2).max(1);
+            let inter_value = if $src.$last_ready($cells, half) && $src.$ready($cells) {
+                let v = $op!(sub
+                    $op!(mul $op!(two), $wml(*$src, $cells, half)),
+                    $wml(*$src, $cells, $src.cap()));
+                if $op!(is_finite v) {
+                    v
+                } else {
+                    $op!(nan)
+                }
             } else {
                 $op!(nan)
-            }
-        } else {
-            $op!(nan)
-        };
-        $inter.$push($cells, inter_value);
+            };
+            $inter.$push($cells, inter_value);
+        }
         if $inter.$ready($cells) {
             $op!(norm $wml(*$inter, $cells, $inter.cap()))
         } else {
@@ -2453,8 +2469,8 @@ macro_rules! dmi_arm {
 }
 
 /// The `ta.rising` / `ta.falling` case of `window_value` after the push:
-/// bool-valued, plain false (never na) during warm-up or with an na in the
-/// window; otherwise whether the newest cell is above (`$rising`) or below
+/// bool-valued, plain false during warm-up. When the window is full,
+/// check whether the newest cell is above (`$rising`) or below
 /// every earlier one. Returns from the enclosing function. `$ready`/`$get`
 /// are the ring methods the dictionary pairs with.
 macro_rules! rising_arm {
@@ -2925,8 +2941,13 @@ macro_rules! mfi_arm {
         } else {
             ($op!(nan), $op!(nan))
         };
+        // The source change compares adjacent bars. Each money-flow sum,
+        // like math.sum, counts present products. A missing row still
+        // affects the next change without evicting an older flow.
         *$prev = source;
-        $ring.$push($cells, up, down);
+        if $op!(present up) && $op!(present down) {
+            $ring.$push($cells, up, down);
+        }
         if $ring.$ready($cells) {
             let (mut upper, mut lower) = ($op!(zero), $op!(zero));
             let mut i = 0u32;
@@ -3013,7 +3034,7 @@ pub(crate) fn mom_roc_arm_generic<F: FloatOps>(
 /// readiness check of `window_value` in front: the extracted `ta.wma` arm.
 #[cfg(feature = "aeneas")]
 pub(crate) fn wma_arm_generic<F: FloatOps>(ring: &mut Ring, cells: &mut [F], x: F) -> F {
-    ring.push_generic(cells, x);
+    push_present!(generic_op, push_generic, ring, cells, x);
     let ring = *ring;
     let cells: &[F] = cells;
     if !ring.window_ready_generic(cells) {
@@ -3354,6 +3375,9 @@ pub(crate) fn rising_arm_generic<F: FloatOps>(
     x: F,
     rising: bool,
 ) -> F {
+    if !generic_op!(present x) {
+        return generic_op!(zero);
+    }
     ring.push_generic(cells, x);
     let ring = *ring;
     let cells: &[F] = cells;
@@ -3377,7 +3401,7 @@ pub(crate) fn mode_arm_generic<F: FloatOps>(
     scratch: &mut [F],
     x: F,
 ) -> F {
-    ring.push_generic(cells, x);
+    push_present!(generic_op, push_generic, ring, cells, x);
     let ring = *ring;
     let cells: &[F] = cells;
     if !ring.window_ready_generic(cells) {
@@ -3688,6 +3712,19 @@ fn advance_state<L: Lanes>(
                     matches!(func, TaFunc::Highest | TaFunc::HighestBars),
                     kind
                 )
+            }
+            // Comparisons require today's price. A missing observation
+            // leaves the preceding values in place for the next call.
+            TaFunc::Rising | TaFunc::Falling if arg(0).is_nan() => 0.0,
+            TaFunc::Wma
+            | TaFunc::Median
+            | TaFunc::MedianInt
+            | TaFunc::Mode
+            | TaFunc::ModeInt
+            | TaFunc::Range
+            | TaFunc::RangeInt => {
+                push_present!(f64_op, push, ring, cells, arg(0));
+                window_value(func, decl, *ring, cells, scratch)
             }
             _ => {
                 ring.push(cells, arg(0));
@@ -4176,8 +4213,8 @@ fn window_value(func: TaFunc, decl: &Decl, ring: Ring, cells: &[f64], scratch: &
         mom_roc_arm!(f64_op, get, last, ring, cells, func == TaFunc::Mom);
     }
 
-    // rising/falling are bool-valued: plain false — never na — during warm-up
-    // or when an na value sits in the window.
+    // The current observation is present. The comparison still needs
+    // length earlier observations and returns false during warm-up.
     if matches!(func, TaFunc::Rising | TaFunc::Falling) {
         rising_arm!(
             f64_op,

@@ -4268,6 +4268,27 @@ fn ta_hma_rounds_the_half_length_and_the_root_down() {
 /// `ta.hma` equals the three averages written out, bit for bit, on the chart
 /// and on requested bars, also after a week without closes.
 #[test]
+fn sparse_oscillators_hull_advances_both_windows_on_present_values() {
+    for length in ["4", "input.int(4)"] {
+        let plots = run_close(
+            &format!(
+                r#"//@version=6
+indicator("Sparse Hull")
+x = close == 0 ? na : close
+plot(ta.hma(x, {length}))"#
+            ),
+            &[1., 0., 2., 3., 4., 0., 5., 6., 0., 0., 7., 8.],
+        );
+        // The outer two-point mean needs two different inner samples.
+        // Repeating a held inner value would warm up one observation early.
+        assert_eq!(plots[0][..6], [None; 6]);
+        for (value, expected) in plots[0][6..].iter().zip([5., 6., 6., 6., 7., 8.]) {
+            assert_approx(*value, expected);
+        }
+    }
+}
+
+#[test]
 fn ta_hma_equals_its_averages_written_out() {
     let mut close: Vec<f64> = (0..600)
         .map(|i| 100.0 + (f64::from(i) * 0.17).sin() * 8.0 + f64::from(i) * 0.04)
@@ -4283,8 +4304,11 @@ fn ta_hma_equals_its_averages_written_out() {
         (60, 30, 7),
     ] {
         let hma = format!("ta.hma(close, {length})");
-        let written =
-            format!("ta.wma(2 * ta.wma(close, {half}) - ta.wma(close, {length}), {last})");
+        // A held inner average is not a new sample for the outer WMA.
+        // Compute both inner averages on every bar and mask the intermediate.
+        let written = format!(
+            "ta.wma((na(close) ? na : 2.0) * ta.wma(close, {half}) - ta.wma(close, {length}), {last})"
+        );
         let source = format!(
             "//@version=6\nindicator(\"H\")\nplot({hma})\nplot({written})\n\
              plot(request.security(syminfo.tickerid, \"1W\", {hma}))\n\
@@ -5019,12 +5043,12 @@ fn ta_rising_falling_hand_computed_with_greater_than_all_previous_rule() {
     );
     assert_eq!(plots[0], vec![f, f, f, t]);
 
-    // An na value in the window is plain false (assumed).
+    // Ignore a missing predecessor when collecting the two earlier prices.
     let plots = run_close(
         "indicator(\"RF\")\nplot(ta.rising(close, 2) ? 1 : 0)\n",
         &[1.0, f64::NAN, 3.0, 4.0],
     );
-    assert_eq!(plots[0], vec![f, f, f, f]);
+    assert_eq!(plots[0], vec![f, f, f, t]);
 }
 
 #[test]
@@ -5217,7 +5241,7 @@ fn ta_percentrank_hand_computed_and_bounded() {
 }
 
 #[test]
-fn ta_range_hand_computed_with_na_poison() {
+fn ta_range_uses_present_observations() {
     let plots = run_close(
         "indicator(\"RG\")\nplot(ta.range(close, 3))\n",
         &[1.0, 5.0, 3.0, 2.0],
@@ -5228,7 +5252,187 @@ fn ta_range_hand_computed_with_na_poison() {
         "indicator(\"RG\")\nplot(ta.range(close, 3))\n",
         &[1.0, f64::NAN, 3.0, 4.0, 5.0],
     );
-    assert_eq!(plots[0], vec![None, None, None, None, Some(2.0)]);
+    assert_eq!(plots[0], vec![None, None, None, Some(3.0), Some(2.0)]);
+}
+
+#[test]
+fn sparse_statistics_count_observations_for_fixed_input_and_series_lengths() {
+    let close = [1., 2., 4., 30., 40., 8., 3.];
+    for length in ["2", "input.int(2)", "bar_index > 10 ? 3 : 2"] {
+        let plots = run_close(
+            &format!(
+                r#"//@version=6
+indicator("Present values")
+n = {length}
+x = bar_index == 3 or bar_index == 4 ? na : close
+i = int(x)
+plot(ta.wma(x, n))
+plot(ta.median(x, n))
+plot(ta.mode(x, n))
+plot(ta.range(x, n))
+plot(ta.median(i, n))
+plot(ta.mode(i, n))
+plot(ta.range(i, n))"#
+            ),
+            &close,
+        );
+        let wma = |sum: f64| Some(sum / 3.0);
+        assert_eq!(
+            plots[0],
+            [
+                None,
+                wma(5.),
+                wma(10.),
+                wma(10.),
+                wma(10.),
+                wma(20.),
+                wma(14.)
+            ]
+        );
+        assert_eq!(
+            plots[1],
+            [
+                None,
+                Some(1.5),
+                Some(3.),
+                Some(3.),
+                Some(3.),
+                Some(6.),
+                Some(5.5)
+            ]
+        );
+        assert_eq!(
+            plots[2],
+            [
+                None,
+                Some(1.),
+                Some(2.),
+                Some(2.),
+                Some(2.),
+                Some(4.),
+                Some(3.)
+            ]
+        );
+        assert_eq!(
+            plots[3],
+            [
+                None,
+                Some(1.),
+                Some(2.),
+                Some(2.),
+                Some(2.),
+                Some(4.),
+                Some(5.)
+            ]
+        );
+        assert_eq!(
+            plots[4],
+            [
+                None,
+                Some(1.),
+                Some(3.),
+                Some(3.),
+                Some(3.),
+                Some(6.),
+                Some(5.)
+            ]
+        );
+        assert_eq!(plots[5], plots[2]);
+        assert_eq!(plots[6], plots[3]);
+    }
+}
+
+#[test]
+fn sparse_comparisons_keep_prior_values_and_require_a_current_value() {
+    let plots = run_close(
+        r#"//@version=6
+indicator("Comparisons")
+x = bar_index == 3 or bar_index == 4 ? na : close
+plot(ta.rising(x, 2) ? 1 : 0)
+plot(ta.falling(-x, 2) ? 1 : 0)"#,
+        &[1., 2., 3., 10., 20., 4., 3.],
+    );
+    assert_eq!(plots[0], [0., 0., 1., 0., 0., 1., 0.].map(Some));
+    assert_eq!(plots[1], plots[0]);
+}
+
+#[test]
+fn sparse_mfi_keeps_flows_and_uses_adjacent_bar_change() {
+    let close = [1., 2., 3., 5., 7., 6.];
+    let data = ohlcv(&close, &close, &close, &close, &[1., 1., 1., 8., 1., 1.]);
+    let plots = run_data(
+        r#"//@version=6
+indicator("Money flow")
+x = bar_index == 3 ? na : close
+plot(ta.mfi(x, 2))"#,
+        &data,
+    );
+    assert_eq!(plots[0][..4], [None, Some(75.), Some(100.), Some(100.)]);
+    // The previous source is missing, so both flow sums receive the new 7.
+    assert_approx(plots[0][4], 100. * 10. / 17.);
+    assert_approx(plots[0][5], 35.);
+}
+
+#[test]
+fn a_missing_price_is_included_only_where_the_formula_reads_it() {
+    let plots = run_close(
+        r#"//@version=6
+indicator("Inclusive windows")
+x = bar_index == 3 ? na : close
+plot(ta.swma(x))
+plot(ta.alma(x, 2, 0.5, 6))
+plot(ta.linreg(x, 2, 0))
+plot(ta.percentrank(x, 2))
+plot(ta.mom(x, 2))
+plot(ta.roc(x, 2))
+plot(ta.change(x, 2))"#,
+        &[1., 2., 4., 5., 8., 9., 10., 11.],
+    );
+    for plot in &plots[..4] {
+        assert_eq!(plot[3..5], [None, None]);
+        assert!(plot[7].is_some());
+    }
+    assert_eq!(plots[4][3..6], [None, Some(4.), None]);
+    assert_eq!(plots[5][3..6], [None, Some(100.), None]);
+    assert_eq!(plots[6], plots[4]);
+}
+
+#[test]
+fn runtime_statistics_replace_the_replayed_bar_and_recover_history_past_gaps() {
+    let program = compile(
+        r#"//@version=6
+indicator("Statistics")
+n = bar_index > 100 ? 3 : 2
+x = close == 0 ? na : close
+plot(ta.median(x,n))
+plot(ta.mode(x,n))
+plot(ta.range(x,n))
+plot(ta.wma(x,n))"#,
+    );
+    let ticks = vec![
+        tick(4, 90., false),
+        tick(4, 0., true),
+        tick(5, 3., false),
+        tick(5, 8., true),
+    ];
+    let rt = run(
+        &program,
+        &data_from_close(&[1., 2., 0., 0.]),
+        &RunOptions {
+            realtime: Some(RealtimeSim { ticks }),
+            ..RunOptions::default()
+        },
+    );
+    let hist = run(
+        &program,
+        &data_from_close(&[1., 2., 0., 0., 0., 8.]),
+        &RunOptions::default(),
+    );
+    assert!(rt.errors.is_empty() && hist.errors.is_empty());
+    assert_eq!(plot_bits(&rt), plot_bits(&hist));
+    for (plot, value) in hist.plots.iter().zip([5., 2., 6., 6.]) {
+        assert_eq!(floats(&plot.values)[5], Some(value));
+    }
 }
 
 #[test]
@@ -28552,16 +28756,23 @@ fn runtime_median_selection_matches_the_sorted_window_at_changing_lengths() {
             continue;
         }
         let window = bar + 1 - n..=bar;
-        let x: Vec<f64> = window
-            .clone()
-            .map(|i| if i % 13 == 5 { f64::NAN } else { close[i] })
+        let mut x: Vec<f64> = (0..=bar)
+            .rev()
+            .filter(|i| i % 13 != 5)
+            .take(n)
+            .map(|i| close[i])
             .collect();
+        x.reverse();
         let xi: Vec<f64> = window.map(|i| close[i].round()).collect();
         for (plot, values, func) in [
             (0usize, &x, pinewasm_hir::TaFunc::Median),
             (1, &xi, pinewasm_hir::TaFunc::MedianInt),
         ] {
-            let expected = reference(values, func);
+            let expected = if values.len() == n {
+                reference(values, func)
+            } else {
+                Value::Na
+            };
             let actual = &outcome.plots[plot].values[bar];
             let same = match (actual, &expected) {
                 (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),

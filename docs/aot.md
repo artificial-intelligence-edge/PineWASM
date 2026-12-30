@@ -94,9 +94,9 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `1d03c32e681cfbd5895a1d85426935e1c339db48b1fb0eedf3b04e1858e5c2c8` |
-| `pinewasm_aot_runtime_broker.wasm` | `dfa215338cfd1ce2faaf72c1fd23d9688f6cf09444b59d631f0e57e227ccd281` |
-| `pinewasm_aot_runtime_ta.wasm` | `5abdd21dcc6951ff7e1660c3ff43d28db269588d7de7ad3ae1c6e0c52c7971ee` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `05e807c9eb5137bfabb48e80fadf1755eed24de5844b5b94d630d1bae2fb9c2d` |
+| `pinewasm_aot_runtime_broker.wasm` | `cf3d22a83bcb9ca4ac1e97785b991897d6d90f865c0deae9aba8d3b7c1ab8d20` |
+| `pinewasm_aot_runtime_ta.wasm` | `a4c35e9891b18c80a17865366a02b4af36f33fe2d08b14beccebe51c5e5d3417` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
 dedicated hosted-CI reproducibility job then reject any byte difference from
