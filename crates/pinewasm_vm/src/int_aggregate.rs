@@ -1,7 +1,8 @@
 //! Integer collection reductions whose results never pass through a float.
 
 use crate::{
-    value_as_f64, CollectionFunc, ElemType, HeapObj, RuntimeError, RuntimeErrorKind, Value, Vm,
+    nearest_rank_index, value_as_f64, CollectionFunc, ElemType, HeapObj, RuntimeError,
+    RuntimeErrorKind, Value, Vm,
 };
 use pinewasm_hir::IntAggregate as I;
 
@@ -45,7 +46,7 @@ impl Vm {
                 }) => items.as_slice(),
                 _ => return Err(invalid()),
             },
-            I::MatrixMin | I::MatrixMax | I::MatrixMode | I::MatrixDet | I::MatrixTrace => {
+            I::MatrixMin | I::MatrixMax | I::MatrixMode | I::MatrixTrace => {
                 match self.heap.get(h) {
                     Some(HeapObj::Matrix {
                         elem_ty: ElemType::Int,
@@ -93,24 +94,6 @@ impl Vm {
                 } else {
                     None
                 }
-            }
-            I::MatrixDet => {
-                let Some(HeapObj::Matrix { rows, cols, .. }) = self.heap.get(h) else {
-                    return Err(invalid());
-                };
-                if rows != cols {
-                    return Err(self.dim_err(func, "determinant requires a square matrix", pc));
-                }
-                if rows.checked_mul(*cols) != Some(items.len()) {
-                    return Err(invalid());
-                }
-                let cells = numbers
-                    .map(|v| v.map(i128::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if cells.len() != items.len() {
-                    return Ok(Value::Na);
-                }
-                integer_determinant(cells, *rows)
             }
             I::MatrixTrace => {
                 let Some(HeapObj::Matrix { rows, cols, .. }) = self.heap.get(h) else {
@@ -204,70 +187,9 @@ impl Vm {
                         ))
                     }
                 };
-                nearest(&mut xs, pct)
+                nearest_rank_index(xs.len(), pct).map(|index| *xs.select_nth_unstable(index).1)
             }
         };
         Ok(result.map_or(Value::Na, Value::Int))
     }
-}
-
-/// The element at the 1-based rank `ceil(percentage * n / 100)`, at least 1.
-/// The rank is computed without rounding: `28.0 / 100.0 * 25.0` is a little
-/// above 7 in floating point and would select the eighth element.
-fn nearest(xs: &mut [i64], percentage: f64) -> Option<i64> {
-    if !percentage.is_finite() {
-        return None;
-    }
-    let bits = percentage.clamp(0., 100.).to_bits();
-    let exponent = u32::try_from((bits >> 52) & 0x7ff).ok()?;
-    // percentage = mantissa / 2^shift, including subnormal percentages.
-    let shift = 1075 - exponent.max(1);
-    let mantissa = (bits & ((1_u64 << 52) - 1)) | (u64::from(exponent != 0) << 52);
-    let rank = if shift > 120 {
-        // Below 2^-67 percent: the first element for any array length.
-        1
-    } else {
-        u128::from(mantissa)
-            .checked_mul(u128::try_from(xs.len()).ok()?)?
-            .div_ceil(100 << shift)
-    };
-    let index = usize::try_from(rank).ok()?.saturating_sub(1);
-    (index < xs.len()).then(|| *xs.select_nth_unstable(index).1)
-}
-
-/// Fraction-free elimination. Each pivot divides the following minor
-/// exactly, including after a row exchange. Reject an unrepresentable
-/// intermediate instead of converting a nearly singular matrix to f64.
-fn integer_determinant(mut a: Vec<i128>, n: usize) -> Option<i64> {
-    if n == 0 {
-        return Some(1);
-    }
-    let mut sign = 1_i128;
-    let mut divisor = 1_i128;
-    for col in 0..n - 1 {
-        let Some(pivot) = (col..n)
-            .filter(|&row| a[row * n + col] != 0)
-            .min_by_key(|&row| a[row * n + col].unsigned_abs())
-        else {
-            return Some(0);
-        };
-        if pivot != col {
-            for k in col..n {
-                a.swap(col * n + k, pivot * n + k);
-            }
-            sign = -sign;
-        }
-        let diagonal = a[col * n + col];
-        for row in col + 1..n {
-            let left = a[row * n + col];
-            for k in col + 1..n {
-                let value = diagonal
-                    .checked_mul(a[row * n + k])?
-                    .checked_sub(left.checked_mul(a[col * n + k])?)?;
-                a[row * n + k] = value.checked_div(divisor)?;
-            }
-        }
-        divisor = diagonal;
-    }
-    i64::try_from(sign.checked_mul(*a.last()?)?).ok()
 }

@@ -5156,15 +5156,23 @@ fn percentrank(items: &[Value], index: usize) -> f64 {
 /// `ceil(percentage/100 * n)` (1-based), clamped to `1..=n`. Empty → `NaN`.
 /// Rounding: nearest-rank ordinal `ceil(p/100 * n)`.
 fn percentile_nearest_rank(mut xs: Vec<f64>, percentage: f64) -> f64 {
-    if xs.is_empty() || !percentage.is_finite() {
+    let Some(index) = nearest_rank_index(xs.len(), percentage) else {
         return f64::NAN;
-    }
+    };
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = xs.len();
+    xs[index]
+}
+
+/// The 0-based position of the nearest rank among `n` sorted elements. The
+/// float and the integer percentile both use it, so they select the same one.
+fn nearest_rank_index(n: usize, percentage: f64) -> Option<usize> {
+    if n == 0 || !percentage.is_finite() {
+        return None;
+    }
     let p = percentage.clamp(0.0, 100.0);
     // 1-based ordinal rank; `ceil`, with rank 0 promoted to 1.
     let rank = (p / 100.0 * n as f64).ceil().max(1.0) as usize;
-    xs[rank.min(n) - 1]
+    Some(rank.min(n) - 1)
 }
 
 /// The value at `percentage` (0..=100) by linear interpolation between the two
@@ -10414,10 +10422,7 @@ impl Vm {
             // The LU-elimination family (determinant, inverse, rank) is
             // O(rows * cols * min(rows, cols)) — n^3 for square matrices —
             // so charge cells * min-dimension, not just the grid size.
-            F::MatrixDet
-            | F::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)
-            | F::MatrixInv
-            | F::MatrixRank => {
+            F::MatrixDet | F::MatrixInv | F::MatrixRank => {
                 let cells = recv_len(&args[0]).max(1);
                 let min_dim = matrix_dims(&args[0]).map_or(1, |(r, c)| r.min(c).max(1));
                 cells.saturating_mul(min_dim)

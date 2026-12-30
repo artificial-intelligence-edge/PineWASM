@@ -490,7 +490,7 @@ and give `na` for an empty (or all-`na`) array. The plain functions return
 `float` for either element type. For a receiver declared with `int` elements,
 the compiler instead emits `IntAggregate(..)` for `array.sum`, `min`, `max`,
 `range`, `mode` and `percentile_nearest_rank` and for `matrix.min`, `max`,
-`mode`, `trace` and `det`. These return an exact `int`, or `na` if the result
+`mode` and `trace`. These return an exact `int`, or `na` if the result
 does not fit in 64 bits, and reject a receiver whose elements are not `int`.
 `ArrayAbsInt` likewise builds an `array<int>`. A stored program that holds the
 plain function over an integer array keeps its float result. The `mode` tie-break chooses the smallest of the equally-frequent values.

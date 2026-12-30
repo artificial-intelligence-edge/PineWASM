@@ -1124,7 +1124,6 @@ mod tests {
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin),
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax),
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum),
-            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet),
             pinewasm_hir::CollectionFunc::ArrayAbsInt,
         ];
         for argc in [0, 1, 127, u8::MAX] {

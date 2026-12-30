@@ -20,7 +20,6 @@ fn integer_aggregate(func: CollectionFunc, elem: &Type) -> Option<CollectionFunc
         CollectionFunc::ArrayMin => IntAggregate::ArrayMin,
         CollectionFunc::ArrayMax => IntAggregate::ArrayMax,
         CollectionFunc::ArraySum => IntAggregate::ArraySum,
-        CollectionFunc::MatrixDet => IntAggregate::MatrixDet,
         _ => return None,
     };
     Some(CollectionFunc::IntAggregate(kind))

@@ -3060,9 +3060,15 @@ width := 0.5
 ```
 
 The same applies to the integer results of `array.percentile_nearest_rank` and
-of `matrix.min`, `max`, `mode`, `trace` and `det` below. The `array<int>` that
+of `matrix.min`, `max`, `mode` and `trace` below. The `array<int>` that
 `array.abs` returns for an `array<int>` accepts only `int` elements and cannot
 be assigned to an `array<float>` variable.
+
+Later calls also see an `int`. Half of an odd integer result is still a
+fraction, but an integer array stores the whole part of it, so
+`array.from(array.from(1, 4).range() / 2)` holds `1`. `ta.median` of an integer
+result is an `int`, and a method with an `int` and a `float` overload uses the
+`int` one. Convert the result with `float(...)` first to keep the fraction.
 
 **Statistics, percentiles, and binary search.** These receiver-first operations
 complete the numeric `array.*` surface:
@@ -3206,7 +3212,8 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 | `matrix.concat(id1, id2)` | `matrix<T>` | Append `id2`'s rows to `id1` (same column count); returns `id1`. |
 | `matrix.sum(id, matrix\|scalar)` / `matrix.diff(id, matrix\|scalar)` | `matrix<float>` | Elementwise (shape-checked) or scalar-broadcast add/subtract. |
 | `matrix.mult(id, matrix\|scalar)` | `matrix<float>` | Matrix product (inner-dimension check) or scalar scaling. |
-| `matrix.det(id)` / `matrix.trace(id)` | `int` for `matrix<int>`, otherwise `float` | Determinant (LU with partial pivoting; exact elimination for integers) / diagonal sum. An integer result that does not fit in 64 bits is `na`, and so is a determinant whose elimination needs more than 128 bits. |
+| `matrix.det(id)` | `float` | Determinant (LU, partial pivoting). |
+| `matrix.trace(id)` | `int` for `matrix<int>`, otherwise `float` | Diagonal sum. An integer sum that does not fit in 64 bits is `na`. |
 | `matrix.rank(id)` | `int` | Numerical rank via Gaussian elimination with partial pivoting. |
 | `matrix.row(id, row)` / `matrix.col(id, column)` | `array<T>` | Extract a row / column as a fresh shallow array; supported scalar cells keep their exact representation. Reference cells keep the same handle. User-defined cells are constructible from source (`matrix.new<MyType>()`), but handle identity through this call is tested only at VM level. Out-of-range index → error. |
 | `matrix.inv(id)` | `matrix<float>` | Inverse (Gauss-Jordan, partial pivoting); `inv(A)·A ≈ I` within `1e-3`; singular → error. |

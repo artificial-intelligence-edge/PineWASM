@@ -2111,7 +2111,6 @@ pub enum IntAggregate {
     ArrayMin,
     ArrayMax,
     ArraySum,
-    MatrixDet,
 }
 
 /// A reference-typed collection builtin (`array.*`, `map.*`, `matrix.*`). Dispatched through
@@ -2568,9 +2567,7 @@ impl CollectionFunc {
             CollectionFunc::MatrixSum => "matrix.sum",
             CollectionFunc::MatrixDiff => "matrix.diff",
             CollectionFunc::MatrixMult => "matrix.mult",
-            CollectionFunc::MatrixDet | CollectionFunc::IntAggregate(IntAggregate::MatrixDet) => {
-                "matrix.det"
-            }
+            CollectionFunc::MatrixDet => "matrix.det",
             CollectionFunc::MatrixInv => "matrix.inv",
             CollectionFunc::MatrixTrace
             | CollectionFunc::IntAggregate(IntAggregate::MatrixTrace) => "matrix.trace",
@@ -2708,8 +2705,7 @@ impl CollectionFunc {
             | F::MatrixEigenvectors
             | F::MatrixPinv
             | F::IntAggregate(
-                IntAggregate::MatrixDet
-                | IntAggregate::MatrixTrace
+                IntAggregate::MatrixTrace
                 | IntAggregate::MatrixMin
                 | IntAggregate::MatrixMax
                 | IntAggregate::MatrixMode,
@@ -2872,7 +2868,7 @@ impl CollectionFunc {
             | CollectionFunc::MatrixEigenvectors
             | CollectionFunc::MatrixPinv
             | CollectionFunc::MatrixRank
-            | CollectionFunc::IntAggregate(IntAggregate::MatrixDet | IntAggregate::MatrixTrace | IntAggregate::MatrixMin | IntAggregate::MatrixMax | IntAggregate::MatrixMode) => (1, 1),
+            | CollectionFunc::IntAggregate(IntAggregate::MatrixTrace | IntAggregate::MatrixMin | IntAggregate::MatrixMax | IntAggregate::MatrixMode) => (1, 1),
             // matrix.sort: (id, column, order) — the column/order defaults are
             // materialized by the checker, so CSIL argc is always 3.
             CollectionFunc::MatrixSort => (4, 4),
@@ -3183,8 +3179,7 @@ impl CollectionFunc {
             | CollectionFunc::MatrixPinv
             | CollectionFunc::MatrixRank
             | CollectionFunc::IntAggregate(
-                IntAggregate::MatrixDet
-                | IntAggregate::MatrixTrace
+                IntAggregate::MatrixTrace
                 | IntAggregate::MatrixMin
                 | IntAggregate::MatrixMax
                 | IntAggregate::MatrixMode,

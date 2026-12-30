@@ -119,7 +119,6 @@ fn integer_overloads_reject_mismatched_heap_tags_and_wrong_arities() {
         ("array.new_float(2, 1.0)", I::ArrayMin),
         ("array.new_float(2, 1.0)", I::ArrayRange),
         ("matrix.new<float>(1, 2, 1.0)", I::MatrixMax),
-        ("matrix.new<float>(1, 2, 1.0)", I::MatrixDet),
         ("matrix.new<float>(1, 2, 1.0)", I::MatrixTrace),
         ("matrix.new<float>(1, 2, 1.0)", I::MatrixMode),
         ("array.new_int(2, 1)", I::MatrixMin),
@@ -327,94 +326,67 @@ fn integer_abs_rejects_float_inputs_and_preserves_legacy_float_operations() {
 }
 
 #[test]
-fn integer_nearest_rank_keeps_integral_percentile_boundaries() {
-    // 28 / 100 * 25 rounds just above 7 in f64 and ceil would select 8.
-    let body = r"
-a = array.new_int()
-for i = 1 to 25
-    a.push(i)
-int rank = a.percentile_nearest_rank(28)
-plot(rank)
-plot(array.percentile_nearest_rank(a, 56.))
-plot(a.percentile_nearest_rank(28.1))
-plot(a.percentile_nearest_rank(27.9))
-";
-    assert_eq!(first_bar(body), [Some(7.), Some(14.), Some(8.), Some(7.)]);
+fn integer_and_float_nearest_ranks_select_the_same_element() {
+    use crate::Value::{Float, Int};
+    let p = compile("indicator(\"T\")\nplot(close)\n");
+    let data = data_from_close(&[1.]);
+    let mut vm = crate::Vm::new(&p, &data, &RunOptions::default()).unwrap();
+    let mut compared = 0;
+    for n in (1..=40).chain([99, 100, 101, 250]) {
+        let ints = vm
+            .call_collection(F::ArrayNewInt, &[Int(n), Int(0)], 0)
+            .unwrap();
+        let floats = vm
+            .call_collection(F::ArrayNewFloat, &[Int(n), Float(0.)], 0)
+            .unwrap();
+        // Store the values in descending order, so position and value differ.
+        for i in 0..n {
+            for (array, value) in [(&ints, Int(n - i)), (&floats, Float((n - i) as f64))] {
+                vm.call_collection(F::ArraySet, &[array.clone(), Int(i), value], 0)
+                    .unwrap();
+            }
+        }
+        for step in -4..=404 {
+            let percentage = Float(f64::from(step) / 4.);
+            let exact = vm
+                .call_collection(
+                    F::IntAggregate(I::ArrayPercentileNearestRank),
+                    &[ints.clone(), percentage.clone()],
+                    0,
+                )
+                .unwrap();
+            let float = vm
+                .call_collection(
+                    F::ArrayPercentileNearestRank,
+                    &[floats.clone(), percentage],
+                    0,
+                )
+                .unwrap();
+            let Int(value) = exact else {
+                panic!("{exact:?}");
+            };
+            assert_eq!(float, Float(value as f64), "{n} elements, step {step}");
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 44 * 409);
 }
 
 #[test]
-fn integer_determinants_keep_small_differences_between_large_products() {
+fn integer_matrix_determinants_stay_float() {
     let body = r"
-b = 9007199254740992
-m = matrix.new<int>(2, 2, b)
-m.set(0, 0, b + 1)
-m.set(1, 1, b - 1)
-int d = matrix.det(m)
-plot(d)
-m.set(0, 0, 0)
-m.set(1, 0, 1)
-m.set(0, 1, 3)
+m = matrix.new<int>(4, 4, 0)
+for i = 0 to 3
+    m.set(i, i, 1000000)
 plot(m.det())
-m.set(1, 0, 0)
-plot(m.det())
-m.set(0, 1, na)
-plot(m.det())
-p = matrix.new<int>(3, 3, 0)
-p.set(0, 1, 2)
-p.set(1, 2, -3)
-p.set(2, 0, 5)
-plot(p.det())
-plot(matrix.new<int>(1,1,b+1).det() - b)
-plot(matrix.new<int>(0,0).det())
-m.set(0,0,b)
-m.set(0,1,1)
-plot(m.det())
-// The third row is the sum of the others, so the determinant is 0, but the
-// products of the 2x2 minors do not fit in 128 bits.
-w = matrix.new<int>(3, 3, b)
-w.set(0, 1, 1)
-w.set(1, 0, 1)
-w.set(2, 0, b + 1)
-w.set(2, 1, b + 1)
-w.set(2, 2, 2 * b)
-plot(w.det())
+s = matrix.new<int>(2, 2, 1)
+s.set(0, 1, 2)
+s.set(1, 0, 3)
+plot(s.det())
+s.set(0, 1, int(na))
+plot(s.det())
 ";
-    assert_eq!(
-        first_bar(body),
-        [
-            Some(-1.),
-            Some(-3.),
-            Some(0.),
-            None,
-            Some(-30.),
-            Some(1.),
-            Some(1.),
-            None,
-            None
-        ]
-    );
-    let out = run_outcome(
-        "indicator(\"D\")\na=matrix.new<int>(1,2,3)\nplot(a.det())\n",
-        &[1.],
-        &RunOptions::default(),
-    );
-    assert_eq!(out.errors.len(), 1);
-    assert_eq!(
-        out.errors[0].kind,
-        RuntimeErrorKind::MatrixDimensionMismatch
-    );
-    let out = run_outcome(
-        "indicator(\"D\")\na=matrix.new<int>(20,20,1)\nplot(a.det())\n",
-        &[1.],
-        &RunOptions {
-            max_instructions_per_bar: 1000,
-            ..RunOptions::default()
-        },
-    );
-    assert_eq!(
-        out.errors[0].kind,
-        RuntimeErrorKind::InstructionLimitExceeded
-    );
+    assert_eq!(first_bar(body), [Some(1e24), Some(1.0 - 6.0), None]);
 }
 
 #[test]
@@ -519,8 +491,8 @@ fn integer_results_pass_through_user_functions_and_requests() {
     let body = r"
 span(array<int> xs) => xs.range()
 corner(matrix<int> cells) =>
-    int d = cells.det()
-    d + cells.trace()
+    int low = cells.min()
+    low + cells.trace()
 counts() =>
     xs = array.from(bar_index + 9007199254740993, bar_index + 9007199254740995)
     xs.min() - 9007199254740992 + xs.mode() - xs.max()
@@ -531,7 +503,7 @@ plot(near)
 plot(both)
 plot(asked)
 ";
-    assert_eq!(first_bar(body), [1., 6., -1.].map(Some));
+    assert_eq!(first_bar(body), [1., 9., -1.].map(Some));
 }
 
 #[test]
@@ -550,9 +522,12 @@ plot(a.percentile_nearest_rank(67 / 2))
 b = array.from(1, 2)
 b.push(5 / 2)
 plot(b.sum())
+// An integer array stores the whole part, and `float` keeps the fraction.
+plot(array.from(a.range() / 2).get(0))
+plot(array.from(float(a.range()) / 2).get(0))
 ";
     assert_eq!(
         first_bar(body),
-        [1.5, 1.5, 1.5, 2.5, 2.0, 2.0, 5.0].map(Some)
+        [1.5, 1.5, 1.5, 2.5, 2.0, 2.0, 5.0, 1.0, 1.5].map(Some)
     );
 }

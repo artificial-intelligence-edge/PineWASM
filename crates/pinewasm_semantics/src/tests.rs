@@ -5632,7 +5632,6 @@ fn exact_integer_aggregates_follow_the_static_receiver() {
         ("matrix", "max()"),
         ("matrix", "mode()"),
         ("matrix", "trace()"),
-        ("matrix", "det()"),
     ] {
         for (ty, expected) in [
             ("int", None),
@@ -5701,7 +5700,7 @@ fn array_abs_preserves_the_element_type() {
 }
 
 #[test]
-fn fractional_statistics_of_integers_return_float() {
+fn other_statistics_of_integers_return_float() {
     for (kind, op) in [
         ("array", "median()"),
         ("array", "avg()"),
@@ -5711,6 +5710,7 @@ fn fractional_statistics_of_integers_return_float() {
         ("array", "percentile_linear_interpolation(50)"),
         ("matrix", "median()"),
         ("matrix", "avg()"),
+        ("matrix", "det()"),
     ] {
         let size = if kind == "array" { "3" } else { "1, 3" };
         for (ty, expected) in [("float", vec![]), ("int", vec!["E0226"])] {

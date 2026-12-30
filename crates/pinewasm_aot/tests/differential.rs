@@ -7228,12 +7228,11 @@ plot(matrix.mode(m) - b)
 plot(array.abs(array.from(-b-1, -b)).get(0)-b)
 plot(array.range(a))
 plot(matrix.trace(m) - b)
-plot(matrix.new<int>(1, 1, b+1).det() - b)
 "#;
     let program = compile_csil(source);
     assert!(compile_program(&program).unwrap().layout.vm_heap_residual);
     let result = differential_program(&program, &synthetic_data(3), "integer selections");
-    let expected = [1., 1., 1., 3., 1., 1., 2., 1., 1.];
+    let expected = [1., 1., 1., 3., 1., 1., 2., 1.];
     assert_eq!(result.plots.len(), expected.len());
     for (plot, expected) in result.plots.iter().zip(expected) {
         assert_eq!(plot.values, vec![Value::Float(expected); 3]);

@@ -83,8 +83,8 @@ fn every_collection_function_has_a_decision() {
         seen += 1;
         func = next_collectionfunc(func);
     }
-    // 11 `IntAggregate` overloads and `ArrayAbsInt` bring 114 to 126.
-    assert_eq!(seen, 126);
+    // 10 `IntAggregate` overloads and `ArrayAbsInt` bring 114 to 125.
+    assert_eq!(seen, 125);
 }
 
 /// One instruction of every variant that pops at least one value. The
@@ -656,9 +656,6 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
             CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)
         }
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)) => {
             CollectionFunc::ArrayAbsInt
         }
         Some(CollectionFunc::ArrayAbsInt) => {
@@ -841,7 +838,7 @@ fn expected_collectionfunc(func: CollectionFunc) -> &'static str {
         CollectionFunc::MatrixSum => "2:Other[]",
         CollectionFunc::MatrixDiff => "2:Other[]",
         CollectionFunc::MatrixMult => "2:Other[]",
-        CollectionFunc::MatrixDet | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet) => "1:Other[]",
+        CollectionFunc::MatrixDet => "1:Other[]",
         CollectionFunc::MatrixInv => "1:Other[]",
         CollectionFunc::MatrixTrace | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace) => "1:Other[]",
         CollectionFunc::MatrixPow => "2:Other[1]",

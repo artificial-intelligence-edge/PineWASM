@@ -838,9 +838,6 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
             CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)
         }
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)) => {
-            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)
-        }
-        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)) => {
             CollectionFunc::ArrayAbsInt
         }
         Some(CollectionFunc::ArrayAbsInt) => {
