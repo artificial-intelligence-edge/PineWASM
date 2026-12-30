@@ -3500,24 +3500,20 @@ impl<'r> Analyzer<'r> {
                     choice.span = span;
                     return choice;
                 }
-                return HirExpr {
-                    kind: HirExprKind::CallPure {
-                        func: PureFunc::TimestampString,
-                        args: vec![first],
-                    },
-                    ty: Type::Int,
-                    qualifier: Qualifier::Series,
-                    span,
-                };
+                return Self::runtime_date_string(first, Qualifier::Series, span);
             }
+            let Some(InputValue::String(text)) = self.const_input_value_from_hir(&first) else {
+                if self.report_long_const_string(&first, values[0].span()) {
+                    return self.error_expr(span);
+                }
+                // The text is constant, but only the run computes it, as for
+                // a call that the compiler does not fold or a missing string.
+                // The result keeps the qualifier, like other pure calls. A
+                // place that needs the value itself still refuses it.
+                return Self::runtime_date_string(first, Qualifier::Const, span);
+            };
             self.defer_temporal_fixedness_at(&first, "timestamp", "dateString", values[0].span());
-            let parsed = self
-                .const_input_value_from_hir(&first)
-                .and_then(|value| match value {
-                    InputValue::String(value) => pinewasm_tz::parse_date_string(&value),
-                    _ => None,
-                });
-            return match parsed {
+            return match pinewasm_tz::parse_date_string(&text) {
                 Some(value) => HirExpr {
                     kind: HirExprKind::ConstInt(value),
                     ty: Type::Int,
@@ -3525,14 +3521,12 @@ impl<'r> Analyzer<'r> {
                     span,
                 },
                 None => {
-                    if !self.report_long_const_string(&first, values[0].span()) {
-                        self.error(
-                            codes::E0204,
-                            "`timestamp` date string is not a recognized calendar date",
-                            values[0].span(),
-                            "use a date such as \"1 Jan 2025 00:00 UTC\"",
-                        );
-                    }
+                    self.error(
+                        codes::E0204,
+                        "`timestamp` date string is not a recognized calendar date",
+                        values[0].span(),
+                        "use a date such as \"1 Jan 2025 00:00 UTC\"",
+                    );
                     self.error_expr(span)
                 }
             };
@@ -3622,6 +3616,19 @@ impl<'r> Analyzer<'r> {
             kind: HirExprKind::CallPure {
                 func: variant,
                 args: checked,
+            },
+            ty: Type::Int,
+            qualifier,
+            span,
+        }
+    }
+
+    /// Parse the text on the executing bar.
+    fn runtime_date_string(text: HirExpr, qualifier: Qualifier, span: Span) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::CallPure {
+                func: PureFunc::TimestampString,
+                args: vec![text],
             },
             ty: Type::Int,
             qualifier,

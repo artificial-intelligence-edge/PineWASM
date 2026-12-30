@@ -124,6 +124,69 @@ plot(timestamp(bar_index==0 ? na : s))
 }
 
 #[test]
+fn constant_text_that_is_not_folded_is_parsed_by_the_run() {
+    let p = program(
+        r#"
+const string slashes="1970-01/02"
+fixed=str.replace(slashes, "/", "-")
+string d=na
+const int day=timestamp(fixed)
+parse(string text) => timestamp(text)
+plot(timestamp(str.replace("1970-01/02", "/", "-")))
+plot(day)
+plot(timestamp(dateString=str.substring("on 1970-01-03", 3)))
+plot(parse(str.trim(" 1970-01-02 ")))
+plot(timestamp(d))
+plot(na(parse(d)) ? 1 : 0)
+"#,
+    );
+    let out = run(&p, &RunOptions::default());
+    assert!(out.runtime_errors.is_empty(), "{:?}", out.runtime_errors);
+    let day = Value::Float(86_400_000.);
+    for (plot, want) in [
+        day.clone(),
+        day.clone(),
+        Value::Float(172_800_000.),
+        day,
+        Value::Na,
+        Value::Float(1.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(out.plots[plot].values, vec![want; 4], "plot {plot}");
+    }
+}
+
+#[test]
+fn unfolded_constant_text_reports_errors_where_they_are_known() {
+    let source = |body: &str| format!("//@version=6\nindicator('dates')\n{body}\n");
+    // The run parses the text, so the run reports a bad date.
+    let p = program("plot(timestamp(str.replace('2023-02/29', '/', '-')))");
+    let out = run(&p, &RunOptions::default());
+    assert_eq!(out.runtime_errors[0].kind, RuntimeErrorKind::Unsupported);
+    assert_eq!(out.runtime_errors[0].bar_index, Some(0));
+    for (body, code) in [
+        // The compiler knows this text.
+        ("plot(timestamp('2023-02-' + '29'))", "E0204"),
+        // An input default needs the value, not only a constant qualifier.
+        (
+            "plot(input.time(timestamp(str.replace('1970-01/02', '/', '-'))))",
+            "E0230",
+        ),
+        ("string d = na\nplot(input.time(timestamp(d)))", "E0230"),
+    ] {
+        let result = compile(&source(body), CompileOptions::default());
+        let codes: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter_map(|d| d.code.as_deref())
+            .collect();
+        assert!(!result.success && codes == [code], "{body}: {codes:?}");
+    }
+}
+
+#[test]
 fn a_reassigned_series_and_its_history_flow_through_a_function() {
     let p = program(
         r#"

@@ -810,15 +810,19 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   arithmetic (month carry, day count, seconds/milliseconds products), in debug
   and release builds alike; out-of-range month/day roll over (assumed).
 - **`timestamp(dateString)`** parses constant text at compile time, so it
-  can supply the default for `input.time`. For other strings the result
-  is a `series int`. Parsing uses UTC for a missing zone and midnight
+  can supply the default for `input.time`. Constant text that the compiler
+  does not fold, such as a `str.replace` result, is parsed during the run and
+  gives a `const int` that an input default cannot use. For other strings the
+  result is a `series int`. Parsing uses UTC for a missing zone and midnight
   for a missing clock. Neither default depends on the chart.
   Accepted forms include `2024-01-01`, `2024-01-01 09:30`,
   `2024-01-01T09:30:00Z`, `2024-01-01T09:30+05:30`,
   `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
   In the weekday form the name must match the local calendar date.
-  Invalid calendar dates in literals produce `E0204`. A missing runtime
-  string gives `na`. An unrecognized runtime date or zone stops execution
+  A two-digit year is read literally, so `1 Jan 24` is in the year 24.
+  Fractional seconds are not supported.
+  Invalid calendar dates in text known to the compiler produce `E0204`. A
+  missing string gives `na`. An unrecognized runtime date or zone stops execution
   with `Unsupported` at the call site.
 - **`ticker.*`** — the nine interface functions (`new`/`modify`/
   `heikinashi`/`kagi`/`linebreak`/`pointfigure`/`renko`/`standard`/`inherit`)
