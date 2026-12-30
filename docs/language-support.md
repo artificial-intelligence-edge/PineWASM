@@ -686,10 +686,15 @@ length and position count Unicode **code points**. The case conversions
 The indexed fields in `str.format` and formatted `log.*` messages share
 the same rules. A numeric `{0}` groups thousands and rounds to at most
 three fractional digits. For example, `str.format("{0}", 1234.56789)`
-returns `"1,234.568"`. Use `str.tostring` for its separate numeric defaults.
+returns `"1,234.568"`. A negative number that rounds to zero keeps its sign,
+so `{0}` with `-0.0001` gives `"-0"`. Use `str.tostring` for its separate
+numeric defaults, which round to eight digits and never give `"-0"`.
 The formatter also supports `number` patterns, English `date` and `time`
 fields in UTC for integer milliseconds, and `choice` fields with up to
-16 levels of nesting. See [coverage](pine-v6-coverage.md) for the limits.
+16 levels of nesting. A `{` that does not open a valid field is literal text,
+and the fields after it still work: `"{\"qty\":{0}}"` fills `{0}`. Two closing
+braces in a row, `}}`, write one brace, so put a space between the closing
+braces of nested JSON groups or double each one. See [coverage](pine-v6-coverage.md) for the limits.
 
 `str.match` uses Rust's
 `fancy-regex` engine to return the first matched substring, including

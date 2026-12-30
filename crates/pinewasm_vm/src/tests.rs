@@ -7680,6 +7680,87 @@ fn str_format_unsupported_or_malformed_placeholders_stay_verbatim() {
     );
 }
 
+// A `{` that opens no field is one literal character. The fields after it
+// and inside it still take their arguments.
+#[test]
+fn str_format_and_logs_fill_fields_inside_literal_braces() {
+    let src = r#"//@version=6
+indicator("JSON")
+log.info("{\"side\":\"{0}\",\"qty\":{1}}", "buy", 2)
+log.info("range { from {0} to {1}", 1, 2)
+log.info("{\"a\": {\"b\": {0}, \"c\": [{1}, {2}] } }", 1.5, 2, true)
+log.info("{ { {0} } {1", 1, 2)
+log.info("} {0} { x } {9} {-1} {} { 0} {0}", 7)
+log.info("{0,choice,2#bad|1#{1}} {0,choice,0#few|1<{1}} {1,number,0.0}", 3, 4)
+log.info("{0,choice,2#a|1#{0,choice,oops {1}}} {1}", 3, 4)
+log.info("{ '{0}' it''s {0} } {{0}} {{{0}}}", 5)
+log.info("{ don't {0}", 5)
+plot(str.format("{\"q\":{0}}", 2) == "{\"q\":2}" ? 1 : 0)
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.plots[0].values[0], Value::Float(1.0));
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            r#"{"side":"buy","qty":2}"#,
+            "range { from 1 to 2",
+            r#"{"a": {"b": 1.5, "c": [2, true] } }"#,
+            "{ { 1 } {1",
+            "} 7 { x } {9} {-1} {} { 0} 7",
+            "{0,choice,2#bad|1#4} 4 4.0",
+            "{0,choice,2#a|1#{0,choice,oops 4}} 4",
+            "{ {0} it's 5 } {0} {5}",
+            "{ dont {0}",
+        ]
+    );
+}
+
+// Each of these took time proportional to the square of its length when a
+// failed group was scanned again from every brace inside it.
+#[test]
+fn str_format_scans_hostile_literal_braces_in_linear_time() {
+    let levels = 100_000;
+    let check = |fmt: String, want: &str| {
+        let out = crate::format::format_placeholders(&fmt, &[Value::Int(7)], |out, value, _| {
+            assert_eq!(*value, Value::Int(7));
+            out.push('7');
+            Ok::<_, ()>(true)
+        })
+        .unwrap();
+        assert!(out == want, "{}", &out[..80.min(out.len())]);
+    };
+    for (open, close) in [
+        ("{ ", " }"),
+        ("{ ", ""),
+        ("{a,", " }"),
+        ("{0,", " }"),
+        ("{0,choice,1#x|0#", "}"),
+        ("{0,choice,1#x|0#", ""),
+        ("{0,choice,0#", "|0#}"),
+    ] {
+        let (head, tail) = (open.repeat(levels), close.repeat(levels));
+        check(format!("{head}{{0}}{tail}"), &format!("{head}7{tail}"));
+    }
+}
+
+#[test]
+fn numbers_that_round_to_zero_keep_the_sign_only_in_message_fields() {
+    let src = r#"//@version=6
+indicator("Zero")
+float x = -0.0001
+float tiny = -0.000000001
+log.info("{0} {1} {0,number,0.00} {2} {3}", x, tiny, 0.0, 0)
+log.info(str.tostring(x) + " " + str.tostring(tiny) + " " + str.tostring(0.0 * -1))
+plot(close)
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.logs[0].message, "-0 -0 -0.00 0 0");
+    assert_eq!(result.logs[1].message, "-0.0001 0 0");
+}
+
 #[test]
 fn str_format_na_format_string_is_na() {
     // An na format string propagates to na (bare na adopts the string

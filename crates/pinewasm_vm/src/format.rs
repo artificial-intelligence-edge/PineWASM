@@ -616,13 +616,17 @@ pub(crate) enum Pattern<'a> {
 // str.tostring is independent.
 const MESSAGE_NUMBER: &str = "#,##0.###";
 
+const MAX_CHOICE_DEPTH: usize = 16;
+
 /// Substitute plain, numeric, UTC timestamp and choice placeholders in a format string
 /// with stringified args (see `placeholder` for the `MessageFormat`
 /// subset). Apostrophes quote literal text (`'{'` is a `{`, `''` an
-/// apostrophe), and `{{`/`}}` escape literal braces. Out-of-range indices, malformed
-/// bodies, and unsupported format types are left verbatim — Java throws on
-/// most of those; degrading to the literal text keeps rendering total. `na`
-/// args stringify to `"NaN"`.
+/// apostrophe), and `{{`/`}}` escape literal braces. A `{` that opens no valid
+/// field (an out-of-range index, a malformed body, an unsupported type or no
+/// closing brace) is literal text, and the scan continues with the next
+/// character. Java throws on most of those; copying the brace keeps rendering
+/// total and still fills the fields inside a JSON-like group. `na` args
+/// stringify to `"NaN"`.
 /// The callback returns false without writing when the argument type
 /// cannot use the pattern. Keep the complete original field in that case.
 pub(crate) fn format_placeholders<E>(
@@ -635,6 +639,33 @@ pub(crate) fn format_placeholders<E>(
     Ok(out)
 }
 
+/// Every closed `{` outside quoted text with its `}`, in opening order. One
+/// pass finds them all, so nested groups that turn out to be literal are not
+/// scanned again. Two successive apostrophes leave the quote state unchanged.
+fn brace_pairs(fmt: &str) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    let mut open = Vec::new();
+    let mut quoted = false;
+    for (at, byte) in fmt.bytes().enumerate() {
+        match byte {
+            b'\'' => quoted = !quoted,
+            _ if quoted => {}
+            b'{' => {
+                open.push(pairs.len());
+                pairs.push((at, usize::MAX));
+            }
+            b'}' => {
+                if let Some(index) = open.pop() {
+                    pairs[index].1 = at;
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs.retain(|(_, close)| *close != usize::MAX);
+    pairs
+}
+
 // A choice may itself contain placeholders. Use one output buffer, and
 // bound rescans and stack growth even for deeply nested input text.
 fn format_into<E>(
@@ -645,9 +676,19 @@ fn format_into<E>(
     depth: usize,
 ) -> Result<(), E> {
     let bytes = fmt.as_bytes();
+    let mut pairs = brace_pairs(fmt).into_iter().peekable();
+    // Closing braces of the enclosing choice fields that stay literal. They
+    // count toward the nesting limit, which bounds how often their arms are
+    // parsed again.
+    let mut literal_choices: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
+            b'}' if literal_choices.last() == Some(&i) => {
+                literal_choices.pop();
+                out.push('}');
+                i += 1;
+            }
             // In format strings an apostrophe starts or ends a quoted
             // section: text between two apostrophes is copied literally, so `'{'` writes a
             // `{`, and `''` writes one apostrophe, inside or outside a quoted
@@ -677,30 +718,38 @@ fn format_into<E>(
                 out.push('{');
                 i += 2;
             }
-            b'}' if i + 1 < bytes.len() && bytes[i + 1] == b'}' => {
+            b'}' if bytes.get(i + 1) == Some(&b'}') && literal_choices.last() != Some(&(i + 1)) => {
                 out.push('}');
                 i += 2;
             }
             b'{' => {
-                let Some(len) = boundary(&fmt[i + 1..], '}') else {
-                    out.push_str(&fmt[i..]);
-                    break;
-                };
-                let end = i + 1 + len;
-                let body = &fmt[i + 1..end];
-                let literal = &fmt[i..=end];
-                if let Some((value, pattern)) = placeholder(body)
-                    .and_then(|(index, pattern)| subs.get(index).map(|value| (value, pattern)))
-                {
-                    if !append(out, value, pattern)? {
-                        out.push_str(literal);
+                while pairs.next_if(|(open, _)| *open < i).is_some() {}
+                if let Some((_, end)) = pairs.next_if(|(open, _)| *open == i) {
+                    let body = &fmt[i + 1..end];
+                    if let Some((value, pattern)) = placeholder(body)
+                        .and_then(|(index, pattern)| subs.get(index).map(|value| (value, pattern)))
+                    {
+                        if !append(out, value, pattern)? {
+                            out.push_str(&fmt[i..=end]);
+                        }
+                        i = end + 1;
+                        continue;
                     }
-                } else if let Some(result) = choice_message(body, subs, depth) {
-                    format_into(out, result, subs, append, depth + 1)?;
-                } else {
-                    out.push_str(literal);
+                    if let Some((index, style)) = choice(body) {
+                        let depth = depth + literal_choices.len();
+                        let arm = (depth < MAX_CHOICE_DEPTH)
+                            .then(|| choose(style, subs.get(index)?))
+                            .flatten();
+                        if let Some(arm) = arm {
+                            format_into(out, arm, subs, append, depth + 1)?;
+                            i = end + 1;
+                            continue;
+                        }
+                        literal_choices.push(end);
+                    }
                 }
-                i = end + 1;
+                out.push('{');
+                i += 1;
             }
             _ => {
                 // Copy one UTF-8 character.
@@ -796,14 +845,27 @@ fn choose<'a>(mut style: &'a str, value: &Value) -> Option<&'a str> {
     }
 }
 
-fn choice_message<'a>(body: &'a str, subs: &[Value], depth: usize) -> Option<&'a str> {
-    const MAX_CHOICE_DEPTH: usize = 16;
-    let (index, spec) = body.split_once(',')?;
-    let (kind, style) = spec.split_once(',')?;
-    if depth == MAX_CHOICE_DEPTH || !kind.trim().eq_ignore_ascii_case("choice") {
-        return None;
+/// The argument index of a field body and the text after its comma, if any.
+/// Stop at the first character that cannot belong to an index, so a long
+/// literal group is not searched for a comma.
+fn field_index(body: &str) -> Option<(usize, Option<&str>)> {
+    let end = body
+        .find(|ch: char| ch != '+' && !ch.is_ascii_digit())
+        .unwrap_or(body.len());
+    let index = body[..end].parse().ok()?;
+    match &body[end..] {
+        "" => Some((index, None)),
+        rest => Some((index, Some(rest.strip_prefix(',')?))),
     }
-    choose(style, subs.get(index.parse::<usize>().ok()?)?)
+}
+
+/// The index and style of a `choice` field body.
+fn choice(body: &str) -> Option<(usize, &str)> {
+    let (index, spec) = field_index(body)?;
+    let (kind, style) = spec?.split_once(',')?;
+    kind.trim()
+        .eq_ignore_ascii_case("choice")
+        .then_some((index, style))
 }
 
 /// Parse one `{…}` placeholder body (the text between the braces) for
@@ -816,11 +878,7 @@ fn choice_message<'a>(body: &'a str, subs: &[Value], depth: usize) -> Option<&'a
 /// the text verbatim — for malformed or out-of-range indices and for
 /// unknown modifiers. Named date and time styles use English UTC patterns.
 fn placeholder(body: &str) -> Option<(usize, Option<Pattern<'_>>)> {
-    let (index, spec) = match body.split_once(',') {
-        Some((index, spec)) => (index, Some(spec)),
-        None => (body, None),
-    };
-    let index = index.parse::<usize>().ok()?;
+    let (index, spec) = field_index(body)?;
     let Some(spec) = spec else {
         return Some((index, None));
     };
