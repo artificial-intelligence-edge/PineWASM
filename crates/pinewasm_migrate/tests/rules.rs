@@ -245,8 +245,8 @@ fn c2_unpaired_levels_are_untouched() {
 #[test]
 fn c3_only_the_missing_margin_is_added() {
     golden(
-        "//@version=5\nstrategy(\"C3 short only\", margin_short = 30)\n",
-        "//@version=6\nstrategy(\"C3 short only\", margin_short = 30, margin_long = 0)\n",
+        "//@version=5\nstrategy(\"C3 short only\", margin_short = 30)\nplot(close)\n",
+        "//@version=6\nstrategy(\"C3 short only\", margin_short = 30, margin_long = 0)\nplot(close)\n",
         Compile::Yes,
     );
 }
