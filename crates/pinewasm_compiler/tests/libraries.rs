@@ -2344,3 +2344,62 @@ fn input_defaults_inside_imported_code_track_private_helpers() {
         );
     }
 }
+
+#[test]
+fn methods_and_overloads_accept_records_named_like_drawings() {
+    let source = r#"//@version=6
+indicator("Dispatch")
+type line
+    float n
+method total(array<line> this) => this.get(0).n
+method total(matrix<line> this) => this.get(0, 0).n + 10
+method total(map<int, line> this) => this.get(1).n + 20
+method size(array<line> this) => 77
+f(line x) => x.n + 30
+f(array<line> x) => x.get(0).n + 40
+f(int x) => x + 50
+x = line.new(2)
+xs = array.new<line>()
+xs.push(x)
+grid = matrix.new<line>(1, 1, x)
+table_ = map.new<int, line>()
+table_.put(1, x)
+plot(xs.total())
+plot(grid.total())
+plot(table_.total())
+plot(xs.size())
+plot(f(x))
+plot(f(xs))
+plot(f(1))
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [2., 12., 22., 77., 32., 42., 51.].map(Value::Float)
+    );
+}
+
+#[test]
+fn a_record_overload_does_not_accept_the_real_drawing() {
+    let library = "//@version=6\nlibrary(\"Draw\")\nexport real() => line.new(0, 0, 1, 1)\n";
+    let source = r#"//@version=6
+indicator("Dispatch")
+import me/Draw/1 as draw
+type line
+    float n
+f(line x) => x.n
+f(int x) => x + 1.0
+real = draw.real()
+plot(f(real))
+"#;
+    let libraries = [("me/Draw/1".to_owned(), library.to_owned())];
+    let result = compile_with_libraries(source, &libraries, CompileOptions::default());
+    assert!(!result.success);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code.as_deref() == Some("E0224")),
+        "{:?}",
+        result.diagnostics
+    );
+}

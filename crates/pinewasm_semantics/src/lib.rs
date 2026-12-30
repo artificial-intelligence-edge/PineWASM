@@ -1288,6 +1288,48 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The type a signature declares, spelled as [`Self::value_type_key`]
+    /// spells a value of it. A script writes an imported type through its
+    /// alias and a record that shadows a drawing by its own name, while a value
+    /// carries the qualified identity. The names in a library's own signatures
+    /// are already qualified and stay the same.
+    pub(crate) fn declared_type_key(&self, ty: &ast::FieldType) -> String {
+        let mut ty = ty.clone();
+        self.qualify_library_type(&mut ty);
+        fmt_field_type_key(&ty)
+    }
+
+    /// How well arguments of the given (possibly unknown) `types` match `def`'s
+    /// declared parameter types: 2 for each exact match, 1 for each `int`
+    /// argument to a `float` parameter, nothing when either side's type is
+    /// unknown, and `None` for a known mismatch.
+    pub(crate) fn overload_type_score(
+        &self,
+        def: &ast::FuncDef,
+        args: &[ast::CallArg],
+        types: &[Option<Type>],
+    ) -> Option<u32> {
+        let mut score = 0;
+        for (index, arg) in args.iter().enumerate() {
+            let Some(declared) = param_for_arg(def, index, arg).and_then(|p| p.ty.as_ref()) else {
+                continue;
+            };
+            let Some(actual) = &types[index] else {
+                continue;
+            };
+            let declared = self.declared_type_key(declared);
+            let actual = Self::value_type_key(actual);
+            if declared == actual {
+                score += 2;
+            } else if declared == "float" && actual == "int" {
+                score += 1;
+            } else {
+                return None;
+            }
+        }
+        Some(score)
+    }
+
     fn qualify_library_signatures(&mut self) {
         for unit_index in 0..self.libs.units.len() {
             let mut unit = self.libs.units[unit_index].clone();
@@ -3280,36 +3322,6 @@ mod param_index_for_arg_tests {
             }
         }
     }
-}
-
-/// How well arguments of the given (possibly unknown) `types` match `def`'s
-/// declared parameter types: 2 for each exact match, 1 for each `int`
-/// argument to a `float` parameter, nothing when either side's type is
-/// unknown, and `None` for a known mismatch.
-fn overload_type_score(
-    def: &ast::FuncDef,
-    args: &[ast::CallArg],
-    types: &[Option<Type>],
-) -> Option<u32> {
-    let mut score = 0;
-    for (index, arg) in args.iter().enumerate() {
-        let Some(declared) = param_for_arg(def, index, arg).and_then(|p| p.ty.as_ref()) else {
-            continue;
-        };
-        let Some(actual) = &types[index] else {
-            continue;
-        };
-        let declared = fmt_field_type_key(declared);
-        let actual = Analyzer::value_type_key(actual);
-        if declared == actual {
-            score += 2;
-        } else if declared == "float" && actual == "int" {
-            score += 1;
-        } else {
-            return None;
-        }
-    }
-    Some(score)
 }
 
 /// The type of `expr` when it is built from literals alone and is well typed:

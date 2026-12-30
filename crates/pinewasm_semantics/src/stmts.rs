@@ -1241,7 +1241,16 @@ impl<'r> Analyzer<'r> {
     /// declared on `array<float>` (or a UDT) is found from a value of that type.
     pub(crate) fn value_type_key(ty: &Type) -> String {
         match ty {
+            // `describe` shortens the name of a shadowing record for messages.
+            // Dispatch needs its identity, also inside a collection.
             Type::Object(name) => name.clone(),
+            Type::Array(elem) => format!("array<{}>", Self::value_type_key(elem)),
+            Type::Matrix(elem) => format!("matrix<{}>", Self::value_type_key(elem)),
+            Type::Map(key, value) => format!(
+                "map<{}, {}>",
+                Self::value_type_key(key),
+                Self::value_type_key(value)
+            ),
             other => other.describe(),
         }
     }

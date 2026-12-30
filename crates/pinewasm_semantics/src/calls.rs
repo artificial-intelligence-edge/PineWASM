@@ -1168,7 +1168,7 @@ impl<'r> Analyzer<'r> {
             .collect();
         let scored: Vec<(usize, u32)> = fitting
             .iter()
-            .filter_map(|&i| Some((i, overload_type_score(&defs[i], args, &types)?)))
+            .filter_map(|&i| Some((i, self.overload_type_score(&defs[i], args, &types)?)))
             .collect();
         let Some(top) = scored.iter().map(|&(_, score)| score).max() else {
             return Err(OverloadMiss::NoneFits);
@@ -1186,8 +1186,11 @@ impl<'r> Analyzer<'r> {
             let mut declared = scored
                 .iter()
                 .map(|&(i, _)| param_for_arg(&defs[i], j, arg).and_then(|p| p.ty.as_ref()));
-            let first = declared.next().flatten().map(fmt_field_type_key);
-            if declared.any(|ty| ty.map(fmt_field_type_key) != first) {
+            let first = declared
+                .next()
+                .flatten()
+                .map(|ty| self.declared_type_key(ty));
+            if declared.any(|ty| ty.map(|ty| self.declared_type_key(ty)) != first) {
                 return Err(OverloadMiss::Ambiguous);
             }
         }
