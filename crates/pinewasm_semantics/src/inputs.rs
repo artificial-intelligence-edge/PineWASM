@@ -2711,59 +2711,12 @@ impl<'r> Analyzer<'r> {
         seconds.checked_mul(1_000)
     }
 
-    /// The epoch-millisecond instant of the wall-clock reading `fields`
-    /// (`year, month, day, hour, minute, second`) in `timezone`, as the
-    /// interpreter's `timestamp(timezone, ...)` reads it, or `None` when the
-    /// fields overflow or PineWASM does not know the timezone.
-    pub(crate) fn epoch_ms_in_timezone(fields: [i64; 6], timezone: &str) -> Option<i64> {
-        let local = Self::epoch_ms_from_civil(fields, 0)?;
-        // As the interpreter: `na` (not folded) where converting could
-        // leave i64.
-        const MARGIN: i64 = 2 * 86_400_000;
-        if local <= i64::MIN + MARGIN || local >= i64::MAX - MARGIN {
-            return None;
-        }
-        let zone = pinewasm_tz::resolve(timezone)?;
-        Some(Self::utc_from_local_ms(&zone, local))
-    }
-
     /// `pinewasm_vm`'s `utc_from_local_ms`: the instant of an
     /// epoch-millisecond wall-clock reading of `zone`.
     pub(crate) fn utc_from_local_ms(zone: &pinewasm_tz::TimeZone<'_>, local: i64) -> i64 {
         zone.utc_from_local(local.div_euclid(1000))
             .saturating_mul(1000)
             .saturating_add(local.rem_euclid(1000))
-    }
-
-    /// The offset of a timezone already checked to be `±hh:mm` in range.
-    pub(crate) fn fixed_timezone_offset_seconds(timezone: &str) -> i64 {
-        let timezone = timezone.trim();
-        let rest = timezone
-            .strip_prefix("UTC")
-            .or_else(|| timezone.strip_prefix("GMT"))
-            .unwrap_or(timezone);
-        if rest.is_empty() {
-            return 0;
-        }
-        let (sign, digits) = match rest.as_bytes().first() {
-            Some(b'+') => (1, &rest[1..]),
-            Some(b'-') => (-1, &rest[1..]),
-            _ => return 0,
-        };
-        let (hours, minutes) = match digits.split_once(':') {
-            Some((hours, minutes)) => (hours, minutes),
-            None if digits.len() <= 2 => (digits, "0"),
-            None if digits.len() == 4 && digits.is_char_boundary(2) => (&digits[..2], &digits[2..]),
-            None => return 0,
-        };
-        match (hours.parse::<i64>(), minutes.parse::<i64>()) {
-            (Ok(hours), Ok(minutes))
-                if (0..=14).contains(&hours) && (0..=59).contains(&minutes) =>
-            {
-                sign * (hours * 3_600 + minutes * 60)
-            }
-            _ => 0,
-        }
     }
 
     /// Evaluate one input argument as a compile-time constant of the kind's

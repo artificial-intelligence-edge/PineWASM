@@ -13961,6 +13961,19 @@ impl Vm {
                     _ => Value::Na,
                 }
             }
+            PureFunc::TimestampString => match &args[0] {
+                Value::String(text) => {
+                    Value::Int(pinewasm_tz::parse_date_string(text).ok_or_else(|| {
+                        self.fail(
+                            RuntimeErrorKind::Unsupported,
+                            "timestamp date string is not a recognized calendar date or timezone"
+                                .into(),
+                            pc,
+                        )
+                    })?)
+                }
+                _ => Value::Na,
+            },
             // timestamp(year, month, day, hour, minute, second): six ints (UTC
             // overload). Any na field yields na; i64 overflow yields na.
             PureFunc::Timestamp => Self::eval_timestamp(&args[..6], 0),

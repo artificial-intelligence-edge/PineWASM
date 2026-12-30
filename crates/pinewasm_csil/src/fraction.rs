@@ -386,6 +386,7 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         // All six operands are whole numbers.
         PureFunc::Timestamp => true,
         // Operand 0 is the timezone; operands 1 and up are whole numbers.
+        PureFunc::TimestampString => false,
         PureFunc::TimestampTz => operand >= 1,
 
         // Take the value as a number, fraction included ([`classify`]).

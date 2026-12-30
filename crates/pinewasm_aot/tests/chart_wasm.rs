@@ -4422,3 +4422,31 @@ plot(label.get_y(survivor))
 "#;
     assert_source_matches(source, &RunOptions::default(), &[1, 2, 5]);
 }
+
+#[test]
+fn runtime_timestamp_strings_match_linked_chart_wasm() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Runtime dates")
+s = input.string("1 Jan 1970")
+plot(timestamp(bar_index < 2 ? "1970-01-02T00:00:00Z" : s))
+plot(timestamp("1970-01-0" + str.tostring(bar_index + 1)))
+"#,
+    );
+    assert!(pinewasm_aot::compile_standalone_program(&program).is_err());
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let data = synthetic_data(4);
+    for (text, outcome) in [
+        ("3 Nov 2024 01:30 America/New_York", Agreement::Finished),
+        ("Wed, 31 Dec 1969 23:59:59 +0000", Agreement::Finished),
+        ("2024-01-01T12:34:56-05:00", Agreement::Finished),
+        ("2023-02-29", Agreement::Stopped),
+    ] {
+        let mut options = RunOptions::default();
+        options.inputs.insert(0, InputValue::String(text.into()));
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, text), outcome);
+    }
+}

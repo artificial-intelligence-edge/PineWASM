@@ -795,7 +795,7 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   every execution. Bucketing by `floor(time_ms / (tf_seconds × 1000))` is not used
   for this call.
   With no argument, `timeframe.in_seconds()` measures the chart timeframe.
-- **`timestamp(...)`** is a `CALL_PURE` builtin with two overloads,
+- **`timestamp(...)`** has two numeric overloads,
   selected by the first argument's type, or by the argument names in a named
   call: `timestamp(year, month, day, hour = 0, minute = 0, second = 0)` (UTC)
   and `timestamp(timezone, year, month, day, hour = 0, minute = 0, second = 0)`
@@ -808,7 +808,18 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   the run. An `na`
   field yields `na`, and so does i64 overflow at any step of the calendar
   arithmetic (month carry, day count, seconds/milliseconds products), in debug
-  and release builds alike; out-of-range month/day roll over (assumed). The date-string overload is a deferred matrix gap.
+  and release builds alike; out-of-range month/day roll over (assumed).
+- **`timestamp(dateString)`** parses constant text at compile time, so it
+  can supply the default for `input.time`. For other strings the result
+  is a `series int`. Parsing uses UTC for a missing zone and midnight
+  for a missing clock. Neither default depends on the chart.
+  Accepted forms include `2024-01-01`, `2024-01-01 09:30`,
+  `2024-01-01T09:30:00Z`, `2024-01-01T09:30+05:30`,
+  `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
+  In the weekday form the name must match the local calendar date.
+  Invalid calendar dates in literals produce `E0204`. A missing runtime
+  string gives `na`. An unrecognized runtime date or zone stops execution
+  with `Unsupported` at the call site.
 - **`ticker.*`** — the nine interface functions (`new`/`modify`/
   `heikinashi`/`kagi`/`linebreak`/`pointfigure`/`renko`/`standard`/`inherit`)
   are `CALL_PURE` builtins returning a **deterministic canonical ticker-id

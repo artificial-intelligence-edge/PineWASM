@@ -1,10 +1,6 @@
-//! `timestamp(dateString)` ISO 8601 forms.
-//!
-//! `dateString` takes an ISO 8601 string of the shape `YYYY-MM-DDThh:mm:ss±hh:mm`,
-//! and date-only strings such as `"2020-02-20"` are accepted. The expected epoch
-//! values below are computed by hand from the ISO 8601 shape above.
-//! Forms outside that shape (`Z`, a weekday prefix, a space instead of `T`)
-//! stay rejected.
+//! `timestamp(dateString)` calendar validation, ISO 8601 clocks and RFC
+//! 2822 weekdays. String dates must denote valid civil dates even though
+//! numeric calendar fields can roll over.
 
 use pinewasm_compiler::{compile, compile_and_run, CompileOptions, InputValue, MarketData};
 use pinewasm_compiler::{RunOptions, Value};
@@ -40,6 +36,17 @@ fn iso_date_only_strings_fold_to_utc_midnight() {
         ("2024-02-29", 1_709_164_800_000),
         ("1970-01-01", 0),
         ("1969-12-31", -DAY_MS),
+    ] {
+        assert_eq!(input_time_default(date), Ok(expected), "{date}");
+    }
+}
+
+#[test]
+fn a_space_before_a_minute_clock_folds_to_a_utc_time_input() {
+    for (date, expected) in [
+        ("2025-03-24 10:00", 1_742_810_400_000),
+        ("2023-11-15 00:00", NOV_15_2023),
+        ("1969-12-31 23:59", -MINUTE_MS),
     ] {
         assert_eq!(input_time_default(date), Ok(expected), "{date}");
     }
@@ -113,13 +120,146 @@ fn previously_accepted_date_strings_are_unchanged() {
 }
 
 #[test]
+fn zero_offset_designator_and_matching_weekdays_fold_to_const_ints() {
+    for (date, expected) in [
+        ("2023-11-15T00:00:00Z", NOV_15_2023),
+        (
+            "2023-11-15T09:30Z",
+            NOV_15_2023 + 9 * HOUR_MS + 30 * MINUTE_MS,
+        ),
+        ("Wed, 15 Nov 2023 00:00:00 +0000", NOV_15_2023),
+        ("Mon, 01 Jan 2024 00:00:00 +0000", 1_704_067_200_000),
+        ("Thu, 1 Jan 1970 00:00 +0000", 0),
+        ("wed, 31 dec 1969 23:59:59 +0000", -1000),
+        // The weekday belongs to the local date on both sides of midnight.
+        (
+            "Thu, 01 Jan 1970 00:00 +0530",
+            -5 * HOUR_MS - 30 * MINUTE_MS,
+        ),
+        ("Wed, 31 Dec 1969 23:30 -0500", 4 * HOUR_MS + 30 * MINUTE_MS),
+        ("Thu, 29 Feb 2024 00:00:00 +0000", 1_709_164_800_000),
+        ("29 February 2000", 951_782_400_000),
+    ] {
+        assert_eq!(input_time_default(date), Ok(expected), "{date}");
+    }
+}
+
+#[test]
+fn calendar_strings_keep_the_wall_clock_rules_for_known_zones() {
+    for (date, expected) in [
+        // A gap reads with the previous offset, an overlap uses the earlier instant.
+        ("10 Mar 2024 02:30 America/New_York", 1_710_055_800_000),
+        ("3 Nov 2024 01:30 America/New_York", 1_730_611_800_000),
+        // Apia skipped a whole day when moving across the date line.
+        ("30 Dec 2011 12:00 Pacific/Apia", 1_325_282_400_000),
+        ("31 Dec 2011 12:00 Pacific/Apia", 1_325_282_400_000),
+    ] {
+        assert_eq!(input_time_default(date), Ok(expected), "{date}");
+    }
+}
+
+#[test]
+fn named_date_string_choices_keep_the_selector_and_series_qualifier() {
+    let source = r#"//@version=6
+indicator("Dates")
+use = input.bool(true)
+const int base = timestamp(dateString = "1970-01-01T00:00:00Z")
+int next = timestamp(dateString = use ? (bar_index % 2 == 0 ? "1970-01-02T00:00:00Z" : "Thu, 01 Jan 1970 00:00:00 +0000") : "1969-12-31")
+plot(next - base)
+plot(timestamp(2024, 2, 30) - timestamp("2024-03-01"))
+"#;
+    let data = MarketData {
+        open: vec![1.; 4],
+        high: vec![2.; 4],
+        low: vec![0.; 4],
+        close: vec![1.; 4],
+        volume: vec![1.; 4],
+        ..MarketData::default()
+    };
+    for (value, expected) in [(true, [DAY_MS, 0, DAY_MS, 0]), (false, [-DAY_MS; 4])] {
+        let options = RunOptions {
+            inputs: std::collections::HashMap::from([(0, InputValue::Bool(value))]),
+            ..RunOptions::default()
+        };
+        let run = compile_and_run(source, &data, CompileOptions::default(), &options);
+        assert!(run.diagnostics.is_empty(), "{:?}", run.diagnostics);
+        assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+        assert_eq!(
+            run.plots[0].values,
+            expected.map(|ms| Value::Float(ms as f64))
+        );
+        assert_eq!(run.plots[1].values, vec![Value::Float(0.); 4]);
+    }
+    for (body, code) in [
+        (
+            r#"simple int n = timestamp(input.bool(true) ? "1970-01-01" : "1970-01-02")"#,
+            "E0226",
+        ),
+        (
+            r#"x = input.time(timestamp(bar_index == 0 ? "1970-01-01" : "1970-01-02"))"#,
+            "E0230",
+        ),
+        (
+            r#"simple int x = timestamp(input.string("1970-01-01"))"#,
+            "E0226",
+        ),
+        (
+            r#"x = timestamp(bar_index == 0 ? "1970-01-01" : "1970-02-30")"#,
+            "E0204",
+        ),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Dates\")\n{body}\nplot(close)");
+        let result = compile(&source, CompileOptions::default());
+        assert!(!result.success, "{body}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some(code)),
+            "{body}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
 fn unconfirmed_and_malformed_forms_stay_rejected() {
     for date in [
-        // Not part of the accepted forms: zone designator, weekday prefix,
-        // space separator.
-        "2023-11-15T00:00:00Z",
-        "Wed, 15 Nov 2023 00:00:00 +0000",
-        "2023-11-15 00:00",
+        // A Z requires a clock and cannot be combined with a second zone.
+        "2023-11-15Z",
+        "2023-11-15T00:00:00ZZ",
+        "2023-11-15T00:00:00z",
+        "2023-11-15T00:00:00+00:00Z",
+        "2023-11-15T00:00Z+00:00",
+        "2023-11-15T00:00:00 Z",
+        // RFC prefix requires matching local date, comma, clock and zone.
+        "Tue, 15 Nov 2023 00:00:00 +0000",
+        "Wed, 01 Jan 1970 00:00:00 +0530",
+        "Wednesday, 15 Nov 2023 00:00:00 +0000",
+        "Wed 15 Nov 2023 00:00:00 +0000",
+        "Wed, 15 Nov 2023 00:00:00",
+        "Wed, 15 Nov 2023 00:00:00 +00:00",
+        "Wed, 15 Nov 2023 00:00:00 +1460",
+        "Wed, 15 Nov 2023 00:00:00 +1401",
+        "Wed, 15 Nov 2023 00:00:00 +0000 extra",
+        "Wed, 15 Nov 2023 0:00 +0000",
+        "Wed, 15 Nov 2023 00:00:00 🕐",
+        "Fri, 30 Feb 2024 00:00:00 +0000",
+        "29 Feb 1900",
+        "Feb 30 2024",
+        "31 Apr 2023",
+        "29 Feb 2023 12:00 UTC",
+        "10 Mar 2024 02:30 Missing/Zone",
+        "15 Oct 2024 14:00 +1500",
+        "15 Oct 2024 14:00 +0560",
+        // A space introduces only a zero-padded HH:MM clock without a zone.
+        "2023-11-15 9:00",
+        "2023-11-15  00:00",
+        "2023-11-15 24:00",
+        "2023-11-15 09:60",
+        "2023-02-29 10:00",
+        "2023-11-15 00:00Z",
+        "2023-11-15 00:00+01:00",
         "2023-11-15 00:00:00",
         // Not calendar dates or clock times.
         "2023-02-29",
