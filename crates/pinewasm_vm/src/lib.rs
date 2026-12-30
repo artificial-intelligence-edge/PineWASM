@@ -10420,7 +10420,10 @@ impl Vm {
             // The LU-elimination family (determinant, inverse, rank) is
             // O(rows * cols * min(rows, cols)) — n^3 for square matrices —
             // so charge cells * min-dimension, not just the grid size.
-            F::MatrixDet | F::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet) | F::MatrixInv | F::MatrixRank => {
+            F::MatrixDet
+            | F::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet)
+            | F::MatrixInv
+            | F::MatrixRank => {
                 let cells = recv_len(&args[0]).max(1);
                 let min_dim = matrix_dims(&args[0]).map_or(1, |(r, c)| r.min(c).max(1));
                 cells.saturating_mul(min_dim)
@@ -12874,7 +12877,11 @@ impl Vm {
 
             // ---- numeric transforms --------------------------------------
             F::ArrayAbsInt => {
-                let Some(HeapObj::Array { elem_ty: ElemType::Int, items }) = self.heap.get(h) else {
+                let Some(HeapObj::Array {
+                    elem_ty: ElemType::Int,
+                    items,
+                }) = self.heap.get(h)
+                else {
                     return Err(self.fail(
                         RuntimeErrorKind::TypeMismatch,
                         "`array.abs` requires an integer array for this overload".to_owned(),
@@ -12926,7 +12933,11 @@ impl Vm {
                         pc,
                     )
                 };
-                let Some(HeapObj::Array { elem_ty: ElemType::Int, items }) = self.heap.get(h) else {
+                let Some(HeapObj::Array {
+                    elem_ty: ElemType::Int,
+                    items,
+                }) = self.heap.get(h)
+                else {
                     return Err(invalid());
                 };
                 self.check_capacity(CollectionKind::Array, items.len(), pc)?;

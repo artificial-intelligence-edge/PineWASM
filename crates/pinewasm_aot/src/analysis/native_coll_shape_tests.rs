@@ -36,9 +36,12 @@ pub(super) fn all_collection_funcs() -> Vec<F> {
     let head = "pub enum IntAggregate {";
     let start = src.find(head).expect("integer overloads") + head.len();
     let body = &src[start..start + src[start..].find("\n}\n").expect("enum end")];
-    for name in body.lines().map(str::trim)
-        .filter(|line| line.starts_with(|c:char| c.is_ascii_uppercase()))
-        .filter_map(|line| line.strip_suffix(',')) {
+    for name in body
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
+        .filter_map(|line| line.strip_suffix(','))
+    {
         let kind = serde_json::from_str(&format!("\"{name}\"")).expect("integer overload");
         funcs.push(F::IntAggregate(kind));
     }

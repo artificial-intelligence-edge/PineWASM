@@ -764,12 +764,41 @@ m.set(0,0,b)
 m.set(0,1,1)
 plot(m.det())
 ";
-    assert_eq!(first_bar(body), [Some(-1.), Some(-3.), Some(0.), None, Some(-30.), Some(1.), Some(1.), None]);
-    let out = run_outcome("indicator(\"D\")\na=matrix.new<int>(1,2,3)\nplot(a.det())\n", &[1.], &RunOptions::default());
+    assert_eq!(
+        first_bar(body),
+        [
+            Some(-1.),
+            Some(-3.),
+            Some(0.),
+            None,
+            Some(-30.),
+            Some(1.),
+            Some(1.),
+            None
+        ]
+    );
+    let out = run_outcome(
+        "indicator(\"D\")\na=matrix.new<int>(1,2,3)\nplot(a.det())\n",
+        &[1.],
+        &RunOptions::default(),
+    );
     assert_eq!(out.errors.len(), 1);
-    assert_eq!(out.errors[0].kind, RuntimeErrorKind::MatrixDimensionMismatch);
-    let out = run_outcome("indicator(\"D\")\na=matrix.new<int>(20,20,1)\nplot(a.det())\n", &[1.], &RunOptions {max_instructions_per_bar: 1000, ..RunOptions::default()});
-    assert_eq!(out.errors[0].kind, RuntimeErrorKind::InstructionLimitExceeded);
+    assert_eq!(
+        out.errors[0].kind,
+        RuntimeErrorKind::MatrixDimensionMismatch
+    );
+    let out = run_outcome(
+        "indicator(\"D\")\na=matrix.new<int>(20,20,1)\nplot(a.det())\n",
+        &[1.],
+        &RunOptions {
+            max_instructions_per_bar: 1000,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(
+        out.errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
 }
 
 #[test]

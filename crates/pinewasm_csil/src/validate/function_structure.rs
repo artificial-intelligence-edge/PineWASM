@@ -1113,7 +1113,9 @@ mod tests {
             pinewasm_hir::CollectionFunc::MatrixPinv,
             pinewasm_hir::CollectionFunc::MatrixSort,
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode),
-            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileNearestRank),
+            pinewasm_hir::CollectionFunc::IntAggregate(
+                pinewasm_hir::IntAggregate::ArrayPercentileNearestRank,
+            ),
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin),
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax),
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode),
@@ -1128,8 +1130,12 @@ mod tests {
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayAvg),
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayVariance),
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayStdev),
-            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentRank),
-            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileLinearInterpolation),
+            pinewasm_hir::CollectionFunc::IntAggregate(
+                pinewasm_hir::IntAggregate::ArrayPercentRank,
+            ),
+            pinewasm_hir::CollectionFunc::IntAggregate(
+                pinewasm_hir::IntAggregate::ArrayPercentileLinearInterpolation,
+            ),
             pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixDet),
             pinewasm_hir::CollectionFunc::ArrayAbsInt,
             pinewasm_hir::CollectionFunc::ArrayStandardizeInt,

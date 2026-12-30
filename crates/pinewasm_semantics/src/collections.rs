@@ -27,7 +27,9 @@ fn integer_aggregate(func: CollectionFunc, elem: &Type) -> Option<CollectionFunc
         CollectionFunc::ArrayVariance => IntAggregate::ArrayVariance,
         CollectionFunc::ArrayStdev => IntAggregate::ArrayStdev,
         CollectionFunc::ArrayPercentRank => IntAggregate::ArrayPercentRank,
-        CollectionFunc::ArrayPercentileLinearInterpolation => IntAggregate::ArrayPercentileLinearInterpolation,
+        CollectionFunc::ArrayPercentileLinearInterpolation => {
+            IntAggregate::ArrayPercentileLinearInterpolation
+        }
         CollectionFunc::MatrixDet => IntAggregate::MatrixDet,
         _ => return None,
     };

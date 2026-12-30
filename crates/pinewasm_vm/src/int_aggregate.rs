@@ -45,7 +45,10 @@ impl Vm {
             | I::ArrayStdev
             | I::ArrayVariance
             | I::ArraySum => match self.heap.get(h) {
-                Some(HeapObj::Array { elem_ty: ElemType::Int, items }) => items.as_slice(),
+                Some(HeapObj::Array {
+                    elem_ty: ElemType::Int,
+                    items,
+                }) => items.as_slice(),
                 _ => return Err(invalid()),
             },
             I::MatrixMin
@@ -135,7 +138,9 @@ impl Vm {
                 if rows.checked_mul(*cols) != Some(items.len()) {
                     return Err(invalid());
                 }
-                let cells = numbers.map(|v| v.map(i128::from)).collect::<Result<Vec<_>, _>>()?;
+                let cells = numbers
+                    .map(|v| v.map(i128::from))
+                    .collect::<Result<Vec<_>, _>>()?;
                 if cells.len() != items.len() {
                     return Ok(Value::Na);
                 }
@@ -482,7 +487,8 @@ fn integer_determinant(mut a: Vec<i128>, n: usize) -> Option<i64> {
         for row in col + 1..n {
             let left = a[row * n + col];
             for k in col + 1..n {
-                let value = diagonal.checked_mul(a[row * n + k])?
+                let value = diagonal
+                    .checked_mul(a[row * n + k])?
                     .checked_sub(left.checked_mul(a[col * n + k])?)?;
                 a[row * n + k] = value.checked_div(divisor)?;
             }
