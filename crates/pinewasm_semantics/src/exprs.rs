@@ -298,6 +298,15 @@ impl<'r> Analyzer<'r> {
                 );
                 self.error_expr(span)
             }
+            Some(ty) if ty.is_ticker_option() => {
+                self.error(
+                    codes::E0220,
+                    format!("`na` cannot have built-in {} type", ty.describe()),
+                    span,
+                    "supply an option on every branch or omit the parameter",
+                );
+                self.error_expr(span)
+            }
             Some(ty) if ty.is_text_format() => {
                 self.diagnostics.push(
                     Diagnostic::error(codes::E0220, "`na` cannot have built-in text_format type")
@@ -1430,6 +1439,8 @@ impl<'r> Analyzer<'r> {
                             Type::Bool
                                 | Type::String
                                 | Type::TextFormat
+                                | Type::BackAdjustment
+                                | Type::Settlement
                                 | Type::Color
                                 | Type::Enum(_)
                         ))
@@ -2559,6 +2570,9 @@ impl<'r> Analyzer<'r> {
                 return self.error_expr(span);
             }
         };
+        if !has_default && result_ty.is_ticker_option() {
+            return self.analyze_na_literal(span, Some(&result_ty));
+        }
         if result_ty.is_text_format() && !arms.iter().any(|arm| arm.is_default) {
             self.error(
                 codes::E0220,
@@ -2875,6 +2889,9 @@ impl<'r> Analyzer<'r> {
         result_ty: &Type,
         span: Span,
     ) -> HirExpr {
+        if result_ty.is_ticker_option() && (is_na || matches!(value.kind, HirExprKind::ConstNa)) {
+            return self.analyze_na_literal(value.span, Some(result_ty));
+        }
         if is_na {
             if result_ty.is_text_format() || result_ty.is_plot_display() {
                 return self.analyze_na_literal(span, Some(result_ty));
@@ -2915,6 +2932,12 @@ impl<'r> Analyzer<'r> {
         mut else_val: HirExpr,
         span: Span,
     ) -> Option<(Type, HirExpr, HirExpr)> {
+        for value in [&then_val, &else_val] {
+            if value.ty.is_ticker_option() && matches!(value.kind, HirExprKind::ConstNa) {
+                self.analyze_na_literal(value.span, Some(&value.ty));
+                return None;
+            }
+        }
         if (then_val.ty.is_text_format() && matches!(then_val.kind, HirExprKind::ConstNa))
             || (else_val.ty.is_text_format() && matches!(else_val.kind, HirExprKind::ConstNa))
         {
@@ -3002,7 +3025,16 @@ impl<'r> Analyzer<'r> {
         true
     }
 
-    fn reject_text_format_history(&mut self, value: &HirExpr, span: Span) -> bool {
+    fn reject_option_history(&mut self, value: &HirExpr, span: Span) -> bool {
+        if value.ty.is_ticker_option() {
+            self.error(
+                codes::E0209,
+                "history references are not defined for ticker options",
+                span,
+                "supply a simple ticker option",
+            );
+            return true;
+        }
         if !value.ty.is_text_format() {
             return false;
         }
@@ -3074,7 +3106,7 @@ impl<'r> Analyzer<'r> {
                 if base.ty.is_error() {
                     return self.error_expr(span);
                 }
-                if self.reject_text_format_history(&base, span) {
+                if self.reject_option_history(&base, span) {
                     return self.error_expr(span);
                 }
                 if self.reject_object_field_history(target_expr, &base) {
@@ -3105,7 +3137,7 @@ impl<'r> Analyzer<'r> {
                 if target_hir.ty.is_error() {
                     return self.error_expr(span);
                 }
-                if self.reject_text_format_history(&target_hir, span) {
+                if self.reject_option_history(&target_hir, span) {
                     return self.error_expr(span);
                 }
                 if self.reject_object_field_history(other, &target_hir) {
@@ -3194,7 +3226,7 @@ impl<'r> Analyzer<'r> {
         if base.ty.is_error() {
             return self.error_expr(span);
         }
-        if self.reject_text_format_history(&base, span) {
+        if self.reject_option_history(&base, span) {
             return self.error_expr(span);
         }
         if self.reject_object_field_history(target_expr, &base) {

@@ -1575,12 +1575,15 @@ impl<'r> Analyzer<'r> {
         let mut ok = true;
         for arg in args {
             let hir = self.analyze_expr(&arg.value);
-            if hir.ty.is_text_format() {
+            if hir.ty.is_text_format() || hir.ty.is_ticker_option() {
                 self.error(
                     codes::E0234,
-                    "array elements cannot have built-in text_format type",
+                    format!(
+                        "array elements cannot have built-in {} type",
+                        hir.ty.describe()
+                    ),
                     arg.value.span(),
-                    "formatting constants are not string or numeric array elements",
+                    "these constants are not string or numeric array elements",
                 );
                 ok = false;
             }

@@ -370,3 +370,79 @@ fn ticker_box_and_line_counts_take_int_arguments_only() {
         assert!(result.success, "{call}: {:?}", result.diagnostics);
     }
 }
+
+#[test]
+fn ticker_options_require_their_own_constant_families() {
+    let prelude = r#"//@version=6
+indicator("ticker options")
+fake = "backadjustment.on"
+"#;
+    for prefix in [r#"ticker.new("X", "Y""#, r#"ticker.modify("X:Y""#] {
+        for arg in [
+            r#"backadjustment = "bogus""#,
+            r#"settlement_as_close = "bogus""#,
+            r#"backadjustment = """#,
+            r#"settlement_as_close = "settlement_as_close.on""#,
+            "backadjustment = fake",
+            "backadjustment = settlement_as_close.inherit",
+            "settlement_as_close = backadjustment.off",
+            "settlement_as_close = true",
+            "backadjustment = 1",
+            "adjustment = backadjustment.on",
+            "adjustment = settlement_as_close.on",
+            r#""regular", "none", "backadjustment.off""#,
+            r#""regular", "none", backadjustment.off, "on""#,
+        ] {
+            rejected_with(
+                &format!("{prelude}plot(str.length({prefix}, {arg})))\n"),
+                "E0205",
+            );
+        }
+        for arg in ["backadjustment = na", "settlement_as_close = na"] {
+            rejected_with(
+                &format!("{prelude}plot(str.length({prefix}, {arg})))\n"),
+                "E0220",
+            );
+        }
+    }
+}
+
+#[test]
+fn ticker_options_preserve_inferred_types_and_named_gaps() {
+    let source = r#"//@version=6
+indicator("ticker options")
+option(x) => x
+enabled = input.bool(true)
+back = enabled ? backadjustment.on : backadjustment.off
+settle = enabled ? settlement_as_close.off : settlement_as_close.inherit
+a = ticker.new("X", "Y", settlement_as_close = option(settle))
+b = ticker.modify("X:Y", settlement_as_close = settle, backadjustment = back)
+c = ticker.new("X", "Y", "regular", adjustment.splits, backadjustment.inherit, settlement_as_close.on)
+d = ticker.modify("X:Y", backadjustment = back)
+plot(str.length(a + b + c + d))
+"#;
+    let result = compile(source, CompileOptions::default());
+    assert!(result.success, "{:?}", result.diagnostics);
+}
+
+#[test]
+fn ticker_options_cannot_be_missing_or_recovered_from_their_string_encoding() {
+    for (body, code) in [
+        ("o = true ? backadjustment.on : na", "E0220"),
+        ("o = if true\n    settlement_as_close.off", "E0220"),
+        ("o = switch\n    true => backadjustment.off", "E0220"),
+        ("o = switch\n    true => settlement_as_close.on\n    => na", "E0220"),
+        ("o = na(backadjustment.on)", "E0205"),
+        ("o = input(backadjustment.on)", "E0230"),
+        ("o = input.string(settlement_as_close.off)", "E0230"),
+        ("enum settlement\n    on\no = ticker.modify(\"X:Y\", settlement_as_close = settlement.on)", "E0205"),
+        ("o = array.from(settlement_as_close.on)", "E0234"),
+        ("o = backadjustment.off\nv = o[1]", "E0209"),
+        ("o = backadjustment.on + \"\"", "E0207"),
+    ] {
+        rejected_with(
+            &format!("//@version=6\nindicator(\"options\")\n{body}\nplot(1)\n"),
+            code,
+        );
+    }
+}

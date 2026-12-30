@@ -1865,13 +1865,28 @@ impl<'r> Analyzer<'r> {
         args: &'a [ast::CallArg],
         callee_span: Span,
     ) -> Option<Vec<&'a ast::Expr>> {
+        let choices =
+            self.bind_arg_choices(callee_name, param_names, defaults, args, callee_span)?;
+        Some(Self::dense_exprs(args, defaults, &choices))
+    }
+
+    /// Retain the origin of each operand when a generated gap has a
+    /// representation that callers cannot supply explicitly.
+    fn bind_arg_choices(
+        &mut self,
+        callee_name: &str,
+        param_names: &[&str],
+        defaults: &[Option<&ast::Expr>],
+        args: &[ast::CallArg],
+        callee_span: Span,
+    ) -> Option<Vec<binder::Choice>> {
         let shapes = binder::arg_shapes(param_names, args);
         let has_default: Vec<bool> = defaults.iter().map(Option::is_some).collect();
         match binder::bind(param_names.len(), &shapes, &has_default) {
             // Arguments and interior defaults form the dense positional list,
             // with any variadic overflow at the end (empty for fixed-arity
             // callees; a surplus there is caught by arity checking).
-            Ok(choices) => Some(Self::dense_exprs(args, defaults, &choices)),
+            Ok(choices) => Some(choices),
             Err(err) => {
                 self.report_bind_error(callee_name, param_names, args, callee_span, err);
                 None
