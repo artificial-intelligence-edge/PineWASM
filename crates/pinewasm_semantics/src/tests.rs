@@ -3209,18 +3209,20 @@ fn stateful_ta_in_a_loop_body_is_e0222() {
     // Engine-backed ta.ema inside a loop body.
     let (_, diagnostics) = check("indicator(\"L\")\nfor i = 1 to 10\n    x = ta.ema(close, 3)\n");
     assert!(error_codes(&diagnostics).contains(&"E0222"));
-    // Slot-based ta.sma too.
-    let (_, diagnostics) = check("indicator(\"L\")\nfor i = 1 to 10\n    x = ta.sma(close, 3)\n");
-    assert!(error_codes(&diagnostics).contains(&"E0222"));
     // A variable-style engine builtin referenced by bare name.
     let (_, diagnostics) = check("indicator(\"L\")\nwhile close > 0\n    x = ta.obv\n");
     assert!(error_codes(&diagnostics).contains(&"E0222"));
 }
 
 #[test]
-fn compound_history_in_a_loop_body_is_e0222() {
-    let (_, diagnostics) = check("indicator(\"L\")\nfor i = 1 to 10\n    x = (close - open)[1]\n");
-    assert!(error_codes(&diagnostics).contains(&"E0222"));
+fn state_with_one_value_per_bar_in_a_loop_body_is_w0004() {
+    for call in ["(close - open)[1]", "ta.sma(close, 3)", "ta.change(close)"] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"L\")\nfor i = 1 to 10\n    x = {call}\n"
+        ));
+        let codes: Vec<_> = diagnostics.iter().map(|d| d.code.as_deref()).collect();
+        assert_eq!(codes, [Some("W0004")], "{call}");
+    }
 }
 
 #[test]
@@ -3238,8 +3240,7 @@ fn nested_loops_are_ok_and_break_targets_the_innermost() {
 
 #[test]
 fn plain_ta_and_history_outside_a_loop_still_work() {
-    // The E0222 strictness only applies inside loop bodies; the same
-    // constructs are fine at global scope.
+    // The rules of loop bodies do not reach global scope.
     let (_, diagnostics) =
         check("indicator(\"OK\")\nx = ta.sma(close, 3)\ny = (close - open)[1]\nplot(x)\nplot(y)\n");
     assert!(!has_errors(&diagnostics), "diagnostics: {diagnostics:?}");

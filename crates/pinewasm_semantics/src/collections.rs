@@ -2491,25 +2491,37 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// `E0222` for a series-materializing construct (`ta.*` call site or
-    /// compound-history materialization) inside a loop body. Per-call-site
-    /// state assumes once-per-bar execution; a loop would advance it multiple
-    /// times per bar, so this is a strict compile error.
-    /// Returns true when it reported an error. Outside a loop body it keeps
-    /// the name for the conditions of `while` loops (see `while_condition`).
+    /// `E0222` for a stateful construct inside a loop body whose state would
+    /// advance in each iteration. A bar gives one value to a series, however
+    /// often a loop runs the call, so its result would be wrong.
+    /// Returns true when it reported an error. Outside a loop body it notes
+    /// the construct like [`Self::note_stateful`].
     pub(crate) fn reject_stateful_in_loop(&mut self, what: &str, span: Span) -> bool {
-        self.stateful_constructs += 1;
         if self.loop_depth == 0 {
-            self.stateful_sites.insert(span, Some(what.to_string()));
+            self.note_stateful(what, span);
             return false;
         }
-        self.error(
-            codes::E0222,
-            format!("{what} is not allowed inside a loop body"),
-            span,
-            "per-call-site state assumes once-per-bar execution",
+        self.stateful_constructs += 1;
+        self.diagnostics.push(
+            Diagnostic::error(
+                codes::E0222,
+                format!("{what} is not allowed inside a loop body"),
+            )
+            .with_label(span, "its state would advance in every iteration")
+            .with_note(
+                "call it before the loop; inside one, `ta.sma`, `ta.wma`, `ta.change`, `ta.highest`, `ta.lowest` and `[]` keep one value per bar",
+            ),
         );
         true
+    }
+
+    /// Note a construct that keeps state per call site, with its name for the
+    /// conditions of `while` loops (see `while_condition`). One that stores one
+    /// value per bar calls this instead of [`Self::reject_stateful_in_loop`]:
+    /// running it again on a bar replaces that bar's value.
+    pub(crate) fn note_stateful(&mut self, what: &str, span: Span) {
+        self.stateful_constructs += 1;
+        self.stateful_sites.insert(span, Some(what.to_string()));
     }
 
     /// `W0004` for series-materializing constructs (materialized history
@@ -2517,7 +2529,8 @@ impl<'r> Analyzer<'r> {
     /// `var` initializer the construct executes only once, so its hidden
     /// series records a single bar and reads over it are permanently `na`;
     /// inside a conditional branch its hidden series is stored only on bars
-    /// where the branch executes, so history reads see `na` gaps.
+    /// where the branch executes, so history reads see `na` gaps. A loop can
+    /// run it several times on a bar, which keeps the last value, or not at all.
     pub(crate) fn warn_if_not_executed_every_bar(&mut self, what: &str, storage: &str, span: Span) {
         if self.in_var_initializer {
             // The run-once case subsumes the conditional-branch case: a
@@ -2529,6 +2542,17 @@ impl<'r> Analyzer<'r> {
                 ),
                 span,
                 format!("{storage} records only the first bar it executes on"),
+            );
+        } else if self.loop_depth > 0 {
+            self.warning(
+                codes::W0004,
+                format!(
+                    "{what} inside a loop should be executed once on every bar for consistent results"
+                ),
+                span,
+                format!(
+                    "{storage} keeps the last iteration's value of each bar, and none for a bar where this does not execute"
+                ),
             );
         } else if self.in_conditional_branch() || self.ternary_branch_depth > 0 {
             self.warning(
