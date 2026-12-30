@@ -4032,16 +4032,66 @@ fn fixnan_integer_source_carries_integer_values() {
 }
 
 #[test]
-fn math_sum_windowed_hand_computed_with_na_poison() {
-    // Warm-up na until `length` values arrived; an na inside the window
-    // poisons it (the sma-family rule).
+fn math_sum_uses_the_last_present_observations() {
+    let missing = f64::NAN;
     let plots = run_close(
-        "indicator(\"S\")\nplot(math.sum(close, 2))\n",
-        &[1.0, 2.0, 3.0, f64::NAN, 5.0, 6.0],
+        "indicator(\"S\")\nplot(math.sum(close, 2))\nplot(math.sum(close, 1))\n",
+        &[missing, 1.0, missing, 2.0, 3.0, missing, missing, 5.0, 6.0],
     );
     assert_eq!(
         plots[0],
-        vec![None, Some(3.0), Some(5.0), None, None, Some(11.0)]
+        vec![
+            None,
+            None,
+            None,
+            Some(3.0),
+            Some(5.0),
+            Some(5.0),
+            Some(5.0),
+            Some(8.0),
+            Some(11.0)
+        ]
+    );
+    assert_eq!(
+        plots[1],
+        vec![
+            None,
+            Some(1.0),
+            Some(1.0),
+            Some(2.0),
+            Some(3.0),
+            Some(3.0),
+            Some(3.0),
+            Some(5.0),
+            Some(6.0)
+        ]
+    );
+}
+
+#[test]
+fn bands_keep_a_complete_window_across_missing_sources() {
+    let plots = run_close(
+        "indicator(\"Bands\")\nx = bar_index == 1 or bar_index == 3 ? na : close\n\
+         [m, u, l] = ta.bb(x, 2, 1.0)\nplot(m)\nplot(u)\nplot(l)\nplot(ta.bbw(x, 2, 1.0))\n",
+        &[1.0, 99.0, 3.0, 99.0, 5.0, -5.0],
+    );
+    // Present pairs [1,3], [1,3], [3,5] and [5,-5]. The width stays in
+    // percent and a zero basis still gives na, even after the window fills.
+    assert_eq!(
+        plots[0],
+        vec![None, None, Some(2.0), Some(2.0), Some(4.0), Some(0.0)]
+    );
+    assert_eq!(
+        plots[1],
+        vec![None, None, Some(3.0), Some(3.0), Some(5.0), Some(5.0)]
+    );
+    assert_eq!(
+        plots[2],
+        vec![None, None, Some(1.0), Some(1.0), Some(3.0), Some(-5.0)]
+    );
+    assert_eq!(
+        plots[3],
+        vec![None, None, Some(100.0), Some(100.0), Some(50.0), None]
     );
 }
 
@@ -4420,6 +4470,27 @@ fn ta_tr_handle_na_selects_high_minus_low_or_na_on_the_first_bar() {
     // handle_na=false is na. Later bars agree.
     assert_eq!(floats(&outcome.plots[0].values), vec![Some(2.0), Some(4.0)]);
     assert_eq!(floats(&outcome.plots[1].values), vec![None, Some(4.0)]);
+}
+
+#[test]
+fn mean_deviation_counts_present_observations() {
+    let plots = run_close(
+        "indicator(\"Dev\")\nplot(ta.dev(close, 3))\n",
+        &[1.0, f64::NAN, 2.0, 9.0, f64::NAN, 4.0],
+    );
+    // [1, 2, 9] has mean 4 and total absolute deviation 10.
+    // [2, 9, 4] has mean 5 and total absolute deviation 8.
+    assert_eq!(
+        plots[0],
+        vec![
+            None,
+            None,
+            None,
+            Some(10.0 / 3.0),
+            Some(10.0 / 3.0),
+            Some(8.0 / 3.0)
+        ]
+    );
 }
 
 #[test]
@@ -28758,4 +28829,65 @@ plot(na(points.get(0)) ? 1 : 0)
     assert_eq!(floats(&result.plots[2].values), [Some(4.), None, None]);
     assert_eq!(floats(&result.plots[3].values), [Some(3.); 3]);
     assert_eq!(floats(&result.plots[4].values), [Some(0.); 3]);
+}
+
+#[test]
+fn sparse_oscillators_retain_cci_and_cog_history_across_gaps() {
+    for length in ["3", "input.int(3)"] {
+        let plots = run_close(
+            &format!(
+                r#"//@version=6
+indicator("Sparse CCI and COG")
+n = {length}
+x = bar_index == 3 or bar_index == 4 ? na : close
+plot(ta.cci(x, n))
+plot(ta.cog(x, n))"#
+            ),
+            &[3., 1., 4., 30., 40., 2., 9.],
+        );
+
+        // CCI requires a current price. Its first window after the gap
+        // is [1, 4, 2], with mean 7/3 and mean deviation 10/9.
+        assert_eq!(plots[0][..2], [None, None]);
+        assert_approx(plots[0][2], 80.);
+        assert_eq!(plots[0][3..5], [None, None]);
+        assert_approx(plots[0][5], -20.);
+        assert_approx(plots[0][6], 100.);
+
+        // COG weights the oldest observation by 3 and the newest by 1.
+        assert_eq!(plots[1][..2], [None, None]);
+        assert_eq!(plots[1][2..5], [Some(-15. / 8.); 3]);
+        assert_approx(plots[1][5], -13. / 7.);
+        assert_approx(plots[1][6], -25. / 15.);
+    }
+}
+
+#[test]
+fn sparse_oscillators_correlation_skips_incomplete_pairs() {
+    let mut data = data_from_close(&[1., 2., 0., 999., 5., 0., 7., 8.]);
+    data.open = vec![2., 4., -999., 0., 10., 2., 14., 16.];
+    for length in ["3", "input.int(3)"] {
+        let plots = run_data(
+            &format!(
+                r#"//@version=6
+indicator("Sparse correlation")
+x = close == 0 ? na : close
+y = open == 0 ? na : open
+n = {length}
+plot(ta.correlation(x, y, n))
+plot(ta.correlation(-y, x, n))
+plot(ta.correlation(x, 1, n))"#
+            ),
+            &data,
+        );
+        // Compaction of each source independently would pair unrelated
+        // outliers 999 and -999. Only bars 0, 1, 4, 6 and 7 supply pairs.
+        assert_eq!(plots[0][..4], [None; 4]);
+        assert_eq!(plots[1][..4], [None; 4]);
+        for (&positive, &negative) in plots[0][4..].iter().zip(&plots[1][4..]) {
+            assert_approx(positive, 1.);
+            assert_approx(negative, -1.);
+        }
+        assert_eq!(plots[2], [None; 8]);
+    }
 }

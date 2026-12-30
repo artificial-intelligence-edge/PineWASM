@@ -3683,6 +3683,33 @@ fn extrema_windows_match_through_history_conditional_calls_and_na() {
 }
 
 #[test]
+fn sparse_sums_and_bands_match_in_both_module_paths() {
+    let source = r#"//@version=6
+indicator("Sparse prices")
+x = bar_index % 37 < 23 ? na : close
+[m, u, l] = ta.bb(x, 5, 1.5)
+plot(math.sum(x, 5))
+plot(m)
+plot(u)
+plot(l)
+plot(ta.bbw(x, 5, 1.5))
+plot(ta.dev(x, 5))
+"#;
+    let data = synthetic_data(256);
+    differential(source, &data);
+    let program = compile_csil(source);
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            module_type: StandaloneWasmModuleType::Indicator,
+            signal_plot: None,
+        },
+    )
+    .expect("native sparse bands");
+    assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "sparse bands");
+}
+
+#[test]
 fn sparse_fixed_pivots_and_offsets_match_in_both_module_paths() {
     let source = r#"indicator("Sparse observations")
 x = bar_index % 7 == 0 ? na : float((bar_index * 37) % 13)
@@ -16414,4 +16441,28 @@ fn ordered_collection_helpers_in_loop_headers_match_the_interpreter() {
         assert_eq!(outcome.plots[0].values, vec![Value::Float(count); 8]);
         assert_eq!(outcome.plots[1].values, vec![Value::Float(3.0); 8]);
     }
+}
+
+#[test]
+fn sparse_oscillators_match_in_both_module_paths() {
+    let source = r#"//@version=6
+indicator("Sparse oscillators")
+x = bar_index % 13 < 7 ? na : close
+y = bar_index % 11 == 0 ? na : open
+plot(ta.cci(x, 3))
+plot(ta.cog(x, 3))
+plot(ta.correlation(x, y, 3))
+"#;
+    let data = synthetic_data(256);
+    differential(source, &data);
+    let program = compile_csil(source);
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            module_type: StandaloneWasmModuleType::Indicator,
+            signal_plot: None,
+        },
+    )
+    .expect("native sparse oscillators");
+    assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "sparse oscillators");
 }

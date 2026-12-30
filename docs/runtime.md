@@ -324,10 +324,17 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `ta_engine_call_inside_a_branch_warns_w0004` /
   `ta_engine_call_in_var_initializer_warns_w0004`
   (`crates/pinewasm_semantics/src/tests.rs`).
-  **Warm-up and seeding.** Window functions return `na` until `length`
-  values have been received at the site, and an `na` input inside the
-  window poisons it (`na` result) — except `ta.mom`/`ta.roc`, which need
-  only the window's two endpoints. Recursive functions (`ta.ema`,
+  **Warm-up and seeding.** `math.sum`, `ta.bb`, `ta.bbw` and `ta.dev` count the
+  last `length` present source observations. They return `na` until that many
+  exist. A missing source then retains the window and its established result.
+  Calls still incur the full length charge. `ta.cci` uses the newest
+  present observations for mean and deviation. Its numerator needs the
+  current price, so a missing current price produces `na`. `ta.cog` weights
+  the most recent present observations. `ta.correlation` counts
+  complete pairs from the same bar. These last two functions
+  hold their result through a gap. Other fixed windows may need a complete
+  window without gaps. `ta.mom` and `ta.roc` need only the two
+  endpoints. Recursive functions (`ta.ema`,
   `ta.rma`, and their derivatives `ta.rsi`, `ta.atr`) seed with the mean
   of the first `length` **non-na** inputs — equal to the sma on the seed
   bar (**verified by tests** `ta_ema_seeds_with_sma_then_recurses`,

@@ -614,17 +614,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "d52e9fe098833e36ae372d42142c05fc83ca8c28f8d1d39c1b0f25da7addee10",
+        "ed005261dbece28e3a4e43a3069ab29398150e202f53d4b254150d2cc2e4880a",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "1776c96f940d5c2fafa076d00c18fbe6f26bc5ab5057665ab383dedfabfff8b4",
+        "dd125cf21e6f4ef8d05576b7f5eab835b9078fdeec19ef5d6a2e8cd4c1f243f8",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "7cfcd82c53e313d193a8b72e1ecaad7829620ee9b0d289786e2ee25d84fe52ac",
+        "e6787a50ece8bec2be2add56389de672a04a19b8e57d006f1641867b1efad62e",
     ),
 ];
 
@@ -665,7 +665,7 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "996ba7060cbeb160717364cac9057bd7723968e9a5b4a08cdafc958b1be88504".to_owned(),
+        "94343d4ed719b7d07f388c39059bb0cac11fdd099987ffdedaef049524abd9ee".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -767,6 +767,51 @@ fn a_strategy_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
     // Bar 3 confirms the pivot high of 5 and bar 5 the pivot low of 2. Each
     // order fills on the bar after.
     assert_eq!(lane, [0, 0, 0, 0, 1, 1, -1]);
+    assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
+}
+
+#[test]
+fn sparse_sums_and_bands_drive_compiled_strategy_orders() {
+    let bars = exact_bars(6);
+    let source = r#"//@version=6
+strategy("Sparse prices")
+x = bar_index == 2 ? na : bar_index + 1.0
+s = math.sum(x, 2)
+[m, u, l] = ta.bb(x, 2, 1.0)
+w = ta.bbw(x, 2, 1.0)
+d = ta.dev(x, 2)
+if bar_index == 2 and s == 3 and m == 1.5 and u == 2 and l == 1 and w > 0 and d == 0.5
+    strategy.entry("L", strategy.long)
+if bar_index == 3 and s == 6 and m == 3 and u == 4 and l == 2 and w > 0 and d == 1
+    strategy.entry("S", strategy.short)
+"#;
+    let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluate succeeds");
+    let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+    assert_eq!(lane, [0, 0, 0, 1, -1, -1]);
+    assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
+}
+
+#[test]
+fn sparse_oscillators_drive_compiled_strategy_orders() {
+    let bars = exact_bars(6);
+    let source = r#"//@version=6
+strategy("Sparse oscillators")
+x = bar_index == 2 ? na : bar_index + 1.0
+c = ta.cci(x, 2)
+g = ta.cog(x, 2)
+r = ta.correlation(x, x, 2)
+if bar_index == 2 and na(c) and g < -1 and r > 0.9
+    strategy.entry("L", strategy.long)
+if bar_index == 3 and c > 60 and g < -1 and r > 0.9
+    strategy.entry("S", strategy.short)
+"#;
+    let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluate succeeds");
+    let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+    assert_eq!(lane, [0, 0, 0, 1, -1, -1]);
     assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
 }
 
