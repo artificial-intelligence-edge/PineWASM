@@ -67,6 +67,7 @@ use ta_input_rows::TaInputRows;
 mod arrow_runtime_colorers;
 mod arrow_static_colors;
 mod automatic_colors;
+mod history_collections;
 mod ohlc_body_style;
 mod pivots;
 mod rendering_inline_provenance;
@@ -137,6 +138,9 @@ fn analyze_into(
     }
     let max_bars_back = analyzer.effective_max_bars_back();
     analyzer.finalize_temporal_fixedness(&mut body);
+    if !analyzer.diagnostics.errors_since(before_analysis) {
+        analyzer.check_historical_collections(&mut body);
+    }
     let clean = !analyzer.diagnostics.errors_since(before_analysis);
     let request_programs = analyzer.take_request_programs(&mut body, clean);
     // A script with an error may hold a request that was rejected after its

@@ -446,7 +446,9 @@ pub(crate) fn cmp_eq(negate: bool, lhs: &Value, rhs: &Value) -> Result<Value, Op
                 ..
             },
         ) => *lr == *rr && *lg == *rg && *lb == *rb && *lt == *rt,
-        (Value::Ref(l), Value::Ref(r)) => l.0 == r.0,
+        (Value::Ref(l) | Value::HistoricalRef(l), Value::Ref(r) | Value::HistoricalRef(r)) => {
+            l.0 == r.0
+        }
         _ => return Err(OpMismatch),
     };
     Ok(Value::Bool(if negate { !eq } else { eq }))

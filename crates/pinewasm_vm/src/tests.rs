@@ -1,3 +1,5 @@
+mod history_access;
+
 use crate::{ExternalSourceLane, MarketData, RequestTimeframeBars, RunOptions, RuntimeErrorKind};
 use pinewasm_csil::{
     lower_mir, validate, CollectionFunc, CsilProgram, DisplayKind, PlotColorRole, PlotDisplay,

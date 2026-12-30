@@ -972,7 +972,8 @@ impl Vm {
                 .min(history.len() - 1);
             for offset in 0..=depth {
                 let index = crate::vm_layout::ring_cell(self.bar - offset, history.len());
-                if let Some(Value::Ref(handle)) = history.get(index) {
+                if let Some(Value::Ref(handle) | Value::HistoricalRef(handle)) = history.get(index)
+                {
                     roots.push(*handle);
                     if realtime_active
                         && index != current_index
@@ -985,7 +986,7 @@ impl Vm {
             }
         }
         for value in self.stack.iter().chain(&self.call_args) {
-            if let Value::Ref(handle) = value {
+            if let Value::Ref(handle) | Value::HistoricalRef(handle) = value {
                 roots.push(*handle);
             }
         }

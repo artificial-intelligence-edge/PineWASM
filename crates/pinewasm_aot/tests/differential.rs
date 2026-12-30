@@ -40,6 +40,49 @@ fn compile_csil(source: &str) -> pinewasm_csil::CsilProgram {
 }
 
 #[test]
+fn historical_collection_writes_preserve_the_runtime_guard() {
+    for body in [
+        "a[d].push(7)",
+        "b = bar_index > 1 ? a[1] : a\n    b.push(7)",
+        "b = a\n    if bar_index > 1\n        b := a[1]\n    b.set(0, 7)",
+        "b = a[d].slice(0, 1)\n    b.set(0, 7)",
+    ] {
+        let source = format!("//@version=6\nindicator(\"History\")\nvar a = array.from(0)\nd = input.int(1)\nif bar_index > 0\n    {body}\nplot(a.size())\n");
+        let program = compile_csil(&source);
+        let expected = run(&program, &synthetic_data(4), &RunOptions::default());
+        assert_eq!(expected.errors.len(), 1, "{body}: {:?}", expected.errors);
+        assert!(
+            expected.errors[0].message.contains("previous-bar ID"),
+            "{body}"
+        );
+        assert_eq!(
+            compile_program(&program).unwrap_err(),
+            AotError::UnsupportedOpcode("historical collection mutation".into()),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn historical_collection_reads_allow_independent_writes() {
+    for body in [
+        "    a.push(bar_index)\n    n := a[1].size()",
+        "    b = a[1].copy()\n    b.push(9)\n    n := b.size()",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Read\")\nvar a = array.from(0)\nint n = 0\nif bar_index > 0\n{body}\nplot(n)\nplot(a.size())\n");
+        let program = compile_csil(&source);
+        let module = compile_program(&program).expect("a read alone does not freeze the array");
+        let data = synthetic_data(17);
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(actual.status, status::OK);
+        assert_outcomes_match(&expected, &actual, 17, &source);
+    }
+}
+
+#[test]
 fn native_text_format_value_lanes_preserve_dynamic_union_and_drawings() {
     for body in [
         "var d=label.new(0,10,\"Format\",text_formatting=text.format_none)\nlabel.set_text_formatting(d,f)\n",

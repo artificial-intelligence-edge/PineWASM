@@ -1526,7 +1526,9 @@ fn const_instr(
             t: (*t).into(),
         },
         // Heap handles and displaced-table provenance are runtime-only.
-        Value::Ref(_) | Value::DisplacedTable(_) => return Err(LowerError::NonConstValue(span)),
+        Value::Ref(_) | Value::HistoricalRef(_) | Value::DisplacedTable(_) => {
+            return Err(LowerError::NonConstValue(span))
+        }
     })
 }
 

@@ -1107,6 +1107,7 @@ variant Value::Bool
 variant Value::Color
 variant Value::DisplacedTable
 variant Value::Float
+variant Value::HistoricalRef
 variant Value::Int
 variant Value::Na
 variant Value::Ref

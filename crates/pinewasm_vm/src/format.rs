@@ -49,7 +49,7 @@ pub(crate) fn tostring_value(value: &Value, format: Option<&str>, mintick: f64) 
         // Arrays and matrices are written by the VM, which owns the heap
         // (`Vm::collection_string`); render the handle form defensively for
         // any other caller rather than panicking on an invalid CSIL.
-        Value::Ref(_) => value.render(),
+        Value::Ref(_) | Value::HistoricalRef(_) => value.render(),
     }
 }
 

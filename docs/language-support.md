@@ -3030,6 +3030,24 @@ Element typing is strict: `array<int>` is not `array<float>`, and the only
 implicit element coercion is int → float widening (`E0234` otherwise). A
 non-array receiver is `E0235`.
 
+**Historical IDs.** For arrays, maps, and matrices, the compiler rejects a
+write through a [previous-bar collection ID](https://www.tradingview.com/pine-script-docs/language/variable-declarations/)
+when it can establish that access path (`E0235`). This includes a direct
+`a[1]`, a known alias, and a [slice](https://www.tradingview.com/pine-script-reference/v6/#fun_array.slice)
+of a historical array. Reading `(a[1]).get(0)`, updating a current ID such
+as `a[0]`, and updating a copy made with `array.copy(a[1])` remain valid.
+History holds IDs. The same object may also have a writable current alias.
+When an offset or a choice of references depends on the running script,
+the VM checks the selected reference before writing. An attempted write
+through a previous bar's ID stops execution with `Unsupported`. A dynamic
+offset of zero still reads the current value, including any restriction
+already carried by that value.
+
+Native slots retain only the handle. If a historical reference could
+reach a write, the native compiler declines the program so the host can
+use the interpreter. A direct read or copy within one basic block can
+still be compiled alongside independent writes.
+
 **Aggregates, transforms, and ordering:** the numeric
 aggregates `sum`, `avg`, `min`, `max`, `median`, `range`, `mode`, `variance`,
 `stdev` reduce a numeric (`int`/`float`) array to a `float`, skipping `na`
@@ -3307,7 +3325,7 @@ assignment.
 | E0232 | error | Reserved for deferred `request.*` argument errors; never emitted |
 | E0233 | error | A literal history offset exceeds 5000 bars, the most a history buffer holds. A literal offset within that limit needs no declaration: it raises the effective `max_bars_back` ceiling (500, or the declaration's `max_bars_back=N`; the largest top-level `max_bars_back(source, N)` call raises it too) to its own depth. An invalid `max_bars_back` argument itself is `E0219`; a too-deep dynamic offset is the structured runtime error `HistoryBufferLimitExceeded`. See [`runtime.md`](runtime.md). |
 | E0234 | error | Collection type-argument / element-type error. This covers malformed/unknown generic types, an element/key/value that does not match its array/map/matrix type, incompatible collection operands, invalid dimensions/index argument types, and unsupported nested shapes. The only implicit element coercion is int → float widening. |
-| E0235 | error | Collection operation/receiver error. The receiver is not the required array/map/matrix type, an operation is unavailable for that element type (for example, `array.every` on strings), or a collection call uses a disallowed argument form. |
+| E0235 | error | Collection operation/receiver error. The receiver is not the required array/map/matrix type, an operation is unavailable for that element type (for example, `array.every` on strings), or a collection call uses a disallowed argument form or attempts to write through a known historical ID. |
 | E0236 | error | User-defined type declaration error, including a field default that is a function call or other expression rather than a literal, a built-in variable or constant, or an enum member |
 | E0237 | error | User-defined type field or method resolution error |
 | E0238 | error | Drawing-API error. A call to an unknown drawing member (`line.foo`), a getter/setter naming an unknown field, a wrong-arity or wrong-receiver-type drawing call, or an unknown, repeated, or missing `table.cell` parameter. (A getter on an `na` drawing object returns `na`, a setter on one is a structured **runtime** error, `NaFieldAccess`, not this compile code, and a delete on one is a no-op.) |

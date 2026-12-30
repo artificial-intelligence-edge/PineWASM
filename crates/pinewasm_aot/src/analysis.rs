@@ -1812,6 +1812,12 @@ fn analyze_mode(
         (typed_phase_c, None)
     };
 
+    if history_may_reach_write(program, &blocks, &typed, &elem_facts.gc_cells) {
+        return Err(AotError::UnsupportedOpcode(
+            "historical collection mutation".into(),
+        ));
+    }
+
     let mut field_ranges =
         integer_fields::proven_field_ranges(program, &blocks, &typed, heap.as_ref(), inputs);
     field_ranges.extend(float_integer_ranges::proven_ranges(
@@ -2032,6 +2038,72 @@ impl Elem {
                 | Elem::Mixed
         )
     }
+}
+
+/// Native slots store just a heap index. A write must never bypass the VM's
+/// read-only check. Let a historical receiver feed a read or a copy in the
+/// same block. If it escapes into another block, a slot, or a field, leave
+/// execution to the interpreter when the program can mutate a collection.
+fn history_may_reach_write(
+    program: &CsilProgram,
+    blocks: &[Block],
+    typed: &TypedOut,
+    cells: &GcCells,
+) -> bool {
+    use pinewasm_csil::CollectionFunc as F;
+    let code = &program.main().code;
+    let history_read = |instr: &CsilInstr| {
+        let slot = match instr {
+            CsilInstr::ReadUserSlot { slot, offset: 1.. }
+            | CsilInstr::ReadUserSlotDynamic { slot } => *slot as usize,
+            _ => return false,
+        };
+        typed.slot_ty.get(slot) == Some(&VTy::Ref)
+            && !matches!(cells.slot_elems.get(slot), Some(Elem::Obj(_)))
+    };
+    if !code.iter().any(history_read)
+        || !code.iter().any(|instr| {
+            matches!(instr, CsilInstr::CallCollection { func, .. }
+            if func.writes_receiver() || matches!(func, F::InternalDistanceScan))
+        })
+    {
+        return false;
+    }
+    // Only track the suffix pushed here. A restricted value on an outgoing
+    // edge causes refusal at its producer, regardless of block order.
+    let mut stack = Vec::new();
+    for block in blocks {
+        stack.clear();
+        for instr in &code[block.start..block.end] {
+            let Ok(effect) = instr.resolve_stack_effect(&program.ta_states) else {
+                return true;
+            };
+            let pops = effect.pops as usize;
+            let base = stack.len().saturating_sub(pops);
+            let mut read_only = history_read(instr);
+            if stack[base..].contains(&true) {
+                let CsilInstr::CallCollection { func, .. } = instr else {
+                    return true;
+                };
+                // A read-only argument anywhere but the receiver could be
+                // stored inside another object or used as a scan output.
+                if func.writes_receiver()
+                    || matches!(func, F::InternalDistanceScan)
+                    || stack.len() < pops
+                    || stack[base + 1..].contains(&true)
+                {
+                    return true;
+                }
+                read_only = matches!(func, F::ArraySlice);
+            }
+            stack.truncate(base);
+            stack.extend(std::iter::repeat_n(read_only, effect.pushes as usize));
+        }
+        if stack.contains(&true) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The scalar lane a `map.new` type tag names (`pinewasm_mir::ElemType`

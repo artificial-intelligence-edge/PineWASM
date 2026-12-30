@@ -136,9 +136,8 @@ pub const E0233: &str = "E0233";
 /// mismatch, un-inferable `array.from`, cross-type `concat`/`put_all`,
 /// unknown generic element type, nested collections.
 pub const E0234: &str = "E0234";
-/// Collection method-call error: receiver is not an
-/// array/map/matrix, or named arguments on a positional-only collection
-/// function.
+/// Collection receiver or argument form error, including a write through
+/// a known previous-bar collection ID.
 pub const E0235: &str = "E0235";
 /// User-defined type declaration error (including a field default that is
 /// not a literal, built-in variable or constant, or enum member).
