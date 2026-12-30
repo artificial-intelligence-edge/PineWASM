@@ -1089,10 +1089,36 @@ values. A reference restored this way retains its identity. Its target's
 mutations survive only when an independent persistent edge reaches it.
 For an object created during the open bar, the first write records the
 field's construction value. A newly allocated collection without committed
-contents remains reachable through that baseline. Built-in objects,
+contents remains reachable through that baseline. A kept request program
+that frees its garbage between two ticks treats the marked owners of the bar's
+start and these construction values as reachable. Built-in objects,
 collections and programs compiled before ABI 8 keep their transitive
 behavior. The first-write log and traversal scratch space share the
 snapshot's exclusion from `max_vm_bytes_per_run`.
+
+So an object made on the open bar has no bar-start values to return to. On
+each later tick of the bar, its ordinary fields have the values it was
+constructed with, not the values that the script assigned afterwards:
+
+```pine
+type Level
+    float price
+    float seen
+    varip float touched
+
+varip Level last = na
+if barstate.isnew
+    last := Level.new(close, 0)
+    last.seen := 1
+    last.touched := 1
+```
+
+On the bar's first tick `last.seen` and `last.touched` are both 1. On its second
+tick `last.price` is still the close of the first tick, `last.seen` is 0 again
+and `last.touched` is 1. To keep a value, pass it to the constructor, as
+`price` does, or mark the field `varip`. The values that the fields have when
+the bar closes are the bar-start values of the next one
+([`an_object_made_on_the_open_bar_returns_to_its_construction_values`](../crates/pinewasm_compiler/tests/varip_fields.rs)).
 
 On rollback the VM preserves the resulting graph, overlays mutations to preexisting objects
 at their stable handles, and packs reachable post-snapshot objects into a dense

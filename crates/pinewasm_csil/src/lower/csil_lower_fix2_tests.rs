@@ -31,6 +31,7 @@ fn body(blocks: Vec<MirBlock>) -> MirBody {
         name: "stackifier-test".to_string(),
         persistent: false,
         varip: false,
+        user_objects: false,
         lane: None,
     });
     mir.blocks = blocks;

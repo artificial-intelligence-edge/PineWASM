@@ -1255,7 +1255,8 @@ A user-defined type can mark individual fields with `varip`, as in
 `varip int updates = 0`. The modifier goes before the field type.
 A marked field persists across ticks even when a plain `var` holds its
 owner. A `varip` reference can keep the object alive while ordinary fields
-return to their bar-start values. Drawing and table IDs are ineligible for
+return to their bar-start values, or to their construction values in an object
+made on the open bar ([example](runtime.md)). Drawing and table IDs are ineligible for
 marked fields, including in collection elements. Chart points are eligible.
 Use the interpreter for per-field rollback. The
 [objects guide](https://www.tradingview.com/pine-script-docs/language/objects/)

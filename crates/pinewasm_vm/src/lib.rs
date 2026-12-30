@@ -10249,7 +10249,10 @@ impl Vm {
     /// * `broker` holds no `Value` at all.
     /// * A [`StateSnapshot`] carries its own `Heap` clone, so a realtime
     ///   rollback restores a self-consistent heap and its slot cells are not
-    ///   roots of the live one.
+    ///   roots of the live one. Its `field_roots` and [`Vm::field_undo`] do name
+    ///   objects of the live heap. A bar boundary drops both, so a collection
+    ///   there needs neither; one while the bar can still run again adds them
+    ///   ([`Vm::push_rollback_roots`]).
     fn gc_roots(&self) -> Vec<HandleId> {
         let mut roots = Vec::new();
         // Mark only cells a future instruction can read. Collection slots

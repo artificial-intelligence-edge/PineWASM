@@ -660,6 +660,12 @@ pub struct SlotDef {
     /// the field existed deserialize as plain `var`/non-persistent slots.
     #[serde(default)]
     pub varip: bool,
+    /// True only for a `varip` slot whose type can hold a user-defined object,
+    /// directly or in a collection. The rollback of such an object follows its
+    /// fields. Omitted from the serialized form when false, so other programs
+    /// serialize exactly as they did before the field existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_objects: bool,
     /// Declared lane: every value stored here is na or has this runtime tag.
     /// `None` means no claim; the slot is dynamically typed. Omitted from the
     /// serialized form when `None`, so a program without declarations

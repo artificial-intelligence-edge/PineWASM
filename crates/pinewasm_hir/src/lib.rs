@@ -150,6 +150,16 @@ pub enum Type {
 }
 
 impl Type {
+    /// Whether a value of this type can be, or can lead to, a user-defined
+    /// object. The fields of a built-in object never hold one.
+    pub fn holds_user_object(&self) -> bool {
+        match self {
+            Type::Object(name) => is_user_object(name),
+            Type::Array(item) | Type::Matrix(item) | Type::Map(_, item) => item.holds_user_object(),
+            _ => false,
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self {
             Type::Bool => "bool".into(),
@@ -4083,14 +4093,14 @@ pub struct ObjectTypeDecl {
 impl ObjectTypeDecl {
     /// Built-in objects keep their own rollback rules.
     pub fn is_user_defined(&self) -> bool {
-        !DrawKind::all()
-            .iter()
-            .any(|kind| kind.type_name() == self.name)
-            && !matches!(
-                self.name.as_str(),
-                footprint::FOOTPRINT_TYPE | footprint::VOLUME_ROW_TYPE
-            )
+        is_user_object(&self.name)
     }
+}
+
+/// Whether the object type `name` is not one of the built-in ones.
+fn is_user_object(name: &str) -> bool {
+    !DrawKind::all().iter().any(|kind| kind.type_name() == name)
+        && !matches!(name, footprint::FOOTPRINT_TYPE | footprint::VOLUME_ROW_TYPE)
 }
 
 /// The runtime tag every non-na value stored in a slot or an object field

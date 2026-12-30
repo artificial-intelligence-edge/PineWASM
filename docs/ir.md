@@ -994,12 +994,15 @@ the interpreter, including `runProgram` in the browser.
 
 `ObjectTypeDecl.varip_fields` is absent on ordinary declarations. A nonempty
 mask has one boolean per declared field in order, with at least one true
-entry. It is valid only on a user-defined type. Runtime ABI 8 covers these
-masks and the case where a `varip` slot can retain a user object. The compiler
-selects it conservatively for a user type together with any `varip` slot
-because a collection or an alias can carry the reference. Optional lane
-inference cannot change that decision. Older programs without masks keep
-their transitive rollback behavior. The rendering contract publishes
+entry. It is valid only on a user-defined type. `SlotDef.user_objects` is
+true, and otherwise absent, on a `varip` slot whose declared type can hold a
+user-defined object, directly or as the element of an array, a matrix or a
+map. A program needs runtime ABI 8 exactly when it has a mask or such a slot.
+An ordinary `varip` counter, collection or chart point does not need it, also
+where the script uses user-defined types elsewhere. The validator refuses any
+other combination, and a marked slot that is not `varip` or that has no
+user-defined type to hold. Older programs have neither field and keep their
+transitive rollback behavior. The rendering contract publishes
 `programRuntimeAbi.varipFields`. Native and WebAssembly AOT reject ABI 8
 until their rollback implementations support it.
 

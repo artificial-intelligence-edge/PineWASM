@@ -38,6 +38,40 @@ impl FieldUndo {
 }
 
 impl Vm {
+    /// Add to `roots`, which are those of [`Vm::gc_roots`], what a rollback to
+    /// `snapshot` reads from this heap: the owners of marked fields at the start
+    /// of the bar, and the construction values of the objects that it can keep.
+    pub(super) fn push_rollback_roots(&self, snapshot: &StateSnapshot, roots: &mut Vec<HandleId>) {
+        roots.extend(&snapshot.field_roots);
+        let Some(undo) = self
+            .field_undo
+            .as_ref()
+            .filter(|undo| !undo.initial.is_empty())
+        else {
+            return;
+        };
+        // An object that nothing keeps has no use for its construction values.
+        // One such value can lead to another object that has its own.
+        let mut pending = roots.clone();
+        let mut visited = HashSet::new();
+        while let Some(owner) = pending.pop() {
+            let Some(obj) = self.heap.get(owner).filter(|_| visited.insert(owner)) else {
+                continue;
+            };
+            obj.visit_values(&mut |value| {
+                if let Value::Ref(child) = value {
+                    pending.push(*child);
+                }
+            });
+            for (_, value) in undo.initial.range((owner, 0)..=(owner, usize::MAX)) {
+                if let Value::Ref(child) = value {
+                    roots.push(*child);
+                    pending.push(*child);
+                }
+            }
+        }
+    }
+
     /// A field can persist even when its owner is stored in an ordinary
     /// variable or collection. Capture those owners at bar start. Unreachable
     /// garbage in the arena must not introduce additional persistent roots.

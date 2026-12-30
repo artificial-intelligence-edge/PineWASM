@@ -1155,6 +1155,7 @@ mod tests {
                 name: format!("s{index}"),
                 persistent: false,
                 varip: false,
+                user_objects: false,
                 lane: None,
             })
             .collect()

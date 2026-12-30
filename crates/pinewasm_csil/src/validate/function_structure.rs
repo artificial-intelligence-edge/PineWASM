@@ -1134,6 +1134,7 @@ mod tests {
             name: "sample".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }];
         p

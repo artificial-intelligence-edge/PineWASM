@@ -16,6 +16,7 @@ fn slot(lane: Option<Lane>) -> SlotDef {
         name: "x".into(),
         persistent: false,
         varip: false,
+        user_objects: false,
         lane,
     }
 }

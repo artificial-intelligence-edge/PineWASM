@@ -910,7 +910,7 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
 /// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
 /// includes everything the lower ones allow.
 pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
-    if crate::has_field_masks(program) || crate::may_retain_user_object(program) {
+    if crate::rolls_back_fields(program) {
         return crate::VARIP_FIELDS_ABI_VERSION;
     }
     let code = || {
@@ -2680,6 +2680,7 @@ mod dead_constant_tests {
             name: "unused".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }];
         elide_dead_constant_stores(&mut code, &mut spans, &slots);
@@ -2702,6 +2703,7 @@ mod dead_constant_tests {
             name: "unused".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }];
         elide_dead_constant_stores(&mut code, &mut spans, &slots);
@@ -2718,6 +2720,7 @@ mod coalescing_tests {
             name: "value".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }
     }
@@ -3051,6 +3054,7 @@ mod alias_tests {
                 name: format!("v{i}"),
                 persistent: false,
                 varip: false,
+                user_objects: false,
                 lane: None,
             })
             .collect();
@@ -3222,6 +3226,7 @@ mod pair_erasure_tests {
                 name: format!("s{index}"),
                 persistent,
                 varip,
+                user_objects: false,
                 lane: None,
             })
             .collect()
@@ -4484,6 +4489,7 @@ mod stackify_tests {
             name: "stackifier-test".to_string(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         });
         mir.blocks = blocks;

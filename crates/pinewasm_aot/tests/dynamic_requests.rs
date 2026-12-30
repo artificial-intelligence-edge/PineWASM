@@ -17,6 +17,37 @@ fn user_field_rollback_is_never_silently_dropped() {
     assert_blocked(source, "per-field rollback", "interpreter");
 }
 
+#[test]
+fn persistent_values_without_user_objects_keep_every_route() {
+    for held in [
+        "varip int n = 0\nn += 1",
+        "varip counts = array.new_int(1)\ncounts.set(0, counts.get(0) + 1)\nn = counts.get(0)",
+        "varip at = chart.point.now(0)\nn = at.index",
+        "var kept = P.new(1)\nvarip int n = 0\nn += 1",
+    ] {
+        let source = format!(
+            "//@version=6\nstrategy(\"R2\")\ntype P\n    float x\n{held}\np = P.new(close)\nif p.x > open and n > 1\n    strategy.entry(\"L\", strategy.long)\n"
+        );
+        let program = compile(&source, CompileOptions::all()).program.unwrap();
+        let options = StandaloneWasmOptions {
+            signal_plot: None,
+            module_type: StandaloneWasmModuleType::Strategy,
+        };
+        if let Err(error) = compile_standalone_wasm_program(&program, &options) {
+            // A chart point has no standalone form with or without a user type.
+            assert!(
+                held.contains("chart.point") && !error.to_string().contains("rollback"),
+                "{source}\n{error:?}"
+            );
+        }
+    }
+    assert_blocked(
+        "//@version=6\nindicator('Held')\ntype P\n    float x\nvarip held = array.new<P>()\nplot(held.size())\n",
+        "per-field rollback",
+        "interpreter",
+    );
+}
+
 fn assert_blocked(source: &str, feature: &str, detail: &str) {
     let program = compile(source, CompileOptions::all()).program.unwrap();
     let check = |error: AotError| {

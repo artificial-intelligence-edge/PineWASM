@@ -3905,9 +3905,7 @@ fn validate_ta_input_formulas(
         .iter()
         .flat_map(|f| &f.code)
         .any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }));
-    let required = if crate::has_field_masks(program)
-        || (abi == crate::VARIP_FIELDS_ABI_VERSION && crate::may_retain_user_object(program))
-    {
+    let required = if crate::rolls_back_fields(program) {
         Some(crate::VARIP_FIELDS_ABI_VERSION)
     } else if dynamic {
         Some(crate::DYNAMIC_SECURITY_ABI_VERSION)

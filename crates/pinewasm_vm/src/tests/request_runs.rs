@@ -288,6 +288,46 @@ fn the_garbage_of_kept_engines_is_freed_before_an_engine_is_given_up() {
     }
 }
 
+/// The next tick on the bar starts from what `varip` fields and objects hold. That is not
+/// always reachable once the bar has run, so making room has to leave it alone.
+#[test]
+fn making_room_keeps_what_the_rollback_of_a_kept_engine_reads() {
+    const REQUESTS: usize = 5;
+    const GARBAGE: &str = "    float s = 0\n    for i = 1 to 100\n        g = array.new_float(100, x)\n        s += g.size()\n";
+    let requests: String = (0..REQUESTS)
+        .map(|at| format!("plot(request.security(syminfo.tickerid, \"1D\", f(close, {at})))\n"))
+        .collect();
+    let new = "array.new_float(100, x)";
+    for (types, body) in [
+        // The object of the bar's start is replaced on each tick.
+        (
+            "type Box\n    varip array<float> v\n",
+            format!("    var Box b = Box.new({new})\n    b := Box.new({new})\n{GARBAGE}    b.v.max() + k\n"),
+        ),
+        (
+            "type Box\n    varip array<float> v\n",
+            format!("    var bs = array.from(Box.new({new}))\n    bs.set(0, Box.new({new}))\n{GARBAGE}    b = bs.get(0)\n    b.v.max() + k\n"),
+        ),
+        // An object made on the tick goes back to the array it was made with.
+        (
+            "type Inner\n    array<float> v\ntype Box\n    varip Inner inner\n",
+            format!("    var Box b = Box.new(na)\n    b.inner := Inner.new({new})\n    b.inner.v := {new}\n{GARBAGE}    b.inner.v.max() + k\n"),
+        ),
+        // Only the first value of `leaf` leads to the first value of its `v`.
+        (
+            "type Leaf\n    array<float> v\ntype Inner\n    Leaf leaf\ntype Box\n    varip Inner inner\n",
+            format!("    var Box b = Box.new(na)\n    b.inner := Inner.new(Leaf.new({new}))\n    b.inner.leaf.v := {new}\n    b.inner.leaf := Leaf.new({new})\n{GARBAGE}    b.inner.leaf.v.max() + k\n"),
+        ),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Kept\")\n{types}f(float x, int k) =>\n{body}{requests}");
+        let roomy = costs_of_ticks(&source, 700, 4, 4_000_000);
+        let tight = costs_of_ticks(&source, 700, 4, 20_000);
+        assert_eq!(tight, roomy, "{source}");
+        let ordinary = source.replace("varip ", "");
+        costs_of_ticks(&ordinary, 700, 4, 20_000);
+    }
+}
+
 /// A tick at `close` on bar `bar` of daily bars.
 fn tick(data: &MarketData, bar: usize, close: f64, is_bar_close: bool) -> Tick {
     Tick {

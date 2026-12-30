@@ -492,33 +492,35 @@ pub struct CsilProgram {
     pub metadata: ProgramMetadata,
 }
 
-// A varip slot can retain a user object directly or inside a collection.
-// Solving optional slot lanes after lowering must leave the header unchanged.
-fn may_retain_user_object(program: &CsilProgram) -> bool {
-    program.series_slots.iter().any(|slot| slot.varip)
-        && program
+/// Whether the rollback of `program` follows the fields of user-defined
+/// objects: a field is marked, or a `varip` slot can hold such an object.
+fn rolls_back_fields(program: &CsilProgram) -> bool {
+    program.series_slots.iter().any(|slot| slot.user_objects)
+        || program
             .object_types
             .iter()
-            .any(ObjectTypeDecl::is_user_defined)
+            .any(|ty| !ty.varip_fields.is_empty())
 }
 
-fn has_field_masks(program: &CsilProgram) -> bool {
-    program
-        .object_types
-        .iter()
-        .any(|ty| !ty.varip_fields.is_empty())
-}
-
-/// Validate the persistence masks before considering them as rollback roots.
+/// Validate the persistence masks and the marked slots before considering them
+/// as rollback roots.
 /// The VM also applies this check when a host borrows a program directly.
 pub fn validate_varip_fields(program: &CsilProgram) -> Result<(), &'static str> {
-    let abi = program.header.runtime_abi_version;
-    let mut has_mask = false;
+    let has_user_type = program
+        .object_types
+        .iter()
+        .any(ObjectTypeDecl::is_user_defined);
+    if program
+        .series_slots
+        .iter()
+        .any(|slot| slot.user_objects && !(slot.varip && has_user_type))
+    {
+        return Err("invalid user object slot");
+    }
     for ty in &program.object_types {
         if ty.varip_fields.is_empty() {
             continue;
         }
-        has_mask = true;
         if !ty.is_user_defined()
             || usize::try_from(ty.field_count) != Ok(ty.varip_fields.len())
             || !ty.varip_fields.contains(&true)
@@ -526,9 +528,8 @@ pub fn validate_varip_fields(program: &CsilProgram) -> Result<(), &'static str> 
             return Err("invalid varip field mask");
         }
     }
-    if (has_mask && abi != VARIP_FIELDS_ABI_VERSION)
-        || (!has_mask && abi == VARIP_FIELDS_ABI_VERSION && !may_retain_user_object(program))
-    {
+    let abi = program.header.runtime_abi_version;
+    if rolls_back_fields(program) != (abi == VARIP_FIELDS_ABI_VERSION) {
         return Err("varip fields and runtime ABI do not agree");
     }
     Ok(())

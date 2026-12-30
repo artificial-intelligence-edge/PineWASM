@@ -143,9 +143,14 @@ plot(c.n)";
     let mut p = program(body);
     assert_eq!(p.header.runtime_abi_version, VARIP_FIELDS_ABI_VERSION);
     assert_eq!(trace_program(&p, THREE), [[2.], [2.], [2.]]);
+    assert!(p.series_slots.iter().any(|slot| slot.user_objects));
     p.header.runtime_abi_version = pinewasm_csil::RUNTIME_ABI_VERSION;
+    assert!(validate(&p).is_err(), "a marked slot needs the later ABI");
+    for slot in &mut p.series_slots {
+        slot.user_objects = false;
+    }
     let wire = serde_json::to_string(&p).unwrap();
-    assert!(!wire.contains("varip_fields"));
+    assert!(!wire.contains("varip_fields") && !wire.contains("user_objects"));
     let legacy = serde_json::from_str(&wire).unwrap();
     validate(&legacy).unwrap();
     assert_eq!(trace_program(&legacy, THREE), [[2.], [3.], [4.]]);
@@ -330,4 +335,109 @@ fn dynamic_requests_and_field_masks_require_both_capabilities() {
     let mut older = p;
     older.header.runtime_abi_version = pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION;
     assert!(validate(&older).is_err());
+}
+
+#[test]
+fn an_object_made_on_the_open_bar_returns_to_its_construction_values() {
+    let body = "type Level
+    float price
+    float seen
+    varip float touched
+varip Level last = na
+if barstate.isrealtime and barstate.isnew
+    last := Level.new(close, 0)
+    last.seen := 1
+    last.touched := 1
+plot(na(last) ? -1 : last.price)
+plot(na(last) ? -1 : last.seen)
+plot(na(last) ? -1 : last.touched)";
+    assert_eq!(
+        trace(body, THREE),
+        [[1.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, 1.0]]
+    );
+    // What the fields hold when the bar closes is where the next bar starts.
+    let later = body
+        .replace("barstate.isnew", "bar_index == 1 and barstate.isnew")
+        .replace("plot(na(last) ? -1 : last.price)", "if barstate.isconfirmed and not na(last)\n    last.seen += 5\nplot(na(last) ? -1 : last.price)");
+    assert_eq!(
+        trace(
+            &later,
+            &[(1, false), (1, true), (2, false), (2, false), (2, true)]
+        ),
+        [
+            [1.0, 1.0, 1.0],
+            [1.0, 5.0, 1.0],
+            [1.0, 5.0, 1.0],
+            [1.0, 5.0, 1.0],
+            [1.0, 10.0, 1.0]
+        ]
+    );
+}
+
+#[test]
+fn only_a_slot_that_can_hold_a_user_object_needs_the_field_rollback() {
+    let types = "type P\n    float x\ntype Q\n    array<P> ps\nenum E\n    a\n";
+    for (held, needed) in [
+        ("varip int n = 0", false),
+        ("varip string s = \"\"", false),
+        ("varip E e = E.a", false),
+        ("varip a = array.new_int(1)", false),
+        ("varip m = map.new<string, float>()", false),
+        ("varip chart.point at = na", false),
+        ("varip points = array.new<chart.point>()", false),
+        ("var P p = P.new(1)\nvarip int n = 0", false),
+        ("varip float x = P.new(1).x", false),
+        ("varip P p = na", true),
+        ("varip Q q = na", true),
+        ("varip ps = array.new<P>()", true),
+        ("varip ps = matrix.new<P>()", true),
+        ("varip ps = map.new<int, Q>()", true),
+        (
+            "f() =>\n    varip P p = na\n    p := P.new(1)\n    p.x\nplot(f())",
+            true,
+        ),
+    ] {
+        let p = program(&format!("{types}{held}\nplot(P.new(close).x)"));
+        assert_eq!(
+            p.header.runtime_abi_version == VARIP_FIELDS_ABI_VERSION,
+            needed,
+            "{held}"
+        );
+        assert_eq!(
+            p.series_slots
+                .iter()
+                .filter(|slot| slot.user_objects)
+                .count(),
+            usize::from(needed),
+            "{held}"
+        );
+        assert_eq!(
+            serde_json::to_string(&p).unwrap().contains("user_objects"),
+            needed,
+            "{held}"
+        );
+        validate(&p).unwrap();
+        // Neither ABI fits the other kind of program.
+        let mut forged = p.clone();
+        forged.header.runtime_abi_version = if needed { 0 } else { VARIP_FIELDS_ABI_VERSION };
+        assert!(validate(&forged).is_err(), "{held}");
+        // A mark on a slot that is not `varip` is refused at each ABI.
+        for abi in 0..=VARIP_FIELDS_ABI_VERSION {
+            let mut forged = p.clone();
+            forged.series_slots[0].varip = false;
+            forged.series_slots[0].user_objects = true;
+            forged.header.runtime_abi_version = abi;
+            assert!(validate(&forged).is_err(), "{held}");
+        }
+    }
+    // A mark needs a user-defined type to hold.
+    let mut forged = program("varip int n = 0\nplot(n)");
+    let held = forged
+        .series_slots
+        .iter()
+        .position(|slot| slot.varip)
+        .unwrap();
+    forged.series_slots[held].user_objects = true;
+    forged.header.runtime_abi_version = VARIP_FIELDS_ABI_VERSION;
+    assert!(validate(&forged).is_err());
 }
