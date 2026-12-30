@@ -54,6 +54,17 @@ fn assert_native_shared_slot(body: &str, expected: &[Option<f64>], shared: bool)
                 function.budget_reference = None;
             }
             pinewasm_csil::validate(&program).expect("shared numeric SMA slot is valid CSIL");
+            if !long {
+                use pinewasm_mir::Value;
+                let data = synthetic_data(expected.len());
+                let output = pinewasm_vm::run(&program, &data, &Default::default());
+                assert!(output.errors.is_empty(), "{body}: {:?}", output.errors);
+                let values: Vec<_> = expected
+                    .iter()
+                    .map(|v| v.map_or(Value::Na, Value::Float))
+                    .collect();
+                assert_eq!(output.plots[0].values, values, "{body}");
+            }
         }
         let universal = compile_program(&program).expect("window averages are native");
         assert_eq!(universal.layout.execution_mode, ExecutionMode::Native);
@@ -250,9 +261,17 @@ fn native_shared_slot_runtime_averages_restore_history_for_a_missing_replacement
         &[None, Some(7.0), Some(7.0), Some(22.0), Some(37.0)],
         true,
     );
+    // The final observations are 2, 12, missing, 32, 42. Retracting 20
+    // preserves (2, 12) on bar 2, then bar 3 weights (12, 32).
     assert_native_shared_slot(
         &body("wma"),
-        &[None, Some(26.0 / 3.0), None, None, Some(116.0 / 3.0)],
+        &[
+            None,
+            Some(26.0 / 3.0),
+            Some(26.0 / 3.0),
+            Some(76.0 / 3.0),
+            Some(116.0 / 3.0),
+        ],
         true,
     );
 }
