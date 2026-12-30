@@ -828,6 +828,38 @@ plot(n + m.size())
 /// Requested expressions that run as programs of their own: the module asks its
 /// host for each, so both engines give the same values and spend the same.
 #[test]
+fn typed_change_matches_in_linked_chart_and_requested_contexts() {
+    let source = r#"//@version=6
+indicator("Changes")
+n = input.int(1, minval=1, maxval=10)
+[d, changed] = request.security(syminfo.tickerid, "W", [ta.change(9007199254740992 + bar_index, n), ta.change(close > open, n)])
+plot(d)
+plot(changed ? 1 : 0)
+plot(ta.change(bar_index, n))
+plot(ta.change(close > open, n) ? 1 : 0)
+"#;
+    for n in [1, 3] {
+        let options = RunOptions {
+            inputs: std::collections::HashMap::from([(0, InputValue::Int(n))]),
+            ..RunOptions::default()
+        };
+        assert_source_matches(source, &options, &[1, 50]);
+    }
+}
+
+#[test]
+fn color_fixnan_keeps_fractional_transparency_in_linked_chart_memory() {
+    let source = r#"//@version=6
+indicator("Color history")
+color c = bar_index % 4 == 2 ? color.rgb(18, 52, 86, 35.5) : na
+color saved = fixnan(c)
+plot(color.t(saved))
+plot(close, color=saved)
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 9]);
+}
+
+#[test]
 fn request_programs_match_the_interpreter() {
     let functions = "//@version=6\nindicator(\"Programs\")\nn = input.int(3)\nf(x) =>\n    var float total = 0.0\n    var a = array.new_float(0)\n    if close > open\n        a.push(x)\n    total += x\n    total + a.size()\ng() =>\n    var int rises = 0\n    if close > open\n        rises += 1\n    [rises, rises / 2, close > open]\nr(x, tf) => request.security(syminfo.tickerid, tf, x)\n";
     let sources = [

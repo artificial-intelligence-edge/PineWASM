@@ -2290,13 +2290,18 @@ the shared machinery below. Two lowering strategies coexist (see
 The slot-based functions are:
 
 ```
-ta.change(source: series numeric, length = 1) → series float
+ta.change(source: series int, length = 1) → series int
+ta.change(source: series float, length = 1) → series float
+ta.change(source: series bool, length = 1) → series bool
 ```
 
-`ta.change(source, length)` returns `source` minus `source[length]`
-(`ta.change(close)` equals `close - close[1]`). The result is `na` when
-either side is `na` — in particular during **warm-up**: the first `length`
-bars are `na`.
+For numbers, `ta.change(source, length)` subtracts the value `length` bars
+ago from the current value. A missing endpoint yields `na`. Integer
+subtraction happens before any conversion for plotting. For booleans,
+the result is true when two available values differ. A missing observation
+yields false, including during the first `length` bars. A color source
+is rejected. The length can be fixed or input-backed. A bar-varying length
+still produces `E0219`.
 
 ```
 ta.sma(source: series numeric, length) → series float
@@ -2315,9 +2320,8 @@ current observation, but source-level stateful calls inside loops remain
 
 Shared rules:
 
-- **Source.** `source` accepts any numeric series; an `int` source is
-  coerced to `float` with an explicit `IntToFloat` node, so ta state always
-  holds floats and results are always `series float`.
+- **Source.** `ta.change` keeps the source type. `ta.sma` converts integer
+  sources with an explicit `IntToFloat` node. Both return series values.
 - **Length.** `length` must resolve to an integer in `1..=100000`.
   Literal and input-backed lengths are selected for each run; host overrides
   resize the next run without recompilation, and aliases/helper parameters
@@ -2477,7 +2481,7 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 
 | Function | Result | Semantics |
 |---|---|---|
-| `fixnan(source)` | float | `source` with `na` replaced by the last non-`na` value seen at this call site; `na` until one exists. (PineWASM's engine sources are float; the coverage matrix records this.) |
+| `fixnan(source)` | int, float or color | Carries the last present value at this call site, with `na` until one exists. Color values retain fractional transparency. Numeric state uses an f64 cell, so integers beyond the exact f64 range can lose precision. |
 | `math.sum(source, length)` | float | Sliding sum of the last `length` values. Window warm-up/poison rules (*assumed* for the na case). |
 | `ta.ema(source, length)` | float | Exponential MA, `alpha = 2 / (length + 1)`; seeds with the sma of the first `length` non-na values (*assumed* seeding). |
 | `ta.rma(source, length)` | float | Wilder's smoothing, `alpha = 1 / length`; same seeding. `length` may be a [calculated fixed](#calculated-fixed-arguments) int. |

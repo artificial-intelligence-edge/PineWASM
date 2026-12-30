@@ -548,8 +548,8 @@ impl<'r> Analyzer<'r> {
         // (`ta.sma`'s `WINDOW_MEAN_DYNAMIC`).
         let runtime_length = func.params[1].max_qualifier == Qualifier::Series;
 
-        // Source: series numeric; ints are coerced to float so the hidden
-        // slot always stores floats (an `na` source adopts float).
+        // A bare `na` keeps its float context. Change preserves a typed
+        // source so int endpoints never round through float before subtraction.
         let source_param = &func.params[0];
         let source = self.analyze_expr_expecting(args[0], Some(&Type::Float));
         if source.ty.is_error() {
@@ -559,18 +559,24 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        if !is_numeric(&source.ty) {
+        let change = ta == TaFunc::Change;
+        if !(is_numeric(&source.ty) || (change && source.ty == Type::Bool)) {
+            let expected = if change {
+                source_param.type_rule.describe()
+            } else {
+                &source_param.ty.describe()
+            };
             self.error(
                 codes::E0205,
                 format!(
                     "`{}` argument `{}` must be {}, found {}",
                     func.name,
                     source_param.name,
-                    source_param.ty.describe(),
+                    expected,
                     source.ty.describe()
                 ),
                 args[0].span(),
-                format!("expected {}", source_param.ty.describe()),
+                format!("expected {expected}"),
             );
             return self.error_expr(span);
         }
@@ -589,7 +595,12 @@ impl<'r> Analyzer<'r> {
             );
             return self.error_expr(span);
         }
-        let source = Self::coerce_int_to_float(source);
+        let source = if change {
+            source
+        } else {
+            Self::coerce_int_to_float(source)
+        };
+        let result_ty = source.ty.clone();
 
         // Length: an int literal within the parameter's declared range, or
         // the declared default when omitted.
@@ -613,7 +624,7 @@ impl<'r> Analyzer<'r> {
             span,
         );
 
-        let slot = self.allocate_synthetic_slot(Type::Float, span);
+        let slot = self.allocate_synthetic_slot(result_ty.clone(), span);
         if let TaLengthArg::Fixed(_, param_input) = &length {
             if let Some(param_input) = param_input.clone() {
                 let target = match ta {
@@ -646,7 +657,7 @@ impl<'r> Analyzer<'r> {
                     length: Box::new(length),
                 },
             },
-            ty: func.ret.clone(),
+            ty: result_ty,
             qualifier: Qualifier::Series,
             span,
         }
@@ -1932,6 +1943,12 @@ impl<'r> Analyzer<'r> {
                     };
                     match source {
                         Some((hir, source_ty)) => {
+                            if ta == TaFunc::Fixnan && source_ty == Type::Color {
+                                resolved_ta = TaFunc::ValueWhenColor;
+                                params.push(0);
+                                runtime_args.extend(self.fixnan_color_args(hir));
+                                continue;
+                            }
                             if func.name == "ta.valuewhen" {
                                 resolved_ta = match source_ty {
                                     Type::Int => TaFunc::ValueWhenInt,
@@ -2133,9 +2150,54 @@ impl<'r> Analyzer<'r> {
         Some(EngineCall::State(resolved_ta, state, runtime_args))
     }
 
-    /// Check one runtime **source** argument of an engine-backed stateful
-    /// builtin: any numeric series, ints coerced to float (`E0205`
-    /// otherwise). Returns `None` after reporting.
+    /// Color fixnan is valuewhen(not na(source), source, 0). The first
+    /// operand saves the source so a stateful expression runs only once.
+    /// The color capture preserves fractional transparency and starts empty.
+    fn fixnan_color_args(&mut self, source: HirExpr) -> [HirExpr; 2] {
+        let span = source.span;
+        let slot = self.allocate_synthetic_slot(Type::Color, span);
+        let saved = HirExpr {
+            kind: HirExprKind::MaterializeHistory {
+                slot,
+                expr: Box::new(source),
+                offset: 0,
+            },
+            ty: Type::Color,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let missing = HirExpr {
+            kind: HirExprKind::CallPure {
+                func: PureFunc::Na,
+                args: vec![saved],
+            },
+            ty: Type::Bool,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let present = HirExpr {
+            kind: HirExprKind::Unary {
+                op: UnOp::Not,
+                operand: Box::new(missing),
+            },
+            ty: Type::Bool,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let current = HirExpr {
+            kind: HirExprKind::ReadVar {
+                symbol: SymbolId(slot.0),
+                offset: 0,
+            },
+            ty: Type::Color,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        [present, current]
+    }
+
+    /// Check one runtime source of an engine-backed stateful builtin.
+    /// Numeric engines take floats. Color fixnan uses the color capture.
     pub(crate) fn ta_source_argument(
         &mut self,
         func_name: &str,
@@ -2146,15 +2208,23 @@ impl<'r> Analyzer<'r> {
         if hir.ty.is_error() {
             return None;
         }
+        if func_name == "fixnan" && hir.ty == Type::Color {
+            return Some((hir, Type::Color));
+        }
         if !is_numeric(&hir.ty) {
+            let expected = if func_name == "fixnan" {
+                "int, float, or color"
+            } else {
+                "float"
+            };
             self.error(
                 codes::E0205,
                 format!(
-                    "`{func_name}` argument `{param_name}` must be float, found {}",
+                    "`{func_name}` argument `{param_name}` must be {expected}, found {}",
                     hir.ty.describe()
                 ),
                 arg.span(),
-                "expected float",
+                format!("expected {expected}"),
             );
             return None;
         }

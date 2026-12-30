@@ -140,21 +140,24 @@ name resolution, type checking, and qualifier checking, and produces a
   functions below are **slot-based**: `ta.change(...)` and `ta.sma(...)`
   become `HirExprKind::TaCall { func, slot, source, length }` — each
   syntactic call site allocates its own hidden `%hN` slot (the same
-  synthetic-symbol machinery as materialized history), its `source` is
-  coerced to float, and its `length` carries the validated default integer
+  synthetic-symbol machinery as materialized history). Change preserves the
+  source type and SMA stores floats. The length carries the validated default
   (1..=100000; `ta.change` defaults to 1). A default outside that range is
   `E0219`, except where the call checks it: `length` is then 1 and the binding
   has `validate_on_call` (see `ta_input_bindings` below). An input-backed
   length additionally records a `ta_input_bindings` entry, and a length
   calculated from int inputs also records a `ta_input_formulas` entry. In MIR,
   `ta.change` lowers to `StoreUserSeriesCurrent` + two `ReadUserSeries`
-  (offsets 0 and `length`) + a float `Binary -` — no new instruction —
-  while `ta.sma` lowers to `StoreUserSeriesCurrent` + the dedicated
+  (offsets 0 and `length`) + an integer or float subtraction for numeric
+  sources or `!=` for Boolean sources. The existing CSIL operations are
+  `IntSub`, `F64Sub` and `CmpNe`. The mean `ta.sma` lowers to `StoreUserSeriesCurrent` + the dedicated
   `WindowMean { dst, slot, length }` instruction (`window_mean` in dumps),
   which becomes the `WINDOW_MEAN` opcode in CSIL (see the `ta_change_sma`
   snapshots in the semantics, MIR, and CSIL crates). Every other stateful
   builtin (`fixnan`, `math.sum`, and the `ta.*` engine batch — see
-  `docs/language-support.md`) is **engine-based**: the call site becomes
+  `docs/language-support.md`) is **engine-based**. The color overload of
+  `fixnan` captures the most recent present color with `ValueWhenColor` at
+  occurrence zero, saving the source once for the test and value. The call site becomes
   `HirExprKind::CallTaState { func, state, args }`, where `state` is a
   `TaStateId` into the program's `ta_states` table
   (`TaStateDecl { func, params }`), allocated by semantics **in syntactic

@@ -1242,6 +1242,11 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
             } => ExprShape::TaChange {
                 slot: *slot,
                 length: *length,
+                kind: match expr.ty {
+                    Type::Int => kernel::ChangeKind::Int,
+                    Type::Bool => kernel::ChangeKind::Bool,
+                    _ => kernel::ChangeKind::Float,
+                },
             },
             HirExprKind::TaCall {
                 func: TaFunc::Sma,

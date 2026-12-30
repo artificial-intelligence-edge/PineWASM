@@ -66,7 +66,22 @@ fn divides(tree: &HtfExpr) -> bool {
         HtfExpr::Binary { op, lhs, rhs, .. } => *op == BinOp::Div || divides(lhs) || divides(rhs),
         HtfExpr::Neg(inner)
         | HtfExpr::History { source: inner, .. }
-        | HtfExpr::HistoryRealtime { source: inner, .. } => divides(inner),
+        | HtfExpr::HistoryRealtime { source: inner, .. }
+        | HtfExpr::Ta {
+            func: TaFunc::Change,
+            source: inner,
+            ..
+        }
+        | HtfExpr::TaInput {
+            func: TaFunc::Change,
+            source: inner,
+            ..
+        }
+        | HtfExpr::TaFormula {
+            func: TaFunc::Change,
+            source: inner,
+            ..
+        } => divides(inner),
         _ => false,
     }
 }
@@ -77,7 +92,7 @@ const INEXACT_INTS: f64 = (1_u64 << 53) as f64;
 /// The least and the greatest value that the tree of an int can have, besides `na`. `None`
 /// where it may not give the int that a chart has: it divides, or a part of it has a
 /// fraction or can be 2^53 or more in size. All ints of a tree are made of constants, because
-/// its prices and its `ta.*` functions give floats. A constant with a fraction is what a
+/// its prices and other `ta.*` functions give floats. A constant with a fraction is what a
 /// function that divides was worked out into.
 fn whole_range(tree: &HtfExpr) -> Option<(f64, f64)> {
     let of_ends = |ends: [f64; 4]| {
@@ -102,6 +117,26 @@ fn whole_range(tree: &HtfExpr) -> Option<(f64, f64)> {
             let one = whole_range(when_equal)?;
             let other = otherwise.as_deref().map_or(Some(one), whole_range)?;
             of_ends([one.0, one.1, other.0, other.1])
+        }
+        // Integer change is exact on the float tree only if both endpoints
+        // and every possible difference stay in the exact range.
+        HtfExpr::Ta {
+            func: TaFunc::Change,
+            source,
+            ..
+        }
+        | HtfExpr::TaInput {
+            func: TaFunc::Change,
+            source,
+            ..
+        }
+        | HtfExpr::TaFormula {
+            func: TaFunc::Change,
+            source,
+            ..
+        } => {
+            let (lo, hi) = whole_range(source)?;
+            (lo - hi, hi - lo)
         }
         HtfExpr::Binary { op, lhs, rhs, .. } => {
             let (lhs, rhs) = (whole_range(lhs)?, whole_range(rhs)?);
@@ -1511,7 +1546,12 @@ impl<'r> Analyzer<'r> {
             if expr.ty == Type::Int
                 && matches!(
                     expr.kind,
-                    HirExprKind::ConstInt(_) | HirExprKind::Binary { .. }
+                    HirExprKind::ConstInt(_)
+                        | HirExprKind::Binary { .. }
+                        | HirExprKind::TaCall {
+                            func: TaFunc::Change,
+                            ..
+                        }
                 )
                 && !self.request_large_int.get()
                 && !divides(tree)
@@ -2528,14 +2568,15 @@ impl<'r> Analyzer<'r> {
         // The length is the first parameter of the states here.
         let length_of = |state| pinewasm_hir::TaInputTarget::State { state, param: 0 };
         match &expr.kind {
-            // Slot-based ta.* (ta.sma/ta.change): the source lowers, the site
-            // takes its own secondary-context state slot.
+            // The compact evaluator subtracts numbers. Boolean transitions
+            // need typed requested bars. Integer differences also pass the
+            // exact-range check in lower_htf_expr.
             HirExprKind::TaCall {
                 func,
                 slot,
                 source,
                 length,
-            } if matches!(func, TaFunc::Sma | TaFunc::Change) => {
+            } if expr.ty != Type::Bool && matches!(func, TaFunc::Sma | TaFunc::Change) => {
                 let slot = slot.0;
                 let binding = self.ta_input_bindings.find(match func {
                     TaFunc::Sma => pinewasm_hir::TaInputTarget::Sma { slot },
