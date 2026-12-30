@@ -8,7 +8,7 @@ use serde_json::{json, Value as Json};
 const FIRST: i64 = 1_700_000_000_000;
 const STEP: i64 = 86_400_000;
 
-fn run(body: &str) -> RunResult {
+fn evaluate(body: &str) -> RunResult {
     let market = MarketData {
         open: vec![10.0; 8],
         high: vec![12.0; 8],
@@ -30,6 +30,11 @@ fn run(body: &str) -> RunResult {
         "{:?}",
         result.diagnostics
     );
+    result
+}
+
+fn run(body: &str) -> RunResult {
+    let result = evaluate(body);
     assert!(
         result.runtime_errors.is_empty(),
         "{:?}",
@@ -414,4 +419,161 @@ fn dotted_map_and_matrix_point_reads_select_point_overloads() {
             assert_eq!(d[family][0]["fields"][field], json!(3), "{read}");
         }
     }
+}
+
+fn assert_range_error(body: &str) {
+    let r = evaluate(body);
+    assert_eq!(r.runtime_errors.len(), 1, "{body}: {:?}", r.runtime_errors);
+    let error = &r.runtime_errors[0];
+    assert_eq!(error.kind, pinewasm_compiler::RuntimeErrorKind::Unsupported);
+    assert_eq!(error.bar_index, Some(7), "{body}");
+    assert!(error.span.is_some());
+    assert!(error.message.contains("xloc.bar_index"), "{body}: {error}");
+}
+
+#[test]
+fn drawing_index_bounds_apply_on_the_executing_bar_to_each_coordinate() {
+    for make in [
+        "line.new(x, close, bar_index, high)",
+        "line.new(bar_index, close, x, high)",
+        "box.new(x, high, bar_index, low)",
+        "box.new(bar_index, high, x, low)",
+        "label.new(x, high)",
+        "line.new(p, q)",
+        "box.new(q, p)",
+        "label.new(p, \"x\")",
+        "polyline.new(array.from(q, p, q))",
+    ] {
+        let body = |x: &str| {
+            format!("if barstate.islast\n    x = {x}\n    p = chart.point.new(time, x, high)\n    q = chart.point.now(close)\n    {make}\nplot(close)")
+        };
+        for x in ["bar_index - 10000", "bar_index + 500", "int(na)"] {
+            run(&body(x));
+        }
+        for x in [
+            "bar_index - 10001",
+            "bar_index + 501",
+            "9223372036854775807",
+            "-9223372036854775807",
+        ] {
+            assert_range_error(&body(x));
+        }
+    }
+}
+
+#[test]
+fn coordinate_setters_and_mode_changes_check_the_new_anchor() {
+    for set in [
+        "l.set_x1(x)",
+        "l.set_x2(x)",
+        "l.set_xy1(x, low)",
+        "l.set_xy2(x, high)",
+        "l.set_first_point(p)",
+        "l.set_second_point(p)",
+        "b.set_left(x)",
+        "b.set_right(x)",
+        "b.set_lefttop(x, high)",
+        "b.set_rightbottom(x, low)",
+        "b.set_top_left_point(p)",
+        "b.set_bottom_right_point(p)",
+        "v.set_x(x)",
+        "v.set_xy(x, low)",
+        "v.set_point(p)",
+        "pl.set_points(array.from(q, p))",
+    ] {
+        let script = |mode: &str, x: &str| {
+            format!(
+            "if barstate.islast\n    x = {x}\n    p = chart.point.new(time, x, high)\n    q = chart.point.now(close)\n    l = line.new(q, q, xloc={mode})\n    b = box.new(q, q, xloc={mode})\n    v = label.new(q, \"v\", xloc={mode})\n    pl = polyline.new(array.from(q, q), xloc={mode})\n    {set}\nplot(close)"
+        )
+        };
+        for x in ["bar_index - 10001", "bar_index + 501"] {
+            assert_range_error(&script("xloc.bar_index", x));
+        }
+        for x in ["bar_index - 10000", "bar_index + 500", "int(na)"] {
+            run(&script("xloc.bar_index", x));
+        }
+        for mode in ["xloc.bar_time", "\"xloc.bar_time\""] {
+            run(&script(mode, "time"));
+        }
+    }
+}
+
+#[test]
+fn a_switch_to_index_checks_both_new_endpoints_and_a_switch_to_time_accepts_timestamps() {
+    for set in [
+        "line.set_xloc(l, x, bar_index, xloc.bar_index)",
+        "line.set_xloc(l, bar_index, x, xloc.bar_index)",
+        "box.set_xloc(b, x, bar_index, xloc.bar_index)",
+        "box.set_xloc(b, bar_index, x, xloc.bar_index)",
+        "label.set_xloc(v, x, xloc.bar_index)",
+        "polyline.set_xloc(pl, xloc.bar_index)",
+    ] {
+        let script = |x: &str| {
+            format!(
+            "if barstate.islast\n    x = {x}\n    p = chart.point.new(time, x, high)\n    q = chart.point.now(close)\n    l = line.new(q, q)\n    b = box.new(q, q)\n    v = label.new(q, \"v\")\n    line.set_xloc(l, time, time+1, xloc.bar_time)\n    box.set_xloc(b, time, time+1, xloc.bar_time)\n    label.set_xloc(v, time, xloc.bar_time)\n    pl = polyline.new(array.from(q, p), xloc=xloc.bar_time)\n    {set}\nplot(close)"
+        )
+        };
+        assert_range_error(&script("bar_index + 501"));
+        assert_range_error(&script("bar_index - 10001"));
+        run(&script("bar_index - 10000"));
+        run(&script("int(na)"));
+    }
+}
+
+#[test]
+fn changing_anchor_evaluates_coordinates_then_mode_once() {
+    let r = run("a = array.from(0, 1000001, 1000000)\nl = line.new(0, 1, 1, 2)\nline.set_xloc(l, a.pop(), a.pop(), a.pop() == 0 ? xloc.bar_time : xloc.bar_index)\nplot(array.size(a))\nplot(l.get_x1())\nplot(l.get_x2())");
+    assert_plot(&r, 0, &[0; 8]);
+    assert_plot(&r, 1, &[1_000_000; 8]);
+    assert_plot(&r, 2, &[1_000_001; 8]);
+}
+
+#[test]
+fn unchanged_old_endpoints_and_retired_drawings_are_left_alone() {
+    run("var l = line.new(-10000, high, 0, low)\nl.set_y1(high)\nl.set_x2(bar_index)\nv = label.new(bar_index, close)\nv.delete()\nv.set_x(bar_index + 501)\nplot(close)");
+    assert_range_error(
+        "var l = line.new(-10000, high, 0, low)\nif barstate.islast\n    line.copy(l)\nplot(close)",
+    );
+}
+
+#[test]
+fn direct_mode_changes_recheck_coordinates_through_aliases() {
+    for make in [
+        "line.new(x, high, bar_index, low, xloc=xloc.bar_time)",
+        "line.new(bar_index, high, x, low, xloc=xloc.bar_time)",
+        "box.new(x, high, bar_index, low, xloc=xloc.bar_time)",
+        "box.new(bar_index, high, x, low, xloc=xloc.bar_time)",
+        "label.new(x, high, xloc=xloc.bar_time)",
+        "polyline.new(array.from(chart.point.from_index(x, high)), xloc=xloc.bar_time)",
+    ] {
+        let script = |x: &str, mode: &str| {
+            format!(
+            "if barstate.islast\n    x = {x}\n    obj = {make}\n    a = array.from(obj)\n    other = a.get(0)\n    other.xloc := {mode}\nplot(close)"
+        )
+        };
+        for mode in ["xloc.bar_index", "\"bi\"", "\"xloc.bar_index\""] {
+            assert_range_error(&script("bar_index + 501", mode));
+            assert_range_error(&script("bar_index - 10001", mode));
+            run(&script("bar_index + 500", mode));
+            run(&script("int(na)", mode));
+        }
+        run(&script("time", "xloc.bar_time"));
+    }
+}
+
+#[test]
+fn polyline_vertices_cannot_be_replaced_by_mutating_an_alias() {
+    for update in [
+        "pl.set_points(a)\na.push(bad)",
+        "pl.points := a\na.push(bad)",
+        "pl.set_points(a)\np.index := 1500",
+        "out = pl.points\nout.push(bad)",
+        "out = polyline.get_points(pl)\nout.push(bad)",
+        "q = array.get(pl.points, 0)\nq.index := 1500",
+    ] {
+        let r = run(&format!("p = chart.point.now(close)\na = array.from(p)\npl = polyline.new(a)\nbad = chart.point.from_index(1500, high)\n{update}\nplot(array.size(pl.points))\nplot(array.first(pl.points).index)"));
+        assert_plot(&r, 0, &[1; 8]);
+        assert_plot(&r, 1, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+    assert_range_error("if barstate.islast\n    pl = polyline.new(array.from(chart.point.now(close)))\n    a = pl.points\n    a.push(chart.point.from_index(bar_index + 501, high))\n    pl.set_points(a)\nplot(close)");
 }

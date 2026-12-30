@@ -16415,3 +16415,24 @@ fn ordered_collection_helpers_in_loop_headers_match_the_interpreter() {
         assert_eq!(outcome.plots[1].values, vec![Value::Float(3.0); 8]);
     }
 }
+
+#[test]
+fn hosted_drawing_index_errors_match_the_interpreter() {
+    for op in [
+        "line.new(bar_index, close, bar_index + 501, high)",
+        "box.new(bar_index - 10001, high, bar_index, low)",
+        "v = label.new(time, high, xloc=xloc.bar_time)\n    alias = v\n    alias.xloc := xloc.bar_index",
+        "label.set_xloc(label.new(time, low, xloc=xloc.bar_time), time, xloc.bar_index)",
+        "polyline.new(array.from(chart.point.now(close), chart.point.from_index(bar_index + 501, high)))",
+    ] {
+        let program = compile_csil(&format!("indicator(\"Range\")\nif bar_index == 2\n    {op}\nplot(close)\n"));
+        let module = compile_program_to_wasm(&program).unwrap();
+        let options = RunOptions::default();
+        let data = synthetic_data(5);
+        let reference = run(&program, &data, &options);
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(reference.errors[0].bar_index, Some(2));
+        assert_eq!(actual.err_bar, 2, "{op}");
+        assert_eq!(actual.host_error.as_ref(), reference.errors.first(), "{op}");
+    }
+}

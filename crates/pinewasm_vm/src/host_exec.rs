@@ -22,6 +22,31 @@ use pinewasm_hir::{BuiltinSeries, CellAttr, DrawKind, HtfExpr, LogLevel, PureFun
 use pinewasm_mir::heap::{ElemType, HeapObj};
 use pinewasm_mir::{HandleId, Heap, Value};
 
+/// Time anchors accept timestamps of any magnitude. Recognize both the
+/// Pine string and the canonical drawing token, as point selection does.
+fn time_anchored(kind: DrawKind, fields: &[Value]) -> bool {
+    kind.field_index("xloc")
+        .and_then(|i| fields.get(i as usize))
+        .is_some_and(time_mode)
+}
+
+fn time_mode(value: &Value) -> bool {
+    let Value::String(mode) = value else {
+        return false;
+    };
+    pinewasm_hir::drawing_options::DrawingOptionDomain::XLoc.canonical_value(mode)
+        == Some("xloc.bar_time")
+}
+
+fn horizontal_field(kind: DrawKind, index: usize) -> bool {
+    matches!(
+        (kind, kind.fields().get(index).map(|field| field.name)),
+        (DrawKind::Line, Some("x1" | "x2"))
+            | (DrawKind::Box, Some("left" | "right"))
+            | (DrawKind::Label, Some("x"))
+    )
+}
+
 /// Resolve references through the drawing schema, rather than assigning a
 /// pair identity to missing/na boundaries or exposing heap handles to a host.
 fn linefill_lines(heap: &Heap, handle: HandleId) -> [Option<HandleId>; 2] {
@@ -93,8 +118,8 @@ impl Vm {
                 field_count,
             } => self.exec_new_object(*type_id, *field_count, pc, budget),
             CsilInstr::CopyObject { type_id } => self.exec_copy_object(*type_id, pc, budget),
-            CsilInstr::GetField { field_idx } => self.exec_get_field(*field_idx, pc),
-            CsilInstr::SetField { field_idx } => self.exec_set_field(*field_idx, pc),
+            CsilInstr::GetField { field_idx } => self.exec_get_field(*field_idx, pc, budget),
+            CsilInstr::SetField { field_idx } => self.exec_set_field(*field_idx, pc, budget),
             CsilInstr::RegisterDrawing { kind } => self.exec_register_drawing(*kind, pc, budget),
             CsilInstr::ReadDrawingsAll { kind } => self.exec_read_drawings_all(*kind, pc, budget),
             CsilInstr::DeleteDrawing { kind } => self.exec_delete_drawing(*kind, pc, budget),
@@ -476,6 +501,156 @@ impl Vm {
         self.push(value, pc)
     }
 
+    fn check_drawing_index(
+        &self,
+        kind: DrawKind,
+        value: &Value,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let x = match value {
+            Value::Int(x) => *x,
+            // An int division may retain a fractional value in the VM.
+            Value::Float(x) => *x as i64,
+            _ => return Ok(()),
+        };
+        let from_bar = x.saturating_sub(self.bar as i64);
+        if !(-10_000..=500).contains(&from_bar) {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "{} x-coordinate {x} is outside the xloc.bar_index range of 10000 bars back to 500 bars ahead of bar {}",
+                    kind.namespace(), self.bar
+                ),
+                pc,
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_drawing_endpoints(
+        &self,
+        kind: DrawKind,
+        fields: &[Value],
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        for (idx, x) in fields.iter().take(kind.fields().len()).enumerate() {
+            if horizontal_field(kind, idx) {
+                self.check_drawing_index(kind, x, pc)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate every available vertex before retaining a new index-mode
+    /// polyline or replacing its points or anchor. Meter the scan before
+    /// reading any of the point handles.
+    fn check_polyline_indices(
+        &mut self,
+        array: HandleId,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let Some(HeapObj::Array { items, .. }) = self.heap.get(array) else {
+            return Ok(());
+        };
+        self.charge_extra_work(budget, items.len() as u64, pc)?;
+        let Some(HeapObj::Array { items, .. }) = self.heap.get(array) else {
+            return Ok(());
+        };
+        let index = DrawKind::Point.field_index("index").expect("point index") as usize;
+        for handle in items.iter().filter_map(Value::as_ref) {
+            if let Some(HeapObj::Object { fields, .. }) = self.heap.get(handle) {
+                if let Some(x) = fields.get(index) {
+                    self.check_drawing_index(DrawKind::Polyline, x, pc)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_polyline_points(&self, handle: HandleId, field_idx: u32) -> bool {
+        matches!(self.heap.get(handle), Some(HeapObj::Object { type_id, .. })
+            if self.program.object_types.get(*type_id as usize).is_some_and(|ty| ty.name == DrawKind::Polyline.type_name()))
+            && DrawKind::Polyline.field_index("points") == Some(field_idx)
+    }
+
+    /// A polyline owns its coordinates. Snapshot the array and its vertices
+    /// on input and output so an alias cannot silently edit a drawn contour
+    /// or bypass its index checks. Charge the same work as at construction.
+    fn snapshot_polyline_points(
+        &mut self,
+        value: &mut Value,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let Some(array) = value.as_ref() else {
+            return Ok(());
+        };
+        let count = match self.heap.get(array) {
+            Some(HeapObj::Array { items, .. }) => items.len(),
+            _ => {
+                return Err(self.fail(
+                    RuntimeErrorKind::TypeMismatch,
+                    "polyline points must be an array".into(),
+                    pc,
+                ))
+            }
+        };
+        self.charge_extra_work(budget, (count as u64).saturating_mul(4), pc)?;
+        let (elem_ty, handles) = match self.heap.get(array) {
+            Some(HeapObj::Array { elem_ty, items }) => (*elem_ty, items.clone()),
+            _ => unreachable!(),
+        };
+        let mut points = Vec::with_capacity(handles.len());
+        for point in handles {
+            let Value::Ref(handle) = point else {
+                points.push(point);
+                continue;
+            };
+            let object = match self.heap.get(handle) {
+                Some(HeapObj::Object {
+                    type_id, fields, ..
+                }) if self
+                    .program
+                    .object_types
+                    .get(*type_id as usize)
+                    .is_some_and(|ty| ty.name == DrawKind::Point.type_name())
+                    && fields.len() == DrawKind::Point.fields().len()
+                    && fields.iter().all(|field| {
+                        matches!(field, Value::Na | Value::Int(_) | Value::Float(_))
+                    }) =>
+                {
+                    HeapObj::Object {
+                        table_identity: None,
+                        type_id: *type_id,
+                        fields: fields.clone(),
+                    }
+                }
+                _ => {
+                    return Err(self.fail(
+                        RuntimeErrorKind::TypeMismatch,
+                        "polyline vertex must be a chart point".into(),
+                        pc,
+                    ))
+                }
+            };
+            let copied = self
+                .heap
+                .alloc(object)
+                .map_err(|e| self.heap_limit_err(e, pc))?;
+            points.push(Value::Ref(copied));
+        }
+        let copied = self
+            .heap
+            .alloc(HeapObj::Array {
+                elem_ty,
+                items: points,
+            })
+            .map_err(|e| self.heap_limit_err(e, pc))?;
+        *value = Value::Ref(copied);
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn exec_new_object(
         &mut self,
@@ -499,72 +674,17 @@ impl Vm {
         // Fields were pushed in declaration order; split_off keeps
         // them in that order.
         let mut fields = self.stack.split_off(self.stack.len() - n);
-        // Drawings own point coordinates at creation. A reused scratch array
-        // or a mutated chart point must not alter an earlier contour.
         if self
             .program
             .object_types
             .get(type_id as usize)
-            .is_some_and(|ty| ty.name == "polyline")
+            .is_some_and(|ty| ty.name == DrawKind::Polyline.type_name())
         {
-            let point_field = DrawKind::Polyline
-                .fields()
-                .iter()
-                .position(|field| field.name == "points");
-            if let Some(index) = point_field {
-                if let Some(Value::Ref(array)) = fields.get(index) {
-                    let count = match self.heap.get(*array) {
-                        Some(HeapObj::Array { items, .. }) => items.len(),
-                        _ => {
-                            return Err(self.fail(
-                                RuntimeErrorKind::TypeMismatch,
-                                "polyline points must be an array".into(),
-                                pc,
-                            ))
-                        }
-                    };
-                    self.charge_extra_work(budget, (count as u64).saturating_mul(4), pc)?;
-                    let (elem_ty, handles) = match self.heap.get(*array) {
-                        Some(HeapObj::Array { elem_ty, items }) => (*elem_ty, items.clone()),
-                        _ => unreachable!(),
-                    };
-                    let mut points = Vec::with_capacity(handles.len());
-                    for point in handles {
-                        let Value::Ref(handle) = point else {
-                            points.push(point);
-                            continue;
-                        };
-                        let object = match self.heap.get(handle) {
-                            Some(HeapObj::Object {
-                                type_id, fields, ..
-                            }) => HeapObj::Object {
-                                table_identity: None,
-                                type_id: *type_id,
-                                fields: fields.clone(),
-                            },
-                            _ => {
-                                return Err(self.fail(
-                                    RuntimeErrorKind::TypeMismatch,
-                                    "polyline vertex must be a chart point".into(),
-                                    pc,
-                                ))
-                            }
-                        };
-                        let copied = self
-                            .heap
-                            .alloc(object)
-                            .map_err(|e| self.heap_limit_err(e, pc))?;
-                        points.push(Value::Ref(copied));
-                    }
-                    let copied = self
-                        .heap
-                        .alloc(HeapObj::Array {
-                            elem_ty,
-                            items: points,
-                        })
-                        .map_err(|e| self.heap_limit_err(e, pc))?;
-                    fields[index] = Value::Ref(copied);
-                }
+            let points = DrawKind::Polyline
+                .field_index("points")
+                .expect("polyline points") as usize;
+            if let Some(value) = fields.get_mut(points) {
+                self.snapshot_polyline_points(value, pc, budget)?;
             }
         }
         let handle = self
@@ -638,10 +758,15 @@ impl Vm {
     }
 
     #[inline]
-    pub(crate) fn exec_get_field(&mut self, field_idx: u32, pc: usize) -> Result<(), RuntimeError> {
+    pub(crate) fn exec_get_field(
+        &mut self,
+        field_idx: u32,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
         let obj = self.pop(pc)?;
         let h = self.object_handle(&obj, pc)?;
-        let value = match self.heap.get(h) {
+        let mut value = match self.heap.get(h) {
             Some(HeapObj::Object { fields, .. }) => {
                 fields.get(field_idx as usize).cloned().ok_or_else(|| {
                     self.fail(
@@ -659,20 +784,64 @@ impl Vm {
                 ))
             }
         };
+        if self.is_polyline_points(h, field_idx) {
+            self.snapshot_polyline_points(&mut value, pc, budget)?;
+        }
         self.push(value, pc)
     }
 
     #[inline]
-    pub(crate) fn exec_set_field(&mut self, field_idx: u32, pc: usize) -> Result<(), RuntimeError> {
+    pub(crate) fn exec_set_field(
+        &mut self,
+        field_idx: u32,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
         // The value was pushed last (on top); the object handle is
         // below it.
-        let value = self.pop(pc)?;
+        let mut value = self.pop(pc)?;
         let obj = self.pop(pc)?;
         if self.drawing_retired(&obj) {
             return Ok(());
         }
         let h = self.object_handle(&obj, pc)?;
         let idx = field_idx as usize;
+        // Check only a newly written x. An old, unchanged endpoint can be
+        // further back now than it was on the bar that set it.
+        if let Some(HeapObj::Object {
+            type_id, fields, ..
+        }) = self.heap.get(h)
+        {
+            if let Some(kind) = self
+                .program
+                .object_types
+                .get(*type_id as usize)
+                .and_then(|ty| DrawKind::from_tag(&ty.name))
+            {
+                if kind == DrawKind::Polyline {
+                    let points = kind.field_index("points").expect("polyline points") as usize;
+                    let changed = if idx == points && !time_anchored(kind, fields) {
+                        value.as_ref()
+                    } else if kind.field_index("xloc") == Some(field_idx) && !time_mode(&value) {
+                        fields.get(points).and_then(Value::as_ref)
+                    } else {
+                        None
+                    };
+                    if let Some(array) = changed {
+                        self.check_polyline_indices(array, pc, budget)?;
+                    }
+                    if idx == points {
+                        self.snapshot_polyline_points(&mut value, pc, budget)?;
+                    }
+                } else if kind.field_index("xloc") == Some(field_idx) && !time_mode(&value) {
+                    // Old CSIL and a direct `drawing.xloc := ...` both use
+                    // ordinary field writes. Validate the stored pair here.
+                    self.check_drawing_endpoints(kind, fields, pc)?;
+                } else if horizontal_field(kind, idx) && !time_anchored(kind, fields) {
+                    self.check_drawing_index(kind, &value, pc)?;
+                }
+            }
+        }
         match self.heap.get_mut(h) {
             Some(HeapObj::Object { fields, .. }) => match fields.get_mut(idx) {
                 Some(slot) => *slot = value,
@@ -731,6 +900,25 @@ impl Vm {
         // restore the replaced fill to the live registry.
         let obj = self.pop(pc)?;
         let h = self.object_handle(&obj, pc)?;
+        // Registration covers both constructors and copies, before either
+        // can evict an older drawing from the registry.
+        if matches!(
+            kind,
+            DrawKind::Line | DrawKind::Label | DrawKind::Box | DrawKind::Polyline
+        ) {
+            if let Some(HeapObj::Object { fields, .. }) = self.heap.get(h) {
+                if !time_anchored(kind, fields) {
+                    if kind == DrawKind::Polyline {
+                        let points = kind.field_index("points").expect("polyline points") as usize;
+                        if let Some(array) = fields.get(points).and_then(Value::as_ref) {
+                            self.check_polyline_indices(array, pc, budget)?;
+                        }
+                    } else {
+                        self.check_drawing_endpoints(kind, fields, pc)?;
+                    }
+                }
+            }
+        }
         if let Some(slot) = DrawingRegistry::slot_of(kind) {
             if kind == DrawKind::Table {
                 // Registering an existing table again cannot create another

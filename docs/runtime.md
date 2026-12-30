@@ -1326,7 +1326,34 @@ authoritative shape). **Verified**:
 `table_cell_out_of_range_is_structured_error_no_panic` in
 `crates/pinewasm_vm/src/tests.rs`.
 
+### Horizontal drawing coordinates
+
+When a label, line, box or polyline uses `xloc.bar_index`, each supplied
+horizontal coordinate must lie between `bar_index - 10000` and
+`bar_index + 500`, inclusive, on the bar that creates or updates it.
+An out-of-range index stops execution with an `Unsupported` runtime error.
+A missing coordinate (`na`) is allowed. The range does not apply to
+`xloc.bar_time` timestamps or to a free-standing `chart.point`.
+
+Registration checks both endpoints of lines and boxes and every available
+polyline vertex. Replacing a polyline's points or switching its anchor to
+bar indices checks the entire array, charging one extra work unit per
+element. A setter that replaces only one endpoint checks only that endpoint.
+Older drawings can remain on the chart as the window moves. A setter that
+replaces both coordinates and the anchor checks against the new anchor.
+Assigning `xloc` directly rechecks all stored coordinates in index mode.
+
+Recompile cached CSIL that switches drawings from bar indices to time.
+Older programs may write a timestamp before installing the time anchor.
+Those separate field writes now check the timestamp as a bar index.
+
 ### Polyline vertices
+
+A polyline owns a snapshot of its array and each chart point. Setting
+`points` takes a new snapshot. Reading `points` returns a separate snapshot,
+so editing that array or its vertices does not edit the drawing. Assign
+the edited array back to update the drawing and recheck its indices.
+Each snapshot consumes heap space and four extra work units per element.
 
 A `polyline`'s `points` field holds an `array<chart.point>` handle, and
 `Value::Ref` crosses the wire as `null` — hosts could not reconstruct the

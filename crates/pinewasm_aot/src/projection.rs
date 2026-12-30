@@ -766,21 +766,31 @@ fn pushed_literal(
     pc: usize,
     argc: usize,
 ) -> Option<usize> {
-    if leaders.contains(&pc) {
+    let at = operand_push(analysis, pc, argc, |at| leaders.contains(&at))?;
+    match &code[at] {
+        CsilInstr::PushStr(handle) => Some(*handle as usize),
+        _ => None,
+    }
+}
+
+/// Find a single-result producer in this basic block. Depth 1 is the top
+/// of the stack before the consuming instruction.
+fn operand_push(
+    analysis: &Analysis,
+    pc: usize,
+    mut depth: usize,
+    leader: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if depth == 0 || leader(pc) {
         return None;
     }
-    // The operand's position from the top of the stack, 1 for the top.
-    let mut depth = argc;
     for at in (0..pc).rev() {
         let pushed = analysis.result_tys.get(at)?.len();
         let popped = analysis.operand_tys.get(at)?.len();
         if depth <= pushed {
-            return match &code[at] {
-                CsilInstr::PushStr(handle) if pushed == 1 => Some(*handle as usize),
-                _ => None,
-            };
+            return (pushed == 1).then_some(at);
         }
-        if leaders.contains(&at) {
+        if leader(at) {
             return None;
         }
         depth = depth - pushed + popped;
@@ -1751,10 +1761,10 @@ pub(crate) struct Certified {
 ///   receiver that is neither `na` nor a reference. The analysis types the
 ///   operand `Ref`, whose producers yield only references or `na`; registry
 ///   removal is infallible, and a kind without a registry slot is a no-op.
-/// * `RegisterDrawing`: fails only on a non-reference receiver or on its
-///   push. Certified only right after a certified drawing `NewObject` in the
-///   same basic block (the `*.new` lowering), so its operand is the fresh
-///   reference that `NewObject` pushed; pop-then-push cannot overflow.
+/// * `RegisterDrawing`: certify only after a matching `NewObject` in the
+///   same basic block. Its operand is a fresh reference and pop-then-push
+///   cannot overflow. Coordinates must also pass `drawing_coordinates_safe`
+///   so erasing the site cannot hide a runtime drawing range error.
 /// * `NewObject` (that constructor pattern only) fails on fuel, on its push,
 ///   or on the heap caps. The erased site charges the same fuel extra
 ///   (`field_count - 1`, see `emit_projected_chart_site`), so fuel runs out
@@ -1799,7 +1809,11 @@ pub(crate) fn certify(program: &CsilProgram, analysis: &Analysis, budget: HeapBu
     let max_bars = if other_allocation {
         None
     } else {
-        drawing_heap_bound(code, &candidates, budget)
+        drawing_heap_bound(code, &candidates, budget).filter(|&bars| {
+            candidates
+                .iter()
+                .all(|&pc| drawing_coordinates_safe(program, analysis, &block_start, pc, bars))
+        })
     };
 
     let classes = (0..n)
@@ -1823,6 +1837,96 @@ pub(crate) fn certify(program: &CsilProgram, analysis: &Analysis, budget: HeapBu
         })
         .collect();
     Certified { classes, max_bars }
+}
+
+/// The host checks index coordinates relative to the executing bar.
+/// Erase only literal time anchors or coordinates known to fit on every
+/// admitted bar. A polyline reads heap points, so it needs the host.
+fn drawing_coordinates_safe(
+    program: &CsilProgram,
+    analysis: &Analysis,
+    block_start: &[bool],
+    pc: usize,
+    bars: u32,
+) -> bool {
+    use pinewasm_hir::drawing_options::DrawingOptionDomain;
+    use pinewasm_hir::DrawKind;
+    use CsilInstr::{
+        IntAdd, IntSub, NewObject, PushI64, PushNa, PushStr, ReadBuiltin, RegisterDrawing,
+    };
+
+    let code = &program.main().code;
+    let (
+        NewObject {
+            type_id,
+            field_count,
+        },
+        RegisterDrawing { kind },
+    ) = (&code[pc], &code[pc + 1])
+    else {
+        return false;
+    };
+    if program
+        .object_types
+        .get(*type_id as usize)
+        .is_none_or(|ty| ty.name != kind.type_name())
+        || *field_count as usize != kind.fields().len()
+    {
+        return false;
+    }
+    let axes: &[&str] = match kind {
+        DrawKind::Label => &["x"],
+        DrawKind::Line => &["x1", "x2"],
+        DrawKind::Box => &["left", "right"],
+        DrawKind::Polyline => return false,
+        _ => return true,
+    };
+    let producer = |name: &str| {
+        let depth = field_count.checked_sub(kind.field_index(name)?)?;
+        operand_push(analysis, pc, depth as usize, |at| block_start[at])
+    };
+    if let Some(PushStr(handle)) = producer("xloc").and_then(|at| code.get(at)) {
+        if program
+            .constants
+            .get(*handle as usize)
+            .and_then(|s| DrawingOptionDomain::XLoc.canonical_value(s))
+            == Some("xloc.bar_time")
+        {
+            return true;
+        }
+    }
+    axes.iter().all(|name| {
+        let Some(at) = producer(name) else {
+            return false;
+        };
+        match code[at] {
+            PushNa => true,
+            ReadBuiltin {
+                source: BuiltinSeries::BarIndex,
+                offset,
+            } => offset <= 10_000,
+            PushI64(x) => (i64::from(bars) - 1 - 10_000..=500).contains(&x),
+            // The two adjacent producers and the operation must be on
+            // the same path. Never infer a bound across a jump target.
+            IntAdd | IntSub if at >= 2 && !block_start[at] && !block_start[at - 1] => {
+                let (
+                    ReadBuiltin {
+                        source: BuiltinSeries::BarIndex,
+                        offset: 0,
+                    },
+                    PushI64(delta),
+                ) = (&code[at - 2], &code[at - 1])
+                else {
+                    return false;
+                };
+                match code[at] {
+                    IntAdd => (-10_000..=500).contains(delta),
+                    _ => (-500..=10_000).contains(delta),
+                }
+            }
+            _ => false,
+        }
+    })
 }
 
 /// The most bars a request may execute while the certified drawing

@@ -4422,3 +4422,30 @@ plot(label.get_y(survivor))
 "#;
     assert_source_matches(source, &RunOptions::default(), &[1, 2, 5]);
 }
+
+#[test]
+fn drawing_index_errors_and_time_switches_match_the_linked_host() {
+    for op in [
+        "line.new(bar_index, close, bar_index + 501, high)",
+        "box.new(bar_index - 10001, high, bar_index, low)",
+        "v = label.new(time, high, xloc=xloc.bar_time)\n    alias = v\n    alias.xloc := xloc.bar_index",
+        "label.set_xloc(label.new(time, low, xloc=xloc.bar_time), time, xloc.bar_index)",
+        "polyline.new(array.from(chart.point.now(close), chart.point.from_index(bar_index + 501, high)))",
+    ] {
+        let source = format!("indicator(\"Range\")\nif bar_index == 2\n    {op}\nplot(close)\n");
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).unwrap();
+        let data = synthetic_data(5);
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(reference.errors[0].bar_index, Some(2));
+        assert_eq!(assert_agrees(&reference, &chart, op), Agreement::Stopped);
+    }
+    assert_source_matches("indicator(\"Time\")\nl = line.new(bar_index, low, bar_index + 500, high)\nline.set_xloc(l, time, time+1, xloc.bar_time)\nplot(close)\n", &RunOptions::default(), &[5]);
+}
+
+#[test]
+fn linked_chart_polyline_vertex_snapshots_match_the_host() {
+    assert_source_matches("indicator(\"Contour\")\na = array.from(chart.point.now(close))\npl = polyline.new(a)\npl.set_points(a)\na.push(chart.point.from_index(1500, low))\np = array.first(pl.points)\np.index := 1500\nplot(array.size(pl.points))\nplot(array.first(pl.points).index)\n", &RunOptions::default(), &[5]);
+}

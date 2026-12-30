@@ -15612,11 +15612,11 @@ impl Vm {
             }
 
             CsilInstr::GetField { field_idx } => {
-                self.exec_get_field(*field_idx, pc)?;
+                self.exec_get_field(*field_idx, pc, budget)?;
             }
 
             CsilInstr::SetField { field_idx } => {
-                self.exec_set_field(*field_idx, pc)?;
+                self.exec_set_field(*field_idx, pc, budget)?;
             }
 
             CsilInstr::RegisterDrawing { kind } => {

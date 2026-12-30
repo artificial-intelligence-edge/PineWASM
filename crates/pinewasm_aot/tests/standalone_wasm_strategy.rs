@@ -6078,3 +6078,36 @@ fn mixing_result_formats_on_one_instance_leaks_nothing() {
         }
     }
 }
+
+#[test]
+fn an_unsliced_standalone_projection_cannot_hide_a_drawing_index_error() {
+    for (drawing, safe) in [
+        ("label.new(bar_index, high)", true),
+        (
+            "line.new(bar_index - 10000, low, bar_index + 500, high)",
+            true,
+        ),
+        (
+            "box.new(time, high, time + 1000000, low, xloc=xloc.bar_time)",
+            true,
+        ),
+        ("line.new(bar_index - 10001, low, bar_index, high)", false),
+        ("line.new(bar_index, low, bar_index + 501, high)", false),
+        ("label.new(501, high)", false),
+        ("box.new(time, high, time + 1, low)", false),
+        ("label.new(bar_index + input.int(1), high)", false),
+        (
+            "label.new(close > open ? bar_index : bar_index + 501, high)",
+            false,
+        ),
+    ] {
+        let program = compile_csil(&format!(
+            "strategy(\"Coordinates\")\n{drawing}\nif close > open\n    strategy.entry(\"L\", strategy.long)\n"
+        ));
+        let result = compile_standalone_wasm_program(&program, &strategy_options());
+        assert_eq!(result.is_ok(), safe, "{drawing}: {:?}", result.err());
+        // A signal slice intentionally discards display-only failures.
+        compile_standalone_wasm_program_with_config(&program, &strategy_options(), &sliced())
+            .unwrap_or_else(|error| panic!("sliced {drawing}: {error:?}"));
+    }
+}
