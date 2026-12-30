@@ -1737,7 +1737,9 @@ impl LowerCtx {
                 self.check_fresh(2, *dst, span)?;
                 self.check_guard_op(*op, *lhs, span)
             }
-            MirInstr::Select { dst, .. } => self.check_fresh(3, *dst, span),
+            MirInstr::Select { dst, .. } | MirInstr::BuildFootprintRequest { dst, .. } => {
+                self.check_fresh(3, *dst, span)
+            }
             MirInstr::ClearCells { dst, .. } | MirInstr::MergeCells { dst, .. } => {
                 self.check_fresh(5, *dst, span)
             }
@@ -2043,6 +2045,19 @@ impl LowerCtx {
                     },
                     span,
                 );
+                self.push_value(*dst);
+            }
+            MirInstr::BuildFootprintRequest {
+                dst,
+                ticks_per_row,
+                va_percent,
+                imbalance_percent,
+                ..
+            } => {
+                self.pop_value(*imbalance_percent, span)?;
+                self.pop_value(*va_percent, span)?;
+                self.pop_value(*ticks_per_row, span)?;
+                self.emit(CsilInstr::BuildFootprintRequest, span);
                 self.push_value(*dst);
             }
             MirInstr::ReadSecurityLowerTf { dst, selector, .. } => {

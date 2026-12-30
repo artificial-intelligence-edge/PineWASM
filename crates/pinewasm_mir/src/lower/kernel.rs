@@ -113,6 +113,8 @@ pub(crate) enum CallKind {
         selector: String,
     },
     BuildFootprint(String),
+    /// Arguments 0, 1, 2: the ticks per row, the value area and the imbalance.
+    BuildFootprintRequest,
     ReadSecurityLowerTf(String),
     ReadPivotLevels {
         system: PivotSystem,
@@ -577,6 +579,13 @@ fn call_instr(kind: CallKind, dst: ValueId, args: Vec<ValueId>, span: Span) -> M
         CallKind::BuildFootprint(selector) => MirInstr::BuildFootprint {
             dst,
             selector,
+            span,
+        },
+        CallKind::BuildFootprintRequest => MirInstr::BuildFootprintRequest {
+            dst,
+            ticks_per_row: args[0],
+            va_percent: args[1],
+            imbalance_percent: args[2],
             span,
         },
         CallKind::ReadSecurityLowerTf(selector) => MirInstr::ReadSecurityLowerTf {

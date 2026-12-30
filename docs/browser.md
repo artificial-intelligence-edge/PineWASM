@@ -160,7 +160,8 @@ version-skewed programs before running them.
 arrays. Optional fields include `mintick`, `time`, `timeClose`,
 `requestTimeClose`, `requestBars`, `requestFeeds`, `tradingDay`, `timeframe`,
 `syminfo`, and explicit host tables for supported `request.*` and footprint
-interfaces. When `time` is absent, the VM creates a deterministic daily lane;
+interfaces. The keys of `footprintData` are described under
+[order-flow footprint interface](runtime.md#order-flow-footprint-interface). When `time` is absent, the VM creates a deterministic daily lane;
 when present, it must be strictly increasing and bar-aligned.
 `syminfo.timezone` must be a fixed offset (`"UTC-5"`) or an IANA name
 (`"America/New_York"`), and `syminfo.session_hours` a session

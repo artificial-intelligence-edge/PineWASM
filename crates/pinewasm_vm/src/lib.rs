@@ -455,7 +455,11 @@ pub struct MarketData {
     pub request_data: std::collections::HashMap<String, Vec<f64>>,
     /// Optional per-run host table backing the order-flow `footprint` interface
     /// (`request.footprint()` and the `footprint.*`/`volume_row.*`
-    /// accessors). Keyed by the request's compile-time selector; the value is a
+    /// accessors). `request.footprint(100)` reads the entry
+    /// `footprint:ticks_per_row=100,va_percent=70,imbalance_percent=300`
+    /// (`pinewasm_hir::footprint::request_key`), or `footprint` when there is
+    /// none. A call that starts with text reads the entry that its constant
+    /// text names, such as `footprint/XYZ`. The value is a
     /// per-bar series of optional [`HostFootprint`] samples. A missing key (the
     /// default: an empty map), or a `null`/absent bar entry, makes
     /// `request.footprint()` build an object whose scalar fields are all `na`,
@@ -9572,6 +9576,48 @@ impl Vm {
         Ok(Value::Ref(h))
     }
 
+    /// Pop the three numeric arguments of `request.footprint` and build the
+    /// object of the host-table entry that they name. A host that keys its
+    /// data without the arguments supplies one entry under `footprint`, which
+    /// answers every such request that has no entry of its own.
+    fn build_requested_footprint(&mut self, pc: usize) -> Result<Value, RuntimeError> {
+        use pinewasm_hir::footprint::{
+            imbalance_percent_in_range, request_key, va_percent_in_range, FOOTPRINT_TYPE,
+            IMBALANCE_PERCENT_RANGE, TICKS_PER_ROW_RANGE, VA_PERCENT_RANGE,
+        };
+
+        let percent = |value: Value| match value {
+            Value::Float(value) => Some(value),
+            _ => None,
+        };
+        let imbalance = percent(self.pop(pc)?).filter(|v| imbalance_percent_in_range(*v));
+        let va = percent(self.pop(pc)?).filter(|v| va_percent_in_range(*v));
+        let ticks = match self.pop(pc)? {
+            Value::Int(ticks) if ticks >= 1 => Some(ticks),
+            _ => None,
+        };
+        let refused = |name: &str, range: &str| {
+            format!("request.footprint argument `{name}` must be {range}")
+        };
+        let message = match (ticks, va, imbalance) {
+            (Some(ticks), Some(va), Some(imbalance)) => {
+                if self.data.footprint_data.is_empty() {
+                    return self.build_footprint(FOOTPRINT_TYPE, pc);
+                }
+                let key = request_key(ticks, va, imbalance);
+                return if self.data.footprint_data.contains_key(&key) {
+                    self.build_footprint(&key, pc)
+                } else {
+                    self.build_footprint(FOOTPRINT_TYPE, pc)
+                };
+            }
+            (None, _, _) => refused("ticks_per_row", TICKS_PER_ROW_RANGE),
+            (_, None, _) => refused("va_percent", VA_PERCENT_RANGE),
+            _ => refused("imbalance_percent", IMBALANCE_PERCENT_RANGE),
+        };
+        Err(self.fail(RuntimeErrorKind::Unsupported, message, pc))
+    }
+
     /// Backs `footprint.get_row_by_price(fp, price)`. Resolves `footprint` to a
     /// heap object (an `na` receiver → structured `NaFieldAccess`, never a
     /// panic), reads its `rows` array (field slot 7), and returns the first
@@ -15378,6 +15424,10 @@ impl Vm {
             }
             CsilInstr::BuildFootprint { selector } => {
                 let value = self.build_footprint(selector, pc)?;
+                self.push(value, pc)?;
+            }
+            CsilInstr::BuildFootprintRequest => {
+                let value = self.build_requested_footprint(pc)?;
                 self.push(value, pc)?;
             }
             CsilInstr::ReadSecurityLowerTf { selector } => {

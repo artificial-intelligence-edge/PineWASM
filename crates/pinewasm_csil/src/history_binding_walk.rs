@@ -691,6 +691,7 @@ mod tests {
             | I::BuildFootprint { .. }
             | I::ReadSecurityLowerTf { .. }
             | I::ReadPivotLevels { .. }
+            | I::BuildFootprintRequest
             | I::CallPivotPointLevels { .. }
             | I::ReadTimeTf { .. }
             | I::FootprintRowByPrice

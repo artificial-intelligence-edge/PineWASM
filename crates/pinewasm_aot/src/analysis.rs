@@ -3147,7 +3147,8 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
                 None => HostedAlloc::Unbounded,
             }
         }
-        CsilInstr::CallPivotPointLevels { .. }
+        CsilInstr::BuildFootprintRequest
+        | CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::ReadDynamicSecurity { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
@@ -5939,6 +5940,14 @@ impl<'p> TypeInference<'p> {
             | I::ReadSecurityLowerTf { .. }
             | I::ReadPivotLevels { .. } => {
                 self.host_site[pc] = true;
+                self.push_result(Some(VTy::Ref), pc, stack, &mut results);
+            }
+            I::BuildFootprintRequest => {
+                self.host_site[pc] = true;
+                demand_pop!(VTy::F64); // imbalance_percent
+                demand_pop!(VTy::F64); // va_percent
+                demand_pop!(VTy::I64); // ticks_per_row
+                ops.extend([VTy::I64, VTy::F64, VTy::F64]);
                 self.push_result(Some(VTy::Ref), pc, stack, &mut results);
             }
             I::CallPivotPointLevels { .. } => {

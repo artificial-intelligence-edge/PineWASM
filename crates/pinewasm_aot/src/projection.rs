@@ -1876,6 +1876,7 @@ fn may_allocate(instr: &CsilInstr) -> bool {
             | CsilInstr::BuildFootprint { .. }
             | CsilInstr::FootprintRowByPrice
             | CsilInstr::ReadPivotLevels { .. }
+            | CsilInstr::BuildFootprintRequest
             | CsilInstr::CallPivotPointLevels { .. }
     )
 }

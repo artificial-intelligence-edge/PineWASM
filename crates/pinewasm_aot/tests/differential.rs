@@ -12565,6 +12565,24 @@ fn series_footprint_accessors_and_ticker_overloads_match_interpreter() {
         let source = format!("{header}{body}");
         differential_with(&source, &data, body);
     }
+    // The documented call form works out its host key from its arguments, one
+    // of them an input. Both tiers read the entry with that key.
+    let requested = data.footprint_data["footprint/XYZ"].clone();
+    data.footprint_data.insert(
+        "footprint:ticks_per_row=20,va_percent=68.5,imbalance_percent=300".to_string(),
+        requested,
+    );
+    for body in [
+        "fp = request.footprint(input.int(10) * 2, 68.5)\nplot(footprint.delta(fp)[1])\n",
+        "plot(array.size(footprint.rows(request.footprint(20, va_percent = 68.5))))\n",
+        "plot(footprint.total_volume(request.footprint(7)))\n",
+    ] {
+        differential_with(
+            &format!("//@version=6\nindicator(\"t\")\n{body}"),
+            &data,
+            body,
+        );
+    }
     // Bars where the host sends no footprint: every accessor reads `na`, the
     // bar after reads that `na` through `[1]`, and `footprint.rows` is empty.
     let present: Vec<_> = data.footprint_data["footprint/XYZ"]
@@ -12726,6 +12744,7 @@ fn every_host_site_records_all_of_its_operands() {
         "plot(request.security(syminfo.tickerid, \"1W\", close + ta.ema(close, 5)))\n",
         "a = request.security_lower_tf(syminfo.tickerid, \"1\", close)\nplot(array.size(a))\n",
         "plot(time(\"1W\"))\nplot(time_close(\"1W\"))\n",
+        "fp = request.footprint(input.int(10), 68.5, 250)\nplot(footprint.delta(fp))\n",
         "log.info(\"{0} {1}\", close, bar_index)\nlog.warning(str.tostring(close) + \"x\")\nplot(close)\n",
         "if close > open\n    alert(\"up \" + str.tostring(close), alert.freq_once_per_bar)\nplot(close)\n",
         "if bar_index > 1000000\n    runtime.error(\"far \" + str.tostring(bar_index))\nplot(close)\n",
@@ -12780,6 +12799,7 @@ fn every_host_site_records_all_of_its_operands() {
     eprintln!("{programs} programs; host sites by opcode: {sites_by_opcode:?}");
     for opcode in [
         "CallPivotPointLevels",
+        "BuildFootprintRequest",
         "CallCollection",
         "CallPure",
         "Log",
