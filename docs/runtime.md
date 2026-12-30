@@ -3101,7 +3101,22 @@ function or a branch names the series of that pass or call, and one that does no
 run names none. The arguments that name the data run once, in the order of the
 parameters. A call whose identifiers the compiler knows keeps its fixed name and
 the runtime version of its program. That includes the name of a constant, unless a
-loop around the call changes it.
+loop around the call assigns to it.
+
+A loop that assigns to an alias of the chart's symbol, such as `s = syminfo.tickerid`
+before it and `s := "AAA"` after the call in it, makes the next pass read the new symbol.
+Compilers before version 39 read the chart's symbol on every pass. The compiler looks for
+the assignment, not for what it assigns: a loop that gives the alias the same
+symbol again has the same values as before, but its program also needs runtime ABI 8 and
+runs in the interpreter alone. Pass `syminfo.tickerid` itself, or an alias that the loop
+does not assign to, to keep the compiled routes.
+
+**Slashes.** The strings go into the name as they are, with `/` between them, so
+different identifiers can give the same name. `request.economic("A/B", "C")` and
+`request.economic("A", "B/C")` both read `economic/A/B/C`. Constant identifiers have
+always had this. An identifier that changes can hold any text, so a host should not
+accept a name from [discovery](browser.md#supplying-named-series-on-demand) whose
+identifiers have a slash: it has more parts than its function has identifiers.
 
 **Empty and missing identifiers.** An empty string is a part of the name like any
 other. `na` written as the identifier is `E0242`. One that is `na` in the run
@@ -3119,8 +3134,11 @@ name is not listed. A run lists at most 4,096 names, and a name takes at most 64
 KiB. More of either stops the run with `Unsupported`, and the memory limit of the
 run counts each name.
 
-**Realtime.** A live bar can read any name that a call of this kind put together on a
-historical bar. A new one stops the run with `Unsupported`, because a script must
+**Realtime.** A live bar can read any name that a scalar request read on a historical
+bar, whether a call put it together or has fixed identifiers
+(`a_live_bar_reads_what_a_fixed_call_read_in_history`). A fixed call in a branch that
+did not run in history does not count. Any other name stops the run with `Unsupported`,
+and the message has the name. A script must
 [request all of its data on historical
 bars](https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/#dynamic-requests).
 
@@ -3131,7 +3149,8 @@ These programs need runtime ABI 8 and the interpreter. The compiled routes refus
 them with the name of the function. Three points are assumptions, because the manual
 does not settle them: that a missing identifier counts as an invalid symbol, that the
 strings are compared as they are (`"usd"` and `"USD"` are two currencies), and that a
-live bar may use a name that only another call has read.
+live bar may use a name that only another call has read. A read of
+`request.security` does not count as one.
 
 ### `request.seed` and `request.security_lower_tf`
 

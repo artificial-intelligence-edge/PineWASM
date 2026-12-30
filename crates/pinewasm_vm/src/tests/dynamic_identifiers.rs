@@ -375,6 +375,7 @@ fn a_live_bar_reads_only_what_history_asked_for() {
         } else {
             assert_eq!(once.errors[0].kind, RuntimeErrorKind::Unsupported);
             assert!(once.errors[0].message.contains("realtime"));
+            assert!(once.errors[0].message.contains("`financial/B/F/FQ`"));
             assert_eq!(names(&once), [("financial/A/F/FQ", true)]);
         }
     }
@@ -385,6 +386,79 @@ fn a_live_bar_reads_only_what_history_asked_for() {
     let outcome = run(&script(&body), &data, &options);
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     assert_eq!(floats(&outcome.plots[1].values)[5], Some(25.0));
+}
+
+#[test]
+fn a_live_bar_reads_what_a_fixed_call_read_in_history() {
+    let mut data = market(&[("financial/A/F/FQ", 1.0), ("financial/C/F/FQ", 3.0)]);
+    data.syminfo.tickerid = "X:CHART".into();
+    data.request_data
+        .insert("financial/X:CHART/F/FQ".into(), vec![5.0; BARS]);
+    let ticks = vec![tick(5, 9.0, false), tick(5, 9.5, true)];
+    let options = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: ticks.clone(),
+        }),
+        ..RunOptions::default()
+    };
+    let read = |fixed: &str, id: &str| {
+        let program = script(&format!(
+            "{fixed}\nplot(request.financial(barstate.isrealtime ? {id} : 'A', 'F', 'FQ'))"
+        ));
+        let once = run(&program, &data, &options);
+        let mut session = IncrementalSession::new(&program, &data, &options).unwrap();
+        let live = session.advance(&ticks);
+        assert_eq!(once.errors, live.errors);
+        assert_eq!(once.requested_data, live.requested_data);
+        // A fixed call adds nothing to the list.
+        assert_eq!(names(&once), [("financial/A/F/FQ", true)]);
+        once
+    };
+    for (id, expected) in [("'C'", 35.0), ("syminfo.tickerid", 5.0)] {
+        let outcome = read(&format!("plot(request.financial({id}, 'F', 'FQ'))"), id);
+        assert!(outcome.errors.is_empty(), "{id}: {:?}", outcome.errors);
+        assert_eq!(floats(&outcome.plots[1].values)[5], Some(expected), "{id}");
+    }
+    // A call in a branch that ran in history counts, and one that did not does not.
+    for (condition, allowed) in [
+        ("bar_index == 2", true),
+        ("bar_index > 9", false),
+        ("barstate.isrealtime", false),
+    ] {
+        let fixed =
+            format!("v = 0.0\nif {condition}\n    v := request.financial('C', 'F', 'FQ')\nplot(v)");
+        let outcome = read(&fixed, "'C'");
+        assert_eq!(outcome.errors.is_empty(), allowed, "{condition}");
+        if !allowed {
+            assert!(outcome.errors[0].message.contains("`financial/C/F/FQ`"));
+        }
+    }
+    // A long name is shortened in the message, by characters.
+    let long = "é".repeat(300);
+    let outcome = read("plot(close)", &format!("'{long}'"));
+    let shown = format!("`financial/{}...`", "é".repeat(110));
+    assert!(
+        outcome.errors[0].message.contains(&shown),
+        "{:?}",
+        outcome.errors
+    );
+}
+
+#[test]
+fn a_program_with_fixed_calls_alone_costs_the_same_on_live_bars() {
+    let data = market(&[("financial/C/F/FQ", 3.0)]);
+    let options = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: vec![tick(5, 9.0, true)],
+        }),
+        ..RunOptions::default()
+    };
+    let program = script("plot(barstate.isrealtime ? request.financial('C', 'F', 'FQ') : 0)");
+    assert_eq!(program.header.runtime_abi_version, 0);
+    let outcome = run(&program, &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values)[5], Some(35.0));
+    assert!(outcome.requested_data.is_empty());
 }
 
 #[test]

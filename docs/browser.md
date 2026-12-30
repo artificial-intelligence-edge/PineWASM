@@ -412,7 +412,10 @@ for (const { name, supplied } of result.requestedData ?? []) {
 
 A new value can change what the script asks for next, so repeat this with a limit on
 the attempts, as for [feeds](#supplying-feeds-on-demand). The script controls the names.
-Let the host decide which ones it can serve. A host that does not read
+Let the host decide which ones it can serve, and do not accept a name with more parts
+than its function has identifiers: one that [holds a
+slash](runtime.md#identifiers-read-on-each-execution) can stand for other identifiers as
+well. A host that does not read
 `requestedData` sees the same `na` values as for a constant name that it does not
 supply. Requests with constant identifiers are not listed.
 
