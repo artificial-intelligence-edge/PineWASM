@@ -682,12 +682,21 @@ lexicographic ordering, so `<`/`<=`/`>`/`>=` on strings are rejected
 `str.tostring`, `str.tonumber`, `str.format`, `str.length`, `str.substring`,
 `str.replace`, `str.replace_all`, `str.contains`, `str.startswith`,
 `str.endswith`, `str.pos`, `str.upper`, `str.lower`, `str.trim`, `str.repeat`,
-`str.match`, `str.split`, and `str.format_time`. All are na-propagating, except
-`str.trim`, which returns an empty string for `na`. String
-length/position count Unicode **code points**; `str.upper`/`str.lower` change
-ASCII letters only. Notable subsets and limits (also tracked in
-`docs/pine-v6-coverage.md`): `str.format` handles plain `{N}` index placeholders
-(no typed `{0,number,...}`/date modifiers); `str.match` uses Rust's
+`str.match`, `str.split`, and `str.format_time`. Most propagate `na`. The
+`str.trim` function returns an empty string for `na`. A missing format string
+produces `na`, while a missing substitution renders as `NaN`. String
+length and position count Unicode **code points**. The case conversions
+`str.upper` and `str.lower` change ASCII letters only.
+
+The indexed fields in `str.format` and formatted `log.*` messages accept
+scalar values and arrays of int, float, bool or string. Each array takes
+one argument position. For example, `str.format("{0}", array.from(2, 3))`
+returns `"[2, 3]"`. A `number` modifier applies to each numeric element.
+The formatter charges work for each use of an array. A message expanded
+from arrays can contain at most 40,960 code points and remains subject
+to the VM byte limit. See [coverage](pine-v6-coverage.md) for the limits.
+
+`str.match` uses Rust's
 `fancy-regex` engine to return the first matched substring, including
 lookbehind patterns. It treats text between `\Q` and `\E` literally. Double
 the backslashes in Pine string literals. The original and translated patterns

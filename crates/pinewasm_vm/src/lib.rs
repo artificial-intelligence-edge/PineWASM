@@ -13196,6 +13196,12 @@ impl Vm {
                 let Some(Value::String(fmt)) = args.first() else {
                     return Some(0);
                 };
+                // A numeric pattern is applied separately to each referenced
+                // array element. Charge that work and the actual output in
+                // format_message, then reserve the resulting string once.
+                if args[1..].iter().any(|v| matches!(v, Value::Ref(_))) {
+                    return None;
+                }
                 // Each opening brace can introduce at most one substitution.
                 // Escapes/malformed placeholders only make this an overestimate.
                 let placeholders = fmt.bytes().filter(|b| *b == b'{').count();
@@ -13831,7 +13837,7 @@ impl Vm {
                     _ => Value::Na,
                 }
             }
-            PureFunc::StrFormat => self.str_format(args, pc)?,
+            PureFunc::StrFormat => self.str_format(args, pc, budget)?,
 
             // ---- color.* namespace -------------------------------------
             // new(color, transp): replace transparency (clamped 0..=100). An
@@ -14454,12 +14460,17 @@ impl Vm {
     /// A `na` format string yields `na`; individual `na` args stringify to
     /// `"NaN"`. Implements plain `{N}` plus the `MessageFormat` `number`
     /// type (`{0,number,#.##}`, `integer`/`currency`/`percent` keywords —
-    /// see `render_placeholder`); `date`/`time`/`choice` types are not
+    /// see `format::placeholder`); `date`/`time`/`choice` types are not
     /// implemented.
-    fn str_format(&self, args: &[Value], pc: usize) -> Result<Value, RuntimeError> {
+    fn str_format(
+        &mut self,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Value, RuntimeError> {
         let fmt = match &args[0] {
             Value::Na | Value::DisplacedTable(_) => return Ok(Value::Na),
-            Value::String(f) => f.clone(),
+            Value::String(f) => f.as_str(),
             other => {
                 return Err(self.fail(
                     RuntimeErrorKind::TypeMismatch,
@@ -14471,12 +14482,88 @@ impl Vm {
                 ))
             }
         };
-        let subs = &args[1..];
-        Ok(Value::String(format_placeholders(
-            &fmt,
-            subs,
-            self.data.mintick,
-        )))
+        self.format_message(fmt, &args[1..], pc, budget)
+            .map(Value::String)
+    }
+
+    /// The same placeholders are used by `str.format` and formatted logs.
+    /// A reference is read only when its placeholder is used. Each use pays
+    /// for the entire array and each element's copy of the number pattern.
+    fn format_message(
+        &mut self,
+        fmt: &str,
+        subs: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<String, RuntimeError> {
+        const MAX_CHARS: usize = 40_960;
+        let too_long = |vm: &Self| {
+            vm.fail(
+                RuntimeErrorKind::StringLimitExceeded,
+                format!("formatted array exceeds the limit of {MAX_CHARS} characters"),
+                pc,
+            )
+        };
+        let arrays = subs.iter().any(|v| matches!(v, Value::Ref(_)));
+        let text = format_placeholders(fmt, subs, |out, value, pattern| {
+            // Bound the temporary output even when one array or scalar is
+            // repeated many times. Count Unicode scalars once on completion.
+            const MAX_BYTES: usize = MAX_CHARS * 4;
+            if let Value::Ref(handle) = value {
+                let n = self.format_array(*handle, pc)?.len();
+                let cost = n.saturating_mul(1 + pattern.map_or(0, str::len));
+                self.charge_extra_work(budget, cost as u64, pc)?;
+                out.push('[');
+                for (index, item) in self.format_array(*handle, pc)?.iter().enumerate() {
+                    if matches!(
+                        item,
+                        Value::Ref(_) | Value::DisplacedTable(_) | Value::Color { .. }
+                    ) {
+                        return Err(self.fail(
+                            RuntimeErrorKind::TypeMismatch,
+                            "unexpected element in a format substitution array".into(),
+                            pc,
+                        ));
+                    }
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    format::append_scalar(out, item, pattern, self.data.mintick);
+                    if out.len() > MAX_BYTES {
+                        break;
+                    }
+                }
+                out.push(']');
+            } else {
+                format::append_scalar(out, value, pattern, self.data.mintick);
+            }
+            if arrays && out.len() > MAX_BYTES {
+                self.charge_extra_work(budget, out.len() as u64, pc)?;
+                return Err(too_long(self));
+            }
+            Ok(())
+        })?;
+        if arrays {
+            self.charge_extra_work(budget, text.len() as u64, pc)?;
+            if text.len() > MAX_CHARS && text.chars().nth(MAX_CHARS).is_some() {
+                return Err(too_long(self));
+            }
+        }
+        Ok(text)
+    }
+
+    fn format_array(&self, handle: HandleId, pc: usize) -> Result<&[Value], RuntimeError> {
+        match self.heap.get(handle) {
+            Some(HeapObj::Array {
+                elem_ty: ElemType::Float | ElemType::Int | ElemType::Bool | ElemType::String,
+                items,
+            }) => Ok(items),
+            _ => Err(self.fail(
+                RuntimeErrorKind::TypeMismatch,
+                "format substitution expects an array of numbers, bools or strings".into(),
+                pc,
+            )),
+        }
     }
 
     /// Order arguments already occupy a contiguous stack tail in slot order.
@@ -15660,7 +15747,7 @@ impl Vm {
             }
 
             CsilInstr::Log { level, argc } => {
-                self.exec_log(*level, *argc, pc)?;
+                self.exec_log(*level, *argc, pc, budget)?;
             }
 
             CsilInstr::Alert => {

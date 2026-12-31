@@ -11,7 +11,6 @@
 //! has already charged the 1-unit dispatch cost; methods charge only their
 //! documented extras.
 
-use crate::format::format_placeholders;
 use crate::{
     timeframe_from_seconds, AlertEvent, DrawingRegistry, LogEntry, RuntimeError, RuntimeErrorKind,
     SecurityReadSpec, TableCell, Vm, INLINE_CALL_ARGS, MAX_STRING_LEN,
@@ -101,7 +100,7 @@ impl Vm {
             CsilInstr::SetCell { attrs } => self.exec_set_cell(attrs, pc),
             CsilInstr::ClearCells => self.exec_clear_cells(pc),
             CsilInstr::MergeCells => self.exec_merge_cells(pc, budget),
-            CsilInstr::Log { level, argc } => self.exec_log(*level, *argc, pc),
+            CsilInstr::Log { level, argc } => self.exec_log(*level, *argc, pc, budget),
             CsilInstr::Alert => self.exec_alert(pc),
             CsilInstr::AlertCondition => self.exec_alert_condition(pc),
             CsilInstr::StrConcat => self.exec_str_concat(pc, budget),
@@ -1241,6 +1240,7 @@ impl Vm {
         level: LogLevel,
         argc: u8,
         pc: usize,
+        budget: &mut u64,
     ) -> Result<(), RuntimeError> {
         // Pop the argc operands (top-first), reverse to argument
         // order (format string first), then render the message with
@@ -1262,7 +1262,12 @@ impl Vm {
             Value::Na | Value::DisplacedTable(_) => String::new(),
             // The one-argument overload is literal text, not a format string.
             Value::String(f) if subs.is_empty() => f.clone(),
-            Value::String(f) => format_placeholders(f, subs, self.data.mintick),
+            Value::String(f) => {
+                if subs.iter().any(|v| matches!(v, Value::Ref(_))) {
+                    self.charge_extra_work(budget, f.len() as u64, pc)?;
+                }
+                self.format_message(f, subs, pc, budget)?
+            }
             other => {
                 return Err(self.fail(
                     RuntimeErrorKind::TypeMismatch,

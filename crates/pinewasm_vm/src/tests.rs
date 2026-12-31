@@ -250,6 +250,54 @@ fn collection_strings_reserve_exactly_what_they_write() {
 }
 
 #[test]
+fn format_rejects_other_handles_and_charges_each_occurrence() {
+    let program = compile("indicator(\"Format\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let matrix = vm
+        .heap
+        .alloc(HeapObj::Matrix {
+            elem_ty: ElemType::Int,
+            rows: 1,
+            cols: 1,
+            items: vec![Value::Int(4)],
+        })
+        .unwrap();
+    let numbers = vm
+        .heap
+        .alloc(HeapObj::Array {
+            elem_ty: ElemType::Int,
+            items: vec![Value::Int(1); 100],
+        })
+        .unwrap();
+    let malformed = vm
+        .heap
+        .alloc(HeapObj::Array {
+            elem_ty: ElemType::String,
+            items: vec![Value::Ref(numbers)],
+        })
+        .unwrap();
+    let mut budget = 1_000_000;
+    for id in [matrix, malformed, HandleId(1000)] {
+        let error = vm
+            .format_message("{0}", &[Value::Ref(id)], 0, &mut budget)
+            .unwrap_err();
+        assert_eq!(error.kind, RuntimeErrorKind::TypeMismatch);
+    }
+    let values = [Value::Ref(numbers)];
+    let pattern = "{0,number,000}";
+    let mut budget = 950;
+    let first = vm.format_message(pattern, &values, 0, &mut budget).unwrap();
+    assert_eq!(first.len(), 500);
+    assert_eq!(budget, 50);
+    let mut budget = 950;
+    let error = vm
+        .format_message(&pattern.repeat(2), &values, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(error.kind, RuntimeErrorKind::InstructionLimitExceeded);
+}
+
+#[test]
 fn numeric_stack_calls_delegate_invalid_and_effectful_operands() {
     let program = compile("indicator(\"Numeric calls\")\nplot(close)\n");
     let data = data_from_close(&[1.0]);
