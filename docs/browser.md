@@ -502,7 +502,10 @@ Then supply the entry of every price that it reads:
 | `ta.vwma`, `ta.mfi`, `ta.vwap` with a source | `Volume`, and what the source reads |
 
 The rows of these entries must have the same length on each chart bar. If they do not,
-the run stops with an error that names two of them. If one entry is missing, every array
+the run stops with an error that names two of them. The same holds for the entries of a
+tuple of prices in a call with a `calc_bars_count`. Always supply the rows of the whole
+history: PineWASM [applies the count](runtime.md#limiting-the-history-of-a-request)
+itself. If one entry is missing, every array
 of that call is empty and nothing reports it: these requests do not appear in
 `requestedFeeds`. A `Tick` has no rows. For live bars, put their rows in the table
 before you create the session.
