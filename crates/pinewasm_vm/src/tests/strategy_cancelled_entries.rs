@@ -369,11 +369,14 @@ fn a_place_that_is_freed_without_a_cancel_is_free_in_the_next_run() {
             run_strategy(&source, &then(3, DIP)).position
         };
         let (same, next) = (run(1), run(2));
-        match same_run {
-            Some(expected) => {
-                assert_eq!((same.size, same.avg_price), expected, "{change}, {entry}")
-            }
-            None => assert_eq!(same.size, 0.0, "{change}, {entry}"),
+        // A flat position has no average price.
+        assert_eq!(
+            same.size,
+            same_run.map_or(0.0, |(size, _)| size),
+            "{change}, {entry}"
+        );
+        if let Some((_, avg_price)) = same_run {
+            assert_eq!(same.avg_price, avg_price, "{change}, {entry}");
         }
         assert_eq!((next.size, next.avg_price), next_run, "{change}, {entry}");
     }
