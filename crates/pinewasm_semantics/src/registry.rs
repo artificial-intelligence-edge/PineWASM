@@ -946,12 +946,10 @@ impl BuiltinRegistry {
                 name,
                 BuiltinFunction {
                     name,
-                    params: vec![declared_param(
-                        "formatString",
-                        Type::String,
-                        Qualifier::Series,
-                        true,
-                    )],
+                    params: vec![
+                        declared_param("formatString", Type::String, Qualifier::Series, true),
+                        stringable_param("arg0", false),
+                    ],
                     ret: Type::Void,
                     kind: BuiltinFunctionKind::Log(level),
                     pure_result: None,
@@ -2858,7 +2856,7 @@ fn pure_functions() -> Vec<BuiltinFunction> {
             name: "str.format",
             params: vec![
                 string_param("formatString", true),
-                stringable_param("arg", true),
+                stringable_param("arg0", true),
             ],
             ret: Type::String,
             kind: BuiltinFunctionKind::Pure(PureFunc::StrFormat),

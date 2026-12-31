@@ -2964,15 +2964,14 @@ impl<'r> Analyzer<'r> {
             .map(|p| gap_default_expr(p, span))
             .collect();
         let gap_refs: Vec<Option<&ast::Expr>> = gap_defaults.iter().map(Option::as_ref).collect();
-        let bound = match self.bind_positional_with_defaults(
-            func.name,
-            &param_names,
-            &gap_refs,
-            args,
-            span,
-        ) {
-            Some(a) => a,
-            None => return self.error_expr(span),
+        let bound = match func.variadic_max {
+            Some(max) => self.bind_repeated(func.name, &param_names, max, args, span),
+            None => {
+                self.bind_positional_with_defaults(func.name, &param_names, &gap_refs, args, span)
+            }
+        };
+        let Some(bound) = bound else {
+            return self.error_expr(span);
         };
         let args = bound.as_slice();
         // Arity (E0204): variadic functions repeat their last parameter up
@@ -3074,7 +3073,7 @@ impl<'r> Analyzer<'r> {
                     format!(
                         "`{}` argument `{}` must be {expected_desc}, found {}",
                         func.name,
-                        param.name,
+                        repeated_param_name(&param_names, i),
                         hir.ty.describe()
                     ),
                     arg.span(),

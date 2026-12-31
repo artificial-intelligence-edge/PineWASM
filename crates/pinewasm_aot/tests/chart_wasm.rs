@@ -4422,3 +4422,19 @@ plot(label.get_y(survivor))
 "#;
     assert_source_matches(source, &RunOptions::default(), &[1, 2, 5]);
 }
+
+#[test]
+fn linked_message_fields_match_the_interpreter() {
+    let source = r#"//@version=6
+indicator("Substitutions")
+n = bar_index
+t = n * 86400000 - 1
+price = 1234.56789 + close
+text = str.format("{0} {1,number,000.00E0} {2,date,yyyy-MM-dd} {2,time,HH:mm:ss.SSSZ}", price, n, t)
+log.info(text)
+log.warning("{0,choice,0#start|1#one|1<{0} bars on {1,date,short}}", n, t)
+log.error("{0,number,¤0.00} {1,number,percent} {2,time,full}", price, 9007199254740991 + 2, t)
+plot(str.length(text))
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 5]);
+}
