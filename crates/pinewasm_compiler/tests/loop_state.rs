@@ -141,6 +141,38 @@ fn past_bars_keep_the_value_of_their_last_iteration() {
     );
 }
 
+/// A loop used as a value runs its last statement like any other statement.
+#[test]
+fn a_loop_value_may_end_in_a_window_or_a_history() {
+    for (looped, same) in [
+        ("for i = 0 to 3\n    ta.sma(close, 3)", "ta.sma(close, 3)"),
+        ("for n = 1 to 3\n    ta.sma(close, n)", "ta.sma(close, 3)"),
+        (
+            "for n in array.from(2, 3)\n    ta.wma(close, n)",
+            "ta.wma(close, 3)",
+        ),
+        (
+            "for i = 0 to 3\n    ta.change(close + i)",
+            "ta.change(close)",
+        ),
+        ("for i = 0 to 3\n    (close + i)[1]", "close[1] + 3"),
+    ] {
+        for body in [
+            format!("x = {looped}\nplot(x)"),
+            format!("f() =>\n    {}\nplot(f())", looped.replace('\n', "\n    ")),
+        ] {
+            let result = plots(&format!("{body}\nplot({same})"));
+            assert_eq!(result[0], result[1], "{body}");
+            assert!(result[0].iter().any(Option::is_some), "{body}");
+        }
+    }
+    // Each calculated length reads the value of its own iteration.
+    let result = plots(
+        "int n = 1\nx = for i = 0 to 1\n    y = ta.highest(close, n)\n    n := 3\n    y\nplot(x)\nplot(ta.highest(close, 3))",
+    );
+    assert_eq!(result[0], result[1]);
+}
+
 #[test]
 fn a_length_can_follow_the_loop() {
     let mean = |bar: usize, n: usize| CLOSE[bar + 1 - n..=bar].iter().sum::<f64>() / n as f64;

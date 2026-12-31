@@ -64,14 +64,12 @@ fn core_example_hir_snapshot() {
 }
 
 #[test]
-fn loop_result_expression_reports_compiler_lowering_gap() {
-    let (_, diagnostics) = check(
-        "//@version=6\nindicator(\"Loop result\")\nvalues = array.from(1, 2)\nresult = for value in values\n    value * 2\nplot(result)\n",
+fn a_loop_used_as_a_value_resets_a_hidden_slot_before_the_loop() {
+    let (dump, diagnostics) = check(
+        "//@version=6\nindicator(\"Loop result\")\nresult = for value = 1 to 2\n    value * 2\nplot(result)\n",
     );
-    assert!(
-        error_codes(&diagnostics).contains(&"E0250"),
-        "{diagnostics:?}"
-    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    insta::assert_snapshot!(dump);
 }
 
 #[test]
@@ -2019,7 +2017,7 @@ fn annotation_with_na_initializer_types_the_variable() {
         ),
         (
             "indicator(\"A\")\nstring s = na\nplot(close)\n",
-            "ConstNa : const string",
+            "ConstString \"\" : const string",
         ),
     ] {
         let (dump, diagnostics) = check(source);
@@ -6064,8 +6062,26 @@ fn matrix_structural_line_indices_must_be_int() {
 }
 
 #[test]
-fn matrix_removal_index_remains_required() {
-    for operation in ["matrix.remove_row(m)", "m.remove_col()"] {
+fn matrix_optional_indices_accept_omissions_but_reject_surplus_arguments() {
+    for operation in [
+        "matrix.remove_row(m)",
+        "m.remove_col()",
+        "m.submatrix(to_column = 1)",
+    ] {
+        let source = format!(
+            "indicator(\"M\")\nm = matrix.new<int>(1, 1, 0)\nv = {operation}\nplot(close)\n"
+        );
+        let (_, diagnostics) = check(&source);
+        assert!(diagnostics.is_empty(), "{operation}: {diagnostics:?}");
+    }
+    let (_, diagnostics) = check("indicator(\"M\")\nm = matrix.new<int>(2, 2, 0)\nm.remove_row()\nmatrix.remove_col(m)\nplot(close)\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for operation in [
+        "matrix.remove_row(m, 0, 1)",
+        "m.remove_col(0, 1)",
+        "m.submatrix(0, 1, 0, 1, 2)",
+        "matrix.submatrix(from_row = 0)",
+    ] {
         let source = format!(
             "indicator(\"M\")\nm = matrix.new<int>(1, 1, 0)\nv = {operation}\nplot(close)\n"
         );
@@ -8401,12 +8417,15 @@ fn context_accessors_registry() {
     use pinewasm_hir::Type;
     let registry = crate::BuiltinRegistry::standard();
     // session.regular / session.extended are const-string session tokens.
-    for member in ["session.regular", "session.extended"] {
+    for (member, value) in [
+        ("session.regular", "regular"),
+        ("session.extended", "extended"),
+    ] {
         let c = registry
             .lookup_constant(member)
             .unwrap_or_else(|| panic!("{member} not registered"));
         assert_eq!(c.ty, Type::String, "{member} must be a const string");
-        assert_eq!(c.string_value, Some(member));
+        assert_eq!(c.string_value, Some(value));
     }
     // The timeframe.*/syminfo.*/session.* variables register as builtin series
     // with the expected scalar type.
@@ -8530,7 +8549,7 @@ fn dividends_earnings_future_series_resolve_as_typed_builtin_series() {
 
 #[test]
 fn timestamp_both_overloads_analyze_and_type_as_int() {
-    // UTC overload: 3..=6 int fields, result int.
+    // Exchange timezone overload: 3..=6 int fields, result int.
     let (hir, diags) = check("indicator(\"T\")\nplot(timestamp(2021, 1, 1))\n");
     assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
     assert!(hir.contains("CallPure"));
@@ -11927,4 +11946,31 @@ fn var_method_call_on_a_plain_variable_is_not_guarded() {
             .any(|stmt| matches!(stmt, HirStmt::If { .. })),
         "a method call on a plain variable must not be guarded"
     );
+}
+
+#[test]
+fn array_from_rejects_nested_collections_and_requires_a_type_for_na() {
+    for item in [
+        "array.from(1)",
+        "matrix.new<int>(1,1,1)",
+        "map.new<string,int>()",
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\nv = array.from({item})\nplot(close)\n"
+        ));
+        assert_eq!(
+            error_codes(&diagnostics),
+            vec!["E0234"],
+            "{item}: {diagnostics:?}"
+        );
+    }
+    for args in ["na, na", "na, true", "true, (na)"] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\nv = array.from({args})\nplot(close)\n"
+        ));
+        assert!(
+            error_codes(&diagnostics).contains(&"E0220"),
+            "{args}: {diagnostics:?}"
+        );
+    }
 }

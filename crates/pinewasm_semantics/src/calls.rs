@@ -16,29 +16,48 @@ pub(crate) fn singleton_overload_index(candidate_count: usize) -> Option<usize> 
 }
 
 impl<'r> Analyzer<'r> {
-    /// Try to interpret a dotted `callee.name` (`receiver.method`) as a
-    /// method call on a collection value. Returns `Some(result)` when the
-    /// receiver prefix resolves to an array/matrix/map-typed variable — the
-    /// whole call is then desugared to the namespace form
-    /// (`a.push(x)` ≡ `array.push(a, x)`) — and `None` when the prefix is not
-    /// a collection variable (so the caller falls through to its normal
-    /// unknown-function handling). A dotted name whose prefix *is* a
-    /// collection value but whose method is unknown for that receiver type is
-    /// a reported `E0235` (returned as `Some(error_expr)`).
+    /// Resolve a built-in value's type without reading it. Method selection
+    /// and argument ordering both need this before any body can be inlined.
+    pub(crate) fn builtin_receiver_type(&self, name: &str) -> Option<Type> {
+        if let Some(series) = self.registry.lookup_series(name) {
+            return Some(series.value_type());
+        }
+        if let Some(constant) = self.registry.lookup_constant(name) {
+            return Some(constant.ty.clone());
+        }
+        let func = self.registry.lookup_function(name)?;
+        func.variable_ta().map(|_| func.ret.clone())
+    }
+
+    /// Try a method on a named value after looking up the full function
+    /// name. Unknown methods on collections are reported here as E0235.
     pub(crate) fn try_method_call(
         &mut self,
         callee: &ast::Ident,
         args: &[ast::CallArg],
         span: Span,
     ) -> Option<HirExpr> {
-        // Split on the LAST dot: `receiver.method`. The receiver may itself be
-        // a plain identifier (dotted receivers are not values here).
         let (prefix, method) = callee.name.rsplit_once('.')?;
+        // A direct built-in receiver (`close.f()`, `barstate.isfirst.f()`)
+        // has no symbol. Keep local bindings, import aliases and complete
+        // built-in names ahead of this interpretation. Pass the original
+        // identifier through expansion so its normal read checks still run.
+        let head = prefix.split('.').next()?;
+        let binding = self.lookup_variable(head);
+        if binding.is_none() && self.resolve_alias(head).is_none() {
+            if let Some(ty) = self.builtin_receiver_type(prefix) {
+                if self.builtin_receiver_type(&callee.name).is_some() {
+                    return None;
+                }
+                let key = (Self::value_type_key(&ty), method.to_string());
+                let found = self.find_method(&key)?;
+                return Some(self.expand_method_call(prefix, &key, found, args, span));
+            }
+        }
         // A field chain on a value, or an enum member (`Side.up.label()`), is
         // an expression receiver, not a namespace.
         if prefix.contains('.') {
-            let head = prefix.split('.').next()?;
-            if self.lookup_variable(head).is_none() {
+            if binding.is_none() {
                 // The receiver is an enum member: everything before its last
                 // segment names the enum, possibly through an import alias
                 // (`lib.Trend.up.sign()`).
@@ -58,7 +77,7 @@ impl<'r> Analyzer<'r> {
                 span,
             ));
         }
-        let symbol_id = self.lookup_variable(prefix)?;
+        let symbol_id = binding?;
         let recv_ty = self.symbols[symbol_id.0 as usize].ty.clone();
 
         // A user-defined method declared on the receiver's type wins over
@@ -413,7 +432,7 @@ impl<'r> Analyzer<'r> {
                         self.analyze_ta_engine_call(func, ta, args, span)
                     }
                     BuiltinFunctionKind::Ta(ta) => self.analyze_ta_call(func, ta, args, span),
-                    BuiltinFunctionKind::Pure(PureFunc::Timestamp) => {
+                    BuiltinFunctionKind::Pure(PureFunc::TimestampExchange) => {
                         self.analyze_timestamp_call(args, span)
                     }
                     BuiltinFunctionKind::Pure(pure) => {
@@ -2272,6 +2291,7 @@ impl<'r> Analyzer<'r> {
             // rejected by the caller.
             let mut tails = Vec::new();
             Self::branch_tails(&def.body, &mut tails);
+            Self::loop_tails(&def.body, &mut tails);
             let outer = std::mem::replace(&mut self.discarded_tails, tails);
             // Where this call ends a branch, the other branches can still type
             // an `na` that it returns.
@@ -2395,7 +2415,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Whether a helper called as a statement runs its body as statements:
-    /// its tail is a loop (loop results are not yet modeled as scalar values),
+    /// its tail is a loop (nothing uses its value, so its body needs none),
     /// a `once` structure, a declaration of `_`, a call to a void runtime
     /// effect (`log.*`, `alert`, `runtime.error`, `strategy.*` orders), a call
     /// to a user function, method or library function, or an `if`/`switch`
@@ -2445,7 +2465,7 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Whether a body can end in a loop, which supplies no tuple.
+    /// Whether a body can end in a loop, whose value a statement call drops.
     fn block_has_loop_tail(stmts: &[ast::Stmt]) -> bool {
         match stmts.last() {
             Some(ast::Stmt::For(_) | ast::Stmt::ForIn(_) | ast::Stmt::While(_)) => true,
@@ -2590,6 +2610,32 @@ impl<'r> Analyzer<'r> {
             _ => {}
         }
     }
+
+    /// The same for each loop that `stmts`, or a branch of it, ends in.
+    fn loop_tails(stmts: &[ast::Stmt], tails: &mut Vec<Span>) {
+        match stmts.last() {
+            Some(ast::Stmt::For(looped)) => Self::loop_body_tails(&looped.body, tails),
+            Some(ast::Stmt::ForIn(looped)) => Self::loop_body_tails(&looped.body, tails),
+            Some(ast::Stmt::While(looped)) => Self::loop_body_tails(&looped.body, tails),
+            Some(ast::Stmt::If(branch)) => {
+                Self::loop_tails(&branch.then_branch, tails);
+                if let Some(otherwise) = &branch.else_branch {
+                    Self::loop_tails(otherwise, tails);
+                }
+            }
+            Some(ast::Stmt::Switch(switch)) => {
+                for arm in &switch.arms {
+                    Self::loop_tails(&arm.body, tails);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn loop_body_tails(body: &[ast::Stmt], tails: &mut Vec<Span>) {
+        Self::branch_tails(body, tails);
+        Self::loop_tails(body, tails);
+    }
 }
 
 impl<'r> Analyzer<'r> {
@@ -2725,18 +2771,18 @@ enum KnownIntCall<'e> {
 /// The three `timestamp` overloads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TimestampForm {
-    /// `timestamp(year, month, day, hour, minute, second)`, in UTC.
-    Utc,
+    /// `timestamp(year, month, day, hour, minute, second)`, in the exchange timezone.
+    Exchange,
     /// `timestamp(timezone, year, month, day, hour, minute, second)`.
     Timezone,
-    /// `timestamp(dateString)`, folded to a const int.
+    /// `timestamp(dateString)` returns a const int for constant text and a series int otherwise.
     DateString,
 }
 
 impl TimestampForm {
     fn param_names(self) -> &'static [&'static str] {
         match self {
-            TimestampForm::Utc => &TIMESTAMP_UTC_PARAM_NAMES,
+            TimestampForm::Exchange => &TIMESTAMP_UTC_PARAM_NAMES,
             TimestampForm::Timezone => &TIMESTAMP_TZ_PARAM_NAMES,
             TimestampForm::DateString => &TIMESTAMP_DATE_STRING_PARAM_NAMES,
         }
@@ -2752,8 +2798,8 @@ impl<'r> Analyzer<'r> {
     /// - `int(x)`   — `x` is numeric or `na`; truncates a float toward zero.
     /// - `float(x)` — `x` is numeric or `na`; widens an int.
     /// - `bool(x)`  — `x` is numeric/bool or `na`; `na`/`0`/`false` → `false`.
-    /// - `string(x)`— `x` is any scalar; equals `str.tostring(x)` (reuses that
-    ///   `PureFunc`).
+    /// - `string(x)` — preserves a string operand, takes literal `na` to
+    ///   empty text and formats numeric and Boolean values.
     /// - `color(x)` — `x` is a color or `na`; identity.
     /// - `line(x)`/… — `x` is `na` or the matching drawing object; a
     ///   compile-time-checked identity (returns `x` retyped; no runtime op).
@@ -2812,8 +2858,6 @@ impl<'r> Analyzer<'r> {
         }
 
         // The literal missing operand has the constant string-cast value "".
-        // Preserve typed-missing variable storage and the existing
-        // present-scalar formatting path separately.
         if name == "string" {
             let h = self.analyze_expr_expecting(arg, Some(&Type::Float));
             if !h.ty.is_error()
@@ -2835,6 +2879,12 @@ impl<'r> Analyzer<'r> {
                     qualifier,
                     span,
                 };
+            }
+            // The string overloads preserve the value and qualifier. Keep
+            // the operand so constant metadata can still fold it and an
+            // unavailable string does not become the formatted text "NaN".
+            if h.ty == Type::String {
+                return HirExpr { span, ..h };
             }
             return HirExpr {
                 kind: HirExprKind::CallPure {
@@ -3039,6 +3089,9 @@ impl<'r> Analyzer<'r> {
                         !matches!(hir.ty, Type::Void | Type::Bool) && !hir.ty.is_text_format()
                     }
                     ParamTypeRule::StringOnly => hir.ty == Type::String,
+                    ParamTypeRule::Stringable if pure == PureFunc::StrFormat => {
+                        format_substitution(&hir.ty)
+                    }
                     ParamTypeRule::Stringable => {
                         is_numeric(&hir.ty)
                             || matches!(hir.ty, Type::Bool | Type::String)
@@ -3373,7 +3426,7 @@ impl<'r> Analyzer<'r> {
     /// overloads by arity and the first argument's type. One string is folded
     /// as the const date-string form. A string followed by numeric fields is
     /// the leading `timezone` form ([`PureFunc::TimestampTz`]); a numeric first
-    /// argument selects the UTC form ([`PureFunc::Timestamp`]).
+    /// argument selects the exchange timezone ([`PureFunc::TimestampExchange`]).
     ///
     /// All numeric fields must be `series int` (int only); the timezone is a
     /// string. Trailing optional fields default to `0`.
@@ -3410,7 +3463,7 @@ impl<'r> Analyzer<'r> {
         } else if named("timezone") || leading.as_ref().is_some_and(|h| h.ty == Type::String) {
             TimestampForm::Timezone
         } else {
-            TimestampForm::Utc
+            TimestampForm::Exchange
         };
         let param_names = form.param_names();
         // A name may skip the optional clock fields, which default to 0.
@@ -3462,12 +3515,10 @@ impl<'r> Analyzer<'r> {
         let form = form.unwrap_or(match (first.ty == Type::String, values.len()) {
             (true, 1) => TimestampForm::DateString,
             (true, _) => TimestampForm::Timezone,
-            (false, _) => TimestampForm::Utc,
+            (false, _) => TimestampForm::Exchange,
         });
-        // The one-string overload is a const expression. Fold it
-        // during analysis so it is valid anywhere a const int is required —
-        // notably `input.time(timestamp("1 Jan 2025 00:00 UTC"), ...)` —
-        // and so no runtime/CSIL opcode needs to carry locale-sensitive parsing.
+        // Constant dates can initialize time inputs. Read other strings on
+        // the executing bar so that history and input overrides are respected.
         if form == TimestampForm::DateString {
             if first.ty.is_error() {
                 return self.error_expr(span);
@@ -3484,14 +3535,38 @@ impl<'r> Analyzer<'r> {
                 );
                 return self.error_expr(span);
             }
+            if first.qualifier != Qualifier::Const {
+                if matches!(first.kind, HirExprKind::Ternary { .. })
+                    && Self::literal_date_choices(&first)
+                {
+                    let mut choice = first;
+                    if Self::fold_timestamp_choices(&mut choice).is_none() {
+                        self.error(
+                            codes::E0204,
+                            "invalid calendar date in timestamp choice",
+                            values[0].span(),
+                            "use valid date literals",
+                        );
+                        return self.error_expr(span);
+                    }
+                    choice.qualifier = Qualifier::Series;
+                    choice.span = span;
+                    return choice;
+                }
+                return Self::runtime_date_string(first, Qualifier::Series, span);
+            }
+            let Some(InputValue::String(text)) = self.const_input_value_from_hir(&first) else {
+                if self.report_long_const_string(&first, values[0].span()) {
+                    return self.error_expr(span);
+                }
+                // The text is constant, but only the run computes it, as for
+                // a call that the compiler does not fold or a missing string.
+                // The result keeps the qualifier, like other pure calls. A
+                // place that needs the value itself still refuses it.
+                return Self::runtime_date_string(first, Qualifier::Const, span);
+            };
             self.defer_temporal_fixedness_at(&first, "timestamp", "dateString", values[0].span());
-            let parsed = self
-                .const_input_value_from_hir(&first)
-                .and_then(|value| match value {
-                    InputValue::String(value) => Self::parse_timestamp_date_string(&value),
-                    _ => None,
-                });
-            return match parsed {
+            return match pinewasm_tz::parse_date_string(&text) {
                 Some(value) => HirExpr {
                     kind: HirExprKind::ConstInt(value),
                     ty: Type::Int,
@@ -3499,14 +3574,12 @@ impl<'r> Analyzer<'r> {
                     span,
                 },
                 None => {
-                    if !self.report_long_const_string(&first, values[0].span()) {
-                        self.error(
-                            codes::E0204,
-                            "`timestamp` date string is not a recognized calendar date",
-                            values[0].span(),
-                            "use a date such as \"1 Jan 2025 00:00 UTC\"",
-                        );
-                    }
+                    self.error(
+                        codes::E0204,
+                        "`timestamp` date string is not a recognized calendar date",
+                        values[0].span(),
+                        "use a date such as \"1 Jan 2025 00:00 UTC\"",
+                    );
                     self.error_expr(span)
                 }
             };
@@ -3517,7 +3590,7 @@ impl<'r> Analyzer<'r> {
         let (variant, field_names, required): (PureFunc, &[&str], usize) = if tz_overload {
             (PureFunc::TimestampTz, &TIMESTAMP_TZ_PARAM_NAMES, 4)
         } else {
-            (PureFunc::Timestamp, &TIMESTAMP_UTC_PARAM_NAMES, 3)
+            (PureFunc::TimestampExchange, &TIMESTAMP_UTC_PARAM_NAMES, 3)
         };
         if values.len() < required || values.len() > field_names.len() {
             self.error(
@@ -3589,9 +3662,15 @@ impl<'r> Analyzer<'r> {
                 span,
             });
         }
-        let qualifier = checked
-            .iter()
-            .fold(Qualifier::Const, |q, a| q.join(a.qualifier));
+        // Without a timezone argument even literal fields depend on the
+        // feed's exchange. A supplied zone retains the established explicit
+        // constant form, including input.time defaults.
+        let minimum = if tz_overload {
+            Qualifier::Const
+        } else {
+            Qualifier::Simple
+        };
+        let qualifier = checked.iter().fold(minimum, |q, a| q.join(a.qualifier));
         HirExpr {
             kind: HirExprKind::CallPure {
                 func: variant,
@@ -3603,166 +3682,46 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Parse the English date-string timestamp form. Month names
-    /// are locale-independent English abbreviations, the clock is optional,
-    /// and a trailing numeric offset may be `-0500`, `+05:30`, `UTC-5`, or
-    /// `GMT+0530`. Omitted timezone means UTC.
-    fn parse_timestamp_date_string(source: &str) -> Option<i64> {
-        // The parser also accepts the ISO 8601 and numeric year-first forms.
-        // Keep these strict: an unrecognized
-        // spelling must not silently become a different calendar date.
-        if let Some((fields, offset)) = Self::parse_year_first_timestamp(source) {
-            return Self::epoch_ms_from_civil(fields, offset);
+    /// Parse the text on the executing bar.
+    fn runtime_date_string(text: HirExpr, qualifier: Qualifier, span: Span) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::CallPure {
+                func: PureFunc::TimestampString,
+                args: vec![text],
+            },
+            ty: Type::Int,
+            qualifier,
+            span,
         }
-        let normalized = source.replace(',', " ");
-        let parts: Vec<&str> = normalized.split_whitespace().collect();
-        if parts.len() < 3 || parts.len() > 5 {
-            return None;
-        }
-        let month_number = |month: &str| {
-            Some(match month.to_ascii_lowercase().as_str() {
-                "jan" | "january" => 1,
-                "feb" | "february" => 2,
-                "mar" | "march" => 3,
-                "apr" | "april" => 4,
-                "may" => 5,
-                "jun" | "june" => 6,
-                "jul" | "july" => 7,
-                "aug" | "august" => 8,
-                "sep" | "sept" | "september" => 9,
-                "oct" | "october" => 10,
-                "nov" | "november" => 11,
-                "dec" | "december" => 12,
-                _ => return None,
-            })
-        };
-        let (day, month, year) = if let Some(month) = month_number(parts[1]) {
-            (
-                parts[0].parse::<i64>().ok()?,
-                month,
-                parts[2].parse::<i64>().ok()?,
-            )
-        } else {
-            let month = month_number(parts[0])?;
-            (
-                parts[1].parse::<i64>().ok()?,
-                month,
-                parts[2].parse::<i64>().ok()?,
-            )
-        };
-        if !(1..=31).contains(&day) {
-            return None;
-        }
-        let mut hour = 0;
-        let mut minute = 0;
-        let mut second = 0;
-        if let Some(clock) = parts.get(3) {
-            let fields: Vec<&str> = clock.split(':').collect();
-            if !(2..=3).contains(&fields.len()) {
-                return None;
-            }
-            hour = fields[0].parse().ok()?;
-            minute = fields[1].parse().ok()?;
-            second = fields.get(2).map_or(Some(0), |value| value.parse().ok())?;
-            if !(0..=23).contains(&hour)
-                || !(0..=59).contains(&minute)
-                || !(0..=59).contains(&second)
-            {
-                return None;
-            }
-        }
-        let timezone = parts.get(4).copied().unwrap_or("UTC");
-        Self::epoch_ms_in_timezone([year, month, day, hour, minute, second], timezone)
     }
 
-    /// Parse the year-first date strings: the ISO 8601 form and the numeric
-    /// `YYYY MM DD` form. Returns the civil fields and the UTC offset in
-    /// seconds, which is zero unless the ISO form carries one.
-    fn parse_year_first_timestamp(source: &str) -> Option<([i64; 6], i64)> {
-        let (fields, offset) = if let Some(iso) = Self::parse_iso_8601_timestamp(source) {
-            iso
-        } else {
-            let parts: Vec<_> = source.split_whitespace().collect();
-            if parts.len() != 3 || parts[0].len() != 4 {
-                return None;
+    // Check the entire tree before mutating it. A mixed literal and input
+    // selection must still supply the runtime parser with a string.
+    fn literal_date_choices(choice: &HirExpr) -> bool {
+        match &choice.kind {
+            HirExprKind::ConstString(_) => true,
+            HirExprKind::Ternary { then_e, else_e, .. } => {
+                Self::literal_date_choices(then_e) && Self::literal_date_choices(else_e)
             }
-            (
-                [
-                    parts[0].parse().ok()?,
-                    parts[1].parse().ok()?,
-                    parts[2].parse().ok()?,
-                    0,
-                    0,
-                    0,
-                ],
-                0,
-            )
-        };
-        let [year, month, day, hour, minute, second] = fields;
-        let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let max_day = match month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 if leap_year => 29,
-            2 => 28,
+            _ => false,
+        }
+    }
+
+    /// Keep each selector and its evaluation order. Only literal leaves
+    /// can be replaced without changing when effects or errors occur.
+    fn fold_timestamp_choices(choice: &mut HirExpr) -> Option<()> {
+        match &mut choice.kind {
+            HirExprKind::ConstString(text) => {
+                choice.kind = HirExprKind::ConstInt(pinewasm_tz::parse_date_string(text.as_str())?);
+            }
+            HirExprKind::Ternary { then_e, else_e, .. } => {
+                Self::fold_timestamp_choices(then_e)?;
+                Self::fold_timestamp_choices(else_e)?;
+            }
             _ => return None,
-        };
-        if !(1..=max_day).contains(&day)
-            || !(0..=23).contains(&hour)
-            || !(0..=59).contains(&minute)
-            || !(0..=59).contains(&second)
-        {
-            return None;
         }
-        Some((fields, offset))
-    }
-
-    /// Split the ISO 8601 shape `YYYY-MM-DDThh:mm:ss±hh:mm` into
-    /// civil fields and a UTC offset in seconds. The clock is optional, as are
-    /// its seconds, and an offset may only follow a clock. Every field is
-    /// fixed-width ASCII digits; ranges are checked by the caller. The `Z`
-    /// designator and a space in place of `T` are deliberately not accepted.
-    fn parse_iso_8601_timestamp(source: &str) -> Option<([i64; 6], i64)> {
-        let field = |text: &str, width: usize| -> Option<i64> {
-            if text.len() != width || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            text.parse().ok()
-        };
-        let (date, clock) = match source.split_once('T') {
-            Some((date, clock)) => (date, Some(clock)),
-            None => (source, None),
-        };
-        let date: Vec<&str> = date.split('-').collect();
-        let [year, month, day] = date[..] else {
-            return None;
-        };
-        let mut fields = [field(year, 4)?, field(month, 2)?, field(day, 2)?, 0, 0, 0];
-        let Some(clock) = clock else {
-            return Some((fields, 0));
-        };
-        let (clock, offset) = match clock.find(['+', '-']) {
-            Some(sign) => {
-                let (clock, offset) = clock.split_at(sign);
-                // `fixed_timezone_offset_seconds` maps a malformed offset to
-                // UTC, so require the exact `±hh:mm` shape and range first.
-                let (hours, minutes) = offset[1..].split_once(':')?;
-                let (hours, minutes) = (field(hours, 2)?, field(minutes, 2)?);
-                if !(0..=59).contains(&minutes) || hours * 60 + minutes > 14 * 60 {
-                    return None;
-                }
-                (clock, Self::fixed_timezone_offset_seconds(offset))
-            }
-            None => (clock, 0),
-        };
-        let clock: Vec<&str> = clock.split(':').collect();
-        if !(2..=3).contains(&clock.len()) {
-            return None;
-        }
-        for (slot, text) in fields[3..].iter_mut().zip(clock) {
-            *slot = field(text, 2)?;
-        }
-        Some((fields, offset))
+        choice.ty = Type::Int;
+        Some(())
     }
 }
 
