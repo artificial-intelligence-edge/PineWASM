@@ -3584,10 +3584,9 @@ pub enum HirExprKind {
     /// A stateful `ta.*` call (`ta.change(...)`, `ta.sma(...)`). Each call
     /// site owns its own hidden slot (a synthetic `%hN` [`Symbol`], like
     /// [`HirExprKind::MaterializeHistory`]): when the site executes, the
-    /// coerced-to-float `source` is stored into the slot's current-bar cell
-    /// and the function's value is computed from the slot's history.
-    /// `length` is a compile-time int literal (1..=100000, `E0219`
-    /// otherwise).
+    /// source is stored in its current-bar cell. Change retains the source
+    /// type (int, float or bool). SMA stores floats. The compiled length is
+    /// the fixed value or the default replaced by a bound input at run time.
     TaCall {
         func: TaFunc,
         slot: SeriesSlot,

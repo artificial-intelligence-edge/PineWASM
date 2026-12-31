@@ -2238,9 +2238,11 @@ fn ta_function(
     BuiltinFunction {
         name,
         params: vec![
-            // Numeric sources are accepted: int arguments are coerced
-            // to float through an explicit IntToFloat node.
-            declared_param("source", Type::Float, Qualifier::Series, true),
+            if func == TaFunc::Change {
+                numeric_or_bool_qualified_param("source", Qualifier::Series, true)
+            } else {
+                declared_param("source", Type::Float, Qualifier::Series, true)
+            },
             ParamSpec {
                 name: "length",
                 ty: Type::Int,

@@ -2643,6 +2643,48 @@ fn sma14_matches_interpreter_synthetic() {
 }
 
 #[test]
+fn typed_change_preserves_large_ints_and_boolean_history_in_native_wasm() {
+    let source = r#"//@version=6
+indicator("Changes")
+n = input.int(1, minval=1, maxval=10)
+int x = bar_index % 7 == 5 ? na : 9007199254740992 + bar_index
+int d = ta.change(x, n)
+bool changed = ta.change(length=n + 1, source=bar_index % 3 == 0)
+plot(d)
+plot(changed ? 1 : 0)
+plot(changed[1] ? 1 : 0)
+"#;
+    let p = compile_csil(source);
+    let module = compile_program(&p).unwrap();
+    let data = synthetic_data(40);
+    for n in [1, 4, 2] {
+        let options = RunOptions {
+            inputs: std::collections::HashMap::from([(0, InputValue::Int(n))]),
+            ..RunOptions::default()
+        };
+        let expected = run(&p, &data, &options);
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        let actual = run_aot(&module, &p, &data, &options);
+        assert_eq!(actual.status, status::OK, "length={n}");
+        assert_outcomes_match(&expected, &actual, data.bars(), "typed change");
+    }
+}
+
+#[test]
+fn color_fixnan_matches_the_interpreter() {
+    differential(
+        r#"//@version=6
+indicator("Colors")
+color c = bar_index % 5 == 2 ? (close > open ? color.blue : color.red) : na
+color saved = fixnan(c)
+plot(na(saved) ? 0 : 1)
+plot(close, color=saved)
+"#,
+        &synthetic_data(40),
+    );
+}
+
+#[test]
 fn valuewhen_bool_and_color_match_interpreter() {
     let source = r#"//@version=6
 indicator("valuewhen bool and color")

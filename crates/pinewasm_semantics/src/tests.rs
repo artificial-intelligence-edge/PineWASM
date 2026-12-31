@@ -1013,18 +1013,25 @@ fn ta_change_sma_hir_snapshot() {
 }
 
 #[test]
-fn ta_source_int_is_coerced_to_float() {
-    let (dump, diagnostics) = check("indicator(\"TA\")\nplot(ta.change(bar_index))\n");
-    assert!(
-        diagnostics.is_empty(),
-        "unexpected diagnostics: {diagnostics:?}"
-    );
-    // The int source goes through an explicit IntToFloat under the TaCall.
-    assert!(
-        dump.contains("TaCall ta.change slot0 len=1 : series float"),
-        "dump:\n{dump}"
-    );
-    assert!(dump.contains("IntToFloat : series float"), "dump:\n{dump}");
+fn ta_change_retains_its_source_type_and_sma_still_widens() {
+    for (call, ty) in [
+        ("ta.change(bar_index)", "int"),
+        ("ta.change(close)", "float"),
+        ("ta.change(close > open)", "bool"),
+        ("ta.change(na)", "float"),
+    ] {
+        let source = format!("indicator(\"TA\")\nx = {call}\nplot(close)\n");
+        let (dump, diagnostics) = check(&source);
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+        assert!(
+            dump.contains(&format!("TaCall ta.change slot0 len=1 : series {ty}")),
+            "{dump}"
+        );
+        assert!(!dump.contains("IntToFloat"), "{dump}");
+    }
+    let (dump, diagnostics) = check("indicator(\"TA\")\nplot(ta.sma(bar_index, 2))\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(dump.contains("IntToFloat : series float"), "{dump}");
 }
 
 #[test]
@@ -1092,6 +1099,8 @@ fn ta_length_violations_are_e0219() {
         "diagnostics: {diagnostics:?}"
     );
     // ta.change's optional length obeys the same rule when given.
+    let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.change(close, int(close)))\n");
+    assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.change(close, 0))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 }
@@ -1150,7 +1159,7 @@ fn function_parameter_can_take_history_regardless_of_qualifier() {
 fn ta_source_type_mismatch_is_e0205() {
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.sma(\"x\", 2))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0205"]);
-    let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.change(true))\n");
+    let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.change(color.red))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0205"]);
 }
 

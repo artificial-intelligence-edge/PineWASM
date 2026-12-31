@@ -248,7 +248,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `ta_call_sites_keep_independent_state`. **Conditional-execution rule:**
   a call site inside an `if` branch stores nothing on bars where the branch
   does not execute. That leaves an `na` gap in its bar history, so a
-  `ta.change` read that lands on a gap is `na`. A `ta.sma` records no
+  `ta.change` read that lands on a gap is `na`, or `false` for a bool
+  source. A `ta.sma` records no
   observation on such a bar, so its window reaches back past the gap
   (**verified by test** `native_sma_in_a_branch_reaches_back_past_skipped_bars`,
   `crates/pinewasm_aot/tests/sma_expected_values.rs`). The compiler
@@ -261,7 +262,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   rule as hidden history slots (**assumed**). The `ta.sma` warning, and its
   warm-up after a skipped first bar, are **verified by test**
   `ta_sma_in_a_branch_warns_and_gap_bars_produce_na_windows`. Warm-up:
-  `ta.change` is `na` for the first `length` bars
+  `ta.change` is `na` for the first `length` bars, or `false` for a bool
+  source
   (`ta_change_default_length_hand_computed`,
   `ta_change_length_two_hand_computed`); `ta.sma` is `na` until the
   site has recorded `length` present observations. An `na` source records

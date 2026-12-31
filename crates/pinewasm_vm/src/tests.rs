@@ -2542,10 +2542,16 @@ fn ta_change_length_two_hand_computed() {
 }
 
 #[test]
-fn ta_change_of_int_source_is_float() {
-    // ta.change(bar_index): the int source is coerced to float, so the
-    // per-bar change plots as floats [na, 1, 1, 1].
-    let program = compile("indicator(\"TCI\")\nplot(ta.change(bar_index))\n");
+fn ta_change_keeps_int_precision_before_the_plot_conversion() {
+    // The endpoints cannot all round-trip through f64. Subtract them as
+    // ints, then widen the unit differences for the numeric plot lane.
+    let program =
+        compile("indicator(\"TCI\")\nint d = ta.change(9007199254740992 + bar_index)\nplot(d)\n");
+    assert!(program
+        .main()
+        .code
+        .iter()
+        .any(|i| matches!(i, pinewasm_csil::CsilInstr::IntSub)));
     let outcome = run(
         &program,
         &data_from_close(&[1.0, 1.0, 1.0, 1.0]),
