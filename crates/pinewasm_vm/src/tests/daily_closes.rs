@@ -1,10 +1,11 @@
-//! Where a daily bar ends when the host sends no `timeClose`. The instants come from another
+//! Where a daily bar ends when the host sends no `timeClose`, and how the closes that
+//! it does send reach `time_close(timeframe)`. The instants come from another
 //! implementation of the IANA rules.
 use super::day_session_buckets::{
     feed, on_the_last_bar, plots, tick, DAY, FRI_8_MAR, MINUTE, MON_11_MAR, STOCK, WED_3_JUL,
 };
 use super::{compile, floats, run};
-use crate::{IncrementalSession, MarketData, RequestTimeframeBars, RunOptions};
+use crate::{IncrementalSession, MarketData, RequestTimeframeBars, RunOptions, RuntimeErrorKind};
 
 const HOUR: i64 = 60 * MINUTE;
 /// 16:00 in New York on Monday 4 March 2024.
@@ -242,4 +243,109 @@ fn the_hosts_own_daily_bars_are_known_on_their_chart_bar() {
     data.request_bars.insert("1D".into(), bars);
     let source = "plot(request.security(syminfo.tickerid, \"1D\", close))\n";
     assert_eq!(plots(source, &data)[0], all(1..=5));
+}
+
+/// A 120-minute chart: two bars of 3 July 2024, when New York closed at 13:00, and
+/// one of 5 July.
+fn early_close() -> (MarketData, [i64; 2]) {
+    let friday = WED_3_JUL + 2 * DAY;
+    let opens = vec![WED_3_JUL, WED_3_JUL + 2 * HOUR, friday];
+    let mut data = feed("120", STOCK, opens);
+    let closes = [WED_3_JUL + 210 * MINUTE, friday + 390 * MINUTE];
+    data.time_close = vec![WED_3_JUL + 2 * HOUR, closes[0], friday + 2 * HOUR];
+    (data, closes)
+}
+
+#[test]
+fn a_supplied_close_of_a_day_or_more_ends_the_period_on_a_lower_chart() {
+    let (plain, [wednesday, friday]) = early_close();
+    let source = "plot(time_close(\"1D\"))\nplot(time_close(\"D\", \"0930-1600\"))\nplot(time_close(\"1D\", timeframe_bars_back = 1))\nplot(time(\"1D\"))\nplot(time_close(\"60\"))\nplot(time_close(\"1W\"))\n";
+    let usual = plots(source, &plain);
+    let session_end = WED_3_JUL + 390 * MINUTE;
+    assert_eq!(usual[0], all([session_end, session_end, friday]));
+
+    let mut lanes = Vec::new();
+    let mut lane = plain.clone();
+    lane.request_time_close
+        .insert("1D".into(), vec![wednesday, wednesday, friday]);
+    lanes.push(lane);
+    // At the session's open, at local midnight and at 00:00 UTC.
+    for back in [0, 570 * MINUTE, 810 * MINUTE] {
+        for key in ["D", "1D", "1440"] {
+            let mut lane = plain.clone();
+            let opens = vec![WED_3_JUL - back, friday - 390 * MINUTE - back];
+            let bars = host_bars(opens, vec![wednesday, friday]);
+            lane.request_bars.insert(key.into(), bars);
+            lanes.push(lane);
+        }
+    }
+    for data in &lanes {
+        let values = plots(source, data);
+        for plot in &values[..2] {
+            assert_eq!(*plot, all([wednesday, wednesday, friday]));
+        }
+        assert_eq!(values[2][2], Some(wednesday as f64));
+        // The opens, an intraday period and another period stay as they are.
+        assert_eq!(values[3..], usual[3..]);
+        // The bars after the feed have no supplied close.
+        let monday = on_the_last_bar("time_close(\"1D\", timeframe_bars_back = -1)", data);
+        assert_eq!(monday, friday + 3 * DAY);
+    }
+
+    // A week that ends early, and a period of seven days, which is not a week.
+    let end = friday - 3 * HOUR;
+    for (key, expected) in [("1W", end), ("7D", friday)] {
+        let mut data = plain.clone();
+        data.request_time_close.insert(key.into(), vec![end; 3]);
+        let values = plots("plot(time_close(\"W\"))\nplot(time_close(\"D\"))\n", &data);
+        assert_eq!(values[0], all([expected; 3]), "{key}");
+        assert_eq!(values[1], usual[0], "{key}");
+    }
+}
+
+/// The chart's own closes tell the end of the chart's own timeframe, and an intraday
+/// one follows the session's grid.
+#[test]
+fn a_supplied_close_does_not_end_the_charts_own_or_an_intraday_period() {
+    let (mut data, _) = early_close();
+    let source = "plot(time_close(\"\"))\nplot(time_close(\"120\"))\nplot(time_close(\"240\"))\n";
+    let usual = plots(source, &data);
+    let closes = data.time_close.clone();
+    data.request_time_close.insert("120".into(), closes);
+    let (opens, ends) = (data.time.clone(), data.time_close.clone());
+    data.request_bars
+        .insert("240".into(), host_bars(opens, ends));
+    assert_eq!(plots(source, &data), usual);
+}
+
+/// The lanes of the host are searched by their keys, which the run counts.
+#[test]
+fn the_search_for_a_supplied_close_is_counted() {
+    let program = compile("//@version=6\nindicator(\"T\")\nplot(time_close(\"1D\"))\n");
+    let needs = |data: &MarketData| {
+        let fits = |limit: u64| {
+            let options = RunOptions {
+                max_instructions_per_run: limit,
+                ..RunOptions::default()
+            };
+            let outcome = run(&program, data, &options);
+            match outcome.errors.first().map(|error| error.kind) {
+                None => true,
+                Some(RuntimeErrorKind::RunInstructionLimitExceeded) => false,
+                Some(other) => panic!("{other:?}"),
+            }
+        };
+        (1..5_000).find(|limit| fits(*limit)).expect("a limit")
+    };
+    let (mut data, [wednesday, friday]) = early_close();
+    let plain = needs(&data);
+    // One binary search and one key for each of the three bars.
+    let lane = vec![wednesday, wednesday, friday];
+    data.request_time_close.insert("1D".into(), lane.clone());
+    assert_eq!(needs(&data), plain + 3 * (64 + 32));
+    for days in 2..10 {
+        let end = vec![friday + 20 * DAY; 3];
+        data.request_time_close.insert(format!("{days}D"), end);
+    }
+    assert_eq!(needs(&data), plain + 3 * (64 + 9 * 32));
 }

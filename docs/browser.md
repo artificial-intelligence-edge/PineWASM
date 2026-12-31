@@ -177,6 +177,8 @@ carry timestamps only; the VM derives requested values from OHLCV.
 `requestBars` maps timeframe keys to complete OHLCV/time feeds for same-symbol
 requested bars, preserving higher-timeframe history omitted by sparse chart
 bars. These feeds require aligned, ordered arrays spanning the chart history.
+For a timeframe of a day or more above the chart's, the closes in either table are also
+what `time_close(timeframe)` returns.
 A chart-relative request (`""`, `timeframe.period`, a timeframe input that
 selects `""`, or a
 [worked-out timeframe](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run)

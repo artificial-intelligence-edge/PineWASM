@@ -428,7 +428,9 @@ metadata**:
   not overlap the next supplied bar. `requestTimeClose: HashMap<String, Vec<i64>>`
   optionally supplies the requested bar's closing instant on each chart bar,
   keyed by a timeframe string such as `"1W"`. Equal closing instants identify
-  one requested bucket; prices still aggregate from the chart's OHLCV.
+  one requested bucket; prices still aggregate from the chart's OHLCV. A lane for
+  a timeframe of a day or more above the chart's also gives its
+  [`time_close(timeframe)`](#exchange-time-zones-and-sessions).
   These lanes require complete bar alignment and chart `timeClose`; malformed
   selectors, duplicate timeframe identities, decreasing closes, and a new
   bucket beginning before the previous close are rejected before execution.
@@ -445,7 +447,9 @@ equal-length `time`, `timeClose`, `open`, `high`, `low`, `close`, and `volume`
 arrays, ordered oldest first and spanning the full chart history. When present,
 it supplies actual requested-bar values and history, including periods omitted
 from a sparse chart feed; an equivalent `requestTimeClose` lane must agree with
-its close times. These feeds are validated and included in VM memory accounting.
+its close times. For a timeframe of a day or more above the chart's, `timeClose`
+also gives `time_close(timeframe)`.
+These feeds are validated and included in VM memory accounting.
 A chart-relative request (`""`, `timeframe.period`, a timeframe input that
 selects `""`, or a
 [worked-out timeframe](#symbols-and-timeframes-that-are-worked-out-in-the-run)
@@ -780,6 +784,11 @@ the zone's own rules); `time()` returns `na` outside the active session, while
 `time_close()` clips the close to the active session boundary when a bucket
 extends past it. A higher calendar week or month ends with its final
 trading session, or at the next period's midnight on a continuous feed.
+For a timeframe of a day or more above the chart's, a close that the host supplies in
+`requestBars` or `requestTimeClose` takes precedence, also with `timeframe_bars_back`. So
+a host can tell that a day ended at 13:00. A period without a supplied close, an
+intraday timeframe and `time(timeframe)` stay as they are
+(`a_supplied_close_of_a_day_or_more_ends_the_period_on_a_lower_chart`).
 The calendar and data requirements above apply. The chart's own timeframe
 uses supplied closes or the same calendar and session rules as `time_close`. **Verified:** `time_function_daily_returns_each_bar_enclosing_bucket_open`,
 `time_close_function_is_bucket_open_plus_one_day`,
@@ -2888,8 +2897,8 @@ values that the same code plots on a chart of that timeframe
   tells where the requested bar in progress ends. For an intraday timeframe that is
   on the exchange's grid, or at the end of a day session, also when the first trades
   of the requested bar are missing (`what_a_refusal_advises_is_right_on_every_bar`).
-  A day, a week or a month ends on the exchange calendar. It does not know an early
-  close.
+  A day, a week or a month ends on the exchange calendar, or at the close that the host
+  supplies for it. Without one, it does not know an early close.
 - **Lengths.** A `ta.*` length follows the chosen inputs as on the chart. One that
   is checked when its call runs is checked there, so an input of 0 can turn off
   `n > 0 ? ta.sma(close, n) : close`, also as the default, and a call that is

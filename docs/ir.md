@@ -705,7 +705,9 @@ chart bar for the memoized timeframe, and 32 units for each chart bar past the
 end of the feed that the call steps through. For an intraday timeframe on a
 chart with a single day session it counts whole session days instead, at one unit
 each. Offsets through calendar blocks of more than one week also charge 32 units
-per step across blocks.
+per step across blocks. When the host supplies `requestBars` or `requestTimeClose`, a call
+for a day or more above the chart's timeframe also charges 64 units, and 32 for each key
+of the two tables.
 
 ### Program structure
 
