@@ -3043,7 +3043,8 @@ the evening before and has no `tradingDay` lane, the run stops. The message
 begins with `time("1D")`, which the daily start reads, and says that PineWASM
 "does not group these bars into 1D buckets". A `tradingDay` lane settles the day.
 A [standalone module](browser.md) has no such lane, so it cannot run the variable
-on that feed. On a chart whose timeframe the host leaves out, and on a tick chart,
+on that feed. A chart module asks the interpreter host for the day, as it does for
+`timeframe.change`. On a chart whose timeframe the host leaves out, and on a tick chart,
 each bar counts as a day.
 
 In code that does not run on every bar, each mention averages only the bars on
