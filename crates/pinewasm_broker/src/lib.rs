@@ -58,7 +58,9 @@
 //! broker phases: the bar decomposes into the four ordered OHLC
 //! vertices (high first iff `|high-open| <= |open-low|`), each adjacent pair
 //! forms a fill segment whose open is the previous vertex (so crossed
-//! stop/limit orders fill at their trigger price, not the extreme), and the
+//! stop/limit orders fill at their trigger price, not the extreme). Without
+//! an open, the low comes first. A missing price is skipped, so a segment
+//! starts at the last known one. The
 //! per-bar snapshot marks each vertex so trade excursions accumulate the
 //! intrabar path. [`Broker::finish_bar`] runs the close-tick pass when
 //! `process_orders_on_close` is set — the same `market_at_close` call the VM

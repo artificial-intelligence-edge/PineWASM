@@ -169,6 +169,17 @@ fn a_close_pass_without_a_price_waits() {
     }
 }
 
+/// The next bar opens at 13 and closes at 15, so a fill at its close would show.
+#[test]
+fn an_order_of_a_close_pass_waits_for_the_next_open() {
+    let bars = [flat(10.0), flat(10.0), GAP, (13.0, 16.0, 12.0, 15.0)];
+    for call in ["close(\"L\")", "entry(\"S\", strategy.short)"] {
+        let body = ENTER_THEN_CLOSE.replace("close(\"L\")", call);
+        let got = strategy(", process_orders_on_close = true", &body, &bars);
+        assert_eq!(trades(&got), [(0, 10.0, 3, 13.0, 3.0)], "{call}");
+    }
+}
+
 /// The path of the bar is 11, 12, 8.5, so 8.5 is its last known price.
 #[test]
 fn a_bar_without_a_close_is_valued_at_its_last_known_price() {
@@ -346,6 +357,20 @@ fn a_waiting_order_can_be_cancelled_and_replaced() {
     }
 }
 
+/// With a free pyramiding slot a repeated call adds an order, as it does for
+/// limit orders on complete data.
+#[test]
+fn a_repeated_entry_takes_a_free_pyramiding_slot() {
+    let body = "if bar_index == 2 or bar_index == 3\n    strategy.entry(\"L\", strategy.long)\n";
+    for (props, size) in [("", 1.0), (", pyramiding = 2", 2.0)] {
+        assert_eq!(
+            strategy(props, body, &feed()).position.size,
+            size,
+            "{props}"
+        );
+    }
+}
+
 #[test]
 fn an_open_position_keeps_its_last_value() {
     let body = "if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n\
@@ -443,6 +468,88 @@ fn a_day_without_a_close_ends_at_its_last_known_price() {
         &[1000.0, 1000.0, 998.5, 1003.0],
         "loss day",
     );
+    assert_eq!(
+        got.trades[0].exit_id.as_deref(),
+        Some("risk.max_cons_loss_days")
+    );
+}
+
+/// One trading day per slice, with one bar an hour.
+fn by_day(days: &[&[Bar]]) -> MarketData {
+    MarketData {
+        time: (0..)
+            .zip(days)
+            .flat_map(|(day, bars)| {
+                (0..bars.len() as i64).map(move |bar| START + day * DAY + bar * 3_600_000)
+            })
+            .collect(),
+        timeframe: "60".to_string(),
+        ..ohlc_data(&days.concat())
+    }
+}
+
+/// A day starts at its first known price. The move from the last price of the
+/// day before is no loss of the new day.
+#[test]
+fn a_loss_rule_starts_a_day_at_its_first_known_price() {
+    let enter = "if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n";
+    let intraday = format!("strategy.risk.max_intraday_loss(5, strategy.cash)\n{enter}");
+    let days = format!("strategy.risk.max_cons_loss_days(1)\n{enter}");
+    let up: &[Bar] = &[100.0, 100.0, 200.0].map(flat);
+    let level: &[Bar] = &[100.0, 100.0].map(flat);
+    let next: &[Bar] = &[flat(95.0)];
+    for missing in [NA, INF, -INF] {
+        for (body, first, second) in [
+            // A profit and a loss overnight, then a day without a move.
+            (&intraday, up, vec![flat(missing), flat(190.0), flat(190.0)]),
+            (
+                &intraday,
+                up,
+                vec![(missing, 190.0, 190.0, 190.0), flat(190.0)],
+            ),
+            (
+                &intraday,
+                level,
+                vec![flat(missing), flat(90.0), flat(90.0)],
+            ),
+            (
+                &intraday,
+                level,
+                vec![(missing, 90.0, 90.0, 90.0), flat(90.0)],
+            ),
+            // Day 2 rises from 90 to 95, so it is no losing day.
+            (&days, level, vec![flat(missing), flat(90.0), flat(95.0)]),
+            (&days, level, vec![(missing, 90.0, 90.0, 90.0), flat(95.0)]),
+        ] {
+            let what = format!("{body}{second:?}");
+            // The rule for losing days is applied when the next day starts.
+            let got = outcome("", body, &by_day(&[first, &second, next]));
+            let got = got.strategy.expect("strategy");
+            assert_eq!(trades(&got), [], "{what}");
+            assert_eq!(got.position.size, 1.0, "{what}");
+        }
+    }
+    // A loss inside the day still counts, from the first known price of 190.
+    let second = [GAP, flat(190.0), flat(185.0)];
+    let got = outcome("", &intraday, &by_day(&[up, &second]));
+    let got = got.strategy.expect("strategy");
+    assert_eq!(trades(&got), [(1, 100.0, 5, 185.0, 85.0)]);
+}
+
+/// Day 2 loses 2, day 3 has no price and day 4 loses 2 again.
+#[test]
+fn a_day_without_a_price_does_not_end_a_row_of_losing_days() {
+    let body = "strategy.risk.max_cons_loss_days(2)\n\
+                if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n";
+    let data = by_day(&[
+        &[flat(100.0), flat(100.0)],
+        &[flat(100.0), flat(98.0)],
+        &[GAP, GAP],
+        &[flat(98.0), flat(96.0)],
+        &[flat(96.0)],
+    ]);
+    let got = outcome("", body, &data).strategy.expect("strategy");
+    assert_eq!(trades(&got), [(1, 100.0, 8, 96.0, -4.0)]);
     assert_eq!(
         got.trades[0].exit_id.as_deref(),
         Some("risk.max_cons_loss_days")
@@ -559,6 +666,33 @@ fn live_ticks_without_a_price_fill_nothing() {
             for got in live(&body, &history, &ticks) {
                 assert_eq!(got.position.size, 0.0, "{order} at {missing}");
             }
+        }
+    }
+}
+
+/// A live day that begins without a price starts at its first known tick too.
+#[test]
+fn a_live_day_starts_at_its_first_known_tick() {
+    let body = "strategy.risk.max_intraday_loss(5, strategy.cash)\n\
+                if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n";
+    let history = [100.0, 100.0, 200.0].map(flat);
+    let next_day = |price: f64, close: bool| Tick {
+        time: START + DAY,
+        ..tick(3, price, close)
+    };
+    for missing in [NA, INF, -INF] {
+        let ticks = |last| {
+            [
+                next_day(missing, false),
+                next_day(190.0, false),
+                next_day(last, true),
+            ]
+        };
+        for got in live(body, &history, &ticks(186.0)) {
+            assert_eq!(trades(&got), [], "{missing}");
+        }
+        for got in live(body, &history, &ticks(185.0)) {
+            assert_eq!(trades(&got), [(1, 100.0, 3, 185.0, 85.0)], "{missing}");
         }
     }
 }

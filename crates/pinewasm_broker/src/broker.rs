@@ -621,6 +621,9 @@ pub struct Broker {
     /// `strategy.risk.max_intraday_loss` measures giveback from this high-water
     /// mark, while `session_start_equity` remains the loss-day baseline.
     intraday_peak_equity: f64,
+    /// No price is known yet in the current session, so its two baselines
+    /// above are not set. The first known price sets them.
+    session_awaits_price: bool,
     /// Last marked equity in the current session, used to close out the
     /// previous session when a new key starts.
     last_session_equity: Option<f64>,
@@ -1008,6 +1011,7 @@ impl Broker {
             current_session_key: None,
             session_start_equity: info.initial_capital(),
             intraday_peak_equity: info.initial_capital(),
+            session_awaits_price: false,
             last_session_equity: None,
             intraday_halt_key: None,
             pending: Vec::new(),
@@ -1336,10 +1340,13 @@ impl Broker {
     /// Begin or continue a broker risk session. The VM supplies `session_key`
     /// from the bar's exchange-time trading day (or the bar index for
     /// higher-than-daily charts). Intraday halts expire when the key changes.
+    /// Without an `open`, the first known price of the session sets the
+    /// baselines of the loss rules.
     pub fn begin_session(&mut self, session_key: i64, bar: usize, open: f64) {
         let opening_equity = self.equity_at_price(open);
         if self.current_session_key == Some(session_key) {
-            if opening_equity.is_finite() {
+            if open.is_finite() && opening_equity.is_finite() {
+                self.set_session_baselines(opening_equity);
                 self.intraday_peak_equity = self.intraday_peak_equity.max(opening_equity);
             }
             if self.last_session_equity.is_none() {
@@ -1356,12 +1363,27 @@ impl Broker {
         self.current_session_key = Some(session_key);
         self.intraday_halt_key = None;
         self.intraday_filled_orders = 0;
-        self.session_start_equity = opening_equity;
-        self.intraday_peak_equity = opening_equity;
+        self.session_awaits_price = true;
+        if open.is_finite() {
+            self.set_session_baselines(opening_equity);
+        }
         self.last_session_equity = Some(opening_equity);
     }
 
+    /// Start the loss rules of a session at `equity`, once per session.
+    fn set_session_baselines(&mut self, equity: f64) {
+        if core::mem::take(&mut self.session_awaits_price) {
+            self.session_start_equity = equity;
+            self.intraday_peak_equity = equity;
+            self.last_session_equity = Some(equity);
+        }
+    }
+
     fn finish_session(&mut self, ending_equity: f64, bar: usize, open: f64) {
+        // A session without any price is neither a winning nor a losing one.
+        if self.session_awaits_price {
+            return;
+        }
         if ending_equity < self.session_start_equity - 1e-9 {
             self.consecutive_loss_days = self.consecutive_loss_days.saturating_add(1);
         } else {
@@ -1822,7 +1844,14 @@ impl Broker {
     /// fill simulator records fills at symbol precision even when input OHLC
     /// data may contain half-tick values.
     fn quantize_fill_price(&self, price: f64) -> f64 {
-        libm::round(price / self.mintick) * self.mintick
+        let rounded = libm::round(price / self.mintick) * self.mintick;
+        // The tick count of a huge price can overflow. A tick is far below the
+        // precision of such a price, so it stays as it is.
+        if rounded.is_finite() {
+            rounded
+        } else {
+            price
+        }
     }
 
     /// Round a declared limit or stop price onto the tick grid for the
@@ -2985,6 +3014,10 @@ impl Broker {
         if !tick.is_finite() {
             return (0, false);
         }
+        // The session starts at this price, before anything fills at it.
+        if self.session_awaits_price {
+            self.set_session_baselines(self.equity_at_price(tick));
+        }
         if let Some((reason, alert_message)) = self.unpriced_close.take() {
             self.force_close_all(bar, tick, reason, alert_message);
             self.persistent_exits.clear();
@@ -4084,6 +4117,9 @@ impl Broker {
     }
 
     fn enforce_intraday_loss(&mut self, bar: usize, close: f64) {
+        if self.session_awaits_price {
+            return;
+        }
         let equity = self.equity_at_price(close);
         if !equity.is_finite() {
             return;
@@ -4667,6 +4703,7 @@ impl Broker {
             current_session_key: _,
             session_start_equity: _,
             intraday_peak_equity: _,
+            session_awaits_price: _,
             last_session_equity: _,
             intraday_halt_key: _,
             pending: _,
@@ -5305,7 +5342,8 @@ impl Broker {
     /// extreme, and same-bar exit children join the book for the next
     /// segment of the same bar. The per-bar snapshot marks each vertex so
     /// open-lot excursions accumulate the intrabar path exactly as the
-    /// interpreter records them.
+    /// interpreter records them. Without an open, the low comes first. A
+    /// missing price is skipped, so a segment starts at the last known one.
     ///
     /// Call once per bar before the script body executes; orders the body
     /// places become eligible on the next bar's walk (or this bar's
@@ -8289,7 +8327,12 @@ mod tests {
                 gappy
                     .process_bar_ticks(bar, open, high, low, last)
                     .expect("no caps set");
-                known.begin_session(session, bar, clean[0]);
+                // A new day starts at the first known price of its first bar.
+                let mut start = clean[0];
+                if bar % 3 == 0 {
+                    start = path.into_iter().find(|p| !p.is_nan()).unwrap_or(start);
+                }
+                known.begin_session(session, bar, start);
                 if whole {
                     known.capture_script_snapshot(bar);
                     gaps += 1;
@@ -8370,6 +8413,143 @@ mod tests {
         if !cfg!(miri) {
             assert!(closed > 1000 && halted > 20 && called > 20 && gaps > 500);
         }
+    }
+
+    /// Bars without any price, inside a day, at its start or for a whole day,
+    /// change no trade, value or day count against the feed without them. The
+    /// expected side never sees a missing price.
+    #[test]
+    fn bars_without_a_price_give_the_results_of_a_feed_without_them() {
+        type Command = (u64, f64);
+        // The day, the bar and what the script does on it.
+        type FeedBar = (i64, Option<(f64, f64, f64, f64)>, Command);
+        let run = |feed: &[FeedBar], rule: u64| {
+            let mut broker = Broker::new(&config(), 0.25);
+            match rule {
+                0 => broker.set_max_intraday_loss(6.0, RiskUnit::Cash),
+                // About 5 of the capital of 1,000,000.
+                1 => broker.set_max_intraday_loss(0.0005, RiskUnit::PercentOfEquity),
+                _ => broker.set_max_cons_loss_days(2.0),
+            }
+            let mut equity = Vec::new();
+            let mut bars = Vec::new();
+            for (bar, &(day, prices, (command, level))) in feed.iter().enumerate() {
+                let na = f64::NAN;
+                let (open, high, low, close) = prices.unwrap_or((na, na, na, na));
+                broker.begin_session(day, bar, open);
+                broker
+                    .process_bar_ticks(bar, open, high, low, close)
+                    .expect("no caps set");
+                broker.begin_script_execution();
+                if prices.is_some() {
+                    let metadata = OrderMetadata::default();
+                    match command {
+                        0 | 1 => {
+                            broker.place_entry("L".into(), 1.0, Some(1.0), None, None, metadata);
+                        }
+                        2 => broker.place_entry("S".into(), -1.0, Some(1.0), None, None, metadata),
+                        3 => {
+                            broker.place_entry(
+                                "L".into(),
+                                1.0,
+                                Some(1.0),
+                                Some(level),
+                                None,
+                                metadata,
+                            );
+                        }
+                        4 => {
+                            broker.place_close(None, None, None, metadata, None);
+                        }
+                        _ => {}
+                    }
+                }
+                broker.finish_bar(bar, close).expect("no caps set");
+                if prices.is_some() {
+                    equity.push(broker.equity[bar]);
+                    bars.push(bar as u32);
+                }
+            }
+            let priced = |bar: u32| bars.binary_search(&bar).expect("a bar with prices");
+            let trades: Vec<_> = broker
+                .trades
+                .iter()
+                .map(|t| {
+                    let ends = (priced(t.entry_bar), priced(t.exit_bar));
+                    (ends, t.entry_price, t.exit_price, t.pnl, t.exit_id.clone())
+                })
+                .collect();
+            let days = (broker.consecutive_loss_days, broker.risk_halted);
+            (trades, equity, days)
+        };
+        let mut halts = [0; 3];
+        for seed in 1..=if cfg!(miri) { 2_u64 } else { 600 } {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % n
+            };
+            let mut feed: Vec<FeedBar> = Vec::new();
+            let mut close = 100.0;
+            for day in 0..24 {
+                // Every fifth day or so has no price at all.
+                let priced = if next(5) == 0 { 0 } else { 3 };
+                for _ in 0..next(3) + u64::from(priced == 0) {
+                    feed.push((day, None, (9, 0.0)));
+                }
+                for _ in 0..priced {
+                    let mut price = |from: f64| from + (next(33) as f64 - 16.0) * 0.25;
+                    let open = price(close);
+                    let (a, b) = (price(open), price(open));
+                    close = price(open);
+                    let bar = (open, open.max(close).max(a), open.min(close).min(b), close);
+                    feed.push((day, Some(bar), (next(8), close - 1.0)));
+                    if next(6) == 0 {
+                        feed.push((day, None, (9, 0.0)));
+                    }
+                }
+            }
+            // A new day ends the one before it, so both feeds end on one.
+            feed.push((24, Some((close, close, close, close)), (9, 0.0)));
+            let rule = next(3);
+            let known: Vec<FeedBar> = feed.iter().copied().filter(|b| b.1.is_some()).collect();
+            let expected = run(&known, rule);
+            assert_eq!(run(&feed, rule), expected, "seed {seed}, rule {rule}");
+            let by_rule = expected
+                .0
+                .iter()
+                .filter(|trade| trade.4.as_deref().is_some_and(|id| id.starts_with("risk.")));
+            halts[rule as usize] += by_rule.count();
+        }
+        if !cfg!(miri) {
+            assert!(halts.iter().all(|count| *count > 50), "{halts:?}");
+        }
+    }
+
+    /// The tick count of a huge price is not finite, but the price is known.
+    #[test]
+    fn a_huge_price_does_not_round_to_infinity() {
+        let mut broker = Broker::new(&config(), 0.01);
+        for price in [1e307, -1e307, 1.5] {
+            assert_eq!(broker.quantize_fill_price(price), price);
+        }
+        assert!(broker.quantize_fill_price(f64::NAN).is_nan());
+        assert_eq!(broker.quantize_fill_price(f64::INFINITY), f64::INFINITY);
+        broker.place_entry(
+            "L".into(),
+            1.0,
+            Some(1.0),
+            None,
+            None,
+            OrderMetadata::default(),
+        );
+        drive_bar_walk(&mut broker, 0, 10.0, 10.0, 10.0, 10.0);
+        broker.place_close(None, None, None, OrderMetadata::default(), None);
+        drive_bar_walk(&mut broker, 1, 1e307, 1e307, 1e307, 1e307);
+        assert_eq!(broker.trades[0].exit_price, 1e307);
+        assert_eq!(broker.equity[1], 1e307);
     }
 
     #[test]

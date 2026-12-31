@@ -14876,8 +14876,13 @@ fn a_chart_strategy_fills_at_the_first_known_price() {
     let close = "if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n\
                  if bar_index == 1\n    strategy.close(\"L\")\n";
     let drawdown = format!("strategy.risk.max_drawdown(2, strategy.cash)\n{close}");
+    // The third day starts at 8.5 and falls from 12 to 9. The step from 10 on
+    // the day before to 8.5 is no loss of that day.
+    let intraday = "strategy.risk.max_intraday_loss(1.2, strategy.cash)\n\
+                    if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n";
     let gap = close.replace("== 1", "== 3");
     for (props, body, expected) in [
+        ("", intraday, (1, 10.0, 2, 9.0)),
         ("", exit, (2, 8.5, 2, 10.0)),
         ("", close, (1, 10.0, 2, 8.5)),
         ("", drawdown.as_str(), (1, 10.0, 2, 8.5)),

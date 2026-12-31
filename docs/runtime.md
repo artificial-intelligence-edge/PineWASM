@@ -1443,9 +1443,10 @@ conditional branch; unlike them, plot-family calls are global-scope-only. Order
 calls lower to the `ORDER` opcode (see docs/ir.md). Ordering per bar `N`:
 
 1. **Fill phase 1** (before running `main` on bar `N`): orders placed on bar
-   `N-1` are pending; they fill against bar `N`'s OHLC. Skipped under
-   `process_orders_on_close`. Without a price they
-   [wait](#bars-and-ticks-without-a-price).
+   `N-1` are pending; they fill against bar `N`'s OHLC. Under
+   `process_orders_on_close` a market order has normally filled at the close of
+   bar `N-1`, so only orders that did not fill there remain. Without a price,
+   orders [wait](#bars-and-ticks-without-a-price).
 2. Run `main` on bar `N` (which may place new orders and cancel pending ones).
 3. **Fill phase 2** (`process_orders_on_close` only): the orders `main` just
    placed fill at bar `N`'s **close**.
@@ -1484,10 +1485,15 @@ are in
   (`a_waiting_entry_fills_at_the_next_price`,
   `a_waiting_close_fills_at_the_next_price`,
   `live_ticks_without_a_price_fill_nothing`). A waiting entry is an ordinary
-  pending order: it holds a pyramiding slot and can be cancelled or replaced
-  (`a_waiting_order_can_be_cancelled_and_replaced`).
+  pending order: it holds a pyramiding slot and can be cancelled. A repeated
+  `strategy.entry` with the same `id` and direction replaces it if no slot is
+  free (`a_waiting_order_can_be_cancelled_and_replaced`). With a free slot, the
+  call on a later bar adds a second order, as it does for a waiting limit order
+  (`a_repeated_entry_takes_a_free_pyramiding_slot`).
 - With `process_orders_on_close` or `immediately = true`, an order that finds
-  no price waits in the same way (`a_close_pass_without_a_price_waits`).
+  no price waits in the same way (`a_close_pass_without_a_price_waits`). It then
+  fills at the next known price, which is normally the next bar's open and not
+  its close (`an_order_of_a_close_pass_waits_for_the_next_open`).
 - If only some prices of a bar are missing, the path visits the known ones. It
   crosses the levels between two known prices (`the_path_crosses_a_missing_price`).
   Without an open, the path is low, high, close. The low is then the first
@@ -1500,6 +1506,13 @@ are in
   day that ends on such a bar is a winning or losing day by that price
   (`a_bar_without_a_close_is_valued_at_its_last_known_price`,
   `a_day_without_a_close_ends_at_its_last_known_price`).
+- For `strategy.risk.max_intraday_loss` and `strategy.risk.max_cons_loss_days`,
+  a trading day starts at its first known price. A move from the last price of
+  the day before is no loss of the new day
+  (`a_loss_rule_starts_a_day_at_its_first_known_price`,
+  `a_live_day_starts_at_its_first_known_tick`). A day without any price is
+  neither a winning nor a losing day, so it does not change the count of losing
+  days (`a_day_without_a_price_does_not_end_a_row_of_losing_days`).
 - A missing price makes no margin call. A liquidation that the last close
   queued waits for the next price (`a_queued_margin_close_waits_for_a_price` in
   `crates/pinewasm_broker/src/broker.rs`).
@@ -1647,12 +1660,13 @@ memo, including when a later read needs a longer series
 `each_memo_is_charged_once_and_then_only_for_growth`).
 
 A market order placed on a historical tick normally fills at the next
-available tick. A [missing price](#bars-and-ticks-without-a-price) is not one. For example, an order placed at a bar's low fills at
-the close if that is the next price on the replay path. Resting stops
-and limits can still fill between the two prices. A market order created
-by recalculation at such a crossing can fill at the endpoint of that
-move. An opening gap starts at the new open. Immediate closes and
-close-tick processing keep their own fill rules.
+available tick. For example, an order placed at a bar's low fills at
+the close if that is the next price on the replay path. A
+[missing price](#bars-and-ticks-without-a-price) does not count as a
+tick. Resting stops and limits can still fill between the two prices. A
+market order created by recalculation at such a crossing can fill at the
+endpoint of that move. An opening gap starts at the new open. Immediate
+closes and close-tick processing keep their own fill rules.
 
 With `calc_on_every_history_tick`, a regular historical execution of
 `request.security` uses chart prices and volume through the current tick.
