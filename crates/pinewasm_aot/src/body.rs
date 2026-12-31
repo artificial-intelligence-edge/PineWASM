@@ -3737,6 +3737,103 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
 
     // ---- windows / host calls ---------------------------------------------------
 
+    /// Pop a parameter that this call reads and store it in the call's entry
+    /// of the declaration table, which `pinewasm_rt_ta_init` copied to the
+    /// start of the engine region. The engine reads its parameters from there
+    /// on every step, so the call below uses it.
+    ///
+    /// A value that the interpreter stops the run for stops the module as an
+    /// illegal length does. So does a missing `ta.supertrend` factor: the
+    /// interpreter keeps the bands for the next bar and steps only the average
+    /// true range, and the linked engine has no such step.
+    fn emit_ta_runtime_param(
+        &mut self,
+        pc: u32,
+        state: u32,
+        decl: &pinewasm_hir::TaStateDecl,
+        param: u32,
+    ) -> Result<(), AotError> {
+        use pinewasm_hir::TaParamRule as Rule;
+        let value = self.ctx.locals.tf0;
+        let base = self.ctx.globals.ta_base.ok_or_else(|| {
+            AotError::InvalidProgram("CallTa without the linked ta engine".into())
+        })?;
+        let rule = decl.func.engine_param_rule(param);
+        self.want(1);
+        self.consumed();
+        if matches!(rule, Some(Rule::IntRange { .. })) {
+            self.f.instruction(&I::F64Trunc);
+        }
+        self.f.instruction(&I::LocalSet(value));
+        // Each test is true for a legal value and false for NaN.
+        let within = |this: &mut Self, min: f64, max: f64| {
+            this.f
+                .instruction(&I::LocalGet(value))
+                .instruction(&I::F64Const(min.into()))
+                .instruction(&I::F64Ge)
+                .instruction(&I::LocalGet(value))
+                .instruction(&I::F64Const(max.into()))
+                .instruction(&I::F64Le)
+                .instruction(&I::I32And);
+        };
+        let checked = match rule {
+            Some(Rule::FloatBits { positive: true }) => {
+                self.f
+                    .instruction(&I::LocalGet(value))
+                    .instruction(&I::F64Const(0.0.into()))
+                    .instruction(&I::F64Gt);
+                true
+            }
+            Some(Rule::FloatBits { positive: false }) => {
+                let present = decl.func == pinewasm_hir::TaFunc::Supertrend;
+                if present {
+                    self.f
+                        .instruction(&I::LocalGet(value))
+                        .instruction(&I::LocalGet(value))
+                        .instruction(&I::F64Eq);
+                }
+                present
+            }
+            Some(Rule::Percent) => {
+                within(self, 0.0, 100.0);
+                true
+            }
+            Some(Rule::IntRange { min, max }) => {
+                within(self, min as f64, max as f64);
+                true
+            }
+            Some(Rule::Length { .. } | Rule::Bool01) | None => {
+                return Err(AotError::InvalidProgram(format!(
+                    "ta state {state} reads param {param} on each call"
+                )));
+            }
+        };
+        if checked {
+            self.f
+                .instruction(&I::I32Eqz)
+                .instruction(&I::If(BlockType::Empty));
+            self.reached_ta_length_stop(pc);
+            self.f.instruction(&I::End);
+        }
+        let address = MemArg {
+            // One declaration: a header of 8 bytes, then the parameters.
+            offset: u64::from(state) * pinewasm_ta::Decl::SIZE as u64 + 8 + u64::from(param) * 8,
+            align: 3,
+            memory_index: 0,
+        };
+        self.f
+            .instruction(&I::GlobalGet(base))
+            .instruction(&I::LocalGet(value));
+        if matches!(rule, Some(Rule::IntRange { .. })) {
+            self.f
+                .instruction(&I::I64TruncSatF64S)
+                .instruction(&I::I64Store(address));
+        } else {
+            self.f.instruction(&I::F64Store(address));
+        }
+        Ok(())
+    }
+
     fn emit_call_ta(&mut self, pc: usize, state: u32) -> Result<(), AotError> {
         let l = self.ctx.locals;
         let decl = self
@@ -3749,6 +3846,9 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             AotError::InvalidProgram("CallTa without the linked ta engine".into())
         })?;
         let operands = decl.func.engine_operands();
+        for param in decl.runtime_param_indexes().rev() {
+            self.emit_ta_runtime_param(pc as u32, state, decl, param)?;
+        }
 
         // Pop operands (last is on top) into f64 staging locals, encoding
         // Cond bool3 → f64 {0, 1, NaN}.

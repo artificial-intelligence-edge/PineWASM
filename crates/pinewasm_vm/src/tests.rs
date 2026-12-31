@@ -9,15 +9,19 @@ use pinewasm_semantics::analyze;
 use pinewasm_span::has_errors;
 use pretty_assertions::assert_eq;
 
+mod array_from;
 mod array_math;
 mod array_math_store_read;
 mod constant_pow;
 mod dispatch_profile;
 mod kernel_edges;
 mod loop_bound;
+mod market_hours;
 mod math_chain;
+mod matrix_vectors;
 mod numeric_stack;
 mod read_builtin_residual;
+mod session_flags;
 mod slot_branch;
 mod slot_pairs;
 mod store_read;
@@ -247,6 +251,54 @@ fn collection_strings_reserve_exactly_what_they_write() {
             .unwrap(),
         Value::Na
     );
+}
+
+#[test]
+fn format_rejects_other_handles_and_charges_each_occurrence() {
+    let program = compile("indicator(\"Format\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let matrix = vm
+        .heap
+        .alloc(HeapObj::Matrix {
+            elem_ty: ElemType::Int,
+            rows: 1,
+            cols: 1,
+            items: vec![Value::Int(4)],
+        })
+        .unwrap();
+    let numbers = vm
+        .heap
+        .alloc(HeapObj::Array {
+            elem_ty: ElemType::Int,
+            items: vec![Value::Int(1); 100],
+        })
+        .unwrap();
+    let malformed = vm
+        .heap
+        .alloc(HeapObj::Array {
+            elem_ty: ElemType::String,
+            items: vec![Value::Ref(numbers)],
+        })
+        .unwrap();
+    let mut budget = 1_000_000;
+    for id in [matrix, malformed, HandleId(1000)] {
+        let error = vm
+            .format_message("{0}", &[Value::Ref(id)], 0, &mut budget)
+            .unwrap_err();
+        assert_eq!(error.kind, RuntimeErrorKind::TypeMismatch);
+    }
+    let values = [Value::Ref(numbers)];
+    let pattern = "{0,number,000}";
+    let mut budget = 950;
+    let first = vm.format_message(pattern, &values, 0, &mut budget).unwrap();
+    assert_eq!(first.len(), 500);
+    assert_eq!(budget, 50);
+    let mut budget = 950;
+    let error = vm
+        .format_message(&pattern.repeat(2), &values, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(error.kind, RuntimeErrorKind::InstructionLimitExceeded);
 }
 
 #[test]
@@ -2490,10 +2542,16 @@ fn ta_change_length_two_hand_computed() {
 }
 
 #[test]
-fn ta_change_of_int_source_is_float() {
-    // ta.change(bar_index): the int source is coerced to float, so the
-    // per-bar change plots as floats [na, 1, 1, 1].
-    let program = compile("indicator(\"TCI\")\nplot(ta.change(bar_index))\n");
+fn ta_change_keeps_int_precision_before_the_plot_conversion() {
+    // The endpoints cannot all round-trip through f64. Subtract them as
+    // ints, then widen the unit differences for the numeric plot lane.
+    let program =
+        compile("indicator(\"TCI\")\nint d = ta.change(9007199254740992 + bar_index)\nplot(d)\n");
+    assert!(program
+        .main()
+        .code
+        .iter()
+        .any(|i| matches!(i, pinewasm_csil::CsilInstr::IntSub)));
     let outcome = run(
         &program,
         &data_from_close(&[1.0, 1.0, 1.0, 1.0]),
@@ -3204,6 +3262,64 @@ fn na_literal_flows_through_arithmetic_and_stores() {
         plot_one_bar("indicator(\"L\")\nx = 1.0\nx := na\nplot(x)\n"),
         vec![None]
     );
+}
+
+#[test]
+fn math_random_seed_reservation_is_atomic_and_reuse_is_free() {
+    let program = compile("indicator('R')\nplot(math.random())\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let limit = vm.options.max_vm_bytes_per_run;
+    vm.bytes_reserved = limit - crate::random_streams::SeededDraws::ENTRY_BYTES;
+    let first = vm.random_draw(7, 0).unwrap();
+    assert_eq!(vm.bytes_reserved, limit);
+    for _ in 0..2 {
+        assert_eq!(
+            vm.random_draw(8, 0).unwrap_err().kind,
+            RuntimeErrorKind::VmMemoryLimitExceeded
+        );
+    }
+    assert_eq!(
+        vm.random_draw(7, 0).unwrap(),
+        crate::vm_tick::splitmix64_at(7, 1)
+    );
+    vm.seeded_draws.rewind(vm.bar);
+    assert_eq!(vm.random_draw(7, 0).unwrap(), first);
+    assert_eq!(vm.bytes_reserved, limit);
+}
+
+#[test]
+fn math_random_interleaved_seeds_use_independent_positions() {
+    let prices = [1.0; 8];
+    let outcome = run_outcome(
+        r#"//@version=6
+indicator("Independent streams")
+plot(math.random(0, 1, 7))
+plot(math.random())
+plot(math.random(0, 1, -9))
+plot(math.random(float(na), 1, 7))
+plot(math.random(0, 1, 7))
+"#,
+        &prices,
+        &RunOptions::default(),
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.plots.len(), 5);
+    let by_itself = |args: &str| {
+        run_plot(
+            &format!("indicator('Solo')\nplot(math.random({args}))\n"),
+            &[1.0; 16],
+        )
+    };
+    let seven = by_itself("0, 1, 7");
+    let lanes: Vec<_> = outcome.plots.iter().map(|p| floats(&p.values)).collect();
+    for i in 0..prices.len() {
+        assert_eq!(lanes[0][i], seven[2 * i]);
+        assert_eq!(lanes[4][i], seven[2 * i + 1]);
+    }
+    assert_eq!(lanes[1], &by_itself("")[..8]);
+    assert_eq!(lanes[2], &by_itself("0, 1, -9")[..8]);
+    assert_eq!(lanes[3], vec![None; 8]);
 }
 
 #[test]
@@ -4265,8 +4381,6 @@ fn ta_hma_rounds_the_half_length_and_the_root_down() {
     }
 }
 
-/// `ta.hma` equals the three averages written out, bit for bit, on the chart
-/// and on requested bars, also after a week without closes.
 #[test]
 fn sparse_oscillators_hull_advances_both_windows_on_present_values() {
     for length in ["4", "input.int(4)"] {
@@ -4288,6 +4402,8 @@ plot(ta.hma(x, {length}))"#
     }
 }
 
+/// `ta.hma` equals the three averages written out, bit for bit, on the chart
+/// and on requested bars, also after a week without closes.
 #[test]
 fn ta_hma_equals_its_averages_written_out() {
     let mut close: Vec<f64> = (0..600)
@@ -7074,10 +7190,137 @@ fn str_upper_lower_are_ascii_only() {
 }
 
 #[test]
+fn str_trim_only_removes_ascii_space_and_controls_at_the_edges() {
+    let program = compile(
+        r#"//@version=6
+indicator("Trim")
+text = input.string("ab")
+plot(str.length(str.trim(text)))
+plot(str.trim(text) == "ab" ? 1 : 0)
+"#,
+    );
+    let data = data_from_close(&[1.0]);
+    let check = |text: String, length: f64, same: bool| {
+        let mut options = RunOptions::default();
+        options.inputs.insert(
+            program.inputs[0].id,
+            pinewasm_hir::InputValue::String(text.clone()),
+        );
+        let out = run(&program, &data, &options);
+        assert!(out.errors.is_empty(), "{text:?}: {:?}", out.errors);
+        assert_eq!(floats(&out.plots[0].values), [Some(length)], "{text:?}");
+        assert_eq!(
+            floats(&out.plots[1].values),
+            [Some(f64::from(same))],
+            "{text:?}"
+        );
+    };
+    for c in (0..=32u8).chain([127]).map(char::from) {
+        check(format!("{c}{c}ab{c}"), 2.0, true);
+        check(format!("a{c}b"), 3.0, false);
+        check(c.to_string(), 0.0, false);
+    }
+    for c in ['\u{85}', '\u{a0}', '\u{2003}', '\u{3000}'] {
+        check(format!(" {c}ab{c} "), 4.0, false);
+    }
+}
+
+#[test]
 fn str_trim_strips_ascii_whitespace() {
     assert_eq!(str_eq_check("str.trim(\"  hi \t\")", "hi"), Some(1.0));
     // Interior whitespace is preserved.
     assert_eq!(str_eq_check("str.trim(\" a b \")", "a b"), Some(1.0));
+}
+
+#[test]
+fn str_replace_empty_targets_progress_at_unicode_boundaries() {
+    for (source, expected) in [
+        ("", "."),
+        ("abc", ".a.b.c."),
+        ("é💡", ".é.💡."),
+        ("a\u{301}", ".a.\u{301}."),
+    ] {
+        assert_eq!(
+            crate::str_replace_all(source, "", "."),
+            Value::String(expected.into())
+        );
+        for (occurrence, (at, _)) in source
+            .char_indices()
+            .chain([(source.len(), '\0')])
+            .enumerate()
+        {
+            let mut inserted = source.to_owned();
+            inserted.insert(at, '.');
+            assert_eq!(
+                crate::str_replace_nth(source, "", ".", occurrence as f64),
+                Value::String(inserted)
+            );
+        }
+        for occurrence in [-1.0, (source.chars().count() + 1) as f64, i64::MAX as f64] {
+            assert_eq!(
+                crate::str_replace_nth(source, "", ".", occurrence),
+                Value::String(source.into())
+            );
+        }
+    }
+    assert_eq!(
+        str_eq_check(r#"str.replace_all("a❤b", "", ".")"#, ".a.❤.b."),
+        Some(1.0)
+    );
+    assert_eq!(
+        str_eq_check(r#"str.replace("a❤b", "", ".", 2)"#, "a❤.b"),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn str_replace_empty_targets_are_charged_before_allocation() {
+    use pinewasm_hir::PureFunc;
+    let program = compile("indicator('S')\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let mut args = ["é💡", "", "❤"].map(|s| Value::String(s.into())).to_vec();
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplaceAll, &args),
+        Some(15)
+    );
+    args.push(Value::Int(2));
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplace, &args),
+        Some(9)
+    );
+    args[3] = Value::Int(i64::MAX);
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplace, &args),
+        Some(6)
+    );
+    // Nine input bytes cost eight units beyond dispatch. All fifteen
+    // output bytes must fit before a single one is allocated.
+    let mut budget = 22;
+    let before = vm.string_bytes_allocated;
+    let failure = vm
+        .charge_pure_string_work(PureFunc::StrReplaceAll, &args[..3], 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(failure.kind, RuntimeErrorKind::InstructionLimitExceeded);
+    assert_eq!(vm.string_bytes_allocated, before);
+    let mut budget = 23;
+    assert_eq!(
+        vm.charge_pure_string_work(PureFunc::StrReplaceAll, &args[..3], 0, &mut budget)
+            .unwrap(),
+        Some(15)
+    );
+    assert_eq!(budget, 0);
+    assert_eq!(vm.string_bytes_allocated, before + 15);
+    let large = "x".repeat(500_000);
+    assert_eq!(crate::str_replace_all("a", "", &large), Value::Na);
+    assert_eq!(
+        crate::str_replace_nth(&large, "", &large, 0.0),
+        Value::String("x".repeat(1_000_000))
+    );
+    assert_eq!(
+        crate::str_replace_nth(&large, "", &"x".repeat(500_001), 0.0),
+        Value::Na
+    );
 }
 
 #[test]
@@ -7197,6 +7440,93 @@ fn str_match_returns_first_regex_match() {
 }
 
 #[test]
+fn str_match_quotes_literal_regions_without_disabling_surrounding_patterns() {
+    for (expr, expected) in [
+        (r#"str.match("abc123", "\\Qabc\\E")"#, "abc"),
+        (r#"str.match("a[^abc]b", "\\Q[^abc]\\E")"#, "[^abc]"),
+        (r#"str.match("x<A&B>y", "\\Q<A&B>\\E")"#, "<A&B>"),
+        (r#"str.match("abc", "\\Q.\\E")"#, ""),
+        (r#"str.match("aaa.bbb", "\\Qa.b\\E+")"#, "a.bbb"),
+        (r#"str.match("a.b[1]", "(?<=a)\\Q.\\E.\\Q[1]\\E")"#, ".b[1]"),
+        (r#"str.match("x a # ☃", "(?x)\\Q a # ☃\\E")"#, " a # ☃"),
+        (r#"str.match("aa2", "(a)\\1\\Q2\\E")"#, "aa2"),
+        (r#"str.match("---", "[\\Q]-^\\E]+")"#, "---"),
+    ] {
+        assert_eq!(str_eq_check(expr, expected), Some(1.0), "{expr}");
+    }
+}
+
+#[test]
+fn str_match_respects_escaped_backslashes_and_literal_quote_boundaries() {
+    let program = compile("indicator(\"S\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).expect("small VM state");
+    let mut budget = u64::MAX;
+    for (source, pattern, expected) in [
+        (r"\Qabc\E", r"\\Qabc\\E", r"\Qabc\E"),
+        (r"\.abc", r"\\\Q.\E", r"\."),
+        (r"\", r"\Q\\E", r"\"),
+        (r"\E", r"\Q\E\\E\Q\E", r"\E"),
+        (r"a\Qb", r"\Qa\Qb\E", r"a\Qb"),
+        ("ab.", r"\Qb.", "b."),
+        ("a", r"\Q\Ea", "a"),
+    ] {
+        let args = [Value::String(source.into()), Value::String(pattern.into())];
+        assert_eq!(
+            vm.call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+                .unwrap(),
+            Value::String(expected.into()),
+            "{pattern}"
+        );
+    }
+    let args = [Value::String(String::new()), Value::String(r"\E".into())];
+    let err = vm
+        .call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Unsupported);
+}
+
+#[test]
+fn str_match_bounds_translated_patterns_and_only_charges_cache_misses() {
+    let program = compile("indicator(\"S\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).expect("small VM state");
+    let mut budget = u64::MAX;
+    let pattern = format!(
+        r"\Q{}\E",
+        "+".repeat(crate::MAX_REGEX_PATTERN_BYTES / 2 + 1)
+    );
+    let oversized = [Value::String(String::new()), Value::String(pattern)];
+    let err = vm
+        .call_pure(PureFunc::StrMatch, &oversized, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
+    assert_eq!(vm.string_bytes_allocated, 0);
+    assert!(vm.regex_memo.is_empty());
+
+    let pattern = r"\Q.+\E";
+    let args = [Value::String(String::new()), Value::String(pattern.into())];
+    // One translation, the two builder copies and the original memo key.
+    let needed = 3 * r"\.\+".len() + pattern.len();
+    for _ in 0..2 {
+        vm.call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+            .unwrap();
+        assert_eq!(vm.string_bytes_allocated, needed);
+        assert_eq!(vm.regex_memo_bytes, pattern.len());
+    }
+    let options = RunOptions {
+        max_string_bytes_per_run: needed - 1,
+        ..RunOptions::default()
+    };
+    let mut limited = crate::Vm::new(&program, &data, &options).expect("small VM state");
+    let err = limited
+        .call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
+    assert!(limited.regex_memo.is_empty());
+}
+
+#[test]
 fn str_match_invalid_regex_is_structured_error() {
     let src = "indicator(\"S\")\nplot(str.length(str.match(\"abc\", \"(\")))\n";
     let outcome = run_outcome(src, &[1.0], &RunOptions::default());
@@ -7286,11 +7616,62 @@ fn str_format_time_honors_fixed_offset_timezone() {
         ),
         Some(1.0)
     );
-    // An unsupported token (EEE) passes through literally.
+    // Weekday names follow the local civil date. Unknown fields remain literal.
     assert_eq!(
-        str_eq_check("str.format_time(0, \"yyyy EEE\")", "1970 EEE"),
+        str_eq_check("str.format_time(0, \"yyyy EEE qqq\")", "1970 Thu qqq"),
         Some(1.0)
     );
+}
+
+#[test]
+fn str_format_time_resolves_the_local_date_and_name_at_the_instant() {
+    for (epoch, pattern, id, expected) in [
+        (
+            0,
+            "EEEE, MMMM d yyyy HH:mm z",
+            "America/New_York",
+            "Wednesday, December 31 1969 19:00 EST",
+        ),
+        (
+            0,
+            "G yyyy D u F w W k K h a X XX XXX",
+            "UTC",
+            "AD 1970 1 4 1 1 1 24 0 12 AM Z Z Z",
+        ),
+        (
+            -1,
+            "yyyy-MM-dd HH:mm:ss.SSS Z XXX",
+            "UTC+5:30",
+            "1970-01-01 05:29:59.999 +0530 +05:30",
+        ),
+        (
+            1_710_053_999_000_i64,
+            "HH:mm:ss z zzzz",
+            "America/New_York",
+            "01:59:59 EST Eastern Standard Time",
+        ),
+        (
+            1_710_054_000_000,
+            "HH:mm:ss z zzzz",
+            "America/New_York",
+            "03:00:00 EDT Eastern Daylight Time",
+        ),
+        (
+            1_609_459_200_000,
+            "yyyy YYYY-ww EEEE",
+            "Etc/UTC",
+            "2021 2020-53 Friday",
+        ),
+        (
+            0,
+            "'day:' EEE 'o''clock' '' 🕛",
+            "UTC",
+            "day: Thu o'clock ' 🕛",
+        ),
+    ] {
+        let call = format!(r#"str.format_time({epoch}, "{pattern}", "{id}")"#);
+        assert_eq!(str_eq_check(&call, expected), Some(1.0), "{call}");
+    }
 }
 
 #[test]
@@ -7368,6 +7749,427 @@ fn str_format_substitutes_placeholders() {
         str_eq_check("str.format(\"{0} {1}\", true, 2.5)", "true 2.5"),
         Some(1.0)
     );
+}
+
+#[test]
+fn plain_numeric_placeholders_group_and_round_without_changing_tostring() {
+    let src = r#"//@version=6
+indicator("Numeric defaults")
+float x = 1234.56789
+int big = 9007199254740991 + 2
+log.info("{0}|{0,number}|{1}|{2}", x, -x, big)
+log.warning("{0}", str.format("{0}/{1}/{2}", 0.5, 0, 1000))
+log.info("{0}|{1}|{2}", str.tostring(x), str.tostring(big), "1234.56789")
+log.info("{0,choice,0#empty|1#{1}}", 1, big)
+log.info("{0}|{1}|{2}", true, float(na), "hi")
+plot(close)"#;
+    let result = run(
+        &compile(src),
+        &data_from_close(&[1.0]),
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "1,234.568|1,234.568|-1,234.568|9,007,199,254,740,993",
+            "0.5/0/1,000",
+            "1234.56789|9007199254740993|1234.56789",
+            "9,007,199,254,740,993",
+            "true|NaN|hi",
+        ]
+    );
+}
+
+#[test]
+fn str_format_numeric_affixes_and_exact_scaled_integers() {
+    for (pattern, n, expected) in [
+        ("'$',###.0000", 1234.56789, "$1,234.5679"),
+        ("'$',###.0000", 0.25, "$.2500"),
+        ("'#0,.'#,##0.0' pts'", -1234.56789, "-#0,.1,234.6 pts"),
+        ("#,##0.##'%'", 1234.56789, "1,234.57%"),
+        ("'test''s '0.00", 12.0, "test's 12.00"),
+        ("#,##0.00;(#,##0.00)", -1234.5, "(1,234.50)"),
+        ("'x;y '#,##0.00'!';'minus '#,##0.00", -12.0, "minus 12.00"),
+        ("0.00‰", 0.25, "250.00‰"),
+        ("0.00'‰'", 0.25, "0.25‰"),
+    ] {
+        let expr = format!(r#"str.format("{{0,number,{pattern}}}", {n:?})"#);
+        assert_eq!(str_eq_check(&expr, expected), Some(1.0), "{expr}");
+    }
+    assert_eq!(
+        crate::format_pattern_int(i64::MAX, "#,##0%"),
+        "922,337,203,685,477,580,700%"
+    );
+    assert_eq!(
+        crate::format_pattern_int(i64::MIN, "#,##0‰;(#,##0‰)"),
+        "(9,223,372,036,854,775,808,000‰)"
+    );
+    assert_eq!(crate::format_pattern_int(0, "0%"), "0%");
+}
+
+#[test]
+fn str_format_currency_signs_respect_quoted_affixes() {
+    let src = r#"//@version=6
+indicator("Currency signs")
+log.info("{0,number,¤#,##0.00}|{0,number,#,##0.00 ¤¤}", 1234.5)
+log.info("{0,number,'¤'0}|{0,number,0'¤¤'}|{0,number,'q''¤'¤0}|{0,number,''¤0}", 1)
+log.info("{0,number,¤0.;(¤¤0.)}|{1,number,¤0.}", -12, 3)
+log.info("{0}", str.format("{0,number,¤¤0}", 9007199254740991 + 2))
+log.info("{0}|{1}", str.tostring(1, "¤0"), str.tostring(1.0, "¤¤0"))
+plot(close)"#;
+    let result = run(
+        &compile(src),
+        &data_from_close(&[1.0]),
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "$1,234.50|1,234.50 USD",
+            "¤1|1¤¤|q'¤$1|'$1",
+            "(USD12.)|$3.",
+            "USD9007199254740993",
+            "¤1|¤¤1"
+        ]
+    );
+}
+
+#[test]
+fn str_format_decimal_points_distinguish_optional_digit_slots() {
+    let src = r#"//@version=6
+indicator("Fraction slots")
+log.info("{0,number,0.}|{0,number,.##}|{0,number,#.##}|{0,number,#.00}", 0)
+log.info("{0}", str.format("{0,number,.##}|{0,number,#.##}|{0,number,#.00}", 0.25))
+log.info("{0,number,.##}|{1,number,0.' pts'}", -0.003, 1.9)
+log.info("{0}|{1}|{2}", str.tostring(1, "0."), str.tostring(1.0, ".##"), str.tostring(0.25, ".##"))
+plot(close)"#;
+    let result = run(
+        &compile(src),
+        &data_from_close(&[1.0]),
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["0.|.0|0|.00", ".25|0.25|.25", "-.0|2. pts", "1|1|0.25"]
+    );
+}
+
+#[test]
+fn str_format_scientific_keeps_scale_sign_and_exponent_width() {
+    let src = r#"//@version=6
+indicator("Scientific")
+log.info("{0,number,0.00E00}|{1,number,##0.###E0}", 0.00125, 12345)
+log.info("{0,number,0.0E0;(0.0E0)}|{1,number,0.0E0}|{2,number,0.0E0}", -125, 0, 140)
+log.info("{0,number,0.0E0}|{1,number,0.0E0}", 125, 125.0)
+log.info("{0,number,0.00E0%}|{0,number,'E '0.00E0' E0'}", 0.25)
+log.info("{0,number,0.0'E0'}|{1}", 12, str.tostring(125, "0.0E0"))
+plot(close)"#;
+    let result = run(
+        &compile(src),
+        &data_from_close(&[1.0]),
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "1.25E-03|12.345E3",
+            "(1.2E2)|0.0E0|1.4E2",
+            "1.2E2|1.3E2",
+            "2.50E1%|E 2.50E-1 E0",
+            "12.0E0|125.00"
+        ]
+    );
+}
+
+#[test]
+fn unit_format_scientific_rounds_before_grouping_and_preserves_large_integers() {
+    for (v, pattern, expected) in [
+        (0.0, "0.##E00", "0E00"),
+        (-0.0, "0.E0", "-0.E0"),
+        (1.25, "0.0E0", "1.2E0"),
+        (0.01, "##0.###E0", "10E-3"),
+        (999.99, "##0.0E0", "1.0E3"),
+        (1.0, "00.0E0", "10.0E-1"),
+        (0.003, "0.000000000000000000E0", "3.000000000000000000E-3"),
+        (f64::from_bits(1), "0.00E0", "4.90E-324"),
+        (f64::MAX, "0.00E0%", "∞%"),
+    ] {
+        assert_eq!(crate::format_pattern(v, pattern), expected, "{pattern}");
+    }
+    for (v, pattern, expected) in [
+        (995, "0.0E0", "1.0E3"),
+        (125, "0.0E0", "1.2E2"),
+        (135, "0.0E0", "1.4E2"),
+        (
+            9007199254740993,
+            "0.000000000000000E0",
+            "9.007199254740993E15",
+        ),
+        (
+            i64::MIN,
+            "0.000000000000000000E0",
+            "-9.223372036854775808E18",
+        ),
+    ] {
+        assert_eq!(crate::format_pattern_int(v, pattern), expected, "{pattern}");
+    }
+}
+
+#[test]
+fn unit_format_large_fixed_messages_pad_decimal_digits_and_keep_quoted_e() {
+    let max = format!("17976931348623157{}", "0".repeat(292));
+    for (value, pattern, expected) in [
+        (-3.125e42, "0.0'E0'", format!("-3125{}.0E0", "0".repeat(39))),
+        (1.1e231, "0.0'E0'", format!("11{}.0E0", "0".repeat(230))),
+        (f64::MAX, "0.0'E0'", format!("{max}.0E0")),
+        (f64::MAX, "0.0' kg E0'", format!("{max}.0 kg E0")),
+        (1.0e231, "#,##0.##", format!("1{}", ",000".repeat(77))),
+    ] {
+        assert_eq!(crate::format_pattern(value, pattern), expected, "{pattern}");
+    }
+    assert_eq!(
+        crate::format_pattern_int(i64::MAX, "0.0'E0'"),
+        "9223372036854775807.0E0"
+    );
+    assert_eq!(
+        crate::format_number(1.1e231, "0.0", 0.01),
+        format!("{:.1}", 1.1e231)
+    );
+    // Duplicate scale markers stay on the previous fallback path.
+    assert_eq!(crate::format_pattern_int(125, "0E0%%"), "12500%%");
+    assert_eq!(crate::format_pattern_int(125, "0E0%‰"), "125000%‰");
+}
+
+#[test]
+fn str_format_charges_large_scalar_results_beyond_the_projection() {
+    let program = compile("indicator(\"Bytes\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let fmt = "{0,number,0.0'E0'}";
+    let bytes = 309 + ".0E0".len();
+    for argc in [2, pinewasm_hir::STR_FORMAT_MAX_ARGS] {
+        for (max, short, expected) in [
+            (bytes, 0, None),
+            (bytes - 1, 0, Some(RuntimeErrorKind::StringLimitExceeded)),
+            (bytes, 1, Some(RuntimeErrorKind::InstructionLimitExceeded)),
+        ] {
+            let options = RunOptions {
+                max_string_bytes_per_run: max,
+                ..RunOptions::default()
+            };
+            let mut vm = crate::Vm::new(&program, &data, &options).unwrap();
+            vm.stack = vec![Value::String(fmt.into()), Value::Float(f64::MAX)];
+            vm.stack.resize(usize::from(argc), Value::Int(0));
+            // The dispatch unit pays for the first inspected byte.
+            let mut budget = u64::try_from(fmt.len() - 1 + bytes - short).unwrap();
+            let result = vm.exec_call_pure_op(PureFunc::StrFormat, argc, 0, &mut budget);
+            assert_eq!(result.err().map(|err| err.kind), expected);
+            if expected.is_none() {
+                assert_eq!(budget, 0);
+                assert_eq!(vm.string_bytes_allocated, bytes);
+                assert!(matches!(&vm.stack[..], [Value::String(text)] if text.len() == bytes));
+            } else {
+                assert!(vm.stack.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn str_format_and_logs_use_utc_for_date_and_time_patterns() {
+    let src = r#"//@version=6
+indicator("UTC")
+t = timestamp("2024-02-29T00:03:04+00:00") + 56
+msg = str.format("{0,date,yyyy-MM-dd}T{0,time,HH:mm:ss.SSSZ}", t)
+log.info(msg)
+log.warning("{0,date,EEEE, MMMM d} {0,time,HH:mm}", t)
+log.error("{0,date,yyyy-MM-dd} {0,time,HH:mm:ss.SSS}", -1)
+plot(str.length(msg))
+"#;
+    let mut data = data_from_close(&[1.0]);
+    data.syminfo.timezone = "America/New_York".into();
+    let result = run(&compile(src), &data, &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "2024-02-29T00:03:04.056+0000",
+            "Thursday, February 29 00:03",
+            "1969-12-31 23:59:59.999",
+        ]
+    );
+}
+
+#[test]
+fn str_format_timestamp_patterns_preserve_quoting_and_wrong_types() {
+    let src = r#"//@version=6
+indicator("Date")
+int missing = na
+log.info("'{0,date,yyyy}' {0, date,yyyy 'year'} {0,time,HH:mm}", 0)
+log.info("{0,date,yyyy} {1,time,HH:mm} {2,choice,invalid}", "abc", 2.5, 0)
+log.info("{0,date,yyyy}", missing)
+plot(close)
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.logs[0].message, "{0,date,yyyy} 1970 year 00:00");
+    assert_eq!(
+        result.logs[1].message,
+        "{0,date,yyyy} {1,time,HH:mm} {2,choice,invalid}"
+    );
+    assert_eq!(result.logs[2].message, "NaN");
+}
+
+#[test]
+fn str_format_utc_uses_english_styles_for_timestamps() {
+    let src = r#"//@version=6
+indicator("Styles")
+log.info("{0,date} / {0,date,short} / {0, DATE , Medium }", 0)
+log.info("{0,date,long} / {0,date,full}", 0)
+log.info("{0,time} / {0,time,short} / {0,time,medium}", -1)
+log.info("{0,time,long} / {0,time,full}", 0)
+log.info("{0,time} / {1,date,short}", 1.5, "text")
+plot(str.format("{0,time,short}", 0) == "12:00 AM" ? 1 : 0)
+"#;
+    let mut data = data_from_close(&[1.0]);
+    data.syminfo.timezone = "Asia/Tokyo".into();
+    let result = run(&compile(src), &data, &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.plots[0].values[0], Value::Float(1.0));
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "Jan 1, 1970 / 1/1/70 / Jan 1, 1970",
+            "January 1, 1970 / Thursday, January 1, 1970",
+            "11:59:59 PM / 11:59 PM / 11:59:59 PM",
+            "12:00:00 AM UTC / 12:00:00 AM Coordinated Universal Time",
+            "{0,time} / {1,date,short}",
+        ]
+    );
+}
+
+#[test]
+fn str_format_choice_selects_one_message_and_reuses_arguments() {
+    let src = r#"//@version=6
+indicator("Choice")
+log.info("{0,choice,0#none|1#one|1<{0,number,integer} bars}", 2)
+log.info("{0,choice,0#none|1#one|1<many}", 1)
+log.info("{0,choice,0#none|1#one|1<many}", -3)
+log.info("{0,choice,-∞#below|0≤flat|0<above}", 0.01)
+log.info("{0,choice,0#A'|'B|2#test''s}", 1)
+log.info("{0,choice,0#A'|'B|2#test''s}", 2)
+log.info("{0,choice,0#start|1<on {1,date,short}}", 1.5, 0)
+log.info("{0,choice,0#start|1<on {1,date,short}}", 1, 0)
+log.info("{0,choice,2#bad|1#order} {0,choice,invalid} {1,choice,0#X}", 3, "text")
+plot(str.format("{0,choice,0#x|1#✓}", 1) == "✓" ? 1 : 0)
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.plots[0].values[0], Value::Float(1.0));
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "2 bars",
+            "one",
+            "none",
+            "above",
+            "A|B",
+            "test's",
+            "on 1/1/70",
+            "start",
+            "{0,choice,2#bad|1#order} {0,choice,invalid} {1,choice,0#X}"
+        ]
+    );
+}
+
+#[test]
+fn str_format_choice_limits_depth_and_keeps_unselected_fields_lazy() {
+    let wrap = |n: usize| format!("{}done{}", "{0,choice,0#".repeat(n), "}".repeat(n));
+    let render = |pattern: &str| {
+        crate::format::format_placeholders(pattern, &[Value::Int(0)], |_, _, _| {
+            Err::<bool, _>("no extra substitutions expected")
+        })
+        .unwrap()
+    };
+    for n in [1, 16, 17, 2048] {
+        assert_eq!(render(&wrap(n)), wrap(n.saturating_sub(16)));
+    }
+    for pattern in [
+        "{0,choice,0#x|0#y}",
+        "{0,choice,0#a|1#missing",
+        "{0,choice,0#x|bad}",
+    ] {
+        assert_eq!(render(pattern), pattern);
+    }
+    assert_eq!(render("{0,choice,0#x|1#{1}}"), "x");
+    assert_eq!(render("{0,choice,0#x|1#{0,choice,0#y|1#z}}"), "x");
+}
+
+#[test]
+fn unit_format_scaled_overflow_preserves_only_sign_and_affixes() {
+    for (value, pattern, expected) in [
+        (f64::MAX, "0.00%", "∞%"),
+        (-f64::MAX, "0.00%", "-∞%"),
+        (-f64::MAX, "¤000,000.000‰;(¤000,000.000‰)", "($∞‰)"),
+        (f64::MAX, "'gain '0.00%' net'", "gain ∞% net"),
+        (f64::MAX, "0.00E0%", "∞%"),
+    ] {
+        assert_eq!(crate::format_pattern(value, pattern), expected, "{pattern}");
+    }
+    // Only a live scale token can overflow. str.tostring has its own rules.
+    assert_eq!(crate::format_pattern(0.125, "0.000'%'"), "0.125%");
+    assert_eq!(crate::format_number(f64::MAX, "0.00%", 0.01), "inf%");
+}
+
+#[test]
+fn unit_format_fixed_decimal_padding_and_whole_digit_boundaries() {
+    for (value, pattern, expected) in [
+        (0.1, "0.000000000000000000", "0.100000000000000000"),
+        (1e15_f64.next_down(), "#,##0.00", "999,999,999,999,999.90"),
+        (2_f64.powi(58), "0", "288230376151711740"),
+        (2_f64.powi(61), "0", "2305843009213694000"),
+        (2_f64.powi(63).next_down(), "0", "9223372036854774800"),
+        (2_f64.powi(69), "0", "590295810358705650000"),
+        (1e23, "0", "99999999999999990000000"),
+        (-1e21, "0.00%", "-99999999999999990000000.00%"),
+    ] {
+        assert_eq!(crate::format_pattern(value, pattern), expected, "{value}");
+    }
+    assert_eq!(
+        crate::format_pattern_int(1_i64 << 58, "0"),
+        "288230376151711744"
+    );
+}
+
+#[test]
+fn messages_bound_wide_fields_and_repeated_arguments() {
+    let zeros = "0".repeat(70_000);
+    let fixed = crate::format_pattern(0.125, &format!("0.{zeros}"));
+    assert_eq!(fixed.len(), 70_002);
+    assert!(fixed.starts_with("0.125"));
+    assert!(fixed[5..].bytes().all(|b| b == b'0'));
+    let time = crate::session::format_message_time(123, &"S".repeat(70_000));
+    assert_eq!(time.len(), 70_000);
+    assert!(time.ends_with("123"));
+
+    let args = [Value::String("é".repeat(1_000))];
+    assert_eq!(
+        crate::format::message(&"{0}".repeat(500), &args, 0.01)
+            .unwrap()
+            .len(),
+        1_000_000
+    );
+    assert!(crate::format::message(&"{0}".repeat(501), &args, 0.01).is_none());
 }
 
 #[test]
@@ -7451,15 +8253,125 @@ fn str_format_number_placeholder_keeps_big_ints_exact() {
 
 #[test]
 fn str_format_unsupported_or_malformed_placeholders_stay_verbatim() {
-    // Non-`number` format types are a documented gap: the text is preserved.
+    // A malformed date field must not consume an argument.
     assert_eq!(
-        str_eq_check("str.format(\"{0,date,yyyy}\", 0)", "{0,date,yyyy}"),
+        str_eq_check("str.format(\"{0,dat,yyyy}\", 0)", "{0,dat,yyyy}"),
         Some(1.0)
     );
     // Out-of-range indices stay verbatim even with a number style.
     assert_eq!(
         str_eq_check("str.format(\"{5,number,#.#}\", 1)", "{5,number,#.#}"),
         Some(1.0)
+    );
+}
+
+// A `{` that opens no field is one literal character. The fields after it
+// and inside it still take their arguments.
+#[test]
+fn str_format_and_logs_fill_fields_inside_literal_braces() {
+    let src = r#"//@version=6
+indicator("JSON")
+log.info("{\"side\":\"{0}\",\"qty\":{1}}", "buy", 2)
+log.info("range { from {0} to {1}", 1, 2)
+log.info("{\"a\": {\"b\": {0}, \"c\": [{1}, {2}] } }", 1.5, 2, true)
+log.info("{ { {0} } {1", 1, 2)
+log.info("} {0} { x } {9} {-1} {} { 0} {0}", 7)
+log.info("{0,choice,2#bad|1#{1}} {0,choice,0#few|1<{1}} {1,number,0.0}", 3, 4)
+log.info("{0,choice,2#a|1#{0,choice,oops {1}}} {1}", 3, 4)
+log.info("{ '{0}' it''s {0} } {{0}} {{{0}}}", 5)
+log.info("{ don't {0}", 5)
+plot(str.format("{\"q\":{0}}", 2) == "{\"q\":2}" ? 1 : 0)
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.plots[0].values[0], Value::Float(1.0));
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            r#"{"side":"buy","qty":2}"#,
+            "range { from 1 to 2",
+            r#"{"a": {"b": 1.5, "c": [2, true] } }"#,
+            "{ { 1 } {1",
+            "} 7 { x } {9} {-1} {} { 0} 7",
+            "{0,choice,2#bad|1#4} 4 4.0",
+            "{0,choice,2#a|1#{0,choice,oops 4}} 4",
+            "{ {0} it's 5 } {0} {5}",
+            "{ dont {0}",
+        ]
+    );
+}
+
+// Each of these took time proportional to the square of its length when a
+// failed group was scanned again from every brace inside it.
+#[test]
+fn str_format_scans_hostile_literal_braces_in_linear_time() {
+    let levels = 100_000;
+    let check = |fmt: String, want: &str| {
+        let out = crate::format::format_placeholders(&fmt, &[Value::Int(7)], |out, value, _| {
+            assert_eq!(*value, Value::Int(7));
+            out.push('7');
+            Ok::<_, ()>(true)
+        })
+        .unwrap();
+        assert!(out == want, "{}", &out[..80.min(out.len())]);
+    };
+    for (open, close) in [
+        ("{ ", " }"),
+        ("{ ", ""),
+        ("{a,", " }"),
+        ("{0,", " }"),
+        ("{0,choice,1#x|0#", "}"),
+        ("{0,choice,1#x|0#", ""),
+        ("{0,choice,0#", "|0#}"),
+    ] {
+        let (head, tail) = (open.repeat(levels), close.repeat(levels));
+        check(format!("{head}{{0}}{tail}"), &format!("{head}7{tail}"));
+    }
+}
+
+#[test]
+fn numbers_that_round_to_zero_keep_the_sign_only_in_message_fields() {
+    let src = r#"//@version=6
+indicator("Zero")
+float x = -0.0001
+float tiny = -0.000000001
+log.info("{0} {1} {0,number,0.00} {2} {3}", x, tiny, 0.0, 0)
+log.info(str.tostring(x) + " " + str.tostring(tiny) + " " + str.tostring(0.0 * -1))
+plot(close)
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.logs[0].message, "-0 -0 -0.00 0 0");
+    assert_eq!(result.logs[1].message, "-0.0001 0 0");
+}
+
+#[test]
+fn a_plain_message_field_shows_zero_without_a_sign() {
+    let result = run_strategy_full(
+        "//@version=6\nstrategy(\"S\", default_qty_value=1)\n\
+         if bar_index == 0\n    strategy.entry(\"S\", strategy.short)\n\
+         if bar_index == 2\n    strategy.close(\"S\")\n\
+         log.info(\"{0} {1} {2} {3}\", strategy.position_size, strategy.openprofit, \
+         strategy.openprofit_percent, array.from(-1 * (close - close), 0.5))\n\
+         plot(close)\n",
+        &[
+            (10.0, 10.0, 10.0, 10.0),
+            // The short order fills at 10 and has no profit at the close.
+            (10.0, 10.0, 10.0, 10.0),
+            (10.0, 10.0, 9.0, 9.0),
+            (9.0, 9.0, 9.0, 9.0),
+        ],
+    );
+    let messages: Vec<_> = result.logs.iter().map(|log| log.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "0 0 0 [0, 0.5]",
+            "-1 0 0 [0, 0.5]",
+            "-1 1 0 [0, 0.5]",
+            "0 0 0 [0, 0.5]"
+        ]
     );
 }
 
@@ -7532,12 +8444,16 @@ fn unit_format_pattern_int_is_exact_beyond_f64_range() {
     assert_eq!(crate::format_pattern_int(42, "#.##"), "42");
     assert_eq!(crate::format_pattern_int(7, "0000"), "0007");
     assert_eq!(crate::format_pattern_int(-4, "#"), "-4");
-    // Percent multiplies exactly in i64; overflow falls back to the f64
-    // path rather than wrapping.
+    // Message formatting preserves the scaled integer even beyond i64.
+    // str.tostring retains the old floating-point fallback.
     assert_eq!(crate::format_pattern_int(3, "#%"), "300%");
     assert_eq!(
         crate::format_pattern_int(i64::MAX, "#%"),
-        crate::format_pattern(i64::MAX as f64, "#%")
+        "922337203685477580700%"
+    );
+    assert_eq!(
+        crate::format::format_number_int(i64::MAX, "#%", 0.01),
+        crate::format_number(i64::MAX as f64, "#%", 0.01)
     );
 }
 
@@ -7584,10 +8500,9 @@ fn unit_str_replace_nth_selects_occurrence() {
         crate::str_replace_nth("a.a.a", ".", "-", 1.0),
         Value::String("a.a-a".into())
     );
-    // Empty target is a no-op.
     assert_eq!(
         crate::str_replace_nth("abc", "", "-", 0.0),
-        Value::String("abc".into())
+        Value::String("-abc".into())
     );
     // A replacement that would blow past the size cap refuses rather than
     // growing without bound — but only when a match is actually found.
@@ -10882,6 +11797,54 @@ fn array_abs_builds_new_array() {
 }
 
 #[test]
+fn array_standardize_returns_a_new_empty_array_without_observations() {
+    for input in [
+        "array.new_float(0)",
+        "array.new_float(3, na)",
+        "array.new_int(3, na)",
+    ] {
+        let source = format!(
+            r#"indicator("Standardize")
+a = {input}
+before = a.size()
+b = array.standardize(a)
+empty = b.size()
+b.push(7.5)
+plot(empty)
+plot(a.size() - before)
+plot(b.get(0))
+"#
+        );
+        let result = run_outcome(&source, &[1.0, 2.0], &RunOptions::default());
+        assert!(result.errors.is_empty(), "{input}: {:?}", result.errors);
+        for (plot, expected) in result.plots.iter().zip([0.0, 0.0, 7.5]) {
+            assert_eq!(floats(&plot.values), vec![Some(expected); 2], "{input}");
+        }
+        assert_eq!(result.plots.len(), 3);
+    }
+}
+
+#[test]
+fn array_standardize_keeps_positions_when_observations_are_present() {
+    let result = run_outcome(
+        r#"indicator("Positions")
+a = array.from(2.0, float(na), 4.0)
+b = a.standardize()
+plot(b.size())
+plot(b.get(0))
+plot(b.get(1))
+plot(b.get(2))
+plot(array.standardize(array.new_float(3, 1.0)).size())
+"#,
+        &[1.0],
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let actual: Vec<_> = result.plots.iter().map(|p| floats(&p.values)[0]).collect();
+    assert_eq!(actual, [Some(3.0), Some(-1.0), None, Some(1.0), Some(3.0)]);
+}
+
+#[test]
 fn array_standardize_zero_mean_unit_stdev() {
     // standardize([2,4,6]) -> [-1.224..., 0, 1.224...]; sum ~ 0, middle = 0.
     let src = "indicator(\"C\")\n\
@@ -11638,6 +12601,53 @@ fn array_get_set_and_remove_count_negative_indices_from_the_end() {
 }
 
 #[test]
+fn array_insert_counts_from_the_original_end_and_preserves_append() {
+    let src = r#"//@version=6
+indicator("Insertion")
+a = array.from(1, 2, 3)
+alias = a
+a.insert(-1, 7)
+array.insert(index = -a.size(), value = 8, id = a)
+a.insert(a.size(), 9)
+plot(alias.first() * 100 + alias.get(1) * 10 + alias.get(2))
+plot(alias.get(-3) * 100 + alias.get(-2) * 10 + alias.last())
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    // [8, 1, 2, 7, 3, 9] through the original alias.
+    assert_eq!(floats(&result.plots[0].values), [Some(812.0)]);
+    assert_eq!(floats(&result.plots[1].values), [Some(739.0)]);
+}
+
+#[test]
+fn negative_insert_charges_for_shifting_and_growing_the_array() {
+    let src = "indicator('Growth')\na = array.new_float(100, 1.0)\na.insert(-100, 2.0)\nplot(a.first())\n";
+    let outcome = |work, cells| {
+        run_outcome(
+            src,
+            &[1.0],
+            &RunOptions {
+                max_instructions_per_bar: work,
+                max_collection_elements: cells,
+                ..RunOptions::default()
+            },
+        )
+    };
+    // Enough for construction alone. The insert charges the original length.
+    assert_eq!(
+        outcome(165, 101).errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    assert_eq!(
+        outcome(265, 100).errors[0].kind,
+        RuntimeErrorKind::CollectionLimitExceeded
+    );
+    let ok = outcome(265, 101);
+    assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+    assert_eq!(floats(&ok.plots[0].values), [Some(2.0)]);
+}
+
+#[test]
 fn array_negative_indices_beyond_the_start_are_out_of_bounds() {
     for call in ["array.get(a, -4)", "array.remove(a, -4)"] {
         let src = format!(
@@ -11857,6 +12867,93 @@ fn matrix_empty_line_insertions_preserve_the_established_zero_axis() {
             RuntimeErrorKind::MatrixDimensionMismatch,
             "{add}"
         );
+    }
+}
+
+#[test]
+fn matrix_optional_line_indices_follow_the_current_shape() {
+    let src = "indicator(\"M\")\n\
+               m = matrix.new<int>(1, 1, 4)\n\
+               m.add_row(array_id = array.from(7))\n\
+               matrix.add_col(array_id = array.from(8, 9), id = m)\n\
+               last_row = matrix.remove_row(id = m)\n\
+               last_col = m.remove_col()\n\
+               plot(last_row.get(1) * 100 + last_col.get(0) * 10 + m.get(0, 0))\n";
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(984.0)]);
+}
+
+#[test]
+fn matrix_optional_bounds_use_live_dimensions_in_either_call_form() {
+    let src = "indicator(\"M\")\n\
+               m = matrix.new<int>(2, 3, 4)\n\
+               m.set(1, 2, 9)\n\
+               full = m.submatrix()\n\
+               m.remove_row(0)\n\
+               tail = matrix.submatrix(id = m, from_column = 2)\n\
+               head = full.submatrix(to_column = 2, from_row = 1)\n\
+               other = matrix.submatrix(full, 1, 2, 2)\n\
+               plot(full.elements_count() * 1000 + tail.get(0, 0) * 100 + head.elements_count() * 10 + other.get(0, 0))\n";
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(6929.0)]);
+}
+
+#[test]
+fn matrix_optional_bounds_evaluate_the_receiver_once() {
+    let src = "indicator(\"M\")\n\
+               grow(matrix<int> m) =>\n    m.add_row(array_id = array.from(7))\n    m\n\
+               m = matrix.new<int>(1, 1, 4)\n\
+               part = matrix.submatrix(grow(m))\n\
+               row = matrix.remove_row(grow(m))\n\
+               plot(part.rows() * 100 + m.rows() * 10 + row.get(0))\n";
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(227.0)]);
+}
+
+#[test]
+fn matrix_optional_bounds_follow_mutations_in_an_explicit_argument() {
+    let src = "indicator(\"M\")\n\
+               grow(matrix<int> m) =>\n    m.add_row()\n    0\n\
+               m = matrix.new<int>(1, 1, 4)\n\
+               part = m.submatrix(from_column = grow(m))\n\
+               plot(part.rows() * 10 + m.rows())\n";
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(22.0)]);
+}
+
+#[test]
+fn matrix_optional_bounds_keep_explicit_invalid_indices_invalid() {
+    for (call, error) in [
+        (
+            "m.remove_row(-1)",
+            RuntimeErrorKind::CollectionIndexOutOfBounds,
+        ),
+        (
+            "m.remove_col(int(na))",
+            RuntimeErrorKind::CollectionIndexOutOfBounds,
+        ),
+        (
+            "m.submatrix(to_column = -1)",
+            RuntimeErrorKind::MatrixDimensionMismatch,
+        ),
+        (
+            "m.submatrix(from_row = 2)",
+            RuntimeErrorKind::MatrixDimensionMismatch,
+        ),
+        (
+            "m.submatrix(to_row = 4294967297)",
+            RuntimeErrorKind::MatrixDimensionMismatch,
+        ),
+        (
+            "m.remove_row(4294967296)",
+            RuntimeErrorKind::CollectionIndexOutOfBounds,
+        ),
+        (
+            "matrix.remove_col(matrix.new<int>())",
+            RuntimeErrorKind::CollectionIndexOutOfBounds,
+        ),
+    ] {
+        let src =
+            format!("indicator(\"M\")\nm = matrix.new<int>(1, 1, 4)\ns = {call}\nplot(close)\n");
+        let outcome = run_outcome(&src, &[1.0], &RunOptions::default());
+        assert_eq!(outcome.errors.len(), 1, "{call}: {:?}", outcome.errors);
+        assert_eq!(outcome.errors[0].kind, error, "{call}");
     }
 }
 
@@ -13761,7 +14858,243 @@ fn float_valued_matrix_operations_run_on_int_matrices() {
 }
 
 #[test]
-fn matrix_eigenvalues_non_symmetric_is_error() {
+fn matrix_eigenpairs_of_a_real_triangular_matrix() {
+    let src = r#"indicator("M")
+a = matrix.new_float(2, 2, 0.0)
+matrix.set(a, 0, 0, 3.0)
+matrix.set(a, 0, 1, 1.0)
+matrix.set(a, 1, 1, 2.0)
+e = matrix.eigenvalues(a)
+v = matrix.eigenvectors(a)
+x = matrix.get(v, 0, 1)
+y = matrix.get(v, 1, 1)
+plot(array.get(e, 0) * 100 + array.get(e, 1) + math.abs(x + y) + math.abs(x*x + y*y - 1))
+"#;
+    let value = run_plot(src, &[1.0])[0].unwrap();
+    assert!((value - 302.0).abs() < 1e-12, "{value}");
+}
+
+// An inverse of a symmetric matrix is symmetric except for rounding. It keeps
+// the orthogonal eigenvectors of a symmetric matrix.
+#[test]
+fn matrix_eigenvectors_of_a_rounded_inverse_are_orthogonal() {
+    for rho in [0.09, 0.39] {
+        let src = format!(
+            r#"indicator("M")
+m = matrix.new<float>(3, 3, {rho})
+for i = 0 to 2
+    m.set(i, i, 1.0)
+a = matrix.inv(m)
+v = matrix.eigenvectors(a)
+g = matrix.mult(matrix.transpose(v), v)
+worst = 0.0
+for i = 0 to 2
+    for j = 0 to 2
+        worst := math.max(worst, math.abs(g.get(i, j) - (i == j ? 1.0 : 0.0)))
+plot(worst)
+plot(matrix.eigenvalues(a).get(2))
+"#
+        );
+        let out = run_outcome(&src, &[1.0], &RunOptions::default());
+        assert!(out.errors.is_empty(), "{rho}: {:?}", out.errors);
+        let worst = floats(&out.plots[0].values)[0].unwrap();
+        assert!(worst < 1e-12, "{rho}: {worst}");
+        let least = floats(&out.plots[1].values)[0].unwrap();
+        assert!((least * (1.0 + 2.0 * rho) - 1.0).abs() < 1e-12, "{rho}");
+    }
+}
+
+// The pseudoinverse of a rank-deficient symmetric matrix is also symmetric
+// except for rounding. Its nonzero eigenvalues are the reciprocals.
+#[test]
+fn matrix_eigenpairs_of_a_rank_deficient_pseudoinverse() {
+    let src = r#"indicator("M")
+b = matrix.new<float>(3, 2, 0.1)
+b.set(1, 0, 0.7)
+b.set(2, 1, -0.3)
+m = matrix.mult(b, matrix.transpose(b))
+p = matrix.pinv(m)
+e = matrix.eigenvalues(m)
+f = matrix.eigenvalues(p)
+v = matrix.eigenvectors(p)
+g = matrix.mult(matrix.transpose(v), v)
+worst = 0.0
+for i = 0 to 2
+    for j = 0 to 2
+        worst := math.max(worst, math.abs(g.get(i, j) - (i == j ? 1.0 : 0.0)))
+plot(worst)
+plot(e.get(0) * f.get(1))
+plot(e.get(1) * f.get(0))
+plot(f.get(2))
+"#;
+    let out = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    for (plot, want) in out.plots.iter().zip([0.0, 1.0, 1.0, 0.0]) {
+        let got = floats(&plot.values)[0].unwrap();
+        assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+    }
+}
+
+// The cells of this hat matrix differ from their mirrors by about 1e-11. Its
+// eigenvalues are 1, 1, 0, 0.
+#[test]
+fn matrix_eigenvalues_of_a_regression_hat_matrix_stay_real() {
+    let src = r#"indicator("M")
+p = 30000.0 + 60.0 * math.sin(bar_index * 0.7)
+x = matrix.new<float>(4, 2, 1.0)
+x.set(0, 1, p)
+x.set(1, 1, p - 15.5 + math.cos(bar_index))
+x.set(2, 1, p - 62.8 + 9.0 * math.sin(bar_index * 1.3))
+x.set(3, 1, p - 46.3)
+h = x.mult(x.transpose().mult(x).inv()).mult(x.transpose())
+e = h.eigenvalues()
+v = h.eigenvectors()
+plot(h.is_symmetric() ? 1 : 0)
+plot(e.get(1))
+plot(e.get(2))
+plot(h.mult(v).get(0, 0) - v.get(0, 0))
+"#;
+    let out = run_outcome(src, &[1.0; 300], &RunOptions::default());
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    for (plot, want) in out.plots.iter().zip([1.0, 1.0, 0.0, 0.0]) {
+        let values = floats(&plot.values);
+        assert_eq!(values.len(), 300);
+        for got in values {
+            assert!((got.unwrap() - want).abs() < 1e-6, "{got:?} vs {want}");
+        }
+    }
+}
+
+// The rounding of an inverse covariance matrix changes from bar to bar. The
+// solver, and so the sign of the eigenvectors, must not change with it.
+#[test]
+fn matrix_eigenvectors_of_an_inverse_covariance_keep_their_sign() {
+    let src = r#"indicator("M")
+scale = input.float(1.0)
+noise = input.float(0.1)
+n = 30
+cv(x, y) =>
+    s = 0.0
+    mx = math.sum(x, n) / n
+    my = math.sum(y, n) / n
+    for i = 0 to n - 1
+        s += (nz(x[i]) - mx) * (nz(y[i]) - my)
+    s / n
+a = scale * (100 + 5 * math.sin(bar_index * 0.31) + 3 * math.cos(bar_index * 0.83))
+b = a + noise * math.sin(bar_index * 1.7)
+d = a * 0.9 + noise * math.cos(bar_index * 2.3)
+aa = cv(a, a)
+bb = cv(b, b)
+dd = cv(d, d)
+ab = cv(a, b)
+ad = cv(a, d)
+bd = cv(b, d)
+float v1 = na
+if bar_index > 40
+    m = matrix.new<float>(3, 3, aa)
+    m.set(1, 1, bb)
+    m.set(2, 2, dd)
+    m.set(0, 1, ab)
+    m.set(1, 0, ab)
+    m.set(0, 2, ad)
+    m.set(2, 0, ad)
+    m.set(1, 2, bd)
+    m.set(2, 1, bd)
+    v1 := m.inv().eigenvectors().get(1, 1)
+plot(v1)
+"#;
+    // High prices give an inverse with small cells, where only the absolute
+    // tolerance covers the rounding.
+    for (scale, noise) in [("1.0", "0.1"), ("10000.0", "10.0")] {
+        let src = src
+            .replace("input.float(1.0)", scale)
+            .replace("input.float(0.1)", noise);
+        let out = run_outcome(&src, &[1.0; 300], &RunOptions::default());
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let values: Vec<f64> = floats(&out.plots[0].values).into_iter().flatten().collect();
+        assert_eq!(values.len(), 259);
+        let sign = values[0].signum();
+        assert!(values.iter().all(|v| v * sign > 0.0), "{scale}: {values:?}");
+    }
+}
+
+// Mirrored cells with a gap of 5e-10 are symmetric for `matrix.is_symmetric`,
+// but not relative to the largest cell. The gap makes the roots complex.
+#[test]
+fn matrix_eigenvalues_of_an_absolutely_symmetric_matrix_do_not_fail() {
+    let src = r#"indicator("M")
+m = matrix.new<float>(2, 2, 0.0)
+m.set(0, 0, 0.001)
+m.set(1, 1, 0.001)
+m.set(0, 1, 0.00000000025)
+m.set(1, 0, -0.00000000025)
+plot(m.is_symmetric() ? 1 : 0)
+plot(m.eigenvalues().get(1))
+plot(math.abs(m.eigenvectors().det()))
+"#;
+    let out = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    for (plot, want) in out.plots.iter().zip([1.0, 0.001, 1.0]) {
+        assert!((floats(&plot.values)[0].unwrap() - want).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn matrix_eigenvectors_of_tiny_symmetric_cells_are_rotated() {
+    let src = r#"indicator("M")
+m = matrix.new<float>(2, 2, 1e-20)
+m.set(0, 0, 2e-20)
+m.set(1, 1, 2e-20)
+v = m.eigenvectors()
+plot(v.get(0, 0) * v.get(1, 0))
+plot(m.eigenvalues().get(0) * 1e20)
+"#;
+    let out = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!((floats(&out.plots[0].values)[0].unwrap() - 0.5).abs() < 1e-12);
+    assert!((floats(&out.plots[1].values)[0].unwrap() - 3.0).abs() < 1e-12);
+}
+
+#[test]
+fn matrix_eigenvectors_separate_repeated_from_defective() {
+    let run = |cells: [i32; 9]| {
+        let mut src = String::from("indicator('M')\nm = matrix.new<float>(3, 3, 0.0)\n");
+        for (i, x) in cells.iter().enumerate() {
+            src += &format!("m.set({}, {}, {x})\n", i / 3, i % 3);
+        }
+        src += "e = m.eigenvalues()\nv = m.eigenvectors()\nplot(math.abs(v.det()) > 0.01 ? e.get(2) : na)\n";
+        run_outcome(&src, &[1.0], &RunOptions::default())
+    };
+    let repeated = run([5, -6, 3, 3, -4, 3, 6, -12, 8]);
+    assert!(repeated.errors.is_empty(), "{:?}", repeated.errors);
+    assert!((floats(&repeated.plots[0].values)[0].unwrap() - 2.0).abs() < 1e-10);
+    let defective = run([0, 2, -1, 1, 1, 2, 6, -6, 8]);
+    assert_eq!(
+        defective.errors[0].kind,
+        RuntimeErrorKind::MatrixDimensionMismatch
+    );
+    assert!(defective.errors[0].message.contains("matrix.eigenvectors"));
+}
+
+#[test]
+fn matrix_eigenvectors_charge_for_reduction_and_back_substitution() {
+    let src = "indicator('M')\na = matrix.new_float(10, 10, 0.0)\na.set(0, 1, 1.0)\na.set(0, 0, 1.0)\nplot(a.eigenvectors().get(0, 0))\n";
+    let starved = run_outcome(
+        src,
+        &[1.0],
+        &RunOptions {
+            max_instructions_per_bar: 1_500,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(
+        starved.errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(1.0)]);
+}
+
+#[test]
+fn matrix_eigenvalues_reject_complex_spectrum() {
     // [[0,1],[-1,0]] is non-symmetric (a rotation, complex spectrum).
     let src = "indicator(\"M\")\n\
                a = matrix.new_float(2, 2, 0.0)\n\
@@ -13801,18 +15134,207 @@ fn matrix_pinv_satisfies_moore_penrose_identity() {
 }
 
 #[test]
-fn matrix_pinv_rank_deficient_is_error() {
-    // [[1,2],[2,4]] is rank-deficient (rows linearly dependent). The
-    // normal-equations Gram matrix is singular → structured error.
-    let src = "indicator(\"M\")\n\
+fn matrix_pinv_handles_rank_deficiency_and_small_singular_values() {
+    let src = "indicator('P')\n\
+               a = matrix.new_float(2, 2, 1.0)\n\
+               p = a.pinv()\n\
+               plot(p.get(1, 0))\n";
+    let got = run_plot(src, &[1.0])[0].unwrap();
+    assert!((got - 0.25).abs() < 1e-12, "{got}");
+    let src = "indicator('P')\n\
                a = matrix.new_float(2, 2, 0.0)\n\
-               matrix.set(a, 0, 0, 1.0)\nmatrix.set(a, 0, 1, 2.0)\n\
-               matrix.set(a, 1, 0, 2.0)\nmatrix.set(a, 1, 1, 4.0)\n\
-               p = matrix.pinv(a)\n\
-               plot(matrix.get(p, 0, 0))\n";
-    let outcome = run_outcome(src, &[1.0], &RunOptions::default());
-    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+               a.set(0, 0, 1.0)\na.set(1, 1, 0.000000001)\n\
+               p = matrix.pinv(a)\nplot(matrix.get(p, 1, 1))\n";
+    let got = run_plot(src, &[1.0])[0].unwrap();
+    assert!((got / 1e9 - 1.0).abs() < 1e-12, "{got}");
+}
+
+#[test]
+fn matrix_pinv_satisfies_all_four_identities_in_both_orientations() {
+    use crate::linalg::{matmul, pseudoinverse, transpose};
+    let inverse = |a: &[f64], r, c| {
+        pseudoinverse(a, r, c, || Ok::<(), ()>(()))
+            .unwrap()
+            .unwrap()
+    };
+    let close = |a: &[f64], b: &[f64]| {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-11, "{a:?} vs {b:?}");
+        }
+    };
+    for a in [
+        vec![1., -2., 3., -2., 4., -6.],
+        vec![1., 2., 3., 2., 4., 8.],
+        vec![0.; 6],
+    ] {
+        for (r, c, values) in [(3, 2, transpose(&a, 2, 3)), (2, 3, a)] {
+            let p = inverse(&values, r, c);
+            let ap = matmul(&values, &p, r, c, r);
+            let pa = matmul(&p, &values, c, r, c);
+            close(&matmul(&ap, &values, r, r, c), &values);
+            close(&matmul(&pa, &p, c, c, r), &p);
+            close(&ap, &transpose(&ap, r, r));
+            close(&pa, &transpose(&pa, c, c));
+        }
+    }
+    assert!(inverse(&[], 0, 17).is_empty());
+    for x in [1e-300, 1e300] {
+        assert!((inverse(&[x], 1, 1)[0] * x - 1.0).abs() < 1e-12);
+    }
+    assert!(pseudoinverse(&[1e-309], 1, 1, || Ok::<(), ()>(()))
+        .unwrap()
+        .is_none());
+}
+
+// A nonsingular square matrix has one inverse, whatever the units of its rows
+// and columns are.
+#[test]
+fn matrix_pinv_of_a_nonsingular_square_matrix_is_its_inverse() {
+    for (last, first) in [("1e12", "0.0001"), ("4e15", "0.25")] {
+        let src = format!(
+            "indicator('P')\nm = matrix.new<float>(2, 2, 0.0)\nm.set(0, 0, {first})\n\
+             m.set(1, 1, {last})\nplot(m.pinv().get(0, 0) * {first})\n"
+        );
+        assert_eq!(run_plot(&src, &[1.0]), vec![Some(1.0)]);
+    }
+    // A line through two hourly bars with the time in milliseconds.
+    let src = r#"indicator("P")
+x = matrix.new<float>(2, 2, 1.0)
+x.set(0, 1, 1700000000000.0)
+x.set(1, 1, 1700003600000.0)
+y = matrix.new<float>(2, 1, 100.0)
+y.set(1, 0, 101.5)
+plot(x.pinv().mult(y).get(1, 0) * 3600000.0)
+d = matrix.diff(x.pinv(), x.inv())
+plot(math.max(math.abs(d.max()), math.abs(d.min())))
+"#;
+    let out = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!((floats(&out.plots[0].values)[0].unwrap() - 1.5).abs() < 1e-9);
+    assert_eq!(floats(&out.plots[1].values), vec![Some(0.0)]);
+}
+
+#[test]
+fn matrix_pinv_solves_least_squares_on_time_in_milliseconds() {
+    let src = r#"indicator("P")
+n = 100
+x = matrix.new<float>(n, 2, 1.0)
+y = matrix.new<float>(n, 1, 0.0)
+for i = 0 to n - 1
+    x.set(i, 1, 1700000000000.0 + 3600000.0 * i)
+    y.set(i, 0, 100 + 0.5 * i)
+b = x.pinv().mult(y)
+w = x.transpose().pinv().transpose().mult(y)
+plot(b.get(1, 0) * 3600000.0)
+plot(b.get(0, 0) + b.get(1, 0) * 1700000000000.0)
+plot(w.get(1, 0) * 3600000.0)
+"#;
+    let out = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    for (plot, want) in out.plots.iter().zip([0.5, 100.0, 0.5]) {
+        let got = floats(&plot.values)[0].unwrap();
+        assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    }
+}
+
+#[test]
+fn matrix_pinv_fits_a_polynomial_of_degree_five() {
+    use crate::linalg::{matmul, pseudoinverse, transpose};
+    let (rows, cols) = (500, 6);
+    let x: Vec<f64> = (0..rows)
+        .flat_map(|i| (0..cols).map(move |k| (i as f64).powi(k as i32)))
+        .collect();
+    for (a, r, c) in [
+        (x.clone(), rows, cols),
+        (transpose(&x, rows, cols), cols, rows),
+    ] {
+        let p = pseudoinverse(&a, r, c, || Ok::<(), ()>(()))
+            .unwrap()
+            .unwrap();
+        // The columns are independent, so the small product is the identity.
+        let product = if r > c {
+            matmul(&p, &a, c, r, c)
+        } else {
+            matmul(&a, &p, r, c, r)
+        };
+        for (i, cell) in product.iter().enumerate() {
+            let (row, col) = (i / cols, i % cols);
+            // The product carries the units of its row and column.
+            let (row, col) = if r > c { (row, col) } else { (col, row) };
+            let units = (rows as f64).powi(col as i32 - row as i32);
+            let want = f64::from(u8::from(row == col));
+            assert!((cell - want).abs() < 1e-8 * units, "{row} {col} {cell}");
+        }
+    }
+}
+
+// Rounding gives an exactly singular matrix with large cells a pivot above the
+// limit of `matrix.inv`. That inverse has no correct digit.
+#[test]
+fn matrix_pinv_of_a_singular_matrix_ignores_an_accepted_inverse() {
+    use crate::linalg::{lu_inverse, matmul, pseudoinverse, transpose};
+    let mut accepted = 0;
+    for k in 0..200_u64 {
+        let draw = |i: u64| ((k * 7919 + i * 104_729 + 13) * 2_654_435_761 % 2003) as f64 - 1001.0;
+        let left: Vec<f64> = (0..8).map(draw).collect();
+        let right: Vec<f64> = (8..16).map(draw).collect();
+        let a = matmul(&left, &right, 4, 2, 4);
+        accepted += usize::from(lu_inverse(&a, 4).is_some());
+        let p = pseudoinverse(&a, 4, 4, || Ok::<(), ()>(()))
+            .unwrap()
+            .unwrap();
+        let apa = matmul(&matmul(&a, &p, 4, 4, 4), &a, 4, 4, 4);
+        for (x, y) in apa.iter().zip(&a) {
+            assert!((x - y).abs() < 1e-6, "{k}: {a:?}");
+        }
+        let ap = matmul(&a, &p, 4, 4, 4);
+        for (x, y) in ap.iter().zip(&transpose(&ap, 4, 4)) {
+            assert!((x - y).abs() < 1e-9, "{k}: {a:?}");
+        }
+    }
+    assert!(accepted > 20, "{accepted}");
+}
+
+#[test]
+fn matrix_pinv_charges_before_the_inverse_and_its_check() {
+    let src = "indicator('P')\na = matrix.new_float(10, 10, 0.0)\nfor i = 0 to 9\n    a.set(i, i, 2.0)\nplot(a.pinv().get(0, 0))\n";
+    let run = |limit| {
+        run_outcome(
+            src,
+            &[1.0],
+            &RunOptions {
+                max_instructions_per_bar: limit,
+                ..RunOptions::default()
+            },
+        )
+    };
+    // Without one of the two charges the script would fit in this limit.
+    let errors = run(3_000).errors;
+    assert_eq!(errors[0].kind, RuntimeErrorKind::InstructionLimitExceeded);
+    let out = run(4_000);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(floats(&out.plots[0].values), vec![Some(0.5)]);
+}
+
+#[test]
+fn matrix_pinv_rejects_missing_cells_and_charges_sweeps() {
+    let missing = "indicator('P')\na = matrix.new_float(2, 2, na)\nplot(a.pinv().get(0, 0))\n";
+    let outcome = run_outcome(missing, &[1.0], &RunOptions::default());
     assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::MatrixSingular);
+    let src = "indicator('P')\na = matrix.new_float(10, 10, 1.0)\nplot(a.pinv().get(0, 0))\n";
+    let starved = run_outcome(
+        src,
+        &[1.0],
+        &RunOptions {
+            max_instructions_per_bar: 1_500,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(
+        starved.errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    assert!((run_plot(src, &[1.0])[0].unwrap() - 0.01).abs() < 1e-12);
 }
 
 #[test]
@@ -24449,6 +25971,83 @@ fn timeframe_period_and_isdaily_default_to_one_day() {
 }
 
 #[test]
+fn tick_chart_predicates_check_the_whole_timeframe() {
+    let source = concat!(
+        "indicator(\"Ticks\")\n",
+        "plot(timeframe.isticks ? 1 : 0)\n",
+        "plot(timeframe.isintraday ? 1 : 0)\n",
+        "plot(timeframe.isdaily or timeframe.isweekly or timeframe.ismonthly or timeframe.isdwm ? 1 : 0)\n",
+        "plot(timeframe.isseconds or timeframe.isminutes ? 1 : 0)\n",
+        "plot(timeframe.multiplier)\n",
+        "plot(timeframe.isticks[1] ? 1 : 0)\n",
+        "plot(timeframe.period == \"10t\" and timeframe.main_period == \"10t\" ? 1 : 0)\n",
+        "plot(time)\nplot(year(time))\nplot(time_close)\n",
+    );
+    let program = compile(source);
+    for (tf, count) in [
+        ("T", 1.0),
+        ("1T", 1.0),
+        ("10T", 10.0),
+        ("100T", 100.0),
+        ("1000T", 1000.0),
+        (" 10t ", 10.0),
+    ] {
+        let mut data = data_from_close(&[1.0, 2.0]);
+        data.timeframe = tf.into();
+        data.time = vec![1_704_067_200_000, 1_704_067_200_013];
+        data.time_close = vec![1_704_067_200_009, 1_704_067_200_034];
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{tf:?}: {:?}", outcome.errors);
+        for (lane, expected) in [1.0, 1.0, 0.0, 0.0, count].into_iter().enumerate() {
+            assert_eq!(
+                floats(&outcome.plots[lane].values),
+                vec![Some(expected); 2],
+                "{tf:?} lane {lane}"
+            );
+        }
+        assert_eq!(floats(&outcome.plots[5].values), [Some(0.0), Some(1.0)]);
+        let text = if tf == " 10t " { 1.0 } else { 0.0 };
+        assert_eq!(floats(&outcome.plots[6].values), vec![Some(text); 2]);
+        assert_eq!(
+            floats(&outcome.plots[7].values)[1],
+            Some(1_704_067_200_013.0)
+        );
+        assert_eq!(floats(&outcome.plots[8].values)[1], Some(2024.0));
+        assert_eq!(
+            floats(&outcome.plots[9].values)[1],
+            Some(1_704_067_200_034.0)
+        );
+    }
+    for tf in [
+        "",
+        "0T",
+        "2T",
+        "11T",
+        "99T",
+        "101T",
+        "1001T",
+        "1TT",
+        "01T",
+        "+1T",
+        "1 T",
+        "1.0T",
+        "badT",
+        "999999999999999999999T",
+        "60",
+        "10S",
+        "1D",
+        "1W",
+        "1M",
+    ] {
+        assert_eq!(
+            plot_one_bar_tf("indicator(\"T\")\nplot(timeframe.isticks ? 1 : 0)\n", tf)[0],
+            Some(0.0),
+            "{tf:?}"
+        );
+    }
+}
+
+#[test]
 fn timeframe_predicates_track_the_chart_timeframe() {
     // A 30-second intraday timeframe: isseconds/isintraday true, multiplier 30.
     assert_eq!(
@@ -24492,7 +26091,7 @@ fn timeframe_predicates_track_the_chart_timeframe() {
         )[0],
         Some(1.0)
     );
-    // No tick timeframes: isticks is always false.
+    // The default chart is daily.
     assert_eq!(
         plot_one_bar("indicator(\"T\")\nplot(timeframe.isticks ? 1.0 : 0.0)\n")[0],
         Some(0.0)
@@ -25025,6 +26624,68 @@ fn syminfo_string_reads_default_and_host_supplied() {
 }
 
 #[test]
+fn session_names_default_on_omission_and_preserve_host_values() {
+    use crate::SymInfo;
+    use serde_json::json;
+
+    assert_eq!(SymInfo::default().session, "regular");
+    let program = compile(
+        r#"//@version=6
+indicator("Named session")
+plot(syminfo.session == session.regular ? 1 : 0)
+plot(syminfo.session == session.extended ? 1 : 0)
+plot(str.length(syminfo.session))
+"#,
+    );
+    for (fields, expected) in [
+        (json!({}), "regular"),
+        (json!({"session_hours": "0900-1600:23456"}), "regular"),
+        (json!({"session": "extended"}), "extended"),
+        (json!({"session": "us_regular"}), "us_regular"),
+        (json!({"session": "24h"}), "24h"),
+        (json!({"session": "EXTENDED"}), "EXTENDED"),
+        (json!({"session": ""}), ""),
+    ] {
+        let mut data = data_from_close(&[1.0]);
+        data.syminfo = serde_json::from_value(fields).unwrap();
+        assert_eq!(data.syminfo.session, expected);
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.plots.len(), 3);
+        for (plot, value) in outcome.plots.iter().zip([
+            f64::from(expected == "regular"),
+            f64::from(expected == "extended"),
+            f64::from(u32::try_from(expected.len()).unwrap()),
+        ]) {
+            assert_eq!(floats(&plot.values), vec![Some(value)], "{expected:?}");
+        }
+    }
+}
+
+#[test]
+fn session_names_are_exact_strings_in_inputs_and_ticker_ids() {
+    let program = compile(
+        r#"//@version=6
+indicator("Session names")
+s = input.string(session.regular, options=[session.regular, session.extended])
+plot(s == "regular" and session.extended == "extended" ? 1 : 0)
+plot(session.regular != "session.regular" and session.extended != "EXTENDED" ? 1 : 0)
+plot(ticker.new("X", "Y", session.regular) == ticker.new("X", "Y", "regular") ? 1 : 0)
+plot(ticker.modify("X:Y", session.extended) == ticker.modify("X:Y", "extended") ? 1 : 0)
+plot(ticker.new("X", "Y", syminfo.session) == ticker.new("X", "Y", "us_regular") ? 1 : 0)
+"#,
+    );
+    let mut data = data_from_close(&[1.0]);
+    data.syminfo.session = "us_regular".into();
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.plots.len(), 5);
+    for plot in &outcome.plots {
+        assert_eq!(floats(&plot.values), vec![Some(1.0)]);
+    }
+}
+
+#[test]
 fn syminfo_numeric_reads_defaults() {
     // mintick default 0.01; minmove 1; pricescale 100; pointvalue/mincontract 1.
     assert_eq!(
@@ -25121,7 +26782,7 @@ fn timestamp_timezone_overload_shifts_wall_clock() {
         plot_one_bar("indicator(\"T\")\nplot(timestamp(\"UTC-5\", 2021, 1, 1, 0, 0))\n")[0],
         Some(expected)
     );
-    // Bare "UTC" is offset 0, so it matches the UTC overload.
+    // Bare "UTC" is offset 0, matching this test feed's exchange.
     assert_eq!(
         plot_one_bar("indicator(\"T\")\nplot(timestamp(\"UTC\", 2021, 1, 1, 0, 0))\n")[0],
         Some(1_609_459_200_000.0)
@@ -25586,7 +27247,7 @@ fn timestamp_is_na_when_any_calendar_intermediate_overflows() {
 fn calendar_function_forms_decompose_a_timestamp() {
     // The function forms year()/month()/... over an arbitrary
     // epoch-ms `time` built with timestamp(). timestamp(2021, 6, 15) is
-    // 2021-06-15T00:00:00Z (UTC overload). year==2021, month==6, dayofmonth==15,
+    // 2021-06-15T00:00:00Z on the default UTC exchange. year==2021, month==6, dayofmonth==15,
     // hour/minute/second==0. 2021-06-15 is a Tuesday -> dayofweek 3 (Sunday=1).
     let src = concat!(
         "indicator(\"CF\")\n",
@@ -28788,6 +30449,55 @@ fn runtime_median_selection_matches_the_sorted_window_at_changing_lengths() {
         }
     }
     assert!(checked > 700, "checked {checked}");
+}
+
+#[test]
+fn drawing_id_equality_requires_two_live_ids_and_compares_identity() {
+    for (kind, constructor) in [
+        ("line", "line.new(bar_index, close, bar_index + 1, open)"),
+        ("label", "label.new(bar_index, close, \"a\")"),
+    ] {
+        let delete = format!("{kind}.delete(alias)");
+        for retire in [delete.as_str(), constructor] {
+            let source = format!(
+                r#"//@version=6
+indicator("IDs", max_lines_count=2, max_labels_count=2)
+var original = {constructor}
+var alias = original
+var other = original.copy()
+var cache = array.from(original)
+var {kind} absent = na
+if bar_index == 2
+    {retire}
+plot(original == alias ? 1 : 0)
+plot(cache.get(0) != other ? 1 : 0)
+plot(other != original ? 1 : 0)
+plot(original == original[1] ? 1 : 0)
+plot(original != alias or original == other ? 1 : 0)
+plot(absent != original or original != absent or absent == absent ? 1 : 0)
+plot(other == other ? 1 : 0)
+plot(na(original) ? 1 : 0)
+"#
+            );
+            let result = run_outcome(&source, &[1., 2., 3., 4.], &RunOptions::default());
+            assert!(result.errors.is_empty(), "{retire}: {:?}", result.errors);
+            let live = [1., 1., 0., 0.];
+            let expected = [
+                live,
+                live,
+                live,
+                [0., 1., 0., 0.],
+                [0.; 4],
+                [0.; 4],
+                [1.; 4],
+                [0., 0., 1., 1.],
+            ];
+            assert_eq!(result.plots.len(), expected.len());
+            for (i, (plot, values)) in result.plots.iter().zip(expected).enumerate() {
+                assert_eq!(floats(&plot.values), values.map(Some), "{retire}, plot {i}");
+            }
+        }
+    }
 }
 
 #[test]
