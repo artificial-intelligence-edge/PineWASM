@@ -829,12 +829,15 @@ acted on only when a site reading it executes, as in the interpreter:
 - a chart-relative lane (`""`, `timeframe.period`, or a timeframe input
   that selects `""`): each bar is its own bucket, whatever the session or
   timezone, as in the interpreter;
-- a literal no longer than the chart's timeframe: never refused, whatever
-  the session or timezone. It still groups on its own grid, so a literal
-  equal to the chart period puts two bars that open within one slot of that
-  grid in one bucket, at the exchange's offset at the first bar, as the
-  interpreter does. Under a timezone the module does not carry it groups on
-  UTC;
+- a `request.security` timeframe equal to the chart's: each bar is its own
+  bucket as well, whatever the session or timezone. The interpreter does the
+  same unless its host supplies requested bars or closes for that timeframe,
+  which a request to a module does not carry;
+- any other fixed width no longer than the chart's timeframe, and a
+  `time(timeframe)` or `timeframe.change` on the chart's own: never refused,
+  whatever the session or timezone. It groups on its own grid, at the
+  exchange's offset at the first bar. Under a timezone the module does not
+  carry it groups on UTC;
 - a fixed offset or a carried zone, with buckets the session settles
   (`docs/runtime.md`'s table, without a `tradingDay` lane, which requests do
   not carry): each bar's open read on the exchange's clock at that instant,
@@ -902,8 +905,10 @@ the evaluation fails with the interpreter's `timeframe close time exceeds the
 i64 timestamp range` error, whether or not a site reading the lane runs. The
 interpreter refuses such a request before any script runs.
 
-Each calendar lane then decides, in this order, mirroring the interpreter's
-`bucket_refusal_with`:
+A request for the chart's own calendar (`W` on a `1W` chart, `M` on a `1M`
+chart) then reads each bar as its own bucket. It is never refused, whatever
+the session or timezone. Each other calendar lane decides, in this order,
+mirroring the interpreter's `bucket_refusal_with`:
 
 - a weekly request on a monthly chart stops with status 18,
   `Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks`.
@@ -913,10 +918,7 @@ Each calendar lane then decides, in this order, mirroring the interpreter's
   13, as the interpreter stops such a request. A fixed width below the chart
   is left to the host (`request_timeframes`), but a calendar lane refuses it;
 - a timezone that is neither a fixed offset nor a carried zone: status 17,
-  even for the chart's own calendar, because every calendar bucket follows
-  the exchange's date;
-- the chart's own calendar (`W` on a `1W` chart, `M` on a `1M` chart): never
-  refused, whatever the session;
+  because these buckets follow the exchange's date;
 - otherwise grouped when the session is `24x7` (or `0000-0000`), absent on a
   UTC exchange, or within one local day, and status 16 for anything else.
   This holds whatever the chart's length: unlike a fixed width, a calendar
@@ -1388,8 +1390,9 @@ from the interpreter:
 
 - A chart-relative request (`""`, `timeframe.period`, or a timeframe input
   that selects `""`) reads the chart's own bars, each bar its own bucket, on
-  both routes. A literal timeframe groups on its own grid on both routes (see
-  "The exchange clock and session"). The interpreter's error for a request
+  both routes. So does an explicit timeframe equal to the chart's, except
+  that the interpreter uses the requested bars or closes that its host
+  supplies for that timeframe. The interpreter's error for a request
   below the chart timeframe cannot be raised: such a request resamples into
   its own narrower buckets, which on regular bars reads the chart bar itself.
   A host can find such requests before a run from `request_timeframes` in

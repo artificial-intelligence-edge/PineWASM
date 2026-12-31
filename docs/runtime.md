@@ -2456,8 +2456,9 @@ property of the chart and names the chart's own, such as
 `timeframe.period`, read the chart's own bars, as `timeframe.period` does. A
 timeframe names the chart's own when it has the same length and the same calendar
 unit, as `"1D"` has on a chart `D`. A literal, an input and a choice among them
-that name the chart's period still group the bars on that timeframe's grid
-(`a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars`).
+that name the chart's period read the chart's own bars too
+(`a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars`), unless the
+host supplies `requestBars` or `requestTimeClose` for that timeframe.
 
 **The chart's own symbol.** A worked-out symbol is the chart's when it is `na`,
 `""`, or exactly `syminfo.tickerid`, `syminfo.prefix + ":" + syminfo.ticker` or
