@@ -1876,7 +1876,8 @@ pub struct StrategyInfo {
     /// Request lower-timeframe intrabars for historical fill simulation.
     #[serde(default)]
     pub use_bar_magnifier: bool,
-    /// On synthetic charts, request host-supplied standard OHLC for fills.
+    /// Fill orders at the bars' actual prices when the host supplies them
+    /// (`MarketData.standardOhlc`).
     #[serde(default)]
     pub fill_orders_on_standard_ohlc: bool,
     /// Allow dynamic request.* arguments and local-scope request calls.

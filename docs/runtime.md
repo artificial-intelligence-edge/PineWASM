@@ -450,6 +450,9 @@ selects `""`, or a
 that is the chart's own) reads the chart's own bars and does not read either lane.
 Realtime append requires rebuilding the complete snapshot. — **verified**:
 `security_uses_complete_host_htf_bars_when_chart_history_is_sparse`.
+- [`standardOhlc`](#actual-prices-for-orders) — optional actual prices of a
+  Heikin Ashi chart's bars, for the orders of a strategy that sets
+  `fill_orders_on_standard_ohlc`.
 - [`requestFeeds`](#prices-selected-on-each-execution) — optional bars for
   named symbols, keyed by symbol and timeframe, for price requests whose
   symbol or timeframe can change during a run.
@@ -1398,6 +1401,7 @@ The defaults in this table are PineWASM's own choices.
 | `currency`                | `"NONE"`    | metadata only                                                                                                          |
 | `margin_long`             | `0.0`       | metadata only                                                                                                          |
 | `margin_short`            | `0.0`       | metadata only                                                                                                          |
+| `fill_orders_on_standard_ohlc` | `false` | honored when the host supplies `standardOhlc` ([actual prices for orders](#actual-prices-for-orders))                  |
 
 With `calc_on_order_fills = true`, multiple fills on one tick trigger a
 single extra calculation. The broker keeps the fills. The script rolls back
@@ -1450,6 +1454,49 @@ calls lower to the `ORDER` opcode (see docs/ir.md). Ordering per bar `N`:
    placed fill at bar `N`'s **close**.
 4. Record the bar's equity: `initial_capital + realized + open PnL` marked to
    the close.
+
+The bar is the chart's own bar, unless the strategy uses
+[actual prices](#actual-prices-for-orders).
+
+#### Actual prices for orders
+
+The bars of a Heikin Ashi chart are averages, so nobody could trade at their
+prices. [`fill_orders_on_standard_ohlc=true`](https://www.tradingview.com/pine-script-reference/v6/#fun_strategy)
+makes a strategy on such a chart fill its orders at the actual prices. The host
+supplies them as `MarketData.standardOhlc`: four arrays, `open`, `high`, `low`
+and `close`, with one entry for each chart bar. The host override
+`strategy.fillOrdersOnStandardOhlc` replaces the script's setting.
+
+- Without `standardOhlc`, orders fill at the chart's bars, and there is no
+  message. With the setting off, and for an indicator, the prices have no
+  effect.
+- The script still sees the chart's bars: `open`, `high`, `low`, `close`,
+  their history, `ta.*` and requests do not change. An order price that the
+  script takes from a Heikin Ashi bar can therefore already be past the actual
+  price, and then the order fills at once.
+- All broker work uses the actual prices, not only the fills: the check of
+  limits and stops, order sizes in cash or percent, open profit, equity,
+  drawdown, run-up, margin and the risk rules (**assumed**).
+- Both bars have the same four steps, and each has its own order of high and
+  low. A script that runs inside a bar sees step 3 of the chart's bar while the
+  broker is at step 3 of the actual bar (**assumed**). A calculation after a
+  fill still sees the whole chart bar.
+- An immediate close fills at the actual price of the current step
+  (**assumed**).
+- A price can be missing (`null` or `NaN`) only on a bar whose chart `close` is
+  missing (**assumed**). Such a bar behaves like a chart bar without prices.
+  Any other missing price, an infinite price and an array of another length are
+  `MalformedMarketData`, also when the run does not use the prices.
+- PineWASM does not check the chart type during the run (**assumed**). Supply
+  `standardOhlc` only for a Heikin Ashi chart.
+
+For the same rules on live ticks, see
+[Realtime tick execution](#realtime-tick-execution). The tests are in
+`crates/pinewasm_compiler/tests/standard_ohlc_fills.rs`, among them
+`a_script_that_reads_no_price_runs_as_on_the_actual_bars`. The
+`chart_strategies_fill_at_standard_prices_like_the_interpreter` test in
+`crates/pinewasm_aot/tests/differential.rs` holds compiled chart modules to the
+same results.
 
 #### Fill-rule assumptions table
 
@@ -1715,8 +1762,8 @@ the script through indexed accessor functions:
   `entry_bar_index`/`exit_bar_index`, `entry_time`/`exit_time` (the bar's epoch
   ms, mapped through the feed's time axis), `entry_id`/`exit_id`,
   `entry_comment`/`exit_comment`. Open-trade `profit` is marked to the current
-  close; `max_runup`/`max_drawdown` track the best/worst per-lot excursion using
-  each bar's high/low and are preserved onto closed trades. The corresponding
+  close, or to the [actual close](#actual-prices-for-orders) when orders fill at actual prices; `max_runup`/`max_drawdown` track the best/worst per-lot excursion using
+  the high/low of the same bars and are preserved onto closed trades. The corresponding
   `profit_percent`, `max_runup_percent`, and `max_drawdown_percent` accessors
   divide those account-currency amounts by entry notional and multiply by 100.
   Accessors are `CALL_PURE` tags (no new opcode) and, like the getters, are
@@ -1946,8 +1993,14 @@ price update. A tick's `bar_index` must be either the last committed bar
 index is a structured `InvalidProgram` error (not a panic). While a bar is
 open, the only valid index is that bar: a tick that would re-run or append
 another bar before the open bar's `is_bar_close` tick is the same error, so an
-open bar is never abandoned uncommitted. For each tick the
-driver:
+open bar is never abandoned uncommitted.
+
+A tick can also carry `standard_ohlc`, the [actual prices](#actual-prices-for-orders)
+of its bar so far. When orders fill at actual prices, a tick without them stops
+the run. A tick that has them stops the run when the history has none. Both are
+`MalformedMarketData`, before the tick changes anything (**assumed**). Runs that
+do not use actual prices ignore the field
+(`a_run_on_actual_prices_needs_them_on_every_tick`). For each tick the driver:
 
 1. **Opens or re-runs the bar.** The first tick on a bar opens it: it appends
    a bar if `bar_index == bars`, carries persistent (`var`/`varip`) slots

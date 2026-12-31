@@ -14587,6 +14587,99 @@ if bar_index == 377
 plot(strategy.equity)
 ";
 
+/// The Heikin Ashi chart of `data`, with the bars of `data` as its actual
+/// prices.
+fn heikin_ashi_chart(data: &MarketData) -> MarketData {
+    let mut chart = data.clone();
+    let mut previous = None;
+    for bar in 0..data.bars() {
+        let (o, h, l, c) = (
+            data.open[bar],
+            data.high[bar],
+            data.low[bar],
+            data.close[bar],
+        );
+        let open = previous.unwrap_or(f64::midpoint(o, c));
+        let close = (o + h + l + c) / 4.0;
+        chart.open[bar] = open;
+        chart.high[bar] = h.max(open).max(close);
+        chart.low[bar] = l.min(open).min(close);
+        chart.close[bar] = close;
+        previous = Some(f64::midpoint(open, close));
+    }
+    chart.standard_ohlc = Some(pinewasm_vm::StandardOhlc {
+        open: data.open.clone(),
+        high: data.high.clone(),
+        low: data.low.clone(),
+        close: data.close.clone(),
+    });
+    chart
+}
+
+/// Every chart strategy, on a Heikin Ashi chart whose orders fill at the
+/// actual prices.
+#[test]
+fn chart_strategies_fill_at_standard_prices_like_the_interpreter() {
+    let choose = |fill_orders_on_standard_ohlc| RunOptions {
+        strategy: pinewasm_vm::StrategyRunOverrides {
+            fill_orders_on_standard_ohlc,
+            ..pinewasm_vm::StrategyRunOverrides::default()
+        },
+        ..RunOptions::default()
+    };
+    let data = heikin_ashi_chart(&walk_data(400, 11));
+    for (name, source) in CHART_STRATEGIES {
+        let program = compile_csil(source);
+        let standard = strategy_run_matches(&program, &data, &choose(Some(true)), name);
+        let own = strategy_run_matches(&program, &data, &choose(None), name);
+        assert_ne!(
+            format!("{:?}", standard.strategy),
+            format!("{:?}", own.strategy),
+            "{name}: the prices must matter"
+        );
+        let mut short = choose(Some(true));
+        short.max_bars = Some(137);
+        strategy_run_matches(&program, &data, &short, name);
+    }
+    strategy_run_matches(
+        &compile_csil(CHART_STOPS),
+        &data,
+        &choose(Some(true)),
+        "stopped by an error",
+    );
+}
+
+/// A reset host fills at the actual prices again, and refuses malformed ones
+/// again even when the run does not use them.
+#[test]
+fn a_reset_host_keeps_its_standard_prices() {
+    let program = compile_csil(CHART_BRACKETS);
+    let aot = compile_program(&program).expect("lowers natively");
+    let mut data = heikin_ashi_chart(&walk_data(200, 3));
+    let mut options = RunOptions::default();
+    options.strategy.fill_orders_on_standard_ohlc = Some(true);
+    let expected = run(&program, &data, &options);
+    let host = fresh_vm_host(&aot, &program, &data, &options);
+    let (first, host) = run_aot_with_host(&aot, &program, &data, &options, host);
+    assert_strategy_match(&expected, &first, "first run");
+    let mut host = host.expect("a host-broker module imports host.vm");
+    host.reset();
+    let (second, _) = run_aot_with_host(&aot, &program, &data, &options, Some(host));
+    assert_strategy_match(&expected, &second, "after reset");
+
+    data.standard_ohlc.as_mut().unwrap().low.truncate(120);
+    let mut host = fresh_vm_host(&aot, &program, &data, &RunOptions::default()).expect("host");
+    assert_eq!(
+        host.strategy_refusal(),
+        Some("the market data is malformed")
+    );
+    host.reset();
+    assert_eq!(
+        host.strategy_refusal(),
+        Some("the market data is malformed")
+    );
+}
+
 /// A run a runtime error stops keeps the interpreter's strategy results:
 /// the error bar's order phase ran, its script did not finish, and the
 /// equity and trades end where the interpreter's do.

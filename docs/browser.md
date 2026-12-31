@@ -163,8 +163,8 @@ version-skewed programs before running them.
 
 `MarketData` requires equal-length `open`, `high`, `low`, `close`, and `volume`
 arrays. Optional fields include `mintick`, `time`, `timeClose`,
-`requestTimeClose`, `requestBars`, `requestFeeds`, `tradingDay`, `timeframe`,
-`syminfo`, and explicit host tables for supported `request.*` and footprint
+`requestTimeClose`, `requestBars`, `requestFeeds`, `standardOhlc`,
+`tradingDay`, `timeframe`, `syminfo`, and explicit host tables for supported `request.*` and footprint
 interfaces. When `time` is absent, the VM creates a deterministic daily lane;
 when present, it must be strictly increasing and bar-aligned.
 `syminfo.timezone` must be a fixed offset (`"UTC-5"`) or an IANA name
@@ -1022,7 +1022,36 @@ a ticker ID. Like the chart colors, the chart type is fixed when the script is
 compiled. Include it in compiled-program cache keys and compile again when it
 changes.
 
+### Actual prices for Heikin Ashi orders
+
 Strategy orders fill at the prices of the supplied bars for every chart type.
 A strategy that sets `fill_orders_on_standard_ohlc=true` asks for fills at the
-actual prices on a Heikin Ashi chart. PineWASM has only the supplied bars, so
-that setting has no effect and gives no message.
+actual prices on a Heikin Ashi chart. The host supplies those prices next to
+the chart's own bars, one entry for each bar:
+
+```ts
+const data: MarketData = {
+  open: [104, 103.625], high: [110, 114], low: [95, 103.625], close: [103.25, 109.25],
+  volume: [1, 1],
+  standardOhlc: {
+    open: [100, 107], high: [110, 114], low: [95, 105], close: [108, 111],
+  },
+};
+```
+
+An order from the first bar then fills at 107. The script still reads the
+Heikin Ashi bars. The `strategy.fillOrdersOnStandardOhlc` run option replaces
+the script's setting.
+
+- Without `standardOhlc`, the setting has no effect and gives no message.
+- With the setting off, and for an indicator, `standardOhlc` has no effect.
+  It is still checked.
+- Send `standardOhlc` only for a Heikin Ashi chart, whose bars match the
+  standard bars one to one. PineWASM does not check the chart type during a
+  run.
+- A live `Tick` carries the actual prices of its bar as
+  `standardOhlc: { open, high, low, close }`. A run that uses the prices needs
+  them on every tick.
+
+See [actual prices for orders](runtime.md#actual-prices-for-orders) for the
+rules.

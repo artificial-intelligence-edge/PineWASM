@@ -3555,6 +3555,61 @@ fn nested_market_data_and_run_options_are_rejected_before_vm_cloning() {
 }
 
 #[test]
+fn standard_prices_are_included_in_the_preallocation_budget() {
+    let program = compile("strategy(\"M\", fill_orders_on_standard_ohlc=true)\nplot(close)\n");
+    let plain = data_from_close(&[1.0, 2.0, 3.0]);
+    let with_prices = crate::MarketData {
+        standard_ohlc: Some(crate::StandardOhlc {
+            open: plain.open.clone(),
+            high: plain.high.clone(),
+            low: plain.low.clone(),
+            close: plain.close.clone(),
+        }),
+        ..plain.clone()
+    };
+    let bytes = |data: &crate::MarketData, options: &RunOptions| {
+        let ring = program.history_ring() as usize;
+        crate::vm_preallocation_bytes(&program, data, options, data.bars(), ring).unwrap()
+    };
+    let options = RunOptions::default();
+    let exact = bytes(&with_prices, &options);
+    // Four numbers for each of the three bars.
+    assert_eq!(exact - bytes(&plain, &options), 4 * 8 * 3);
+
+    let limited = |max_vm_bytes_per_run| RunOptions {
+        max_vm_bytes_per_run,
+        ..RunOptions::default()
+    };
+    assert!(run(&program, &with_prices, &limited(exact))
+        .errors
+        .is_empty());
+    let refused = run(&program, &with_prices, &limited(exact - 1));
+    assert_eq!(
+        refused.errors[0].kind,
+        RuntimeErrorKind::VmMemoryLimitExceeded
+    );
+
+    // A live tick can append a bar, which has four more numbers too.
+    let live = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: vec![tick(3, 4.0, true), tick(4, 5.0, true)],
+        }),
+        ..RunOptions::default()
+    };
+    assert_eq!(
+        bytes(&with_prices, &live) - bytes(&plain, &live),
+        4 * 8 * (3 + 2)
+    );
+    let mut vm = crate::Vm::new(&program, &with_prices, &options).unwrap();
+    let grown = vm.realtime_append_reservation_bytes(false).unwrap();
+    vm.data.standard_ohlc = None;
+    assert_eq!(
+        grown - vm.realtime_append_reservation_bytes(false).unwrap(),
+        4 * 8
+    );
+}
+
+#[test]
 fn realtime_trace_is_included_in_the_preallocation_budget() {
     let program = compile("indicator(\"RT\")\nplot(close)\n");
     let data = data_from_close(&[1.0]);
@@ -3570,6 +3625,7 @@ fn realtime_trace_is_included_in_the_preallocation_budget() {
                 time: 1_577_923_200_000,
                 trading_day: None,
                 is_bar_close: true,
+                standard_ohlc: None,
             }],
         }),
         realtime_trace: true,
@@ -3623,6 +3679,7 @@ fn realtime_preallocation_reserves_synthesized_identity_lanes() {
             time: next_time,
             trading_day: Some(synthetic.fallback_trading_day_for_time(next_time)),
             is_bar_close: true,
+            standard_ohlc: None,
         }],
     };
     let options = RunOptions {
@@ -8855,6 +8912,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         time: crate::SYNTHETIC_EPOCH_MS + bar_index as i64 * crate::MS_PER_DAY,
         trading_day: None,
         is_bar_close,
+        standard_ohlc: None,
     }
 }
 
@@ -8882,6 +8940,7 @@ fn realtime_trading_day_uses_tick_identity_on_append_and_preserves_existing_reru
                         time: 1_700_006_400_000,
                         trading_day: Some(1_699_920_000_000),
                         is_bar_close: true,
+                        standard_ohlc: None,
                     },
                     Tick {
                         bar_index: 2,
@@ -8893,6 +8952,7 @@ fn realtime_trading_day_uses_tick_identity_on_append_and_preserves_existing_reru
                         time: derived_time,
                         trading_day: None,
                         is_bar_close: true,
+                        standard_ohlc: None,
                     },
                 ],
             }),
@@ -26772,6 +26832,7 @@ fn profile_accumulates_across_realtime_ticks() {
                     time: 0,
                     trading_day: None,
                     is_bar_close: false,
+                    standard_ohlc: None,
                 },
                 Tick {
                     bar_index: 1,
@@ -26783,6 +26844,7 @@ fn profile_accumulates_across_realtime_ticks() {
                     time: 0,
                     trading_day: None,
                     is_bar_close: true,
+                    standard_ohlc: None,
                 },
             ],
         }),
