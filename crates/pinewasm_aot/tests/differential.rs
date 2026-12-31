@@ -16528,3 +16528,31 @@ fn ordered_collection_helpers_in_loop_headers_match_the_interpreter() {
         assert_eq!(outcome.plots[1].values, vec![Value::Float(3.0); 8]);
     }
 }
+
+#[test]
+fn interleaved_random_seeds_keep_their_positions_across_host_calls() {
+    let data = synthetic_data(65);
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Random streams")
+plot(math.random(0, 1, 7))
+plot(math.random())
+plot(math.random(0, 1, bar_index % 5))
+plot(math.random(0, 1, 7))
+"#,
+    );
+    let outcome = differential_program(&program, &data, "interleaved seeds");
+    let solo = compile_csil("indicator('Solo')\nplot(math.random(0, 1, 7))\n");
+    let expected = run(&solo, &synthetic_data(130), &RunOptions::default());
+    assert!(expected.errors.is_empty());
+    for bar in 0..data.bars() {
+        assert_eq!(
+            outcome.plots[0].values[bar],
+            expected.plots[0].values[2 * bar]
+        );
+        assert_eq!(
+            outcome.plots[3].values[bar],
+            expected.plots[0].values[2 * bar + 1]
+        );
+    }
+}

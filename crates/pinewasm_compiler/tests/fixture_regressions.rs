@@ -50,7 +50,8 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
     // bit for bit; every other fixture lane is unchanged.
     plot("ta accumulator", 60, 0x4144_487c_d6d8_4e7d),
     plot("ta checks passed", 60, 0x40a3_3800_0000_0000),
-    plot("math_str_color_acc", 60, 0x40fe_1187_430f_b32e),
+    // The two seed-7 calls advance one stream, the seed-3 call another.
+    plot("math_str_color_acc", 60, 0x40fe_1070_d975_06a0),
     // This script checks color.blue against #2196F3, but PineWASM's built-in
     // color.blue is #2962FF, so that condition is false. Two fractional const
     // color.t conditions are also false: numeric defaults truncate RGB 0.4 to 0
@@ -75,7 +76,8 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
     // A boolean marker keeps a complete zero/one numeric lane. Only its
     // final true value draws a marker; false does not become numeric na.
     plot("context_constants_last", 60, 0x3ff0_0000_0000_0000),
-    plot("gap 2-05 accumulator", 60, 0x40b8_42a9_a7e0_7898),
+    // The five unseeded calls consume consecutive default draws on each bar.
+    plot("gap 2-05 accumulator", 60, 0x40b8_2e8d_232d_064a),
     plot("gap 2-05 checks", 60, 0x402e_0000_0000_0000),
     plot("gap acc", 60, 0x40c2_fc00_0000_0000),
     plot("gap checks", 60, 0x4014_0000_0000_0000),
