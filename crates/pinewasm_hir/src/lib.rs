@@ -3745,7 +3745,7 @@ pub enum HirExprKind {
     /// `y1 + (x - x1) * (y2 - y1) / (x2 - x1)` (linear interpolation,
     /// extrapolating outside the segment). A line whose x-coordinates are
     /// times stops the run with [`LINE_PRICE_ANCHOR_ERROR`]. `ty` is
-    /// `Type::Float`. An `na` receiver is a structured runtime error.
+    /// `Type::Float`. An `na` or deleted line gives `na`.
     LineGetPrice {
         obj: Box<HirExpr>,
         recv_slot: SeriesSlot,
