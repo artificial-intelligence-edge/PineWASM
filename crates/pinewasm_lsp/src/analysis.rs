@@ -17,6 +17,8 @@ use std::sync::OnceLock;
 
 use crate::text::LineIndex;
 
+mod annotations;
+
 pub const LANGUAGE_ID: &str = "pine";
 pub const SERVER_NAME: &str = "pinewasm";
 
@@ -197,6 +199,7 @@ pub struct DocumentAnalysis {
     tokens: Vec<Token>,
     once_keyword_starts: HashSet<u32>,
     symbols: Vec<LocalSymbol>,
+    documentation: annotations::Documentation,
     compile: CompileResult,
 }
 
@@ -211,27 +214,42 @@ impl DocumentAnalysis {
         // Navigation must honor the same source boundary as compilation. An
         // oversized open buffer still carries its E0001 diagnostic, but must
         // not build a second token stream or a parse-only symbol tree first.
-        let (symbols, tokens, once_keyword_starts) = if source.len() <= MAX_SOURCE_LEN {
-            let parsed = parse(&source);
-            (
-                collect_symbols(&parsed.program),
-                lex(&source).tokens,
-                parsed
-                    .once_keyword_spans
-                    .iter()
-                    .map(|span| span.start)
-                    .collect(),
-            )
-        } else {
-            (Vec::new(), Vec::new(), HashSet::new())
-        };
+        let line_index = LineIndex::new(source.clone());
+        let (symbols, tokens, once_keyword_starts, documentation) =
+            if source.len() <= MAX_SOURCE_LEN {
+                let parsed = parse(&source);
+                let mut collector = collect_symbols(&parsed.program);
+                let tokens = lex(&source).tokens;
+                collector.documentation.attach(
+                    &line_index,
+                    &tokens,
+                    &parsed.program,
+                    &collector.symbols,
+                );
+                (
+                    collector.symbols,
+                    tokens,
+                    parsed
+                        .once_keyword_spans
+                        .iter()
+                        .map(|span| span.start)
+                        .collect(),
+                    collector.documentation,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    HashSet::new(),
+                    annotations::Documentation::default(),
+                )
+            };
         let compiler_libraries: Vec<_> = libraries
             .iter()
             .map(|library| (library.import_path.clone(), library.source.clone()))
             .collect();
         let compile =
             compile_with_libraries(&source, &compiler_libraries, CompileOptions::default());
-        let line_index = LineIndex::new(source.clone());
         Self {
             source,
             file_name,
@@ -240,6 +258,7 @@ impl DocumentAnalysis {
             tokens,
             once_keyword_starts,
             symbols,
+            documentation,
             compile,
         }
     }
@@ -909,6 +928,7 @@ fn builtin_series_type(series: BuiltinSeries) -> Type {
 }
 
 struct SymbolCollector {
+    documentation: annotations::Documentation,
     symbols: Vec<LocalSymbol>,
     next_scope_id: u32,
 }
@@ -918,6 +938,7 @@ impl SymbolCollector {
         Self {
             symbols: Vec::new(),
             next_scope_id: 1,
+            documentation: annotations::Documentation::default(),
         }
     }
 
@@ -941,7 +962,7 @@ fn block_span(statements: &[Stmt]) -> Option<Span> {
     Some(statements.first()?.span().to(statements.last()?.span()))
 }
 
-fn collect_symbols(program: &ast::Program) -> Vec<LocalSymbol> {
+fn collect_symbols(program: &ast::Program) -> SymbolCollector {
     let mut collector = SymbolCollector::new();
     for item in &program.items {
         match item {
@@ -959,7 +980,18 @@ fn collect_symbols(program: &ast::Program) -> Vec<LocalSymbol> {
                 scope: LexicalScope::GLOBAL,
             }),
             Item::FuncDef(function) => {
-                let kind = if function.receiver.is_some() {
+                let kind = if let Some(receiver) = &function.receiver {
+                    let owner = receiver.describe();
+                    collector
+                        .documentation
+                        .receivers
+                        .insert(function.name.span.start, owner.clone());
+                    if let Some(parameter) = function.params.first() {
+                        collector
+                            .documentation
+                            .receivers
+                            .insert(parameter.name.span.start, owner);
+                    }
                     LocalSymbolKind::Method
                 } else {
                     LocalSymbolKind::Function
@@ -1071,7 +1103,7 @@ fn collect_symbols(program: &ast::Program) -> Vec<LocalSymbol> {
     collector
         .symbols
         .sort_by_key(|symbol| (symbol.span.start, symbol.span.end));
-    collector.symbols
+    collector
 }
 
 /// Parse-only symbol collection for cheap workspace-wide symbol search.
@@ -1080,7 +1112,7 @@ pub fn symbols_from_source(source: &str) -> Vec<LocalSymbol> {
     if source.len() > MAX_SOURCE_LEN {
         return Vec::new();
     }
-    collect_symbols(&parse(source).program)
+    collect_symbols(&parse(source).program).symbols
 }
 
 /// Resolve only exported top-level library declarations by their source name.
@@ -1103,9 +1135,14 @@ pub(crate) fn exported_symbol_from_source(source: &str, name: &str) -> Option<Lo
             _ => None,
         })
         .collect::<HashSet<_>>();
-    collect_symbols(&program).into_iter().find(|symbol| {
-        symbol.name == name && symbol.container.is_none() && exported_spans.contains(&symbol.span)
-    })
+    collect_symbols(&program)
+        .symbols
+        .into_iter()
+        .find(|symbol| {
+            symbol.name == name
+                && symbol.container.is_none()
+                && exported_spans.contains(&symbol.span)
+        })
 }
 
 fn collect_stmt_symbols(
@@ -1122,28 +1159,42 @@ fn collect_stmt_symbols(
                 span,
                 is_var,
                 is_varip,
-                ..
-            } => collector.symbols.push(LocalSymbol {
-                name: name.name.clone(),
-                kind: LocalSymbolKind::Variable,
-                detail: annotation.as_ref().map_or_else(
-                    || {
-                        if *is_varip {
-                            "varip series".to_string()
-                        } else if *is_var {
-                            "persistent series".to_string()
-                        } else {
-                            "series variable".to_string()
-                        }
-                    },
-                    |annotation| annotation.kind.describe(),
-                ),
-                span: name.span,
-                full_span: *span,
-                container: container.map(str::to_string),
-                signature: None,
-                scope,
-            }),
+                value,
+            } => {
+                collector
+                    .documentation
+                    .single_declarations
+                    .insert(name.span.start);
+                collector.symbols.push(LocalSymbol {
+                    name: name.name.clone(),
+                    kind: LocalSymbolKind::Variable,
+                    detail: annotation.as_ref().map_or_else(
+                        || {
+                            if let ast::Expr::Call { callee, .. } = value {
+                                if let Some(owner) = callee.name.strip_suffix(".new") {
+                                    collector
+                                        .documentation
+                                        .receivers
+                                        .insert(name.span.start, owner.to_owned());
+                                }
+                            }
+                            if *is_varip {
+                                "varip series".to_string()
+                            } else if *is_var {
+                                "persistent series".to_string()
+                            } else {
+                                "series variable".to_string()
+                            }
+                        },
+                        |annotation| annotation.kind.describe(),
+                    ),
+                    span: name.span,
+                    full_span: *span,
+                    container: container.map(str::to_string),
+                    signature: None,
+                    scope,
+                });
+            }
             Stmt::Destructure { targets, span, .. } => {
                 for target in targets {
                     collector.symbols.push(LocalSymbol {
