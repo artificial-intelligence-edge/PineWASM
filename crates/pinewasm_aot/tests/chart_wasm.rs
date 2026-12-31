@@ -3018,6 +3018,148 @@ fn chart_init_declines_a_request_that_does_not_fit() {
     );
 }
 
+/// Data the interpreter refuses, each made from a valid hourly feed.
+fn malformed_feeds(bars: usize) -> Vec<(&'static str, MarketData)> {
+    let hourly = hourly_data(bars);
+    let changed = |change: &dyn Fn(&mut MarketData)| {
+        let mut data = hourly.clone();
+        change(&mut data);
+        data
+    };
+    vec![
+        (
+            "a misspelled time zone",
+            changed(&|data| data.syminfo.timezone = "America/New_Yrk".into()),
+        ),
+        ("a short high lane", changed(&|data| data.high.truncate(3))),
+        ("a short time lane", changed(&|data| data.time.truncate(3))),
+        (
+            "times that go back",
+            changed(&|data| data.time[4] = data.time[2]),
+        ),
+        (
+            "session hours that are no session",
+            changed(&|data| data.syminfo.session_hours = "half past nine".into()),
+        ),
+        ("no tick size", changed(&|data| data.mintick = 0.0)),
+        (
+            "close times past the next open",
+            changed(&|data| {
+                data.time_close = data.time.iter().map(|open| open + 7_200_000).collect();
+            }),
+        ),
+        (
+            "requested bars with a short lane",
+            changed(&|data| {
+                let mut week = pinewasm_vm::RequestTimeframeBars {
+                    time: vec![data.time[0]],
+                    time_close: vec![data.time[0] + 604_800_000],
+                    open: vec![1.0],
+                    high: vec![1.0],
+                    low: vec![1.0],
+                    close: vec![1.0],
+                    volume: vec![1.0],
+                };
+                week.high.clear();
+                data.request_bars.insert("1W".into(), week);
+            }),
+        ),
+    ]
+}
+
+/// Hourly bars from 14:30 UTC on 2 January 2024, on the New York exchange.
+fn hourly_data(bars: usize) -> MarketData {
+    let mut data = synthetic_data(bars);
+    data.timeframe = "60".into();
+    data.syminfo.timezone = "America/New_York".into();
+    data.syminfo.session_hours = "24x7".into();
+    data.time = (0..bars as i64)
+        .map(|bar| 1_704_205_800_000 + bar * 3_600_000)
+        .collect();
+    data
+}
+
+/// `chartInit` checks the market data of every program as the interpreter
+/// does, and gives the interpreter's message as its reason. An indicator
+/// that ran over such data returned the hours of UTC for a misspelled zone
+/// and zeros for the bars a lane lacks.
+#[test]
+fn chart_init_refuses_the_market_data_the_interpreter_refuses() {
+    const BARS: usize = 6;
+    let options = RunOptions::default();
+    for (body, no_host_site) in [
+        ("indicator(\"Hour\")\nplot(hour)\n", false),
+        ("indicator(\"Mean\")\nplot(ta.sma(high, 2))\n", true),
+        (
+            "indicator(\"Week\")\nplot(request.security(syminfo.tickerid, \"1W\", high))\n",
+            false,
+        ),
+        (
+            "indicator(\"Text\")\nif barstate.islast\n    label.new(bar_index, high, str.tostring(high))\nplot(high)\n",
+            false,
+        ),
+        (
+            "strategy(\"Orders\")\nif bar_index == 2\n    strategy.entry(\"L\", strategy.long)\nplot(high)\n",
+            false,
+        ),
+    ] {
+        let program = compile_csil(&format!("//@version=6\n{body}"));
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        if no_host_site {
+            assert!(module.layout.host_sites.is_empty(), "{body}");
+        }
+        let loaded = Loaded::new(&module);
+        for (what, data) in malformed_feeds(BARS) {
+            let context = format!("{what}: {body}");
+            let reference = run(&program, &data, &options);
+            assert_eq!(reference.errors.len(), 1, "{context}");
+            assert_eq!(
+                reference.errors[0].kind,
+                pinewasm_vm::RuntimeErrorKind::MalformedMarketData,
+                "{context}"
+            );
+            let mut chart = Chart::instantiate(&loaded);
+            assert_eq!(chart.prepare(BARS), status::OK, "{context}");
+            assert_eq!(
+                chart.init(&request(&data, &options, BARS)),
+                Err(reference.errors[0].message.clone()),
+                "{context}"
+            );
+            assert_eq!(chart.run(), status::ABI_MISMATCH, "{context}");
+        }
+        let data = hourly_data(BARS);
+        let reference = run(&program, &data, &options);
+        assert!(reference.errors.is_empty(), "{body}: {:?}", reference.errors);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, BARS, body);
+        if body.contains("hour") {
+            // 14:30 UTC is 9:30 in New York in January.
+            assert_eq!(chart.plots[0], [9.0, 10.0, 11.0, 12.0, 13.0, 14.0]);
+        }
+    }
+}
+
+/// The interpreter checks the whole feed, also the part after `maxBars`, and
+/// so does `chartInit`.
+#[test]
+fn chart_init_checks_the_bars_after_a_cap() {
+    let program = compile_csil("//@version=6\nindicator(\"Cap\")\nplot(close)\n");
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let options = RunOptions {
+        max_bars: Some(3),
+        ..RunOptions::default()
+    };
+    let mut data = hourly_data(6);
+    data.time[5] = data.time[4];
+    let reference = run(&program, &data, &options);
+    let mut chart = Chart::new(&module);
+    assert_eq!(chart.prepare(3), status::OK);
+    assert_eq!(
+        chart.init(&request(&data, &options, 3)),
+        Err(reference.errors[0].message.clone())
+    );
+}
+
 /// The runtime's header constants are the compiler's.
 #[test]
 fn the_runtime_reads_the_header_the_compiler_writes() {

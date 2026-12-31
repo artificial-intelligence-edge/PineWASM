@@ -579,7 +579,10 @@ bars)` to `chartInit` (in a `chartAlloc` block), calls `run`, and reads the
 host's side of the result through `chartCommand`. An instance runs once.
 Pass the `runOptions` object itself to `chartRequestJson`: its `Map`-backed
 `inputs` and `externalSources` are encoded as objects there, which
-`JSON.stringify` would turn into `{}`. `chartInit` refuses `realtime` and
+`JSON.stringify` would turn into `{}`. `chartInit` refuses market data that
+`runProgram` refuses, such as an unknown `syminfo.timezone` or arrays of
+unequal length, with the ABI-mismatch status and the same message
+(`chartCommand(9)`). It also refuses `realtime` and
 `profile` runs with the ABI-mismatch status, so those runs stay on the
 interpreter. `bars` must equal `min(maxBars, data bars)`, and a non-finite
 value in an auxiliary lane (`requestData`, `requestBars`, `securityLowerTfData`,

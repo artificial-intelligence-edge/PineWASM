@@ -458,7 +458,10 @@ run whose closing tick would not show the script the supplied bar (a high or
 low that does not bound the bar's other prices, or is missing), makes the host
 refuse with that reason: the native run stops at its
 first host call with an ABI mismatch, and draining the strategy results fails
-the same way. A strategy module with no host site at all has no broker to drain
+the same way. An indicator's host refuses malformed market data at its first
+call too, with the interpreter's message. A module that never calls its host
+has no such check, so its loader sends malformed data to the interpreter
+itself (§6). A strategy module with no host site at all has no broker to drain
 and stays interpreter-hosted. The narrower standalone WebAssembly export can
 lower eligible strategy sources natively by linking the shared broker and
 emitting posture events. Other blockers are reported by `AotError` and recorded
@@ -1625,9 +1628,12 @@ call, which leaves the first run's results as they were. A loader that needs
 a second run instantiates the module again. The compiled
 `WebAssembly.Module` is what a host caches.
 
-`chartInit` first validates `data` with the same `MarketData::validate`
-check used by the interpreter and incremental sessions. It then declines,
-with status 6 and its reason as command 9, a request that lies outside the
+`chartInit` validates `data` with the same `MarketData::validate` check used
+by the interpreter and incremental sessions, for an indicator as for a
+strategy. It checks every bar of the feed, also those after `maxBars`. Data
+that fail are declined with status 6, and command 9 returns the message the
+interpreter gives for them. In the same way it declines, with its own
+reason, a request that lies outside the
 module's memory, whose `bars` differ from `prepare`'s or from
 `min(maxBars, data bars)`, a `realtime` or `profile` run, a `maxStackDepth`
 below the program's stack depth, a `maxVmBytesPerRun` below the default, a

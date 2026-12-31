@@ -17468,6 +17468,9 @@ pub(crate) struct AotVmState {
     /// The bar whose pre-body broker work has run and whose post-body work
     /// has not: every earlier bar is complete.
     broker_open: Option<usize>,
+    /// The interpreter's message for market data it rejects
+    /// ([`MarketData::validate`]), whatever the program.
+    data_refusal: Option<String>,
     /// Why this run's strategy cannot follow the native bar loop whatever
     /// bars it runs, when it cannot: a setting that recalculates the script
     /// ([`aot_strategy_refusal`]) or market data the interpreter rejects.
@@ -17590,12 +17593,14 @@ impl AotVmState {
                 &data.syminfo.currency,
             )
         });
-        // The broker reads every lane, so a feed the interpreter would reject
-        // (`MarketData::validate`) goes there for its structured error.
+        // Hosted instructions, linked requests and the broker read the data
+        // as checked, so a feed the interpreter would reject goes there for
+        // its structured error.
+        let data_refusal = data.validate().err().map(|error| error.message);
         let run_refusal = strategy_info.as_ref().and_then(|strategy| {
             aot_strategy_refusal(strategy).or_else(|| {
-                data.validate()
-                    .err()
+                data_refusal
+                    .as_ref()
                     .map(|_| "the market data is malformed")
             })
         });
@@ -17606,6 +17611,7 @@ impl AotVmState {
         AotVmState {
             broker,
             broker_open: None,
+            data_refusal,
             run_refusal,
             unshown_bar,
             module_roots: Vec::new(),
@@ -17788,6 +17794,12 @@ impl AotVmState {
         if let Some(vm) = self.parked.take() {
             vm.into_aot_state(self);
         }
+    }
+
+    /// The interpreter's message when it rejects this run's market data,
+    /// for an indicator as for a strategy.
+    pub(crate) fn data_refusal(&self) -> Option<&str> {
+        self.data_refusal.as_deref()
     }
 
     /// Why a strategy run over the first `bars` bars cannot follow the
