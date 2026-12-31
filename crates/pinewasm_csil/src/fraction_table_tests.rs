@@ -83,7 +83,7 @@ fn every_collection_function_has_a_decision() {
         seen += 1;
         func = next_collectionfunc(func);
     }
-    assert_eq!(seen, 113);
+    assert_eq!(seen, 115);
 }
 
 /// One instruction of every variant that pops at least one value. The
@@ -624,7 +624,9 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::MatrixPinv) => CollectionFunc::MatrixSort,
         Some(CollectionFunc::MatrixSort) => CollectionFunc::InternalDistanceScanEligible,
         Some(CollectionFunc::InternalDistanceScanEligible) => CollectionFunc::InternalDistanceScan,
-        Some(CollectionFunc::InternalDistanceScan) => return None,
+        Some(CollectionFunc::InternalDistanceScan) => CollectionFunc::MatrixMultVectorInt,
+        Some(CollectionFunc::MatrixMultVectorInt) => CollectionFunc::MatrixMultVectorFloat,
+        Some(CollectionFunc::MatrixMultVectorFloat) => return None,
     })
 }
 
@@ -799,7 +801,7 @@ fn expected_collectionfunc(func: CollectionFunc) -> &'static str {
         CollectionFunc::MatrixConcat => "2:Other[]",
         CollectionFunc::MatrixSum => "2:Other[]",
         CollectionFunc::MatrixDiff => "2:Other[]",
-        CollectionFunc::MatrixMult => "2:Other[]",
+        CollectionFunc::MatrixMult | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat => "2:Other[]",
         CollectionFunc::MatrixDet => "1:Other[]",
         CollectionFunc::MatrixInv => "1:Other[]",
         CollectionFunc::MatrixTrace => "1:Other[]",

@@ -2991,6 +2991,27 @@ fn matrix_optional_bounds_match_the_vm_after_mutation() {
 }
 
 #[test]
+fn matrix_vector_products_preserve_integer_precision_and_float_promotion() {
+    let source = "indicator(\"Column vector\")\n\
+                  m = matrix.new<int>(1, 2, 9007199254740992)\n\
+                  m.set(0, 0, 9007199254740993)\n\
+                  y = m.mult(array.from(1, -1))\n\
+                  n = matrix.new<float>(1, 2, 0.5)\n\
+                  z = n.mult(array.from(2, 3))\n\
+                  plot(y.get(0))\nplot(z.get(0))\n";
+    let program = compile_csil(source);
+    let aot = guarded_native(&program, "matrix-vector product");
+    let data = synthetic_data(4);
+    let options = RunOptions::default();
+    let outcome = run(&program, &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let actual = run_aot(&aot, &program, &data, &options);
+    assert_eq!(actual.status, status::OK, "{:?}", actual.host_error);
+    assert!(actual.mismatch.is_none(), "{:?}", actual.mismatch);
+    assert_outcomes_match(&outcome, &actual, data.bars(), "matrix-vector product");
+}
+
+#[test]
 fn matrix_structural_array_results_cross_host_vm_without_type_loss() {
     let source = "indicator(\"M\")\n\
                   ints = matrix.new<int>(2, 2, 9007199254740993)\n\
