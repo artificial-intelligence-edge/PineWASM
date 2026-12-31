@@ -1832,19 +1832,12 @@ impl Broker {
     /// because the market reaches it in the favorable direction. The rule
     /// depends only on the order's side and kind, never on where the market is,
     /// so a stop already crossed still rounds the same way, and the recorded
-    /// trade shows the rounded price. A price so large that its tick count
-    /// overflows stays as it is: a finite price must stay finite, because a
-    /// trailing exit without a finite activation is ignored with all its legs.
+    /// trade shows the rounded price.
     fn round_order_price(&self, price: f64, buy: bool, kind: OrderPriceKind) -> f64 {
         if !price.is_finite() || !self.mintick.is_finite() || self.mintick <= 0.0 {
             return price;
         }
-        let rounded = self.price_at_tick(price / self.mintick, buy, kind);
-        if rounded.is_finite() {
-            rounded
-        } else {
-            price
-        }
+        self.price_at_tick(price / self.mintick, buy, kind)
     }
 
     /// The level `distance` ticks above `from`, or below it when negative,
@@ -2225,7 +2218,16 @@ impl Broker {
         let absolute_trail = template
             .trail_price
             .filter(|value| value.is_finite())
-            .map(|value| self.round_order_price(value, exit_buys, OrderPriceKind::Limit));
+            .map(|value| {
+                let level = self.round_order_price(value, exit_buys, OrderPriceKind::Limit);
+                // The tick count of a huge price can overflow. An activation
+                // that is not finite would switch off the whole exit.
+                if level.is_finite() {
+                    level
+                } else {
+                    value
+                }
+            });
         let trail_activation = match (absolute_trail, relative_trail) {
             (Some(absolute), Some(relative)) => Some(if long {
                 absolute.min(relative)
@@ -6311,22 +6313,6 @@ mod tests {
                 fine.round_order_price(16777.314, buy, kind),
                 fine.quantize_fill_price(16777.314)
             );
-        }
-    }
-
-    #[test]
-    fn an_order_price_with_too_many_ticks_to_count_stays_finite() {
-        for (mintick, price) in [(0.01, 1e308), (1e-8, 1e301), (1e300, f64::MAX)] {
-            let broker = Broker::new_with_symbol(&config(), mintick, 1.0, 1.0, "USD");
-            for (buy, kind) in SIDES {
-                for price in [price, -price] {
-                    let rounded = broker.round_order_price(price, buy, kind);
-                    assert!(
-                        (rounded / price - 1.0).abs() < 1e-7,
-                        "{price} at {mintick}, buy {buy}, {kind:?}: {rounded}"
-                    );
-                }
-            }
         }
     }
 
