@@ -10768,6 +10768,54 @@ fn array_abs_builds_new_array() {
 }
 
 #[test]
+fn array_standardize_returns_a_new_empty_array_without_observations() {
+    for input in [
+        "array.new_float(0)",
+        "array.new_float(3, na)",
+        "array.new_int(3, na)",
+    ] {
+        let source = format!(
+            r#"indicator("Standardize")
+a = {input}
+before = a.size()
+b = array.standardize(a)
+empty = b.size()
+b.push(7.5)
+plot(empty)
+plot(a.size() - before)
+plot(b.get(0))
+"#
+        );
+        let result = run_outcome(&source, &[1.0, 2.0], &RunOptions::default());
+        assert!(result.errors.is_empty(), "{input}: {:?}", result.errors);
+        for (plot, expected) in result.plots.iter().zip([0.0, 0.0, 7.5]) {
+            assert_eq!(floats(&plot.values), vec![Some(expected); 2], "{input}");
+        }
+        assert_eq!(result.plots.len(), 3);
+    }
+}
+
+#[test]
+fn array_standardize_keeps_positions_when_observations_are_present() {
+    let result = run_outcome(
+        r#"indicator("Positions")
+a = array.from(2.0, float(na), 4.0)
+b = a.standardize()
+plot(b.size())
+plot(b.get(0))
+plot(b.get(1))
+plot(b.get(2))
+plot(array.standardize(array.new_float(3, 1.0)).size())
+"#,
+        &[1.0],
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let actual: Vec<_> = result.plots.iter().map(|p| floats(&p.values)[0]).collect();
+    assert_eq!(actual, [Some(3.0), Some(-1.0), None, Some(1.0), Some(3.0)]);
+}
+
+#[test]
 fn array_standardize_zero_mean_unit_stdev() {
     // standardize([2,4,6]) -> [-1.224..., 0, 1.224...]; sum ~ 0, middle = 0.
     let src = "indicator(\"C\")\n\
