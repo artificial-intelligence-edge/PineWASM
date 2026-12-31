@@ -1890,9 +1890,9 @@ pub struct StrategyInfo {
     /// sets it.
     #[serde(default)]
     pub calc_on_every_history_tick: bool,
-    /// The message from a `//@strategy_alert_message=...` compiler annotation,
-    /// if present (metadata only; the default alert message for the strategy).
-    /// Empty when the annotation is absent.
+    /// The default strategy alert message from the last standalone
+    /// `//@strategy_alert_message ...` annotation, or empty when absent.
+    /// The legacy equals-sign separator also works. This is metadata only.
     pub alert_message: String,
     pub span: Span,
 }
@@ -3872,7 +3872,7 @@ pub enum HirStmt {
     /// Desugared `log.info/warning/error(formatString, arg0, ...)`. The
     /// message is built with `str.format` placeholder rules from `format` and
     /// `args`; the VM records `(level, bar, message)` into the run outcome's
-    /// `logs` stream. `format` is a `string`; each `arg` is a scalar value.
+    /// `logs` stream. `format` is a `string`; each `arg` is a scalar or array.
     Log {
         level: LogLevel,
         format: HirExpr,

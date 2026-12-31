@@ -2101,7 +2101,7 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        // Attach the `//@strategy_alert_message=...` annotation (parsed in the
+        // Attach the `//@strategy_alert_message ...` annotation (parsed in the
         // parser, carried on the Program) as strategy metadata. It is meaningful
         // only for a strategy script; on an indicator/library it is ignored.
         if let (Some(strategy), Some(msg)) =
@@ -2375,6 +2375,13 @@ pub fn validate_function_parameter_declarations(def: &ast::FuncDef) -> Vec<Diagn
 /// True for the numeric types (`int` and `float`).
 fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Float)
+}
+
+/// Substitutions for `str.format` and the formatted overload of `log.*`.
+/// One array is one argument. Matrices and enums belong to `str.tostring`.
+fn format_substitution(ty: &Type) -> bool {
+    let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool | Type::String);
+    scalar(ty) || matches!(ty, Type::Array(elem) if scalar(elem))
 }
 
 fn const_string_hir(expr: &HirExpr) -> Option<String> {
