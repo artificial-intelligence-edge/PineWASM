@@ -122,7 +122,7 @@ above that low-level interface.
 | `compileProgramToWasm(program)` | Emit the universal CSAW AOT artifact and layout metadata. |
 | `compileChartWasmProgram(program)` | Emit a native chart module that links the VM as its own host and imports nothing (`linkedVm: true`). The loader passes the run's request to the module's `chartInit` export and reads the host's results through `chartCommand`, in place of `AotHost`. See [docs/aot.md §14](aot.md#14-linked-chart-modules). |
 | `compileStandaloneWasmProgram(program, options)` | Emit or structurally refuse an artifact for the standalone WebAssembly v1 import-free signal-consumer profile. |
-| `new AotHost(program, marketData, runOptions?, bars?)` | Back residual `host.vm` sites in a CSAW module over `bars` bars (by default the run's `maxBars` over the feed, the bars the interpreter runs); for a strategy module whose layout reports `hostBroker`, `drainStrategy(status, barsExecuted)` returns its strategy results, or null for a run that stopped before its first bar. |
+| `new AotHost(program, marketData, runOptions?, bars?)` | Back residual `host.vm` sites in a CSAW module over `bars` bars (by default the run's `maxBars` over the feed, the bars the interpreter runs); for a strategy module whose layout reports `hostBroker`, `drainStrategy(status, barsExecuted)` returns its strategy results, or null for a run that stopped before its first bar. It throws the message of `runProgram` for market data that `runProgram` refuses, for an indicator too; for a module that needs nothing from the host it returns null. |
 | `searchFiles(files, query, options)` | Search bounded in-memory source buffers. |
 | `outline(source)` / `symbols(source)` | Return parse-tolerant source-navigation data. |
 | `version()` | Return compiler, CSIL, language, rendering contract, and optional source-revision metadata. `renderingContractVersion` equals `renderingContract().schemaVersion` and the `rendering_contract_version` of every program this compiler emits, so a host can reject an incompatible compiler at load. |
@@ -582,7 +582,9 @@ Pass the `runOptions` object itself to `chartRequestJson`: its `Map`-backed
 `JSON.stringify` would turn into `{}`. `chartInit` refuses market data that
 `runProgram` refuses, such as an unknown `syminfo.timezone` or arrays of
 unequal length, with the ABI-mismatch status and the same message
-(`chartCommand(9)`). It also refuses `realtime` and
+(`chartCommand(9)`). JSON cannot hold NaN or infinity, so such a
+`mintick`, `syminfo.pointvalue` or `syminfo.mincontract` is refused with the
+JSON reader's message instead. `chartInit` also refuses `realtime` and
 `profile` runs with the ABI-mismatch status, so those runs stay on the
 interpreter. `bars` must equal `min(maxBars, data bars)`, and a non-finite
 value in an auxiliary lane (`requestData`, `requestBars`, `securityLowerTfData`,

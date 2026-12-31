@@ -660,7 +660,9 @@ impl VmHost {
     /// native bar loop cannot follow), or `None` when it can run natively.
     /// A strategy module's first host call returns `ABI_MISMATCH` with this
     /// reason, and [`VmHost::drain_strategy`] refuses, so the loader may
-    /// check it first and skip the run.
+    /// check it first and skip the run. Market data the interpreter rejects
+    /// are a reason here too, but both calls then give the message of
+    /// [`VmHost::data_refusal`] instead of this one.
     pub fn strategy_refusal(&self) -> Option<&'static str> {
         self.core.state.strategy_refusal(self.core.bars)
     }

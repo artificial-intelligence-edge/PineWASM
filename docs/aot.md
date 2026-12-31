@@ -458,8 +458,8 @@ run whose closing tick would not show the script the supplied bar (a high or
 low that does not bound the bar's other prices, or is missing), makes the host
 refuse with that reason: the native run stops at its
 first host call with an ABI mismatch, and draining the strategy results fails
-the same way. An indicator's host refuses malformed market data at its first
-call too, with the interpreter's message. A module that never calls its host
+the same way. An indicator's host refuses malformed market data at both places
+too, with the interpreter's message. A module that never calls its host
 has no such check, so its loader sends malformed data to the interpreter
 itself (§6). A strategy module with no host site at all has no broker to drain
 and stays interpreter-hosted. The narrower standalone WebAssembly export can
@@ -1632,7 +1632,10 @@ a second run instantiates the module again. The compiled
 by the interpreter and incremental sessions, for an indicator as for a
 strategy. It checks every bar of the feed, also those after `maxBars`. Data
 that fail are declined with status 6, and command 9 returns the message the
-interpreter gives for them. In the same way it declines, with its own
+interpreter gives for them. JSON cannot hold NaN or infinity. A `mintick`,
+`syminfo.pointvalue`, `syminfo.mincontract` or requested bar with such a value
+is declined with status 6 too, but with the JSON reader's message. In the same
+way `chartInit` declines, with its own
 reason, a request that lies outside the
 module's memory, whose `bars` differ from `prepare`'s or from
 `min(maxBars, data bars)`, a `realtime` or `profile` run, a `maxStackDepth`

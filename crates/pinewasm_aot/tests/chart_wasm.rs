@@ -3160,6 +3160,59 @@ fn chart_init_checks_the_bars_after_a_cap() {
     );
 }
 
+/// JSON has no NaN or infinity. `chart_request_json` writes such a number as
+/// `null`, so `chartInit` declines it while it reads the request, with the
+/// reader's message in place of the interpreter's.
+#[test]
+fn chart_init_declines_numbers_that_json_cannot_hold() {
+    type Place = fn(&mut MarketData, f64);
+    const BARS: usize = 6;
+    let program = compile_csil("//@version=6\nindicator(\"Hour\")\nplot(hour)\n");
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let loaded = Loaded::new(&module);
+    let options = RunOptions::default();
+    let places: [(&str, Place); 4] = [
+        ("mintick", |data, number| data.mintick = number),
+        ("pointvalue", |data, number| {
+            data.syminfo.pointvalue = number;
+        }),
+        ("mincontract", |data, number| {
+            data.syminfo.mincontract = number;
+        }),
+        ("requestBars", |data, number| {
+            let open = data.time[0];
+            let week = pinewasm_vm::RequestTimeframeBars {
+                time: vec![open],
+                time_close: vec![open + 604_800_000],
+                open: vec![1.0],
+                high: vec![number],
+                low: vec![1.0],
+                close: vec![1.0],
+                volume: vec![1.0],
+            };
+            data.request_bars.insert("1W".into(), week);
+        }),
+    ];
+    for (name, set) in places {
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut data = hourly_data(BARS);
+            set(&mut data, number);
+            let context = format!("{name} {number}");
+            let reference = run(&program, &data, &options);
+            assert_eq!(
+                reference.errors[0].kind,
+                pinewasm_vm::RuntimeErrorKind::MalformedMarketData,
+                "{context}"
+            );
+            let mut chart = Chart::instantiate(&loaded);
+            assert_eq!(chart.prepare(BARS), status::OK, "{context}");
+            let why = chart.init(&request(&data, &options, BARS)).unwrap_err();
+            assert!(why.starts_with("invalid type: null"), "{context}: {why}");
+            assert_eq!(chart.run(), status::ABI_MISMATCH, "{context}");
+        }
+    }
+}
+
 /// The runtime's header constants are the compiler's.
 #[test]
 fn the_runtime_reads_the_header_the_compiler_writes() {
