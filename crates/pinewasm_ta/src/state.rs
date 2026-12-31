@@ -1147,8 +1147,8 @@ pub enum State {
     ValueWhen { vals: Ring },
     /// `ta.correlation`: (source1, source2) pairs.
     Corr { ring: PairRing },
-    /// `ta.stoch`: (high, low) operand pairs.
-    Stoch { ring: PairRing },
+    /// `ta.stoch`: windows of the high and low operands.
+    Stoch { highs: Ring, lows: Ring },
     /// `ta.mfi`: the previous source plus (up-flow, down-flow) pairs.
     Mfi { prev: f64, ring: PairRing },
     /// `ta.wpr`: windows of market-data highs and lows.
@@ -1501,7 +1501,7 @@ pub enum Shape {
     /// [`State::Corr`].
     Corr { ring: PairRing },
     /// [`State::Stoch`].
-    Stoch { ring: PairRing },
+    Stoch { highs: Ring, lows: Ring },
     /// [`State::Mfi`].
     Mfi { ring: PairRing },
     /// [`State::Wpr`].
@@ -1596,7 +1596,8 @@ pub(crate) fn init_shape(decl: &Decl, base: u32) -> Shape {
             ring: PairRing::new(base, length),
         },
         TaFunc::Stoch => Shape::Stoch {
-            ring: PairRing::new(base, length),
+            highs: Ring::new(base, length),
+            lows: Ring::new(base + length, length),
         },
         TaFunc::Mfi => Shape::Mfi {
             ring: PairRing::new(base, length),
@@ -1726,7 +1727,7 @@ fn state_of(shape: Shape) -> State {
         Shape::Hma { src, inter } => State::Hma { src, inter },
         Shape::ValueWhen { vals } => State::ValueWhen { vals },
         Shape::Corr { ring } => State::Corr { ring },
-        Shape::Stoch { ring } => State::Stoch { ring },
+        Shape::Stoch { highs, lows } => State::Stoch { highs, lows },
         Shape::Mfi { ring } => State::Mfi {
             prev: f64::NAN,
             ring,

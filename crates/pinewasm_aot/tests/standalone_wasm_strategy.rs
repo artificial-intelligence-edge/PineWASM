@@ -619,7 +619,7 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "ee840fa386948210488691af5557e48403b47766e41efcbe81f6ec51d4073fc6",
+        "8f50e81b17c0a3181e4e3be75ffaa307841ec4f2eb2a9dc0622a7d215afbb732",
     ),
     (
         "standalone-wasm-indicator-type",
@@ -665,7 +665,7 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "dca8e0b985966aab76dd44b4d4d045b72a9a17d3f0cca8397077bf1676e60a5f".to_owned(),
+        "cbaf27c5d7af10725ad7e266e9907bac6b39a710b9f6dfcfb748711e83fe68c2".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -857,6 +857,31 @@ r = ta.correlation(x, x, 2)
 if bar_index == 2 and na(c) and g < -1 and r > 0.9
     strategy.entry("L", strategy.long)
 if bar_index == 3 and c > 60 and g < -1 and r > 0.9
+    strategy.entry("S", strategy.short)
+"#;
+    let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluate succeeds");
+    let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+    assert_eq!(lane, [0, 0, 0, 1, -1, -1]);
+    assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
+}
+
+#[test]
+fn sparse_deviations_drive_compiled_strategy_orders() {
+    let bars = exact_bars(6);
+    let source = r#"//@version=6
+strategy("Sparse deviations")
+p = bar_index + 1.0
+x = bar_index == 2 ? na : p
+d = ta.stdev(x, 2)
+v = ta.variance(x, 2)
+r = ta.percentile_nearest_rank(x, 2, 50)
+c = ta.cmo(x, 1)
+k = ta.stoch(p, x + 1, x - 1, 2)
+if bar_index == 2 and d == 0.5 and v == 0.25 and r == 1 and c == 100 and k == 100
+    strategy.entry("L", strategy.long)
+if bar_index == 3 and d == 1 and v == 1 and r == 2 and c == 100 and k == 75
     strategy.entry("S", strategy.short)
 "#;
     let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))

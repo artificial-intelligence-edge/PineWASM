@@ -11,8 +11,11 @@
 //! - extrema and pivots keep present observations and measure warm-up and
 //!   offsets in chart bars;
 //! - sums, weighted averages, medians, modes, ranges, comparisons, money flows, Bollinger
-//!   bands, mean deviations and correlations use the last length present observations,
-//!   retaining the completed window on a missing source;
+//!   bands, deviations, variances, momentum sums, nearest-rank percentiles and correlations
+//!   use the last length present observations, retaining the completed window on a missing
+//!   source;
+//! - `ta.stoch` and `ta.wpr` count present highs and present lows separately. They need
+//!   the current price, so a missing one gives na on its own bar only;
 //! - most other windows require a full window without holes.
 //!   `ta.mom`/`ta.roc` only need the two endpoint values;
 //! - recursive functions seed with the mean of the first `length` non-na
@@ -1140,11 +1143,7 @@ pub(crate) fn stdev_family_arm_generic<F: FloatOps>(
     is_variance: bool,
     biased: bool,
 ) -> F {
-    if is_dev {
-        push_present!(generic_op, push_generic, ring, cells, x);
-    } else {
-        ring.push_generic(cells, x);
-    }
+    push_present!(generic_op, push_generic, ring, cells, x);
     let ring = *ring;
     let cells: &[F] = cells;
     if !ring.window_ready_generic(cells) {
@@ -1707,26 +1706,30 @@ macro_rules! value_return {
     };
 }
 
-/// The `State::Stoch` arm (`ta.stoch(source, high, low, length)`): push the
-/// (high, low) pair; once the window is ready and the source present,
+/// The `State::Stoch` arm (`ta.stoch(source, high, low, length)`): push a
+/// present high and a present low, each into its own window; once both are
+/// ready and the source present,
 /// `100 * (source - lowest low) / (highest high - lowest low)`.
-/// `$push`/`$ready`/`$get` are the pair-ring methods the dictionary pairs
-/// with.
+/// `$push`/`$ready`/`$get` are the ring methods the dictionary pairs with.
 macro_rules! stoch_arm {
     (
-        $op:ident, $push:ident, $ready:ident, $get:ident, $ring:expr, $cells:expr,
-        $source:expr, $high:expr, $low:expr
+        $op:ident, $push:ident, $ready:ident, $get:ident, $highs:expr, $lows:expr,
+        $cells:expr, $source:expr, $high:expr, $low:expr
     ) => {{
         let source = $source;
-        $ring.$push($cells, $high, $low);
-        if $op!(present source) && $ring.$ready($cells) {
+        push_present!($op, $push, $highs, $cells, $high);
+        push_present!($op, $push, $lows, $cells, $low);
+        if $op!(present source) && $highs.$ready($cells) && $lows.$ready($cells) {
             let mut hh = $op!(lowest);
             let mut ll = $op!(highest);
             let mut i = 0u32;
-            while i < $ring.cap() {
-                let (h, l) = $ring.$get($cells, i);
-                hh = $op!(max_raw hh, h);
-                ll = $op!(min_raw ll, l);
+            while i < $highs.cap() {
+                hh = $op!(max_raw hh, $highs.$get($cells, i));
+                i += 1;
+            }
+            i = 0;
+            while i < $lows.cap() {
+                ll = $op!(min_raw ll, $lows.$get($cells, i));
                 i += 1;
             }
             // Window extrema never return `-0.0`: a zero lowest low is
@@ -2053,7 +2056,8 @@ macro_rules! rci_arm {
 /// is `arg(0)`, `high`/`low` the pushed operands `arg(1)`/`arg(2)`).
 #[cfg(feature = "aeneas")]
 pub(crate) fn stoch_arm_generic<F: FloatOps>(
-    ring: &mut PairRing,
+    highs: &mut Ring,
+    lows: &mut Ring,
     cells: &mut [F],
     source: F,
     high: F,
@@ -2062,9 +2066,10 @@ pub(crate) fn stoch_arm_generic<F: FloatOps>(
     stoch_arm!(
         generic_op,
         push_generic,
-        ready_generic,
+        window_ready_generic,
         get_generic,
-        ring,
+        highs,
+        lows,
         cells,
         source,
         high,
@@ -2644,12 +2649,13 @@ macro_rules! cci_arm {
 }
 
 /// The `ta.cmo` case of `window_value` once the window is ready:
-/// `100·(Σup − Σdown)/(Σup + Σdown)` over the window's bar-to-bar changes;
+/// `100·(Σup − Σdown)/(Σup + Σdown)` over the changes between neighbouring
+/// present values, so the change across a gap counts once;
 /// all-flat (0/0) → na. `$get` is the ring read the dictionary pairs with.
 macro_rules! cmo_arm {
     ($op:ident, $get:ident, $ring:expr, $cells:expr, $count:expr) => {{
         // 100 * (sum_up - sum_down) / (sum_up + sum_down) over the
-        // window's `length` bar-to-bar changes; all-flat (0/0) → na.
+        // window's `length` changes; all-flat (0/0) → na.
         let (mut up, mut down) = ($op!(zero), $op!(zero));
         let mut i = 1u32;
         while i < $count {
@@ -2763,8 +2769,8 @@ macro_rules! correlation_arm {
     }};
 }
 
-/// The `State::Wpr` arm (`ta.wpr(length)`): push the high and low; once both
-/// windows are ready and the close present,
+/// The `State::Wpr` arm (`ta.wpr(length)`): push a present high and a present
+/// low, each into its own window; once both are ready and the close present,
 /// `100·(close − highest)/(highest − lowest)`. `$high`/`$low`/`$close` are
 /// the raw reads (the arm applies `finite`); `$push`/`$ready`/`$get` are the
 /// ring methods the dictionary pairs with.
@@ -2773,8 +2779,8 @@ macro_rules! wpr_arm {
         $op:ident, $push:ident, $ready:ident, $get:ident, $highs:expr, $lows:expr,
         $cells:expr, $high:expr, $low:expr, $close:expr
     ) => {{
-        $highs.$push($cells, $op!(finite $high));
-        $lows.$push($cells, $op!(finite $low));
+        push_present!($op, $push, $highs, $cells, $op!(finite $high));
+        push_present!($op, $push, $lows, $cells, $op!(finite $low));
         let close = $op!(finite $close);
         if $highs.$ready($cells) && $lows.$ready($cells) && $op!(present close) {
             let mut hh = $op!(lowest);
@@ -3091,7 +3097,7 @@ pub(crate) fn cci_arm_generic<F: FloatOps>(ring: &mut Ring, cells: &mut [F], x: 
 /// readiness check of `window_value` in front: the extracted `ta.cmo` arm.
 #[cfg(feature = "aeneas")]
 pub(crate) fn cmo_arm_generic<F: FloatOps>(ring: &mut Ring, cells: &mut [F], x: F) -> F {
-    ring.push_generic(cells, x);
+    push_present!(generic_op, push_generic, ring, cells, x);
     let ring = *ring;
     let cells: &[F] = cells;
     if !ring.window_ready_generic(cells) {
@@ -3442,7 +3448,7 @@ pub(crate) fn percentile_nearest_rank_arm_generic<F: FloatOps>(
     x: F,
     p: F,
 ) -> F {
-    ring.push_generic(cells, x);
+    push_present!(generic_op, push_generic, ring, cells, x);
     let ring = *ring;
     let cells: &[F] = cells;
     if !ring.window_ready_generic(cells) {
@@ -3743,7 +3749,11 @@ fn advance_state<L: Lanes>(
             | TaFunc::MathSum
             | TaFunc::Cog
             | TaFunc::Bbw
-            | TaFunc::Dev => {
+            | TaFunc::Dev
+            | TaFunc::Stdev
+            | TaFunc::Variance
+            | TaFunc::Cmo
+            | TaFunc::PercentileNearestRank => {
                 push_present!(f64_op, push, ring, cells, arg(0));
                 window_value(func, decl, *ring, cells, scratch)
             }
@@ -3860,12 +3870,13 @@ fn advance_state<L: Lanes>(
             correlation_arm!(f64_op, push, ready, get, ring, cells, arg(0), arg(1))
         }
 
-        State::Stoch { ring } => stoch_arm!(
+        State::Stoch { highs, lows } => stoch_arm!(
             f64_op,
             push,
-            ready,
+            window_ready,
             get,
-            ring,
+            highs,
+            lows,
             cells,
             arg(0),
             arg(1),

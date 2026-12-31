@@ -401,13 +401,14 @@ pub fn ta_alma_arm<F: crate::state::FloatOps>(
 
 /// Root for the generic `State::Stoch` arm (`ta.stoch`).
 pub fn ta_stoch_arm<F: crate::state::FloatOps>(
-    ring: &mut crate::arena::PairRing,
+    highs: &mut crate::arena::Ring,
+    lows: &mut crate::arena::Ring,
     cells: &mut [F],
     source: F,
     high: F,
     low: F,
 ) -> F {
-    crate::engine::stoch_arm_generic(ring, cells, source, high, low)
+    crate::engine::stoch_arm_generic(highs, lows, cells, source, high, low)
 }
 
 /// Root for the generic `State::Sar` arm (`ta.sar`).
