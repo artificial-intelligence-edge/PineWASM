@@ -1021,3 +1021,8 @@ not change `syminfo.tickerid`, and PineWASM does not derive the chart type from
 a ticker ID. Like the chart colors, the chart type is fixed when the script is
 compiled. Include it in compiled-program cache keys and compile again when it
 changes.
+
+Strategy orders fill at the prices of the supplied bars for every chart type.
+A strategy that sets `fill_orders_on_standard_ohlc=true` asks for fills at the
+actual prices on a Heikin Ashi chart. PineWASM has only the supplied bars, so
+that setting has no effect and gives no message.

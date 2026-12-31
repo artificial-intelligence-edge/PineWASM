@@ -234,6 +234,29 @@ fn a_chart_type_changes_neither_the_bars_nor_other_scripts() {
 }
 
 #[test]
+fn strategy_orders_fill_at_the_supplied_bars_for_every_chart_type() {
+    // The order from bar 0 fills at the open of bar 1, which is 2.
+    for standard_ohlc in [false, true] {
+        let text = format!(
+            "//@version=6\nstrategy(\"Chart type\", fill_orders_on_standard_ohlc={standard_ohlc})\nif bar_index == 0\n    strategy.entry(\"L\", strategy.long)\nplot(nz(strategy.opentrades.entry_price(0)))\n"
+        );
+        for (name, _) in TYPES {
+            let compiled = compile(&text, options(name));
+            assert!(
+                compiled.diagnostics.is_empty(),
+                "{:?}",
+                compiled.diagnostics
+            );
+            assert_eq!(
+                plots(&compiled.program.unwrap()),
+                [[0.0, 2.0, 2.0]],
+                "{name}, {standard_ohlc}"
+            );
+        }
+    }
+}
+
+#[test]
 fn chart_type_and_chart_colors_are_independent() {
     let text = source(
         "plot(chart.is_kagi ? 1 : 0)\nplot(color.r(chart.bg_color))\nplot(color.g(chart.fg_color))",

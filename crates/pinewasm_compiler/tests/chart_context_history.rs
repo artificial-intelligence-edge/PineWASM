@@ -286,9 +286,9 @@ plot(value == Choice.first ? 1 : 0)
     },
 ];
 
-// Expected values for the standard chart context.
-// There is no compiler option to change chart type; theme options change only
-// colors. In the default chart context, chart.is_standard is true and the other predicates are false.
+// Expected values for the default chart type, which is the standard chart:
+// chart.is_standard is true and the other predicates are false. `chart_type.rs`
+// covers the other chart types. Theme options change only colors.
 const PREDICATES: &[(&str, bool)] = &[
     ("chart.is_standard", true),
     ("chart.is_heikinashi", false),
