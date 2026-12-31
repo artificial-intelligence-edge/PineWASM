@@ -238,14 +238,26 @@ conditional expressions, and the numeric and color functions that give a value
 for every argument. All of its values must be numbers, bools, colors or enum
 members. Everything else stays. That includes direct reads of inputs, requests,
 `ta.*` calls and other indicator state, `math.random`, `math.round` with a
-precision, history reads with a calculated offset, text, objects, and all
-collection calls. `time_close` also stays, because a request reports an error
-when its expression contains it and the closing times are unknown.
+precision, date and time functions, history reads with a calculated offset,
+text, objects, and all collection calls. `time_close` also stays, because a
+request reports an error when its expression contains it and the closing times
+are unknown.
+
+There is one exception for text. An unused assignment of a literal, text
+included, to a variable that is not `var` or `varip` never keeps the block around
+it. If such an assignment is left over, the lowering to CSIL removes it.
+
+All outputs of a request program count as used, also a tuple element that the
+script never reads.
 
 A `for` loop is certain to end when its counter always holds a whole number,
 its step is 1 or a positive int literal, and nothing in its body writes a
 variable that its end reads. The type `int` is not enough for the counter: an
-int can keep the fraction of a division, and it then counts as a float.
+int can keep the fraction of a division, and it then counts as a float. The
+pass follows the start through variables, int arithmetic and the functions that
+always give a whole number, such as `int`, `array.size`, `str.length`,
+`ta.barssince` and `timestamp`. An array element, an object field, a requested
+value and any other source count as a number that may have a fraction.
 
 Symbols, slots, inputs and the other tables keep their numbers. HIR dumps show
 the program before this pass, and MIR and CSIL dumps show it afterwards. The

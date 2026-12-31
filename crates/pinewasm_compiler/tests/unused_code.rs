@@ -186,6 +186,7 @@ fn unused_values_are_removed_with_everything_only_they_read() {
         "int n = 0\nfor i = 0 to 9\n    if i == 7\n        break\n    for j = i to 9\n        if j % 2 == 0\n            continue\n        n += j",
         "c = color.new(color.red, 50)",
         "c = color.from_gradient(close, 0, 10, color.red, color.blue)\nd = c == color.red",
+        "c = color.new(color.red, close)\nr = color.r(c) + color.g(c) + color.b(c)\nt = color.t(c)\nd = color(c)",
         "r = math.round(close)\ns = math.max(r, math.floor(open), 3)",
         "x = nz(close[1], open) + math.avg(high, low) + math.pow(close, 2)",
         "h = hour + dayofmonth + bar_index",
@@ -413,6 +414,9 @@ fn a_loop_that_may_never_end_still_reaches_the_limit() {
         "f(int s) =>\n    for i = s to s + 1000\n        x = i\n    1\nplot(f(1000000000000000001 / 2))",
         &format!("{large}\nfor i = close > 0 ? a / 2 : 1 to 6e17\n    x = i"),
         &format!("{large}\nvar int b = a / 2\nfor i = b to b + 1000\n    x = i"),
+        &format!("{large}\nint b = a / 2\nint c = b[0 * bar_index]\nfor i = c to c + 1000\n    x = i"),
+        &format!("{large}\nint b = nz((a / 2)[1], a / 2)\nfor i = b to b + 1000\n    x = i"),
+        &format!("{large}\nint b = math.sign(a / 2)\nfor i = b to 6e17\n    x = i"),
     ] {
         let result = run_with(&format!("{body}\nplot(close)"), &limited(100_000));
         let kinds: Vec<_> = result.runtime_errors.iter().map(|error| error.kind).collect();
@@ -436,6 +440,83 @@ fn a_loop_that_is_certain_to_end_is_removed() {
         "for i = 9223372036854775800 to 9223372036854775807\n    x = i",
     ] {
         same_code(&format!("{body}\nplot(close)"), "plot(close)");
+    }
+}
+
+/// The call itself stays, because it can fail or has a state. Its result is
+/// always a whole number, so a loop that starts there is certain to end.
+#[test]
+fn a_loop_that_starts_at_a_size_a_position_or_a_time_is_removed() {
+    for start in [
+        "a = array.from(1, 2)\nn = a.size() - 1",
+        "a = array.from(1, 2)\nn = a.indexof(2) + a.lastindexof(1)",
+        "a = array.from(1, 2)\nn = a.binary_search(2)",
+        "m = matrix.new<float>(2, 3, 1.0)\nn = m.rows() * m.columns() - m.elements_count()",
+        "m = map.new<string, float>()\nn = m.size()",
+        "n = str.length(\"abc\") + str.pos(\"abc\", \"c\")",
+        "n = nz(ta.barssince(close > 0))",
+        "n = nz(ta.highestbars(2)) + nz(ta.lowestbars(2))",
+        "n = year(time) + month(time) + hour(time, \"UTC\") + weekofyear(time)",
+        "n = time(\"D\")",
+        "n = time_close(\"D\", \"0000-2400\")",
+        "n = timestamp(2020, 1, 1)",
+        "n = timestamp(\"UTC\", 2020, 1, 1)",
+        "n = timeframe.in_seconds(\"D\")",
+        "n = math.sign(bar_index - 2)",
+        "n = bar_index[bar_index]",
+        "k = bar_index + 1\nn = nz(k[bar_index]) + nz((k * 2)[1])",
+    ] {
+        let body = |code: &str| format!("{start}\n{code}\nplot(close)");
+        same_code(
+            &body("for i = n to -9000000000000000\n    x = i"),
+            &body(""),
+        );
+    }
+    let trade = |code: &str| {
+        let body = format!("n = strategy.closedtrades.entry_bar_index(0)\n{code}\nplot(close)");
+        program_of("strategy(\"Unused\")", &body)
+            .main()
+            .code
+            .clone()
+    };
+    assert_eq!(trade("for i = n to 9000000000000000\n    x = i"), trade(""));
+}
+
+/// The loop would end, but the pass does not follow a value through an array,
+/// a field, a request or an indicator that gives back its source.
+#[test]
+fn a_loop_that_starts_at_an_int_from_elsewhere_stays() {
+    for start in [
+        "a = array.from(1, 2)\nn = a.get(0)",
+        "type T\n    int v\nt = T.new(1)\nn = t.v",
+        "n = request.security(syminfo.tickerid, \"1D\", bar_index)",
+        "n = ta.valuewhen(close > 0, bar_index, 0)",
+    ] {
+        let body = |code: &str| format!("{start}\n{code}\nplot(close)");
+        let with = instructions(&body("for i = n to 5\n    x = i"));
+        assert_ne!(with, instructions(&body("")), "{start}");
+    }
+}
+
+/// A literal is not text that has to be built.
+#[test]
+fn an_unused_text_literal_does_not_keep_its_loop() {
+    let body = "string s = \"\"\nfor i = 1 to 100000000\n    s := \"abc\"\nplot(close)";
+    plots(body, &[&[1.0, 2.0, 3.0, 4.0]]);
+    same_code(body, "plot(close)");
+}
+
+/// Only what the script plots is used, but the request returns both values.
+/// `s` is always 5, but it is used, and so are all its writes.
+#[test]
+fn a_returned_request_value_and_an_overwritten_value_stay() {
+    for body in [
+        "f() =>\n    int u = 0\n    for i = 1 to 100000000\n        u += i\n    [close, u]\n[a, b] = request.security(syminfo.tickerid, \"1D\", f())\nplot(a)",
+        "int s = 0\nfor i = 1 to 100000000\n    s += i\ns := 5\nplot(s)",
+    ] {
+        let result = run_program(&program(body), &hours(4), &limited(100_000));
+        let kinds: Vec<_> = result.runtime_errors.iter().map(|error| error.kind).collect();
+        assert_eq!(kinds, [RuntimeErrorKind::InstructionLimitExceeded], "{body}");
     }
 }
 

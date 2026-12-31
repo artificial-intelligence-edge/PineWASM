@@ -26,7 +26,8 @@
 //! Symbols, slots and all tables of the program keep their numbers.
 
 use pinewasm_hir::{
-    BinOp, BuiltinSeries, HirExpr, HirExprKind, HirProgram, HirStmt, PureFunc, Symbol, Type, UnOp,
+    BinOp, BuiltinSeries, CollectionAbstract, HirExpr, HirExprKind, HirProgram, HirStmt, PureFunc,
+    Symbol, TaFunc, Type, UnOp,
 };
 use pinewasm_semantics::expr_children;
 use std::ops::Range;
@@ -526,26 +527,42 @@ fn cannot_fail(func: PureFunc, arguments: usize) -> bool {
         | PureFunc::CastInt
         | PureFunc::CastFloat
         | PureFunc::CastBool
+        | PureFunc::CastColor
         | PureFunc::ColorNew
         | PureFunc::ColorRgb
-        | PureFunc::ColorFromGradient => true,
+        | PureFunc::ColorFromGradient
+        | PureFunc::ColorR
+        | PureFunc::ColorG
+        | PureFunc::ColorB
+        | PureFunc::ColorT
+        | PureFunc::ColorRFloat
+        | PureFunc::ColorGFloat
+        | PureFunc::ColorBFloat
+        | PureFunc::ColorTFloat => true,
         _ => false,
     }
 }
 
 /// Whether an int expression has no fraction at run time, as long as the
 /// variables passed to `reads` have none.
+///
+/// An array element, an object field and a requested value are not followed,
+/// so they count as numbers that may have one.
 fn is_whole(expr: &HirExpr, reads: &mut dyn FnMut(u32)) -> bool {
     expr.ty == Type::Int
         && match &expr.kind {
             HirExprKind::ConstInt(_)
             | HirExprKind::ConstNa
             | HirExprKind::ReadBuiltin { .. }
+            | HirExprKind::ReadBuiltinDynamic { .. }
+            | HirExprKind::ReadTimeTf { .. }
             | HirExprKind::ReadInput { .. } => true,
-            HirExprKind::ReadVar { symbol, .. } => {
+            HirExprKind::ReadVar { symbol, .. } | HirExprKind::ReadVarDynamic { symbol, .. } => {
                 reads(symbol.0);
                 true
             }
+            HirExprKind::MaterializeHistory { expr, .. }
+            | HirExprKind::MaterializeHistoryDynamic { expr, .. } => is_whole(expr, reads),
             HirExprKind::Unary {
                 op: UnOp::Neg,
                 operand,
@@ -559,13 +576,38 @@ fn is_whole(expr: &HirExpr, reads: &mut dyn FnMut(u32)) -> bool {
                 is_whole(then_e, reads) && is_whole(else_e, reads)
             }
             HirExprKind::CallPure { func, args } => match func {
-                PureFunc::CastInt => true,
+                PureFunc::CastInt
+                | PureFunc::StrLength
+                | PureFunc::StrPos
+                | PureFunc::ColorR
+                | PureFunc::ColorG
+                | PureFunc::ColorB
+                | PureFunc::ColorT
+                | PureFunc::StrategyClosedTrade(_)
+                | PureFunc::StrategyOpenTrade(_)
+                | PureFunc::TimeframeInSeconds
+                | PureFunc::TimeOpen
+                | PureFunc::TimeClose
+                | PureFunc::Timestamp
+                | PureFunc::TimestampTz
+                | PureFunc::WeekOfYear
+                | PureFunc::Calendar(_) => true,
                 PureFunc::MathFloor | PureFunc::MathCeil | PureFunc::MathRound => args.len() == 1,
-                PureFunc::Nz | PureFunc::MathAbs | PureFunc::MathMin | PureFunc::MathMax => {
-                    args.iter().all(|arg| is_whole(arg, reads))
-                }
+                PureFunc::Nz
+                | PureFunc::MathAbs
+                | PureFunc::MathSign
+                | PureFunc::MathMin
+                | PureFunc::MathMax => args.iter().all(|arg| is_whole(arg, reads)),
                 _ => false,
             },
+            // Sizes and positions. An element has a result kind of its own.
+            HirExprKind::CallCollection { func, .. } => func.result() == CollectionAbstract::Int,
+            HirExprKind::TaCall { func, .. }
+            | HirExprKind::TaCallDynamic { func, .. }
+            | HirExprKind::CallTaState { func, .. } => matches!(
+                func,
+                TaFunc::BarsSince | TaFunc::HighestBars | TaFunc::LowestBars
+            ),
             _ => false,
         }
 }

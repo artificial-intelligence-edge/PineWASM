@@ -1485,14 +1485,21 @@ Some unused code stays and runs:
 - Work that can stop the script, for example `array.get` with a bad index, a
   field of an `na` object, or a history offset that is calculated. The error is
   still reported (*assumed*).
-- `ta.*` calls, requests, `math.random`, text, drawings and every collection
-  call. A `for ... in` loop reads the size of its array, so it stays as well.
+- `ta.*` calls, requests, `math.random`, date and time functions, text that is
+  built or compared, drawings and every collection call. A `for ... in` loop
+  reads the size of its array, so it stays as well.
+- Every value that a requested expression returns, also a tuple element that the
+  script never reads.
+- Every write of a variable that is used somewhere, also when a later line always
+  replaces the value.
 - A statement that calls `input.*` itself. `for i = 1 to input.int(100)` stays.
   With `n = input.int(100)` and `for i = 1 to n`, only the first line stays. An
   unused input is always shown to the host.
 - `while` loops, and `for` loops that may never end. A `for` loop stays when its
   counter is a float or can hold a fraction, when its step is not a positive int
-  literal, or when its body changes a variable that its end reads (*assumed*).
+  literal, or when its body changes a variable that its end reads (*assumed*). A
+  start that comes from an array element, an object field or a request counts as
+  one that can hold a fraction. An array size does not.
 
 See the [tests](../crates/pinewasm_compiler/tests/unused_code.rs) and the
 [full list](ir.md#unused-code).
