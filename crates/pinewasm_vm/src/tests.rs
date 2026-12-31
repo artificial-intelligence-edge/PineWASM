@@ -6877,6 +6877,97 @@ fn str_trim_strips_ascii_whitespace() {
 }
 
 #[test]
+fn str_replace_empty_targets_progress_at_unicode_boundaries() {
+    for (source, expected) in [
+        ("", "."),
+        ("abc", ".a.b.c."),
+        ("é💡", ".é.💡."),
+        ("a\u{301}", ".a.\u{301}."),
+    ] {
+        assert_eq!(
+            crate::str_replace_all(source, "", "."),
+            Value::String(expected.into())
+        );
+        for (occurrence, (at, _)) in source
+            .char_indices()
+            .chain([(source.len(), '\0')])
+            .enumerate()
+        {
+            let mut inserted = source.to_owned();
+            inserted.insert(at, '.');
+            assert_eq!(
+                crate::str_replace_nth(source, "", ".", occurrence as f64),
+                Value::String(inserted)
+            );
+        }
+        for occurrence in [-1.0, (source.chars().count() + 1) as f64, i64::MAX as f64] {
+            assert_eq!(
+                crate::str_replace_nth(source, "", ".", occurrence),
+                Value::String(source.into())
+            );
+        }
+    }
+    assert_eq!(
+        str_eq_check(r#"str.replace_all("a❤b", "", ".")"#, ".a.❤.b."),
+        Some(1.0)
+    );
+    assert_eq!(
+        str_eq_check(r#"str.replace("a❤b", "", ".", 2)"#, "a❤.b"),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn str_replace_empty_targets_are_charged_before_allocation() {
+    use pinewasm_hir::PureFunc;
+    let program = compile("indicator('S')\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let mut args = ["é💡", "", "❤"].map(|s| Value::String(s.into())).to_vec();
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplaceAll, &args),
+        Some(15)
+    );
+    args.push(Value::Int(2));
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplace, &args),
+        Some(9)
+    );
+    args[3] = Value::Int(i64::MAX);
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplace, &args),
+        Some(6)
+    );
+    // Nine input bytes cost eight units beyond dispatch. All fifteen
+    // output bytes must fit before a single one is allocated.
+    let mut budget = 22;
+    let before = vm.string_bytes_allocated;
+    let failure = vm
+        .charge_pure_string_work(PureFunc::StrReplaceAll, &args[..3], 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(failure.kind, RuntimeErrorKind::InstructionLimitExceeded);
+    assert_eq!(vm.string_bytes_allocated, before);
+    let mut budget = 23;
+    assert_eq!(
+        vm.charge_pure_string_work(PureFunc::StrReplaceAll, &args[..3], 0, &mut budget)
+            .unwrap(),
+        Some(15)
+    );
+    assert_eq!(budget, 0);
+    assert_eq!(vm.string_bytes_allocated, before + 15);
+    let large = "x".repeat(500_000);
+    assert_eq!(crate::str_replace_all("a", "", &large), Value::Na);
+    assert_eq!(
+        crate::str_replace_nth(&large, "", &large, 0.0),
+        Value::String("x".repeat(1_000_000))
+    );
+    assert_eq!(
+        crate::str_replace_nth(&large, "", &"x".repeat(500_001), 0.0),
+        Value::Na
+    );
+}
+
+#[test]
 fn str_replace_and_replace_all() {
     // replace_all: every occurrence.
     assert_eq!(
@@ -7380,10 +7471,9 @@ fn unit_str_replace_nth_selects_occurrence() {
         crate::str_replace_nth("a.a.a", ".", "-", 1.0),
         Value::String("a.a-a".into())
     );
-    // Empty target is a no-op.
     assert_eq!(
         crate::str_replace_nth("abc", "", "-", 0.0),
-        Value::String("abc".into())
+        Value::String("-abc".into())
     );
     // A replacement that would blow past the size cap refuses rather than
     // growing without bound — but only when a match is actually found.
