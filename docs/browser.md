@@ -170,15 +170,14 @@ session declared (see [exchange time zones and sessions](runtime.md#exchange-tim
 `timeClose` supplies authoritative chart closing instants. Without it, a `1D` bar ends
 with its session when `syminfo.session_hours` names one, and 24 hours after its open
 otherwise (see [Daily chart closes](runtime.md#exchange-time-zones-and-sessions)).
-Send it for days that close early. `requestTimeClose`
+Send it for days that close early; `tradingDay` does not move a close. `requestTimeClose`
 maps time-based Pine timeframe keys to bar-aligned requested closing instants
 for the chart symbol and requires a complete `timeClose` lane. These clocks
 carry timestamps only; the VM derives requested values from OHLCV.
 `requestBars` maps timeframe keys to complete OHLCV/time feeds for same-symbol
 requested bars, preserving higher-timeframe history omitted by sparse chart
 bars. These feeds require aligned, ordered arrays spanning the chart history.
-For a timeframe of a day or more above the chart's, the closes in either table are also
-what `time_close(timeframe)` returns.
+`time_close(timeframe)` does not read the closes in either table.
 A chart-relative request (`""`, `timeframe.period`, a timeframe input that
 selects `""`, or a
 [worked-out timeframe](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run)

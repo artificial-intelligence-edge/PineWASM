@@ -1,6 +1,6 @@
-//! Where a daily bar ends when the host sends no `timeClose`, and how the closes that
-//! it does send reach `time_close(timeframe)`. The instants come from another
-//! implementation of the IANA rules.
+//! Where a daily bar ends when the host sends no `timeClose`, and what does not move
+//! its close or `time_close(timeframe)`. The instants come from another implementation
+//! of the IANA rules.
 use super::day_session_buckets::{
     feed, on_the_last_bar, plots, tick, DAY, FRI_8_MAR, MINUTE, MON_11_MAR, STOCK, WED_3_JUL,
 };
@@ -263,107 +263,126 @@ fn the_hosts_own_daily_bars_are_known_on_their_chart_bar() {
     assert_eq!(plots(source, &data)[0], all(1..=5));
 }
 
-/// A 120-minute chart: two bars of 3 July 2024, when New York closed at 13:00, and
-/// one of 5 July.
-fn early_close() -> (MarketData, [i64; 2]) {
-    let friday = WED_3_JUL + 2 * DAY;
-    let opens = vec![WED_3_JUL, WED_3_JUL + 2 * HOUR, friday];
-    let mut data = feed("120", STOCK, opens);
-    let closes = [WED_3_JUL + 210 * MINUTE, friday + 390 * MINUTE];
-    data.time_close = vec![WED_3_JUL + 2 * HOUR, closes[0], friday + 2 * HOUR];
-    (data, closes)
+/// The trading day that a host names is no closing time. Only `timeClose` moves the
+/// close of a daily bar.
+#[test]
+fn a_supplied_trading_day_does_not_move_the_daily_close() {
+    // 17:00 in Chicago on Sunday 1 September 2024. Monday was a holiday, so the
+    // bar belongs to Tuesday 3 September.
+    let sunday = 1_725_228_000_000;
+    let source = "plot(time_close)\nplot(time_tradingday)\n";
+    let mut data = feed("1D", "1700-1600:23456", vec![sunday]);
+    data.syminfo.timezone = "America/Chicago".into();
+    data.trading_day = vec![1_725_321_600_000];
+    let values = plots(source, &data);
+    assert_eq!(values[0], all([sunday + 23 * HOUR]));
+    assert_eq!(values[1], all([1_725_321_600_000]));
+    data.time_close = vec![sunday + 47 * HOUR];
+    assert_eq!(plots(source, &data)[0], all([sunday + 47 * HOUR]));
 }
 
+/// The bars and closes that a host sends for requests can follow other hours than the
+/// chart, or be stamped on another date than the one on which the trading day opens.
+/// `time_close(timeframe)` keeps to the session, and never ends before its chart bar.
 #[test]
-fn a_supplied_close_of_a_day_or_more_ends_the_period_on_a_lower_chart() {
-    let (plain, [wednesday, friday]) = early_close();
-    let source = "plot(time_close(\"1D\"))\nplot(time_close(\"D\", \"0930-1600\"))\nplot(time_close(\"1D\", timeframe_bars_back = 1))\nplot(time(\"1D\"))\nplot(time_close(\"60\"))\nplot(time_close(\"1W\"))\n";
-    let usual = plots(source, &plain);
-    let session_end = WED_3_JUL + 390 * MINUTE;
-    assert_eq!(usual[0], all([session_end, session_end, friday]));
-
-    let mut lanes = Vec::new();
-    let mut lane = plain.clone();
-    lane.request_time_close
-        .insert("1D".into(), vec![wednesday, wednesday, friday]);
-    lanes.push(lane);
-    // At the session's open, at local midnight and at 00:00 UTC.
-    for back in [0, 570 * MINUTE, 810 * MINUTE] {
-        for key in ["D", "1D", "1440"] {
-            let mut lane = plain.clone();
-            let opens = vec![WED_3_JUL - back, friday - 390 * MINUTE - back];
-            let bars = host_bars(opens, vec![wednesday, friday]);
-            lane.request_bars.insert(key.into(), bars);
-            lanes.push(lane);
-        }
-    }
-    for data in &lanes {
-        let values = plots(source, data);
-        for plot in &values[..2] {
-            assert_eq!(*plot, all([wednesday, wednesday, friday]));
-        }
-        assert_eq!(values[2][2], Some(wednesday as f64));
-        // The opens, an intraday period and another period stay as they are.
-        assert_eq!(values[3..], usual[3..]);
-        // The bars after the feed have no supplied close.
-        let monday = on_the_last_bar("time_close(\"1D\", timeframe_bars_back = -1)", data);
-        assert_eq!(monday, friday + 3 * DAY);
-    }
-
-    // A week that ends early, and a period of seven days, which is not a week.
-    let end = friday - 3 * HOUR;
-    for (key, expected) in [("1W", end), ("7D", friday)] {
-        let mut data = plain.clone();
-        data.request_time_close.insert(key.into(), vec![end; 3]);
-        let values = plots("plot(time_close(\"W\"))\nplot(time_close(\"D\"))\n", &data);
-        assert_eq!(values[0], all([expected; 3]), "{key}");
-        assert_eq!(values[1], usual[0], "{key}");
-    }
-}
-
-/// The chart's own closes tell the end of the chart's own timeframe, and an intraday
-/// one follows the session's grid.
-#[test]
-fn a_supplied_close_does_not_end_the_charts_own_or_an_intraday_period() {
-    let (mut data, _) = early_close();
-    let source = "plot(time_close(\"\"))\nplot(time_close(\"120\"))\nplot(time_close(\"240\"))\n";
-    let usual = plots(source, &data);
-    let closes = data.time_close.clone();
-    data.request_time_close.insert("120".into(), closes);
-    let (opens, ends) = (data.time.clone(), data.time_close.clone());
-    data.request_bars
-        .insert("240".into(), host_bars(opens, ends));
-    assert_eq!(plots(source, &data), usual);
-}
-
-/// The lanes of the host are searched by their keys, which the run counts.
-#[test]
-fn the_search_for_a_supplied_close_is_counted() {
-    let program = compile("//@version=6\nindicator(\"T\")\nplot(time_close(\"1D\"))\n");
-    let needs = |data: &MarketData| {
-        let fits = |limit: u64| {
-            let options = RunOptions {
-                max_instructions_per_run: limit,
-                ..RunOptions::default()
-            };
-            let outcome = run(&program, data, &options);
-            match outcome.errors.first().map(|error| error.kind) {
-                None => true,
-                Some(RuntimeErrorKind::RunInstructionLimitExceeded) => false,
-                Some(other) => panic!("{other:?}"),
-            }
-        };
-        (1..5_000).find(|limit| fits(*limit)).expect("a limit")
+fn the_closes_of_requested_bars_do_not_move_time_close() {
+    // Midnight in New York on Tuesday 2 July 2024.
+    const TUESDAY: i64 = 1_719_892_800_000;
+    let every =
+        |hours: i64, from: i64, count: i64| (0..count).map(move |bar| from + bar * hours * HOUR);
+    // The end of each day, first day first, and the chart bars in it.
+    let days = |ends: &[(i64, usize)]| -> Vec<i64> {
+        let day = |&(end, bars): &(i64, usize)| std::iter::repeat_n(end, bars);
+        ends.iter().flat_map(day).collect()
     };
-    let (mut data, [wednesday, friday]) = early_close();
-    let plain = needs(&data);
-    // One binary search and one key for each of the three bars.
-    let lane = vec![wednesday, wednesday, friday];
-    data.request_time_close.insert("1D".into(), lane.clone());
-    assert_eq!(needs(&data), plain + 3 * (64 + 32));
-    for days in 2..10 {
-        let end = vec![friday + 20 * DAY; 3];
-        data.request_time_close.insert(format!("{days}D"), end);
+    let end = |day: i64, hour: i64| TUESDAY + day * DAY + hour * HOUR;
+    let host = |first: i64, hours: i64| {
+        let opens: Vec<i64> = (0..5).map(|day| first + day * DAY).collect();
+        let closes = opens.iter().map(|open| open + hours * HOUR).collect();
+        host_bars(opens, closes)
+    };
+    let cases = [
+        // Around the clock, where the host's days end at 17:00.
+        (
+            feed("240", "24x7", every(4, end(0, 9), 9).collect()),
+            days(&[(end(1, 0), 4), (end(2, 0), 5)]),
+            host(end(-1, 17), 24),
+        ),
+        // Extended hours, where the host's days end at 16:00.
+        (
+            feed(
+                "120",
+                "0400-2000:23456",
+                every(2, end(0, 4), 8)
+                    .chain(every(2, end(1, 4), 8))
+                    .collect(),
+            ),
+            days(&[(end(0, 20), 8), (end(1, 20), 8)]),
+            host(end(0, 0), 16),
+        ),
+        // Overnight, where the host's days are stamped at midnight and last 24 hours.
+        (
+            feed(
+                "60",
+                "1800-1700:23456",
+                every(1, end(-1, 18), 23)
+                    .chain(every(1, end(0, 18), 23))
+                    .collect(),
+            ),
+            days(&[(end(0, 18), 23), (end(1, 18), 23)]),
+            host(end(-1, 0), 24),
+        ),
+        // The day session, where the host's days last until the next open.
+        (
+            feed("120", STOCK, every(2, end(0, 9) + 30 * MINUTE, 4).collect()),
+            days(&[(end(0, 16), 4)]),
+            host(end(0, 9) + 30 * MINUTE, 24),
+        ),
+    ];
+    let source = "plot(time_close(\"1D\"))\nplot(time(\"1D\"))\nplot(time_close(\"1W\"))\nplot(time_close(\"1D\", timeframe_bars_back = 1))\n";
+    for (mut plain, closes, requested) in cases {
+        let hours = plain.syminfo.session_hours.clone();
+        if hours.starts_with("1800") {
+            // 00:00 UTC of Tuesday and of Wednesday.
+            plain.trading_day = days(&[(end(0, -4), 23), (end(1, -4), 23)]);
+        }
+        let usual = plots(source, &plain);
+        assert_eq!(usual[0], all(closes), "{hours}");
+        let mut data = plain;
+        data.request_bars.insert("1D".into(), requested);
+        assert_eq!(plots(source, &data), usual, "{hours}");
     }
-    assert_eq!(needs(&data), plain + 3 * (64 + 9 * 32));
+}
+
+/// New York closed at 13:00 on 3 July 2024. A request for the day reads the close that
+/// the host sends for it. `time_close("1D")` does not know it, and costs the same.
+#[test]
+fn a_request_reads_the_early_close_that_time_close_does_not_know() {
+    let (early, usual) = (WED_3_JUL + 210 * MINUTE, WED_3_JUL + 390 * MINUTE);
+    let mut plain = feed("120", STOCK, vec![WED_3_JUL, WED_3_JUL + 2 * HOUR]);
+    plain.time_close = vec![WED_3_JUL + 2 * HOUR, early];
+    let mut lane = plain.clone();
+    lane.request_time_close.insert("1D".into(), vec![early; 2]);
+    let mut bars = plain.clone();
+    let day = host_bars(vec![WED_3_JUL], vec![early]);
+    bars.request_bars.insert("1D".into(), day);
+    let source = "plot(time_close(\"1D\"))\nplot(request.security(syminfo.tickerid, \"1D\", time_close, lookahead = barmerge.lookahead_on))\n";
+    for data in [&lane, &bars] {
+        assert_eq!(plots(source, data), [all([usual; 2]), all([early; 2])]);
+    }
+    for call in ["time(\"1D\")", "time_close(\"1D\")"] {
+        let program = compile(&format!("//@version=6\nindicator(\"T\")\nplot({call})\n"));
+        let needs = |data: &MarketData| {
+            let fits = |limit: &u64| {
+                let options = RunOptions {
+                    max_instructions_per_run: *limit,
+                    ..RunOptions::default()
+                };
+                run(&program, data, &options).errors.is_empty()
+            };
+            (1..1_000).find(fits).expect("a limit")
+        };
+        assert_eq!(needs(&lane), needs(&plain), "{call}");
+        assert_eq!(needs(&bars), needs(&plain), "{call}");
+    }
 }

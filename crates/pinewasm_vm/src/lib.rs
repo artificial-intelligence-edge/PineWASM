@@ -9100,42 +9100,11 @@ impl Vm {
         else {
             return Ok(Value::Na);
         };
-        let supplied = self.supplied_period_close(requested_tf, open, pc, budget)?;
-        let nominal_close = supplied.unwrap_or(nominal_close);
         let close = match self.session_close_for_open(open, nominal_close, session, timezone, pc)? {
             Some(close) => close,
             None => return Ok(Value::Na),
         };
         Ok(Value::Int(if close_time { close } else { open }))
-    }
-
-    /// The close that the host supplies for the day, week or month from `open`, in
-    /// its lanes for that timeframe. The chart's own timeframe reads the chart's
-    /// closes, and an intraday one its grid.
-    fn supplied_period_close(
-        &mut self,
-        requested_tf: &str,
-        open: i64,
-        pc: usize,
-        budget: &mut u64,
-    ) -> Result<Option<i64>, RuntimeError> {
-        const UNITS_PER_KEY: u64 = 32;
-        let keys = self.data.request_bars.len() + self.data.request_time_close.len();
-        let seconds = timeframe_in_seconds(requested_tf);
-        if keys == 0
-            || requested_tf.trim().is_empty()
-            || seconds < 86_400
-            || seconds <= timeframe_in_seconds(&self.data.timeframe)
-        {
-            return Ok(None);
-        }
-        // Each key is parsed, and then one lane is searched by halves.
-        let work = (keys as u64).saturating_mul(UNITS_PER_KEY);
-        self.charge_extra_work(budget, work.saturating_add(u64::from(u64::BITS)), pc)?;
-        let calendar = chart_calendar_alignment(requested_tf);
-        Ok(resample::supplied_close_from(
-            &self.data, seconds, calendar, open,
-        ))
     }
 
     fn time_function_open_close(

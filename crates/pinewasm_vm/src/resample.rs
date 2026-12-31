@@ -1680,35 +1680,6 @@ pub(crate) fn supplied_closes(
         })
 }
 
-/// The closing time that the host supplies for the bar of a requested timeframe
-/// that holds `open`. A lane on the chart's bars tells it only where `open` is
-/// the open of one of them. `None` when the host supplies none.
-pub(crate) fn supplied_close_from(
-    data: &MarketData,
-    seconds: i64,
-    calendar: CalendarAlignment,
-    open: i64,
-) -> Option<i64> {
-    let requested = |tf: &String| host_timeframe_key(tf) == Some((seconds, calendar));
-    if let Some((_, feed)) = data.request_bars.iter().find(|(tf, _)| requested(tf)) {
-        let bar = feed.time.partition_point(|&time| time <= open);
-        let close = feed.time_close[bar.checked_sub(1)?];
-        return (close > open).then_some(close);
-    }
-    let mut lanes = data.request_time_close.iter();
-    let (_, closes) = lanes.find(|(tf, _)| requested(tf))?;
-    let (mut bar, mut end) = (0, data.bars());
-    while bar < end {
-        let middle = bar + (end - bar) / 2;
-        if data.time_at(middle) < open {
-            bar = middle + 1;
-        } else {
-            end = middle;
-        }
-    }
-    (bar < data.bars() && data.time_at(bar) == open).then(|| closes[bar])
-}
-
 /// The chart's own bars as requested bars: each chart bar is its own bucket,
 /// confirmed on that bar. This is what a chart-relative request (`""`,
 /// `timeframe.period`, or a timeframe input selecting `""`) reads, whatever
