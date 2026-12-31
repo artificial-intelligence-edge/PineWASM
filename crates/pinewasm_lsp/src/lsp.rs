@@ -1747,6 +1747,8 @@ mod tests {
             ("// @version=6", false),
             ("// @version=4", false),
             ("// from @version=5", false),
+            ("// @version=5\nonce\n    x = 1", true),
+            ("// @version = 20261231123456\n// @version=5", true),
         ] {
             let source = format!("{lines}\nindicator(\"T\")\nplot(5 / 2)\n");
             state.update_document(uri.clone(), 1, source);

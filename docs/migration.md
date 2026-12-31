@@ -20,8 +20,10 @@ the v5 behavior.
 
 `// @version=5`, `//@version = 5` and `//@Version=5` declare version 5 too.
 The compiler, the language server and `pinewasm migrate` read them alike. A
-script with no version line compiles as v6 with warning `W0012`, and is not
-migrated. State its version first.
+script with no version line compiles as v6 with warning `W0013`, and is not
+migrated. State its version first. If a line such as `// @version = 2` is the
+release number of the script itself, do not migrate the script: add
+`//@version=6` on a line of its own.
 
 ## Using it
 

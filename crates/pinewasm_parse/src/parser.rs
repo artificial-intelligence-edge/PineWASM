@@ -574,7 +574,9 @@ impl<'s> Parser<'s> {
             }
         }
 
-        if version.as_ref().is_some_and(|v| v.version < 6) {
+        // A version line in another spelling is no reason to refuse the block
+        // here: the number can be the release of the script or library itself.
+        if version.as_ref().is_some_and(|v| v.exact && v.version < 6) {
             if let Some(span) = self.once_keyword_spans.first().copied() {
                 self.error(span, "`once` blocks require version 6");
             }
@@ -633,6 +635,7 @@ impl<'s> Parser<'s> {
         match value {
             Some(version) => Some(VersionDirective {
                 version,
+                exact: self.is_exact_version_line(token),
                 span: token.span,
             }),
             None => {

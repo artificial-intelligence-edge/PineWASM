@@ -22,6 +22,9 @@ pub struct Program {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionDirective {
     pub version: u32,
+    /// The line starts with exactly `//@version=`. In another spelling it can
+    /// also be a comment about the release of the script itself.
+    pub exact: bool,
     pub span: Span,
 }
 

@@ -620,10 +620,20 @@ fn has_prefix(bytes: &[u8], pos: usize, lit: &[u8]) -> bool {
     true
 }
 
+/// The first index `>= i` that is not a space, a tab or a no-break space
+/// (`U+00A0`), which copied text can hold.
+fn skip_blanks(bytes: &[u8], i: usize) -> usize {
+    let mut j = scan_while(bytes, i, ByteClass::Blank);
+    while byte_is(bytes, j, 0xC2) && byte_is(bytes, j + 1, 0xA0) {
+        j = scan_while(bytes, j + 2, ByteClass::Blank);
+    }
+    j
+}
+
 /// The comment at `pos` declares a version. The exact prefix `//@version=`
 /// always does. With blanks after `//` or around `=`, or with capital letters,
-/// the rest of the line must be a whole number: other comments can say
-/// something about a version too.
+/// the rest of the line must be a whole number of at most nine digits: other
+/// comments can say something about a version, or hold a time stamp.
 fn is_version_line(bytes: &[u8], pos: usize) -> bool {
     if has_prefix(bytes, pos, &VERSION_DIRECTIVE) {
         return true;
@@ -632,7 +642,7 @@ fn is_version_line(bytes: &[u8], pos: usize) -> bool {
         return false;
     }
     // `@version`, the part between the slashes and the equals sign.
-    let mut i = scan_while(bytes, pos + 2, ByteClass::Blank);
+    let mut i = skip_blanks(bytes, pos + 2);
     let mut k = 2;
     while k + 1 < VERSION_DIRECTIVE.len() {
         if i >= bytes.len() || bytes[i].to_ascii_lowercase() != VERSION_DIRECTIVE[k] {
@@ -641,14 +651,15 @@ fn is_version_line(bytes: &[u8], pos: usize) -> bool {
         i += 1;
         k += 1;
     }
-    i = scan_while(bytes, i, ByteClass::Blank);
+    i = skip_blanks(bytes, i);
     if !byte_is(bytes, i, b'=') {
         return false;
     }
-    let digits = scan_while(bytes, i + 1, ByteClass::Blank);
+    let digits = skip_blanks(bytes, i + 1);
     let digits_end = scan_while(bytes, digits, ByteClass::Digit);
-    let end = scan_while(bytes, digits_end, ByteClass::Blank);
-    digits < digits_end && !byte_in(bytes, end, ByteClass::NotLineEnd)
+    let count = digits_end - digits;
+    let end = skip_blanks(bytes, digits_end);
+    0 < count && count <= 9 && !byte_in(bytes, end, ByteClass::NotLineEnd)
 }
 
 /// The fraction of `lex_number` at `i`: digits after a dot, or a trailing-dot

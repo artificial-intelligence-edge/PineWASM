@@ -2822,6 +2822,10 @@ fn a_version_line_may_have_blanks_and_capitals() {
         "//@Version=5",
         "//\t@VERSION\t=\t5 \t",
         "//   @version=005",
+        "// @version=000000005",
+        "// @version = 5\u{a0}",
+        "//\u{a0}@version=5",
+        "//@version\u{a0} =\u{a0}\u{a0}5 \u{a0} ",
     ] {
         for (before, after) in [
             ("", "\nplot(close)\n"),
@@ -2855,6 +2859,11 @@ fn a_comment_that_only_mentions_a_version_stays_a_comment() {
         "// @version=5 // old",
         "// @version=5 by the author",
         "// @version = abc",
+        "// @version = 1234567890",
+        "// @version = 4294967296",
+        "// @version = 20261231123456",
+        "// @version = 5\u{a0}old",
+        "// @version = 5\u{e0}",
         "//@ version=5",
         "// @versions=5",
         "// @my_version=5",
@@ -2879,8 +2888,12 @@ fn a_comment_that_only_mentions_a_version_stays_a_comment() {
     // The exact spelling is always a directive, and must have a number.
     let malformed = parse("//@version=5 // old\nplot(close)\n");
     assert_eq!(malformed.diagnostics[0].code.as_deref(), Some("E0110"));
-    let too_large = parse("// @version=99999999999\nplot(close)\n");
+    let too_large = parse("//@version=99999999999\nplot(close)\n");
     assert_eq!(too_large.diagnostics[0].code.as_deref(), Some("E0110"));
+    // A long number before a version line does not hide it.
+    let stamped = parse("// @version=99999999999\n// @version=6\nplot(close)\n");
+    assert!(stamped.diagnostics.is_empty(), "{:?}", stamped.diagnostics);
+    assert_eq!(stamped.program.version.map(|v| v.version), Some(6));
 }
 
 /// A script can state its own release number in a comment. The exact
