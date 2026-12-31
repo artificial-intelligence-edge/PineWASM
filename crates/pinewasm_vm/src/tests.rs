@@ -21,6 +21,7 @@ mod math_chain;
 mod matrix_vectors;
 mod numeric_stack;
 mod read_builtin_residual;
+mod regex_patterns;
 mod session_flags;
 mod slot_branch;
 mod slot_pairs;
@@ -7573,7 +7574,7 @@ fn str_match_bounds_translated_patterns_and_only_charges_cache_misses() {
         .unwrap_err();
     assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
     assert_eq!(vm.string_bytes_allocated, 0);
-    assert!(vm.regex_memo.is_empty());
+    assert_eq!(vm.regex_memo.entries, 0);
 
     let pattern = r"\Q.+\E";
     let args = [Value::String(String::new()), Value::String(pattern.into())];
@@ -7583,7 +7584,7 @@ fn str_match_bounds_translated_patterns_and_only_charges_cache_misses() {
         vm.call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
             .unwrap();
         assert_eq!(vm.string_bytes_allocated, needed);
-        assert_eq!(vm.regex_memo_bytes, pattern.len());
+        assert_eq!(vm.regex_memo.bytes, pattern.len());
     }
     let options = RunOptions {
         max_string_bytes_per_run: needed - 1,
@@ -7594,7 +7595,7 @@ fn str_match_bounds_translated_patterns_and_only_charges_cache_misses() {
         .call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
         .unwrap_err();
     assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
-    assert!(limited.regex_memo.is_empty());
+    assert_eq!(limited.regex_memo.entries, 0);
 }
 
 #[test]
@@ -7634,8 +7635,8 @@ fn str_match_unique_patterns_keep_memo_entries_and_bytes_bounded() {
             .expect("bounded regex call");
     }
 
-    assert_eq!(vm.regex_memo.len(), crate::MAX_REGEX_MEMO_ENTRIES);
-    assert!(vm.regex_memo_bytes <= crate::MAX_REGEX_MEMO_BYTES);
+    assert_eq!(vm.regex_memo.entries, crate::MAX_REGEX_MEMO_ENTRIES);
+    assert!(vm.regex_memo.bytes <= crate::MAX_REGEX_MEMO_BYTES);
 }
 
 #[test]

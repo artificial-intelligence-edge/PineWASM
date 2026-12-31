@@ -743,11 +743,61 @@ message expanded from arrays can contain at most 40,960 code points and
 remains subject to the VM byte limit. See [coverage](pine-v6-coverage.md)
 for the limits.
 
-`str.match` uses Rust's
-`fancy-regex` engine to return the first matched substring, including
-lookbehind patterns. It treats text between `\Q` and `\E` literally. Double
-the backslashes in Pine string literals. The original and translated patterns
-each have a 16 KiB limit. See the `str.match` tests.
+`str.match` returns the first matched substring, or empty text. It reads a
+pattern by the rules in the
+[Pine manual](https://www.tradingview.com/pine-script-docs/concepts/strings/#regex-syntax-reference)
+and translates it for Rust's `fancy-regex` engine. Double the backslashes in
+Pine string literals.
+
+- `\d`, `\w`, `\s`, `\b` and their negations use ASCII characters. After `(?U)`
+  they use Unicode characters. `(?U)` never makes a quantifier lazy.
+- `\h` matches a tab, a space and the Unicode horizontal spaces, with and
+  without `(?U)`.
+- `$` and `\Z` match at the end of the text and before one final `\n`. `\z`
+  matches only at the end. After `(?m)`, `$` matches before every `\n`.
+- `(?i)` ignores the case of ASCII letters. With `(?U)` it ignores the case of
+  all letters.
+- `(?x)` ignores white space and comments, also inside a character class.
+- `\p{L}` and `\p{gc=L}` name a category. `\p{IsLatin}` and
+  `\p{Script=Latin}` name a script. `\p{InBasicLatin}` and
+  `\p{Block=BasicLatin}` name a block. The POSIX names `Lower`, `Upper`,
+  `ASCII`, `Alpha`, `Digit`, `Alnum`, `Punct`, `Graph`, `Print`, `Blank`,
+  `Cntrl`, `XDigit` and `Space` use ASCII characters, or Unicode characters
+  after `(?U)`.
+- Text between `\Q` and `\E` is literal.
+- A reference to a group that the pattern does not have matches nothing.
+
+The known blocks are `BasicLatin`, `Latin-1Supplement`, `LatinExtended-A`,
+`LatinExtended-B`, `GreekandCoptic` (also `Greek`), `Cyrillic`, `Hebrew`,
+`Arabic`, `Thai`, `GeneralPunctuation`, `SuperscriptsandSubscripts`,
+`CurrencySymbols`, `LetterlikeSymbols`, `NumberForms`, `Arrows`,
+`MathematicalOperators`, `MiscellaneousTechnical`, `BoxDrawing`,
+`BlockElements`, `GeometricShapes`, `MiscellaneousSymbols`, `Dingbats`,
+`CJKSymbolsandPunctuation`, `Hiragana`, `Katakana`, `CJKUnifiedIdeographs`,
+`HangulSyllables`, `HalfwidthandFullwidthForms`,
+`MiscellaneousSymbolsandPictographs`, `Emoticons` and
+`TransportandMapSymbols`.
+
+A pattern with another block, an unknown property or syntax that the manual
+does not list, such as `(?P<name>...)`, `(?#...)`, `\K` or `[[:alpha:]]`, stops
+the script with an error that names it. Some extensions stay available: `{,m}`
+for at most `m` times, and the escapes `\G`, `\R`, `\r`, `\f`, `\a`, `\e` and
+`\v`.
+
+The manual leaves some points open. These rules are **assumed**, pinned by
+tests: the exact characters of `\s` (tab to carriage return, and space) and of
+`\h` (tab, U+0020, U+00A0, U+1680, U+180E, U+2000 to U+200A, U+202F, U+205F and
+U+3000); only `\n` ends a line; block and POSIX names have the same meaning in
+any letter case; `\12` means group 12 only when that many groups are open or
+closed before it, and otherwise group 1 and the character `2`; a modifier such
+as `(?i)` inside `(?:...)` ends with that group, but inside any other group it
+stays active after the group. One difference remains: a reference such as
+`\1` after `(?i)` ignores the case of all letters, not only of ASCII letters.
+
+Three limits apply, and the error names the one that a call reached. The
+pattern can have 16 KiB, before and after translation. Each compiled part can
+have 256 KiB. A search can take 100,000 backtracking steps. Unicode classes are
+large, so `(?U)\w{8}` reaches the second limit, while `\w{8}` does not.
 
 `str.tonumber` accepts sign + digits + one `.` (no exponents). `str.split(source,
 separator) → array<string>` builds a fresh heap `array<string>` (an empty
