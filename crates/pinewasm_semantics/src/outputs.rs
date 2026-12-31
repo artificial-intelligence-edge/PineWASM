@@ -7,6 +7,10 @@ use crate::*;
 /// A resolved `fill` endpoint slot and the variable it was read through, if any.
 type FillEndpointHandle = (PlotSlot, Option<SymbolId>);
 
+/// The first six `fill` arguments by position: the ones analyzed before the
+/// overload was known, each with its rendering metadata.
+type EarlyFillArgs = [Option<(HirExpr, Option<HirExpr>)>; 6];
+
 impl<'r> Analyzer<'r> {
     /// Reject known invalid precision before converting it into display metadata.
     /// Input-qualified values remain runtime settings, not compile-time defaults.
@@ -698,23 +702,43 @@ impl<'r> Analyzer<'r> {
         } else {
             None
         };
+        let hline_fill = first_fill_handle
+            .as_ref()
+            .is_some_and(|handle| handle.ty == Type::Hline);
+        let named_gradient = kind == DisplayKind::Fill
+            && args.iter().any(|arg| {
+                arg.name.as_ref().is_some_and(|name| {
+                    matches!(
+                        name.name.as_str(),
+                        "top_value" | "bottom_value" | "top_color" | "bottom_color"
+                    )
+                })
+            });
+        // A bare `na` in the third position fits both overloads, so the
+        // arguments after it decide.
+        let mut early: EarlyFillArgs = Default::default();
+        let na_gradient = kind == DisplayKind::Fill
+            && !named_gradient
+            && args.len() > 3
+            && args[..4].iter().all(|arg| arg.name.is_none())
+            && Self::na_literal_span(&args[2].value).is_some()
+            && self.na_fill_is_gradient(args, hline_fill, &mut early);
         // Resolve the positional overload once, retaining its checked expression.
         let third =
             if kind == DisplayKind::Fill && args.get(2).is_some_and(|arg| arg.name.is_none()) {
-                Some(self.analyze_expr_expecting(&args[2].value, Some(&Type::Color)))
+                let expected = if na_gradient {
+                    Type::Float
+                } else {
+                    Type::Color
+                };
+                Some(self.analyze_expr_expecting(&args[2].value, Some(&expected)))
             } else {
                 None
             };
-        let gradient = kind == DisplayKind::Fill
-            && (third.as_ref().is_some_and(|expr| is_numeric(&expr.ty))
-                || args.iter().any(|arg| {
-                    arg.name.as_ref().is_some_and(|name| {
-                        matches!(
-                            name.name.as_str(),
-                            "top_value" | "bottom_value" | "top_color" | "bottom_color"
-                        )
-                    })
-                }));
+        let gradient = named_gradient
+            || na_gradient
+            || (kind == DisplayKind::Fill
+                && third.as_ref().is_some_and(|expr| is_numeric(&expr.ty)));
         if !gradient {
             if let Some(expr) = &third {
                 if !expr.ty.is_error() && expr.ty != Type::Color {
@@ -727,9 +751,6 @@ impl<'r> Analyzer<'r> {
                 }
             }
         }
-        let hline_fill = first_fill_handle
-            .as_ref()
-            .is_some_and(|handle| handle.ty == Type::Hline);
         let param_names = if gradient {
             &[
                 if hline_fill { "hline1" } else { "plot1" },
@@ -772,7 +793,11 @@ impl<'r> Analyzer<'r> {
                 continue;
             };
             let pname = param_names[i];
-            let checked_arg = if i == 0 && kind == DisplayKind::Fill {
+            let early_arg = early.get_mut(i).and_then(Option::take);
+            let early_shadow = early_arg.as_ref().map(|(_, shadow)| shadow.clone());
+            let checked_arg = if let Some((hir, _)) = early_arg {
+                self.check_display_value(kind, pname, hir, arg)
+            } else if i == 0 && kind == DisplayKind::Fill {
                 let handle = first_fill_handle.clone().expect("bound first fill handle");
                 let expected = if pname == "hline1" {
                     Type::Hline
@@ -799,7 +824,8 @@ impl<'r> Analyzer<'r> {
             } else {
                 self.check_display_arg(kind, pname, i < min_data, arg)
             };
-            if let Some(shadow) = self.rendering_inline.last(&checked_arg) {
+            let shadow = early_shadow.unwrap_or_else(|| self.rendering_inline.last(&checked_arg));
+            if let Some(shadow) = shadow {
                 rendering_arguments.insert(pname, shadow);
             }
             let max_qualifier = kind.param_qualifier(pname);
@@ -1209,6 +1235,71 @@ impl<'r> Analyzer<'r> {
         (data, colors)
     }
 
+    /// Whether a positional `fill` call with a bare `na` as its third argument
+    /// selects the gradient overload. `na` is a color in
+    /// `fill(id1, id2, color, title, editable, ...)` and a number in
+    /// `fill(id1, id2, top_value, bottom_value, top_color, bottom_color, ...)`.
+    ///
+    /// The fourth argument decides when it is a number or a string. When it is
+    /// `na` too, or fits neither overload, the fifth decides: a color or `na`
+    /// is a `top_color`, because `editable` is a bool and a bool cannot be
+    /// `na`. When the fifth has an error of its own, a color in the sixth
+    /// position is a `bottom_color`. Without a fifth positional argument, a
+    /// `title` given by name leaves the gradient overload only, where the
+    /// fourth argument is not the title. Everything else keeps the plain color
+    /// overload.
+    ///
+    /// Arguments that have to be analyzed to know their type are kept in
+    /// `early`, by position, so that each of them is analyzed once and in order.
+    fn na_fill_is_gradient(
+        &mut self,
+        args: &[ast::CallArg],
+        hline_fill: bool,
+        early: &mut EarlyFillArgs,
+    ) -> bool {
+        let is_na = |index: usize| Self::na_literal_span(&args[index].value).is_some();
+        let second = if hline_fill { Type::Hline } else { Type::Plot };
+        self.analyze_fill_arg_early(args, 1, &second, early);
+        if !is_na(3) {
+            let ty = self.analyze_fill_arg_early(args, 3, &Type::String, early);
+            if is_numeric(&ty) || ty == Type::String {
+                return ty != Type::String;
+            }
+        }
+        match args.get(4) {
+            Some(arg) if arg.name.is_none() => {
+                if is_na(4) {
+                    return true;
+                }
+                let ty = self.analyze_fill_arg_early(args, 4, &Type::Color, early);
+                ty == Type::Color
+                    || ty.is_error()
+                        && args.get(5).is_some_and(|arg| arg.name.is_none())
+                        && !is_na(5)
+                        && self.analyze_fill_arg_early(args, 5, &Type::Color, early) == Type::Color
+            }
+            _ => args
+                .iter()
+                .any(|arg| arg.name.as_ref().is_some_and(|name| name.name == "title")),
+        }
+    }
+
+    /// Analyze the `fill` argument at `index`, keep it in `early` with its
+    /// rendering metadata, and return its type.
+    fn analyze_fill_arg_early(
+        &mut self,
+        args: &[ast::CallArg],
+        index: usize,
+        expected: &Type,
+        early: &mut EarlyFillArgs,
+    ) -> Type {
+        let hir = self.analyze_expr_expecting(&args[index].value, Some(expected));
+        let ty = hir.ty.clone();
+        let shadow = self.rendering_inline.last(&hir);
+        early[index] = Some((hir, shadow));
+        ty
+    }
+
     /// Type-check one display-plot-family argument against its parameter and
     /// return the checked HIR. Data args (`is_data`) require the parameter's
     /// data type (bool for shape/char `series`; numeric elsewhere); other args
@@ -1263,9 +1354,15 @@ impl<'r> Analyzer<'r> {
             }
             return hir;
         }
-        // Non-data arguments follow the declared types; only int-to-float
-        // widening is implicit.
-        let expected: Option<Type> = match pname {
+        let expected = Self::display_arg_type(kind, pname);
+        let hir = self.analyze_expr_expecting(arg, expected.as_ref());
+        self.check_display_value(kind, pname, hir, arg)
+    }
+
+    /// The declared type of a display argument that carries no data, or `None`
+    /// when its value is not checked here.
+    fn display_arg_type(kind: DisplayKind, pname: &str) -> Option<Type> {
+        match pname {
             "color" | "colorup" | "colordown" | "textcolor" | "wickcolor" | "bordercolor"
             | "top_color" | "bottom_color" => Some(Type::Color),
             "title" | "text" | "style" | "char" | "location" | "size" | "format" | "linestyle" => {
@@ -1281,8 +1378,20 @@ impl<'r> Analyzer<'r> {
             "plot1" | "plot2" => Some(Type::Plot),
             "top_value" | "bottom_value" => Some(Type::Float),
             _ => None,
-        };
-        let hir = self.analyze_expr_expecting(arg, expected.as_ref());
+        }
+    }
+
+    /// Check an analyzed display argument that carries no data against its
+    /// parameter. Non-data arguments follow the declared types; only
+    /// int-to-float widening is implicit.
+    fn check_display_value(
+        &mut self,
+        kind: DisplayKind,
+        pname: &str,
+        hir: HirExpr,
+        arg: &ast::Expr,
+    ) -> HirExpr {
+        let expected = Self::display_arg_type(kind, pname);
         if pname == "display"
             && matches!(
                 kind,
