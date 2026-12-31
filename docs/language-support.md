@@ -764,7 +764,9 @@ positions are inferable:
   `fill` takes a color or a gradient level as its third argument, so the
   arguments after a bare `na` there decide its type:
   `fill(p, q, na, low, color.red, color.blue)` is a gradient, while
-  `fill(p, q, na)` and `fill(p, q, na, "Title")` have no color.
+  `fill(p, q, na)` and `fill(p, q, na, "Title")` have no color. A ternary
+  with two `na` branches does not count as a bare `na` in the third or fourth
+  position. Write `float(na)` there for an empty gradient level.
 - **A binary operand whose sibling types** — `na` adopts the other
   operand's type: `close + na` is float, `1 + na` is int (value `na`),
   `s == na` compares strings when `s` is a string. The logical operators

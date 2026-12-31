@@ -7,9 +7,9 @@ use crate::*;
 /// A resolved `fill` endpoint slot and the variable it was read through, if any.
 type FillEndpointHandle = (PlotSlot, Option<SymbolId>);
 
-/// The first five `fill` arguments by position: the ones analyzed before the
+/// The first six `fill` arguments by position: the ones analyzed before the
 /// overload was known, each with its rendering metadata.
-type EarlyFillArgs = [Option<(HirExpr, Option<HirExpr>)>; 5];
+type EarlyFillArgs = [Option<(HirExpr, Option<HirExpr>)>; 6];
 
 impl<'r> Analyzer<'r> {
     /// Reject known invalid precision before converting it into display metadata.
@@ -1241,10 +1241,13 @@ impl<'r> Analyzer<'r> {
     /// `fill(id1, id2, top_value, bottom_value, top_color, bottom_color, ...)`.
     ///
     /// The fourth argument decides when it is a number or a string. When it is
-    /// `na` too, the fifth decides: a color or `na` is a `top_color`, because
-    /// `editable` is a bool and a bool cannot be `na`. A `title` given by name
-    /// also leaves the gradient overload only, where the fourth argument is not
-    /// the title. Everything else keeps the plain color overload.
+    /// `na` too, or fits neither overload, the fifth decides: a color or `na`
+    /// is a `top_color`, because `editable` is a bool and a bool cannot be
+    /// `na`. When the fifth has an error of its own, a color in the sixth
+    /// position is a `bottom_color`. Without a fifth positional argument, a
+    /// `title` given by name leaves the gradient overload only, where the
+    /// fourth argument is not the title. Everything else keeps the plain color
+    /// overload.
     ///
     /// Arguments that have to be analyzed to know their type are kept in
     /// `early`, by position, so that each of them is analyzed once and in order.
@@ -1265,7 +1268,15 @@ impl<'r> Analyzer<'r> {
         }
         match args.get(4) {
             Some(arg) if arg.name.is_none() => {
-                is_na(4) || self.analyze_fill_arg_early(args, 4, &Type::Color, early) == Type::Color
+                if is_na(4) {
+                    return true;
+                }
+                let ty = self.analyze_fill_arg_early(args, 4, &Type::Color, early);
+                ty == Type::Color
+                    || ty.is_error()
+                        && args.get(5).is_some_and(|arg| arg.name.is_none())
+                        && !is_na(5)
+                        && self.analyze_fill_arg_early(args, 5, &Type::Color, early) == Type::Color
             }
             _ => args
                 .iter()

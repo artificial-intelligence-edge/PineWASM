@@ -5,7 +5,9 @@
 //! These tests assert the *runtime values* a host renders with: which plots a
 //! band spans, and its per-bar color — not merely that the script compiles.
 
-use pinewasm_compiler::{compile, compile_and_run, CompileOptions, MarketData, RunOptions, Value};
+use pinewasm_compiler::{
+    compile, compile_and_run, CompileOptions, MarketData, PlotDisplay, RunOptions, Value,
+};
 
 fn data() -> MarketData {
     MarketData {
@@ -178,6 +180,16 @@ fn positional_na_top_value_selects_the_gradient_overload() {
             "fill(a, b, na, na, title = \"T\")",
             gradient_lanes(na(), na(), na(), na()),
         ),
+        // A ternary with two `na` branches is no bare `na`: `float(na)` makes
+        // the call a gradient, and then a level can be such a ternary.
+        (
+            "fill(a, b, float(na), close > 11 ? na : na, color.red, color.blue)",
+            gradient_lanes(na(), na(), red(), blue()),
+        ),
+        (
+            "fill(a, b, na, float(na), close > 11 ? na : na, color.blue)",
+            gradient_lanes(na(), na(), na(), blue()),
+        ),
     ] {
         assert_eq!(fill_lanes(call), expected, "{call}");
     }
@@ -194,6 +206,7 @@ fn positional_na_gradient_binds_the_options_of_its_overload() {
         let fill = &run.fills[0];
         assert_eq!(fill.title.as_deref(), Some("T"), "{call}");
         assert!(!fill.style.editable && fill.style.fill_gaps, "{call}");
+        assert_eq!(fill.style.display, PlotDisplay::None, "{call}");
         assert_eq!(fill.colors.len(), 4, "{call}");
     }
 }
@@ -202,20 +215,16 @@ fn positional_na_gradient_binds_the_options_of_its_overload() {
 // and each call that takes an element off the array gets its own.
 #[test]
 fn positional_na_gradient_evaluates_each_argument_once_in_order() {
-    let source = |top: &str| {
-        format!(
-            r#"//@version=6
+    let source = r#"//@version=6
 indicator("order")
 next(array<float> values) =>
     float value = values.shift()
     value
 values = array.from(1.0, 2.0, 3.0, 4.0)
-fill(plot(next(values)), plot(next(values)), {top}, next(values), next(values) == 4 ? color.red : color.blue, color.blue)
+fill(plot(next(values)), plot(next(values)), na, next(values), next(values) == 4 ? color.red : color.blue, color.blue)
 plot(values.size())
-"#
-        )
-    };
-    let run = run_ok(&source("na"));
+"#;
+    let run = run_ok(source);
     assert_eq!(run.plots.len(), 3);
     assert_eq!(run.plots[0].values, vec![Value::Float(1.0); 4]);
     assert_eq!(run.plots[1].values, vec![Value::Float(2.0); 4]);
@@ -305,6 +314,27 @@ fn positional_na_fill_reports_errors_of_the_selected_overload_once() {
         (
             "fill(a, b, na, color.red)",
             "`fill` argument `title` must be string, found color",
+        ),
+        (
+            "fill(a, b, na, color.red, color.blue)",
+            "`fill` argument `bottom_value` must be float, found color",
+        ),
+        // The fifth argument has an error of its own, so the sixth decides.
+        (
+            "fill(a, b, na, na, unknown, color.blue)",
+            "unknown identifier `unknown`",
+        ),
+        (
+            "fill(a, b, na, na, unknown, color.blue, \"T\", display.none, true, false)",
+            "unknown identifier `unknown`",
+        ),
+        (
+            "fill(a, b, na, na, unknown, 5, true, display.all)",
+            "unknown identifier `unknown`",
+        ),
+        (
+            "fill(a, b, na, na, unknown, na)",
+            "unknown identifier `unknown`",
         ),
     ] {
         let result = compile(&fill_script(call), CompileOptions::default());
