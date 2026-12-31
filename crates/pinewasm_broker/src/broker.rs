@@ -1844,9 +1844,14 @@ impl Broker {
     /// fill simulator records fills at symbol precision even when input OHLC
     /// data may contain half-tick values.
     fn quantize_fill_price(&self, price: f64) -> f64 {
-        let rounded = libm::round(price / self.mintick) * self.mintick;
-        // The tick count of a huge price can overflow. A tick is far below the
-        // precision of such a price, so it stays as it is.
+        self.price_at_ticks(libm::round(price / self.mintick), price)
+    }
+
+    /// The price of a whole number of ticks, rounded from `price`. The tick
+    /// count of a huge price can overflow. A tick is far below the precision
+    /// of such a price, so it stays as it is.
+    fn price_at_ticks(&self, ticks: f64, price: f64) -> f64 {
+        let rounded = ticks * self.mintick;
         if rounded.is_finite() {
             rounded
         } else {
@@ -1875,13 +1880,14 @@ impl Broker {
         // 2^24 ticks, where a fixed 1e-9 is below half a float step.
         let nearest = libm::round(ticks);
         let tolerance = 1e-9_f64.max(libm::fabs(ticks) * 16.0 * f64::EPSILON);
-        if libm::fabs(ticks - nearest) <= tolerance {
-            nearest * self.mintick
+        let whole = if libm::fabs(ticks - nearest) <= tolerance {
+            nearest
         } else if up {
-            libm::ceil(ticks) * self.mintick
+            libm::ceil(ticks)
         } else {
-            libm::floor(ticks) * self.mintick
-        }
+            libm::floor(ticks)
+        };
+        self.price_at_ticks(whole, price)
     }
 
     fn lot_profit_at(lot: &Lot, price: f64, pointvalue: f64, currency_rate: f64) -> f64 {
@@ -4384,11 +4390,12 @@ impl Broker {
         if !raw.is_finite() || raw < 0.0 || !self.mintick.is_finite() || self.mintick <= 0.0 {
             return f64::NAN;
         }
-        if direction > 0.0 {
-            libm::floor(raw / self.mintick) * self.mintick
+        let ticks = if direction > 0.0 {
+            libm::floor(raw / self.mintick)
         } else {
-            libm::ceil(raw / self.mintick) * self.mintick
-        }
+            libm::ceil(raw / self.mintick)
+        };
+        self.price_at_ticks(ticks, raw)
     }
 
     // Monetary sizing budgets, margin requirements and paid commissions
@@ -8550,6 +8557,40 @@ mod tests {
         drive_bar_walk(&mut broker, 1, 1e307, 1e307, 1e307, 1e307);
         assert_eq!(broker.trades[0].exit_price, 1e307);
         assert_eq!(broker.equity[1], 1e307);
+    }
+
+    #[test]
+    fn a_huge_order_price_does_not_round_to_infinity() {
+        for (buy, limit, stop) in [
+            (true, None, Some(1e305)),
+            (false, Some(1e305), None),
+            (false, None, Some(1e305)),
+        ] {
+            let cfg = BrokerConfig {
+                initial_capital: 2e305,
+                margin_short: 100.0,
+                ..config()
+            };
+            let mut broker = Broker::new(&cfg, 0.0001);
+            let dir = if buy { 1.0 } else { -1.0 };
+            let order = OrderMetadata::default();
+            broker.place_entry("E".into(), dir, Some(1.0), limit, stop, order);
+            // The sell stop is reached on a way down, the others on a way up.
+            let open = if stop.is_some() && !buy {
+                1.2e305
+            } else {
+                10.0
+            };
+            let end = if open > 10.0 { 0.9e305 } else { 1e305 };
+            drive_bar_walk(&mut broker, 0, open, open.max(end), open.min(end), end);
+            assert_eq!(broker.lots.len(), 1, "{buy} {limit:?} {stop:?}");
+            assert_eq!(broker.lots[0].entry_price, 1e305);
+            if !buy {
+                // (capital + entry price) / 2, with a full margin.
+                let price = broker.margin_liquidation_price(0.0);
+                assert!((price / 1.5e305 - 1.0).abs() < 1e-9, "{price}");
+            }
+        }
     }
 
     #[test]
