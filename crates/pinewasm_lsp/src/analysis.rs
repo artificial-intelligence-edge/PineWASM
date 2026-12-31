@@ -3,10 +3,11 @@
 use pinewasm_compiler::{
     compile_with_libraries, CompileOptions, CompileResult, PhaseTimings, MAX_SOURCE_LEN,
 };
-use pinewasm_hir::{BuiltinSeries, Type};
+use pinewasm_hir::{BuiltinSeries, TaFunc, Type};
 use pinewasm_parse::{lex, parse};
 use pinewasm_semantics::{
-    cast_result_type, BuiltinFunction, BuiltinRegistry, ParamTypeRule, TaParam, TaParamKind,
+    cast_result_type, BuiltinFunction, BuiltinFunctionKind, BuiltinRegistry, ParamTypeRule,
+    TaParam, TaParamKind,
 };
 use pinewasm_span::{Diagnostic, Severity, SourceId, Span};
 use pinewasm_syntax::{self as ast, Item, Stmt, Token, TokenKind};
@@ -778,7 +779,7 @@ fn language_item_priority(kind: LanguageItemKind) -> u8 {
 }
 
 fn function_item(function: &BuiltinFunction) -> LanguageItem {
-    let parameters: Vec<ParameterInfo> = if let Some(engine) = &function.ta_engine {
+    let mut parameters: Vec<ParameterInfo> = if let Some(engine) = &function.ta_engine {
         engine.iter().map(ta_parameter).collect()
     } else {
         function
@@ -800,6 +801,21 @@ fn function_item(function: &BuiltinFunction) -> LanguageItem {
             })
             .collect()
     };
+    // The source determines the result type for these families.
+    let source_types = match function.kind {
+        BuiltinFunctionKind::Ta(TaFunc::Change) => Some(ParamTypeRule::NumericOrBool.describe()),
+        BuiltinFunctionKind::Ta(TaFunc::Fixnan) => Some(ParamTypeRule::NumericOrColor.describe()),
+        BuiltinFunctionKind::Ta(TaFunc::ValueWhen) => Some("int, float, bool, or color"),
+        _ => None,
+    };
+    let result = if let Some(types) = source_types {
+        if let Some(source) = parameters.iter_mut().find(|p| p.label == "source") {
+            source.detail = format!("series {types}");
+        }
+        "series of the source type".to_owned()
+    } else {
+        function.ret.describe()
+    };
     let rendered = parameters
         .iter()
         .map(|parameter| {
@@ -811,11 +827,7 @@ fn function_item(function: &BuiltinFunction) -> LanguageItem {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let signature = format!(
-        "{}({rendered}) -> {}",
-        function.name,
-        function.ret.describe()
-    );
+    let signature = format!("{}({rendered}) -> {}", function.name, result);
     let insert_text = if parameters.is_empty() {
         format!("{}()", function.name)
     } else {
@@ -1491,6 +1503,29 @@ mod tests {
     }
 
     #[test]
+    fn type_preserving_ta_signatures_describe_the_source_overloads() {
+        for (name, types) in [
+            ("ta.change", "int, float, or bool"),
+            ("fixnan", "int, float, or color"),
+            ("ta.valuewhen", "int, float, bool, or color"),
+        ] {
+            let detail = &language_function(name).unwrap().detail;
+            assert!(
+                detail.contains(&format!("source: series {types}")),
+                "{detail}"
+            );
+            assert!(
+                detail.ends_with(" -> series of the source type"),
+                "{detail}"
+            );
+        }
+        assert!(language_function("ta.sma")
+            .unwrap()
+            .detail
+            .ends_with(" -> float"));
+    }
+
+    #[test]
     fn compiler_registry_drives_builtin_intelligence() {
         let sma = language_item("ta.sma").expect("ta.sma registered");
         assert_eq!(sma.kind, LanguageItemKind::Function);
@@ -1507,7 +1542,8 @@ mod tests {
                 .clone()
         };
         assert_eq!(length("ta.sma"), "series int");
-        assert_eq!(length("ta.change"), "input int = 1");
+        assert_eq!(length("ta.change"), "series int = 1");
+        assert_eq!(length("ta.mom"), "series int (1..=100000)");
         assert_eq!(length("ta.ema"), "simple int (1..=100000)");
         assert_eq!(length("ta.wma"), "series int (1..=100000)");
         assert_eq!(length("ta.rsi"), "input int (1..=100000)");

@@ -79,6 +79,24 @@ pub(crate) fn resolve_params<V: ParamValues>(
     ([p0, p1, p2, p3], len)
 }
 
+/// The stored form of a parameter that a call reads each time it runs, or
+/// `None` when `rule` refuses the number. `NaN` stands for `na`.
+pub(crate) fn runtime_param_bits(rule: pinewasm_hir::TaParamRule, number: f64) -> Option<i64> {
+    use pinewasm_hir::TaParamRule as Rule;
+    let accepted = match rule {
+        Rule::FloatBits { positive } => !positive || number > 0.0,
+        Rule::Percent => (0.0..=100.0).contains(&number),
+        // The whole part, as for a length.
+        Rule::IntRange { min, max } => {
+            let whole = number.trunc();
+            return (whole >= min as f64 && whole <= max as f64).then_some(whole as i64);
+        }
+        // These are always fixed (`TaStateDecl::runtime_param_name`).
+        Rule::Length { .. } | Rule::Bool01 => false,
+    };
+    accepted.then_some(number.to_bits() as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{resolve_params, state_param_value, ParamValues, StateLookup};
@@ -313,7 +331,11 @@ mod tests {
                 vec![100_000, -1, 0, i64::MAX],
                 vec![7; 5],
             ] {
-                let decls = [TaStateDecl { func, params }];
+                let decls = [TaStateDecl {
+                    func,
+                    params,
+                    runtime_params: 0,
+                }];
                 let reader = |s: usize, p: usize, v: i64| v.saturating_add((index + s + p) as i64);
                 assert_eq!(
                     TaStates::allocation_bytes_with_params(&decls, reader),
@@ -329,14 +351,17 @@ mod tests {
             TaStateDecl {
                 func: TaFunc::Ema,
                 params: vec![3, 4],
+                runtime_params: 0,
             },
             TaStateDecl {
                 func: TaFunc::ValueWhenColor,
                 params: vec![2],
+                runtime_params: 0,
             },
             TaStateDecl {
                 func: TaFunc::Ema,
                 params: vec![7; 5],
+                runtime_params: 0,
             },
         ];
         let actual_calls = RefCell::new(Vec::new());
@@ -553,10 +578,15 @@ mod tests {
         for func in TaFunc::ALL {
             for params in [vec![], vec![i64::MIN], vec![2, 0, i64::MAX, -1], vec![7; 5]] {
                 let decls = [
-                    TaStateDecl { func, params },
+                    TaStateDecl {
+                        func,
+                        params,
+                        runtime_params: 0,
+                    },
                     TaStateDecl {
                         func: TaFunc::ValueWhenColor,
                         params: vec![2],
+                        runtime_params: 0,
                     },
                 ];
                 let actual = TaStates::allocation_bytes_with_params(&decls, |s, p, v| {

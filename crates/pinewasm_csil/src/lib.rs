@@ -119,6 +119,12 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
 
+/// A TA call that reads a numeric parameter each time it runs
+/// ([`TaStateDecl::runtime_params`]) requires this ABI. It includes everything
+/// the lower versions allow. Readers without it reject such programs instead
+/// of leaving the values on the stack and running the placeholders.
+pub const TA_RUNTIME_PARAMETER_ABI_VERSION: u32 = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
     pub magic: String,
@@ -659,6 +665,23 @@ impl<'de> Deserialize<'de> for F64Bits {
     }
 }
 
+/// Whether the function tag of a [`CsilInstr::WindowStatisticDynamic`] pushes
+/// the slot's cell `length` bars back unchanged: a float, int or bool.
+#[must_use]
+pub const fn reads_past_cell(func: TaFunc) -> bool {
+    matches!(
+        func,
+        TaFunc::ValueWhen | TaFunc::ValueWhenInt | TaFunc::ValueWhenBool
+    )
+}
+
+/// Whether the function tag of a [`CsilInstr::WindowStatisticDynamic`] reads
+/// its slot's bar history, up to [`MAX_WINDOW_LENGTH`] bars back.
+#[must_use]
+pub const fn reads_bar_history(func: TaFunc) -> bool {
+    matches!(func, TaFunc::Change) || reads_past_cell(func)
+}
+
 /// Stack-machine opcodes, version 2.
 ///
 /// Conventions:
@@ -920,11 +943,18 @@ pub enum CsilInstr {
         slot: u32,
         highest: bool,
     },
-    /// Pop a runtime int length and compute median, mode, or range from a
-    /// user-series window. The function tag preserves integer result types.
-    /// With the `ta.wma` tag the window is instead a per-site ring of the
-    /// values stored on the executions of the instruction, as for the fixed
-    /// `ta.wma` state.
+    /// Pop a runtime int length and compute the median, mode, range or
+    /// weighted mean of the site's newest present observations. The
+    /// function tag preserves integer result types. Median, mode and range
+    /// retain the history reservation for existing artifacts, although
+    /// their observation ring only reads the slot's current value.
+    ///
+    /// Lags read two endpoints instead of a window. `ta.change` reads the
+    /// float cell `length` bars back and subtracts it from the current one.
+    /// `ta.mom` and `ta.roc` use a per-site ring for the endpoints `length`
+    /// executions apart, missing ones included. The `ta.valuewhen` tags
+    /// ([`reads_past_cell`]) push the cell `length` bars back as it is, for
+    /// a `ta.change` whose int or bool source must not pass through a float.
     WindowStatisticDynamic {
         slot: u32,
         func: TaFunc,
@@ -1413,7 +1443,7 @@ impl CsilInstr {
                             state_count: ta_states.len(),
                         })?;
                 (
-                    declaration.func.engine_operand_count(),
+                    declaration.operand_count(),
                     declaration.func.engine_result_arity() as usize,
                 )
             }
@@ -1510,14 +1540,17 @@ mod stack_effect_tests {
             TaStateDecl {
                 func: TaFunc::Change,
                 params: vec![],
+                runtime_params: 0,
             },
             TaStateDecl {
                 func: TaFunc::VwapBands,
                 params: vec![],
+                runtime_params: 0,
             },
             TaStateDecl {
                 func: TaFunc::Supertrend,
                 params: vec![],
+                runtime_params: 0,
             },
         ];
         let expected = [(1, 1), (3, 3), (0, 2)];
@@ -1544,14 +1577,17 @@ mod stack_effect_tests {
                 TaStateDecl {
                     func: TaFunc::Change,
                     params: vec![],
+                    runtime_params: 0,
                 },
                 TaStateDecl {
                     func: TaFunc::VwapBands,
                     params: vec![],
+                    runtime_params: 0,
                 },
                 TaStateDecl {
                     func: TaFunc::Supertrend,
                     params: vec![],
+                    runtime_params: 0,
                 },
             ])
             .expect_err("missing state must not use a placeholder effect");

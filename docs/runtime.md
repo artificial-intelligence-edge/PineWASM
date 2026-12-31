@@ -215,15 +215,22 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   syntactic `ta.change(...)`/`ta.sma(...)` call site owns its own hidden,
   non-persistent slot (compiled exactly like the materialized-history slots
   above). When the site executes, the program stores the call's
-  float-coerced source into the slot's current-bar cell and computes the
-  result from the slot's history (`STORE_USER_SLOT_CURRENT` +
-  `READ_USER_SLOT`s for `ta.change`; `STORE_USER_SLOT_CURRENT` +
+  source into the slot's current-bar cell and computes the
+  result from the slot's history. `ta.sma` stores a float; `ta.change` keeps
+  the source type (`STORE_USER_SLOT_CURRENT` +
+  `READ_USER_SLOT`s for a fixed `ta.change` or `WINDOW_TA.CHANGE_DYNAMIC`
+  for a changing offset, and `STORE_USER_SLOT_CURRENT` +
   `WINDOW_MEAN` for fixed `ta.sma` lengths or `WINDOW_MEAN_DYNAMIC` for
   runtime integer lengths). Variable-length `ta.highest` and `ta.lowest`
   similarly use `WINDOW_HIGHEST_DYNAMIC` and `WINDOW_LOWEST_DYNAMIC`. The
-  dynamic opcodes evaluate length on each bar and check 1..=100000. The
-  extrema, run-time SMA and WMA each read the site's own observation ring.
-  The extrema retain the newest present values through gaps. In the
+  dynamic opcodes check 1..=100000 when executed. Momentum and rate of
+  change record the current value even when missing and read the observation
+  `length` calls earlier. Calls skipped by control flow add no observation.
+  A second evaluation on one bar replaces its observation. The site
+  retains up to 100,001 observations plus ring padding. `ta.change` reads
+  the slot `length` bars earlier, including gaps left by skipped calls.
+  The extrema, run-time SMA and WMA each read the site's own observation ring.
+  These rings retain the newest present values through gaps. In the
   interpreter the ring holds the longest valid window or every bar of the run,
   whichever is less.
   A module normally reserves the longest valid window. Standalone WebAssembly
@@ -231,7 +238,9 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   full-sized window when it prepares the run. A fixed-length SMA also
   reads an observation ring, sized for its length. Chart and standalone WebAssembly
   evaluate all of them natively. Run-time `ta.median`, `ta.mode` and
-  `ta.range` use the hosted VM. Variable-length `ta.pivothigh` and
+  `ta.range` use the hosted VM. Their present-value rings count toward
+  both the live and rollback budgets alongside a shared scratch buffer.
+  Variable-length `ta.pivothigh` and
   `ta.pivotlow` use `WINDOW_PIVOTHIGH_DYNAMIC` / `WINDOW_PIVOTLOW_DYNAMIC`:
   each execution uses its own widths (each 0..=100000) and records the source
   and bar if the value is present. Both forms choose the newest extreme from
@@ -248,7 +257,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `ta_call_sites_keep_independent_state`. **Conditional-execution rule:**
   a call site inside an `if` branch stores nothing on bars where the branch
   does not execute. That leaves an `na` gap in its bar history, so a
-  `ta.change` read that lands on a gap is `na`. A `ta.sma` records no
+  `ta.change` read that lands on a gap is `na`, or `false` for a bool
+  source. A `ta.sma` records no
   observation on such a bar, so its window reaches back past the gap
   (**verified by test** `native_sma_in_a_branch_reaches_back_past_skipped_bars`,
   `crates/pinewasm_aot/tests/sma_expected_values.rs`). The compiler
@@ -261,7 +271,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   rule as hidden history slots (**assumed**). The `ta.sma` warning, and its
   warm-up after a skipped first bar, are **verified by test**
   `ta_sma_in_a_branch_warns_and_gap_bars_produce_na_windows`. Warm-up:
-  `ta.change` is `na` for the first `length` bars
+  `ta.change` is `na` for the first `length` bars, or `false` for a bool
+  source
   (`ta_change_default_length_hand_computed`,
   `ta_change_length_two_hand_computed`); `ta.sma` is `na` until the
   site has recorded `length` present observations. An `na` source records
@@ -314,8 +325,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   advances **only when its `CALL_TA` instruction executes**. On bars
   where control flow skips the site, the state simply does not see that
   bar: windows and recursions resume over the bars the site actually
-  executed on (this differs subtly from the slot-based story above, where
-  skipped bars leave `na` cells that poison windows — the engine has no
+  executed on (this differs subtly from `ta.change` above, where skipped
+  bars leave `na` cells in the bar history that it reads — the engine has no
   per-bar cells to leave gaps in; **assumed**). `W0004`
   warns at such sites exactly as for the slot-based functions, and a site
   inside a `var` initializer advances exactly once — **verified by tests**
@@ -324,10 +335,23 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `ta_engine_call_inside_a_branch_warns_w0004` /
   `ta_engine_call_in_var_initializer_warns_w0004`
   (`crates/pinewasm_semantics/src/tests.rs`).
-  **Warm-up and seeding.** Window functions return `na` until `length`
-  values have been received at the site, and an `na` input inside the
-  window poisons it (`na` result) — except `ta.mom`/`ta.roc`, which need
-  only the window's two endpoints. Recursive functions (`ta.ema`,
+  **Warm-up and seeding.** `math.sum`, `ta.bb`, `ta.bbw`, `ta.dev`, `ta.wma`,
+  `ta.median`, `ta.mode` and `ta.range` use the last `length` present source
+  observations. They return `na` until that many exist. A missing source then
+  retains the window and its established result. The call still pays for its
+  full length. `ta.cci` uses the newest present observations for mean and
+  deviation. Its numerator needs the current price, so a missing current price
+  produces `na`. `ta.cog` weights the most recent present observations.
+  `ta.correlation` counts complete pairs from the same bar. These last two
+  functions hold their result through a gap.
+  `ta.hma` advances both its source and intermediate windows only on a
+  present price, so a held inner average never counts twice.
+  The money-flow sums in `ta.mfi` skip missing products. Direction
+  still compares adjacent bars. `ta.rising` and `ta.falling` compare a
+  present current value with the preceding `length` present values.
+  A missing current value returns false. Other fixed windows can require
+  consecutive values. `ta.mom` and `ta.roc` need only the two endpoints.
+  Recursive functions (`ta.ema`,
   `ta.rma`, and their derivatives `ta.rsi`, `ta.atr`) seed with the mean
   of the first `length` **non-na** inputs — equal to the sma on the seed
   bar (**verified by tests** `ta_ema_seeds_with_sma_then_recurses`,
@@ -457,9 +481,10 @@ Realtime append requires rebuilding the complete snapshot. — **verified**:
 - `syminfo` — the symbol-metadata table; the defaults given here are PineWASM's own host defaults. Strings `ticker`, `currency`,
   `type` (serde `kind`), `timezone` (default `"UTC"`), plus the
   additions `basecurrency`, `description`, `country`, `industry`, `sector`,
-  `root`, `prefix`, `session`, `volumetype`, `main_tickerid` (each default
-  `""`); and numerics `minmove` (default `1`), `pricescale` (default `100`),
-  `pointvalue`/`mincontract` (default `1.0`). `mintick` lives on `MarketData`
+  `root`, `prefix`, `volumetype`, `main_tickerid` (each default `""`), and
+  `session` (default `"regular"`); and numerics `minmove` (default `1`),
+  `pricescale` (default `100`), `pointvalue`/`mincontract` (default `1.0`).
+  `mintick` lives on `MarketData`
   itself (it predates this struct). Each backs the same-named `syminfo.*`
   accessor as a per-run constant. The fundamentals / recommendations / target
   surface (`employees`, `shareholders`, `shares_outstanding_float`/`_total`,
@@ -552,7 +577,8 @@ only where the session leaves no doubt:
 | Buckets | Grouped when | Otherwise |
 | --- | --- | --- |
 | A chart-relative `request.security` (`""`, `timeframe.period`, a timeframe input that selects `""`, or a [worked-out timeframe](#symbols-and-timeframes-that-are-worked-out-in-the-run) that is the chart's own) | always: each bar is its own bucket, on every chart timeframe, and a host's `requestBars` or `requestTimeClose` for the chart's timeframe is not read | — |
-| Any other fixed timeframe no longer than the chart's | always, on that timeframe's own grid: a literal equal to the chart period puts two bars that open within one slot of that grid in one bucket | — |
+| Same-symbol `request.security` with an explicit timeframe equal to the chart's | each chart bar is its own bucket unless the host supplies `requestBars` or `requestTimeClose` for that timeframe | — |
+| Any other fixed timeframe no longer than the chart's | always, on that timeframe's own grid | — |
 | The chart's own calendar (`W` on a `1W` chart, `3M` on a `3M` chart) | always: each bar is grouped by the trading day, else by the date of its last session, or of its last millisecond when closes are supplied (**The day of a bar in weeks and months**, below). A calendar request on any other chart, a `7D` or `30D` one included, follows the rows below | — |
 | Under a day (`60`, `240`) | the session is `24x7`, or none is declared and the exchange keeps UTC, and the exchange's clock does not change during the bars | refused, unless the next row applies |
 | Under a day, when the session is one period within one local day (`0930-1600:23456`) | every bar opens inside the session, on one of its weekdays, and the exchange's clock does not change between the open and the close of a day with bars | refused, naming the first bar outside the session, or the clock |
@@ -761,13 +787,16 @@ These are more `ReadBuiltin` reads — no new opcode. `BuiltinSeries` gained a
 third type partition, `is_string()`, alongside `is_int()`/`is_bool()`, so the
 resolver and the CSIL validator agree on the string-typed accessors from one
 source of truth. All are **per-run constants** (the same value on every bar)
-except the `session.is*bar*` predicates, which track the run's first/last bar.
+except the `session.is*` flags, which follow the trading day and its sessions.
 
 - **`timeframe.*`** derive from `MarketData::timeframe` (default `"1D"`):
   `period`/`main_period` (string, the tf itself), `multiplier` (int, the
   numeric part), and the unit predicates `isdaily`/`isweekly`/`ismonthly`/
-  `isdwm`/`isintraday`/`isminutes`/`isseconds` (bool). `isticks` is always
-  false (no tick timeframes). The functions `timeframe.in_seconds(tf)`
+  `isdwm`/`isintraday`/`isminutes`/`isseconds`/`isticks` (bool). Tick
+  charts use `T`, `1T`, `10T`, `100T` or `1000T`. They are intraday and
+  have no minute or second unit. Classification does not add tick resampling
+  or real tick closing times. Supply the host opening and closing lanes for
+  observed times. The functions `timeframe.in_seconds(tf)`
   (`pine_timeframe_in_seconds`: `timeframe_in_seconds`, except that a month is
   2,628,003 seconds, `PINE_MONTH_SECONDS`, for every month count, while
   request comparisons use a 30-day month) and `timeframe.from_seconds(seconds)` are
@@ -796,20 +825,35 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   every execution. Bucketing by `floor(time_ms / (tf_seconds × 1000))` is not used
   for this call.
   With no argument, `timeframe.in_seconds()` measures the chart timeframe.
-- **`timestamp(...)`** is a `CALL_PURE` builtin with two overloads,
-  selected by the first argument's type, or by the argument names in a named
-  call: `timestamp(year, month, day, hour = 0, minute = 0, second = 0)` (UTC)
-  and `timestamp(timezone, year, month, day, hour = 0, minute = 0, second = 0)`
-  (leading fixed-offset zone). It computes UNIX
-  **ms** via `epoch_ms_from_civil` — Howard Hinnant's `days_from_civil`, the
-  exact inverse of the `civil_from_epoch_ms` calendar decomposition used for
-  `year`/`month`/`day`/… — so `timestamp(2021, 1, 1) == 1_609_459_200_000`.
-  The fields are a wall-clock reading in the zone, a fixed offset or an
-  IANA name (see "Exchange time zones and sessions"); an unknown name stops
-  the run. An `na`
-  field yields `na`, and so does i64 overflow at any step of the calendar
-  arithmetic (month carry, day count, seconds/milliseconds products), in debug
-  and release builds alike; out-of-range month/day roll over (assumed). The date-string overload is a deferred matrix gap.
+- **`timestamp(...)`** interprets numeric calendar fields on the exchange
+  clock by default. On a New York feed, `timestamp(2024, 1, 1)` is midnight
+  there, or 05:00 UTC. Without a host timezone the exchange clock is UTC.
+  The value is a `simple int` for run-constant fields and a `series int`
+  for series fields. A leading timezone string selects a fixed offset or
+  an IANA zone. A repeated local reading selects the earlier instant.
+  A skipped reading uses the offset before the change. Unknown zones
+  stop the run. Missing fields and calendar arithmetic overflow yield
+  `na`. Omitted hours, minutes and seconds default to zero.
+  The result is a UNIX timestamp in milliseconds. A constant
+  explicit zone with constant fields can be folded for an input default.
+- **`timestamp(dateString)`** parses constant text at compile time, so it
+  can supply the default for `input.time`. Constant text that the compiler
+  does not fold, such as a `str.replace` result, is parsed during the run and
+  gives a `const int` that an input default cannot use. For other strings the
+  result is a `series int`. Parsing uses UTC for a missing zone and midnight
+  for a missing clock. Neither default depends on the chart, unlike the
+  numeric form above.
+  Accepted forms include `2024-01-01`, `2024-01-01 09:30`,
+  `2024-01-01T09:30:00Z`, `2024-01-01T09:30+05:30`,
+  `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
+  The weekday form needs a clock and a numeric offset without a colon, and the
+  name must match the local calendar date.
+  A two-digit year is read literally, so `1 Jan 24` is in the year 24.
+  Fractional seconds are not supported.
+  Invalid calendar dates in text known to the compiler produce `E0204`. A
+  missing string gives `na`. A string declared as `string s = na` is empty
+  text, which is not a date. An unrecognized runtime date or zone stops
+  execution with `Unsupported` at the call site.
 - **`ticker.*`** — the nine interface functions (`new`/`modify`/
   `heikinashi`/`kagi`/`linebreak`/`pointfigure`/`renko`/`standard`/`inherit`)
   are `CALL_PURE` builtins returning a **deterministic canonical ticker-id
@@ -846,12 +890,48 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   override through the ordinary `RunOptions::inputs` map. — **verified**:
   `input_price_returns_defval_and_host_override`,
   `input_time_returns_defval_and_host_override`.
-- **`session.*`** model a single continuous **regular** session in this
-  headless VM: `isfirstbar`/`isfirstbar_regular` are true on bar 0,
-  `islastbar`/`islastbar_regular` on the final bar, `ismarket` is always true,
-  and `ispremarket`/`ispostmarket` always false (**assumed** — no intraday
-  session boundaries or extended sessions). `session.regular`/`session.extended`
-  are const-string tokens (modeled like `format.*`). `time_tradingday` is the
+- **`session.isfirstbar` and `session.islastbar`** identify the first
+  available bar and the bar that reaches the session close. A missing final
+  trade can leave a day with no last bar. An incomplete day does not become
+  complete merely because the feed stops. Dated daily and longer bars have
+  both flags. A tick chart is intraday, and its last flag needs the host's
+  closing times. A feed with no dates keeps a single session for the run.
+  On intraday charts a host trading-day lane identifies new days, and a
+  daily `requestTimeClose` lane can supply an early close. Otherwise the VM
+  uses the exchange schedule and timezone. A split session spans its break.
+  A schedule without a unique overnight close needs the host closing lane.
+  The regular flags follow the same schedule. Without a separate regular
+  schedule, `session.ismarket` stays true and the premarket and postmarket
+  flags stay false.
+
+  All seven `session.is*` flags distinguish premarket, regular and postmarket
+  bars when the host gives both `syminfo.session_hours` (the visible chart)
+  and `syminfo.regular_session_hours` (the regular session). For example,
+  use `0400-2000:23456` and `0930-1600:23456` for a weekday chart with
+  extended hours. Both follow the exchange clock. Classify each bar by its
+  opening instant. The first and last flags refer to the full session or,
+  for the `_regular` forms, to the regular part. They then follow these two
+  schedules and not the trading-day lane. A missing final trade need
+  not produce a last bar. A daily closing lane can shorten a session. It names
+  the close of the whole session, so an earlier regular close on a day that
+  still has postmarket trading cannot be given.
+
+  Intraday bars need opening timestamps. Both schedules must use the same
+  weekdays and list their periods in order. An earlier period that starts
+  after the last one ends belongs to the evening before, as in
+  `2100-2300,0900-1130,1330-1500`. When the last of several periods crosses
+  midnight, as in `0900-1500,2100-0230`, the list does not tell on which date
+  the day ends, and the run stops. The regular periods must fit
+  inside the chart and share its breaks within regular hours. An overnight
+  trading day uses its closing date. A break does not restart the session.
+  Rows outside all periods have no active phase. Dated daily and longer bars
+  represent regular trading.
+
+  `session.regular` and `session.extended`
+  are the strings `"regular"` and `"extended"`. The name in `syminfo.session`
+  defaults to `"regular"` when omitted. A host can supply a provider-specific
+  name. Set the trading hours separately in `syminfo.session_hours`.
+  `time_tradingday` is the
   epoch-ms start of the bar's trading day (local midnight in the exchange
   timezone). — **verified**: `timeframe_period_and_isdaily_default_to_one_day`,
   `timeframe_predicates_track_the_chart_timeframe`,
@@ -1047,8 +1127,11 @@ message names the limit. **Verified** end-to-end by the tests in
 errors; a panic is a defect, not part of the public contract. Collection
 operations raise three `RuntimeErrorKind`s: `CollectionIndexOutOfBounds`
 (an out-of-range `array.get`/`set`/`insert`/`remove`/`slice`/`fill` index, or
-`first`/`last`/`pop`/`shift` on an empty array; `get`/`set`/`remove` count a
-negative index from the end, so only an index outside `[-size, size)` fails), `CollectionLimitExceeded` (above), and `NaMethodReceiver` (calling a
+`first`/`last`/`pop`/`shift` on an empty array). The numeric index range for
+`get`/`set`/`remove` is `[-size, size)`. For `insert` it is `[-size, size]`
+because `size` appends. All four resolve negative indices before mutation.
+The other two kinds are `CollectionLimitExceeded` (above) and
+`NaMethodReceiver` (calling a
 method on an `na` array **or** `na` map — an unassigned collection variable is
 `na`; `map.*` has no index errors, but a lookup on an `na` map is this error).
 Each is a structured error that aborts the run at that bar (`bars_executed`
@@ -1163,7 +1246,7 @@ refer to `crates/pinewasm_vm/src/tests.rs` unless noted.
 | mixed int/float arithmetic, comparison, equality | int side promoted to float (explicit compile-time coercion)                      | **verified**: `mixed_division_is_float`, `int_comparisons_and_mixed_comparisons`                                                                                                                                              |
 | `< <= > >= == !=` with a missing numeric operand | result is `false` | VM: `missing_numeric_comparisons_are_false_in_v6`; native Wasm: `missing_numeric_comparisons_return_false_in_compiled_wasm`. All six operators, int/float and either/both operands missing. |
 | `< <= > >=` on ints                              | exact i64 comparison                                                             | **verified**: `int_comparisons_and_mixed_comparisons`, `bar_index_is_int_and_supports_modulo`                                                                                                                                 |
-| `== !=` with an `na` operand                     | result is `na`                                                                   | assumed (implemented in `CmpEq`/`CmpNe`; no dedicated test)                                                                                                                                                                   |
+| `== !=` with a missing operand | Both yield `false`. Comparing an ID directly to the `na` literal is a compile error. | VM: `missing_numeric_comparisons_are_false_in_v6`, `drawing_id_equality_requires_two_live_ids_and_compares_identity`. Compiler: `drawing_id_equality_is_same_kind_only_and_rejects_bare_na`. |
 | `and`                                            | `false and x = false`; `true and true = true`; otherwise (`na` involved) `na`    | **verified**: `logic_follows_kleene_semantics` (`na and true = na`)                                                                                                                                                           |
 | `or`                                             | `true or x = true`; `false or false = false`; otherwise (`na` involved) `na`     | **verified**: `logic_follows_kleene_semantics` (`na or true = true`)                                                                                                                                                          |
 | `not na`                                         | `na`                                                                             | assumed                                                                                                                                                                                                                       |
@@ -1231,27 +1314,22 @@ unrounded sum by `1/ln(10)`, so the natural logarithm is never rounded first
 
 ### `math.random` determinism
 
-The VM owns one deterministic PRNG per run; it consults no clock and no
-OS entropy, so `run` stays a pure function of
-`(program, market_data, options)`:
+The VM draws from a splitmix64 sequence for each distinct seed. Each
+successful draw advances only that seed. Two calls with the same seed use
+successive values, even when a call with another seed falls between them.
+An omitted seed uses the VM's fixed default key. Missing bounds or a
+missing seed return `na` and leave all positions unchanged.
 
-- Each executed `math.random` draw is
-  `splitmix64(key)[n]` — the `n`-th output of a splitmix64 stream —
-  where `n` is a per-run draw counter (incremented once per draw that
-  produces a value) and `key` is the call's `seed` argument when given,
-  else a fixed default seed baked into the VM.
-- Same program + data + options → identical draws, byte for byte —
-  **verified by tests** `deterministic_across_runs` (which includes
-  seeded and unseeded `math.random` cases) and
-  `math_random_is_deterministic_and_in_range`.
-- The result is uniform in `[min, max)` (53-bit mantissa resolution);
-  `na` bounds or an `na` seed produce `na` (na-propagation; the counter
-  does not advance for an `na` draw).
-- **Draw sequence:** all draws
-  share one per-run counter, so adding or removing _any_ `math.random`
-  call shifts the later draws of the same run; a seeded call keys its
-  own stream but still consumes the shared counter. Determinism is the
-  contract; the draw sequence is PineWASM's own.
+A replay starts at the positions from the beginning of that bar. Each
+additional seed reserves 48 logical bytes against `max_vm_bytes_per_run`
+for its counter and rollback record. The reservation lasts for the run,
+including for keys seen only on provisional ticks. The default key uses
+the existing scalar counter.
+
+Given the same program, data and options, PineWASM reproduces the same
+sequence. It does not try to reproduce another platform's random numbers.
+See `math_random_interleaved_seeds_use_independent_positions` and
+`dynamic_seed_replay_matches_only_the_committed_prices`.
 
 ## Plots
 
@@ -1353,6 +1431,11 @@ matrices, maps or object fields. Getters return `na`, and setters and repeated
 deletes have no effect. Rolling back a live tick restores the live list, so
 the previous id works again if that tick alone removed it. Copying a deleted or
 evicted drawing raises a runtime error.
+
+For two `line` IDs or two `label` IDs, `==` and `!=` compare identity.
+An alias names the same drawing. A copy has its own ID even if all its
+properties match. If either ID is missing, deleted or evicted, both operators
+return `false`. Linked chart modules consult the same live list as `na(id)`.
 
 A member that refers to another object (`line1`, `line2`, `points`) is `null`
 in `fields`. A linefill names its two lines under `lineRefs` by their drawing
@@ -1778,12 +1861,11 @@ the script through indexed accessor functions:
   **enforced** at session boundaries. Once consecutive losing sessions reach the
   limit, future entries are halted for the rest of the run. **Verified:**
   `strategy_risk_max_cons_loss_days_permanently_halts_after_limit`.
-- `//@strategy_alert_message=<text>` is a compiler-annotation directive parsed
-  like `//@version` (a first-on-line `//@…` token that survives comment
-  stripping) and stored as `StrategyInfo.alert_message` metadata (last one wins;
-  empty when absent). It sets the strategy's default alert message — display-only
-  in this headless VM. **Verified:**
-  `strategy_alert_message_annotation_is_parsed_into_metadata`.
+- `//@strategy_alert_message <text>` sets the strategy's default message
+  in `StrategyInfo.alert_message`. It must appear on its own line. A tab
+  or `=` can also separate the message from the name. The last annotation
+  wins. The field is empty if none is present. The interpreter stores the
+  text, including any placeholders, for the host to display.
 - `strategy.convert_to_account(value)` / `strategy.convert_to_symbol(value)` are
   currency-conversion interfaces. They are the **identity** unless a host rate
   table supplies a `currency_rate/<from>/<to>` entry (the same host-data pattern
@@ -2068,14 +2150,15 @@ realtime bar when a segment exists, else the last historical bar), `ishistory`
 / `isrealtime` (committed bar vs. the open realtime bar), `isconfirmed` (the
 closing execution of a bar — every historical bar, or a realtime bar's
 `is_bar_close` tick), `isnew` (the first execution of a bar), and
-`islastconfirmedhistory` (the last historical bar once a realtime segment
-exists; **assumed** false for a history-only run — there is no realtime
-frontier). With a realtime segment the last historical bar is
-`islastconfirmedhistory`, not `islast` — the realtime frontier owns `islast`.
+`islastconfirmedhistory` (the last historical bar). In a history-only run,
+both `islast` and `islastconfirmedhistory` are true on the final bar.
+When realtime ticks follow, `islastconfirmedhistory` marks the historical
+bar just before them and `islast` marks the realtime bar.
 
 **Determinism.** The realtime path is as deterministic as the historical one:
 the same tick script produces byte-identical `RunOutcome`s, and `math.random`
-redraws identically after a rollback (the draw counter is snapshotted).
+redraws identically after a rollback (each seed goes back to its position at
+the start of the bar).
 
 ## Bounded user-slot history
 
@@ -2478,8 +2561,9 @@ property of the chart and names the chart's own, such as
 `timeframe.period`, read the chart's own bars, as `timeframe.period` does. A
 timeframe names the chart's own when it has the same length and the same calendar
 unit, as `"1D"` has on a chart `D`. A literal, an input and a choice among them
-that name the chart's period still group the bars on that timeframe's grid
-(`a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars`).
+that name the chart's period read the chart's own bars too
+(`a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars`), unless the
+host supplies `requestBars` or `requestTimeClose` for that timeframe.
 
 **The chart's own symbol.** A worked-out symbol is the chart's when it is `na`,
 `""`, or exactly `syminfo.tickerid`, `syminfo.prefix + ":" + syminfo.ticker` or
@@ -2808,8 +2892,8 @@ values that the same code plots on a chart of that timeframe
   that chart does
   (`the_calendar_of_a_request_is_that_of_a_chart_of_its_timeframe`).
 - **Its session.** `session.isfirstbar`, `session.islastbar` and their `_regular`
-  forms are refused (`E0244`). PineWASM marks the first and the last bar of a run
-  with them, and requested bars are those of many sessions.
+  forms are refused (`E0244`). PineWASM works them out for the chart's bars and does
+  not follow the sessions of the requested bars.
   `timeframe.change("1D")` marks each new day after the first requested day
   (`a_request_cannot_read_which_bar_of_its_session_it_is`).
 - **Its trading day.** With the host's `tradingDay`, a requested bar has the trading
@@ -2974,7 +3058,7 @@ leaves out a request that only display code reads, unless the expression can rai
 A [per-execution price](#prices-selected-on-each-execution) can read a different
 symbol or timeframe on each pass. With fixed selectors, a requested expression
 runs once for each requested bar, so every pass gets the same values. The expression can
-hold what a loop itself cannot (`E0222`), such as a `ta.*` call: a request of
+hold what a loop itself cannot (`E0222`), such as `ta.ema`, and any other `ta.*` call: a request of
 `ta.sma(close, 5)` in a loop is accepted, as on TradingView, and has the values that it
 has outside of the loop (`a_loop_can_request_what_it_does_not_change`).
 
@@ -3025,8 +3109,8 @@ for i = 1 to 3
 - **The end of a `for`.** It holds only requests that published versions accept there: those
   of a float or a bool that the [tree](#compound-sub-expressions) holds. Any other request is
   refused (`E0244`), written in the end or in a function that the end calls: one that runs as
-  a program, one of an int, one that stands in a second loop and holds what a loop
-  cannot (`E0222`), such as a `ta.*` call or the history of a calculation
+  a program, one of an int, one that stands in a second loop and holds a stateful
+  call, such as a `ta.*` call or the history of a calculation
   (`the_end_of_a_for_holds_no_newer_request`), and one of a price with `gaps` or `lookahead`
   whose symbol the run works out. So is one with [a symbol or a timeframe that
   only the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) (`E0242`),
@@ -3045,8 +3129,8 @@ for i = 1 to 3
   although they depend on something that the loop changes, because published versions
   accept them. On every pass they use its value from before the loop, and not the present
   one. In the body of a loop these are expressions that the
-  [tree](#compound-sub-expressions) holds and that contain nothing that a loop cannot
-  hold (`E0222`), such as `close * k`, `close[k]` or `src`, where `k` or `src` changes below
+  [tree](#compound-sub-expressions) holds and that contain no `ta.*` call and no
+  history of a calculation, such as `close * k`, `close[k]` or `src`, where `k` or `src` changes below
   the call. In the end of a `for` they are all that it holds, `ta.sma(close, length)` too.
   Requests for another symbol are no different
   (`older_requests_keep_the_values_from_before_the_loop`). A request of an int is not one of

@@ -187,9 +187,6 @@ pub const E0248: &str = "E0248";
 /// `na`), so compiling them as v6 would silently change results; the script
 /// must be migrated first (`pinewasm migrate` handles version 5).
 pub const E0249: &str = "E0249";
-/// Loop-result expressions parse for v5-to-v6 migration, but the compiler
-/// does not yet lower a `for`, `for...in`, or `while` value expression.
-pub const E0250: &str = "E0250";
 /// A `strategy.risk.*` argument that cannot be evaluated ahead of the script.
 /// Its value, with the variables it reads substituted by their defining
 /// expressions, is larger than the compiler hoists

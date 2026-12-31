@@ -56,7 +56,10 @@ impl<'r> Analyzer<'r> {
         // A method call and an `if`/`switch` used as a value hold more stack
         // per level than an operator does.
         let cost = match expr {
-            ast::Expr::MethodCall { .. } | ast::Expr::If(_) | ast::Expr::Switch(_) => 2,
+            ast::Expr::MethodCall { .. }
+            | ast::Expr::If(_)
+            | ast::Expr::Switch(_)
+            | ast::Expr::Loop(_) => 2,
             _ => 1,
         };
         let span = expr.span();
@@ -165,7 +168,7 @@ impl<'r> Analyzer<'r> {
                 method,
                 args,
                 span,
-            } => self.analyze_method_call_expr(receiver, method, args, *span),
+            } => self.analyze_method_call_expr(receiver, method, args, *span, false),
             ast::Expr::FieldAccess {
                 receiver,
                 field,
@@ -195,21 +198,7 @@ impl<'r> Analyzer<'r> {
             }
             ast::Expr::If(if_expr) => self.analyze_if_expr(if_expr, expected),
             ast::Expr::Switch(switch) => self.analyze_switch_expr(switch, expected),
-            ast::Expr::Loop(stmt) => {
-                let span = stmt.span();
-                self.error(
-                    codes::E0250,
-                    "loop-result expressions are not yet supported by the PineWASM compiler",
-                    span,
-                    "this loop form is not lowered by this compiler yet",
-                );
-                HirExpr {
-                    kind: HirExprKind::ConstNa,
-                    ty: Type::Error,
-                    qualifier: Qualifier::Series,
-                    span,
-                }
-            }
+            ast::Expr::Loop(stmt) => self.analyze_loop_expr(stmt, expected),
             // Handled by the early return above.
             ast::Expr::Tuple { .. } => unreachable!("tuple handled before the dispatch"),
         }
@@ -361,6 +350,11 @@ impl<'r> Analyzer<'r> {
     }
 
     pub(crate) fn analyze_ident(&mut self, ident: &ast::Ident, offset: u32) -> HirExpr {
+        // The selected signature's binder determines when this argument
+        // runs, including named arguments supplied out of parameter order.
+        if let Some(stmts) = self.method_arg_stmts.remove(&ident.name) {
+            self.pending_stmts.extend(stmts);
+        }
         // An enum-member reference `Name.member`: `Name` names a collected
         // enum. Resolves to a const integer variant index typed as the enum.
         // Enum values have no history (`Name.member[1]` is E0209), like any
@@ -426,9 +420,7 @@ impl<'r> Analyzer<'r> {
                     if offset == 0 {
                         return value;
                     }
-                    if self.reject_stateful_in_loop("history of an expression", ident.span) {
-                        return self.error_expr(ident.span);
-                    }
+                    self.note_stateful("history of an expression", ident.span);
                     self.warn_if_not_executed_every_bar(
                         "history of an expression",
                         "the hidden series backing this history",
@@ -554,9 +546,7 @@ impl<'r> Analyzer<'r> {
             // A literal host representation is not a historical read. Store
             // the context value once per executed bar so positive offsets
             // retain warmup/missing values, as the dynamic history path does.
-            if self.reject_stateful_in_loop("history of an expression", ident.span) {
-                return self.error_expr(ident.span);
-            }
+            self.note_stateful("history of an expression", ident.span);
             self.warn_if_not_executed_every_bar(
                 "history of an expression",
                 "the hidden series backing this history",
@@ -586,74 +576,42 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(ident.span);
         }
         if let Some(func) = self.registry.lookup_function(&ident.name) {
-            // Variable-style stateful builtins (`ta.obv`, `ta.vwap`, ...):
-            // an engine function with an **empty** signature is referenced
-            // as a bare name and desugars to a zero-operand call site.
-            // History (`ta.obv[1]`) materializes the call into a hidden
-            // series slot, like any compound history target.
-            if let BuiltinFunctionKind::Ta(ta) = func.kind {
-                // A bare engine variable desugars to a call site. Two shapes
-                // qualify: an **empty** engine signature (`ta.obv`/`ta.vwap`)
-                // desugars to a zero-arg call; and `ta.tr`,
-                // whose bare variable form equals `ta.tr(false)`; the
-                // `handle_na` argument is synthesized as `false`. History (`ta.obv[1]`) materializes the call into a
-                // hidden series slot, like any compound history target.
-                // `ta.vwap` (bare variable) is the cumulative-from-bar-0 form:
-                // its registry signature is the FUNCTION form, so it does not
-                // match the empty-signature rule below. Desugar it directly to
-                // a zero-operand `Vwap` call site (no anchor param).
-                if ta == TaFunc::Vwap {
-                    let call = self.build_bare_vwap_call(func, ident.span);
-                    if offset == 0 || call.ty.is_error() {
-                        return call;
-                    }
-                    let ty = call.ty.clone();
-                    let slot = self.allocate_synthetic_slot(ty.clone(), ident.span);
-                    return HirExpr {
-                        kind: HirExprKind::MaterializeHistory {
-                            slot,
-                            expr: Box::new(call),
-                            offset,
-                        },
-                        ty,
-                        qualifier: Qualifier::Series,
-                        span: ident.span,
-                    };
-                }
-                let bare_args: Option<Vec<ast::CallArg>> =
-                    if func.ta_engine.as_ref().is_some_and(std::vec::Vec::is_empty) {
-                        Some(Vec::new())
-                    } else if ta == TaFunc::Tr {
-                        Some(vec![ast::CallArg {
+            if let Some(ta) = func.variable_ta() {
+                // Bare `ta.tr` means `ta.tr(false)`. Other variable forms
+                // have no operands, including VWAP accumulated from bar 0.
+                let call = if ta == TaFunc::Vwap {
+                    self.build_bare_vwap_call(func, ident.span)
+                } else {
+                    let bare_args = if ta == TaFunc::Tr {
+                        vec![ast::CallArg {
                             name: None,
                             value: ast::Expr::Bool {
                                 value: false,
                                 span: ident.span,
                             },
                             span: ident.span,
-                        }])
+                        }]
                     } else {
-                        None
+                        Vec::new()
                     };
-                if let Some(bare_args) = bare_args {
                     let func = func.clone();
-                    let call = self.analyze_ta_engine_call(&func, ta, &bare_args, ident.span);
-                    if offset == 0 || call.ty.is_error() {
-                        return call;
-                    }
-                    let ty = call.ty.clone();
-                    let slot = self.allocate_synthetic_slot(ty.clone(), ident.span);
-                    return HirExpr {
-                        kind: HirExprKind::MaterializeHistory {
-                            slot,
-                            expr: Box::new(call),
-                            offset,
-                        },
-                        ty,
-                        qualifier: Qualifier::Series,
-                        span: ident.span,
-                    };
+                    self.analyze_ta_engine_call(&func, ta, &bare_args, ident.span)
+                };
+                if offset == 0 || call.ty.is_error() {
+                    return call;
                 }
+                let ty = call.ty.clone();
+                let slot = self.allocate_synthetic_slot(ty.clone(), ident.span);
+                return HirExpr {
+                    kind: HirExprKind::MaterializeHistory {
+                        slot,
+                        expr: Box::new(call),
+                        offset,
+                    },
+                    ty,
+                    qualifier: Qualifier::Series,
+                    span: ident.span,
+                };
             }
             self.error(
                 codes::E0216,
@@ -1292,12 +1250,26 @@ impl<'r> Analyzer<'r> {
         rhs: &ast::Expr,
         span: Span,
     ) -> HirExpr {
-        // An `na` literal on one side adopts its sibling's type (`close +
-        // na` is float, `1 + na` is int, `"a" == na` is string); the
-        // logical operators always expect bool, so even `na and na` types.
-        // `na + na` has no typed sibling: each side reports E0220.
-        let lhs_na = Self::na_literal_span(lhs).is_some();
-        let rhs_na = Self::na_literal_span(rhs).is_some();
+        // Only a literal (possibly grouped) is invalid here. A typed
+        // expression can evaluate to `na` and still be compared.
+        let lhs_literal = Self::na_literal_span(lhs);
+        let rhs_literal = Self::na_literal_span(rhs);
+        if let Some(literal) = lhs_literal.or(rhs_literal) {
+            use ast::BinaryOp::{Eq, Ge, Gt, Le, Lt, Ne};
+            if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) {
+                self.error(
+                    codes::E0207,
+                    "cannot compare directly with the `na` literal",
+                    literal,
+                    "use `na(value)` to test whether a value is missing",
+                );
+                return self.error_expr(span);
+            }
+        }
+        // Arithmetic operands adopt their sibling's type (`close + na` is
+        // float, `1 + na` is int). For `na + na` each side reports E0220.
+        let lhs_na = lhs_literal.is_some();
+        let rhs_na = rhs_literal.is_some();
         let logical = matches!(op, ast::BinaryOp::And | ast::BinaryOp::Or);
         // A lone `na` lhs is analyzed second, typed by the rhs. One pair of
         // operand slots serves every case, and everything after the operands
@@ -1420,9 +1392,14 @@ impl<'r> Analyzer<'r> {
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => both_numeric.then_some(Type::Bool),
             BinOp::Eq | BinOp::Ne => {
                 // Same-type equality over int/float/bool/string/color and over
-                // matching enum types; mixed numeric equality promotes the int
-                // side. Two distinct enum types never compare (nominal typing).
+                // matching enum types. Only line and label IDs have reference
+                // equality, and the two IDs must be of the same drawing kind.
+                let drawing_ids = lhs_hir.ty == rhs_hir.ty
+                    && matches!(&lhs_hir.ty, Type::Object(name)
+                        if matches!(DrawKind::from_cast_name(name),
+                            Some(DrawKind::Line | DrawKind::Label)));
                 if both_numeric
+                    || drawing_ids
                     || (lhs_hir.ty.is_plot_display() && rhs_hir.ty.is_plot_display())
                     || (lhs_hir.ty == rhs_hir.ty
                         && matches!(
@@ -1945,7 +1922,7 @@ impl<'r> Analyzer<'r> {
     /// (executed for effect, in a fresh scope) plus a trailing expression or
     /// assignment that supplies the branch's value. A final variable
     /// declaration or reassignment supplies its assigned value, and a final
-    /// counted loop can supply the value of its last assignment. Returns the
+    /// loop the value of its latest iteration that has one. Returns the
     /// block's HIR statements and the analyzed value expression. The value
     /// expression's `na` literal (if any) adopts `expected`. Returns `None`
     /// after reporting when the block is empty or has an unsupported trailing
@@ -1960,7 +1937,21 @@ impl<'r> Analyzer<'r> {
         block_span: Span,
         expected: Option<&Type>,
     ) -> Option<(Vec<HirStmt>, HirExpr)> {
-        // A tuple tail is legal in a function or conditional value block.
+        self.scopes.push(HashMap::new());
+        let analyzed = self.analyze_value_block_no_scope(stmts, block_span, expected);
+        self.scopes.pop();
+        analyzed
+    }
+
+    /// [`Self::analyze_value_block`] in the scope that the caller pushed. A
+    /// loop pushes it so that its counter lives in the same scope as its body.
+    pub(crate) fn analyze_value_block_no_scope(
+        &mut self,
+        stmts: &[ast::Stmt],
+        block_span: Span,
+        expected: Option<&Type>,
+    ) -> Option<(Vec<HirStmt>, HirExpr)> {
+        // A tuple tail is legal in a function, conditional or loop value block.
         // Their callers set the flag for this block's return position.
         // Capture it here and reapply it *only* around the tail expression, so
         // leading statements and nested analysis never see a stray permission.
@@ -1975,47 +1966,9 @@ impl<'r> Analyzer<'r> {
             );
             return None;
         };
-        if let ast::Stmt::For(for_stmt) = last {
-            self.scopes.push(HashMap::new());
-            let mut block = Vec::new();
-            for stmt in leading {
-                self.analyze_stmt_into(stmt, &mut block);
-            }
-            // What the bounds and the step hoist runs after the statements above the loop.
-            let saved = std::mem::take(&mut self.pending_stmts);
-            let loop_result = self.analyze_for_inner(for_stmt, true);
-            block.append(&mut self.pending_stmts);
-            self.pending_stmts = saved;
-            self.scopes.pop();
-            if let Some((loop_stmt, Some(value))) = loop_result {
-                let HirExprKind::ReadVar { symbol, .. } = &value.kind else {
-                    unreachable!("counted-loop result must read its synthetic slot")
-                };
-                block.push(HirStmt::Assign {
-                    symbol: *symbol,
-                    value: HirExpr {
-                        kind: HirExprKind::ConstNa,
-                        ty: value.ty.clone(),
-                        qualifier: Qualifier::Const,
-                        span: last.span(),
-                    },
-                    init: false,
-                    span: last.span(),
-                });
-                block.push(loop_stmt);
-                return Some((block, value));
-            }
-            self.error(
-                codes::E0227,
-                "the last statement of a value branch must produce a value",
-                last.span(),
-                "give the loop body a final value expression",
-            );
-            return None;
-        }
         // The value comes from the block's last statement: an expression
-        // statement, the value stored by an assignment, or a nested `if`/
-        // `switch` written in statement position. An assignment must execute
+        // statement, the value stored by an assignment, or a nested `if`,
+        // `switch` or loop written in statement position. An assignment must execute
         // before its target is read, including declarations local to the block.
         let assignment_tail = matches!(last, ast::Stmt::Assign { .. } | ast::Stmt::Reassign { .. });
         let value_expr: ast::Expr = match last {
@@ -2028,12 +1981,10 @@ impl<'r> Analyzer<'r> {
                     last.span(),
                     "end the block with an expression, or call the helper as a statement",
                 );
-                self.scopes.push(HashMap::new());
                 let mut throwaway = Vec::new();
                 for stmt in stmts {
                     self.analyze_stmt_into(stmt, &mut throwaway);
                 }
-                self.scopes.pop();
                 return None;
             }
             ast::Stmt::Assign { name, .. } | ast::Stmt::Reassign { name, .. } => {
@@ -2046,6 +1997,9 @@ impl<'r> Analyzer<'r> {
                 span: if_stmt.span,
             })),
             ast::Stmt::Switch(switch) => ast::Expr::Switch(Box::new(switch.clone())),
+            ast::Stmt::For(_) | ast::Stmt::ForIn(_) | ast::Stmt::While(_) => {
+                ast::Expr::Loop(Box::new(last.clone()))
+            }
             _ => {
                 self.error(
                     codes::E0227,
@@ -2054,17 +2008,14 @@ impl<'r> Analyzer<'r> {
                     "this statement does not produce a value",
                 );
                 // Still analyze the whole block so inner errors surface.
-                self.scopes.push(HashMap::new());
                 let mut throwaway = Vec::new();
                 for stmt in stmts {
                     self.analyze_stmt_into(stmt, &mut throwaway);
                 }
-                self.scopes.pop();
                 return None;
             }
         };
 
-        self.scopes.push(HashMap::new());
         let mut block = Vec::new();
         for stmt in leading {
             self.analyze_stmt_into(stmt, &mut block);
@@ -2081,7 +2032,6 @@ impl<'r> Analyzer<'r> {
         self.defer_tuple_na = false;
         block.append(&mut self.pending_stmts);
         self.pending_stmts = saved;
-        self.scopes.pop();
         Some((block, value))
     }
 
@@ -2142,8 +2092,8 @@ impl<'r> Analyzer<'r> {
     ///
     /// Branch types unify like the ternary: identical types stand, a mixed
     /// int/float pair coerces the int side to float, an `na`-literal branch
-    /// adopts the other's type, and a missing `else` yields `na` of the
-    /// then-branch type. Evaluation is **lazy** — only the taken branch's
+    /// adopts the other's type, and an omitted `else` uses the default for
+    /// the inferred type. Evaluation is **lazy** — only the taken branch's
     /// value (and side effects) run, like a ternary.
     pub(crate) fn analyze_if_expr(
         &mut self,
@@ -2167,8 +2117,8 @@ impl<'r> Analyzer<'r> {
         }
 
         // An `na`-literal branch adopts the other branch's type (like the
-        // ternary). A missing `else` behaves as an `na` else-branch of the
-        // then-branch's type.
+        // ternary). The implicit value of an omitted else is supplied
+        // separately, once the result type is known.
         let then_na = Self::value_block_is_na(&if_expr.then_branch);
         let else_na = if_expr
             .else_branch
@@ -2244,8 +2194,8 @@ impl<'r> Analyzer<'r> {
                 }
             }
             None => {
-                // Missing else => false for bool, na otherwise. When the then
-                // value itself is `na`, fall back to the outer expectation.
+                // Use the inferred result type for an omitted else. If the
+                // then value itself is `na`, the outer expectation supplies it.
                 let na_ty = if then_na {
                     match expected {
                         Some(ty) if !ty.is_error() => ty.clone(),
@@ -2265,21 +2215,12 @@ impl<'r> Analyzer<'r> {
                 if na_ty.is_error() {
                     return self.error_expr(span);
                 }
-                let na = if matches!(then_val.kind, HirExprKind::Tuple { .. }) {
-                    Self::missing_tuple_value(&then_val, span)
+                let default = if matches!(then_val.kind, HirExprKind::Tuple { .. }) {
+                    Self::tuple_default(&then_val, span, Self::implicit_else)
                 } else {
-                    HirExpr {
-                        kind: if na_ty == Type::Bool {
-                            HirExprKind::ConstBool(false)
-                        } else {
-                            HirExprKind::ConstNa
-                        },
-                        ty: na_ty.clone(),
-                        qualifier: Qualifier::Const,
-                        span,
-                    }
+                    Self::implicit_else(&na_ty, span)
                 };
-                (Vec::new(), Some(na))
+                (Vec::new(), Some(default))
             }
         };
         self.finish_if_expr(cond_hir, then_block, then_val, else_block, else_val, span)
@@ -2297,7 +2238,7 @@ impl<'r> Analyzer<'r> {
         else_val: Option<HirExpr>,
         span: Span,
     ) -> HirExpr {
-        let else_val = else_val.expect("if-expression always has an else value (na when omitted)");
+        let else_val = else_val.expect("if-expression always has an else value");
         if cond_hir.ty.is_error() || then_val.ty.is_error() || else_val.ty.is_error() {
             return self.error_expr(span);
         }
@@ -2504,7 +2445,10 @@ impl<'r> Analyzer<'r> {
                     .iter()
                     .find(|(_, value)| matches!(value.kind, HirExprKind::Tuple { .. }))
                     .expect("tuple arm");
-                (Vec::new(), Self::missing_tuple_value(&value.1, span))
+                (
+                    Vec::new(),
+                    Self::tuple_default(&value.1, span, Self::missing_value),
+                )
             });
             branches.push(default);
             let Some(value) = self.prepare_tuple_value_blocks(&mut branches, qualifier, span)
@@ -2659,9 +2603,24 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// A missing else supplies empty text for a string. An explicit
+    /// missing branch and an unmatched switch keep their own semantics.
+    fn implicit_else(ty: &Type, span: Span) -> HirExpr {
+        if *ty == Type::String {
+            HirExpr {
+                kind: HirExprKind::ConstString("".into()),
+                ty: Type::String,
+                qualifier: Qualifier::Const,
+                span,
+            }
+        } else {
+            Self::missing_value(ty, span)
+        }
+    }
+
     /// What a path without a value gives: false for a bool, and `na` for any other
     /// type.
-    fn missing_value(ty: &Type, span: Span) -> HirExpr {
+    pub(crate) fn missing_value(ty: &Type, span: Span) -> HirExpr {
         HirExpr {
             kind: if *ty == Type::Bool {
                 HirExprKind::ConstBool(false)
@@ -2708,9 +2667,12 @@ impl<'r> Analyzer<'r> {
         self.record_slot_origin(slot, origin, source_closed);
     }
 
-    /// The unmatched path supplies one missing value per tuple component
-    /// ([`Self::missing_value`]).
-    fn missing_tuple_value(value: &HirExpr, span: Span) -> HirExpr {
+    /// Supply the appropriate default separately for each tuple element.
+    pub(crate) fn tuple_default(
+        value: &HirExpr,
+        span: Span,
+        default: fn(&Type, Span) -> HirExpr,
+    ) -> HirExpr {
         let HirExprKind::Tuple { elements } = &value.kind else {
             unreachable!("tuple shape required")
         };
@@ -2718,7 +2680,7 @@ impl<'r> Analyzer<'r> {
             kind: HirExprKind::Tuple {
                 elements: elements
                     .iter()
-                    .map(|element| Self::missing_value(&element.ty, span))
+                    .map(|element| default(&element.ty, span))
                     .collect(),
             },
             ty: Type::Void,
@@ -2729,7 +2691,7 @@ impl<'r> Analyzer<'r> {
 
     /// Lower a conditional tuple to component slots filled by one selected
     /// block. Conditions and block effects must not be repeated per element.
-    fn prepare_tuple_value_blocks(
+    pub(crate) fn prepare_tuple_value_blocks(
         &mut self,
         branches: &mut [(Vec<HirStmt>, HirExpr)],
         mut qualifier: Qualifier,
@@ -3039,6 +3001,92 @@ impl<'r> Analyzer<'r> {
         true
     }
 
+    /// A skipped call also skips its parameter and local stores. A branch
+    /// around just the read inside an otherwise unconditional function leaves
+    /// the parameter's history intact. A global keeps its own history.
+    fn warn_conditional_local_history(
+        &mut self,
+        target: &ast::Expr,
+        offset: &ast::Expr,
+        kind: &HirExprKind,
+    ) {
+        let Some(frame) = self.function_scope_bases.last() else {
+            return;
+        };
+        let Some(guard) = frame.history_guard else {
+            return;
+        };
+        match kind {
+            HirExprKind::ReadVar { symbol, .. } | HirExprKind::ReadVarDynamic { symbol, .. } => {
+                let ast::Expr::Ident(ident) = target else {
+                    return;
+                };
+                if !self.scopes[frame.base..]
+                    .iter()
+                    .any(|scope| scope.get(&ident.name) == Some(symbol))
+                {
+                    return;
+                }
+            }
+            // A computed target stores into a hidden slot. Its existing
+            // W0004 covers branch and run-once sites, but not a lazy RHS.
+            HirExprKind::MaterializeHistory { .. }
+            | HirExprKind::MaterializeHistoryDynamic { .. }
+                if guard == FunctionHistoryGuard::LazyBoolean
+                    && !self.in_conditional_branch()
+                    && self.ternary_branch_depth == 0
+                    && !self.in_var_initializer => {}
+            _ => return,
+        }
+        // An offset that truncates to zero reads only this bar. Input
+        // defaults can change, so they cannot prove an offset is always zero.
+        match kind {
+            HirExprKind::ReadVar { offset: 0, .. }
+            | HirExprKind::MaterializeHistory { offset: 0, .. } => return,
+            HirExprKind::ReadVarDynamic { offset: value, .. }
+            | HirExprKind::MaterializeHistoryDynamic { offset: value, .. }
+                if matches!(value.kind, HirExprKind::ConstFloat(v) if v < 1.0)
+                    || matches!(self.ast_known_int(offset), Some((..=0, false)))
+                    || (self.ast_foldable_number(offset)
+                        && self.ta_known_number(value).is_some_and(|n| {
+                            !n.uses_input_default && n.whole_part().is_some_and(|i| i <= 0)
+                        })) =>
+            {
+                return
+            }
+            _ => {}
+        }
+        // Report the outermost skipped call under this guard. A separate
+        // branch inside a lazy call keeps its own W0004 and source span.
+        let Some(caller) = self
+            .function_scope_bases
+            .iter_mut()
+            .find(|f| f.history_guard == Some(guard))
+        else {
+            return;
+        };
+        if caller.warned_history {
+            return;
+        }
+        caller.warned_history = true;
+        let call = caller.call;
+        if guard == FunctionHistoryGuard::LazyBoolean {
+            self.warning(
+                codes::W0008,
+                "a lazy boolean condition can skip a function that reads its local history",
+                call,
+                "evaluate the call once before the boolean expression, then reference its result",
+            );
+        } else {
+            self.warning(
+                codes::W0004,
+                "a function that reads its local history should be called on every bar",
+                call,
+                "a skipped call records no new values for its parameters and local variables",
+            );
+        }
+    }
+
     pub(crate) fn analyze_history(
         &mut self,
         target: &ast::Expr,
@@ -3068,7 +3116,7 @@ impl<'r> Analyzer<'r> {
             target_expr = inner;
         }
 
-        match target_expr {
+        let result = match target_expr {
             ast::Expr::Ident(ident) => {
                 let base = self.analyze_ident(ident, offset_value);
                 if base.ty.is_error() {
@@ -3122,11 +3170,9 @@ impl<'r> Analyzer<'r> {
                     return self.error_expr(span);
                 }
                 // Compound-history materialization allocates a per-site hidden
-                // slot that is stored once per bar; a loop would store it
-                // multiple times per bar. Strict compile error (E0222).
-                if self.reject_stateful_in_loop("history of an expression", span) {
-                    return self.error_expr(span);
-                }
+                // slot with one cell per bar; in a loop, the last iteration's
+                // value stays in the cell.
+                self.note_stateful("history of an expression", span);
                 self.warn_if_not_executed_every_bar(
                     "history of an expression",
                     "the hidden series backing this history",
@@ -3152,7 +3198,9 @@ impl<'r> Analyzer<'r> {
                     span,
                 }
             }
-        }
+        };
+        self.warn_conditional_local_history(target_expr, offset, &result.kind);
+        result
     }
 
     /// `expr[offset]` where `offset` is not an integer literal. The offset must
@@ -3233,12 +3281,10 @@ impl<'r> Analyzer<'r> {
             }
             _ => {
                 // Compound target: materialize into a hidden slot, then read
-                // it at the dynamic offset. Same store-once-per-bar contract
-                // as the literal compound path, so the same loop/branch
-                // guards apply.
-                if self.reject_stateful_in_loop("history of an expression", span) {
-                    return self.error_expr(span);
-                }
+                // it at the dynamic offset. Same one-cell-per-bar contract
+                // as the literal compound path, so the same branch
+                // guard applies.
+                self.note_stateful("history of an expression", span);
                 self.warn_if_not_executed_every_bar(
                     "history of an expression",
                     "the hidden series backing this history",
@@ -3252,6 +3298,7 @@ impl<'r> Analyzer<'r> {
                 }
             }
         };
+        self.warn_conditional_local_history(target_expr, offset, &kind);
         HirExpr {
             kind,
             ty,
