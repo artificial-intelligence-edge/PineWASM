@@ -3271,20 +3271,20 @@ fn math_random_seed_reservation_is_atomic_and_reuse_is_free() {
     let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
     let limit = vm.options.max_vm_bytes_per_run;
     vm.bytes_reserved = limit - crate::random_streams::SeededDraws::ENTRY_BYTES;
-    let first = vm.random_draw(7, 0).unwrap();
+    let first = vm.random_draw(Some(7), 0).unwrap();
     assert_eq!(vm.bytes_reserved, limit);
     for _ in 0..2 {
         assert_eq!(
-            vm.random_draw(8, 0).unwrap_err().kind,
+            vm.random_draw(Some(8), 0).unwrap_err().kind,
             RuntimeErrorKind::VmMemoryLimitExceeded
         );
     }
     assert_eq!(
-        vm.random_draw(7, 0).unwrap(),
+        vm.random_draw(Some(7), 0).unwrap(),
         crate::vm_tick::splitmix64_at(7, 1)
     );
     vm.seeded_draws.rewind(vm.bar);
-    assert_eq!(vm.random_draw(7, 0).unwrap(), first);
+    assert_eq!(vm.random_draw(Some(7), 0).unwrap(), first);
     assert_eq!(vm.bytes_reserved, limit);
 }
 
@@ -10636,6 +10636,8 @@ mod dynamic_requests;
 mod exchange_timezones;
 #[path = "tests/pivots_runtime.rs"]
 mod pivots_runtime;
+#[path = "tests/random_seed.rs"]
+mod random_seed;
 #[path = "tests/request_runs.rs"]
 mod request_runs;
 #[path = "tests/request_selectors.rs"]

@@ -52,16 +52,34 @@ impl SeededDraws {
 }
 
 impl Vm {
-    pub(super) fn random_draw(&mut self, key: u64, pc: usize) -> Result<u64, RuntimeError> {
-        if key == DEFAULT_RANDOM_SEED {
-            let (draw, draws) = vm_tick::random_draw(key, self.random_draws);
-            self.random_draws = draws;
-            return Ok(draw);
-        }
-        if !self.seeded_draws.counters.contains_key(&key) {
-            self.reserve_vm_bytes(SeededDraws::ENTRY_BYTES, pc)?;
-        }
-        Ok(self.seeded_draws.next(key, self.bar))
+    /// The next draw of a call. `seed` is the call's own argument, `None` when
+    /// the call leaves it out. The run seed replaces only the key of an
+    /// omitted seed. A call that passes the built-in seed keeps that key and
+    /// shares the scalar position with the unseeded calls, with and without a
+    /// run seed, so the option moves no position.
+    pub(super) fn random_draw(
+        &mut self,
+        seed: Option<u64>,
+        pc: usize,
+    ) -> Result<u64, RuntimeError> {
+        let key = match seed {
+            Some(DEFAULT_RANDOM_SEED) => DEFAULT_RANDOM_SEED,
+            Some(key) => {
+                if !self.seeded_draws.counters.contains_key(&key) {
+                    self.reserve_vm_bytes(SeededDraws::ENTRY_BYTES, pc)?;
+                }
+                return Ok(self.seeded_draws.next(key, self.bar));
+            }
+            None => self
+                .options
+                .random_seed
+                .map_or(DEFAULT_RANDOM_SEED, |seed| {
+                    u64::from_ne_bytes(seed.to_ne_bytes())
+                }),
+        };
+        let (draw, draws) = vm_tick::random_draw(key, self.random_draws);
+        self.random_draws = draws;
+        Ok(draw)
     }
 }
 

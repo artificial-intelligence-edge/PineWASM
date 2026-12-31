@@ -428,7 +428,10 @@ export interface StrategyRunOverrides {
   readonly calcBarsCount?: number | null;
 }
 
-/** Omit unused properties; Serde rejects a property set to JavaScript `undefined`. */
+/**
+ * Omit unused properties. Serde rejects a property set to JavaScript
+ * `undefined`, unless its type also accepts null. There it acts as null.
+ */
 export interface RunOptions {
   readonly maxInstructionsPerBar?: IntegerInput;
   readonly maxInstructionsPerRun?: IntegerInput;
@@ -439,6 +442,13 @@ export interface RunOptions {
   readonly realtime?: { readonly ticks: ReadonlyArray<Tick> } | null;
   readonly realtimeTrace?: boolean;
   readonly profile?: boolean;
+  /**
+   * Seed for the math.random calls that pass no seed argument: a safe integer
+   * or a signed 64-bit bigint. Omit it, or pass null, for the built-in seed,
+   * which gives the same numbers on every run. Pass a new value for each run to
+   * get other numbers. Do not use the numbers for security.
+   */
+  readonly randomSeed?: IntegerInput | null;
   /** A native JavaScript Map keyed by the numeric id from Program.inputs. */
   readonly inputs?: Map<number, InputValue>;
   readonly externalSources?: Map<number, ExternalSourceLane>;

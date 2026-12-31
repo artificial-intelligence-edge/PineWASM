@@ -452,6 +452,7 @@ field RunOptions::max_stack_depth
 field RunOptions::max_string_bytes_per_run
 field RunOptions::max_vm_bytes_per_run
 field RunOptions::profile
+field RunOptions::random_seed
 field RunOptions::realtime
 field RunOptions::realtime_trace
 field RunOptions::strategy

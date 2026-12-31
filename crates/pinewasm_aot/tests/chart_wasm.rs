@@ -889,6 +889,45 @@ fn array_insertion_uses_the_full_index_in_the_linked_host() {
     }
 }
 
+/// One linked module, run with several run seeds: the request brings the seed
+/// to the VM in the module. The literals are the first draws of each seed,
+/// calculated outside of the VM.
+#[test]
+fn a_linked_chart_draws_from_the_run_seed() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Run seed\")\nplot(math.random())\nplot(math.random(0, 1, 7))\n",
+    );
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    assert!(imports_of(&module.wasm).is_empty());
+    let data = synthetic_data(2);
+    for (random_seed, draws) in [
+        (None, [0.9843323055455528, 0.8873841623658728]),
+        (Some(-7), [0.4223342175278125, 0.4786370309856862]),
+        (Some(-7), [0.4223342175278125, 0.4786370309856862]),
+        (Some(i64::MIN), [0.2817192454992108, 0.7673286331466349]),
+        (
+            Some(9_007_199_254_740_993),
+            [0.02094845469691875, 0.7108737905568498],
+        ),
+    ] {
+        let options = RunOptions {
+            random_seed,
+            ..RunOptions::default()
+        };
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(
+            chart.plots,
+            [
+                draws.to_vec(),
+                vec![0.3898297483912715, 0.01678829452815611]
+            ],
+            "run seed {random_seed:?}"
+        );
+        let reference = run(&program, &data, &options);
+        assert_run_matches(&reference, &chart, 2, &format!("run seed {random_seed:?}"));
+    }
+}
+
 /// One linked module, run with two choices of its inputs: each run resolves the
 /// timeframe and the host symbol its own inputs select.
 #[test]
