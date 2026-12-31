@@ -182,8 +182,13 @@ impl Vm {
                 budget,
             ),
             CsilInstr::ReadRequest { func: _, selector } => self.exec_read_request(selector, pc),
-            CsilInstr::BuildFootprint { selector } => {
-                let value = self.build_footprint(selector, pc)?;
+            CsilInstr::BuildFootprint { selector } | CsilInstr::BuildFootprintRows { selector } => {
+                let levels = matches!(instr, CsilInstr::BuildFootprintRows { .. });
+                let value = self.build_footprint(selector, levels, pc, budget)?;
+                self.push(value, pc)
+            }
+            CsilInstr::BuildFootprintRequest => {
+                let value = self.build_requested_footprint(pc, budget)?;
                 self.push(value, pc)
             }
             CsilInstr::ReadSecurityLowerTf { selector } => {
@@ -238,7 +243,7 @@ impl Vm {
         let offset = self.pop(pc)?;
         let value = match Self::runtime_history_offset(offset) {
             Some(offset) => {
-                let offset = self.check_dynamic_history_offset(offset, pc)?;
+                let offset = self.check_dynamic_history_offset(Some(source), offset, pc)?;
                 self.read_builtin(source, offset)
             }
             _ => Value::Na,
@@ -279,31 +284,40 @@ impl Vm {
         let value = if n <= INLINE_CALL_ARGS {
             let mut buf: [Value; INLINE_CALL_ARGS] = std::array::from_fn(|_| Value::Na);
             self.fill_call_args(&mut buf, n);
-            let projected = self.charge_pure_string_work(func, &buf[..n], pc, budget)?;
-            let value = self.call_pure(func, &buf[..n], pc, budget)?;
-            if projected.is_none() {
-                if let Value::String(s) = &value {
-                    self.reserve_string_bytes(s.len(), pc)?;
-                }
-            }
-            value
+            self.call_pure_charged(func, &buf[..n], pc, budget)?
         } else {
             let args = self.take_call_args(n);
-            let result = self
-                .charge_pure_string_work(func, &args, pc, budget)
-                .and_then(|projected| {
-                    let value = self.call_pure(func, &args, pc, budget)?;
-                    if projected.is_none() {
-                        if let Value::String(s) = &value {
-                            self.reserve_string_bytes(s.len(), pc)?;
-                        }
-                    }
-                    Ok(value)
-                });
+            let result = self.call_pure_charged(func, &args, pc, budget);
             self.restore_call_args(args);
             result?
         };
         self.push(value, pc)
+    }
+
+    fn call_pure_charged(
+        &mut self,
+        func: PureFunc,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Value, RuntimeError> {
+        let projected = self.charge_pure_string_work(func, args, pc, budget)?;
+        let value = self.call_pure(func, args, pc, budget)?;
+        if let Value::String(text) = &value {
+            match projected {
+                // A wide fixed-point value or long month can exceed the
+                // estimate even for a single placeholder.
+                Some(bytes) if func == PureFunc::StrFormat => {
+                    let extra = text.len().saturating_sub(bytes);
+                    self.charge_extra_work(budget, extra as u64, pc)?;
+                    self.reserve_string_bytes(extra, pc)?;
+                }
+                Some(_) => {}
+                // `format_message` has charged the work of an array expansion.
+                None => self.reserve_string_bytes(text.len(), pc)?,
+            }
+        }
+        Ok(value)
     }
 
     pub(crate) fn exec_call_pivot_point_levels(
@@ -461,14 +475,14 @@ impl Vm {
                 let extra = self.collection_extra_cost(func, args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
-            self.call_collection(func, args, pc)?
+            self.call_collection_with_budget(func, args, pc, budget)?
         } else {
             let args = self.take_call_args(n);
             if func.is_linear_cost() {
                 let extra = self.collection_extra_cost(func, &args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
-            let result = self.call_collection(func, &args, pc);
+            let result = self.call_collection_with_budget(func, &args, pc, budget);
             self.restore_call_args(args);
             result?
         };
@@ -1322,6 +1336,10 @@ impl Vm {
                 ))
             }
         };
+        if self.realtime_active && !self.bar_is_confirmed && freq == "alert.freq_once_per_bar_close"
+        {
+            return Ok(());
+        }
         let once_per_bar = freq != "alert.freq_all";
         // Dedup per call site (keyed by this instruction's pc), not
         // globally: distinct `alert()` calls each fire, while one
@@ -1355,6 +1373,10 @@ impl Vm {
         let msg_val = self.pop(pc)?;
         let _title = self.pop(pc)?;
         let cond_val = self.pop(pc)?;
+        if self.realtime_active && (!self.bar_is_confirmed || self.alert_fired_sites.contains(&pc))
+        {
+            return Ok(());
+        }
         let fires = matches!(cond_val, Value::Bool(true));
         if fires {
             let message = match msg_val {
@@ -1378,6 +1400,11 @@ impl Vm {
                 std::mem::size_of::<AlertEvent>().saturating_add(text_bytes),
                 pc,
             )?;
+            // A strategy can recalculate more than once on the closing
+            // tick. Mark the site only after both reservations succeeded.
+            if self.realtime_active {
+                self.alert_fired_sites.insert(pc);
+            }
             self.alerts.push(AlertEvent {
                 bar: self.bar as u32,
                 message,

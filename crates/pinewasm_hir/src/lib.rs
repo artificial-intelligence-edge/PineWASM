@@ -3479,6 +3479,15 @@ pub enum HirExprKind {
     BuildFootprint {
         selector: String,
     },
+    /// `request.footprint(ticks_per_row, va_percent, imbalance_percent)` with
+    /// the numeric arguments of the public manual, all three present and in
+    /// that order: an int, a float and a float. The VM works out the key of
+    /// the host table from their values ([`footprint::request_key`]), so an
+    /// input or a chart-dependent value chooses the entry. The object is the
+    /// one that [`HirExprKind::BuildFootprint`] builds.
+    BuildFootprintRequest {
+        args: Vec<HirExpr>,
+    },
     /// `request.security_lower_tf(symbol, timeframe, expression, ...)` — build the
     /// current bar's `array<float>` of intrabar values. `selector`
     /// is a stable, run-deterministic key from the (constant) symbol/timeframe
@@ -3584,10 +3593,9 @@ pub enum HirExprKind {
     /// A stateful `ta.*` call (`ta.change(...)`, `ta.sma(...)`). Each call
     /// site owns its own hidden slot (a synthetic `%hN` [`Symbol`], like
     /// [`HirExprKind::MaterializeHistory`]): when the site executes, the
-    /// coerced-to-float `source` is stored into the slot's current-bar cell
-    /// and the function's value is computed from the slot's history.
-    /// `length` is a compile-time int literal (1..=100000, `E0219`
-    /// otherwise).
+    /// source is stored in its current-bar cell. Change retains the source
+    /// type (int, float or bool). SMA stores floats. The compiled length is
+    /// the fixed value or the default replaced by a bound input at run time.
     TaCall {
         func: TaFunc,
         slot: SeriesSlot,
@@ -3597,8 +3605,9 @@ pub enum HirExprKind {
     /// `ta.sma`, `ta.highest`, `ta.lowest`, `ta.median`, `ta.mode`,
     /// `ta.range`, `ta.wma`, or `ta.ema` with a runtime int length. The
     /// source and length are evaluated on every execution of the call site.
-    /// `ta.median`, `ta.mode` and `ta.range` retain source history; the
-    /// averages and extrema keep a per-site ring of observed values; EMA uses the slot as a state
+    /// Windows keep a per-site ring of present observations. The lags `ta.change`,
+    /// `ta.mom` and `ta.roc` read two endpoints; change keeps an int or bool
+    /// source as it is. EMA uses the slot as a state
     /// identity. Fixed literals and direct inputs keep their existing
     /// specialized paths.
     TaCallDynamic {
@@ -3980,6 +3989,14 @@ impl HirStmt {
         }
     }
 }
+
+/// The most bars of history that a series keeps, and the largest
+/// `max_bars_back` that a script may ask for.
+pub const MAX_BARS_BACK_LIMIT: u32 = 5_000;
+
+/// The most bars of history that the built-in series of
+/// [`BuiltinSeries::has_extended_history`] keep.
+pub const EXTENDED_BARS_BACK_LIMIT: u32 = 10_000;
 
 /// Default historical-buffer ceiling used for Pine-style `max_bars_back`.
 pub fn default_max_bars_back() -> u32 {
@@ -4645,6 +4662,12 @@ fn dump_expr_kind(
         }
         HirExprKind::BuildFootprint { selector } => {
             let _ = writeln!(out, "BuildFootprint [{selector}] : {ty}");
+        }
+        HirExprKind::BuildFootprintRequest { args } => {
+            let _ = writeln!(out, "BuildFootprintRequest argc={} : {ty}", args.len());
+            for arg in args {
+                dump_expr(out, program, arg, depth + 1, annotate);
+            }
         }
         HirExprKind::ReadSecurityLowerTf { selector } => {
             let _ = writeln!(out, "ReadSecurityLowerTf [{selector}] : {ty}");

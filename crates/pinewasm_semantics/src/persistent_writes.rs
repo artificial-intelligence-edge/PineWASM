@@ -1272,12 +1272,13 @@ impl<'r, 'p> Scan<'r, 'p> {
             }
             ast::Expr::MethodCall { .. }
             | ast::Expr::FieldAccess { .. }
-            | ast::Expr::History { .. } => true,
+            | ast::Expr::History { .. }
+            // What a loop gives is a series value, whatever its body reads.
+            | ast::Expr::Loop(_) => true,
             // A value block needs full semantic/call analysis. Abstain from
             // new backwards qualification rather than inventing its result.
             ast::Expr::If(_)
             | ast::Expr::Switch(_)
-            | ast::Expr::Loop(_)
             | ast::Expr::Tuple { .. }
             | ast::Expr::Int { .. }
             | ast::Expr::Float { .. }

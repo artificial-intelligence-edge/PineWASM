@@ -133,7 +133,8 @@ mod tests {
         program.ta_states = vec![
             TaStateDecl {
                 func: TaFunc::Sma,
-                params: vec![14]
+                params: vec![14],
+                runtime_params: 0
             };
             2
         ];

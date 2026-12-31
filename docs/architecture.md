@@ -141,8 +141,8 @@ general-purpose target:
   and stores against a runtime library, losing the structure that the
   validator and debugger tabs rely on. Each power-of-two ring is sized to
   the program's observable history depth: `max_bars_back`, literal offsets,
-  and validated window lengths. Literal offsets past the 5000-bar buffer limit
-  fail at compile time (`E0233`); excessive dynamic offsets fail at runtime.
+  and validated window lengths. Literal offsets past the buffer limit of
+  their series fail at compile time (`E0233`); excessive dynamic offsets fail at runtime.
   This keeps user-slot memory bounded independently of the number of bars and
   is shared by the interpreter and AOT tiers; the interpreter also never gives
   a ring more cells than the run has bars (`docs/runtime.md`).

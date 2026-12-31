@@ -1855,10 +1855,13 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         I::ReadSecurityLowerTf { .. } => "request.security_lower_tf".to_string(),
         I::ReadRequest { func, .. } => format!("request.{}", func.member()),
         I::ReadTimeTf { .. } => "time with a session or timeframe".to_string(),
+        I::BuildFootprintRequest => "footprint data".to_string(),
         I::ReadPivotLevels { .. } | I::CallPivotPointLevels { .. } => {
             "ta.pivot_point_levels".to_string()
         }
-        I::BuildFootprint { .. } | I::FootprintRowByPrice => "footprint data".to_string(),
+        I::BuildFootprint { .. } | I::BuildFootprintRows { .. } | I::FootprintRowByPrice => {
+            "footprint data".to_string()
+        }
         // User-defined types. `GetField`/`SetField` carry only a field index,
         // so they name the surface rather than a specific type.
         I::NewObject { type_id, .. } | I::CopyObject { type_id } => object_type(*type_id),

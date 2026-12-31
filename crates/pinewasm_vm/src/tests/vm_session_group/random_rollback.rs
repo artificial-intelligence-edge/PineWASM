@@ -402,3 +402,99 @@ plot(math.random(0, 1, seed))
         }
     }
 }
+
+/// The run seed is one for the whole session. Forming ticks, closing ticks
+/// and re-runs of the last committed bar read its stream from the position at
+/// the start of the bar, also when the price decides how many numbers a tick
+/// draws. The literals are the numbers of seed -7, calculated outside of the
+/// VM.
+#[test]
+fn a_run_seed_survives_live_ticks_and_reruns() {
+    const DRAWS: [f64; 14] = [
+        0.4223342175278125,
+        0.4786370309856862,
+        0.9070014883393078,
+        0.15940421119544657,
+        0.5659100917825678,
+        0.8078917995693092,
+        0.5506260133517186,
+        0.006663371782152483,
+        0.02814483429198633,
+        0.4009632409687033,
+        0.6201821640013179,
+        0.49000776348299113,
+        0.8136105462340494,
+        0.19768407846135205,
+    ];
+    let options = RunOptions {
+        random_seed: Some(-7),
+        ..RunOptions::default()
+    };
+    // One unseeded draw a bar: every execution of bar `n` reads draw `n`.
+    let fixed = compile("//@version=6\nindicator(\"F\")\nplot(math.random())\n");
+    let mut session = IncrementalSession::new(&fixed, &hourly(HISTORY), &options).unwrap();
+    for sent in rerun_ticks()
+        .into_iter()
+        .chain((HISTORY..DRAWS.len()).flat_map(|bar| [ticks_of(bar), ticks_of(bar)].concat()))
+    {
+        let plots = plots_of(&session.advance(std::slice::from_ref(&sent)));
+        let expected: Vec<_> = DRAWS[..=sent.bar_index].iter().copied().map(Some).collect();
+        assert_eq!(plots, [expected], "{sent:?}");
+    }
+
+    let varying = compile(
+        r#"//@version=6
+indicator("V")
+plot(math.random())
+plot(math.random(0, 1, 7))
+sum = 0.0
+for i = 0 to int(close) % 3
+    sum += math.random()
+plot(sum)
+"#,
+    );
+    let mut session = IncrementalSession::new(&varying, &hourly(HISTORY), &options).unwrap();
+    for bar in HISTORY - 1..TOTAL {
+        for close in [201.0, 37.0, close_of(bar)] {
+            for provisional in FORMING {
+                let result = session.advance(&[tick(bar, provisional, false)]);
+                assert!(result.errors.is_empty(), "{:?}", result.errors);
+            }
+            let mut committed = hourly(bar + 1);
+            committed.close[bar] = close;
+            assert_eq!(
+                plots_of(&session.advance(&[tick(bar, close, true)])),
+                plots_of(&run(&varying, &committed, &options)),
+                "bar {bar}, close {close}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_realtime_segment_uses_the_run_seed() {
+    let program = compile("//@version=6\nindicator(\"S\")\nplot(math.random())\n");
+    let options = RunOptions {
+        random_seed: Some(-7),
+        realtime_trace: true,
+        ..realtime((1..4).flat_map(ticks_of).collect())
+    };
+    let outcome = run(&program, &hourly(1), &options);
+    // Draws 0 to 3 of seed -7.
+    let draws = [
+        0.4223342175278125,
+        0.4786370309856862,
+        0.9070014883393078,
+        0.15940421119544657,
+    ];
+    assert_eq!(plots_of(&outcome), [draws.map(Some).to_vec()]);
+    let trace = outcome.realtime_trace.expect("trace");
+    assert_eq!(trace.len(), 3 * (FORMING.len() + 1));
+    for sample in trace {
+        assert_eq!(
+            floats(&sample.values),
+            [Some(draws[sample.bar_index as usize])],
+            "{sample:?}"
+        );
+    }
+}

@@ -59,6 +59,9 @@ impl<'r> Analyzer<'r> {
                     defaults[1] = Some(&zero);
                     defaults[2] = Some(&zero);
                 }
+                CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => {
+                    defaults[1] = Some(&zero);
+                }
                 // A bound skipped by name takes the sentinel the operation
                 // uses for a trailing omission: 0 for a start, -1 (to the
                 // last row or column) for an end.
@@ -579,7 +582,7 @@ impl<'r> Analyzer<'r> {
 
         // (surface non-receiver arg count, result type). `want` is the surface
         // count; some ops materialize extra CSIL args below.
-        let (want, result): (usize, Type) = match func {
+        let (want, mut result): (usize, Type) = match func {
             F::MatrixRows | F::MatrixColumns | F::MatrixElementsCount | F::MatrixRank => {
                 (0, Type::Int)
             }
@@ -705,6 +708,7 @@ impl<'r> Analyzer<'r> {
         }
 
         let mut final_args = vec![recv];
+        let mut selected = func;
         match func {
             // Unary (id).
             F::MatrixRows
@@ -764,119 +768,11 @@ impl<'r> Analyzer<'r> {
                 final_args.push(order);
 
                 if let Type::Object(type_name) = &elem_ty {
-                    let sort_field = if let Some(arg) = rest.get(2) {
-                        let field = self.analyze_expr(&arg.value);
-                        self.defer_temporal_fixedness_at(
-                            &field,
-                            "matrix.sort",
-                            "sort_field",
-                            arg.value.span(),
-                        );
-                        if field.qualifier != Qualifier::Const {
-                            self.error(
-                                codes::E0234,
-                                "`matrix.sort` argument `sort_field` must be const".to_string(),
-                                arg.value.span(),
-                                "use a const int field index or const string field name",
-                            );
-                            return self.error_expr(span);
-                        }
-                        let value = self.const_input_value_from_hir(&field);
-                        if self.report_long_const_string(&field, arg.value.span()) {
-                            return self.error_expr(span);
-                        }
-                        match (&field.ty, value) {
-                            (Type::Int, Some(InputValue::Int(index))) => {
-                                match usize::try_from(index) {
-                                    Ok(index) => index,
-                                    Err(_) => {
-                                        self.error(
-                                            codes::E0234,
-                                            "`matrix.sort` sort_field index must be non-negative"
-                                                .to_string(),
-                                            arg.value.span(),
-                                            "the first field has index 0",
-                                        );
-                                        return self.error_expr(span);
-                                    }
-                                }
-                            }
-                            (Type::String, Some(InputValue::String(name))) => {
-                                let Some((index, _)) =
-                                    self.types.get(type_name).and_then(|info| info.field(&name))
-                                else {
-                                    self.error(
-                                        codes::E0234,
-                                        format!("`{name}` is not a field of `{type_name}`"),
-                                        arg.value.span(),
-                                        "use the exact identifier of a declared field",
-                                    );
-                                    return self.error_expr(span);
-                                };
-                                index
-                            }
-                            (Type::Int, _) => {
-                                self.error(
-                                    codes::E0234,
-                                    "`matrix.sort` sort_field must be a const int field index"
-                                        .to_string(),
-                                    arg.value.span(),
-                                    "use a non-negative const int or a const string field name",
-                                );
-                                return self.error_expr(span);
-                            }
-                            (Type::String, _) => {
-                                self.error(
-                                    codes::E0234,
-                                    "`matrix.sort` sort_field must be a const string field name"
-                                        .to_string(),
-                                    arg.value.span(),
-                                    "use a const string that exactly matches a declared field",
-                                );
-                                return self.error_expr(span);
-                            }
-                            _ => {
-                                self.error(
-                                    codes::E0234,
-                                    format!(
-                                        "`matrix.sort` sort_field must be const int or const string, found {}",
-                                        field.ty.describe()
-                                    ),
-                                    arg.value.span(),
-                                    "use a const int field index or const string field name",
-                                );
-                                return self.error_expr(span);
-                            }
-                        }
-                    } else {
-                        0
-                    };
-                    let Some(field) = self
-                        .types
-                        .get(type_name)
-                        .and_then(|info| info.fields.get(sort_field))
+                    let Some((sort_field, _)) =
+                        self.const_sort_field(func, type_name, rest.get(2), span)
                     else {
-                        self.error(
-                            codes::E0234,
-                            format!("`matrix.sort` field index {sort_field} is out of range for `{type_name}`"),
-                            span,
-                            "the index must identify a declared field",
-                        );
                         return self.error_expr(span);
                     };
-                    if !matches!(field.ty, Type::Int | Type::Float | Type::String) {
-                        self.error(
-                            codes::E0234,
-                            format!(
-                                "`matrix.sort` cannot sort `{type_name}` by `{}` because it has type {}",
-                                field.name,
-                                field.ty.describe()
-                            ),
-                            span,
-                            "sort fields must be int, float, or string",
-                        );
-                        return self.error_expr(span);
-                    }
                     final_args.push(Self::const_int_expr(sort_field as i64, span));
                 } else if rest.len() > 2 {
                     self.error(
@@ -1016,29 +912,55 @@ impl<'r> Analyzer<'r> {
                 }
                 final_args.push(other);
             }
-            // (matrix<T> | scalar). Elementwise with a matrix, or broadcast a
-            // scalar. `mult` additionally accepts a matrix product.
+            // A scalar broadcasts. Only multiplication accepts a column
+            // vector. Two integer operands keep the integer result type.
             F::MatrixSum | F::MatrixDiff | F::MatrixMult => {
                 let other = self.analyze_expr_expecting(&rest[0].value, Some(&elem_ty));
                 if other.ty.is_error() {
                     return self.error_expr(span);
                 }
-                let ok = other.ty == mat_ty
+                if func == F::MatrixMult {
+                    match (&elem_ty, other.ty.array_elem()) {
+                        (Type::Int, Some(Type::Int)) => {
+                            selected = F::MatrixMultVectorInt;
+                            result = Type::Array(Box::new(Type::Int));
+                        }
+                        (Type::Int | Type::Float, Some(Type::Int | Type::Float)) => {
+                            selected = F::MatrixMultVectorFloat;
+                            result = Type::Array(Box::new(Type::Float));
+                        }
+                        _ => {}
+                    }
+                }
+                let ok = selected != func
+                    || other.ty == mat_ty
                     || other.ty == elem_ty
                     || (elem_ty == Type::Float && other.ty == Type::Int);
                 if !ok {
-                    self.error(
-                        codes::E0234,
-                        format!(
-                            "`{}` second operand must be a {} or a {} scalar, found {}",
-                            func.name(),
-                            mat_ty.describe(),
-                            elem_ty.describe(),
-                            other.ty.describe()
-                        ),
-                        rest[0].value.span(),
-                        "pass a matrix of the same element type or a scalar",
-                    );
+                    if func == F::MatrixMult {
+                        self.error(
+                            codes::E0234,
+                            format!(
+                                "`matrix.mult` second operand must be {}, a numeric array or a compatible scalar, found {}",
+                                mat_ty.describe(), other.ty.describe()
+                            ),
+                            rest[0].value.span(),
+                            "use a matrix of the same element type, a numeric vector, or a scalar",
+                        );
+                    } else {
+                        self.error(
+                            codes::E0234,
+                            format!(
+                                "`{}` second operand must be a {} or a {} scalar, found {}",
+                                func.name(),
+                                mat_ty.describe(),
+                                elem_ty.describe(),
+                                other.ty.describe()
+                            ),
+                            rest[0].value.span(),
+                            "pass a matrix of the same element type or a scalar",
+                        );
+                    }
                     return self.error_expr(span);
                 }
                 // Widen an int scalar for a float matrix.
@@ -1063,7 +985,7 @@ impl<'r> Analyzer<'r> {
             .join(Qualifier::Series);
         HirExpr {
             kind: HirExprKind::CallCollection {
-                func,
+                func: selected,
                 args: final_args,
             },
             ty: result,
@@ -1678,7 +1600,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// `array.from(v0, v1, ...)` — element type inferred from the args; all
-    /// must share one scalar element type (int widening to float when mixed).
+    /// share one scalar, enum or object type (int widens to float when mixed).
     pub(crate) fn analyze_array_from(
         &mut self,
         func: CollectionFunc,
@@ -1694,9 +1616,17 @@ impl<'r> Analyzer<'r> {
             self.arity_error(func, "at most 255", args, span);
             return self.error_expr(span);
         }
-        let mut checked: Vec<HirExpr> = Vec::with_capacity(args.len());
+        // Delay only bare na literals. All expressions with observable
+        // effects are checked once, in argument order. A typed value that
+        // happens to be missing still contributes its declared element type.
+        let mut checked = Vec::with_capacity(args.len());
+        let mut elem_ty: Option<Type> = None;
         let mut ok = true;
         for arg in args {
+            if Self::na_literal_span(&arg.value).is_some() {
+                checked.push(None);
+                continue;
+            }
             let hir = self.analyze_expr(&arg.value);
             if hir.ty.is_text_format() {
                 self.error(
@@ -1718,77 +1648,105 @@ impl<'r> Analyzer<'r> {
             }
             if hir.ty.is_error() {
                 ok = false;
+            } else if hir.ty.is_collection() {
+                self.error(
+                    codes::E0234,
+                    format!("`array.from` cannot store {} directly", hir.ty.describe()),
+                    arg.value.span(),
+                    "store the collection in a user-defined object's field instead",
+                );
+                ok = false;
+            } else {
+                match &elem_ty {
+                    None => elem_ty = Some(hir.ty.clone()),
+                    Some(prev) if prev != &hir.ty && Self::numeric_pair(prev, &hir.ty) => {
+                        elem_ty = Some(Type::Float);
+                    }
+                    Some(prev) if prev != &hir.ty => {
+                        self.error(
+                            codes::E0234,
+                            format!(
+                                "`array.from` elements must share one type, found {} and {}",
+                                prev.describe(),
+                                hir.ty.describe()
+                            ),
+                            arg.value.span(),
+                            "use elements of the same type",
+                        );
+                        ok = false;
+                    }
+                    _ => {}
+                }
             }
-            checked.push(hir);
+            checked.push(Some(hir));
         }
         if !ok {
             return self.error_expr(span);
         }
-        // Infer the element type: the first concrete (non-`na`) argument. Mixed
-        // int/float promotes to float. `na`-only is rejected (no inferable
-        // type).
-        let mut elem_ty: Option<Type> = None;
-        let mut any_float = false;
-        let mut any_int = false;
-        for hir in &checked {
-            match &hir.ty {
-                Type::Float => any_float = true,
-                Type::Int => any_int = true,
-                _ => {}
+        let Some(elem_ty) = elem_ty else {
+            // Preserve the untyped-literal diagnostic when no argument
+            // supplies a type.
+            for arg in args {
+                self.analyze_na_literal(arg.value.span(), None);
             }
-            if !matches!(hir.kind, HirExprKind::ConstNa) && !hir.ty.is_error() {
-                match &elem_ty {
-                    None => elem_ty = Some(hir.ty.clone()),
-                    Some(prev) => {
-                        if prev != &hir.ty && !Self::numeric_pair(prev, &hir.ty) {
-                            self.error(
-                                codes::E0234,
-                                format!(
-                                    "`array.from` elements must share one type, found {} and {}",
-                                    prev.describe(),
-                                    hir.ty.describe()
-                                ),
-                                span,
-                                "all elements of an array must have the same type",
-                            );
-                            return self.error_expr(span);
-                        }
-                    }
-                }
+            return self.error_expr(span);
+        };
+        use pinewasm_hir::ArrayFromType as A;
+        let element = match &elem_ty {
+            Type::Float => Some(A::Float),
+            // Order directions are strings at run time. A script can declare
+            // an enum of the same name, whose values are integers.
+            Type::Enum(name)
+                if name == pinewasm_hir::STRATEGY_DIRECTION_TYPE
+                    && !self.enums.contains_key(name) =>
+            {
+                Some(A::String)
             }
-        }
-        let elem_ty = match elem_ty {
-            Some(t) if any_float && any_int && (t == Type::Int || t == Type::Float) => Type::Float,
-            Some(t) => t,
-            None => {
-                self.error(
-                    codes::E0234,
-                    "`array.from` cannot infer an element type from all-`na` arguments",
-                    span,
-                    "provide at least one non-`na` element, or use a typed constructor",
-                );
+            Type::Int | Type::Enum(_) | Type::Plot | Type::Hline => Some(A::Int),
+            Type::Bool => Some(A::Bool),
+            Type::String => Some(A::String),
+            Type::Color => Some(A::Color),
+            Type::Object(name) => self.types.get(name).map(|info| A::Object(info.type_id)),
+            _ => None,
+        };
+        let Some(element) = element else {
+            self.error(
+                codes::E0234,
+                format!("`array.from` cannot store {} elements", elem_ty.describe()),
+                span,
+                "use supported scalar, enum or object values",
+            );
+            return self.error_expr(span);
+        };
+        let mut final_args = Vec::with_capacity(checked.len());
+        for (hir, arg) in checked.into_iter().zip(args) {
+            let hir =
+                hir.unwrap_or_else(|| self.analyze_expr_expecting(&arg.value, Some(&elem_ty)));
+            if hir.ty.is_error() {
                 return self.error_expr(span);
             }
-        };
-        // Coerce int elements to float when the inferred type is float, and
-        // adopt the element type for `na` arguments.
-        let mut final_args = Vec::with_capacity(checked.len());
-        for hir in checked {
-            let coerced = if elem_ty == Type::Float {
+            final_args.push(if elem_ty == Type::Float {
                 Self::coerce_int_to_float(hir)
             } else {
                 hir
-            };
-            let coerced = if matches!(coerced.kind, HirExprKind::ConstNa) {
-                HirExpr {
-                    ty: elem_ty.clone(),
-                    ..coerced
-                }
-            } else {
-                coerced
-            };
-            final_args.push(coerced);
+            });
         }
+        // A non-missing literal fixes the runtime storage even when every
+        // other argument is missing. Keep these programs byte-compatible.
+        let func = if final_args.iter().any(|arg| {
+            matches!(
+                arg.kind,
+                HirExprKind::ConstInt(_)
+                    | HirExprKind::ConstFloat(_)
+                    | HirExprKind::ConstBool(_)
+                    | HirExprKind::ConstString(_)
+                    | HirExprKind::ConstColor { .. }
+            )
+        }) {
+            func
+        } else {
+            CollectionFunc::ArrayFromTyped(element)
+        };
         let qualifier = final_args
             .iter()
             .fold(Qualifier::Const, |q, a| q.join(a.qualifier))
@@ -1992,9 +1950,10 @@ impl<'r> Analyzer<'r> {
             F::ArrayPercentRank
             | F::ArrayPercentileNearestRank
             | F::ArrayPercentileLinearInterpolation => (1, Type::Float),
-            // binary search variants: (val:elem) → int. Exactly one extra arg.
+            // binary search variants: (val:elem) → int, or (val[, sort_field])
+            // over user-defined objects. Custom-checked.
             F::ArrayBinarySearch | F::ArrayBinarySearchLeftmost | F::ArrayBinarySearchRightmost => {
-                (1, int_ty.clone())
+                (usize::MAX, int_ty.clone())
             }
             // covariance: (other) or (other, biased) → float. Custom-checked.
             F::ArrayCovariance => (usize::MAX, Type::Float),
@@ -2218,13 +2177,13 @@ impl<'r> Analyzer<'r> {
             // an int (`order.ascending`/`order.descending`); its default (0 =
             // ascending) is materialized so the emitted call is explicit.
             F::ArraySort | F::ArraySortIndices => {
-                // v6 sorts int, float and string arrays (`sort_field` for
-                // arrays of user-defined types is not implemented yet).
-                if *elem_ty != Type::String {
+                // v6 sorts int, float and string arrays, and arrays of
+                // user-defined objects by one field of each object.
+                if *elem_ty != Type::String && !self.is_declared_object(elem_ty) {
                     self.require_numeric_array(func, elem_ty, args, span)?;
                 }
-                if rest.len() > 1 {
-                    self.arity_error(func, "1 or 2", args, span);
+                if rest.len() > 2 {
+                    self.arity_error(func, "1 to 3", args, span);
                     return None;
                 }
                 let order = if let Some(arg) = rest.first() {
@@ -2233,6 +2192,9 @@ impl<'r> Analyzer<'r> {
                     Self::const_int_expr(0, span)
                 };
                 final_args.push(order);
+                if let Some((field, _)) = self.array_sort_field(func, elem_ty, rest.get(1), span)? {
+                    final_args.push(Self::const_int_expr(field as i64, span));
+                }
             }
 
             // percentrank: (index:int). Requires a numeric receiver.
@@ -2250,13 +2212,26 @@ impl<'r> Analyzer<'r> {
                 final_args.push(pct);
             }
 
-            // binary search variants: (val:elem). Requires a numeric receiver;
-            // the value coerces int → float against the element type.
+            // binary search variants: (val:elem) over a numeric receiver, or
+            // (val[, sort_field]) over user-defined objects, where `val` has
+            // the type of the field. The value coerces int → float.
             F::ArrayBinarySearch | F::ArrayBinarySearchLeftmost | F::ArrayBinarySearchRightmost => {
-                self.require_numeric_array(func, elem_ty, args, span)?;
-                let v = self.analyze_expr_expecting(&rest[0].value, Some(elem_ty));
-                let v = self.coerce_element_arg(func, elem_ty, v, rest[0].value.span())?;
+                let objects = self.is_declared_object(elem_ty);
+                if rest.is_empty() || rest.len() > 2 {
+                    self.arity_error(func, if objects { "2 or 3" } else { "2" }, args, span);
+                    return None;
+                }
+                if !objects {
+                    self.require_numeric_array(func, elem_ty, args, span)?;
+                }
+                let field = self.array_sort_field(func, elem_ty, rest.get(1), span)?;
+                let compared = field.as_ref().map_or(elem_ty, |(_, ty)| ty);
+                let v = self.analyze_expr_expecting(&rest[0].value, Some(compared));
+                let v = self.coerce_element_arg(func, compared, v, rest[0].value.span())?;
                 final_args.push(v);
+                if let Some((field, _)) = field {
+                    final_args.push(Self::const_int_expr(field as i64, span));
+                }
             }
 
             // covariance: (other) or (other, biased). Both arrays must be
@@ -2318,6 +2293,179 @@ impl<'r> Analyzer<'r> {
             _ => unreachable!("constructors handled elsewhere"),
         }
         Some((final_args, result))
+    }
+
+    /// Resolve the `sort_field` argument of `func`, which compares the objects
+    /// of user-defined type `type_name`: a const field index (0 when omitted)
+    /// or a const field name. Returns the field's index and type, which is int,
+    /// float or string, or `None` after an `E0234`.
+    fn const_sort_field(
+        &mut self,
+        func: CollectionFunc,
+        type_name: &str,
+        arg: Option<&ast::CallArg>,
+        span: Span,
+    ) -> Option<(usize, Type)> {
+        let callee = func.name();
+        // A library type carries its unit in its name. Show what was declared.
+        let shown = type_name
+            .strip_prefix("@lib")
+            .and_then(|rest| rest.split_once('.'))
+            .map_or(type_name, |(_, declared)| declared);
+        let field_span = arg.map_or(span, |arg| arg.value.span());
+        let sort_field = if let Some(arg) = arg {
+            let field = self.analyze_expr(&arg.value);
+            if field.ty.is_error() {
+                return None;
+            }
+            self.defer_temporal_fixedness_at(&field, callee, "sort_field", arg.value.span());
+            if field.qualifier != Qualifier::Const {
+                self.error(
+                    codes::E0234,
+                    format!("`{callee}` argument `sort_field` must be const"),
+                    arg.value.span(),
+                    "use a const int field index or const string field name",
+                );
+                return None;
+            }
+            let value = self.const_input_value_from_hir(&field);
+            if self.report_long_const_string(&field, arg.value.span()) {
+                return None;
+            }
+            match (&field.ty, value) {
+                (Type::Int, Some(InputValue::Int(index))) => match usize::try_from(index) {
+                    Ok(index) => index,
+                    Err(_) => {
+                        self.error(
+                            codes::E0234,
+                            format!("`{callee}` sort_field index must be non-negative"),
+                            arg.value.span(),
+                            "the first field has index 0",
+                        );
+                        return None;
+                    }
+                },
+                (Type::String, Some(InputValue::String(name))) => {
+                    let Some((index, _)) =
+                        self.types.get(type_name).and_then(|info| info.field(&name))
+                    else {
+                        self.error(
+                            codes::E0234,
+                            format!("`{name}` is not a field of `{shown}`"),
+                            arg.value.span(),
+                            "use the exact identifier of a declared field",
+                        );
+                        return None;
+                    };
+                    index
+                }
+                (Type::Int, _) => {
+                    self.error(
+                        codes::E0234,
+                        format!("`{callee}` sort_field must be a const int field index"),
+                        arg.value.span(),
+                        "use a non-negative const int or a const string field name",
+                    );
+                    return None;
+                }
+                (Type::String, _) => {
+                    self.error(
+                        codes::E0234,
+                        format!("`{callee}` sort_field must be a const string field name"),
+                        arg.value.span(),
+                        "use a const string that exactly matches a declared field",
+                    );
+                    return None;
+                }
+                _ => {
+                    self.error(
+                        codes::E0234,
+                        format!(
+                            "`{callee}` sort_field must be const int or const string, found {}",
+                            field.ty.describe()
+                        ),
+                        arg.value.span(),
+                        "use a const int field index or const string field name",
+                    );
+                    return None;
+                }
+            }
+        } else {
+            0
+        };
+        let Some(field) = self
+            .types
+            .get(type_name)
+            .and_then(|info| info.fields.get(sort_field))
+        else {
+            self.error(
+                codes::E0234,
+                format!("`{callee}` field index {sort_field} is out of range for `{shown}`"),
+                field_span,
+                "the index must identify a declared field",
+            );
+            return None;
+        };
+        if !matches!(field.ty, Type::Int | Type::Float | Type::String) {
+            let action = if callee.contains("search") {
+                "search"
+            } else {
+                "sort"
+            };
+            self.error(
+                codes::E0234,
+                format!(
+                    "`{callee}` cannot {action} `{shown}` by `{}` because it has type {}",
+                    field.name,
+                    field.ty.describe()
+                ),
+                field_span,
+                "sort fields must be int, float, or string",
+            );
+            return None;
+        }
+        let field_ty = field.ty.clone();
+        Some((sort_field, field_ty))
+    }
+
+    /// Whether `elem_ty` is a type that the script or a library declares, and
+    /// not a drawing, `chart.point`, `footprint` or `volume_row`.
+    fn is_declared_object(&self, elem_ty: &Type) -> bool {
+        matches!(elem_ty, Type::Object(name)
+            if self.types.get(name).is_some_and(|info| info.name_span != Span::dummy()))
+    }
+
+    /// The field that `sort_field` selects when `elem_ty` is a user-defined
+    /// type (`Some(Some(..))`), or `Some(None)` for another element type, which
+    /// takes no `sort_field`. `None` after an error.
+    #[allow(clippy::option_option)]
+    fn array_sort_field(
+        &mut self,
+        func: CollectionFunc,
+        elem_ty: &Type,
+        arg: Option<&ast::CallArg>,
+        span: Span,
+    ) -> Option<Option<(usize, Type)>> {
+        match elem_ty {
+            Type::Object(name) if self.is_declared_object(elem_ty) => {
+                self.const_sort_field(func, name, arg, span).map(Some)
+            }
+            _ => {
+                let Some(arg) = arg else {
+                    return Some(None);
+                };
+                self.error(
+                    codes::E0235,
+                    format!(
+                        "`{}` parameter `sort_field` is only valid for arrays of user-defined types",
+                        func.name()
+                    ),
+                    arg.value.span(),
+                    "other arrays are compared by their elements",
+                );
+                None
+            }
+        }
     }
 
     /// Require a numeric (`int`/`float`) array receiver for the aggregate and
@@ -2614,25 +2762,37 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// `E0222` for a series-materializing construct (`ta.*` call site or
-    /// compound-history materialization) inside a loop body. Per-call-site
-    /// state assumes once-per-bar execution; a loop would advance it multiple
-    /// times per bar, so this is a strict compile error.
-    /// Returns true when it reported an error. Outside a loop body it keeps
-    /// the name for the conditions of `while` loops (see `while_condition`).
+    /// `E0222` for a stateful construct inside a loop body whose state would
+    /// advance in each iteration. A bar gives one value to a series, however
+    /// often a loop runs the call, so its result would be wrong.
+    /// Returns true when it reported an error. Outside a loop body it notes
+    /// the construct like [`Self::note_stateful`].
     pub(crate) fn reject_stateful_in_loop(&mut self, what: &str, span: Span) -> bool {
-        self.stateful_constructs += 1;
         if self.loop_depth == 0 {
-            self.stateful_sites.insert(span, Some(what.to_string()));
+            self.note_stateful(what, span);
             return false;
         }
-        self.error(
-            codes::E0222,
-            format!("{what} is not allowed inside a loop body"),
-            span,
-            "per-call-site state assumes once-per-bar execution",
+        self.stateful_constructs += 1;
+        self.diagnostics.push(
+            Diagnostic::error(
+                codes::E0222,
+                format!("{what} is not allowed inside a loop body"),
+            )
+            .with_label(span, "its state would advance in every iteration")
+            .with_note(
+                "call it before the loop; inside one, `ta.sma`, `ta.wma`, `ta.change`, `ta.highest`, `ta.lowest` and `[]` keep one value per bar",
+            ),
         );
         true
+    }
+
+    /// Note a construct that keeps state per call site, with its name for the
+    /// conditions of `while` loops (see `while_condition`). One that stores one
+    /// value per bar calls this instead of [`Self::reject_stateful_in_loop`]:
+    /// running it again on a bar replaces that bar's value.
+    pub(crate) fn note_stateful(&mut self, what: &str, span: Span) {
+        self.stateful_constructs += 1;
+        self.stateful_sites.insert(span, Some(what.to_string()));
     }
 
     /// `W0004` for series-materializing constructs (materialized history
@@ -2640,7 +2800,8 @@ impl<'r> Analyzer<'r> {
     /// `var` initializer the construct executes only once, so its hidden
     /// series records a single bar and reads over it are permanently `na`;
     /// inside a conditional branch its hidden series is stored only on bars
-    /// where the branch executes, so history reads see `na` gaps.
+    /// where the branch executes, so history reads see `na` gaps. A loop can
+    /// run it several times on a bar, which keeps the last value, or not at all.
     pub(crate) fn warn_if_not_executed_every_bar(&mut self, what: &str, storage: &str, span: Span) {
         if self.in_var_initializer {
             // The run-once case subsumes the conditional-branch case: a
@@ -2652,6 +2813,17 @@ impl<'r> Analyzer<'r> {
                 ),
                 span,
                 format!("{storage} records only the first bar it executes on"),
+            );
+        } else if self.loop_depth > 0 {
+            self.warning(
+                codes::W0004,
+                format!(
+                    "{what} inside a loop should be executed once on every bar for consistent results"
+                ),
+                span,
+                format!(
+                    "{storage} keeps the last iteration's value of each bar, and none for a bar where this does not execute"
+                ),
             );
         } else if self.in_conditional_branch() || self.ternary_branch_depth > 0 {
             self.warning(

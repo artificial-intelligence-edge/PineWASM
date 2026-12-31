@@ -192,6 +192,43 @@ log.info("{0}", letters)
 }
 
 #[test]
+fn array_elements_follow_the_number_default_of_a_message_field() {
+    assert_eq!(
+        logs(
+            r#"
+prices = array.from(1234.56789, -0.0001, 0.5)
+counts = array.from(9007199254740991 + 2, 1000)
+log.info("{0} {1}", prices, counts)
+log.warning(str.format("{0}", prices) + " " + str.tostring(prices))
+log.info("{1,choice,0#none|1#first {0}}", counts, 1)
+log.info("{0,date,yyyy} {0,time} {0,choice,0#x} {1,date,yyyy}", counts, 0)
+log.info("{\"counts\": {0} }", counts)
+"#
+        ),
+        [
+            "[1,234.568, -0, 0.5] [9,007,199,254,740,993, 1,000]",
+            "[1,234.568, -0, 0.5] [1234.56789, -0.0001, 0.5]",
+            "first [9,007,199,254,740,993, 1,000]",
+            "{0,date,yyyy} {0,time} {0,choice,0#x} 1970",
+            "{\"counts\": [9,007,199,254,740,993, 1,000] }",
+        ]
+    );
+}
+
+#[test]
+fn message_date_fields_use_the_calendar_fields_of_format_time_in_utc() {
+    assert_eq!(
+        logs(
+            r#"
+log.info("{0,date,EEE D G} {0,time,k XXX z}", 0)
+log.info(str.format_time(0, "EEE D G k XXX z", "UTC"))
+"#
+        ),
+        ["Thu 1 AD 24 Z UTC", "Thu 1 AD 24 Z UTC"]
+    );
+}
+
+#[test]
 fn substitution_arguments_exclude_matrices_maps_and_color_arrays() {
     for value in [
         "matrix.new<float>(1, 1)",

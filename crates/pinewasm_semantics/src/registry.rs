@@ -46,13 +46,15 @@ pub enum TaParamKind {
         max: i64,
         default: Option<i64>,
     },
-    /// A numeric literal or input (int- or float-form), baked as `f64::to_bits`;
-    /// must be finite, and strictly positive when `positive`. Optional (trailing)
+    /// A number (int- or float-form), strictly positive when `positive`. A
+    /// literal, a calculation of constants or an input is baked as
+    /// `f64::to_bits`; every other value up to the parameter's
+    /// [`TaParam::max_qualifier`] is read on each call. Optional (trailing)
     /// when `optional` — an omitted argument bakes no param (`ta.vwap`'s
     /// `stdev_mult`, whose presence selects the banded tuple overload).
     ConstFloat { positive: bool, optional: bool },
-    /// A numeric literal or input within `0 ..= 100` inclusive, baked as
-    /// `f64::to_bits` (the `ta.percentile_*` percentage).
+    /// A number within `0 ..= 100` inclusive (the `ta.percentile_*`
+    /// percentage), baked or read as [`TaParamKind::ConstFloat`] is.
     ConstPercent,
     /// A const `true`/`false` literal, baked as 1/0; optional when `default`
     /// is set.
@@ -65,17 +67,17 @@ pub enum TaParamKind {
 }
 
 impl TaParamKind {
-    /// The strongest qualifier the analyzer bakes for this kind: runtime
-    /// operands take `series`, numeric values fixed before the first bar take
-    /// `input`, and a bool must be a `true`/`false` literal.
+    /// The strongest qualifier this kind takes unless its parameter says
+    /// otherwise: runtime operands take `series`, an int fixed before the first
+    /// bar takes `input`, a float that is not a length takes `simple`, and a
+    /// bool must be a `true`/`false` literal.
     pub const fn baked_max_qualifier(self) -> Qualifier {
         match self {
             TaParamKind::Source | TaParamKind::SourceDefaulted(_) | TaParamKind::Condition => {
                 Qualifier::Series
             }
-            TaParamKind::ConstInt { .. }
-            | TaParamKind::ConstFloat { .. }
-            | TaParamKind::ConstPercent => Qualifier::Input,
+            TaParamKind::ConstFloat { .. } | TaParamKind::ConstPercent => Qualifier::Simple,
+            TaParamKind::ConstInt { .. } => Qualifier::Input,
             TaParamKind::ConstBool { .. } | TaParamKind::ConstTimeframe { .. } => Qualifier::Const,
         }
     }
@@ -104,8 +106,8 @@ impl TaParam {
         }
     }
 
-    /// The same parameter with a different qualifier ceiling: a length that
-    /// also has a run-time route.
+    /// The same parameter with a different qualifier ceiling: a length or a
+    /// number that also has a run-time route.
     #[must_use]
     pub const fn accepting(mut self, max_qualifier: Qualifier) -> Self {
         self.max_qualifier = max_qualifier;
@@ -653,6 +655,7 @@ pub const TIME_FUNCTION_PARAM_NAMES: [&str; 5] = [
     "timeframe_bars_back",
 ];
 pub const VWAP_PARAM_NAMES: [&str; 3] = ["source", "anchor", "stdev_mult"];
+/// Historical public name for the numeric fields without a timezone.
 pub const TIMESTAMP_UTC_PARAM_NAMES: [&str; 6] =
     ["year", "month", "day", "hour", "minute", "second"];
 pub const TIMESTAMP_TZ_PARAM_NAMES: [&str; 7] = [
@@ -1209,11 +1212,11 @@ impl BuiltinRegistry {
 
         // Stateful ta.* functions. Adding one is a table entry: name, the
         // TaFunc tag, and whether the length is optional.
-        // The length qualifier is the analyzer's route: `ta.sma` also has a
-        // run-time window (`WINDOW_MEAN_DYNAMIC`), `ta.change` does not.
+        // The length qualifier is the analyzer's route: both functions also
+        // read a length that has no fixed value when the call runs.
         functions.insert(
             "ta.change",
-            ta_function("ta.change", TaFunc::Change, Some(1), Qualifier::Input),
+            ta_function("ta.change", TaFunc::Change, Some(1), Qualifier::Series),
         );
         functions.insert(
             "ta.sma",
@@ -2235,9 +2238,11 @@ fn ta_function(
     BuiltinFunction {
         name,
         params: vec![
-            // Numeric sources are accepted: int arguments are coerced
-            // to float through an explicit IntToFloat node.
-            declared_param("source", Type::Float, Qualifier::Series, true),
+            if func == TaFunc::Change {
+                numeric_or_bool_qualified_param("source", Qualifier::Series, true)
+            } else {
+                declared_param("source", Type::Float, Qualifier::Series, true)
+            },
             ParamSpec {
                 name: "length",
                 ty: Type::Int,
@@ -2468,8 +2473,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             BuiltinSeries::Low,
             Qualifier::Input,
         ),
-        src_len("ta.mom", TaFunc::Mom),
-        src_len("ta.roc", TaFunc::Roc),
+        src_runtime_len("ta.mom", TaFunc::Mom, Qualifier::Series),
+        src_runtime_len("ta.roc", TaFunc::Roc, Qualifier::Series),
         ta_engine_function("ta.cum", TaFunc::Cum, vec![src("source")]),
         ta_engine_function("ta.max", TaFunc::Max, vec![src("source")]),
         ta_engine_function("ta.min", TaFunc::Min, vec![src("source")]),
@@ -2518,7 +2523,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
                         max: 100_000,
                         default: None,
                     },
-                ),
+                )
+                .accepting(Qualifier::Simple),
             ],
         ),
         src_len("ta.rising", TaFunc::Rising),
@@ -2678,7 +2684,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             "ta.supertrend",
             TaFunc::Supertrend,
             vec![
-                any_float("factor"),
+                any_float("factor").accepting(Qualifier::Series),
                 TaParam::new("atrPeriod", length().kind),
             ],
         ),
@@ -3127,7 +3133,7 @@ fn pure_functions() -> Vec<BuiltinFunction> {
             PureResult::String,
         ),
         // ---- timestamp() ---------------------------------------------
-        // Registered with the UTC overload's signature (six numeric
+        // Registered with the exchange-time overload's signature (six numeric
         // date/time fields; the last three optional). The dedicated analyzer
         // additionally dispatches the leading-`timezone` numeric form and
         // folds the one-string calendar-date form to a const epoch value.
@@ -3151,7 +3157,7 @@ fn pure_functions() -> Vec<BuiltinFunction> {
                 },
             ],
             ret: Type::Int,
-            kind: BuiltinFunctionKind::Pure(PureFunc::Timestamp),
+            kind: BuiltinFunctionKind::Pure(PureFunc::TimestampExchange),
             pure_result: Some(PureResult::Int),
             variadic_max: None,
             ta_engine: None,
@@ -3829,10 +3835,9 @@ const MATRIX_SCALAR_TYPES: [(&str, ScalarTy); 5] = [
 /// generic [`CollectionFunc`] machinery; the typed constructors are distinct
 /// names (`matrix.new_<T>`), the targets of the parser's scalar
 /// `matrix.new<T>` rewrite.
-/// `matrix.eigenvalues` / `matrix.eigenvectors` are implemented for symmetric
-/// matrices (cyclic Jacobi) and `matrix.pinv` for full-rank matrices
-/// (normal-equations); non-symmetric eigen and rank-deficient pinv are
-/// structured errors.
+/// `matrix.eigenvalues` and `matrix.eigenvectors` accept square matrices
+/// with a real spectrum. `matrix.pinv` accepts rectangular and
+/// rank-deficient input.
 fn matrix_functions() -> Vec<BuiltinFunction> {
     use CollectionFunc::{
         MatrixAddCol, MatrixAddRow, MatrixAvg, MatrixCol, MatrixColumns, MatrixConcat, MatrixCopy,

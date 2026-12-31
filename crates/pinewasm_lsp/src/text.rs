@@ -91,6 +91,13 @@ impl LineIndex {
         &self.text
     }
 
+    pub(crate) fn lines(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.line_starts
+            .iter()
+            .zip(&self.line_ends)
+            .map(|(&start, &end)| (start, &self.text[start..end]))
+    }
+
     pub fn line_count(&self) -> usize {
         self.line_starts.len()
     }
