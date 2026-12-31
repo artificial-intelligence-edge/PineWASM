@@ -3827,6 +3827,140 @@ fn calling_a_stateful_function_from_a_branch_warns_w0004() {
 }
 
 #[test]
+fn switch_history_warnings_follow_preceding_series_tests() {
+    for (subject, first, second, expected) in [
+        ("", "bar_index % 2 == 0", "ta.sma(close, 2) > 0", 1),
+        ("", "bar_index % 2 == 0", "(close + open)[1] > 0", 1),
+        (" close", "open", "ta.sma(close, 2)", 1),
+        ("", "ta.sma(close, 2) > 0", "close > open", 0),
+        ("", "input.bool(false)", "ta.sma(close, 2) > 0", 0),
+    ] {
+        for prefix in ["", "value = "] {
+            let source = format!(
+                "indicator(\"test\")\n{prefix}switch{subject}\n    {first} => 1.0\n    {second} => 2.0\n    => 3.0\nplot(close)\n"
+            );
+            let (_, diagnostics) = check(&source);
+            assert!(!has_errors(&diagnostics), "{source}: {diagnostics:?}");
+            let count = diagnostics
+                .iter()
+                .filter(|d| d.code.as_deref() == Some("W0004"))
+                .count();
+            assert_eq!(count, expected, "{source}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
+fn conditional_function_history_warns_once_at_the_skipped_call() {
+    for body in [
+        "x[1]",
+        "x[1] + x[2]",
+        "(x)[bar_index % 2 + 1]",
+        "x[lag]",
+        "\n    y = x + 1\n    y[1]",
+        "previous(x)",
+        "x[1] + previous(x)",
+    ] {
+        for guarded in [
+            "plot(bar_index % 2 == 0 ? f(close) : 0)",
+            "v = 0.0\nif bar_index % 2 == 0\n    v := f(close)\nplot(v)",
+        ] {
+            let source = format!(
+                "indicator(\"test\")\nlag = input.int(0)\nprevious(p) => p[1]\nf(x) => {body}\nplot(f(open))\n{guarded}\n"
+            );
+            let (_, diagnostics) = check(&source);
+            assert!(!has_errors(&diagnostics), "{source}: {diagnostics:?}");
+            let warnings: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code.as_deref() == Some("W0004"))
+                .collect();
+            assert_eq!(warnings.len(), 1, "{source}: {diagnostics:?}");
+            let span = warnings[0].primary_span().unwrap();
+            assert_eq!(&source[span.start as usize..span.end as usize], "f(close)");
+        }
+    }
+}
+
+#[test]
+fn lazy_function_history_warns_once_at_the_skipped_call() {
+    for body in [
+        "x[1] + x[2]",
+        "x[lag]",
+        "(x + 1)[1]",
+        "previous(x)",
+        "\n    alias = x\n    alias[bar_index % 2 + 1]",
+    ] {
+        for op in ["and", "or"] {
+            let source = format!(
+                "indicator(\"Lazy\")\nlag = input.int(0)\nprevious(y) => y[1]\nf(x) => {body}\nplot(f(open))\nplot(close > open {op} f(close) > 0 ? 1 : 0)\n"
+            );
+            let (_, diagnostics) = check(&source);
+            assert!(!has_errors(&diagnostics), "{source}: {diagnostics:?}");
+            assert_eq!(warning_codes(&diagnostics), ["W0008"], "{source}");
+            let span = diagnostic_with_code(&diagnostics, "W0008")
+                .primary_span()
+                .unwrap();
+            assert_eq!(&source[span.start as usize..span.end as usize], "f(close)");
+        }
+    }
+}
+
+#[test]
+fn lazy_function_history_distinguishes_skipped_stores_from_skipped_reads() {
+    for (body, expr) in [
+        ("x[1]", "f(close) > 0 and close > open"),
+        ("x[1]", "input.bool(true) or f(close) > 0"),
+        ("close[1]", "close > open and f(close) > 0"),
+        ("base[1]", "close > open or f(close) > 0"),
+        ("x", "close > open and f(close[1]) > 0"),
+        ("x[0]", "close > open or f(close) > 0"),
+        ("close > open ? x[1] : 0", "f(close) > 0"),
+        (
+            "x[1]",
+            "close > open and request.security(syminfo.tickerid, \"D\", f(close)) > 0",
+        ),
+    ] {
+        let source = format!(
+            "indicator(\"Lazy\")\nbase = close + 1\nf(x) => {body}\nplot({expr} ? 1 : 0)\n"
+        );
+        let (_, diagnostics) = check(&source);
+        assert!(!has_errors(&diagnostics), "{source}: {diagnostics:?}");
+        assert!(
+            warning_codes(&diagnostics).is_empty(),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn function_history_distinguishes_the_call_from_the_read() {
+    for (body, guard) in [
+        ("close[1]", "bar_index % 2 == 0"),
+        ("stored[1]", "bar_index % 2 == 0"),
+        ("x[0]", "bar_index % 2 == 0"),
+        ("x[0 + 0]", "bar_index % 2 == 0"),
+        ("x[0.5]", "bar_index % 2 == 0"),
+        ("x[0.25 + 0.25]", "bar_index % 2 == 0"),
+        ("x[int(0.5)]", "bar_index % 2 == 0"),
+        ("x", "bar_index % 2 == 0"),
+        ("x[1]", "input.bool(true)"),
+        ("bar_index % 2 == 0 ? x[1] : 0", "true"),
+    ] {
+        let source = format!(
+            "indicator(\"test\")\nstored = close + 1\nf(x) => {body}\nplot({guard} ? f(close) : 0)\n"
+        );
+        let (_, diagnostics) = check(&source);
+        assert!(!has_errors(&diagnostics), "{source}: {diagnostics:?}");
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("W0004")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn user_function_name_used_as_a_value_is_rejected() {
     let (_dump, diagnostics) = check("indicator(\"x\")\nadd(a, b) => a + b\nplot(add)\n");
     assert_eq!(error_codes(&diagnostics), ["E0216"]);

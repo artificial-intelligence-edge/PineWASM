@@ -346,6 +346,33 @@ fn a_loop_warns_that_the_call_may_not_run_once_per_bar() {
     }
 }
 
+/// A function that reads its own history stores it when it is called, so the
+/// warning is at the call. History that the chart keeps needs none.
+#[test]
+fn a_loop_warns_once_at_a_call_that_reads_its_own_history() {
+    for (body, warns) in [("x[1] + x[2]", true), ("open[1] + x", false)] {
+        for looped in [
+            "for i = 0 to 1\n    x := f(close)",
+            "x := for i = 0 to 1\n    f(close)",
+        ] {
+            let source = script(&format!("f(x) => {body}\nfloat x = na\n{looped}\nplot(x)"));
+            let compiled = compile(&source, CompileOptions::default());
+            assert!(compiled.success, "{source}: {:?}", compiled.diagnostics);
+            let found: Vec<_> = compiled
+                .diagnostics
+                .iter()
+                .map(|d| {
+                    let span = d.primary_span().unwrap();
+                    let place = &source[span.start as usize..span.end as usize];
+                    (d.code.as_deref().unwrap(), place)
+                })
+                .collect();
+            let expected: &[_] = if warns { &[("W0004", "f(close)")] } else { &[] };
+            assert_eq!(found, expected, "{source}");
+        }
+    }
+}
+
 /// These advance their state when they run, so a loop would give a bar
 /// several values. They stay refused.
 #[test]
