@@ -1742,6 +1742,7 @@ fn a_live_session_matches_a_fresh_run_after_every_tick() {
                 time: data.time[bar],
                 trading_day: None,
                 is_bar_close,
+                standard_ohlc: None,
             };
             let last = data.close[bar];
             for tick in [

@@ -34,6 +34,7 @@ fn kept_request_programs_never_push_a_session_past_its_memory_limit() {
         time: data.time_at(closes.len() - 1) + crate::MS_PER_DAY,
         trading_day: None,
         is_bar_close: false,
+        standard_ohlc: None,
     };
     // Room for the script, both engines and a few entries.
     let default = RunOptions::default().max_vm_bytes_per_run;
@@ -83,6 +84,7 @@ fn kept_request_programs_share_the_elements_of_the_script() {
                 time: data.time_at(closes.len() - 1) + crate::MS_PER_DAY,
                 trading_day: None,
                 is_bar_close: false,
+                standard_ohlc: None,
             }]);
             assert!(live.errors.is_empty(), "{limit}: {:?}", live.errors);
             assert_eq!(session.vm.request_runs.checked_len(), kept, "{limit}");
@@ -300,6 +302,7 @@ fn tick(data: &MarketData, bar: usize, close: f64, is_bar_close: bool) -> Tick {
         time: data.time_at(0) + bar as i64 * crate::MS_PER_DAY,
         trading_day: None,
         is_bar_close,
+        standard_ohlc: None,
     }
 }
 
@@ -557,6 +560,7 @@ fn a_tick_without_a_trade_runs_only_a_program_that_reads_the_clock() {
                 time: data.time_at(39) + (bar as i64 - 39) * crate::MS_PER_DAY,
                 trading_day: None,
                 is_bar_close: true,
+                standard_ohlc: None,
             }]);
             assert!(live.errors.is_empty(), "{value}: {:?}", live.errors);
             used.push(before - session.vm.instructions_remaining);
@@ -597,6 +601,7 @@ fn a_kept_run_goes_on_only_while_the_bars_before_its_last_are_the_same() {
             time: data.time_at(closes.len() - 1) + crate::MS_PER_DAY,
             trading_day: None,
             is_bar_close: false,
+            standard_ohlc: None,
         }]);
         assert!(live.errors.is_empty(), "{:?}", live.errors);
         sums.push(super::floats(&live.plots[0].values)[closes.len()].expect("a sum") - close);

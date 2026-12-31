@@ -222,6 +222,7 @@ fn tick(bar: usize, close: f64, commit: bool) -> Tick {
         time: 1_000_000_000_000 + bar as i64 * 60_000,
         trading_day: None,
         is_bar_close: commit,
+        standard_ohlc: None,
     }
 }
 

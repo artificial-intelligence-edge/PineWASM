@@ -164,6 +164,7 @@ fn realtime_rollback_and_incremental_append_keep_the_same_predictions() {
             time: 1_700_000_000_000,
             trading_day: None,
             is_bar_close: j == 2,
+            standard_ohlc: None,
         })
         .collect();
     let mut opts = options(8, 5, 0, 1000, false);
@@ -327,6 +328,7 @@ fn repeated_last_committed_bar_ticks_do_not_accumulate_cache_reservations() {
                 time: 1_700_000_000_000,
                 trading_day: None,
                 is_bar_close: i == 699,
+                standard_ohlc: None,
             })
             .collect(),
     });

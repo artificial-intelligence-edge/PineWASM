@@ -74,6 +74,7 @@ fn ticks(data: &MarketData, bars: std::ops::Range<usize>) -> Vec<Tick> {
             time: data.time[bar],
             trading_day: None,
             is_bar_close,
+            standard_ohlc: None,
         };
         let close = data.close[bar];
         [
@@ -103,6 +104,7 @@ fn requested_chart(
         time: feed.time[first],
         trading_day: None,
         is_bar_close: false,
+        standard_ohlc: None,
     };
     let mut requested = chart(0);
     requested.timeframe = (5 * width).to_string();

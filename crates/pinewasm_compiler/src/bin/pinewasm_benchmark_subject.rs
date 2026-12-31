@@ -336,6 +336,7 @@ fn lane_incremental(
         time: full.time[last],
         trading_day: None,
         is_bar_close,
+        standard_ohlc: None,
     };
     let (elapsed_ms, _) = timed(request.warmups, request.iterations, || {
         let samples = session

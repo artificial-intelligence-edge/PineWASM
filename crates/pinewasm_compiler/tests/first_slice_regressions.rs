@@ -405,6 +405,7 @@ fn ticks() -> Vec<Tick> {
         time: START + i64::try_from(bar_index).unwrap() * QUARTER_HOUR,
         trading_day: None,
         is_bar_close,
+        standard_ohlc: None,
     })
     .collect()
 }

@@ -48,6 +48,7 @@ fn update(price: f64, volume: f64) -> Tick {
         time: T0 + HISTORY as i64 * HOUR,
         trading_day: None,
         is_bar_close: false,
+        standard_ohlc: None,
     }
 }
 
@@ -308,6 +309,7 @@ plot(r)
                 time: data.time[3],
                 trading_day: None,
                 is_bar_close: i == 3,
+                standard_ohlc: None,
             };
             let live = session.advance(&[tick]);
             assert_eq!(
@@ -550,6 +552,7 @@ plot(r)
                     time: feed.time[bar_index],
                     trading_day: None,
                     is_bar_close: i == 3,
+                    standard_ohlc: None,
                 });
             }
         }

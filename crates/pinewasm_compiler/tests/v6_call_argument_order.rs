@@ -456,6 +456,7 @@ fn realtime_ticks_capture_in_parameter_order_with_var_rollback_and_varip() {
             time: 1_700_000_060_000,
             trading_day: None,
             is_bar_close: ordinal == 2,
+            standard_ohlc: None,
         })
         .collect();
     let r = compile_and_run(
