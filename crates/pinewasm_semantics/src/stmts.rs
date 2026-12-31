@@ -262,7 +262,7 @@ impl<'r> Analyzer<'r> {
                 .and_then(|arg| analyzer.declaration_const_int("indicator", name, arg, lo, hi))
                 .map(|v| v as u32)
         };
-        // Optional `max_bars_back=N`. It requests a history ceiling of `N`
+        // Optional `max_bars_back=N`. It requests a history buffer of at least `N`
         // bars (see `check_max_bars_back_offsets`); the buffer is capped at
         // `MAX_BARS_BACK_LIMIT`, so it is validated to that range. The value
         // is the least history to keep, so zero asks for nothing and leaves

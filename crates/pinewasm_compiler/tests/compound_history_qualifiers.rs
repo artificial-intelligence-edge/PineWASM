@@ -880,6 +880,13 @@ fn newly_materialized_weak_values_warn_in_a_loop_and_keep_buffer_limits() {
     let mut options = RunOptions::default();
     options.inputs.insert(0, InputValue::Int(2));
     let result = run_program(&program, &market(), &options);
+    assert!(
+        result.runtime_errors.is_empty(),
+        "the declared buffer grows: {:?}",
+        result.runtime_errors
+    );
+    options.inputs.insert(0, InputValue::Int(5001));
+    let result = run_program(&program, &market(), &options);
     assert_eq!(result.bars_executed, 0);
     assert_eq!(result.runtime_errors.len(), 1);
     assert_eq!(

@@ -171,7 +171,18 @@ fn source_emitted_dynamic_history_matches_offset_outcomes() {
         assert_eq!(outcome.plots[0].values, plots, "offset={offset}");
     }
 
-    for offset in [3, i64::MAX] {
+    // Past the declared buffer the run starts again with a larger one.
+    let mut options = RunOptions::default();
+    options.inputs.insert(0, InputValue::Int(3));
+    let outcome = pinewasm_vm::run(&program, &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let (na, first, second) = (Value::Na, Value::Float(11.0), Value::Float(21.0));
+    assert_eq!(
+        outcome.plots[0].values,
+        vec![na.clone(), na.clone(), na, first, second]
+    );
+
+    for offset in [5001, i64::MAX] {
         let mut options = RunOptions::default();
         options.inputs.insert(0, InputValue::Int(offset));
         let outcome = pinewasm_vm::run(&program, &data, &options);
@@ -188,7 +199,7 @@ fn source_emitted_dynamic_history_matches_offset_outcomes() {
         );
         assert!(
             error.message.contains(&format!(
-                "history offset {offset} exceeds the max_bars_back limit of 2"
+                "history offset {offset} exceeds the max_bars_back limit of 5000"
             )),
             "{error:?}"
         );

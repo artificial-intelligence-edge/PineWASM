@@ -847,7 +847,7 @@ impl Vm {
     /// Run the program over the requested bars. It goes on from the run that
     /// an earlier tick kept, and starts anew where that is not possible. It
     /// gets what is left of this run's limits, and what it uses is charged
-    /// here, also where it runs out of memory and has to start again.
+    /// here, also where it runs out of memory or history and has to start again.
     fn run_request_program(
         &mut self,
         read: RequestProgramRead,
@@ -882,9 +882,11 @@ impl Vm {
                 None => self.new_request_run(read, requested, elements, pc)?,
             };
             self.share_limits(&mut run.vm, instructions);
+            let string_bytes = self.string_bytes_allocated;
             let ran = run.advance(requested, live);
             self.string_bytes_allocated = run.vm.string_bytes_allocated;
             let used = instructions.saturating_sub(run.vm.instructions_remaining);
+            let overrun = run.vm.history_overrun;
             match ran {
                 Ok(()) => {
                     self.charge_extra_work(budget, used, pc)?;
@@ -899,13 +901,35 @@ impl Vm {
                     self.charge_extra_work(budget, used, pc)?;
                     given_up *= 2;
                 }
+                // A read is past a history buffer of the program. It starts again with
+                // a larger one, also on a live bar: the run is over its own bars. What
+                // it did so far counts toward the instructions of the whole run alone,
+                // as for a script that starts again. So the program has on this bar
+                // what it would have with the larger buffer from the start.
+                Err(_) if overrun.is_some() && !self.hosted => {
+                    self.instructions_remaining -= used;
+                    self.string_bytes_allocated = string_bytes;
+                    drop(run);
+                    let shared = self.request_programs.get_mut(&read.program);
+                    if let (Some(shared), Some(offset)) = (shared, overrun) {
+                        // A run over another timeframe can have raised it already.
+                        if shared.program.metadata.max_bars_back < offset {
+                            shared.program = crate::with_grown_history(&shared.program, offset);
+                        }
+                    }
+                }
                 // The program's run limit is what this run has left, so running
                 // out of it is this run's own error, raised by the charge.
                 Err(error) if error.kind == RuntimeErrorKind::RunInstructionLimitExceeded => {
                     self.charge_extra_work(budget, instructions.saturating_add(1), pc)?;
                     return Err(self.request_program_error(error, read.timeframe, pc));
                 }
-                Err(error) => return Err(self.request_program_error(error, read.timeframe, pc)),
+                Err(error) => {
+                    // The host of a module hands the run back for this one: a module
+                    // counts what its host uses against the bar and the run alike.
+                    self.history_overrun = overrun;
+                    return Err(self.request_program_error(error, read.timeframe, pc));
+                }
             }
         }
     }

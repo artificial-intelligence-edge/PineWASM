@@ -599,7 +599,8 @@ session is terminal and should be replaced rather than reused.
 metadata. Its `executionMode` is `native` when strict lowering succeeds and
 `hosted` when the artifact delegates to the interpreter. A native
 artifact may still import `host.vm`; importlessness is a separate property.
-An AOT reroute status such as 6 (`ABI_MISMATCH`) requires the embedding host
+An AOT reroute status such as 6 (`ABI_MISMATCH`), and status 4
+(`HISTORY_LIMIT`), requires the embedding host
 to discard the native result and rerun the original request from fresh state
 on the VM. `AotHost.vm` returns the status without performing that
 rerun; it is an import adapter, not a complete run-selection controller.
@@ -621,9 +622,10 @@ value in an auxiliary lane (`requestData`, `requestBars`, `securityLowerTfData`,
 `bid`, `ask`, or a footprint field) declines the run with a reason. The reroute
 statuses mean what they mean above. Every error of a bar is status 5, and
 `chartCommand(0)` returns it as the interpreter raises it, the stops of the
-string budget and of `max_bars_back` included: the loader of a linked
+string budget and of a history offset that no series keeps included: the loader of a linked
 module builds no error itself, and an instruction budget stop of the
-module's own code is handed back (status 6). A program whose colors
+module's own code is handed back (status 6), as is a run that needs a larger
+history buffer than the module has. A program whose colors
 `compileProgramToWasm`
 hosts on the interpreter (color inputs, fractional transparency) compiles
 natively here. The function returns `{ unsupported }` for a program the

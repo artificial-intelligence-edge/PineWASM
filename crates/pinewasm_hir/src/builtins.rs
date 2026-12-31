@@ -907,18 +907,15 @@ impl BuiltinSeries {
         )
     }
 
-    /// The deepest offset computed at run time that may read this series in a
-    /// program whose history ceiling is `max_bars_back`.
+    /// The deepest offset that may read this series.
     ///
-    /// A script cannot declare more than
-    /// [`MAX_BARS_BACK_LIMIT`](crate::MAX_BARS_BACK_LIMIT), so a ceiling at
-    /// that limit asks for all the history there is. The series with a longer
-    /// history then answer up to their own limit.
-    pub fn history_limit(self, max_bars_back: u32) -> u32 {
-        if self.has_extended_history() && max_bars_back >= crate::MAX_BARS_BACK_LIMIT {
-            max_bars_back.max(crate::EXTENDED_BARS_BACK_LIMIT)
+    /// The bars of a run hold every value of a built-in series, so no history
+    /// buffer bounds the read, and a script does not have to declare one.
+    pub fn history_limit(self) -> u32 {
+        if self.has_extended_history() {
+            crate::EXTENDED_BARS_BACK_LIMIT
         } else {
-            max_bars_back
+            crate::MAX_BARS_BACK_LIMIT
         }
     }
 

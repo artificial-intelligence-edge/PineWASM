@@ -2452,7 +2452,7 @@ fn deep_history_reads_the_right_bar_or_stops() {
         })
         .collect();
     let read = |series: &str, offset: u32| format!("{series}[bar_index < 10002 ? 0 : {offset}]");
-    let script = |value: &str| format!("indicator(\"deep\", max_bars_back=5000)\nplot({value})\n");
+    let script = |value: &str| format!("indicator(\"deep\")\nplot({value})\n");
     let signal = |series: &str, offset: u32| {
         let source = script(&format!("{} > 0 ? 1 : -1", read(series, offset)));
         StandaloneWasm::new(&compile_standalone_wasm(&source)).evaluate(&wire_v1(&bars))
@@ -2468,6 +2468,38 @@ fn deep_history_reads_the_right_bar_or_stops() {
         let error = signal(series, offset).unwrap_err();
         assert!(error.contains("history buffer limit exceeded"), "{error}");
     }
+}
+
+/// A standalone module has no interpreter that could start again with a larger
+/// history buffer. A constant offset sizes the buffer when it is compiled, and
+/// a read past the buffer of a series of the script stops the evaluation.
+#[test]
+fn an_own_series_keeps_the_history_that_the_script_states() {
+    let bars: Vec<_> = (0..700)
+        .map(|i| {
+            let close = 100.0 + f64::from(i);
+            bar(1_700_000_000_000 + i64::from(i) * 60_000, close, close)
+        })
+        .collect();
+    let plot = |body: &str| {
+        let program = compile_csil(&format!("indicator(\"own\")\nx = close * 2\n{body}\n"));
+        let module = compile_standalone_program(&program).unwrap();
+        run_standalone_plot0(&module.wasm, &bars)
+    };
+    assert_eq!(plot("plot(close[bar_index])"), vec![100.0; 700]);
+    let read = plot("LEN = 600\nplot(x[LEN])");
+    assert!(read[599].is_nan());
+    assert_eq!((read[600], read[699]), (200.0, 398.0));
+
+    let source =
+        "indicator(\"own\")\nx = close * 2\nn = input.int(600, \"N\")\nplot(x[n] > 0 ? 1 : -1)\n";
+    let error = StandaloneWasm::new(&compile_standalone_wasm(source))
+        .evaluate(&wire_v1(&bars))
+        .unwrap_err();
+    assert!(
+        error.contains("history buffer limit exceeded (max_bars_back)"),
+        "{error}"
+    );
 }
 
 /// A standalone module reads a calculated `ta.*` parameter from the parameters

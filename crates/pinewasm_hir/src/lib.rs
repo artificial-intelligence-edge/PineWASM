@@ -1613,11 +1613,11 @@ pub struct IndicatorInfo {
     #[serde(default = "input_active_default_true")]
     pub behind_chart: bool,
     /// The declared `max_bars_back=N` argument, when present: a request for a
-    /// history ceiling of `N` bars. `None` means the script did not declare
-    /// one. The effective ceiling, which also counts top-level
-    /// `max_bars_back(...)` calls, literal history offsets and the compiler's
-    /// default, is [`HirProgram::max_bars_back`]; that value bounds history
-    /// offsets computed at run time and is part of the observable-depth
+    /// history buffer of at least `N` bars. `None` means the script did not
+    /// declare one. The buffer that a run starts with, which also counts
+    /// top-level `max_bars_back(...)` calls, constant history offsets and the
+    /// compiler's default, is [`HirProgram::max_bars_back`]; that value is
+    /// part of the observable-depth
     /// calculation used to size the VM and AOT user-slot history rings (see
     /// `docs/runtime.md`).
     #[serde(default)]
@@ -4011,11 +4011,12 @@ pub struct HirProgram {
     #[serde(default)]
     pub strategy: Option<StrategyInfo>,
     pub body: Vec<HirStmt>,
-    /// Effective historical-buffer ceiling: the `max_bars_back` argument of
-    /// the declaration, or the default without one, raised to the largest
-    /// top-level `max_bars_back(...)` call and the deepest literal history
-    /// offset. Semantics rejects a literal offset past the hard limit; dynamic
-    /// offsets are checked by the VM against this carried value.
+    /// The history buffer that the script's own series start with: the
+    /// `max_bars_back` argument of the declaration, or the default without
+    /// one, raised to the largest top-level `max_bars_back(...)` call and the
+    /// deepest constant history offset. Semantics rejects a literal offset
+    /// past the hard limit. The VM checks dynamic offsets against this value
+    /// and starts a historical run again with a larger one when it is short.
     #[serde(default = "default_max_bars_back")]
     pub max_bars_back: u32,
     /// All user variables, indexed by `SymbolId`.

@@ -2692,36 +2692,41 @@ fn a_ta_parameter_the_module_cannot_use_is_handed_back() {
     assert_eq!((chart.status, chart.err_bar), (status::ABI_MISMATCH, 20));
 }
 
-/// A history offset computed at run time that passes `max_bars_back` stops
+/// A history offset computed at run time that no history buffer holds stops
 /// the run in the module's own code. The linked host builds the
-/// interpreter's error for it, which names the offset and the limit.
+/// interpreter's error for it, which names the offset and the limit. A
+/// larger buffer holds any other offset, so the run is handed back to the
+/// interpreter, which starts again with one and finishes.
 #[test]
 fn a_history_stop_is_the_interpreters() {
     let fixture = std::fs::read_to_string("../../tests/compile-pass/dynamic_history_offset.pine")
         .expect("fixture");
     for (source, bars, message, carried) in [
-        (
-            fixture.as_str(),
-            600,
-            "history offset 501 exceeds the max_bars_back limit of 500",
-            false,
-        ),
-        // A series of the script's own, read past a limit the script sets.
+        // The bars of the module hold every value of `close`.
+        (fixture.as_str(), 600, None, false),
+        // A series of the script's own, read past the buffer the script declares.
         (
             "//@version=6\nindicator(\"Own series\", max_bars_back=20)\nspread = high - low\nplot(spread[bar_index % 30])\n",
             64,
-            "history offset 21 exceeds the max_bars_back limit of 20",
+            None,
+            false,
+        ),
+        (
+            "//@version=6\nindicator(\"Own series\", max_bars_back=20)\nspread = high - low\nplot(spread[bar_index < 30 ? 2 : 5001])\n",
+            64,
+            Some("history offset 5001 exceeds the max_bars_back limit of 5000"),
             false,
         ),
         // An offset the module carries as a float (a kept quotient): 3.5
-        // bars times ten.
+        // bars times three thousand.
         (
-            "//@version=6\nindicator(\"Carried\", max_bars_back=20)\nn = input.int(7)\noff = n / 2 * (bar_index < 30 ? 2 : 10)\nplot(close[off])\n",
+            "//@version=6\nindicator(\"Carried\", max_bars_back=20)\nn = input.int(7)\noff = n / 2 * (bar_index < 30 ? 2 : 3000)\nplot(close[off])\n",
             40,
-            "history offset 35 exceeds the max_bars_back limit of 20",
+            Some("history offset 10500 exceeds the max_bars_back limit of 10000"),
             true,
         ),
     ] {
+        let own = source.contains("spread");
         let program = compile_csil(source);
         assert_eq!(
             pinewasm_aot::analysis::analyze(&program).is_err(),
@@ -2733,16 +2738,30 @@ fn a_history_stop_is_the_interpreters() {
         let data = synthetic_data(bars);
         let options = RunOptions::default();
         let reference = run(&program, &data, &options);
-        assert_eq!(
-            reference.errors[0].kind,
-            pinewasm_vm::RuntimeErrorKind::HistoryBufferLimitExceeded
-        );
-        assert_eq!(reference.errors[0].message, message);
         let chart = run_chart(&module, &program, &data, &options);
-        assert_eq!(
-            assert_agrees(&reference, &chart, source),
-            Agreement::Stopped
-        );
+        if let Some(message) = message {
+            assert_eq!(
+                reference.errors[0].kind,
+                pinewasm_vm::RuntimeErrorKind::HistoryBufferLimitExceeded
+            );
+            assert_eq!(reference.errors[0].message, message);
+            assert_eq!(
+                assert_agrees(&reference, &chart, source),
+                Agreement::Stopped
+            );
+        } else {
+            assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+            if own {
+                assert_eq!((chart.status, chart.err_bar), (status::ABI_MISMATCH, 21));
+                let reason = chart.mismatch.as_str().unwrap_or_default();
+                assert!(reason.contains("past a history buffer"), "{reason}");
+            } else {
+                assert_eq!(
+                    assert_agrees(&reference, &chart, source),
+                    Agreement::Finished
+                );
+            }
+        }
         // Short of the limit the same module finishes.
         let data = synthetic_data(20);
         let reference = run(&program, &data, &options);
@@ -2752,6 +2771,33 @@ fn a_history_stop_is_the_interpreters() {
             Agreement::Finished
         );
     }
+}
+
+/// A request program that needs a larger history buffer starts again in the
+/// interpreter, and what it gave up counts toward the run alone. A module
+/// has one counter for what its host uses, so it hands the run back.
+#[test]
+fn a_request_past_its_history_buffer_is_handed_back() {
+    let source = "//@version=6\nindicator(\"Request\")\nf() =>\n    x = close * 2\n    x[bar_index]\nplot(request.security(syminfo.tickerid, timeframe.period, f()))\n";
+    let program = compile_csil(source);
+    assert_eq!(program.request_programs.len(), 1);
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let options = RunOptions::default();
+    let data = synthetic_data(600);
+    let reference = run(&program, &data, &options);
+    assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+    let chart = run_chart(&module, &program, &data, &options);
+    assert_eq!((chart.status, chart.err_bar), (status::ABI_MISMATCH, 0));
+    let reason = chart.mismatch.as_str().unwrap_or_default();
+    assert!(reason.contains("past a history buffer"), "{reason}");
+    // Within the buffer the module finishes.
+    let data = synthetic_data(400);
+    let reference = run(&program, &data, &options);
+    let chart = run_chart(&module, &program, &data, &options);
+    assert_eq!(
+        assert_agrees(&reference, &chart, source),
+        Agreement::Finished
+    );
 }
 
 /// The series that keep 10,000 bars answer up to there in the module's own
@@ -2812,7 +2858,7 @@ fn deep_history_limits_are_the_interpreters() {
 
 /// A carried offset is a float, and the interpreter reads a float offset
 /// below 2^64 as that many bars. One of 2^63 or more does not fit the cell
-/// the module reads its offsets from. It is past every `max_bars_back`, so
+/// the module reads its offsets from. No series keeps that many, so
 /// the interpreter stops there, and the module hands the run back for it. A
 /// larger or missing one reads as `na` in both.
 #[test]
@@ -2835,7 +2881,7 @@ fn a_carried_history_offset_the_cell_cannot_hold_is_handed_back() {
     let reference = run(&program, &data, &options);
     assert_eq!(
         reference.errors[0].message,
-        "history offset 14000000000000000000 exceeds the max_bars_back limit of 20"
+        "history offset 14000000000000000000 exceeds the max_bars_back limit of 10000"
     );
     let chart = run_chart(&module, &program, &data, &options);
     assert_eq!(chart.status, status::ABI_MISMATCH);
@@ -3963,8 +4009,14 @@ plot(value)
             &[&[Some(3.0); 4]],
             "zero offset within limit",
         );
+        // A larger buffer holds this one, and only the interpreter can grow it.
         options.inputs.insert(0, InputValue::Int(2));
         let data = market();
+        let reference = run(&program, &data, &options);
+        assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!((chart.status, chart.err_bar), (status::ABI_MISMATCH, 0));
+        options.inputs.insert(0, InputValue::Int(5001));
         let reference = run(&program, &data, &options);
         assert_eq!(reference.bars_executed, 0);
         assert_eq!(reference.errors.len(), 1);

@@ -130,7 +130,7 @@ pub const E0230: &str = "E0230";
 pub const E0231: &str = "E0231";
 /// Reserved for deferred `request.*` argument errors. Never emitted.
 pub const E0232: &str = "E0232";
-/// History offset exceeds the effective `max_bars_back` ceiling.
+/// A literal history offset exceeds the most history its series can keep.
 pub const E0233: &str = "E0233";
 /// Collection type-argument / element-type error: element type
 /// mismatch, un-inferable `array.from`, cross-type `concat`/`put_all`,

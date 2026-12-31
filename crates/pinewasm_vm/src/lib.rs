@@ -29,7 +29,7 @@
 use fancy_regex::{Regex, RegexBuilder};
 use pinewasm_csil::{
     CalendarField, CsilInstr, CsilProgram, DisplayStyle, OrderKind, PlotColorRole, PureFunc,
-    TickerFunc, TradeAccessor, MAX_DYNAMIC_WINDOW_DEPTH, MAX_WINDOW_LENGTH,
+    TickerFunc, TradeAccessor, MAX_BARS_BACK_LIMIT, MAX_DYNAMIC_WINDOW_DEPTH, MAX_WINDOW_LENGTH,
 };
 use pinewasm_hir::{
     BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr, InputActiveExpr,
@@ -1769,7 +1769,9 @@ pub struct RunOptions {
     /// Cumulative instruction budget across historical bars and realtime
     /// ticks. Exceeding it aborts with
     /// [`RuntimeErrorKind::RunInstructionLimitExceeded`]. An explicit `0`
-    /// rejects the first instruction, independently of the per-bar limit.
+    /// rejects the first instruction, independently of the per-bar limit. A
+    /// run that starts again with larger history buffers continues this
+    /// count: it does not get a new budget.
     #[serde(default = "default_max_instructions_per_run")]
     pub max_instructions_per_run: u64,
     /// Cumulative bytes reserved for runtime-created scalar strings and regex
@@ -1806,7 +1808,8 @@ pub struct RunOptions {
     pub realtime_trace: bool,
     /// When true, the interpreter collects per-instruction profiling counters
     /// and returns them as [`RunOutcome::profile`]. Counters accumulate
-    /// across every historical bar and every realtime tick. Off by default;
+    /// across every historical bar and every realtime tick. A run that starts
+    /// again with larger history buffers profiles only its last start. Off by default;
     /// the only cost when off is one predictable branch per dispatched
     /// instruction.
     #[serde(default)]
@@ -2337,8 +2340,9 @@ pub enum RuntimeErrorKind {
     MatrixDimensionMismatch,
     /// `matrix.inv` was called on a singular (non-invertible) matrix.
     MatrixSingular,
-    /// A dynamic history offset exceeded the effective `max_bars_back` buffer
-    /// ceiling carried in the CSIL metadata.
+    /// A dynamic history offset is past the most history that its series can
+    /// keep, or, on a live bar, past the history buffer that the historical
+    /// bars settled. On a historical bar a buffer grows up to that limit.
     HistoryBufferLimitExceeded,
     /// A `request.security` call requested a timeframe lower than the actual
     /// chart feed's timeframe. The compile-time check can only sanity-bound
@@ -2505,7 +2509,8 @@ pub struct StrategyOutcome {
 /// main script, `i + 1` is `libraries[i]`), `count` is how many times the
 /// instruction executed logically, and `units` is the total budget units it charged
 /// (`1` per logical instruction plus the documented "honest metering" extras, exactly
-/// mirroring [`RunOptions::max_instructions_per_bar`] accounting). Counts are
+/// mirroring [`RunOptions::max_instructions_per_bar`] accounting). Work that was
+/// given up to start again with larger history buffers is not in it. Counts are
 /// `f64` on the wire so JS hosts never see `BigInt`; instruction counts cannot
 /// reach 2^53 in practice (the per-bar budget bounds them).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2683,6 +2688,60 @@ impl PreparedProgram {
     }
 }
 
+/// Whether a one-shot run replays live ticks after its history.
+fn has_ticks(options: &RunOptions) -> bool {
+    let live = options.realtime.as_ref();
+    live.is_some_and(|sim| !sim.ticks.is_empty())
+}
+
+/// The history buffer for a run that a read `offset` bars back stopped, where
+/// `offset` is at most [`MAX_BARS_BACK_LIMIT`]. A ring has a power of two of
+/// cells, so each step uses all the cells of the ring it needs. The result is
+/// at least `offset`, which is past the buffer so far, so a run starts again
+/// at most four times: with 1023, 2047, 4095 and 5000 bars.
+fn grown_history(offset: u32) -> u32 {
+    let ring = offset.saturating_add(1).next_power_of_two();
+    (ring - 1).clamp(GROWN_HISTORY_MIN, MAX_BARS_BACK_LIMIT)
+}
+
+/// The first buffer that [`grown_history`] gives.
+const GROWN_HISTORY_MIN: u32 = 1023;
+
+/// `program` with history buffers that hold a read `offset` bars back.
+fn with_grown_history(program: &CsilProgram, offset: u32) -> Arc<CsilProgram> {
+    let mut grown = program.clone();
+    grown.metadata.max_bars_back = grown_history(offset);
+    Arc::new(grown)
+}
+
+/// Run the historical bars. When a read on one of them is past the history
+/// buffer of its series, start again from the first bar with a larger one.
+/// Nothing of the earlier start stays, except the instructions it used: all
+/// starts share the instruction budget of the run. `live` says whether live
+/// bars follow, which do not grow a buffer.
+fn run_history_with_room(
+    program: &CsilProgram,
+    owner: Option<&Arc<CsilProgram>>,
+    data: &MarketData,
+    options: &RunOptions,
+    live: bool,
+) -> Result<(Vm, u32, Vec<RuntimeError>), RuntimeError> {
+    let mut vm = Vm::new_owned(program, owner, data, options)?;
+    loop {
+        vm.has_realtime = live;
+        let (bars_executed, errors) = vm.run_history();
+        let Some(offset) = vm.history_overrun.filter(|_| !errors.is_empty()) else {
+            return Ok((vm, bars_executed, errors));
+        };
+        let instructions = vm.instructions_remaining;
+        // The memory budget holds one of the two.
+        drop(vm);
+        let grown = with_grown_history(program, offset);
+        vm = Vm::new_owned(&grown, Some(&grown), data, options)?;
+        vm.instructions_remaining = instructions;
+    }
+}
+
 fn run_owned(
     program: &CsilProgram,
     owner: Option<&Arc<CsilProgram>>,
@@ -2720,12 +2779,12 @@ fn run_owned(
         });
     }
 
-    let mut vm = match Vm::new_owned(program, owner, data, options) {
-        Ok(vm) => vm,
-        Err(error) => return empty_outcome(error),
-    };
-
-    let (mut bars_executed, mut errors) = vm.run_history();
+    let live = has_ticks(options);
+    let (mut vm, mut bars_executed, mut errors) =
+        match run_history_with_room(program, owner, data, options, live) {
+            Ok(run) => run,
+            Err(error) => return empty_outcome(error),
+        };
 
     // Realtime segment: replay ticks on the last bar(s), committing only
     // on bar-close. Skipped if history already aborted.
@@ -2859,11 +2918,10 @@ impl IncrementalSession {
 
         let mut session_options = options.clone();
         session_options.realtime = None;
-        let mut vm = Vm::new(program, data, &session_options)?;
         // The historical prefix precedes a realtime segment, so its barstate
         // truth table must match a one-shot run that has realtime ticks.
-        vm.has_realtime = true;
-        let (bars_executed, errors) = vm.run_history();
+        let (vm, bars_executed, errors) =
+            run_history_with_room(program, None, data, &session_options, true)?;
         if let Some(error) = errors.into_iter().next() {
             return Err(error);
         }
@@ -3316,7 +3374,8 @@ struct Vm {
     ///
     /// A ring rather than one cell per bar because nothing deeper than
     /// [`CsilProgram::history_depth`] is observable: dynamic offsets past
-    /// `max_bars_back` abort, literal offsets and `WindowMean` lengths are
+    /// `max_bars_back` stop the bars, and a historical run then starts again
+    /// with larger rings ([`run_history_with_room`]), literal offsets and `WindowMean` lengths are
     /// compile-time constants the ring is sized to cover, and a
     /// runtime-length window with a history observer (`WindowMeanDynamic`,
     /// or `WindowStatisticDynamic` for median, mode and range) is rejected above [`MAX_WINDOW_LENGTH`], so
@@ -3391,6 +3450,13 @@ struct Vm {
     /// local per-bar counter this is never reset at a bar or realtime-tick
     /// boundary.
     instructions_remaining: u64,
+    /// The offset of the read that stopped the bars because the history
+    /// buffer of its series is too small, when a larger one would hold it.
+    /// Set together with the error.
+    history_overrun: Option<u32>,
+    /// Whether this VM executes single instructions for a compiled module
+    /// ([`Vm::from_aot_state`]).
+    hosted: bool,
     /// Draw count shared by the calls that pass no seed and the calls that
     /// pass the built-in one. Its scalar checkpoint is part of the existing
     /// bar-start snapshot. Other keys have their own undo log.
@@ -4719,7 +4785,7 @@ pub(crate) mod vm_offset {
     pub(crate) enum DynamicRead {
         /// The offset is not a non-negative integer, or reaches before bar 0.
         Na,
-        /// The offset exceeds `max_bars_back`: a structured runtime error.
+        /// The offset exceeds the history buffer (`max_bars_back`).
         TooDeep(u64),
         /// The ring cell holding the value `offset` bars back.
         Cell(usize),
@@ -6201,6 +6267,7 @@ impl vm_dispatch::DispatchHost for RunBarHost<'_> {
 }
 
 impl Vm {
+    #[cfg(test)]
     fn new(
         program: &CsilProgram,
         data: &MarketData,
@@ -6371,13 +6438,12 @@ impl Vm {
             bar: 0,
             bars,
             instructions_remaining: options.max_instructions_per_run,
+            history_overrun: None,
+            hosted: false,
             random_draws: 0,
             seeded_draws: random_streams::SeededDraws::default(),
             realtime_active: false,
-            has_realtime: options
-                .realtime
-                .as_ref()
-                .is_some_and(|rt| !rt.ticks.is_empty()),
+            has_realtime: has_ticks(options),
             bar_is_new: true,
             bar_is_confirmed: true,
             realtime_bar: None,
@@ -7471,15 +7537,16 @@ impl Vm {
         vm_ops::history_offset(&value)
     }
 
-    /// `source` is the built-in series the offset reads, if it reads one.
+    /// The check of an offset into values that the run keeps for every bar:
+    /// those of the built-in series `source`, or of a requested calculation.
+    /// No buffer bounds them, only the most history that a series may have.
     fn check_dynamic_history_offset(
         &self,
         source: Option<BuiltinSeries>,
         offset: u64,
         pc: usize,
     ) -> Result<u32, RuntimeError> {
-        let max_bars_back = self.program.metadata.max_bars_back;
-        let limit = source.map_or(max_bars_back, |source| source.history_limit(max_bars_back));
+        let limit = source.map_or(MAX_BARS_BACK_LIMIT, BuiltinSeries::history_limit);
         match vm_ops::dynamic_offset_limit(offset, limit) {
             Some(offset) => Ok(offset),
             None => Err(self.dynamic_history_too_deep(offset, limit, pc)),
@@ -7487,12 +7554,31 @@ impl Vm {
     }
 
     /// The structured error of a dynamic history offset above `limit`, the
-    /// most the series it reads allows.
+    /// most history that the series it reads can have.
     #[cold]
     fn dynamic_history_too_deep(&self, offset: u64, limit: u32, pc: usize) -> RuntimeError {
         self.fail(
             RuntimeErrorKind::HistoryBufferLimitExceeded,
             format!("history offset {offset} exceeds the max_bars_back limit of {limit}"),
+            pc,
+        )
+    }
+
+    /// Why `ReadUserSlotDynamic` cannot read `offset` bars back. If a larger
+    /// history buffer would hold the read, note the offset: a historical run
+    /// starts again with one ([`run_history_with_room`]). The error itself
+    /// then reaches a host only from a live bar.
+    #[cold]
+    #[inline(never)]
+    fn history_buffer_overrun(&mut self, offset: u64, pc: usize) -> RuntimeError {
+        let Some(within) = vm_ops::dynamic_offset_limit(offset, MAX_BARS_BACK_LIMIT) else {
+            return self.dynamic_history_too_deep(offset, MAX_BARS_BACK_LIMIT, pc);
+        };
+        self.history_overrun = Some(within);
+        let buffer = self.program.metadata.max_bars_back;
+        self.fail(
+            RuntimeErrorKind::HistoryBufferLimitExceeded,
+            format!("history offset {offset} exceeds the max_bars_back limit of {buffer}, which the historical bars settled. It does not grow on a live bar: declare a larger max_bars_back"),
             pc,
         )
     }
@@ -15945,7 +16031,7 @@ impl Vm {
                     *slot as usize,
                 ) {
                     Ok(cell) => cell.unwrap_or(Value::Na),
-                    Err(offset) => return Err(self.dynamic_history_too_deep(offset, limit, pc)),
+                    Err(offset) => return Err(self.history_buffer_overrun(offset, pc)),
                 };
                 self.push(value, pc)?;
             }
@@ -18465,6 +18551,7 @@ impl AotVmState {
                 vm.bar = bar;
                 vm.bars = bars;
                 vm.instructions_remaining = u64::MAX;
+                vm.history_overrun = None;
                 vm.realtime_active = false;
                 vm.has_realtime = false;
                 vm.bar_is_new = true;
@@ -18481,6 +18568,13 @@ impl AotVmState {
             None => Box::new(Vm::from_aot_state(program, options, bars, bar, self)),
         };
         self.parked.insert(vm)
+    }
+
+    /// Whether a hosted instruction stopped because a history buffer of a
+    /// request program is too small. Clears the note.
+    pub(crate) fn take_history_overrun(&mut self) -> bool {
+        let parked = self.parked.as_mut();
+        parked.is_some_and(|vm| vm.history_overrun.take().is_some())
     }
 
     /// Move a parked interpreter's containers back into this state, as
@@ -18551,6 +18645,8 @@ impl Vm {
             // host-op extra charges after each call. Keep the transient Vm's
             // duplicate counter inert so work is charged exactly once.
             instructions_remaining: u64::MAX,
+            history_overrun: None,
+            hosted: true,
             random_draws: st.random_draws,
             seeded_draws: std::mem::take(&mut st.seeded_draws),
             realtime_active: false,

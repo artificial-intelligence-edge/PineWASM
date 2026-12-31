@@ -2660,7 +2660,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                     .or_else(|| strategy_snap_field(*source).map(|(_, ty)| ty))
                     .or_else(|| self.chart_builtin_vty(pc, *source))
                     .ok_or_else(|| self.unsup(instr))?;
-                let limit = source.history_limit(self.ctx.program.metadata.max_bars_back);
+                let limit = source.history_limit();
                 self.emit_dynamic_offset_guard(pc, ty, limit, |this| {
                     // index = bar - off (off in ti0, already ≤ bar)
                     this.f
@@ -3228,7 +3228,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
     /// f64: hand the run back when the offset is one the interpreter reads
     /// and the cast's cell cannot hold. The interpreter takes a float offset
     /// below 2^64 as that many bars (`vm_f64_ops::history_offset`), and every
-    /// one from 2^63 up is past `max_bars_back`, where it stops the run. The
+    /// one from 2^63 up is past what any series keeps, where it stops the run. The
     /// cast would make it `na`, which reads as `na` and lets the run go on.
     /// Any other value is left to the cast: the two agree on it. Uses `tf0`.
     ///

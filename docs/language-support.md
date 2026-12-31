@@ -1102,7 +1102,7 @@ history regardless of their value qualifier:
   (`close[1]`, `x[0]`, `bar_index[2]`) — the compile-time fast path, which
   reaches up to 5000 bars back with nothing declared, or 10,000 on `open`,
   `high`, `low`, `close` and `time` ([the manual's limits](https://www.tradingview.com/pine-script-docs/writing/limitations/#maximum-bars-back)), with `E0233` beyond, and
-  raises the effective `max_bars_back` ceiling to its own depth (at most
+  makes the history buffers of the script at least that deep (at most
   5000) — or an
   `int`- or `float`-typed expression (`close[n]` with `n` a numeric
   variable, `close[bar_index - 1]`, `close[1.5]`) resolved at run time;
@@ -1112,9 +1112,13 @@ history regardless of their value qualifier:
   offset beyond the available history, or an `na` offset is unavailable:
   Boolean history yields `false`, while non-Boolean history yields `na`
   (the negative/`na` cases remain **assumed**, pinned by test). A non-negative
-  dynamic offset greater than the effective `max_bars_back` ceiling is a
-  structured runtime error; when that ceiling is 5000, those five series
-  answer up to 10,000 (see [runtime.md](runtime.md)). See
+  dynamic offset has the same limits of 5000 and 10,000 bars, without a declaration;
+  past them it is a structured runtime error. `close[bar_index]` and a loop over
+  `close[i]` therefore need no `max_bars_back`. A variable or a calculation read
+  further back than its buffer starts the run again with a larger one on a
+  historical bar, and stops it on a live bar, where only a larger
+  `max_bars_back` helps (see
+  [runtime.md](runtime.md#max_bars_back-how-far-history-reaches)). See
   `READ_BUILTIN_DYNAMIC`/`READ_USER_SLOT_DYNAMIC` in [ir.md](ir.md).
 - **Identifier targets take a fast path.** A plain identifier naming a
   built-in series or a user variable (parenthesized identifiers are
@@ -3655,7 +3659,7 @@ assignment.
 | E0230 | error | `input.*` declaration error: a non-constant argument (`input.int(close)`), a wrong-typed default (`input.int("x")`), a numeric default outside its declared `minval`/`maxval` or absent from its `options` list, `minval`/`maxval`/`step` combined with `options`, a malformed `options` list, a missing `defval`, too many arguments, an `input.source` default that does not name a builtin series, or an `active` condition with more than 256 parts or 64 nested levels once the variables it reads are replaced by their values. One with more than 64 parts is refused as well after such values have 1,048,576 parts together in one script. (Named-argument binding errors for `input.*` are `E0228`, shared with every other call.) |
 | E0231 | error | Reserved for deferred time-argument errors; never emitted |
 | E0232 | error | Reserved for deferred `request.*` argument errors; never emitted |
-| E0233 | error | A literal history offset exceeds the most history its series keeps: 10,000 bars for `open`, `high`, `low`, `close` and `time`, and 5000 for everything else. A literal offset within that limit needs no declaration: it raises the effective `max_bars_back` ceiling (500, or the declaration's `max_bars_back=N`; the largest top-level `max_bars_back(source, N)` call raises it too) to its own depth, at most 5000. An invalid `max_bars_back` argument itself is `E0219`; a too-deep dynamic offset is the structured runtime error `HistoryBufferLimitExceeded`. See [`runtime.md`](runtime.md). |
+| E0233 | error | A literal history offset exceeds the most history its series keeps: 10,000 bars for `open`, `high`, `low`, `close` and `time`, and 5000 for everything else. A literal offset within that limit needs no declaration: it makes the history buffer (500 bars, or the declaration's `max_bars_back=N`; the largest top-level `max_bars_back(source, N)` call raises it too) as deep as itself, at most 5000. An invalid `max_bars_back` argument itself is `E0219`; any other offset past the limit, also a constant name, is the structured runtime error `HistoryBufferLimitExceeded`. See [`runtime.md`](runtime.md). |
 | E0234 | error | Collection type-argument / element-type error. This covers malformed/unknown generic types, an element/key/value that does not match its array/map/matrix type, incompatible collection operands, invalid dimensions/index argument types, and unsupported nested shapes. The only implicit element coercion is int → float widening. |
 | E0235 | error | Collection operation/receiver error. The receiver is not the required array/map/matrix type, an operation is unavailable for that element type (for example, `array.every` on strings), or a collection call uses a disallowed argument form. |
 | E0236 | error | User-defined type declaration error, including a field default that is a function call or other expression rather than a literal, a built-in variable or constant, or an enum member |
@@ -3793,13 +3797,12 @@ status.
 2. **History offsets accept a literal or a numeric expression.** A
    non-negative integer literal takes the compile-time fast path (up to
    5000 bars back, or 10,000 on `open`, `high`, `low`, `close` and `time`,
-   `E0233` beyond, raising the effective `max_bars_back`
-   ceiling to its depth); an `int`- or `float`-typed
+   `E0233` beyond); an `int`- or `float`-typed
    expression (`close[n]`) is resolved at run time, truncating fractional
-   offsets toward zero, and checked against that effective ceiling.
-   A non-negative dynamic offset above the ceiling raises
-   `HistoryBufferLimitExceeded`. When the ceiling is 5000, the limit for
-   `open`, `high`, `low`, `close` and `time` is 10,000. Unavailable history,
+   offsets toward zero, and has the same limits.
+   A non-negative dynamic offset above them raises
+   `HistoryBufferLimitExceeded`. On a live bar, a variable or a calculation also
+   raises it past the history buffer that the historical bars settled. Unavailable history,
    including offsets before bar 0, yields `false` for Boolean results and `na`
    otherwise.
    A nonnumeric offset is `E0210`. Negative-offset and `na`-offset behavior
@@ -3838,9 +3841,8 @@ status.
    opts a slot out of that rollback so it persists across ticks; the seven
    `barstate.*` predicates expose the driver's bar/tick state as
    `series bool`. A literal offset past the buffer limit of its series is `E0233`,
-   and a dynamic offset past the effective `max_bars_back` ceiling is
-   `HistoryBufferLimitExceeded` (past 10,000 for `open`, `high`, `low`, `close`
-   and `time` when that ceiling is 5000). User-slot
+   and a dynamic offset past it, or on a live bar past the history buffer, is
+   `HistoryBufferLimitExceeded`. User-slot
    history is stored in a bounded ring sized from the compiled history depth,
    not one cell per slot per bar. (`var` and `:=` behave identically to before
    on historical bars.) See [`runtime.md`](runtime.md),

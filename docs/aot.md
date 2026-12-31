@@ -1737,13 +1737,20 @@ specification) are what they were.
   instruction that spends the bar's budget runs the interpreter's own code,
   so its error stands, with status 5, unless the program carries that
   earlier code, and then it is handed back as well.
-- **History offsets.** A history offset computed at run time that passes
-  `max_bars_back` stops the run with status 5. The module leaves the offset
-  in scratch cell 1, and the error names it and the limit, as the
-  interpreter's does. One offset is handed back with status 6 instead. The
+- **History offsets.** A history offset computed at run time that passes the
+  most history of its series (10,000 bars for `open`, `high`, `low`, `close`
+  and `time`, else 5000) stops the run with status 5. The module leaves the
+  offset in scratch cell 1, and the error names it and the limit, as the
+  interpreter's does. A read within that limit but past the history buffer of
+  a series of the script is handed back with status 6: the interpreter
+  [starts again with a larger buffer](runtime.md#max_bars_back-how-far-history-reaches),
+  and the buffers of a module are fixed. The same holds when a request
+  program that the host runs needs a larger buffer. What such a program gave up
+  counts toward the run and not toward the bar, and a host call has one
+  counter for both. One more offset is handed back. The
   interpreter reads a fractional offset (the value of a kept `int / int`
   quotient, §3) as a number of bars up to 2^64, and the module's cell holds
-  one below 2^63. An offset between the two is past every `max_bars_back`,
+  one below 2^63. An offset between the two is past what any series keeps,
   and only the interpreter can name it.
 - **String budget.** The interpreter reserves bytes of
   `maxStringBytesPerRun` at three instructions a module runs itself. A

@@ -86,7 +86,7 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `non_var_declaration_still_resets_per_bar` (`crates/pinewasm_vm/src/tests.rs`).
 - **Compiled slot history.** Emitted modules allocate each variable's ring
   from that variable's literal history reads, window requirements, and
-  persistent carry. A dynamic offset reserves its permitted history ceiling.
+  persistent carry. A dynamic offset reserves the program's `max_bars_back`.
   An unused inlined temporary therefore does not receive a full 5,000-bar
   buffer. Native differential checks cover dynamic offsets, persistent object
   graphs, and objects read through history after a body is split into pieces.
@@ -411,10 +411,11 @@ else:               value = series[target_index]
   resolved against the slot's history each bar: a negative offset (future
   bar), an offset beyond the available history, or an `na` offset reads
   `na` (never a panic) — see `READ_BUILTIN_DYNAMIC`/`READ_USER_SLOT_DYNAMIC`
-  in docs/ir.md. A non-negative dynamic offset greater than the effective
-  `max_bars_back` ceiling (10,000 for `open`, `high`, `low`, `close` and `time`
-  when that ceiling is 5000) raises `HistoryBufferLimitExceeded`; a dynamic offset
-  within the ceiling but before bar 0 still reads `na`.
+  in docs/ir.md. A non-negative dynamic offset greater than the most history
+  of its series (10,000 bars for `open`, `high`, `low`, `close` and `time`, else
+  5000) raises `HistoryBufferLimitExceeded`, and so does one on a live bar that is past the
+  [history buffer](#max_bars_back-how-far-history-reaches). A dynamic offset
+  within the limit but before bar 0 still reads `na`.
   **Verified by** `dynamic_history_offset_reads_the_correct_historical_bar`,
   `dynamic_history_offset_beyond_history_is_na`,
   `dynamic_history_offset_negative_is_na`, and
@@ -1902,7 +1903,7 @@ the script through indexed accessor functions:
 | Option                     | Default               | Enforcement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | -------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `max_instructions_per_bar` | 64,000,000            | one unit charged per executed instruction, with honest extra charges for work inside an instruction. `WINDOW_MEAN` and rescanning `CALL_TA` functions charge their window work; O(n) collection calls charge their element work; numeric `CALL_PURE` functions cost one unit, while string-bearing pure calls precharge the UTF-8 bytes inspected plus a conservative projected output size. `STR_CONCAT` likewise charges its projected result bytes. Exhaustion aborts with `InstructionLimitExceeded` before a projected string allocation — **verified**: `instruction_limit_is_enforced`, `window_mean_metering_charges_length_units`, `call_ta_metering_charges_the_window_cost`, `call_pure_costs_one_budget_unit`, `str_repeat_large_projection_exhausts_tiny_instruction_budget_before_allocating`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `max_instructions_per_run` | 4,000,000,000         | independent cumulative counter shared by all historical bars and realtime ticks. Every dispatch and honest extra charge decrements both counters before effects; exhaustion aborts with `RunInstructionLimitExceeded` — **verified**: `cumulative_instruction_budget_is_exact_across_bars` and the native and VM-backed AOT budget tests in `crates/pinewasm_aot/tests/differential.rs`. On a live tick, a `request.security` expression that the [tree](#compound-sub-expressions) holds costs only the chart bars since its last read, and every chart bar the first time. One that [runs as a program](#requested-expressions-that-run-as-programs) also costs one unit for every chart bar of the run, so a long live session on a long history can reach this limit: on 20,000 bars, three such requests cost about 60,000 units a tick |
+| `max_instructions_per_run` | 4,000,000,000         | independent cumulative counter shared by all historical bars and realtime ticks, and by every start of a run that [grows its history buffer](#max_bars_back-how-far-history-reaches). Every dispatch and honest extra charge decrements both counters before effects; exhaustion aborts with `RunInstructionLimitExceeded` — **verified**: `cumulative_instruction_budget_is_exact_across_bars` and the native and VM-backed AOT budget tests in `crates/pinewasm_aot/tests/differential.rs`. On a live tick, a `request.security` expression that the [tree](#compound-sub-expressions) holds costs only the chart bars since its last read, and every chart bar the first time. One that [runs as a program](#requested-expressions-that-run-as-programs) also costs one unit for every chart bar of the run, so a long live session on a long history can reach this limit: on 20,000 bars, three such requests cost about 60,000 units a tick |
 | `max_string_bytes_per_run` | 268,435,456 (256 MiB) | cumulative bytes reserved for runtime-created scalar strings from constant pushes, `CALL_PURE`/`STR_CONCAT`, collection clones/splits/joins, broker-retained order metadata, and textual regex compilation/cache storage. Projectable outputs reserve before allocation; reservations are conservative and are never returned, so allocation churn is bounded as well as retained output. Exceeding the cap aborts with `StringLimitExceeded`. `str.match` additionally limits patterns to 16 KiB, its memo to 64 entries and 256 KiB of textual keys/errors, regex backtracking to 100,000 steps, and delegated NFA/DFA construction to 256 KiB each — **verified**: `string_allocation_budget_is_cumulative_across_bars`, `pushing_owned_string_constants_is_charged_before_each_clone`, `array_new_string_charges_every_clone_without_double_charging_elements`, `str_split_rejects_100001_pieces_before_collecting_or_reserving_strings`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `max_vm_bytes_per_run`     | 268,435,456 (256 MiB) | overflow-safe logical-payload preflight covers slot rings and the SMA, WMA, extremum and pivot observation rings, each capped at the run length rounded up to a power of two (an incremental session charges their growth with the append that needs it), written flags, TA state, output/result copies, stack/profile buffers, nested feed/run-option/program clones, the resolved input table with its string copies, strategy bar state, realtime traces, synthesized identity lanes, and incremental feed/output growth before large nested allocation. Script-selected security/pivot/time memo caches charge their projected storage and O(bars) construction before compute (a security memo that replaces one dropped by a live tick charges only the growth; the engines of [request programs](#requested-expressions-that-run-as-programs) kept between live ticks count while they are kept), and each resolved request selector charges its bytes. Sparse table cells and log/alert/order growth reserve conservative cumulative bytes before effects, so clear/cancel churn cannot recycle the cap. The counter is not a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot allocations—including duplicated slot/output cells, retained TA-engine payload, the heap arena (including collected slots), drawing/table state, alert-dedup state, the bar start kept for a re-run of the last committed bar and its broker checkpoint—are outside this byte counter. Other collection/string/object and drawing limits constrain portions of the source state, but snapshot duplication can make peak process memory exceed `max_vm_bytes_per_run`. Exhaustion aborts with `VmMemoryLimitExceeded` — **verified**: `vm_preallocation_budget_accepts_exact_limit_and_rejects_one_byte_over`, `nested_market_data_and_run_options_are_rejected_before_vm_cloning`, `vm_preallocation_budget_counts_the_run_input_table_at_exact_limit`, `realtime_trace_is_included_in_the_preallocation_budget`, `realtime_preallocation_reserves_synthesized_identity_lanes`, `incremental_advance_uses_the_one_shot_realtime_memory_budget`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`, `tampered_slot_ring_is_rejected_before_nested_allocation`, `preflight_charges_each_slot_its_own_ring`, `preflight_still_refuses_many_deep_slot_rings`, `an_append_whose_buffers_do_not_fit_changes_nothing`, `a_selected_length_decides_what_its_window_reserves`, `script_selected_resample_caches_respect_the_vm_memory_budget`, `table_merge_cells_respects_cumulative_vm_memory_budget`, `event_stream_respects_cumulative_vm_memory_budget`, and the public-API every-bar order test `a_per_order_reservation_bounds_every_bar_orders` in `crates/pinewasm_aot/tests/order_reservation_bound.rs`. A `request.security` expression that a live tick has read keeps its state for the next ones. Its memory stays reserved on ticks that do not read it |
 | `max_stack_depth`          | 4,096                 | checked on every push; exceeding it aborts with `StackOverflow` — assumed (no dedicated test; guard is unconditional in `Vm::push`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -2242,76 +2243,104 @@ non-`varip` slot. Ring reuse and realtime rollback are verified by
 `slot_history_is_a_ring_not_one_cell_per_bar` and the realtime tests in
 `crates/pinewasm_vm/src/tests.rs`.
 
-## `max_bars_back`: the error contract
+## `max_bars_back`: how far history reaches
 
-`max_bars_back` sets how far history can be read; a history reference beyond
-that limit is a runtime error. `indicator(max_bars_back=N)` sets the limit for
-the references the compiler cannot size by itself, and a top-level
-`max_bars_back(source, N)` call raises it. A constant offset is not one of those: it
-states its own depth, and the limit covers it without a declaration.
+A built-in series such as `close` or `volume` takes its values from the bars of
+the run. It needs no buffer and no declaration. A series of the script (a
+variable, a parameter or a calculation such as `(close - open)[n]`) keeps its
+past values in a **history buffer**. The buffer grows when a historical bar reads past it, up
+to the most history that a series can have. This follows the
+[`max_bars_back` reference](https://www.tradingview.com/pine-script-reference/v6/#fun_max_bars_back).
 
-This VM applies a buffer-limit contract for history reads and uses that limit when sizing
-its bounded per-slot history rings. One program-wide **effective ceiling**
-stands for the buffer. The semantic analyzer settles it as the largest of:
+**The most history.** `open`, `high`, `low`, `close` and `time` answer up to
+10,000 bars back, the five that the
+[Pine manual](https://www.tradingview.com/pine-script-docs/writing/limitations/#maximum-bars-back)
+names (**verified** by `crates/pinewasm_compiler/tests/extended_history.rs`).
+Everything else answers up to 5000. The longer history belongs to the built-in
+itself: a variable or a parameter that holds `close`, and a calculation such as
+`(close * 2)[5001]`, keep 5000. The manual's list is open-ended ("like open, high,
+low, close, and time"), so it is **assumed** that any other built-in, such as
+`volume`, `hl2` or `time_close`, keeps 5000. No declaration changes these limits.
+
+**The buffer at the start.** One size holds for all series that the script reads
+at an offset known only at run time. The semantic analyzer settles it as the
+largest of:
 
 - the `max_bars_back=N` argument of `indicator()` or `strategy()`, or `500`
   without one;
 - every top-level `max_bars_back(source, N)` call;
 - every literal history offset in the script; one deeper than `5000`, which only
-  the five series below allow, counts as `5000`.
+  the five series above allow, counts as `5000`;
+- every other constant offset of a series of the script that is at most `5000`, such as
+  `x[LEN]` with `LEN = 600`, or `x[2 * 300]` (**verified** by
+  `a_constant_offset_counts_like_a_literal`).
 
 `N` in a declaration must be in `0..=5000` (`E0219` otherwise). It is the least
 history to keep, so `0` declares nothing and leaves the default. In a call, `N`
 must be in `1..=5000`, and it is the least that `source` needs, so it can
-raise the ceiling but never lower it: in a script that declares no limit,
+raise the size but never lower it: in a script that declares no limit,
 `max_bars_back(x, 10)` leaves every series at `500` (**verified** by
 `a_small_max_bars_back_call_limits_no_series`).
 
-Literal offsets are collected with their spans and counted in a **deferred
+Constant offsets are collected with their spans and counted in a **deferred
 end-of-program pass**, as the declarations are (a `max_bars_back` call may
-legally appear _after_ the offsets it covers). A literal offset therefore never needs a declaration: `close[501]`
-in a script that declares nothing compiles, and raises the ceiling to `501`,
-exactly as `max_bars_back=501` would. Only a literal offset past the hard
-limit of its series, which no buffer holds, is rejected, with **`E0233`**.
+legally appear _after_ the offsets it covers). A constant offset therefore never needs a declaration: `x[501]`
+in a script that declares nothing compiles, and raises the size to `501`,
+exactly as `max_bars_back=501` would.
 
-**Hard limits.** Most series keep at most 5000 bars. `open`, `high`, `low`,
-`close` and `time` keep 10,000, the five that the
-[Pine manual](https://www.tradingview.com/pine-script-docs/writing/limitations/#maximum-bars-back)
-names (**verified** by `crates/pinewasm_compiler/tests/extended_history.rs`).
-The longer history belongs to the built-in itself: a variable or a parameter
-that holds `close`, and a calculation such as `(close * 2)[5001]`, keep 5000.
-These reads take the bars of the run, not a buffer of their own, so they add no
-memory. Two points are **assumed**, because the manual does not settle them:
+**On a historical bar the buffer grows.** When a read is past the buffer, the
+run starts again from the first bar with a larger one: 1023, 2047, 4095 and then
+5000 bars, the first of them that holds the read. The result is that of a run that had the
+larger buffer from the start. Logs, alerts, drawings, orders, `var` and `varip`
+values of the earlier start are gone
+(**verified** by `a_series_of_the_script_grows_its_buffer`,
+`a_buffer_grows_up_to_the_most_history_of_a_series` and
+`a_run_that_starts_again_leaves_nothing_behind` in
+`crates/pinewasm_compiler/tests/history_growth.rs`). The steps are **assumed**. A run
+that never reads past its buffer does no extra work and needs no extra memory. Two things follow:
 
-- Its list of series is open-ended ("like open, high, low, close, and time"). Any
-  other built-in, such as `volume`, `hl2` or `time_close`, keeps 5000.
-- No declaration can ask for more than 5000 bars. A ceiling of 5000 therefore
-  asks for all the history there is, and an offset computed at run time may then
-  reach 10,000 bars back on the five series. Below 5000, the ceiling bounds them
-  like any other series. A literal such as `close[10000]` also sets the ceiling
-  to 5000.
+- All starts share `max_instructions_per_run`, so the limit bounds the whole
+  work. A script close to that limit can stop with
+  `RunInstructionLimitExceeded` although it would finish with a declared
+  `max_bars_back`. This is **assumed**
+  (`a_run_that_starts_again_shares_its_instruction_limit`). The other limits
+  begin anew with each start.
+- `x[bar_index]` over more than 4095 bars starts four times again and runs about 7700
+  bars more. `max_bars_back=5000` in the declaration avoids that.
 
-In a requested expression, a variable that only copies one of the five is read
-as that built-in when its offset comes from an input.
+**On a live bar the buffer stays.** A live bar cannot start the run again. A
+read past the buffer that the historical bars settled stops the run, or the
+session, with `HistoryBufferLimitExceeded`. The message asks for a larger
+`max_bars_back` (**verified** by `a_live_bar_keeps_the_buffer_that_history_settled`). A
+script whose offsets grow with the bars needs that declaration for live use.
+Built-in series are read on a live bar as on a historical one; that is
+**assumed** (`live_bars_read_built_in_series_without_a_buffer`).
 
-Dynamic series/simple-`int` offsets are checked at runtime against the same
-ceiling, or 10,000 as above: negative, `na`, or before-bar-0 offsets read `na`, but a non-negative
-offset greater than that limit raises `HistoryBufferLimitExceeded`.
-This is where a declaration matters. The compiler cannot see how far a
-computed offset will reach, so a script that needs more than the default, or
-more than its deepest literal offset, says so with `max_bars_back`.
+**Past the most history** there is nothing to grow. A _literal_ offset fails to
+compile with **`E0233`**. Any other offset, also a constant name such as
+`const int N = 5001`, stops the run with `HistoryBufferLimitExceeded` when the read executes, and
+the message names the limit of the series. Negative and `na` offsets, and
+offsets that reach before bar 0, read `na`.
+
+**In a requested expression** the limits are the same. A request that
+[runs as a program](#requested-expressions-that-run-as-programs) has buffers of
+its own. They begin with the size of the script and grow on historical and on
+live bars, because the program runs over its own bars. An offset from an input
+in an expression that the [tree](#compound-sub-expressions) holds needs no
+buffer. A variable that only copies one of the five series is read there as
+that built-in. A constant offset there, other than a literal, has no limit.
+
+**Compiled modules** have buffers of a fixed size. A chart module hands a run
+that needs a larger one back to the interpreter
+([aot.md](aot.md#14-linked-chart-modules)). A standalone module stops with
+"Indicator failure: history buffer limit exceeded (max_bars_back)"; a declaration avoids it.
 
 The top-level `max_bars_back(source, N)` call is **effect-only at the call
 site**: it emits no opcode and has no per-bar execution cost. It raises the
-program's effective ceiling, which controls runtime dynamic-offset checks and
-the user-slot ring capacity. It is `E0212` in expression position and `E0214`
+size at the start, and with it the
+user-slot ring capacity. It is `E0212` in expression position and `E0214`
 inside a function body (a script-global setting cannot be per-instantiation),
 mirroring `plot`.
-
-Consequently a _literal_ offset past the hard limit fails to compile (`E0233`),
-while a too-deep _dynamic_ offset fails at runtime with
-`HistoryBufferLimitExceeded`. Offsets within the ceiling that merely ask for a
-bar before the feed starts still read `na`.
 
 ## `request.security` and secondary contexts
 
@@ -2737,8 +2766,8 @@ site. History offsets can be literals or compile-time-known non-negative
 integer expressions and index HTF buckets, not chart bars. Direct integer-input
 offsets, including unchanged aliases and forwarded helper parameters, use
 `HtfExpr::HistoryInput` and bind to the selected value before evaluating each
-run's secondary context. They preserve the dynamic-history buffer ceiling;
-negative selections read `na`, following the current VM chart-history contract.
+run's secondary context. An offset past the most history of its source raises
+`HistoryBufferLimitExceeded`; negative selections read `na`, following the current VM chart-history contract.
 Input arithmetic and numeric casts bind per run and preserve fractional
 division until index consumption. Of the offsets that vary with the bars, the tree
 holds only a choice between two constants by `barstate.isrealtime`, as in
@@ -3020,7 +3049,12 @@ values that the same code plots on a chart of that timeframe
 - **The limits.** The program gets what is left of the script's own limits. Its
   instructions count on the chart bar that reads the request first, and after
   a live tick on that tick's bar. One request that does heavy work on many bars
-  can therefore exceed `max_instructions_per_bar`. A live tick costs the requested
+  can therefore exceed `max_instructions_per_bar`. A program that starts again
+  for a larger [history buffer](#max_bars_back-how-far-history-reaches) counts what
+  it did until then toward `max_instructions_per_run` alone, and the strings it made
+  until then do not count
+  (`a_request_that_starts_again_keeps_the_limits_of_its_bar`). On a live tick such a
+  new start runs all requested bars, and they count on that tick's bar. Any other live tick costs the requested
   bars that it runs, and one unit for each chart bar. A request that the tree holds
   costs only the chart bars since its last read. Its first read on a live tick costs
   every chart bar.

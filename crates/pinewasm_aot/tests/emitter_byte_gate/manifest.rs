@@ -234,9 +234,9 @@ chart	hosted:UnsupportedOpcode	ca625f03ef351796c5c89ca40c3f4016326e03b29d5613ac0
 strategy	refused:UnsupportedOpcode
 indicator	refused:UnsupportedOpcode
 P	fixture:compile-pass/dynamic_history_offset.pine
-chart	native	639e1f61bfc79cc2d78b82f5bbeb517a726737023f3b955bdc3f0302d7407c85	6	b36b9d6870cca08379e72e9599c5abc8c2529017cdf9fb3b8f29a1370af3f3cd
+chart	native	4b9b05952153d982113f1493a881ac39a532f1699a70a242c4b9c1a06a05860c	6	286e98f051ea059ae797a943cbb2c9e0d7fe4d94c92d74aa636728d81821cc5e
 strategy	refused:StandaloneWasmNoDesignatedPlot
-indicator	ok	c395400423f769222aca136733da5656eaadcd869629e689d92c92be44595b57	242	f9e90c230ce0bc0b9a2bce9b316b66f50bc512cefff460a655ce61c050292633
+indicator	ok	604b9f565096d594908c9f46714e0b7c6b9aa2063f92fbac44b3099e17b05221	242	753cef109cbb2708ab00f1db6fe88960ef2c5ef9ae027a6df2fd0023b872b512
 P	fixture:compile-pass/else_if_chain.pine
 chart	native	6ce4d54edba5b44beaeb76870422d990bab319b67fb39fd49e0e2259d10b65d4	6	f1807da9048f0bdcd9a51b2cc3f812351bb5ac2f4b11b98a8ca260218bf0f632
 strategy	refused:StandaloneWasmNoDesignatedPlot
@@ -1749,13 +1749,13 @@ chart	native	a0cdb5b79bce	86	92f5b290561e
 strategy	ok	c2402ff9fd2e	242	9555b37574d8
 indicator	ok	de02f10601e6	242	6c0ddb2769ad
 P	matrix:int.input|close[v]|float
-chart	native	b731fe350196	6	31a7ebe230b3
-strategy	ok	e0d9faff25cf	242	9c11436cccac
-indicator	ok	7fdf1c916643	242	aa51b3dd16b7
+chart	native	7cc66ea8db0a	6	909420dcc519
+strategy	ok	84aae71183a1	242	cb192b8710a9
+indicator	ok	82015e04c80f	242	be90b54de163
 P	matrix:int.input|close[v]|direct
-chart	native	1fa63d5880e2	6	f33ef008d146
-strategy	ok	ae6efe17f205	242	6878ad7355d4
-indicator	ok	2c74fa58bc29	242	2ac7dd6b6b1d
+chart	native	10121d3e4705	6	84b661f232f4
+strategy	ok	25c2f9c84b04	242	f8ffc670e970
+indicator	ok	3f7876302aaa	242	841afdc4f2be
 P	matrix:int.input|int(v/2)|widen
 chart	native	5a5f2a2b948e	6	a846300275ea
 strategy	ok	9d33f402946d	242	52ce6e494bbc
@@ -2529,13 +2529,13 @@ chart	native	b4a2e0b77972	86	4fde9707c55e
 strategy	ok	6dc8cd571b61	242	9555b37574d8
 indicator	ok	d897c433da6f	242	6c0ddb2769ad
 P	matrix:int.input.bounded|close[v]|float
-chart	native	e436b212d90a	6	d8705105103d
-strategy	ok	0cd046863dea	242	9c11436cccac
-indicator	ok	f56986f464da	242	aa51b3dd16b7
+chart	native	f7f8bae4dfda	6	24694c9b30ce
+strategy	ok	84197535ef6d	242	cb192b8710a9
+indicator	ok	5fedcc7a7010	242	be90b54de163
 P	matrix:int.input.bounded|close[v]|direct
-chart	native	298d3f921d30	6	b9cb6c8d6f95
-strategy	ok	6776114548c6	242	6878ad7355d4
-indicator	ok	40da076e5fdb	242	2ac7dd6b6b1d
+chart	native	570b3d15ef2f	6	bf3d0b520328
+strategy	ok	32c01029b5a5	242	f8ffc670e970
+indicator	ok	8f3623fa4aef	242	841afdc4f2be
 P	matrix:int.input.bounded|int(v/2)|widen
 chart	native	f24766c032d7	6	6716a45ca291
 strategy	ok	e2add48f6792	242	52ce6e494bbc
@@ -3301,13 +3301,13 @@ chart	native	a3b422c4f578	6	94a8f6d3773e
 strategy	ok	1e02dc937d07	242	a9f979e8e54b
 indicator	ok	dae139f5ca43	242	d4ee4438ae02
 P	matrix:int.series.bar_index|close[v]|float
-chart	native	01f9ccc79026	6	6fb58ac1bab7
-strategy	ok	11a434aa03ac	242	66ef6b742a76
-indicator	ok	918a732b0105	242	08612db037b4
+chart	native	52c65a213423	6	9ecae51ec71c
+strategy	ok	9a4b06140169	242	fd2b79b32b30
+indicator	ok	b253359e4f46	242	3d20c885e1a7
 P	matrix:int.series.bar_index|close[v]|direct
-chart	native	454cf9ace0ff	6	97dde4f4a6e4
-strategy	ok	db065e676c69	242	defb58ce403f
-indicator	ok	44195f87ec99	242	cc81a8b8b79c
+chart	native	97034b06d2f0	6	12e4b4716cf3
+strategy	ok	515d10283dbd	242	828f988054e3
+indicator	ok	755edb7697e9	242	6fcaaa4ef269
 P	matrix:int.series.bar_index|int(v/2)|widen
 chart	native	fa7d4dec5239	6	1e0142d36d0d
 strategy	ok	c890ba9d1ae3	242	06ec1433e59d
@@ -4081,13 +4081,13 @@ chart	native	3b77d5633e80	86	36a43c0e5969
 strategy	ok	8ec0583a41bf	242	6d21937675d4
 indicator	ok	4e2449b2f476	242	edb2b22f8844
 P	matrix:int.var.plain|close[v]|float
-chart	native	1da6201b0f1e	6	78bbb1f9687d
-strategy	ok	b5096beb924d	242	7607e5d4884b
-indicator	ok	7de4cd8b53b4	242	099625bd9212
+chart	native	30fba2612e7b	6	e445665ec1d2
+strategy	ok	98a8ebfcf38f	242	aa046bc7330e
+indicator	ok	d9a4898313f7	242	5fdeb51b83ea
 P	matrix:int.var.plain|close[v]|direct
-chart	native	1a7d93a1ed0e	6	b0730c4db100
-strategy	ok	c339e9ebc218	242	30021b5335ea
-indicator	ok	58f9d74d89f5	242	c1cdc9e9c611
+chart	native	33ab067490e7	6	3c7537821d31
+strategy	ok	6b394a462598	242	337a03d913e1
+indicator	ok	c8d98b2ca640	242	da6d7713858f
 P	matrix:int.var.plain|int(v/2)|widen
 chart	native	d66ee7fa63c5	6	38969440fac7
 strategy	ok	08995cde1a95	242	ff861f1fd743
@@ -4861,13 +4861,13 @@ chart	native	74854a1e1855	86	b0ec530b56df
 strategy	ok	1a2beefc4e28	242	f57e6ef4b18d
 indicator	ok	e1bb1af43aba	242	97eae9fbef88
 P	matrix:int.var.persistent|close[v]|float
-chart	native	79504ee8c017	6	dba0f42e3a19
-strategy	ok	7ed2b54c65ed	242	eadd6fe35991
-indicator	ok	2336c5106c14	242	11f3f91570a4
+chart	native	cf1ec1d2f020	6	4fae6984ed33
+strategy	ok	57070f73c258	242	0d431aec3425
+indicator	ok	1387d496d1f7	242	c1bcf593d93f
 P	matrix:int.var.persistent|close[v]|direct
-chart	native	d682c676eb80	6	ed6bcd9db73a
-strategy	ok	9fced3ef22dc	242	8414fc72d654
-indicator	ok	7af1ab75abae	242	a65739d7079b
+chart	native	5580b5585ddc	6	141641384935
+strategy	ok	5f82f69a8657	242	54e3460f9250
+indicator	ok	5824264fe093	242	302ef7af9459
 P	matrix:int.var.persistent|int(v/2)|widen
 chart	native	4c866838b672	6	e9da2086642e
 strategy	ok	8a0c611526a1	242	a7572bbb4104
@@ -5633,13 +5633,13 @@ chart	native	5279ae27728d	6	e84dd984719e
 strategy	ok	e23f59076319	242	c5720904f3fd
 indicator	ok	636dd2b16964	242	0446be0080bd
 P	matrix:int.var.later|close[v]|float
-chart	native	e4b8a4642788	6	15368cebaaac
-strategy	ok	ff1f544068d5	242	4b0bafe4f63c
-indicator	ok	e7d69ad8deca	242	15b826b77cb0
+chart	native	28053b002ed8	6	a3cc61cc3b0d
+strategy	ok	13f538f7080f	242	3c2a6029783d
+indicator	ok	614434b6b784	242	3285e4e31700
 P	matrix:int.var.later|close[v]|direct
-chart	native	20e747165790	6	5e74495e53ce
-strategy	ok	820ad177b6e5	242	b6ef7ebd9bd5
-indicator	ok	928abd733dec	242	d25c8a1a8355
+chart	native	729ef834a59f	6	6bba611a1fda
+strategy	ok	6583832be350	242	f2a6bf0f086d
+indicator	ok	327ea0de9ae6	242	38246e21c065
 P	matrix:int.var.later|int(v/2)|widen
 chart	native	de67df0a9c46	6	bbae5201fa2a
 strategy	ok	534dd015cfdf	242	5f2f485a1087
@@ -6405,13 +6405,13 @@ chart	native	4861dfd190bc	22	f240a3e8e590
 strategy	ok	154d4d13b08b	258	edb953ad534e
 indicator	ok	3c50efbf51f3	258	0a1167b10b0a
 P	matrix:int.field|close[v]|float
-chart	native	8c866e4482ef	22	5f4dc787a8d6
-strategy	ok	37fd027aeea5	258	06a272903cd1
-indicator	ok	6e0fcff96e00	258	131a6b196d3e
+chart	native	f80a3aa35e89	22	1c05dc41d9d1
+strategy	ok	3a53f9225262	258	353d6774aade
+indicator	ok	d3c98d0eee1d	258	42992dc9af50
 P	matrix:int.field|close[v]|direct
-chart	native	68d7eee7b08d	22	f858e089ff81
-strategy	ok	69c0f6a98822	258	3ede490ae2d5
-indicator	ok	9176c0ef1b98	258	8e0f9f6ef104
+chart	native	3add489c68f8	22	32ea43da9463
+strategy	ok	41deb6e21213	258	c445a300a9d6
+indicator	ok	783527936168	258	a685fb8783be
 P	matrix:int.field|int(v/2)|widen
 chart	native	10b766f40283	22	7cd4b67f5530
 strategy	ok	7c67b9ef4a53	258	b78cda512e05
@@ -7177,13 +7177,13 @@ chart	native	7208e184cbc4	22	51c8d8658b05
 strategy	ok	a02accbf886a	258	779e57808bdf
 indicator	ok	93fc866825a3	258	6ec822cf67db
 P	matrix:int.field.var|close[v]|float
-chart	native	2715cb2b4db8	22	63186e0dc622
-strategy	ok	f9dc027acba6	258	57da97e22545
-indicator	ok	2308a1d91b36	258	05c513e947ec
+chart	native	2331deece4e4	22	0ee2517dd144
+strategy	ok	0ccb2aba83ae	258	754952087173
+indicator	ok	74a12c2fc419	258	7e01ec4b0889
 P	matrix:int.field.var|close[v]|direct
-chart	native	5d9e8d99ba65	22	27119ddcdf08
-strategy	ok	1862c14acc98	258	6f5c9521660f
-indicator	ok	1557be3446cb	258	4311a47bd871
+chart	native	2f940b240e57	22	ccfbc22090d4
+strategy	ok	e5b642afebd5	258	e8f0f88db270
+indicator	ok	48efc7474d1a	258	2f5c7620bbc1
 P	matrix:int.field.var|int(v/2)|widen
 chart	native	7e9508f0f21a	22	e464bda1f740
 strategy	ok	ed0b48980dcd	258	5b2f13d156a4
@@ -7949,13 +7949,13 @@ chart	native	45a0ba5c5f82	22	91eba935ab5d
 strategy	ok	ac282249ed0e	258	edb953ad534e
 indicator	ok	28a3a94077ee	258	0a1167b10b0a
 P	matrix:int.field.bounded|close[v]|float
-chart	native	36bd92733dd4	22	3c885ebbf449
-strategy	ok	aec654287003	258	06a272903cd1
-indicator	ok	a580e7670684	258	131a6b196d3e
+chart	native	b4d9eed22db6	22	6c636cbace8b
+strategy	ok	54c87b0b6a54	258	353d6774aade
+indicator	ok	4fc085c424d7	258	42992dc9af50
 P	matrix:int.field.bounded|close[v]|direct
-chart	native	d72bb978aeb5	22	2100525e41e4
-strategy	ok	df4964c8e406	258	3ede490ae2d5
-indicator	ok	c9b8dadc052d	258	8e0f9f6ef104
+chart	native	7706b86197ac	22	57f06e27977e
+strategy	ok	6fa055a309eb	258	c445a300a9d6
+indicator	ok	a930dea5355f	258	a685fb8783be
 P	matrix:int.field.bounded|int(v/2)|widen
 chart	native	d2a64c571ba5	22	a1e9ff981f7c
 strategy	ok	099e4a8a439b	258	b78cda512e05
@@ -8721,13 +8721,13 @@ chart	native	ed37b3c15c21	22	b91c72ecc6a1
 strategy	ok	3911577f2e13	258	8a052174b3c6
 indicator	ok	f970013d1a27	258	4abdeba026af
 P	matrix:int.array|close[v]|float
-chart	native	eb77d7977482	22	ecef048d0823
-strategy	ok	a4c554cdb27f	258	1fc3f23d9880
-indicator	ok	2171ed5eb579	258	f69a2dcca77d
+chart	native	ff292f2cdc30	22	4ce0beac4118
+strategy	ok	de85ca9bfbeb	258	5e78f7d6dc1b
+indicator	ok	4a7796494b45	258	b08e700a2a22
 P	matrix:int.array|close[v]|direct
-chart	native	99c411ae3b06	22	cafcdf53c801
-strategy	ok	07933037bc58	258	55e9c3ea00ca
-indicator	ok	11f8b2c7ab84	258	a44ac382bb9d
+chart	native	cb817e8810ca	22	c6b9fdf9f0a2
+strategy	ok	309df4a84844	258	bb47722f0683
+indicator	ok	8647458e969a	258	77335e8ac19b
 P	matrix:int.array|int(v/2)|widen
 chart	native	c0e5217a877b	22	6275c52e7538
 strategy	ok	a534cd832686	258	5d0cf24aa794
@@ -9501,13 +9501,13 @@ chart	hosted:UnsupportedOpcode	63e3f4bbb39d	2	c250edd8f3d5
 strategy	ok	75f5880f2aa1	242	f81efa8ff365
 indicator	ok	222782664213	242	4ae10a7b3bf4
 P	matrix:int.function|close[v]|float
-chart	native	8ebe1a8f4fa9	6	a44e5ccbfc41
-strategy	ok	a703db2ffc2a	242	3cf2f233424b
-indicator	ok	90a623b357c6	242	e71bf05fe627
+chart	native	8c7c93428bb5	6	b4f7fbd10d3e
+strategy	ok	4d167a236a5c	242	22def0160570
+indicator	ok	ca055c73b8e5	242	19b54b952dca
 P	matrix:int.function|close[v]|direct
-chart	native	7f00c2214152	6	4dc0a93b9e93
-strategy	ok	b19cb36bea05	242	5a414d1da03c
-indicator	ok	791b92c2dc3e	242	808d1057bbc5
+chart	native	5e376a786160	6	33affff8320e
+strategy	ok	6a790f202fff	242	a5c080cee3da
+indicator	ok	dde265ce1764	242	2130a6bf3493
 P	matrix:int.function|int(v/2)|widen
 chart	native	b22bc8340842	6	f8197ebf48ef
 strategy	ok	0ef3617a9170	242	f81b006a13d3
@@ -10273,13 +10273,13 @@ chart	native	d0f305c2460d	6	34d6a6bb9717
 strategy	ok	10e3b1c780ad	242	8b998695abd5
 indicator	ok	5728541bc5ef	242	ae05f06d0fa5
 P	matrix:int.tuple|close[v]|float
-chart	native	4b7f34336dab	6	4820742d55b5
-strategy	ok	5f76039f3685	242	c510ce77e011
-indicator	ok	8a0e38baea5f	242	acf7f1f038c7
+chart	native	6966c1444b76	6	8854b0de6ae8
+strategy	ok	48626703a08b	242	a6b2140a3cdd
+indicator	ok	2462437ea2c6	242	021def88c5bd
 P	matrix:int.tuple|close[v]|direct
-chart	native	d5df37beb103	6	04d821d484a5
-strategy	ok	2429e051a1cc	242	ef95e6b32b28
-indicator	ok	2c516a022332	242	aa3927f90672
+chart	native	6572abaf504c	6	dc255a5a1831
+strategy	ok	a9e71842e446	242	82988a17a786
+indicator	ok	c359e639855e	242	b469f7f36447
 P	matrix:int.tuple|int(v/2)|widen
 chart	native	e13f05c393fb	6	2c610fa3c26d
 strategy	ok	d8fa59c527a7	242	a4f42c76e5b3
@@ -11045,13 +11045,13 @@ chart	native	e8b380a1af89	6	d49873a4cea6
 strategy	ok	ac33e752ef0e	242	373ff9b19106
 indicator	ok	be1cfb4b9648	242	920c6da0cc68
 P	matrix:int.history|close[v]|float
-chart	native	4ef796808aa0	6	1fd011c7e784
-strategy	ok	23cd7202a41f	242	e419f79fa762
-indicator	ok	da02aea28ffd	242	888bdc8ef11f
+chart	native	ff6b0ecd6d85	6	0d3a062e7c86
+strategy	ok	4da0c158c4d6	242	cbba007a4d79
+indicator	ok	f1936bbd2d61	242	6c700b2822ee
 P	matrix:int.history|close[v]|direct
-chart	native	1f558ad3f338	6	1fe0006e39d7
-strategy	ok	e2281a8358b0	242	eea809e4c294
-indicator	ok	12bb86bb6a19	242	3f0f5590581d
+chart	native	1e1bef2d2e69	6	a549b562d567
+strategy	ok	7925a7856806	242	731181dffc0e
+indicator	ok	107e05cc97c7	242	d67e59c7e38d
 P	matrix:int.history|int(v/2)|widen
 chart	native	b5a8b13b6259	6	4b88e048636d
 strategy	ok	d1e6a3e71d81	242	6979cbdd91c3
@@ -11817,13 +11817,13 @@ chart	native	78b78603ccee	22	d48c210bfd84
 strategy	ok	2cf86eedef01	258	8d37096a90d1
 indicator	ok	b5074b64c588	258	4b315540a8d5
 P	matrix:int.ternary|close[v]|float
-chart	native	f8464db2b419	22	17be2a9a5871
-strategy	ok	48b330e9bf94	258	87b63b5ab3a1
-indicator	ok	c78a066750d0	258	c21c11b7223e
+chart	native	95520e793c74	22	1455db1f618d
+strategy	ok	763c7a8a0f59	258	6ff010678017
+indicator	ok	2d49c3de7ffd	258	ea0583cc55ba
 P	matrix:int.ternary|close[v]|direct
-chart	native	358769a8617b	22	092b49c7a367
-strategy	ok	7ddaf8c8a917	258	cd8faec86cb8
-indicator	ok	8a6b20d7a098	258	ff46fe4ac7e8
+chart	native	b0900e534153	22	f9559852d9ca
+strategy	ok	77f224fa88d7	258	caae2a962272
+indicator	ok	fa518a353ea3	258	a4fb98db921e
 P	matrix:int.ternary|int(v/2)|widen
 chart	native	953f1be28a0f	22	f1cb2b9945bc
 strategy	ok	10291f3c8a4b	258	5d572da55def
@@ -12589,13 +12589,13 @@ chart	native	74c1780a2a70	6	f35135d34beb
 strategy	ok	2467adf70ba2	242	b347f418ab82
 indicator	ok	ca1e2d746153	242	0652c544f0d6
 P	matrix:int.loop|close[v]|float
-chart	native	c20f57a1da07	6	ae9d1b72f090
-strategy	ok	dfa701cd2822	242	e3572421bc90
-indicator	ok	414e487ec5e6	242	22773a81cdea
+chart	native	3c0e8be22058	6	e65867b930a0
+strategy	ok	302164688a7f	242	79d165cd8559
+indicator	ok	6fccd74f6700	242	107ca31ff2ae
 P	matrix:int.loop|close[v]|direct
-chart	native	f196c6b1e671	6	f1294f81b6b1
-strategy	ok	fabc2d7dbef4	242	5ae0c2b61c7b
-indicator	ok	9e3905b30d0a	242	7495487fe66f
+chart	native	1be2ffa22486	6	841918ea6d01
+strategy	ok	ba781a430fc5	242	243484937243
+indicator	ok	6837cbd499c5	242	2ffa4e9f4921
 P	matrix:int.loop|int(v/2)|widen
 chart	native	5ab30d1af3d7	6	f29be45d50b4
 strategy	ok	f9183e7cd61c	242	9e5ee552d9df
@@ -13361,13 +13361,13 @@ chart	native	9d2afa17cb35	6	300611ec0ad7
 strategy	ok	3e579b793f90	242	339561966fa3
 indicator	ok	6d3ab9055280	242	c03d167d8b7a
 P	matrix:int.switch|close[v]|float
-chart	native	482b576af50f	6	36b9a2487fff
-strategy	ok	96020e1f4ffd	242	6dd7a3f05066
-indicator	ok	46db0d09e796	242	a6a32808eafb
+chart	native	0dac72aaec29	6	fbf1e36a1a38
+strategy	ok	f6f5770e624f	242	c8d6f095e4b3
+indicator	ok	da78300d090e	242	e6e0ffef38bd
 P	matrix:int.switch|close[v]|direct
-chart	native	8ed323797dd9	6	ed3197438cc3
-strategy	ok	a8dc6884dfbd	242	6f2dadd97937
-indicator	ok	23048db4faf0	242	7ee5bd9194c1
+chart	native	956b6d1951b9	6	4b50d881844a
+strategy	ok	dccac41e498e	242	c19dc6b9002d
+indicator	ok	7e45ddaad492	242	3d185da99f44
 P	matrix:int.switch|int(v/2)|widen
 chart	native	0854752e40c6	6	de5e8231ea16
 strategy	ok	2cdf03b4d1ae	242	b558cf428383
@@ -14141,13 +14141,13 @@ chart	hosted:UnsupportedOpcode	63e3f4bbb39d	2	c250edd8f3d5
 strategy	ok	a487b777c377	242	8d2e8456b5d2
 indicator	ok	1ad35de46704	242	07179054c5f0
 P	matrix:int.na|close[v]|float
-chart	native	5a6073f386fd	6	ea5306ee0ec2
-strategy	ok	3a125fba6226	242	597341aafd72
-indicator	ok	02817ce5b3b6	242	adfa5511a9aa
+chart	native	c58109096f1b	6	4115e295f7cb
+strategy	ok	a00dc1ebc3f8	242	2a1d5c2fbdcb
+indicator	ok	f90d43ce4516	242	11e98ce2fbb8
 P	matrix:int.na|close[v]|direct
-chart	native	ff0f917c2a8c	6	f861bbf1c994
-strategy	ok	1a9f31ce8611	242	6076d0051335
-indicator	ok	411bbcc04634	242	f9b7239e663c
+chart	native	a26e604337a7	6	4faaf76b3592
+strategy	ok	4eb2359fac52	242	c02ce440bd3f
+indicator	ok	ac273f8e7a39	242	ad123ef58ca7
 P	matrix:int.na|int(v/2)|widen
 chart	native	911eed72ebd1	6	f1295b125b42
 strategy	ok	1476727473f8	242	686735b7113f
@@ -14913,13 +14913,13 @@ chart	native	5dbe9fd865e2	6	da7f6f7be4c6
 strategy	ok	5e54dcdc6c96	242	83df3c0e3c60
 indicator	ok	011122ad03ed	242	21fba0f00eac
 P	matrix:int.quotient|close[v]|float
-chart	native	93cbf18a0bc0	6	c52da2f9b4f9
-strategy	ok	cb22e3e5681d	242	2c105d60bc74
-indicator	ok	ecef9cac0b91	242	ee2497b0b75a
+chart	native	1faba4204607	6	ea6d24be9328
+strategy	ok	1ea99a460249	242	e589d59d17ad
+indicator	ok	ac0bd7e412a0	242	5a18bed249be
 P	matrix:int.quotient|close[v]|direct
-chart	native	69f1ce0b0840	6	15eff91786eb
-strategy	ok	406c3606225d	242	1bb08174cca2
-indicator	ok	97565b369ad3	242	14162326cab9
+chart	native	e4b14af39579	6	ff923feae6c0
+strategy	ok	fc99f8f24743	242	f8cefcc8b9a5
+indicator	ok	32e8fa9cee4c	242	f264b75522c3
 P	matrix:int.quotient|int(v/2)|widen
 chart	native	438c0ba6def0	6	5428ac5d09e0
 strategy	ok	3897db020fba	242	4c3334957bd6
@@ -15685,13 +15685,13 @@ chart	native	a8a6a41a2709	6	98ac4787873c
 strategy	ok	3b3a39b677a5	242	c3b5330d1527
 indicator	ok	10f2773433a5	242	6ca40564136b
 P	matrix:int.quotient.var|close[v]|float
-chart	native	fcff52185a24	6	1acde866de54
-strategy	ok	4e4edfe9212b	242	92c4193bff78
-indicator	ok	ebc857a3ff52	242	ef315fd7373c
+chart	native	386edeab6e90	6	f2193fc8ba44
+strategy	ok	4cdbce17282f	242	cbd258559fde
+indicator	ok	cd75f21c941f	242	6f4076de87c5
 P	matrix:int.quotient.var|close[v]|direct
-chart	native	f5c8af85da02	6	9323f4e07874
-strategy	ok	52cd3e9066f2	242	133ef7c96a9c
-indicator	ok	d37d422418d0	242	aae3a4215456
+chart	native	fa7679f54187	6	03d18b94120f
+strategy	ok	a92c3226286c	242	86e60d77aab9
+indicator	ok	c65f5b2a22a4	242	c408e600026f
 P	matrix:int.quotient.var|int(v/2)|widen
 chart	native	1fb67dd2359e	6	019fd439ba53
 strategy	ok	4ccb045c1ba1	242	aebd0bac1998
@@ -36321,7 +36321,7 @@ F	fixture:compile-pass/dynamic_history_offset.pine	chart
 2	25	dc0e4a2bbcf119bf
 3	18	9a05bab5236d10c6
 4	46	51fa4e61d5f25411
-5	1993	f4c353e4e7d01984
+5	1997	fd312b02c36c8d3e
 F	fixture:compile-pass/dynamic_history_offset.pine	indicator
 0	25	fa7741e36a7d031d
 1	9	db9f0baa45475fb4
@@ -36563,7 +36563,7 @@ F	fixture:compile-pass/dynamic_history_offset.pine	indicator
 237	25	dc0e4a2bbcf119bf
 238	19	90983a650e102947
 239	47	89a2eda6fb044433
-240	1732	81677a08230a47f9
+240	1736	4b65a3351f2773f5
 241	162	87d6621bafd79b5b
 F	fixture:compile-pass/else_if_chain.pine	chart
 0	385	2478668b72c724ca
