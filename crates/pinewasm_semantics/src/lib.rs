@@ -32,6 +32,7 @@ mod stmts;
 mod suggestions;
 mod ta;
 mod ta_input_rows;
+mod uncalled_functions;
 
 pub use registry::{
     generic_input_source_params, BuiltinConstant, BuiltinFunction, BuiltinFunctionKind,
@@ -660,7 +661,7 @@ struct Analyzer<'r> {
     kept_widths: Option<HashSet<Site>>,
     /// The definitions of the functions and methods whose bodies a call
     /// analyzed. A scan that depends on the definition alone runs once for each
-    /// of them.
+    /// of them, and [`Self::check_uncalled_functions`] checks the others.
     analyzed_functions: HashSet<Span>,
     /// Built-in variables the script declares a variable over, by name, at
     /// the first declaration (shadowing).
@@ -1978,6 +1979,7 @@ impl<'r> Analyzer<'r> {
         let mut body = self.analyze_program(program);
         debug_assert!(self.arg_order_hoisting.is_empty());
         self.check_unevaluated_defaults();
+        self.check_uncalled_functions(program);
         // Prepend every used library's global-init statements so a
         // library-scoped global's slot is initialized before any call site — in
         // the main body or in another library — reads it.

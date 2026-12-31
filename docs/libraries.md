@@ -66,10 +66,16 @@ if the export depends on a library-global array, map, matrix, drawing or
 object. This check includes private helper calls, omitted parameter
 defaults, and scalars whose values depend on the object, also when the
 object only decides whether a scalar is assigned. Exports that the importer
-does not call are not checked. For example, a top-level
+does not call are not checked for this. For example, a top-level
 `a.push(1)` in a library does not run in the importer. An export that
 returns `a.size()` would therefore see the wrong size. Pass the array as
 a parameter or create it inside the function.
+
+The names in every function and method of a linked library are checked,
+exported or not, called or not. A reassigned parameter or global, a plot call,
+an unknown name or recursion in an unused function therefore refuses the
+importing script. The error carries the library's source id. See
+[bodies that no call reaches](language-support.md#uncalled-functions).
 
 ## Library-oriented syntax
 

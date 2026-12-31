@@ -1260,7 +1260,8 @@ variable:
   so a shadowing inner declaration takes precedence. A function or method
   cannot rebind a global, or one of its own parameters (`E0217`; assign a
   local copy instead), but may still mutate the contents of a referenced
-  array or object. A caller's bindings are not visible to it at all.
+  array or object. A caller's bindings are not visible to it at all. The rule
+  also holds for a body that [no call reaches](#uncalled-functions).
 - Reassigning an undeclared name is `E0217` ("declare it first with `=`");
   reassigning a built-in series (`close := 1`) or a function name
   (`plot := 1`) is `E0217` with a tailored message.
@@ -1339,7 +1340,8 @@ Each branch body is an indented block. `else if` chains desugar to an
 - Plot-family calls and `alertcondition()` are global-scope-only. Using one in
   an `if` branch, loop, or user function, or a `plot()`/`hline()` call as a
   ternary operand, is `E0254`; compute a conditional series locally and pass
-  that value to one top-level plot call.
+  that value to one top-level plot call. A user function is checked also when
+  [no call reaches it](#uncalled-functions).
 - A scope may declare at most 1,000 variables, and a script may use at most 64
   plot counts (one per plotted value series, plus one per color argument in
   the series form; see the [coverage matrix](pine-v6-coverage.md)). Going over
@@ -1514,7 +1516,7 @@ At each call site the expansion:
    declared below the definition is invisible too, even when every call comes
    after it: `f() => y` then `y = 3.0` then `plot(f())` is `E0201`, and a body
    that names a built-in shadowed only by a later global reads the built-in,
-   so the script both shadows and uses it (`E0211`). See
+   so a call of it makes the script both shadow and use it (`E0211`). See
    [`function_lexical_scope.rs`](../crates/pinewasm_compiler/tests/function_lexical_scope.rs).
 3. Gives **every stateful construct in the body fresh per-site state**:
    `ta.*` call sites, materialized history, `var` declarations, and
@@ -1569,7 +1571,8 @@ Other rules:
   is per instantiation — a function called with a `float` at one site and an
   `int` at another produces two independently checked instantiations.
 - **Recursion is `E0224`.** Direct (`f` calls `f`) or mutual (`a` calls `b`
-  calls `a`) recursion cannot be inlined and is rejected. Functions may call
+  calls `a`) recursion cannot be inlined and is rejected, also when
+  [no call reaches](#uncalled-functions) the functions. Functions may call
   other **acyclic** functions, which are expanded transitively.
 - **Calls do not depend on definition order.** Every definition is collected
   before analysis, so a call may name a function or method defined below it,
@@ -1683,6 +1686,45 @@ Other rules:
   stateful site skips bars where the branch does not execute. The same call at
   the top level does not warn (verified by
   [`calling_a_stateful_function_from_a_branch_warns_w0004`](../crates/pinewasm_semantics/src/tests.rs)).
+
+### Uncalled functions
+
+The names in a body that no call reaches are checked. The
+[Pine manual](https://www.tradingview.com/pine-script-docs/language/user-defined-functions/)
+gives the limits of a function as limits of its body. That they also hold for
+a function that is never called is **assumed**. The compiler reports, with the
+same messages as for a call:
+
+- a `:=` or compound assignment to a parameter, a global, or another name that
+  cannot be assigned (`E0217`);
+- a plot-family call or `alertcondition()` (`E0254`) and `indicator(...)`
+  (`E0214`);
+- an unknown value or function (`E0201`, `E0202`), an unknown member of an
+  enum, a drawing namespace or a type (`E0239`, `E0238`, `E0237`), and a
+  function that an imported library does not export (`E0243`);
+- recursion (`E0224`). A call of a name with several overloads is left out, and
+  so is a method call, except on a parameter with a declared type.
+
+This covers functions and methods, those that only another uncalled function
+calls, and every function of a linked library, whether or not it is exported
+or used. Each body is reported by its calls or by this check, never by both.
+The check runs after the statements, so its errors follow the script's other
+errors. A function that is called with refused arguments counts as not called.
+
+Everything else is checked only in a body that a call reaches, mostly because
+it needs the types of the arguments: types and names of types (`Nope x = na`,
+`array.new<Nope>()`), argument counts, fields and methods of a value, a
+function used as a value or a value used as a function, strategy state in an
+indicator, a second declaration of a name in one scope, and a built-in
+shadowed by a later global. Names in a parameter's default are read by a call
+that omits the argument. `max_bars_back()` in a function is refused only when
+the function is called
+([`a_parameter_reassigned_in_an_uncalled_function_is_an_error`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
+[`a_global_only_call_in_an_uncalled_function_is_an_error`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
+[`an_unknown_value_in_an_uncalled_function_is_an_error`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
+[`recursion_among_uncalled_functions_is_an_error`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
+[`a_library_is_checked_whether_or_not_its_functions_are_used`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
+[`what_depends_on_a_type_is_left_to_a_call`](../crates/pinewasm_compiler/tests/uncalled_functions.rs)).
 
 ## Enums (user-defined)
 
@@ -3592,8 +3634,8 @@ status.
     [`a_default_reads_the_global_not_a_caller_parameter_of_the_same_name`](../crates/pinewasm_compiler/tests/function_lexical_scope.rs).
     A body and its defaults also see only the globals declared above the
     definition: a global declared after the definition but before the call is
-    `E0201` (or the built-in of that name, with `E0211` for shadowing and
-    using it), pinned by
+    `E0201` (or the built-in of that name; a call of the function is then
+    `E0211` for shadowing and using it), pinned by
     [`a_global_declared_below_the_definition_is_unknown_in_the_body`](../crates/pinewasm_compiler/tests/function_lexical_scope.rs),
     [`a_global_declared_below_the_definition_is_unknown_in_a_default`](../crates/pinewasm_compiler/tests/function_lexical_scope.rs)
     and

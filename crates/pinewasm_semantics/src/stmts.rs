@@ -1077,7 +1077,8 @@ impl<'r> Analyzer<'r> {
     /// with the same name and the same signature (parameter count and
     /// declared types) is `E0224`, and a duplicate parameter name within one
     /// definition is `E0224`. Definitions whose signatures differ are
-    /// overloads of one name. A body is checked where a call expands it.
+    /// overloads of one name. A body is checked where a call expands it, and
+    /// by [`Self::check_uncalled_functions`] when no call does.
     pub(crate) fn collect_functions(&mut self, program: &ast::Program) {
         for item in &program.items {
             let ast::Item::FuncDef(def) = item else {
