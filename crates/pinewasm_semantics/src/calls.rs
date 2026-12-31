@@ -1130,7 +1130,12 @@ impl<'r> Analyzer<'r> {
         method: bool,
     ) -> Result<usize, Option<OverloadMiss>> {
         let mut selected = self.select_overload(defs, args);
-        if selected == Err(OverloadMiss::Ambiguous) {
+        if matches!(
+            selected,
+            Err(OverloadMiss::Ambiguous
+                | OverloadMiss::SameParameters
+                | OverloadMiss::CrossedQualifiers)
+        ) {
             let unknown = self.unknown_arg_types(args);
             if !unknown.is_empty() {
                 self.stage_overloaded_args(defs, args, unknown, method)?;
@@ -1159,7 +1164,7 @@ impl<'r> Analyzer<'r> {
         if !method {
             let others = (0..args.len()).filter(|i| !positions.contains(i));
             let inputs: Vec<usize> = others
-                .filter(|&i| Self::mentions_input(&args[i].value))
+                .filter(|&i| self.may_create_input(&args[i].value))
                 .collect();
             positions.extend(inputs);
             if let Some(def) = defs.iter().find(|def| accepts_call_args(def, args)) {
@@ -1173,13 +1178,39 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Whether `expr` calls an `input` function by its name.
-    fn mentions_input(expr: &ast::Expr) -> bool {
-        let mut found = false;
-        expr.for_each_ident(&mut |ident| {
-            found |= ident.name == "input" || ident.name.starts_with("input.");
-        });
-        found
+    /// Whether `expr` calls an `input` function, or a function or a method whose
+    /// body may call one.
+    fn may_create_input(&self, expr: &ast::Expr) -> bool {
+        let may = |expr: &ast::Expr| self.may_create_input(expr);
+        match expr {
+            ast::Expr::Int { .. }
+            | ast::Expr::Float { .. }
+            | ast::Expr::Bool { .. }
+            | ast::Expr::Na { .. }
+            | ast::Expr::Str { .. }
+            | ast::Expr::Color { .. }
+            | ast::Expr::Ident(_) => false,
+            ast::Expr::Unary { operand, .. } => may(operand),
+            ast::Expr::Group { inner, .. } => may(inner),
+            ast::Expr::FieldAccess { receiver, .. } => may(receiver),
+            ast::Expr::Binary { lhs, rhs, .. } => may(lhs) || may(rhs),
+            ast::Expr::History { target, offset, .. } => may(target) || may(offset),
+            ast::Expr::Ternary {
+                cond,
+                then_e,
+                else_e,
+                ..
+            } => may(cond) || may(then_e) || may(else_e),
+            ast::Expr::Call { callee, args, .. } => {
+                let name = callee.name.as_str();
+                let builtin = is_cast_name(name) || self.registry.lookup_function(name).is_some();
+                !builtin
+                    || name == "input"
+                    || name.starts_with("input.")
+                    || args.iter().any(|arg| may(&arg.value))
+            }
+            _ => true,
+        }
     }
 
     /// The arguments whose type is not known before analysis and could be.
@@ -1404,7 +1435,7 @@ impl<'r> Analyzer<'r> {
             }
         }
         if deciding.is_empty() {
-            return Err(OverloadMiss::Ambiguous);
+            return Err(OverloadMiss::SameParameters);
         }
         let found: Vec<_> = deciding
             .iter()
@@ -1441,7 +1472,8 @@ impl<'r> Analyzer<'r> {
         let mut winners = able.iter().filter(|(_, declared)| *declared == closest);
         match (winners.next(), winners.next()) {
             (Some(&(winner, _)), None) => Ok(winner),
-            _ => Err(OverloadMiss::Ambiguous),
+            (Some(_), Some(_)) => Err(OverloadMiss::SameParameters),
+            (None, _) => Err(OverloadMiss::CrossedQualifiers),
         }
     }
 
@@ -1459,13 +1491,12 @@ impl<'r> Analyzer<'r> {
             | ast::Expr::Color { .. } => Some(Qualifier::Const),
             ast::Expr::Ident(ident) => {
                 let id = self.lookup_variable(&ident.name)?;
-                Some(
-                    if self.names.is_reassigned(id) || self.symbol_is_temporal(id) {
-                        Qualifier::Series
-                    } else {
-                        self.symbols[id.0 as usize].qualifier
-                    },
-                )
+                Some(if self.symbol_is_temporal(id) {
+                    Qualifier::Series
+                } else {
+                    let known = self.symbols[id.0 as usize].qualifier;
+                    known.max(self.names.overload_qualifier(id))
+                })
             }
             _ => None,
         }
@@ -1571,14 +1602,23 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
+        let unclear = || format!("cannot tell which overload of `{name}` this call means");
         let (message, label) = match miss {
             OverloadMiss::NoneFits => (
                 format!("no overload of `{name}` takes these {} argument(s)", args.len()),
                 "check the number, names, types and qualifiers of the arguments",
             ),
             OverloadMiss::Ambiguous | OverloadMiss::UnknownQualifiers(_) => (
-                format!("cannot tell which overload of `{name}` this call means"),
+                unclear(),
                 "give the deciding argument an explicit type, e.g. assign it to a `float` or `int` variable first",
+            ),
+            OverloadMiss::SameParameters => (
+                unclear(),
+                "several overloads take these arguments equally well; pass an argument that only one of them takes, or change an overload",
+            ),
+            OverloadMiss::CrossedQualifiers => (
+                unclear(),
+                "no overload has the closest qualifier for every argument; assign one of them to a `series` variable first, e.g. `series int x = 1`",
             ),
         };
         self.error(codes::E0224, message, span, label);
@@ -2364,12 +2404,14 @@ impl<'r> Analyzer<'r> {
             // Reference parameters retain reference qualification regardless
             // of a written qualifier. Only scalar/color/enum declarations enter
             // this value-type branch.
-            let qualified_value_parameter = param.ty.as_ref().is_some_and(|ty| {
+            let value_parameter = declared_param_type(def, i).is_some_and(|ty| {
                 matches!(
                     &ty.kind,
                     ast::FieldTypeKind::Scalar(_) | ast::FieldTypeKind::Color
                 ) || matches!(&ty.kind, ast::FieldTypeKind::Named(name) if self.enums.contains_key(name))
             });
+            let written_qualifier = param.qualifier.filter(|_| value_parameter);
+            let written_qualifier = written_qualifier.map(param_qualifier);
             let fixed_numeric_argument = if matches!(
                 param.qualifier,
                 None | Some(ast::ParamQualifier::Const | ast::ParamQualifier::Simple)
@@ -2378,9 +2420,10 @@ impl<'r> Analyzer<'r> {
             } else {
                 None
             };
-            if qualified_value_parameter {
-                if let Some(declared) = param.qualifier {
-                    let qualifier = param_qualifier(declared);
+            // A method's receiver keeps the qualifier of its value. The written
+            // one only chooses among the overloads that the body calls.
+            if param.ty.is_some() {
+                if let Some(qualifier) = written_qualifier {
                     if qualifier < Qualifier::Series {
                         self.defer_temporal_fixedness_at(
                             &value,
@@ -2422,8 +2465,8 @@ impl<'r> Analyzer<'r> {
             let temp = self.allocate_synthetic_slot(value.ty.clone(), param.span);
             let temp_id = SymbolId(temp.0);
             self.note_sources(temp_id, names);
-            if qualified_value_parameter && param.qualifier.is_some() {
-                self.names.settle_qualifier(temp_id);
+            if let Some(qualifier) = written_qualifier {
+                self.names.settle_qualifier(temp_id, qualifier);
             }
             self.names.note_parameter(temp_id, &param.name.name);
             self.assignment_declaration_depths

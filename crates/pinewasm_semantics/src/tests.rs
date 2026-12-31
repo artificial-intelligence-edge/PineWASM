@@ -3746,6 +3746,11 @@ fn choosing_again_for_a_calculated_argument_counts_too() {
         let parsed = parse(&format!("indicator(\"x\")\n{script}"));
         let found = analyze(&parsed.program).diagnostics;
         assert_eq!(error_codes(&found), ["E0224"]);
+        let error = found.iter().find(|d| d.is_error()).unwrap();
+        assert!(
+            error.message.contains("code expansion exceeded"),
+            "{error:?}"
+        );
     }
 }
 

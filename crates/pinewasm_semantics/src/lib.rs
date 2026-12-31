@@ -3226,6 +3226,11 @@ enum OverloadMiss {
     /// Several overloads remain, and the argument types known before analysis
     /// do not single one out.
     Ambiguous,
+    /// Several overloads declare the same for every argument of the call.
+    SameParameters,
+    /// Each of several overloads is the closest by qualifier for one argument,
+    /// and none is for all of them.
+    CrossedQualifiers,
     /// Several overloads remain that differ only in qualifiers, and those of
     /// the arguments at these positions are not known before analysis.
     UnknownQualifiers(Vec<usize>),

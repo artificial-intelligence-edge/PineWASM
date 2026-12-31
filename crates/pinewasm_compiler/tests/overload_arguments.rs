@@ -274,6 +274,32 @@ fn an_input_in_an_overloaded_call_keeps_its_title_and_its_number() {
             assert_eq!(run_with(body, &[], &options)[0][2], Some(19.0), "{body}");
         }
     }
+
+    // The first argument has a known type, and a function or a method asks for the input.
+    let lib =
+        library("export g() => input.int(1, \"A\")\nexport method m(int x) => input.int(x, \"A\")");
+    let own = "g() => input.int(1, \"A\")\nmethod m(int x) => input.int(x, \"A\")\n";
+    let import = "import me/Lib/1 as lib\n";
+    for (setup, first) in [
+        (own, "int(g())"),
+        (own, "close > 0 ? int(g()) : 5"),
+        (own, "int((1).m())"),
+        (import, "int(lib.g())"),
+        (import, "int((1).m())"),
+    ] {
+        let one = format!(
+            "{setup}f(int x, simple float y) => x * 10 + y\nplot(f({first}, input.float(2.0, \"B\")))"
+        );
+        let by_type = format!("{one}\nf(int x, string y) => 0");
+        let by_qualifier = format!("{one}\nf(int x, series float y) => 0");
+        for body in [one, by_type, by_qualifier] {
+            let titles = ["A", "B"].map(|title| Some(title.to_string()));
+            assert_eq!(inputs(&body, &lib), titles, "{body}");
+            let mut options = RunOptions::default();
+            options.inputs.insert(1, InputValue::Float(7.0));
+            assert_eq!(run_with(&body, &lib, &options)[0][2], Some(17.0), "{body}");
+        }
+    }
 }
 
 #[test]
@@ -287,7 +313,10 @@ fn an_argument_without_an_answer_is_one_error() {
         ),
         ("plot(f(missing()))", "E0202"),
         ("plot(f(ta.sma(close, 2)))", "no overload of `f`"),
-        ("v() => label.delete(label.new(0, 0))\nplot(f(v()))", "E02"),
+        (
+            "v() => label.delete(label.new(0, 0))\nplot(f(v()))",
+            "E0212",
+        ),
     ] {
         assert_error(&format!("{two}{call}"), error);
     }
@@ -396,6 +425,34 @@ fn a_reassigned_variable_counts_as_series() {
     }
 }
 
+/// Also a `:=` in code that never runs counts, on both sides of it.
+#[test]
+fn a_reassignment_that_never_runs_counts_too() {
+    for body in [
+        "const bool SHOW = false\nn = 1\nCALLS\nif SHOW\n    n := bar_index\nCALLS",
+        "DEBUG = false\nvar n = 1\nCALLS\nif DEBUG\n    n += 1\nCALLS",
+        "n = 1\nCALLS\nif false and close > 1\n    n := 2\nCALLS",
+        "n = 1\nCALLS\nif true\n    1\nelse\n    n := 2\nCALLS",
+        "n = 1\nCALLS\nif false\n    for i = 0 to 1\n        if close > 1\n            n := i\nCALLS",
+        "n = 1\nCALLS\nwhile false\n    n := 2\nCALLS",
+        "n = 1\nCALLS\nswitch 1\n    2 => n := 2\n    => 0\nCALLS",
+        "n = 1\nCALLS\nswitch\n    true => 0\n    close > 1 => n := 2\n    => 0\nCALLS",
+    ] {
+        let calls = "plot(f(n))\nplot(f(n + 1))";
+        let global = format!("{PAIR}{}", body.replace("CALLS", calls));
+        assert_eq!(last(&global), [2.0; 4], "{global}");
+        let mut local = format!("    {}", body.replace('\n', "\n    "));
+        for name in ["a", "b"] {
+            local = local.replacen("CALLS", &format!("{name} = f(n)"), 1);
+        }
+        let local = format!("{PAIR}g() =>\n{local}\n    a * 10 + b\nplot(g())");
+        assert_eq!(last(&local), [22.0], "{local}");
+    }
+    // Another variable of the same name.
+    let other = format!("{PAIR}n = 1\nif false\n    n = 2\n    n := 3\nplot(f(n))");
+    assert_eq!(last(&other), [1.0]);
+}
+
 #[test]
 fn a_persistent_variable_of_a_function_chooses_series() {
     for body in [
@@ -470,6 +527,13 @@ fn the_type_decides_before_the_qualifier() {
     // It does not fall back to a wider type.
     let fallback = "f(simple int x) => 1\nf(series float x) => 2\nplot(f(bar_index))";
     assert_error(fallback, "E0206");
+    // Nor to a parameter without a type, which matches less closely.
+    let untyped = "f(simple int x) => 1\nf(x) => 2\n";
+    assert_eq!(
+        last(&format!("{untyped}plot(f(1))\nplot(f(close))")),
+        [1.0, 2.0]
+    );
+    assert_error(&format!("{untyped}plot(f(bar_index))"), "E0206");
 }
 
 #[test]
@@ -494,6 +558,71 @@ fn methods_and_library_functions_choose_by_qualifier() {
         last_with(importer, &lib),
         [1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 2.0, 2.0, 1.0]
     );
+}
+
+/// The body of a method chooses like that of a function with the same parameter.
+#[test]
+fn a_method_receiver_passes_on_its_written_qualifier() {
+    let three = "f(const int x) => 1\nf(simple int x) => 2\nf(series int x) => 3\n";
+    for (written, reassigned, chosen) in [
+        ("const", false, 1.0),
+        ("simple", false, 2.0),
+        ("series", false, 3.0),
+        ("simple", true, 2.0),
+        ("series", true, 3.0),
+    ] {
+        for body in ["f(t)", "f(t + 1)", "\n    m = t\n    f(m)"] {
+            let end = if reassigned { "\nq := 2" } else { "" };
+            let script = format!(
+                "{three}method g({written} int t) => {body}\nh({written} int t) => {body}\n\
+                 q = 1\nplot(q.g())\nplot(g(q))\nplot(h(q)){end}"
+            );
+            assert_eq!(last(&script), [chosen; 3], "{script}");
+            if written == "const" {
+                continue; // An exported method cannot have such a receiver.
+            }
+            let lib = library(&format!(
+                "{three}export method g({written} int t) => {body}"
+            ));
+            let importer =
+                format!("import me/Lib/1 as lib\nq = 1\nplot(q.g())\nplot(lib.g(q)){end}");
+            assert_eq!(last_with(&importer, &lib), [chosen; 2], "{script}");
+        }
+    }
+    let result = format!("{three}method g(series int t) => t\nq = 1\nplot(f(q.g()))");
+    assert_eq!(last(&result), [3.0]);
+    // Without a keyword, the receiver has the qualifier of its value.
+    let plain =
+        format!("{three}method g(int t) => f(t)\nq = 1\nv = bar_index\nplot(q.g())\nplot(v.g())");
+    assert_eq!(last(&plain), [1.0, 3.0]);
+    // A single method takes the receivers that it took before.
+    let single = "method e(series int n) => ta.ema(close, n)\nmethod g(simple int t) => t + 1\n\
+        v = bar_index\nplot((1).e())\nplot(v.g())";
+    assert_eq!(last(single), [14.0, 3.0]);
+}
+
+/// The advice in the message leads to a call that compiles.
+#[test]
+fn a_tie_has_its_own_advice() {
+    let label = |body: &str| {
+        let out = compile(&script(body), CompileOptions::default());
+        let error = out.diagnostics.iter().find(|d| d.is_error()).unwrap();
+        assert_eq!(error.code.as_deref(), Some("E0224"), "{body}");
+        format!("{error:?}")
+    };
+    let crossed = "f(simple int a, series int b) => 1\nf(series int a, simple int b) => 2\n";
+    let typed = label(&format!("{crossed}int x = 1\nplot(f(x, 1))"));
+    assert!(typed.contains("`series` variable first"), "{typed}");
+    let advice = format!("{crossed}series int x = 1\nplot(f(x, 1))\nplot(f(1, x))");
+    assert_eq!(last(&advice), [2.0, 1.0]);
+
+    let same = "g(float x, float y = 1.0) => 1\ng(float x) => 2\n";
+    let typed = label(&format!("{same}float v = close\nplot(g(v))"));
+    assert!(typed.contains("only one of them takes"), "{typed}");
+    assert_eq!(last(&format!("{same}plot(g(close, 1.0))")), [1.0]);
+
+    let untyped = label("f(int x) => 1\nf(string x) => 2\nplot(f(na))");
+    assert!(untyped.contains("an explicit type"), "{untyped}");
 }
 
 #[test]

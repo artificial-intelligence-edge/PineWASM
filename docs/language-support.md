@@ -1593,11 +1593,17 @@ Other rules:
   `float` parameter. An argument whose type does not follow from the source, such
   as `f(ta.sma(close, 2))` or `f(g())`, is evaluated first, and its result
   decides. It still runs once, and the arguments run in the order of the
-  parameters. The choice is never a guess: a tie, or candidates that declare
-  different types for a bare `na` or for `cond ? na : na`, is `E0224` ("cannot
-  tell which overload"); assigning that argument to a typed variable first
-  resolves it. One overload may call another of the same name; that is not
-  recursion. A call no overload can take is `E0224`.
+  parameters. The type and the qualifier are those that PineWASM gives the
+  argument. They differ from the Pine reference for some built-ins: for
+  example, `ta.change` and the average of an `array<int>` are `float` here, and
+  `timestamp(2024, 1, 1)` is `const`. The choice is never a guess: candidates
+  that declare different types for a bare `na` or for `cond ? na : na` are
+  `E0224` ("cannot tell which overload"), and assigning that argument to a typed
+  variable first resolves it. A tie is `E0224` too. Then pass an argument that
+  only one overload takes, or change an overload. One overload may call another
+  of the same name; that is not recursion. A call no overload can take is
+  `E0224`. Inputs in the arguments get their ids in the order of the parameters,
+  before those in a default that the call leaves out.
 - **Overloads by qualifier.** `f(simple int x)` and `f(series int x)` are two
   overloads. The type decides first. Qualifiers are compared only among
   overloads that match the argument types equally well.
@@ -1605,7 +1611,8 @@ Other rules:
     declares (`const` < `input` < `simple` < `series`). Of those that can, the
     closest one wins: `f(1)` picks `simple`, and `f(bar_index)` picks `series`
     (*assumed*). With several such arguments, one overload must be the closest
-    for each of them. Otherwise the call is `E0224`.
+    for each of them. Otherwise the call is `E0224`, and assigning one of the
+    arguments to a `series` variable first can resolve it.
   - A parameter with a type and no qualifier counts as `series` (*assumed*), also
     where its function needs a `simple` value. So `f(int x)` and
     `f(series int x)` are the same signature, and `f(int x)` and
@@ -1613,15 +1620,20 @@ Other rules:
     `f(simple int n)`, the call `f(bar_index)` picks the first one, and the error
     comes from its `ta.ema`.
   - A variable without a qualifier keyword counts as `series` when a `:=`
-    assigns to it anywhere in its scope, before or after the call (*assumed*).
-    So does a value that is worked out from such a variable, and the result of a
-    function that uses one.
+    assigns to it anywhere in its scope, before or after the call (*assumed*),
+    also in code that never runs, such as `if false`. So does a value that is
+    worked out from such a variable, and the result of a function that uses one.
+  - Inside a function or method, a scalar, color or enum parameter with a written
+    qualifier has that qualifier for the choice. This includes a method's
+    receiver.
   - A bare `na` counts as `const`. `cond ? na : na` has no known qualifier, so
     the call is `E0224`.
   - A qualifier makes no other overload on an optional parameter, on an array,
     matrix, map, object or enum parameter.
   - There is no way back to another type: with `f(simple int x)` and
-    `f(series float x)`, the call `f(bar_index)` is `E0206`.
+    `f(series float x)`, the call `f(bar_index)` is `E0206`. The same holds for
+    `f(simple int x)` and `f(x)`: the parameter with the type matches `bar_index`
+    more closely, but cannot take it.
 - **Definitions are top-level only** (`E0224` inside a block); a **duplicate
   parameter name**, or a second definition with the **same name and
   signature** (parameter count, declared types and qualifiers, as above), is

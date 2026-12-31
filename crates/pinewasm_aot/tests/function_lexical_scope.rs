@@ -121,7 +121,7 @@ fn standalone_controls_keep_their_results() {
 }
 
 /// A calculated argument and a qualifier each choose an overload. The other
-/// overload would plot 9.
+/// overload would plot another value.
 #[test]
 fn standalone_calls_keep_the_chosen_overload() {
     for (case, body, expected) in [
