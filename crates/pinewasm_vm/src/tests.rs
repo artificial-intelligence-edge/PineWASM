@@ -14098,18 +14098,207 @@ fn matrix_pinv_satisfies_moore_penrose_identity() {
 }
 
 #[test]
-fn matrix_pinv_rank_deficient_is_error() {
-    // [[1,2],[2,4]] is rank-deficient (rows linearly dependent). The
-    // normal-equations Gram matrix is singular → structured error.
-    let src = "indicator(\"M\")\n\
+fn matrix_pinv_handles_rank_deficiency_and_small_singular_values() {
+    let src = "indicator('P')\n\
+               a = matrix.new_float(2, 2, 1.0)\n\
+               p = a.pinv()\n\
+               plot(p.get(1, 0))\n";
+    let got = run_plot(src, &[1.0])[0].unwrap();
+    assert!((got - 0.25).abs() < 1e-12, "{got}");
+    let src = "indicator('P')\n\
                a = matrix.new_float(2, 2, 0.0)\n\
-               matrix.set(a, 0, 0, 1.0)\nmatrix.set(a, 0, 1, 2.0)\n\
-               matrix.set(a, 1, 0, 2.0)\nmatrix.set(a, 1, 1, 4.0)\n\
-               p = matrix.pinv(a)\n\
-               plot(matrix.get(p, 0, 0))\n";
-    let outcome = run_outcome(src, &[1.0], &RunOptions::default());
-    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+               a.set(0, 0, 1.0)\na.set(1, 1, 0.000000001)\n\
+               p = matrix.pinv(a)\nplot(matrix.get(p, 1, 1))\n";
+    let got = run_plot(src, &[1.0])[0].unwrap();
+    assert!((got / 1e9 - 1.0).abs() < 1e-12, "{got}");
+}
+
+#[test]
+fn matrix_pinv_satisfies_all_four_identities_in_both_orientations() {
+    use crate::linalg::{matmul, pseudoinverse, transpose};
+    let inverse = |a: &[f64], r, c| {
+        pseudoinverse(a, r, c, || Ok::<(), ()>(()))
+            .unwrap()
+            .unwrap()
+    };
+    let close = |a: &[f64], b: &[f64]| {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-11, "{a:?} vs {b:?}");
+        }
+    };
+    for a in [
+        vec![1., -2., 3., -2., 4., -6.],
+        vec![1., 2., 3., 2., 4., 8.],
+        vec![0.; 6],
+    ] {
+        for (r, c, values) in [(3, 2, transpose(&a, 2, 3)), (2, 3, a)] {
+            let p = inverse(&values, r, c);
+            let ap = matmul(&values, &p, r, c, r);
+            let pa = matmul(&p, &values, c, r, c);
+            close(&matmul(&ap, &values, r, r, c), &values);
+            close(&matmul(&pa, &p, c, c, r), &p);
+            close(&ap, &transpose(&ap, r, r));
+            close(&pa, &transpose(&pa, c, c));
+        }
+    }
+    assert!(inverse(&[], 0, 17).is_empty());
+    for x in [1e-300, 1e300] {
+        assert!((inverse(&[x], 1, 1)[0] * x - 1.0).abs() < 1e-12);
+    }
+    assert!(pseudoinverse(&[1e-309], 1, 1, || Ok::<(), ()>(()))
+        .unwrap()
+        .is_none());
+}
+
+// A nonsingular square matrix has one inverse, whatever the units of its rows
+// and columns are.
+#[test]
+fn matrix_pinv_of_a_nonsingular_square_matrix_is_its_inverse() {
+    for (last, first) in [("1e12", "0.0001"), ("4e15", "0.25")] {
+        let src = format!(
+            "indicator('P')\nm = matrix.new<float>(2, 2, 0.0)\nm.set(0, 0, {first})\n\
+             m.set(1, 1, {last})\nplot(m.pinv().get(0, 0) * {first})\n"
+        );
+        assert_eq!(run_plot(&src, &[1.0]), vec![Some(1.0)]);
+    }
+    // A line through two hourly bars with the time in milliseconds.
+    let src = r#"indicator("P")
+x = matrix.new<float>(2, 2, 1.0)
+x.set(0, 1, 1700000000000.0)
+x.set(1, 1, 1700003600000.0)
+y = matrix.new<float>(2, 1, 100.0)
+y.set(1, 0, 101.5)
+plot(x.pinv().mult(y).get(1, 0) * 3600000.0)
+d = matrix.diff(x.pinv(), x.inv())
+plot(math.max(math.abs(d.max()), math.abs(d.min())))
+"#;
+    let out = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!((floats(&out.plots[0].values)[0].unwrap() - 1.5).abs() < 1e-9);
+    assert_eq!(floats(&out.plots[1].values), vec![Some(0.0)]);
+}
+
+#[test]
+fn matrix_pinv_solves_least_squares_on_time_in_milliseconds() {
+    let src = r#"indicator("P")
+n = 100
+x = matrix.new<float>(n, 2, 1.0)
+y = matrix.new<float>(n, 1, 0.0)
+for i = 0 to n - 1
+    x.set(i, 1, 1700000000000.0 + 3600000.0 * i)
+    y.set(i, 0, 100 + 0.5 * i)
+b = x.pinv().mult(y)
+w = x.transpose().pinv().transpose().mult(y)
+plot(b.get(1, 0) * 3600000.0)
+plot(b.get(0, 0) + b.get(1, 0) * 1700000000000.0)
+plot(w.get(1, 0) * 3600000.0)
+"#;
+    let out = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    for (plot, want) in out.plots.iter().zip([0.5, 100.0, 0.5]) {
+        let got = floats(&plot.values)[0].unwrap();
+        assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    }
+}
+
+#[test]
+fn matrix_pinv_fits_a_polynomial_of_degree_five() {
+    use crate::linalg::{matmul, pseudoinverse, transpose};
+    let (rows, cols) = (500, 6);
+    let x: Vec<f64> = (0..rows)
+        .flat_map(|i| (0..cols).map(move |k| (i as f64).powi(k as i32)))
+        .collect();
+    for (a, r, c) in [
+        (x.clone(), rows, cols),
+        (transpose(&x, rows, cols), cols, rows),
+    ] {
+        let p = pseudoinverse(&a, r, c, || Ok::<(), ()>(()))
+            .unwrap()
+            .unwrap();
+        // The columns are independent, so the small product is the identity.
+        let product = if r > c {
+            matmul(&p, &a, c, r, c)
+        } else {
+            matmul(&a, &p, r, c, r)
+        };
+        for (i, cell) in product.iter().enumerate() {
+            let (row, col) = (i / cols, i % cols);
+            // The product carries the units of its row and column.
+            let (row, col) = if r > c { (row, col) } else { (col, row) };
+            let units = (rows as f64).powi(col as i32 - row as i32);
+            let want = f64::from(u8::from(row == col));
+            assert!((cell - want).abs() < 1e-8 * units, "{row} {col} {cell}");
+        }
+    }
+}
+
+// Rounding gives an exactly singular matrix with large cells a pivot above the
+// limit of `matrix.inv`. That inverse has no correct digit.
+#[test]
+fn matrix_pinv_of_a_singular_matrix_ignores_an_accepted_inverse() {
+    use crate::linalg::{lu_inverse, matmul, pseudoinverse, transpose};
+    let mut accepted = 0;
+    for k in 0..200_u64 {
+        let draw = |i: u64| ((k * 7919 + i * 104_729 + 13) * 2_654_435_761 % 2003) as f64 - 1001.0;
+        let left: Vec<f64> = (0..8).map(draw).collect();
+        let right: Vec<f64> = (8..16).map(draw).collect();
+        let a = matmul(&left, &right, 4, 2, 4);
+        accepted += usize::from(lu_inverse(&a, 4).is_some());
+        let p = pseudoinverse(&a, 4, 4, || Ok::<(), ()>(()))
+            .unwrap()
+            .unwrap();
+        let apa = matmul(&matmul(&a, &p, 4, 4, 4), &a, 4, 4, 4);
+        for (x, y) in apa.iter().zip(&a) {
+            assert!((x - y).abs() < 1e-6, "{k}: {a:?}");
+        }
+        let ap = matmul(&a, &p, 4, 4, 4);
+        for (x, y) in ap.iter().zip(&transpose(&ap, 4, 4)) {
+            assert!((x - y).abs() < 1e-9, "{k}: {a:?}");
+        }
+    }
+    assert!(accepted > 20, "{accepted}");
+}
+
+#[test]
+fn matrix_pinv_charges_before_the_inverse_and_its_check() {
+    let src = "indicator('P')\na = matrix.new_float(10, 10, 0.0)\nfor i = 0 to 9\n    a.set(i, i, 2.0)\nplot(a.pinv().get(0, 0))\n";
+    let run = |limit| {
+        run_outcome(
+            src,
+            &[1.0],
+            &RunOptions {
+                max_instructions_per_bar: limit,
+                ..RunOptions::default()
+            },
+        )
+    };
+    // Without one of the two charges the script would fit in this limit.
+    let errors = run(3_000).errors;
+    assert_eq!(errors[0].kind, RuntimeErrorKind::InstructionLimitExceeded);
+    let out = run(4_000);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(floats(&out.plots[0].values), vec![Some(0.5)]);
+}
+
+#[test]
+fn matrix_pinv_rejects_missing_cells_and_charges_sweeps() {
+    let missing = "indicator('P')\na = matrix.new_float(2, 2, na)\nplot(a.pinv().get(0, 0))\n";
+    let outcome = run_outcome(missing, &[1.0], &RunOptions::default());
     assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::MatrixSingular);
+    let src = "indicator('P')\na = matrix.new_float(10, 10, 1.0)\nplot(a.pinv().get(0, 0))\n";
+    let starved = run_outcome(
+        src,
+        &[1.0],
+        &RunOptions {
+            max_instructions_per_bar: 1_500,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(
+        starved.errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    assert!((run_plot(src, &[1.0])[0].unwrap() - 0.01).abs() < 1e-12);
 }
 
 #[test]

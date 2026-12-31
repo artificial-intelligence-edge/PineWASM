@@ -339,7 +339,7 @@ use format::{
 use format::{format_number, format_pattern, format_pattern_int};
 use linalg::{
     identity_matrix, is_symmetric, jacobi_eigen, lu_determinant, lu_inverse, matmul,
-    matrix_predicate, matrix_rank, pinv_full_rank,
+    matrix_predicate, matrix_rank, pseudoinverse,
 };
 use session::{
     civil_from_epoch_ms, format_time_string, pine_timeframe_from_seconds, timeframe_parts,
@@ -10450,15 +10450,27 @@ impl Vm {
         }
     }
 
-    /// Execute one `array.*` collection call. Constructors allocate; operations
-    /// resolve the receiver handle (na → structured error) and mutate/read the
-    /// heap object. Every void mutator returns `Value::Na` (the placeholder the
-    /// stack discipline expects).
+    #[cfg(test)]
     fn call_collection(
         &mut self,
         func: CollectionFunc,
         args: &[Value],
         pc: usize,
+    ) -> Result<Value, RuntimeError> {
+        let mut budget = u64::MAX;
+        self.call_collection_with_budget(func, args, pc, &mut budget)
+    }
+
+    /// Execute one collection call. Constructors allocate; operations
+    /// resolve the receiver handle (na → structured error) and mutate/read the
+    /// heap object. Every void mutator returns `Value::Na` (the placeholder the
+    /// stack discipline expects).
+    fn call_collection_with_budget(
+        &mut self,
+        func: CollectionFunc,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
     ) -> Result<Value, RuntimeError> {
         use CollectionFunc as F;
         match func {
@@ -10709,7 +10721,7 @@ impl Vm {
             | F::MatrixEigenvalues
             | F::MatrixEigenvectors
             | F::MatrixPinv
-            | F::MatrixSort => self.call_matrix_op(func, args, pc),
+            | F::MatrixSort => self.call_matrix_op(func, args, pc, budget),
 
             // ---- array operations ----------------------------------------
             _ => self.call_array_op(func, args, pc),
@@ -11134,6 +11146,7 @@ impl Vm {
         func: CollectionFunc,
         args: &[Value],
         pc: usize,
+        budget: &mut u64,
     ) -> Result<Value, RuntimeError> {
         use CollectionFunc as F;
         let h = self.receiver_handle(func, &args[0], pc)?;
@@ -12036,26 +12049,22 @@ impl Vm {
                 self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
                 self.alloc_float_matrix(rows, cols, vectors, pc)
             }
-            // Moore-Penrose pseudo-inverse of a full-rank matrix (normal
-            // equations). Rank-deficient input (singular Gram matrix) is a
-            // structured error (the SVD-based general pinv is out of scope).
             F::MatrixPinv => {
+                self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
-                match pinv_full_rank(&a, rows, cols) {
-                    Some(p) => {
-                        self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
-                        // A^+ has the transposed shape: cols × rows.
-                        self.alloc_float_matrix(cols, rows, p, pc)
-                    }
-                    None => Err(self.fail(
-                        RuntimeErrorKind::MatrixSingular,
-                        format!(
-                            "`{}`: matrix is rank-deficient (the SVD-based general pseudo-inverse is out of scope)",
-                            func.name()
-                        ),
-                        pc,
-                    )),
-                }
+                // Dispatch paid for the input scan. Meter each inverse, check,
+                // rank test, Jacobi sweep and final product before it starts.
+                let work = (a.len() as u64).saturating_mul(rows.min(cols) as u64);
+                let p = pseudoinverse(&a, rows, cols, || self.charge_extra_work(budget, work, pc))?
+                    .ok_or_else(|| {
+                        self.fail(
+                            RuntimeErrorKind::MatrixSingular,
+                            "`matrix.pinv` requires finite cells and a convergent, finite result"
+                                .into(),
+                            pc,
+                        )
+                    })?;
+                self.alloc_float_matrix(cols, rows, p, pc)
             }
             // Sort the receiver's rows by a column under an order constant
             // (0 = ascending, else descending). Stable and in-place.
