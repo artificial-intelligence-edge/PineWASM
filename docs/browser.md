@@ -160,13 +160,17 @@ version-skewed programs before running them.
 arrays. Optional fields include `mintick`, `time`, `timeClose`,
 `requestTimeClose`, `requestBars`, `requestFeeds`, `tradingDay`, `timeframe`,
 `syminfo`, and explicit host tables for supported `request.*` and footprint
-interfaces. When `time` is absent, the VM creates a deterministic daily lane;
+interfaces. The keys of `footprintData` are described under
+[order-flow footprint interface](runtime.md#order-flow-footprint-interface). When `time` is absent, the VM creates a deterministic daily lane;
 when present, it must be strictly increasing and bar-aligned.
 `syminfo.timezone` must be a fixed offset (`"UTC-5"`) or an IANA name
 (`"America/New_York"`), and `syminfo.session_hours` a session
 specification (`"24x7"`, `"0930-1600"`) or empty; market data with anything
 else is refused. Higher-timeframe buckets on a non-UTC exchange need the
 session declared (see [exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
+The optional `syminfo.session` string names the active session. Omission
+selects `"regular"`. A supplied string, including a named subsession or
+an empty string, is preserved exactly and does not set trading hours.
 `timeClose` supplies authoritative chart closing instants. `requestTimeClose`
 maps time-based Pine timeframe keys to bar-aligned requested closing instants
 for the chart symbol and requires a complete `timeClose` lane. These clocks
@@ -183,6 +187,13 @@ requests that can switch contexts. An incremental append with authoritative
 clocks or a nonempty `requestFeeds` requires rebuilding a complete history
 snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
+
+To distinguish regular and extended trading hours, also supply
+`syminfo.regular_session_hours`. For example, on a chart with
+`session_hours` set to `0400-2000:23456`, set `regular_session_hours` to
+`0930-1600:23456`. The regular schedule must fit within the chart hours,
+including any breaks, with the same weekdays. Intraday feeds must supply
+opening timestamps. A session name alone does not select a schedule.
 
 `RunOptions` controls deterministic resource limits, bar limits, profiling,
 realtime simulation, the seed of random numbers, input overrides, external
@@ -705,11 +716,20 @@ from `MarketData.timeframe`. A module whose script reads it, through
 other than `timeframe.isticks`, `time_close`, `timenow`, or a fixed-width
 `time(timeframe)` or `timeframe.change`, lists
 `"required_fields": ["timeframe"]` in its `pinewasm_capabilities` section and
-refuses a request without it; every other module ignores the field. Send the
-timeframe of the bars being evaluated with every request: the same module
-serves each dataset it is evaluated on. Bar times must be safe integer
+refuses a request without it. When the only chart timeframe read is
+`timeframe.isticks`, the field is optional. Omitting it gives the default
+daily answer, while `T`, `1T`, `10T`, `100T` and `1000T` identify tick charts.
+For accurate classification, supply the timeframe of the bars on every
+evaluation. Bar times must be safe integer
 milliseconds in a JSON request, as they must in binary input. See
 [the chart timeframe in the AOT guide](aot.md#the-chart-timeframe-and-fixed-timezone-calendars).
+
+A module that calls `timestamp()` with numeric fields and no timezone argument
+reads them on the exchange clock, so its result depends on the request's
+`timezone` string. The call alone does not list `"timezone"` in
+`required_fields`, because the field is optional there: without it the module
+uses UTC and reports no error. Send `syminfo.timezone` with every request to
+such a module.
 
 A module that groups bars into higher-timeframe buckets (a same-symbol
 `request.security`, or a served `time(timeframe)` or `timeframe.change`) also

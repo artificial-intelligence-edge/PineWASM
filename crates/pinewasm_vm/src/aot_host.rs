@@ -19,7 +19,7 @@ use crate::{
     AlertEvent, AotVmState, Drawings, LogEntry, MarketData, RunOptions, RuntimeError,
     StrategyOutcome,
 };
-use pinewasm_csil::CsilProgram;
+use pinewasm_csil::{CsilInstr, CsilProgram};
 use pinewasm_hir::PureFunc;
 use pinewasm_mir::{HandleId, Value};
 use std::sync::Arc;
@@ -902,12 +902,19 @@ impl VmHost {
                 vm_status::ABI_MISMATCH
             }
             native_status::HISTORY_LIMIT => {
-                // The module stops only on an offset past the limit.
-                let limit = u64::from(self.core.program.metadata.max_bars_back);
+                // The module stops only on an offset past the limit of the
+                // series that the instruction reads.
+                let max_bars_back = self.core.program.metadata.max_bars_back;
+                let limit = match self.core.program.main().code.get(pc as usize) {
+                    Some(CsilInstr::ReadBuiltinDynamic { source }) => {
+                        source.history_limit(max_bars_back)
+                    }
+                    _ => max_bars_back,
+                };
                 let offset = cells
                     .get(1)
                     .and_then(|&cell| u64::try_from(cell).ok())
-                    .filter(|&offset| offset > limit);
+                    .filter(|&offset| offset > u64::from(limit));
                 let Some(offset) = offset else {
                     self.core.mismatch =
                         Some("a history stop without an offset past max_bars_back".to_string());
@@ -922,7 +929,7 @@ impl VmHost {
                         self.core.bars,
                         bar as usize,
                     )
-                    .dynamic_history_too_deep(offset, pc as usize);
+                    .dynamic_history_too_deep(offset, limit, pc as usize);
                 self.core.error = Some(error);
                 vm_status::HOST_ERROR
             }

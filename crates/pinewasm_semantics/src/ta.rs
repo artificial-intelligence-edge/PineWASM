@@ -53,6 +53,29 @@ pub(crate) struct IntArgumentMode {
     /// that has a value takes it, and no fixed use is recorded: `pivots.rs`
     /// decides on the finished script whether it is fixed.
     pub(crate) pivot_width: bool,
+    /// A `simple` int that the call can read each time it runs
+    /// (`ta.linreg`'s offset). An argument with no compile-time value, or with
+    /// one that only the input defaults give, takes that route. It is still a
+    /// fixed use: a `simple` value does not change between bars.
+    pub(crate) simple_runtime: bool,
+}
+
+/// The outcome of [`Analyzer::ta_float_argument`].
+#[derive(Debug)]
+pub(crate) enum FloatArgument {
+    /// A compile-time value, and the direct input it follows, if any, with
+    /// whether the value is the input's negation.
+    Fixed(f64, Option<(u32, bool)>),
+    /// A number that the call reads each time it runs.
+    Runtime(HirExpr),
+}
+
+/// The numbers a float parameter of a `ta.*` call takes.
+#[derive(Clone, Copy)]
+pub(crate) struct FloatParameter {
+    pub(crate) positive: bool,
+    /// The strongest qualifier Pine gives the parameter.
+    pub(crate) limit: Qualifier,
 }
 
 /// The outcome of [`Analyzer::resolve_int_argument`].
@@ -510,15 +533,10 @@ impl<'r> Analyzer<'r> {
             None => return self.error_expr(span),
         };
         let args = bound.as_slice();
-        // A stateful ta call inside a loop body is a strict compile error
-        // (E0222): its per-call-site state would advance multiple times per
-        // bar. Still analyze the arguments so their own errors surface.
-        if self.reject_stateful_in_loop(&format!("stateful `{}`", func.name), span) {
-            for arg in args {
-                let _ = self.analyze_expr(arg);
-            }
-            return self.error_expr(span);
-        }
+        // The slot of `ta.change` and the observations of `ta.sma` hold one
+        // value per bar, which a later run on the bar replaces, so a loop may
+        // repeat these calls.
+        self.note_stateful(&format!("stateful `{}`", func.name), span);
 
         // Argument count (E0204), same rule as the other builtins.
         let required = func.params.iter().filter(|p| p.required).count();
@@ -548,8 +566,8 @@ impl<'r> Analyzer<'r> {
         // (`ta.sma`'s `WINDOW_MEAN_DYNAMIC`).
         let runtime_length = func.params[1].max_qualifier == Qualifier::Series;
 
-        // Source: series numeric; ints are coerced to float so the hidden
-        // slot always stores floats (an `na` source adopts float).
+        // A bare `na` keeps its float context. Change preserves a typed
+        // source so int endpoints never round through float before subtraction.
         let source_param = &func.params[0];
         let source = self.analyze_expr_expecting(args[0], Some(&Type::Float));
         if source.ty.is_error() {
@@ -559,18 +577,24 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        if !is_numeric(&source.ty) {
+        let change = ta == TaFunc::Change;
+        if !(is_numeric(&source.ty) || (change && source.ty == Type::Bool)) {
+            let expected = if change {
+                source_param.type_rule.describe()
+            } else {
+                &source_param.ty.describe()
+            };
             self.error(
                 codes::E0205,
                 format!(
                     "`{}` argument `{}` must be {}, found {}",
                     func.name,
                     source_param.name,
-                    source_param.ty.describe(),
+                    expected,
                     source.ty.describe()
                 ),
                 args[0].span(),
-                format!("expected {}", source_param.ty.describe()),
+                format!("expected {expected}"),
             );
             return self.error_expr(span);
         }
@@ -589,7 +613,12 @@ impl<'r> Analyzer<'r> {
             );
             return self.error_expr(span);
         }
-        let source = Self::coerce_int_to_float(source);
+        let source = if change {
+            source
+        } else {
+            Self::coerce_int_to_float(source)
+        };
+        let result_ty = source.ty.clone();
 
         // Length: an int literal within the parameter's declared range, or
         // the declared default when omitted.
@@ -613,7 +642,7 @@ impl<'r> Analyzer<'r> {
             span,
         );
 
-        let slot = self.allocate_synthetic_slot(Type::Float, span);
+        let slot = self.allocate_synthetic_slot(result_ty.clone(), span);
         if let TaLengthArg::Fixed(_, param_input) = &length {
             if let Some(param_input) = param_input.clone() {
                 let target = match ta {
@@ -646,7 +675,7 @@ impl<'r> Analyzer<'r> {
                     length: Box::new(length),
                 },
             },
-            ty: func.ret.clone(),
+            ty: result_ty,
             qualifier: Qualifier::Series,
             span,
         }
@@ -734,6 +763,15 @@ impl<'r> Analyzer<'r> {
                 if hir.ty.is_error() {
                     return None;
                 }
+                // The value known here is that of the first iteration only.
+                let looped = self.loop_depth > 0 && self.loop_changes_value(&hir);
+                if looped && !allow_dynamic {
+                    return e0219(
+                        self,
+                        "must stay the same, but the loop changes it".to_string(),
+                        "the window size is fixed at compile time",
+                    );
+                }
                 if !allow_dynamic {
                     self.defer_baked_value_at(&hir, func.name, param.name, arg.span());
                 }
@@ -746,7 +784,8 @@ impl<'r> Analyzer<'r> {
                     self.ast_const_int(other)
                 };
                 let runtime = allow_dynamic
-                    && (self.temporal_dependencies(&hir)
+                    && (looped
+                        || self.temporal_dependencies(&hir)
                         || self.keeps_runtime_length(arg, (min, max)));
                 if let Some(value) = known.filter(|_| !runtime) {
                     let direct = self.ast_ta_input(arg);
@@ -820,7 +859,7 @@ impl<'r> Analyzer<'r> {
                     };
                 }
                 // The normal analysis above already surfaced argument errors.
-                if let Some(input) = self.selected_ta_int_input(&hir) {
+                if let Some(input) = self.selected_ta_int_input(&hir).filter(|_| !looped) {
                     if let InputValue::Int(default) = self.inputs[input as usize].defval {
                         let value = if negated {
                             default.checked_neg()
@@ -924,7 +963,7 @@ impl<'r> Analyzer<'r> {
             && matches!(args.len(), 1 | 2)
         {
             let length = args.last().expect("checked arity");
-            if self.takes_runtime_window(length) {
+            if self.loop_depth > 0 || self.takes_runtime_window(length) {
                 return self.analyze_dynamic_extremum(func, ta, args, span);
             }
         }
@@ -964,6 +1003,9 @@ impl<'r> Analyzer<'r> {
         {
             return self.analyze_dynamic_statistic(func, ta, args, span);
         }
+        if ta == TaFunc::Wma && args.len() == 2 && self.loop_depth > 0 {
+            return self.analyze_looped_wma(func, args, span);
+        }
         // `ta.vwap(...)` shares one registry entry across three tags; the scalar
         // forms map to `VwapSource`/`VwapAnchored`, while the 3-arg banded form
         // maps to tuple-only `VwapBands` (rejected as a scalar value below).
@@ -988,7 +1030,7 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        // Any other `series` length (`ta.wma`) uses the generic run-time
+        // Other `series` lengths (WMA, momentum and ROC) use the generic run-time
         // window; the routes above already took theirs.
         let runtime_length = series_length && args.len() == 2;
         match self.build_ta_engine_call(func, ta, args, span, runtime_length) {
@@ -1236,6 +1278,66 @@ impl<'r> Analyzer<'r> {
         self.analyze_expr(&read(&changed))
     }
 
+    /// `ta.wma` in a loop. Only its run-time window holds one observation per
+    /// bar, which a later run on the bar replaces; the state of the fixed form
+    /// advances on every run. Both give the same mean.
+    fn analyze_looped_wma(
+        &mut self,
+        func: &BuiltinFunction,
+        args: &[&ast::Expr],
+        span: Span,
+    ) -> HirExpr {
+        self.note_stateful(&format!("stateful `{}`", func.name), span);
+        let Some((source, _)) = self.ta_source_argument(func.name, "source", args[0]) else {
+            return self.error_expr(span);
+        };
+        let length = self.analyze_expr(args[1]);
+        if length.ty.is_error() || !self.looped_length_is_legal(func, args[1], &length) {
+            return self.error_expr(span);
+        }
+        if length.ty != Type::Int {
+            self.e0219(
+                func.name,
+                "length",
+                format!("must be an int, found {}", length.ty.describe()),
+                args[1].span(),
+            );
+            return self.error_expr(span);
+        }
+        self.finish_dynamic_statistic(func, TaFunc::Wma, source, length, span)
+    }
+
+    /// A run-time window checks its length when it runs. In a loop it also
+    /// stands for a call with a constant length, whose range is checked here
+    /// as it is outside a loop. Returns whether the length is not out of range.
+    fn looped_length_is_legal(
+        &mut self,
+        func: &BuiltinFunction,
+        length: &ast::Expr,
+        value: &HirExpr,
+    ) -> bool {
+        if self.loop_changes_value(value) {
+            return true;
+        }
+        let (min, max) = TA_LENGTH_RANGE;
+        let Some((value, false)) = self.ast_known_int(length).filter(|_| self.loop_depth > 0)
+        else {
+            return true;
+        };
+        if (min..=max).contains(&value)
+            || self.ast_reads_name(length, &|symbol| self.symbol_is_temporal(symbol))
+        {
+            return true;
+        }
+        let bound = if value < min {
+            format!("must be at least {min}, found {value}")
+        } else {
+            format!("must be at most {max}, found {value}")
+        };
+        self.e0219(func.name, "length", bound, length.span());
+        false
+    }
+
     fn analyze_dynamic_extremum(
         &mut self,
         func: &BuiltinFunction,
@@ -1243,12 +1345,9 @@ impl<'r> Analyzer<'r> {
         args: &[&ast::Expr],
         span: Span,
     ) -> HirExpr {
-        if self.reject_stateful_in_loop(&format!("stateful `{}`", func.name), span) {
-            for arg in args {
-                let _ = self.analyze_expr(arg);
-            }
-            return self.error_expr(span);
-        }
+        // The run-time window holds one observation per bar, which a later run
+        // on the bar replaces.
+        self.note_stateful(&format!("stateful `{}`", func.name), span);
         let source = if args.len() == 2 {
             match self.ta_source_argument(func.name, "source", args[0]) {
                 Some((source, _)) => source,
@@ -1269,7 +1368,7 @@ impl<'r> Analyzer<'r> {
         };
         let length_arg = args.last().expect("checked arity");
         let length = self.analyze_expr(length_arg);
-        if length.ty.is_error() {
+        if length.ty.is_error() || !self.looped_length_is_legal(func, length_arg, &length) {
             return self.error_expr(span);
         }
         if length.ty != Type::Int {
@@ -1821,6 +1920,7 @@ impl<'r> Analyzer<'r> {
         self.ta_states.push(TaStateDecl {
             func: TaFunc::Vwap,
             params: Vec::new(),
+            runtime_params: 0,
         });
         HirExpr {
             kind: HirExprKind::CallTaState {
@@ -1920,6 +2020,8 @@ impl<'r> Analyzer<'r> {
         let mut resolved_ta = ta;
         let mut params: Vec<i64> = Vec::new();
         let mut runtime_length: Option<HirExpr> = None;
+        // The parameters the call reads each time it runs, by row.
+        let mut run_parameters: Vec<(u32, HirExpr)> = Vec::new();
         let mut ok = true;
         for (param, arg) in sig.iter().zip(aligned) {
             match param.kind {
@@ -1932,6 +2034,12 @@ impl<'r> Analyzer<'r> {
                     };
                     match source {
                         Some((hir, source_ty)) => {
+                            if ta == TaFunc::Fixnan && source_ty == Type::Color {
+                                resolved_ta = TaFunc::ValueWhenColor;
+                                params.push(0);
+                                runtime_args.extend(self.fixnan_color_args(hir));
+                                continue;
+                            }
                             if func.name == "ta.valuewhen" {
                                 resolved_ta = match source_ty {
                                     Type::Int => TaFunc::ValueWhenInt,
@@ -2007,6 +2115,8 @@ impl<'r> Analyzer<'r> {
                                     && ta.validates_chart_input_length_on_call()
                                     && !self.in_request_expression,
                                 pivot_width: false,
+                                simple_runtime: param.name == "offset"
+                                    && param.max_qualifier == Qualifier::Simple,
                             },
                         ) {
                             IntArgument::Fixed(v, param_input) => {
@@ -2025,6 +2135,10 @@ impl<'r> Analyzer<'r> {
                                 }
                                 params.push(v);
                             }
+                            IntArgument::Runtime(offset) if param.name == "offset" => {
+                                run_parameters.push((params.len() as u32, whole_part(offset)));
+                                params.push(min);
+                            }
                             IntArgument::Runtime(length) => runtime_length = Some(length),
                             IntArgument::Rejected => ok = false,
                         }
@@ -2035,28 +2149,33 @@ impl<'r> Analyzer<'r> {
                     // presence/absence selects an overload, e.g. `ta.vwap`'s
                     // `stdev_mult` gating the banded tuple form).
                     None => debug_assert!(optional, "non-optional const float was omitted"),
-                    Some(arg) => match self.ta_const_float(func.name, param.name, arg, positive) {
-                        Some((v, input)) => {
-                            if let Some((input, negated)) = input {
-                                self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
-                                    input,
-                                    negated,
-                                    validate_on_call: false,
-                                    target: pinewasm_hir::TaInputTarget::State {
-                                        state: self.ta_states.len() as u32,
-                                        param: params.len() as u32,
-                                    },
-                                });
+                    Some(arg) => {
+                        let kind = FloatParameter {
+                            positive,
+                            limit: param.max_qualifier,
+                        };
+                        match self.ta_float_argument(func.name, param.name, arg, kind) {
+                            Some(value) => {
+                                let row = params.len() as u32;
+                                params.push(self.place_float_argument(
+                                    value,
+                                    row,
+                                    1.0,
+                                    &mut run_parameters,
+                                ));
                             }
-                            params.push(v.to_bits() as i64);
+                            None => ok = false,
                         }
-                        None => ok = false,
-                    },
+                    }
                 },
                 TaParamKind::ConstPercent => {
                     let arg = arg.expect("const percent params are required (arity checked)");
-                    match self.ta_const_float(func.name, param.name, arg, false) {
-                        Some((v, _)) if !(0.0..=100.0).contains(&v) => {
+                    let kind = FloatParameter {
+                        positive: false,
+                        limit: param.max_qualifier,
+                    };
+                    match self.ta_float_argument(func.name, param.name, arg, kind) {
+                        Some(FloatArgument::Fixed(v, _)) if !(0.0..=100.0).contains(&v) => {
                             self.e0219(
                                 func.name,
                                 param.name,
@@ -2065,19 +2184,14 @@ impl<'r> Analyzer<'r> {
                             );
                             ok = false;
                         }
-                        Some((v, input)) => {
-                            if let Some((input, negated)) = input {
-                                self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
-                                    input,
-                                    negated,
-                                    validate_on_call: false,
-                                    target: pinewasm_hir::TaInputTarget::State {
-                                        state: self.ta_states.len() as u32,
-                                        param: params.len() as u32,
-                                    },
-                                });
-                            }
-                            params.push(v.to_bits() as i64);
+                        Some(value) => {
+                            let row = params.len() as u32;
+                            params.push(self.place_float_argument(
+                                value,
+                                row,
+                                50.0,
+                                &mut run_parameters,
+                            ));
                         }
                         None => ok = false,
                     }
@@ -2126,16 +2240,67 @@ impl<'r> Analyzer<'r> {
         );
 
         let state = self.ta_states.len() as u32;
+        let mut runtime_params = 0;
+        for (row, value) in run_parameters {
+            runtime_params |= 1 << row;
+            runtime_args.push(value);
+        }
         self.ta_states.push(TaStateDecl {
             func: resolved_ta,
             params,
+            runtime_params,
         });
         Some(EngineCall::State(resolved_ta, state, runtime_args))
     }
 
-    /// Check one runtime **source** argument of an engine-backed stateful
-    /// builtin: any numeric series, ints coerced to float (`E0205`
-    /// otherwise). Returns `None` after reporting.
+    /// Color fixnan is valuewhen(not na(source), source, 0). The first
+    /// operand saves the source so a stateful expression runs only once.
+    /// The color capture preserves fractional transparency and starts empty.
+    fn fixnan_color_args(&mut self, source: HirExpr) -> [HirExpr; 2] {
+        let span = source.span;
+        let slot = self.allocate_synthetic_slot(Type::Color, span);
+        let saved = HirExpr {
+            kind: HirExprKind::MaterializeHistory {
+                slot,
+                expr: Box::new(source),
+                offset: 0,
+            },
+            ty: Type::Color,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let missing = HirExpr {
+            kind: HirExprKind::CallPure {
+                func: PureFunc::Na,
+                args: vec![saved],
+            },
+            ty: Type::Bool,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let present = HirExpr {
+            kind: HirExprKind::Unary {
+                op: UnOp::Not,
+                operand: Box::new(missing),
+            },
+            ty: Type::Bool,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let current = HirExpr {
+            kind: HirExprKind::ReadVar {
+                symbol: SymbolId(slot.0),
+                offset: 0,
+            },
+            ty: Type::Color,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        [present, current]
+    }
+
+    /// Check one runtime source of an engine-backed stateful builtin.
+    /// Numeric engines take floats. Color fixnan uses the color capture.
     pub(crate) fn ta_source_argument(
         &mut self,
         func_name: &str,
@@ -2146,15 +2311,23 @@ impl<'r> Analyzer<'r> {
         if hir.ty.is_error() {
             return None;
         }
+        if func_name == "fixnan" && hir.ty == Type::Color {
+            return Some((hir, Type::Color));
+        }
         if !is_numeric(&hir.ty) {
+            let expected = if func_name == "fixnan" {
+                "int, float, or color"
+            } else {
+                "float"
+            };
             self.error(
                 codes::E0205,
                 format!(
-                    "`{func_name}` argument `{param_name}` must be float, found {}",
+                    "`{func_name}` argument `{param_name}` must be {expected}, found {}",
                     hir.ty.describe()
                 ),
                 arg.span(),
-                "expected float",
+                format!("expected {expected}"),
             );
             return None;
         }
@@ -2550,6 +2723,7 @@ impl<'r> Analyzer<'r> {
         // kept for a run-time route.
         let mut unknown: Option<HirExpr> = None;
         let mut deferred: Option<HirExpr> = None;
+        let mut simple_runtime: Option<HirExpr> = None;
         let (value, binding) = match literal {
             ast::Expr::Int { value, .. } => (apply_sign(*value, negated), None),
             ast::Expr::Float { value, .. } if mode.pivot_width => {
@@ -2657,7 +2831,9 @@ impl<'r> Analyzer<'r> {
                     // with no compile-time value at all may take a run-time
                     // route.
                     None if known_int.is_none() && folded.is_none() && !fixed_calculation => {
-                        if (allow_runtime || mode.pivot_width) && hir.ty == Type::Int {
+                        if (allow_runtime || mode.pivot_width || mode.simple_runtime)
+                            && hir.ty == Type::Int
+                        {
                             unknown = Some(hir.clone());
                         }
                         None
@@ -2680,6 +2856,10 @@ impl<'r> Analyzer<'r> {
                 if uses_input_default && matches!(known_int, Some((_, true))) {
                     formula_source = Some((arg, hir.qualifier <= Qualifier::Simple));
                 }
+                if mode.simple_runtime && uses_input_default {
+                    // Without a formula, the call can still follow the input.
+                    simple_runtime = Some(hir.clone());
+                }
                 if allow_runtime {
                     deferred = Some(hir);
                 }
@@ -2697,6 +2877,13 @@ impl<'r> Analyzer<'r> {
                 self.defer_temporal_fixedness_at(hir, func_name, param_name, arg.span());
             }
             return IntArgument::Fixed(min, Some(TaParamInput::FormulaOnCall(ops)));
+        }
+        if value.is_some_and(|value| !(min..=max).contains(&value)) {
+            // Only the input defaults are out of range: the call checks the
+            // value the selected inputs give.
+            if let Some(hir) = simple_runtime {
+                return self.simple_runtime_int(func_name, param_name, hir, negated, arg.span());
+            }
         }
         let error = match value {
             Some(v) if v < min => format!("must be at least {min}, found {v}"),
@@ -2716,6 +2903,15 @@ impl<'r> Analyzer<'r> {
                         let on_call = self.call_checked(&ops, Some(v), (min, max));
                         return IntArgument::Fixed(v, Some(TaParamInput::formula(ops, on_call)));
                     }
+                    if let Some(hir) = simple_runtime {
+                        return self.simple_runtime_int(
+                            func_name,
+                            param_name,
+                            hir,
+                            negated,
+                            arg.span(),
+                        );
+                    }
                     return IntArgument::Fixed(v, Some(TaParamInput::Default(v)));
                 }
                 return IntArgument::Fixed(
@@ -2725,7 +2921,17 @@ impl<'r> Analyzer<'r> {
             }
             None if matches!(literal, ast::Expr::Int { .. }) => format!("must be at least {min}"),
             None => {
-                if let Some(hir) = unknown {
+                if mode.simple_runtime {
+                    if let Some(hir) = unknown {
+                        return self.simple_runtime_int(
+                            func_name,
+                            param_name,
+                            hir,
+                            negated,
+                            arg.span(),
+                        );
+                    }
+                } else if let Some(hir) = unknown {
                     return IntArgument::Runtime(Self::signed_length(hir, negated, arg.span()));
                 }
                 if mode.pivot_width {
@@ -2740,6 +2946,27 @@ impl<'r> Analyzer<'r> {
         }
         self.e0219(func_name, param_name, error, arg.span());
         IntArgument::Rejected
+    }
+
+    /// A `simple` int that the call reads each time it runs.
+    fn simple_runtime_int(
+        &mut self,
+        func_name: &str,
+        param_name: &str,
+        hir: HirExpr,
+        negated: bool,
+        span: Span,
+    ) -> IntArgument {
+        if hir.qualifier > Qualifier::Simple {
+            self.e0219(
+                func_name,
+                param_name,
+                "must be a simple int, found series int".to_owned(),
+                span,
+            );
+            return IntArgument::Rejected;
+        }
+        IntArgument::Runtime(Self::signed_length(hir, negated, span))
     }
 
     /// An analyzed int length with the minus that
@@ -2787,90 +3014,95 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// A numeric literal, a defined helper's baked argument, or unchanged direct
-    /// numeric input (including a `var` alias). Input integers are cast to floats
-    /// for float parameters. Retain input provenance so a host override
-    /// specializes the TA declaration for each run instead of baking the default.
-    pub(crate) fn ta_const_float(
+    /// The stored form of a float argument in row `row` of the call being
+    /// built. A value read on each call goes to `run_parameters`, and the row
+    /// keeps `placeholder`, which its rule accepts.
+    fn place_float_argument(
+        &mut self,
+        argument: FloatArgument,
+        row: u32,
+        placeholder: f64,
+        run_parameters: &mut Vec<(u32, HirExpr)>,
+    ) -> i64 {
+        let value = match argument {
+            FloatArgument::Fixed(value, input) => {
+                if let Some((input, negated)) = input {
+                    self.ta_input_bindings.push(pinewasm_hir::TaInputBinding {
+                        input,
+                        negated,
+                        validate_on_call: false,
+                        target: pinewasm_hir::TaInputTarget::State {
+                            state: self.ta_states.len() as u32,
+                            param: row,
+                        },
+                    });
+                }
+                value
+            }
+            FloatArgument::Runtime(value) => {
+                run_parameters.push((row, value));
+                placeholder
+            }
+        };
+        value.to_bits() as i64
+    }
+
+    /// Resolve a float parameter of an engine call. A value that nothing can
+    /// change is fixed: a number literal, a helper's baked argument, a
+    /// calculation of constants, or an unchanged numeric input (including a
+    /// `var` alias), which keeps its input so that a host override specializes
+    /// the call for the run. Input integers are cast to float.
+    ///
+    /// Every other number within the qualifier limit of the parameter is read
+    /// each time the call runs: a value calculated from an input follows the
+    /// selected input, a value of the chart is the one of this run, and a
+    /// `series` value, where the parameter takes one, is the one of this bar.
+    pub(crate) fn ta_float_argument(
         &mut self,
         func_name: &str,
         param_name: &str,
         arg: &ast::Expr,
-        positive: bool,
-    ) -> Option<(f64, Option<(u32, bool)>)> {
+        parameter: FloatParameter,
+    ) -> Option<FloatArgument> {
         let (negated, literal) = Self::unwrap_const_literal(arg);
-        let mut uses_input_default = false;
         let (value, input) = match literal {
-            ast::Expr::Float { value, .. } => (Some(*value), None),
-            ast::Expr::Int { value, .. } => (Some(*value as f64), None),
+            ast::Expr::Float { value, .. } => (*value, None),
+            ast::Expr::Int { value, .. } => (*value as f64, None),
             other => {
                 let hir = self.analyze_expr(other);
-                self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
                 if hir.ty.is_error() {
                     return None;
                 }
-                let input = self.input_origin_for_expr(&hir).and_then(|origin| {
-                    let decl = self.inputs.get(origin.input as usize)?;
-                    if origin.inverted
-                        || !matches!(
-                            decl.kind,
-                            InputKind::Int | InputKind::Float | InputKind::Price
-                        )
-                    {
-                        return None;
-                    }
-                    match decl.defval {
-                        InputValue::Float(value) => Some((value, origin.input)),
-                        InputValue::Int(value) => Some((value as f64, origin.input)),
-                        _ => None,
-                    }
-                });
-                let forwarded = match other {
-                    ast::Expr::Ident(_) if !negated || hir.ty == Type::Float => {
-                        self.forwarded_ta_number(&hir)
-                    }
-                    _ => None,
-                };
-                // A calculated fixed number folds last. A top-level `-` was
-                // stripped above and is applied below, so a negated int
-                // operand folds only when it reads no variable and its
-                // negation cannot overflow, as the run-time int negation
-                // would.
-                let folded = if input.is_none()
-                    && forwarded.is_none()
-                    && (!negated || hir.ty == Type::Float || Self::hir_is_literal_only(&hir))
-                    && self.ast_foldable_number(other)
-                {
-                    self.ta_known_number(&hir).filter(|known| {
-                        known.float_ok
-                            && match known.value {
-                                InputValue::Int(value) => !negated || value.checked_neg().is_some(),
-                                _ => true,
-                            }
-                    })
-                } else {
+                let refuse = |this: &mut Self, reason: String| {
+                    this.e0219(func_name, param_name, reason, arg.span());
                     None
                 };
-                uses_input_default = folded
-                    .as_ref()
-                    .is_some_and(|known| known.uses_input_default);
-                (
-                    input
-                        .map(|(value, _)| value)
-                        .or(forwarded)
-                        .or_else(|| folded.as_ref().and_then(KnownNumber::as_f64)),
-                    input.map(|(_, id)| (id, negated)),
-                )
+                if !is_numeric(&hir.ty) {
+                    let found = hir.ty.describe();
+                    return refuse(self, format!("must be a number, found {found}"));
+                }
+                if parameter.limit == Qualifier::Series {
+                    // The initial value of a variable that changes later says
+                    // nothing about the other bars.
+                    if self.temporal_dependencies(&hir) {
+                        return Some(FloatArgument::Runtime(signed_float(hir, negated)));
+                    }
+                } else {
+                    self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
+                }
+                match self.fixed_float_value(other, &hir, negated) {
+                    Ok(Some((value, input))) => (value, input.map(|input| (input, negated))),
+                    Ok(None) if hir.qualifier <= parameter.limit => {
+                        return Some(FloatArgument::Runtime(signed_float(hir, negated)));
+                    }
+                    Ok(None) => {
+                        return refuse(self, "must be a simple number, found series".to_string())
+                    }
+                    Err(()) => {
+                        return refuse(self, "must be a finite number, found na".to_string())
+                    }
+                }
             }
-        };
-        let Some(value) = value else {
-            self.e0219(
-                func_name,
-                param_name,
-                "must be a number literal or unchanged numeric input".to_string(),
-                arg.span(),
-            );
-            return None;
         };
         let value = if negated { -value } else { value };
         if !value.is_finite() {
@@ -2882,7 +3114,7 @@ impl<'r> Analyzer<'r> {
             );
             return None;
         }
-        if positive && value <= 0.0 {
+        if parameter.positive && value <= 0.0 {
             self.e0219(
                 func_name,
                 param_name,
@@ -2891,10 +3123,83 @@ impl<'r> Analyzer<'r> {
             );
             return None;
         }
-        if uses_input_default {
-            self.warn_fixed_at_input_default(func_name, param_name, value, arg.span());
+        Some(FloatArgument::Fixed(value, input))
+    }
+
+    /// The value of an analyzed float argument, without its sign, when nothing
+    /// can change it, and the direct input it follows. `Ok(None)` when it has
+    /// to be read at run time, and `Err` for a calculation of constants that
+    /// gives `na`.
+    #[allow(clippy::type_complexity)]
+    fn fixed_float_value(
+        &self,
+        source: &ast::Expr,
+        hir: &HirExpr,
+        negated: bool,
+    ) -> Result<Option<(f64, Option<u32>)>, ()> {
+        let input = self.input_origin_for_expr(hir).and_then(|origin| {
+            let decl = self.inputs.get(origin.input as usize)?;
+            if origin.inverted
+                || !matches!(
+                    decl.kind,
+                    InputKind::Int | InputKind::Float | InputKind::Price
+                )
+            {
+                return None;
+            }
+            match decl.defval {
+                InputValue::Float(value) => Some((value, origin.input)),
+                InputValue::Int(value) => Some((value as f64, origin.input)),
+                _ => None,
+            }
+        });
+        if let Some((value, input)) = input {
+            return Ok(Some((value, Some(input))));
         }
-        Some((value, input))
+        if matches!(source, ast::Expr::Ident(_)) && (!negated || hir.ty == Type::Float) {
+            if let Some(value) = self.forwarded_ta_number(hir) {
+                return Ok(Some((value, None)));
+            }
+        }
+        if !self.ast_foldable_number(source) {
+            return Ok(None);
+        }
+        let Some(known) = self.ta_known_number(hir) else {
+            let constant = self.hir_operands_known(hir) && !self.reads_input_default(hir);
+            return if constant { Err(()) } else { Ok(None) };
+        };
+        if known.uses_input_default {
+            return Ok(None);
+        }
+        // The sign was stripped, so a negated int calculation folds only when
+        // it reads no variable, and gives `na` where the run-time negation
+        // would overflow.
+        if negated && hir.ty != Type::Float && !Self::hir_is_literal_only(hir) {
+            return Ok(None);
+        }
+        if matches!(known.value, InputValue::Int(value) if negated && value.checked_neg().is_none())
+        {
+            return Err(());
+        }
+        Ok(known
+            .float_ok
+            .then(|| known.as_f64())
+            .flatten()
+            .map(|value| (value, None)))
+    }
+
+    /// Whether a compile-time value in `expr` is only what an input default
+    /// gives.
+    fn reads_input_default(&self, expr: &HirExpr) -> bool {
+        let mut found = false;
+        temporal_fixedness::visit_expr(expr, &mut |expr| {
+            if let HirExprKind::ReadVar { symbol, .. } = expr.kind {
+                found |= self
+                    .known_variable_number(symbol)
+                    .is_some_and(|known| known.uses_input_default);
+            }
+        });
+        found
     }
 
     /// A const `true`/`false` literal argument (`E0219` otherwise).
@@ -2953,4 +3258,37 @@ impl<'r> Analyzer<'r> {
         }
         Some(timeframe_seconds(value))
     }
+}
+
+/// A number read at run time, with the minus that
+/// [`Analyzer::unwrap_const_literal`] took off, as a float.
+fn signed_float(hir: HirExpr, negated: bool) -> HirExpr {
+    let signed = if negated {
+        HirExpr {
+            ty: hir.ty.clone(),
+            qualifier: hir.qualifier,
+            span: hir.span,
+            kind: HirExprKind::Unary {
+                op: UnOp::Neg,
+                operand: Box::new(hir),
+            },
+        }
+    } else {
+        hir
+    };
+    Analyzer::coerce_int_to_float(signed)
+}
+
+/// The whole part of an int read at run time, which can hold a kept fraction,
+/// as a float.
+fn whole_part(hir: HirExpr) -> HirExpr {
+    Analyzer::coerce_int_to_float(HirExpr {
+        ty: Type::Int,
+        qualifier: hir.qualifier,
+        span: hir.span,
+        kind: HirExprKind::CallPure {
+            func: PureFunc::CastInt,
+            args: vec![hir],
+        },
+    })
 }
