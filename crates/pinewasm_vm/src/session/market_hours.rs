@@ -2,7 +2,9 @@
 //! Both calendars are expressed in minutes on the exchange clock.
 
 use super::{pine_dayofweek_from_days, TimeSession, TimeSessionPeriod};
-use crate::{resample, timeframe_in_seconds, BuiltinSeries, MarketData, Value};
+use crate::{timeframe_in_seconds, BuiltinSeries, MarketData, Value};
+use pinewasm_tz::TimeZone;
+use std::cell::Cell;
 
 /// Exchange-local periods relative to the day the session ends. An
 /// overnight session begins at a negative minute of that day.
@@ -11,7 +13,30 @@ pub(crate) struct MarketHours {
     chart: std::sync::Arc<[TimeSessionPeriod]>,
     regular: TimeSessionPeriod,
     days: [bool; 8],
-    daily_clock: Option<String>,
+    /// The open of a bar, and where that is in the session.
+    place: Cell<Option<(i64, Option<Place>)>>,
+}
+
+/// The trading period that a bar opens in, with the instants that the flags
+/// compare, in epoch milliseconds.
+#[derive(Clone, Copy)]
+struct Place {
+    day: i64,
+    day_start: i64,
+    day_end: i64,
+    period: usize,
+    period_start: i64,
+    regular_start: i64,
+    regular_end: i64,
+}
+
+/// The instant `minute` minutes after midnight of the exchange-local date
+/// `day`. Resolving just the offset at a bar would be wrong on a fall-back
+/// day: the second 01:00 can be later than a regular opening at the first
+/// 01:30, and would reopen it.
+fn instant(zone: &TimeZone<'_>, day: i64, minute: i64) -> i64 {
+    zone.utc_from_local((day * 1440 + minute) * 60)
+        .saturating_mul(1000)
 }
 
 impl MarketHours {
@@ -31,6 +56,19 @@ impl MarketHours {
         for period in periods.iter_mut() {
             if period.start_minute >= period.end_minute {
                 period.start_minute -= 1440;
+            }
+        }
+        // The day ends with the last period. An earlier one that starts
+        // later on the clock belongs to the evening before, also when it
+        // closes before midnight. A last period that crosses midnight does
+        // not tell on which date the day ends.
+        let last = *periods.last()?;
+        if last.start_minute >= 0 {
+            for period in periods.iter_mut() {
+                if period.start_minute >= last.end_minute {
+                    period.start_minute -= 1440;
+                    period.end_minute -= 1440;
+                }
             }
         }
         if periods
@@ -76,7 +114,7 @@ impl MarketHours {
             chart: full.periods.into(),
             regular,
             days: full.days,
-            daily_clock: None,
+            place: Cell::new(None),
         })
     }
 }
@@ -86,24 +124,62 @@ impl MarketData {
         if self.syminfo.regular_session_hours.is_empty() {
             return None;
         }
-        let mut hours = MarketHours::parse(
+        MarketHours::parse(
             &self.syminfo.session_hours,
             &self.syminfo.regular_session_hours,
-        )?;
-        hours.daily_clock = self
-            .request_time_close
-            .keys()
-            .find(|key| {
-                resample::host_timeframe_key(key)
-                    == Some((86_400, resample::CalendarAlignment::Fixed))
-            })
-            .cloned();
-        Some(hours)
+        )
     }
 }
 
 impl MarketHours {
-    pub(crate) fn flag(&self, data: &MarketData, source: BuiltinSeries, index: usize) -> Value {
+    /// The trading period that a bar with this open is in, or `None` for a
+    /// bar outside of the session. It is kept for the other flags of the bar.
+    fn place(&self, zone: &TimeZone<'_>, open: i64) -> Option<Place> {
+        if let Some((_, place)) = self.place.get().filter(|(from, _)| *from == open) {
+            return place;
+        }
+        let place = self.find_place(zone, open);
+        self.place.set(Some((open, place)));
+        place
+    }
+
+    fn find_place(&self, zone: &TimeZone<'_>, open: i64) -> Option<Place> {
+        let local = open.saturating_add(i64::from(zone.offset_at(open.div_euclid(1000))) * 1000);
+        let mut day = local.div_euclid(86_400_000);
+        let start = self.chart[0].start_minute;
+        let end = self.chart[self.chart.len() - 1].end_minute;
+        if start < 0 && open >= instant(zone, day + 1, start) {
+            day += 1;
+        }
+        let weekday = usize::try_from(pine_dayofweek_from_days(day)).unwrap_or(0);
+        if !self.days[weekday] {
+            return None;
+        }
+        let at = |minute| instant(zone, day, minute);
+        let period = self.chart.partition_point(|p| at(p.end_minute) <= open);
+        let current = self.chart.get(period)?;
+        let period_start = at(current.start_minute);
+        (period_start <= open).then(|| Place {
+            day,
+            day_start: at(start),
+            day_end: at(end),
+            period,
+            period_start,
+            regular_start: at(self.regular.start_minute),
+            regular_end: at(self.regular.end_minute),
+        })
+    }
+
+    /// `zone` is the exchange timezone of `data`, and `daily_closes` the
+    /// host's daily closing lane, if it supplies one.
+    pub(crate) fn flag(
+        &self,
+        data: &MarketData,
+        zone: &TimeZone<'_>,
+        daily_closes: Option<&[i64]>,
+        source: BuiltinSeries,
+        index: usize,
+    ) -> Value {
         use BuiltinSeries::{
             SessionIsfirstbar, SessionIsfirstbarRegular, SessionIslastbar, SessionIslastbarRegular,
             SessionIsmarket, SessionIspostmarket, SessionIspremarket,
@@ -112,35 +188,10 @@ impl MarketHours {
             return Value::Bool(!matches!(source, SessionIspremarket | SessionIspostmarket));
         }
         let open = data.time_at(index);
-        let zone = data.exchange_zone();
-        let local = open.saturating_add(i64::from(zone.offset_at(open.div_euclid(1000))) * 1000);
-        let mut day = local.div_euclid(86_400_000);
-        // Use actual instants for comparisons. On a fall-back day, the
-        // second 01:00 can be later than a regular opening at the first
-        // 01:30. Resolving just the offset at the bar would reopen it.
-        let instant = |date: i64, minute: i64| {
-            zone.utc_from_local((date * 1440 + minute) * 60)
-                .saturating_mul(1000)
-        };
-        let start = self.chart[0].start_minute;
-        if start < 0 && open >= instant(day + 1, start) {
-            day += 1;
-        }
-        let weekday = usize::try_from(pine_dayofweek_from_days(day)).unwrap_or(0);
-        if !self.days[weekday] {
-            return Value::Bool(false);
-        }
-        let at = |minute| instant(day, minute);
-        let position = self.chart.partition_point(|p| at(p.end_minute) <= open);
-        let Some(current) = self.chart.get(position) else {
+        let Some(place) = self.place(zone, open) else {
             return Value::Bool(false);
         };
-        let period_start = at(current.start_minute);
-        if open < period_start {
-            return Value::Bool(false);
-        }
-        let regular_start = at(self.regular.start_minute);
-        let regular_end = at(self.regular.end_minute);
+        let (regular_start, regular_end) = (place.regular_start, place.regular_end);
         let regular = (regular_start..regular_end).contains(&open);
         Value::Bool(match source {
             SessionIsmarket => regular,
@@ -151,17 +202,18 @@ impl MarketHours {
                 let start = if source == SessionIsfirstbarRegular {
                     regular_start
                 } else {
-                    at(start)
+                    place.day_start
                 };
                 // A break need not have any rows. Even with off-session
                 // rows, a later trading window cannot open the day twice.
                 let prior = &data.time[..index];
                 if prior.last().is_none_or(|&t| t < start) {
                     true
-                } else if prior.last().is_some_and(|&t| t >= period_start) {
+                } else if prior.last().is_some_and(|&t| t >= place.period_start) {
                     false
                 } else {
-                    !self.chart[..position].iter().any(|p| {
+                    let at = |minute| instant(zone, place.day, minute);
+                    !self.chart[..place.period].iter().any(|p| {
                         let begin = at(p.start_minute).max(start);
                         let i = prior.partition_point(|&t| t < begin);
                         prior.get(i).is_some_and(|&t| t < at(p.end_minute))
@@ -170,14 +222,11 @@ impl MarketHours {
             }
             SessionIslastbar | SessionIslastbarRegular => {
                 let close = data.time_close_at(index);
-                let host_end = self
-                    .daily_clock
-                    .as_ref()
-                    .and_then(|key| data.request_time_close.get(key)?.get(index).copied());
+                let host_end = daily_closes.and_then(|closes| closes.get(index).copied());
                 let end = if source == SessionIslastbarRegular {
                     host_end.map_or(regular_end, |end| end.min(regular_end))
                 } else {
-                    host_end.unwrap_or_else(|| at(self.chart[self.chart.len() - 1].end_minute))
+                    host_end.unwrap_or(place.day_end)
                 };
                 close >= end
             }

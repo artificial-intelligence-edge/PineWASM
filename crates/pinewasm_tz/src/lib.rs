@@ -725,6 +725,25 @@ impl TradingDay {
         day
     }
 
+    /// The span of the trading day containing an intraday bar's opening
+    /// instant. A split day spans its breaks. An overnight session belongs
+    /// to the day on which it closes. Unlike a daily bar's date stamp, an
+    /// intraday open at 00:00 UTC always denotes an instant.
+    pub fn intraday_span(self, zone: &TimeZone<'_>, time_ms: i64) -> Option<SessionBucket> {
+        let local = local_ms(zone, time_ms);
+        let minute = local.rem_euclid(DAY_MS) / 60_000;
+        let evening =
+            self.open_minute >= self.close_minute && minute >= i64::from(self.open_minute);
+        let day = local.div_euclid(DAY_MS) + i64::from(evening);
+        if !self.trades_on(day) {
+            return None;
+        }
+        // Resolve the endpoints independently across clock changes.
+        let open_ms = self.opens_on(zone, day)?;
+        let close_ms = local_minute_ms(zone, day, self.close_minute)?;
+        (open_ms <= time_ms && time_ms < close_ms).then_some(SessionBucket { open_ms, close_ms })
+    }
+
     /// When the trading day `day` opens, in epoch milliseconds. `None` when
     /// that is outside the range of i64.
     pub fn opens_on(self, zone: &TimeZone<'_>, day: i64) -> Option<i64> {
@@ -1313,6 +1332,67 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 fn weekday_of(days: i64) -> i64 {
     // 1970-01-01 was a Thursday.
     (days + 4).rem_euclid(7)
+}
+
+/// The active short designation recorded by a bundled IANA zone, including
+/// the POSIX footer after its last transition. Fixed-offset spellings that
+/// are absent from the database have no designation.
+///
+/// Read the designation only for formatting. This view uses the bundled
+/// bytes exclusively and leaves the offset reader, its cached representation
+/// and the zone-data-free artifact runtime unchanged.
+#[cfg(feature = "bundled")]
+pub fn bundled_abbreviation(name: &str, utc_seconds: i64) -> Option<&'static str> {
+    let (_, bytes) = bundled_tzif(name)?;
+    let (v1, after_v1) = Header::read(bytes)?;
+    let (header, data) = Header::read(after_v1.get(v1.data_len(4, 8)?..)?)?;
+    if header.leapcnt != 0 || header.typecnt == 0 {
+        return None;
+    }
+    let (times, rest) = split(data, header.timecnt.checked_mul(8)?)?;
+    let (indices, rest) = split(rest, header.timecnt)?;
+    let (types, rest) = split(rest, header.typecnt.checked_mul(6)?)?;
+    let (abbreviations, rest) = split(rest, header.charcnt)?;
+    let (mut low, mut high) = (0, indices.len());
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let at = mid * 8;
+        if be_i64(&times[at..at + 8]) <= utc_seconds {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if low == indices.len() {
+        let (_, rest) = split(rest, header.isstdcnt)?;
+        let (_, rest) = split(rest, header.isutcnt)?;
+        let footer = rest.strip_prefix(b"\n")?.strip_suffix(b"\n")?;
+        if !footer.is_empty() {
+            let rule = Posix::parse(footer)?;
+            let mut cursor = Cursor {
+                text: footer,
+                at: 0,
+            };
+            let mut start = 0;
+            cursor.name()?;
+            if rule.offset_at(utc_seconds) != rule.standard {
+                cursor.hms(24)?;
+                start = cursor.at;
+                cursor.name()?;
+            }
+            let text = core::str::from_utf8(footer.get(start..cursor.at)?).ok()?;
+            return Some(text.trim_start_matches('<').trim_end_matches('>'));
+        }
+    }
+    let kind = if low == 0 {
+        0
+    } else {
+        usize::from(*indices.get(low - 1)?)
+    };
+    let start = usize::from(*types.get(kind * 6 + 5)?);
+    let names = abbreviations.get(start..)?;
+    let end = names.iter().position(|&b| b == 0)?;
+    core::str::from_utf8(names.get(..end)?).ok()
 }
 
 #[cfg(test)]

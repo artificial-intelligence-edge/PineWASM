@@ -167,6 +167,9 @@ when present, it must be strictly increasing and bar-aligned.
 specification (`"24x7"`, `"0930-1600"`) or empty; market data with anything
 else is refused. Higher-timeframe buckets on a non-UTC exchange need the
 session declared (see [exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
+The optional `syminfo.session` string names the active session. Omission
+selects `"regular"`. A supplied string, including a named subsession or
+an empty string, is preserved exactly and does not set trading hours.
 `timeClose` supplies authoritative chart closing instants. `requestTimeClose`
 maps time-based Pine timeframe keys to bar-aligned requested closing instants
 for the chart symbol and requires a complete `timeClose` lane. These clocks

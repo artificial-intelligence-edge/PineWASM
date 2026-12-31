@@ -4,6 +4,9 @@
 
 use pinewasm_hir::CollectionFunc;
 
+mod schur;
+use schur::{real_eigen, Eigenpairs};
+
 /// The `n × n` identity as a row-major `Vec<f64>`.
 pub(crate) fn identity_matrix(n: usize) -> Vec<f64> {
     let mut m = vec![0.0; n * n];
@@ -177,16 +180,34 @@ pub(crate) fn matrix_rank(a: &[f64], rows: usize, cols: usize) -> Option<usize> 
     Some(rank)
 }
 
-/// Whether a square `n × n` row-major matrix is symmetric within `tol`.
-pub(crate) fn is_symmetric(a: &[f64], n: usize, tol: f64) -> bool {
+/// A power of two no larger than `|x|`. It preserves the significands while
+/// scaling: rounding every cell by an arbitrary common divisor can change the
+/// sign of a nearly vanishing two-by-two discriminant.
+fn binary_scale(x: f64) -> f64 {
+    f64::from_bits((x.abs().to_bits() & 0x7ff0_0000_0000_0000).max(f64::MIN_POSITIVE.to_bits()))
+}
+
+fn largest_magnitude(a: &[f64]) -> f64 {
+    a.iter().fold(0.0_f64, |m, x| m.max(x.abs()))
+}
+
+/// The symmetric part of an `n × n` matrix, or `None` when two mirrored cells
+/// differ by more than `tol`.
+fn symmetric_part(a: &[f64], n: usize, tol: f64) -> Option<Vec<f64>> {
+    let mut out = a.to_vec();
     for i in 0..n {
         for j in (i + 1)..n {
-            if (a[i * n + j] - a[j * n + i]).abs() > tol {
-                return false;
+            let (upper, lower) = (a[i * n + j], a[j * n + i]);
+            let gap = lower - upper;
+            if gap.abs() > tol {
+                return None;
             }
+            let mean = upper + gap * 0.5;
+            out[i * n + j] = mean;
+            out[j * n + i] = mean;
         }
     }
-    true
+    Some(out)
 }
 
 /// The transpose of an `ar × ac` row-major matrix `a` (result is `ac × ar`).
@@ -207,11 +228,13 @@ pub(crate) fn transpose(a: &[f64], ar: usize, ac: usize) -> Vec<f64> {
 /// whose COLUMN `k` is the unit eigenvector for eigenvalue `k`.
 ///
 /// Iterations are capped so the routine is deterministic and cannot hang; the
-/// caller has already rejected non-finite cells and non-symmetric input.
-pub(crate) fn jacobi_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+/// caller has already rejected non-finite cells and made the input symmetric.
+fn jacobi_eigen(a: &[f64], n: usize) -> Eigenpairs {
     // `d` accumulates the (rotated) matrix; `v` accumulates the rotations and
     // becomes the eigenvector matrix (columns are eigenvectors).
-    let mut d = a.to_vec();
+    // The thresholds below are absolute, so bring small matrices up to them.
+    let unit = binary_scale(largest_magnitude(a)).min(1.0);
+    let mut d: Vec<f64> = a.iter().map(|x| x / unit).collect();
     let mut v = identity_matrix(n);
     if n == 0 {
         return (Vec::new(), v);
@@ -269,7 +292,7 @@ pub(crate) fn jacobi_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     }
     // Eigenvalues are the diagonal of the rotated matrix.
     let mut idx: Vec<usize> = (0..n).collect();
-    let eig: Vec<f64> = (0..n).map(|i| d[i * n + i]).collect();
+    let eig: Vec<f64> = (0..n).map(|i| d[i * n + i] * unit).collect();
     // Descending order; ties keep the natural index.
     idx.sort_by(|&i, &j| {
         eig[j]
@@ -287,30 +310,249 @@ pub(crate) fn jacobi_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (values, vectors)
 }
 
-/// The Moore-Penrose pseudo-inverse of a `rows × cols` full-rank row-major
-/// matrix via the normal-equations form (exact for full column/row rank):
-/// tall/square (rows ≥ cols) → `(AᵀA)⁻¹Aᵀ`; wide (rows < cols) → `Aᵀ(AAᵀ)⁻¹`.
-/// The `min(rows, cols) × min` Gram matrix inverse reuses the LU inverse, so a
-/// rank-deficient input (singular Gram) returns `None`. Result is `cols × rows`.
-pub(crate) fn pinv_full_rank(a: &[f64], rows: usize, cols: usize) -> Option<Vec<f64>> {
+/// The real eigenvalues (descending) and, for `vectors`, the unit eigenvectors
+/// of an `n × n` matrix with finite cells. `None` when the solver finds no real
+/// decomposition.
+///
+/// The asymmetry that rounding leaves in an inverse or a product grows with
+/// the condition of its inputs, so it can be far above `n * EPSILON`. A
+/// tolerance of `MATRIX_EPS` times the largest cell covers it for large cells.
+/// For cells below one, the absolute tolerance of `matrix.is_symmetric` is
+/// wider. It counts too, up to a thousandth of the largest cell, so that a
+/// matrix of unrelated tiny cells still goes to the nonsymmetric solver.
+/// Rounding can hide the real roots of a matrix that passes only the absolute
+/// test. It gets the symmetric solver instead of an error.
+pub(crate) fn eigenpairs<E>(
+    a: &[f64],
+    n: usize,
+    vectors: bool,
+    charge: impl FnMut(u64) -> Result<(), E>,
+) -> Result<Option<Eigenpairs>, E> {
+    let largest = largest_magnitude(a);
+    let tolerance = (MATRIX_EPS * largest).max(MATRIX_EPS.min(1e-3 * largest));
+    if let Some(s) = symmetric_part(a, n, tolerance) {
+        return Ok(Some(jacobi_eigen(&s, n)));
+    }
+    let pairs = real_eigen(a, n, vectors, charge)?;
+    Ok(pairs.or_else(|| symmetric_part(a, n, MATRIX_EPS).map(|s| jacobi_eigen(&s, n))))
+}
+
+/// Whether `x` proves that the `n × n` matrix `a` is nonsingular. For a
+/// singular `a` the product `a·x` is singular, so every norm of `a·x - I` is
+/// at least one. The test adds a bound on its own rounding, so it never
+/// accepts a singular matrix.
+fn proves_nonsingular(a: &[f64], x: &[f64], n: usize) -> bool {
+    let rounding = (n + 2) as f64 * f64::EPSILON;
+    let mut error = vec![0.0; n * n];
+    let mut size = vec![0.0; n];
+    for (i, (row, out)) in a.chunks_exact(n).zip(error.chunks_exact_mut(n)).enumerate() {
+        out[i] = -1.0;
+        size.fill(1.0);
+        for (&u, line) in row.iter().zip(x.chunks_exact(n)) {
+            for ((e, s), &v) in out.iter_mut().zip(&mut size).zip(line) {
+                *e += u * v;
+                *s += (u * v).abs();
+            }
+        }
+        for (e, s) in out.iter_mut().zip(&size) {
+            *e = e.abs() + rounding * s;
+        }
+    }
+    // Find weights `w` for which each weighted row sum is at most `w / 2`.
+    // They define a norm of the error below one. With fixed weights, a row in
+    // small units next to one in large units could fail the test.
+    let mut weights = vec![1.0_f64; n];
+    for _ in 0..=n {
+        let mut settled = true;
+        for (i, row) in error.chunks_exact(n).enumerate() {
+            let sum: f64 = row.iter().zip(&weights).map(|(e, w)| e * w).sum();
+            if !sum.is_finite() {
+                return false;
+            }
+            if 2.0 * sum > weights[i] {
+                weights[i] = 2.0 * sum;
+                settled = false;
+            }
+        }
+        if settled {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute the Moore-Penrose inverse. `charge` pays for `cells * min(rows,
+/// cols)` units of work and runs before each part of that size.
+///
+/// A nonsingular square matrix gives the result of `matrix.inv`. For every
+/// other matrix the question is whether a small singular value is real or
+/// zero. A full-rank tall matrix satisfies `pinv(A·D) = D⁻¹·pinv(A)` for each
+/// diagonal `D`, so the units of a column must not decide: the columns (the
+/// rows of a wide matrix) get unit length first. If all singular values are
+/// then above the cutoff, the matrix has full rank and the small values come
+/// from the units alone. A column below the pivot limit of `matrix.rank` is
+/// an exception. It counts as rounding residue, not as a small unit. When
+/// either test finds a lower rank, that identity does not hold, and the
+/// decomposition of the unscaled matrix gives the result.
+pub(crate) fn pseudoinverse<E>(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    mut charge: impl FnMut() -> Result<(), E>,
+) -> Result<Option<Vec<f64>>, E> {
     if a.iter().any(|x| !x.is_finite()) {
-        return None;
+        return Ok(None);
     }
-    if rows == 0 || cols == 0 {
-        return Some(vec![0.0; rows * cols]);
+    let scale = largest_magnitude(a);
+    if scale == 0.0 {
+        return Ok(Some(vec![0.0; a.len()]));
     }
-    let at = transpose(a, rows, cols);
-    if rows >= cols {
-        // (AᵀA)⁻¹ Aᵀ, with AᵀA an r×r = cols×cols Gram matrix.
-        let gram = matmul(&at, a, cols, rows, cols); // cols × cols
-        let inv = lu_inverse(&gram, cols)?;
-        Some(matmul(&inv, &at, cols, cols, rows)) // cols × rows
+    if rows == cols {
+        charge()?;
+        if let Some(inverse) = lu_inverse(a, rows) {
+            charge()?;
+            if proves_nonsingular(a, &inverse, rows) {
+                return Ok(Some(inverse));
+            }
+        }
+    }
+    // Work on the taller orientation to keep the rotation matrix no larger
+    // than the input. Each column occupies one contiguous row.
+    let (m, n) = (rows.max(cols), rows.min(cols));
+    let tall = if rows >= cols {
+        transpose(a, rows, cols)
     } else {
-        // Aᵀ (AAᵀ)⁻¹, with AAᵀ an r×r = rows×rows Gram matrix.
-        let gram = matmul(a, &at, rows, cols, rows); // rows × rows
-        let inv = lu_inverse(&gram, rows)?;
-        Some(matmul(&at, &inv, cols, rows, rows)) // cols × rows
+        a.to_vec()
+    };
+    let orient = |out: Vec<f64>| {
+        if rows >= cols {
+            out
+        } else {
+            transpose(&out, n, m)
+        }
+    };
+    charge()?;
+    if matrix_rank(a, rows, cols) == Some(n) {
+        let mut b = tall.clone();
+        // Two divisors per column, because their product can overflow.
+        let mut units = Vec::with_capacity(n);
+        for column in b.chunks_exact_mut(m) {
+            let unit = binary_scale(largest_magnitude(column));
+            let length = column.iter().map(|x| (x / unit).powi(2)).sum::<f64>();
+            let length = length.sqrt();
+            for x in column {
+                *x = *x / unit / length;
+            }
+            units.push((unit, length));
+        }
+        if let Some((mut out, rank)) = jacobi_pseudoinverse(b, m, n, &mut charge)? {
+            if rank == n {
+                for (row, (unit, length)) in out.chunks_exact_mut(m).zip(units) {
+                    for x in row {
+                        *x = *x / length / unit;
+                    }
+                }
+                if out.iter().all(|x| x.is_finite()) {
+                    return Ok(Some(orient(out)));
+                }
+            }
+        }
     }
+    let b = tall.iter().map(|x| x / scale).collect();
+    let Some((mut out, _)) = jacobi_pseudoinverse(b, m, n, charge)? else {
+        return Ok(None);
+    };
+    for x in &mut out {
+        *x /= scale;
+        if !x.is_finite() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(orient(out)))
+}
+
+/// The pseudoinverse and the numerical rank of a matrix with `n` columns of
+/// `m >= n` cells, from a one-sided Jacobi SVD. `b` holds one column after the
+/// other. Its largest singular value must be at least one. Singular values at
+/// or below `m * EPSILON` times the largest count as zero. `None` when the
+/// rotations do not converge.
+fn jacobi_pseudoinverse<E>(
+    mut b: Vec<f64>,
+    m: usize,
+    n: usize,
+    mut charge: impl FnMut() -> Result<(), E>,
+) -> Result<Option<(Vec<f64>, usize)>, E> {
+    let mut v = identity_matrix(n);
+    // Ignore columns below the absolute floor while rotating, then use the
+    // largest measured singular value for the final relative rank decision.
+    let tolerance = m as f64 * f64::EPSILON;
+    let floor = tolerance * tolerance;
+    let mut converged = n == 1;
+    if n > 1 {
+        for _ in 0..64 {
+            charge()?;
+            let mut rotated = false;
+            for p in 0..n {
+                for q in p + 1..n {
+                    let x = &b[p * m..(p + 1) * m];
+                    let y = &b[q * m..(q + 1) * m];
+                    let (mut xx, mut yy, mut xy) = (0.0, 0.0, 0.0);
+                    for (&u, &w) in x.iter().zip(y) {
+                        xx += u * u;
+                        yy += w * w;
+                        xy += u * w;
+                    }
+                    if xx <= floor || yy <= floor || xy.abs() <= tolerance * (xx * yy).sqrt() {
+                        continue;
+                    }
+                    let theta = (yy - xx) / (2.0 * xy);
+                    let t = theta.signum() / (theta.abs() + (1.0 + theta * theta).sqrt());
+                    let c = 1.0 / (1.0 + t * t).sqrt();
+                    let s = t * c;
+                    for (buf, width) in [(&mut b, m), (&mut v, n)] {
+                        for k in 0..width {
+                            let i = p * width + k;
+                            let j = q * width + k;
+                            (buf[i], buf[j]) = (c * buf[i] - s * buf[j], s * buf[i] + c * buf[j]);
+                        }
+                    }
+                    rotated = true;
+                }
+            }
+            if !rotated {
+                converged = true;
+                break;
+            }
+        }
+    }
+    if !converged {
+        return Ok(None);
+    }
+
+    // B = A V contains the left singular vectors multiplied by sigma.
+    // Form V diag(1/sigma²) Bᵀ.
+    charge()?;
+    let norms: Vec<f64> = b
+        .chunks_exact(m)
+        .map(|x| x.iter().map(|u| u * u).sum())
+        .collect();
+    let cutoff = floor * norms.iter().copied().fold(0.0, f64::max);
+    let mut out = vec![0.0; b.len()];
+    let mut rank = 0;
+    for (k, &sigma_sq) in norms.iter().enumerate() {
+        if sigma_sq <= cutoff {
+            continue;
+        }
+        rank += 1;
+        let column = &b[k * m..(k + 1) * m];
+        for (row, &right) in out.chunks_exact_mut(m).zip(&v[k * n..(k + 1) * n]) {
+            let coeff = right / sigma_sq;
+            for (element, &left) in row.iter_mut().zip(column) {
+                *element += coeff * left;
+            }
+        }
+    }
+    Ok(Some((out, rank)))
 }
 
 /// The tolerance for the near-zero / equality comparisons in the matrix
