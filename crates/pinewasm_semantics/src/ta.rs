@@ -879,11 +879,13 @@ impl<'r> Analyzer<'r> {
                     };
                     return Some(TaLengthArg::Dynamic(length));
                 }
-                e0219(
-                    self,
-                    "must be an int literal".to_string(),
-                    "the window size is fixed at compile time",
+                let diag = Diagnostic::error(
+                    codes::E0219,
+                    format!("invalid `{}` length: must be an int literal", func.name),
                 )
+                .with_label(arg.span(), "the window size is fixed at compile time");
+                self.diagnostics.push(Self::with_names_note(diag, arg));
+                None
             }
         }
     }
@@ -2198,9 +2200,7 @@ impl<'r> Analyzer<'r> {
         );
     }
 
-    /// [`Self::e0219`] for an argument without a value at compile time. A call
-    /// that would have one without its argument names gets a note, because the
-    /// names are easy to miss as the reason.
+    /// [`Self::e0219`] for an argument without a value at compile time.
     fn e0219_not_known(
         &mut self,
         func_name: &str,
@@ -2208,17 +2208,23 @@ impl<'r> Analyzer<'r> {
         reason: &str,
         arg: &ast::Expr,
     ) {
-        let mut diag = Diagnostic::error(
+        let diag = Diagnostic::error(
             codes::E0219,
             format!("invalid `{func_name}` argument `{param_name}`: {reason}"),
         )
         .with_label(arg.span(), "this argument is fixed at compile time");
-        if let Some(callee) = Self::folding_call_with_names(arg) {
-            diag = diag.with_note(format!(
+        self.diagnostics.push(Self::with_names_note(diag, arg));
+    }
+
+    /// Add a note to the error for `arg`, which has no value at compile time, when
+    /// it calls a built-in with argument names. They are easy to miss as the reason.
+    fn with_names_note(diag: Diagnostic, arg: &ast::Expr) -> Diagnostic {
+        match Self::folding_call_with_names(arg) {
+            Some(callee) => diag.with_note(format!(
                 "`{callee}` is calculated at compile time only when its arguments have no names"
-            ));
+            )),
+            None => diag,
         }
-        self.diagnostics.push(diag);
     }
 
     /// The first call in a calculation that [`Self::ast_known_int`] or

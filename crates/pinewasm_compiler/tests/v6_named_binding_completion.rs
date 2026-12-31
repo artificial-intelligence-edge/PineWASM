@@ -471,6 +471,11 @@ fn fixed_arguments_need_calls_without_names() {
             "math.max",
         ),
         (
+            "plot(ta.change(close, math.max(number0 = 1, number1 = 2)))",
+            "plot(ta.change(close, math.max(1, 2)))",
+            "math.max",
+        ),
+        (
             "plot(ta.rsi(close, 1 + nz(source = 2)))",
             "plot(ta.rsi(close, 1 + nz(2)))",
             "nz",
