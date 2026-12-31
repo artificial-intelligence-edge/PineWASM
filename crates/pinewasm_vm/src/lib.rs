@@ -4971,6 +4971,25 @@ fn elem_type_of_value(value: &Value) -> Option<ElemType> {
     }
 }
 
+/// What a result without data is. A bool is never `na`, so it is false.
+/// <https://www.tradingview.com/pine-script-docs/language/type-system/#bool>
+pub(crate) fn missing_value(is_bool: bool) -> Value {
+    if is_bool {
+        Value::Bool(false)
+    } else {
+        Value::Na
+    }
+}
+
+/// The script value of a requested number, which holds a bool as `0.0`/`1.0`.
+pub(crate) fn requested_value(value: Option<f64>, is_bool: bool) -> Value {
+    match value {
+        None => missing_value(is_bool),
+        Some(value) if is_bool => Value::Bool(value != 0.0),
+        Some(value) => Value::from_f64(value),
+    }
+}
+
 /// A cell of a numeric slot that holds something else.
 struct NotNumeric;
 
@@ -8134,17 +8153,11 @@ impl Vm {
             });
             self.security_expr_memo.insert(key, series);
         }
-        Ok(self
+        let value = self
             .security_expr_memo
             .get(&key)
-            .and_then(|s| s.get(self.bar).copied().flatten())
-            .map_or(Value::Na, |value| {
-                if expr.result_is_bool() {
-                    Value::Bool(value != 0.0)
-                } else {
-                    Value::from_f64(value)
-                }
-            }))
+            .and_then(|s| s.get(self.bar).copied().flatten());
+        Ok(requested_value(value, expr.result_is_bool()))
     }
 
     fn reserve_compound_memo(&mut self, expr: &HtfExpr, pc: usize) -> Result<usize, RuntimeError> {
@@ -8630,7 +8643,7 @@ impl Vm {
     /// secondary context's own state, distinct from `main`'s. Called once per
     /// HTF bar in ascending order, so each ta slot's history is exactly the
     /// source values of the buckets seen so far. `None` models an HTF-side
-    /// `na` and propagates through arithmetic/comparison.
+    /// `na`: it propagates through arithmetic, and a comparison with it is false.
     // These are the independent state stores needed to evaluate one nested
     // request expression without conflating it with the chart context.
     #[allow(clippy::too_many_arguments)]
@@ -8853,8 +8866,9 @@ impl Vm {
         }
     }
 
-    /// Apply an [`HtfExpr`] binary operator to two optional operands, with
-    /// `na`-propagation. Comparisons use script float tolerance and yield
+    /// Apply an [`HtfExpr`] binary operator to two optional operands.
+    /// Arithmetic on a missing operand is missing. A comparison with one is
+    /// false, as on the chart. Comparisons use script float tolerance and yield
     /// `1.0`/`0.0` (the secondary context is float-typed); this does not add
     /// exact integer representation to that context. Division/remainder by
     /// zero yields a non-finite value, normalized to `na`. The serialized
@@ -8868,7 +8882,10 @@ impl Vm {
         r: Option<f64>,
     ) -> Option<f64> {
         use pinewasm_hir::BinOp;
-        let (l, r) = (l?, r?);
+        let (l, r) = match (l, r) {
+            (Some(l), Some(r)) => (l, r),
+            _ => return op.is_comparison().then_some(0.0),
+        };
         let v = match op {
             BinOp::Add => l + r,
             BinOp::Sub => l - r,
@@ -10800,7 +10817,7 @@ impl Vm {
                 self.reserve_string_bytes(value_bytes, pc)?;
                 let out = match (self.heap.get(h), existing) {
                     (Some(HeapObj::Map { entries, .. }), Some(idx)) => entries[idx].1.clone(),
-                    _ => Value::Na,
+                    _ => missing_value(val_ty == ElemType::Bool),
                 };
                 Ok(out)
             }
@@ -10824,7 +10841,7 @@ impl Vm {
                         let prev = std::mem::replace(&mut entries[idx].1, val);
                         return Ok(prev);
                     }
-                    Ok(Value::Na)
+                    Ok(missing_value(val_ty == ElemType::Bool))
                 } else {
                     self.heap
                         .reserve_growth(h, 1)
@@ -10833,7 +10850,7 @@ impl Vm {
                         entries.push((key, val));
                     }
                     // A new key had no previous value.
-                    Ok(Value::Na)
+                    Ok(missing_value(val_ty == ElemType::Bool))
                 }
             }
 
@@ -10858,7 +10875,7 @@ impl Vm {
                         self.heap.release(1);
                         Ok(v)
                     }
-                    None => Ok(Value::Na),
+                    None => Ok(missing_value(val_ty == ElemType::Bool)),
                 }
             }
 
@@ -11249,7 +11266,7 @@ impl Vm {
             // ---- add_row / add_col ---------------------------------------
             F::MatrixAddRow => {
                 // An `na` index or array is the omitted optional: append, and
-                // fill the new row with `na`.
+                // fill the new row with `na`, or with false in a bool matrix.
                 let idx = if matches!(args[1], Value::Na) {
                     rows as i64
                 } else {
@@ -11305,7 +11322,7 @@ impl Vm {
                     return Err(error);
                 }
                 let new_row = if line_h.is_none() {
-                    vec![Value::Na; width]
+                    vec![missing_value(elem_ty == ElemType::Bool); width]
                 } else {
                     match self.array_line(func, &args[2], elem_ty, pc) {
                         Ok(line) => line,
@@ -11397,7 +11414,7 @@ impl Vm {
                     return Err(error);
                 }
                 let new_col = if line_h.is_none() {
-                    vec![Value::Na; height]
+                    vec![missing_value(elem_ty == ElemType::Bool); height]
                 } else {
                     match self.array_line(func, &args[2], elem_ty, pc) {
                         Ok(line) => line,
@@ -12373,9 +12390,9 @@ impl Vm {
                 Ok(out)
             }
             F::ArrayGet => {
-                // A na index yields na, even on a nonempty array.
+                // A na index selects no cell, even in a nonempty array.
                 if args[1].is_na() {
-                    return Ok(Value::Na);
+                    return Ok(missing_value(elem_ty == ElemType::Bool));
                 }
                 let idx = self.index_arg(func, &args[1], pc)?;
                 let i = self.resolve_access_index(func, idx, len, pc)?;
@@ -13590,9 +13607,10 @@ impl Vm {
             }
 
             // ---- str.* namespace -----------------------------------------
-            // All are na-propagating: any `na` argument yields `na`. String
-            // operands are extracted with `pure_str`; the compiled programs
-            // pass exactly the operand shapes the checker/validator enforce.
+            // Any `na` argument yields `na`, except in the bool tests, which
+            // are false, and in `str.trim`. String operands are extracted with
+            // `pure_str`; the compiled programs pass exactly the operand shapes
+            // the checker/validator enforce.
             // A formatted collection's length is known only once it is
             // written: charge the bytes written, whether or not they fit.
             PureFunc::StrTostring => match (&args[0], args.get(1)) {
@@ -13665,7 +13683,7 @@ impl Vm {
                         PureFunc::StrStartswith => hay.starts_with(needle),
                         _ => hay.ends_with(needle),
                     }),
-                    _ => Value::Na,
+                    _ => missing_value(true),
                 }
             }
             PureFunc::StrPos => match (

@@ -144,6 +144,9 @@ native backend to use WebAssembly values and typed memory lanes:
 | color            | packed `i32` RGBT (whole transparency)            | `0xFFFF_FFFF`       |
 | string/reference | `i32` handle                                     | `-1`                |
 
+A bool of a script is never `na`. The cell `1` marks a slot that has no value yet,
+and an `na` that a program built by hand pushes.
+
 The packed color cell carries exact RGB bytes and a whole transparency
 percentage. It has no room for the identity of the selected input. The
 compiler and the imported host both check how a color input is used. They
@@ -1379,8 +1382,9 @@ read, a timeframe worked out by an expression, and a timeframe no option of whic
 the module can serve. The error's kind, class, site and feature are unchanged.
 A standalone module refuses a true/false result with
 `request.security: the expression uses a true/false result`. Native and
-linked chart modules read that result from the host as a `Bool3` cell,
-preserving missing values between closes with `barmerge.gaps_on`.
+linked chart modules read that result from the host as a `Bool3` cell. It is
+false on a bar without a requested value, also between closes with
+`barmerge.gaps_on`.
 
 A request carries the chart's own bars and none of the other feeds or clocks
 the interpreter's host can supply, which leaves these documented differences
@@ -1469,8 +1473,8 @@ Array elements use one of four lanes: `float` (`f64`), `int` (`i64`), and
 collection calls are the constructors (`array.new_float`/`new_int`/`new_bool`/
 `new_color`, `array.from`), `push`, `get`, `set`, `size`, `shift`, `pop`,
 `first`, `last`, `clear`, and the aggregates `sum`, `avg`, `min`, `max`,
-`stdev` and `variance`. With an `na` index, `get` returns `na` and `set`
-leaves the array unchanged, even when it is empty.
+`stdev` and `variance`. With an `na` index, `get` returns `na`, or `false` from
+a `bool` array, and `set` leaves the array unchanged, even when it is empty.
 The aggregates need an `int` or `float` lane; they skip
 `na` and add in element order, as the interpreter does. The heap is all or
 nothing: one collection call outside this list keeps every heap operation of

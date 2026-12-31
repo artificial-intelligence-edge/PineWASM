@@ -2772,6 +2772,7 @@ pub enum HtfExpr {
     /// Boolean result marker. The secondary evaluator carries booleans as
     /// exact `0.0`/`1.0` cells; this root marker preserves the Pine result type
     /// at the CSIL stack and VM boundary without changing arithmetic nodes.
+    /// A missing result becomes false there.
     BoolResult(Box<HtfExpr>),
     /// A numeric constant (ints already widened to float — the secondary
     /// context is float-only).
@@ -2816,8 +2817,8 @@ pub enum HtfExpr {
     /// Unary negation of a sub-expression.
     Neg(Box<HtfExpr>),
     /// A binary arithmetic/comparison over two sub-expressions. Comparisons
-    /// yield `1.0`/`0.0` (the secondary context is float-typed); an `na`
-    /// operand propagates to `na`.
+    /// yield `1.0`/`0.0` (the secondary context is float-typed). With an `na`
+    /// operand, arithmetic gives `na` and a comparison gives `0.0`.
     Binary {
         op: BinOp,
         /// True when the HIR node was integer-typed (`int OP int -> int`).

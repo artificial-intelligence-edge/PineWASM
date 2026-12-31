@@ -167,8 +167,8 @@ general-purpose target:
   string bytes, and regex work/cache state.
   Deterministic metering is straightforward over CSIL, and
   awkward to retrofit onto native or wasm codegen.
-- **na as a first-class value.** Arithmetic, comparison, and Kleene
-  logic over `na` are opcode semantics, not library calls.
+- **na as a first-class value.** Arithmetic and comparison with `na` are
+  opcode semantics, not library calls.
 
 The CSIL is versioned (`CSIL`, `CSIL_VERSION 2`) and validated before
 execution, so it can serve as a durable artifact: hosts can cache the

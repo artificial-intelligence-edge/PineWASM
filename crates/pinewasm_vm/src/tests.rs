@@ -1572,8 +1572,8 @@ fn if_else_branches_choose_plot() {
 
 #[test]
 fn na_propagates_through_arithmetic_and_comparison() {
-    // close[1] is na on bar 0: na arithmetic → na; na comparison → na
-    // condition → treated as false → else branch.
+    // close[1] is na on bar 0: na arithmetic → na; a comparison with na is
+    // false → else branch.
     let source = "indicator(\"N\")\nd = close - close[1]\nup = d > 0\nplot(up ? d : na)\nplot(up ? na : d * 100)\n";
     let program = compile(source);
     let outcome = run(
@@ -1582,9 +1582,35 @@ fn na_propagates_through_arithmetic_and_comparison() {
         &RunOptions::default(),
     );
     assert!(outcome.errors.is_empty());
-    // Bar 0: d = na → condition na → else → d*100 = na. Bar 1: d=1 → then.
+    // Bar 0: d = na → condition false → else → d*100 = na. Bar 1: d=1 → then.
     assert_eq!(floats(&outcome.plots[0].values), vec![None, Some(1.0)]);
     assert_eq!(floats(&outcome.plots[1].values), vec![None, None]);
+}
+
+/// Inside a requested expression, arithmetic on a missing operand is missing and
+/// a comparison with one is false.
+#[test]
+fn a_requested_comparison_with_a_missing_operand_is_false() {
+    use pinewasm_hir::BinOp;
+    for (lhs, rhs) in [(None, Some(1.0)), (Some(1.0), None), (None, None)] {
+        for op in [
+            BinOp::Lt,
+            BinOp::Le,
+            BinOp::Gt,
+            BinOp::Ge,
+            BinOp::Eq,
+            BinOp::Ne,
+        ] {
+            assert_eq!(
+                super::Vm::htf_binary(op, false, lhs, rhs),
+                Some(0.0),
+                "{op:?}"
+            );
+        }
+        for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Rem] {
+            assert_eq!(super::Vm::htf_binary(op, false, lhs, rhs), None, "{op:?}");
+        }
+    }
 }
 
 #[test]
@@ -1666,11 +1692,11 @@ fn lazy_or_skips_a_stateful_ta_call_in_the_rhs() {
                plot(x ? 1.0 : 0.0)\n";
     let outcome = run_outcome(src, &[1.0, 5.0, 2.0, 6.0], &RunOptions::default());
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
-    // Bar 0: lhs false, rhs runs, change = 1 - na = na → `false or na` = na
-    //   → 0. Bar 1: lhs true, rhs skipped (no slot store) → 1.
+    // Bar 0: lhs false, rhs runs, change = 1 - na = na, and `na > -100` is
+    //   false → 0. Bar 1: lhs true, rhs skipped (no slot store) → 1.
     // Bar 2: lhs false, rhs runs, change = 2 - na(bar 1's unstored cell) =
-    //   na → 0 (eager evaluation would have stored 5.0 on bar 1 and plotted
-    //   1). Bar 3: lhs true → 1.
+    //   na, so false → 0 (eager evaluation would have stored 5.0 on bar 1 and
+    //   plotted 1). Bar 3: lhs true → 1.
     assert_eq!(
         floats(&outcome.plots[0].values),
         vec![Some(0.0), Some(1.0), Some(0.0), Some(1.0)]
@@ -1680,17 +1706,18 @@ fn lazy_or_skips_a_stateful_ta_call_in_the_rhs() {
 #[test]
 fn na_lhs_still_evaluates_rhs_for_kleene_logic() {
     // Short-circuiting only skips the rhs when the lhs alone decides
-    // (`false and`, `true or`). An na lhs must still evaluate the rhs:
-    // `na or true = true`, `na and false = false` (strong Kleene).
+    // (`false and`, `true or`). On bar 0 `close[1]` is na, so `up` is false:
+    // `or` still evaluates the rhs, and `and` skips it. The na-operand rows of
+    // the Kleene tables are checked in `kernel_edges::vm_ops_contracts`.
     let src = "indicator(\"K\")\n\
                up = close > close[1]\n\
                plot(up or close > 0 ? 1 : na)\n\
                plot(up and close < 0 ? 2 : 3)\n";
     let outcome = run_outcome(src, &[5.0, 6.0], &RunOptions::default());
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
-    // Bar 0: up is na; `na or true` = true → 1. Bar 1: true or _ = true.
+    // Bar 0: up is false; `false or true` = true → 1. Bar 1: true or _ = true.
     assert_eq!(floats(&outcome.plots[0].values), vec![Some(1.0), Some(1.0)]);
-    // Bar 0: `na and false` = false → 3. Bar 1: `true and false` = false → 3.
+    // Bar 0: `false and _` = false → 3. Bar 1: `true and false` = false → 3.
     assert_eq!(floats(&outcome.plots[1].values), vec![Some(3.0), Some(3.0)]);
 }
 
@@ -1725,9 +1752,7 @@ fn and_short_circuits_hoisted_rhs_statements_from_an_inlined_udf() {
 
 #[test]
 fn missing_comparison_lhs_selects_false_branch_through_a_hoisted_rhs_desugar() {
-    // Exercise the branch result with supported syntax. This does not assert
-    // whether the intermediate comparison is internally false or missing;
-    // boolean missing-state normalization is not implemented yet.
+    // On bar 0 `close[1]` is na, so both comparisons are false.
     let src = "//@version=6\nindicator(\"K\")\n\
                f(x) =>\n    y = x\n    y > 999999.0\n\
                up = close > close[1]\n\

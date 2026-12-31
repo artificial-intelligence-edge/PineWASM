@@ -803,6 +803,46 @@ plot(last or up[1] ? delta : 0)
     );
 }
 
+/// A bool without data is false in a linked chart.
+#[test]
+fn linked_bools_without_data_are_false() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Missing bools")
+show(bool b) => b ? 1 : not b ? 2 : 3
+string s = na
+m = map.new<int, bool>()
+a = matrix.new<bool>(1, 1, true)
+a.add_row(1)
+plot(show(ta.valuewhen(bar_index == 1, true, 0)))
+plot(show(array.from(true).get(bar_index == 1 ? na : 0)))
+plot(show(str.contains(s, "a")))
+plot(show(m.get(bar_index)))
+plot(show(a.get(1, 0)))
+plot(show(request.security(syminfo.tickerid, "3D", close > 5, barmerge.gaps_on)))
+"#,
+    );
+    let module = compile_chart_wasm_program(&program).expect("a linked chart");
+    let mut data = synthetic_data(4);
+    data.time = Vec::new();
+    let options = RunOptions::default();
+    let chart = run_chart(&module, &program, &data, &options);
+    let reference = run(&program, &data, &options);
+    assert_run_matches(&reference, &chart, 4, "missing bools");
+    let expected = [
+        [2.0, 1.0, 1.0, 1.0],
+        [1.0, 2.0, 1.0, 1.0],
+        [2.0; 4],
+        [2.0; 4],
+        [2.0; 4],
+        // The last bar ends the data, and with it the second requested bar.
+        [2.0, 2.0, 1.0, 1.0],
+    ];
+    for (plot, expected) in reference.plots.iter().zip(expected) {
+        assert_eq!(plot.values, expected.map(Value::Float));
+    }
+}
+
 #[test]
 fn linked_object_elements_keep_their_handle_without_a_typed_consumer() {
     assert_source_matches(

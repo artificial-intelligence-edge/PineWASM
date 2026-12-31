@@ -1055,7 +1055,8 @@ reflects the abort); all three are **verified** (`oob_get_is_structured_error_an
 `oob_set_insert_remove_are_structured_errors`, `pop_on_empty_is_structured_error`,
 `na_method_receiver_is_structured_error`). `na(arr)` on a live array is `false`
 (`na_of_array_works`).
-A missing (`na`) index is distinct: `array.get` returns `na`, and `array.set`
+A missing (`na`) index is distinct: `array.get` returns `na`, or `false` for a
+bool array (**assumed**, from the rule for bools), and `array.set`
 leaves the array unchanged, covered by local regression tests and
 `missing_array_index_returns_na_and_makes_set_inert`.
 
@@ -1139,10 +1140,7 @@ statements run only when the lhs does not short-circuit (**verified** by
 mirror). The result takes the stronger qualifier of its two operands either
 way, so `simple bool b = use and f(3) > 0` is accepted when both sides are fixed
 for the run (**verified** by
-`a_right_side_with_statements_is_as_fixed_as_the_same_value_in_a_variable`). An
-`na` lhs still evaluates the rhs so the strong-Kleene combine below
-can decide (**verified** by `na_lhs_still_evaluates_rhs_for_kleene_logic`; this
-records the compiler's existing behavior.
+`a_right_side_with_statements_is_as_fixed_as_the_same_value_in_a_variable`).
 The ternary `?:` is lazy: a ternary with a non-literal arm lowers
 to branch blocks joined through a hidden result slot, so only the selected
 arm runs (**verified** by `ternary_does_not_advance_unselected_ta_state` and
@@ -1162,23 +1160,27 @@ refer to `crates/pinewasm_vm/src/tests.rs` unless noted.
 | mixed int/float arithmetic, comparison, equality | int side promoted to float (explicit compile-time coercion)                      | **verified**: `mixed_division_is_float`, `int_comparisons_and_mixed_comparisons`                                                                                                                                              |
 | `< <= > >= == !=` with a missing numeric operand | result is `false` | VM: `missing_numeric_comparisons_are_false_in_v6`; native Wasm: `missing_numeric_comparisons_return_false_in_compiled_wasm`. All six operators, int/float and either/both operands missing. |
 | `< <= > >=` on ints                              | exact i64 comparison                                                             | **verified**: `int_comparisons_and_mixed_comparisons`, `bar_index_is_int_and_supports_modulo`                                                                                                                                 |
-| `== !=` with an `na` operand                     | result is `na`                                                                   | assumed (implemented in `CmpEq`/`CmpNe`; no dedicated test)                                                                                                                                                                   |
-| `and`                                            | `false and x = false`; `true and true = true`; otherwise (`na` involved) `na`    | **verified**: `logic_follows_kleene_semantics` (`na and true = na`)                                                                                                                                                           |
-| `or`                                             | `true or x = true`; `false or false = false`; otherwise (`na` involved) `na`     | **verified**: `logic_follows_kleene_semantics` (`na or true = true`)                                                                                                                                                          |
-| `not na`                                         | `na`                                                                             | assumed                                                                                                                                                                                                                       |
-| `if` condition is `na`                           | treated as false: the else branch (if any) runs                                  | **verified**: `na_propagates_through_arithmetic_and_comparison`, `logic_follows_kleene_semantics`                                                                                                                             |
-| `?:` condition is `na`                           | treated as false: `SELECT` pushes the else value (assumed, consistent with `if`) | **verified**: `ternary_na_condition_selects_the_else_branch`                                                                                                                                                                  |
+| `== !=` with an `na` operand of any type | result is `false` | **verified**: `missing_numeric_comparisons_are_false_in_v6`, `a_requested_comparison_with_a_missing_operand_is_false` |
+| `and` | `false and x = false`; `true and true = true` | **verified**: `logic_follows_kleene_semantics` |
+| `or` | `true or x = true`; `false or false = false` | **verified**: `logic_follows_kleene_semantics` |
+| `not` of a bool without data | `true`: the bool is `false` | **verified**: `a_bool_without_data_is_false` (`crates/pinewasm_compiler/tests/missing_bools.rs`) |
+| `if` condition without data | false: the else branch (if any) runs | **verified**: `na_propagates_through_arithmetic_and_comparison`, `logic_follows_kleene_semantics` |
+| `?:` condition without data | false: the else value | **verified**: `ternary_na_condition_selects_the_else_branch` |
 | plotting `na`                                    | the bar's plot cell is `null` in output                                          | **verified**: `core_example_produces_na_2_minus1`, `golden_close_difference_example`                                                                                                                                                 |
 | non-finite market data                           | reads as `na`                                                                    | **verified**: `non_finite_market_data_reads_as_na`                                                                                                                                                                            |
 
-The `and`/`or` rules are Kleene three-valued logic: `na` behaves as
-"unknown", so an operand that already determines the result (`false`
-for `and`, `true` for `or`) wins regardless of the other side.
+A bool of a compiled script is never `na`
+([below](#bools-without-data)). A program that is built by hand can
+still push an `na` where a bool is expected. There `and` and `or` are Kleene
+three-valued logic: `na` behaves as "unknown", so an operand that already
+determines the result (`false` for `and`, `true` for `or`) wins regardless of the
+other side, and otherwise the result is `na`. `not na` is `na`, and a condition
+that is `na` counts as false.
 
 ### Pure builtins and na
 
-Every `CALL_PURE` function propagates `na` — any `na` argument produces
-an `na` result — with two deliberate exceptions whose purpose _is_ `na`:
+A `CALL_PURE` function propagates `na` — any `na` argument produces
+an `na` result — with these exceptions:
 
 - `na(x)` pushes a plain bool (`true` iff `x` is `na`), never `na`
   itself — **verified by test** `na_function_on_history_and_literals`.
@@ -1186,6 +1188,11 @@ an `na` result — with two deliberate exceptions whose purpose _is_ `na`:
   replacement; the compiler materializes the typed default (`0`, `0.0`,
   `false`) when the replacement is omitted — **verified by test**
   `nz_replaces_na_per_type`.
+- `bool(x)`, `str.contains`, `str.startswith` and `str.endswith` push `false`,
+  since a bool is never `na` — **verified by tests** `cast_bool_semantics` and
+  `a_string_test_on_a_missing_string_is_false`
+  (`crates/pinewasm_compiler/tests/missing_bools.rs`).
+- `str.trim` pushes an empty string.
 
 Domain errors are not runtime errors: `math.sqrt(-1)`, `math.log(0)`,
 `math.asin(2)`, and float overflow produce non-finite raw results that
@@ -2229,7 +2236,8 @@ selector.
 - **`gaps`.** `barmerge.gaps_off` (default) repeats the last completed HTF value
   on intermediate chart bars. `barmerge.gaps_on` emits when a requested bucket
   first becomes visible: at confirmation with lookahead_off, or at the first
-  chart bar of the bucket with lookahead_on. Other chart bars yield `na`
+  chart bar of the bucket with lookahead_on. Other chart bars yield `na`, or
+  `false` for a bool
   (`security_close_weekly_gaps_off_lookahead_off_repeats_completed_htf_close`,
   `security_close_weekly_gaps_on_yields_na_between_closes`).
 - **`lookahead`.** `barmerge.lookahead_off` (default) exposes only COMPLETED HTF
@@ -2574,8 +2582,10 @@ tracks the _weekly_ closes 106/113/118, not the daily closes; asserted in
 `security_compound_sma_executes_over_weekly_closes`), producing one value per
 bucket, then maps back per chart bar through the same `gaps`/`lookahead`
 back-mapping as the plain-series path. The whole back-mapped series is memoized
-per site per run. `na` propagates through arithmetic/comparison; comparisons
-yield `1.0`/`0.0` (the secondary context is float-typed).
+per site per run. `na` propagates through arithmetic. A comparison yields
+`1.0`/`0.0` (the secondary context is float-typed), and `0.0` when an operand is
+`na`, so `(close[1] > 1) == (close > 1)` compares two bools on the first requested
+bar as well.
 
 **Verified subset.** OHLCV/derived price reads; int/float literals; unary neg;
 binary arithmetic (`+ - * / %`) and comparison (`< <= > >= == !=`); the
@@ -3167,7 +3177,30 @@ static or dynamic reads, including compound-expression history. Evidence:
 `unavailable_boolean_history_returns_false_in_v6` (VM) and
 `unavailable_boolean_history_matches_compiled_wasm` (compiled Wasm), covering
 user variables, built-ins, and compound expressions on the first three bars.
-This does not prove unmatched conditional branches or collection defaults.
+
+### Bools without data
+
+Every other bool result without data is `false` too, since
+[a bool is never `na`](https://www.tradingview.com/pine-script-docs/language/type-system/#bool).
+The code that produces the value makes it `false`:
+
+- `ta.valuewhen` of a bool before enough occurrences exist;
+- `map.get` and `map.remove` of a missing key and `map.put` of a new one, in a
+  map with bool values;
+- the cells of a line that `matrix.add_row` or `matrix.add_col` adds to a bool
+  matrix without an array. They are stored as `false`;
+- `array.get` with an `na` index on a bool array;
+- `str.contains`, `str.startswith` and `str.endswith` with an `na` string;
+- `request.security` of a bool before the first requested value and on a gap bar
+  of `barmerge.gaps_on`, on history and on live ticks. This includes each bool of
+  a tuple. A number beside it stays `na`.
+
+The reference says `na` in general for a missing map key, a matrix line without
+an array and a gap. `false` for a bool there follows from the rule for bools.
+Evidence: `crates/pinewasm_compiler/tests/missing_bools.rs`,
+`a_requested_bool_without_a_value_is_false_on_a_tick`
+(`crates/pinewasm_compiler/tests/request_live_ticks.rs`) and
+`native_bools_without_data_are_false` (`crates/pinewasm_aot/tests/differential.rs`).
 
 
 The current language regression indicator includes fractional-alpha colors and

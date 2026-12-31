@@ -668,6 +668,60 @@ fn a_tree_and_a_program_take_the_same_bar_for_a_live_one() {
     }
 }
 
+/// A requested bool is false on each tick on which the request has no value. The
+/// number that the same request gives decides what it must be.
+#[test]
+fn a_requested_bool_without_a_value_is_false_on_a_tick() {
+    let data = chart(60);
+    let mut source = String::from(
+        "//@version=6\nindicator(\"t\")\nf() =>\n    var float kept = na\n    kept := close\n    kept > 115\n",
+    );
+    for mode in ["", ", barmerge.gaps_on"] {
+        for value in ["close > 115", "f()"] {
+            source += &format!(
+                "plot(request.security(syminfo.tickerid, \"20\", close{mode}))\nb{0} = request.security(syminfo.tickerid, \"20\", {value}{mode})\nplot(b{0} ? 1 : not b{0} ? 2 : 3)\n",
+                source.len()
+            );
+        }
+    }
+    let program = program(&source);
+    assert_eq!(program.request_programs.len(), 2);
+    let mut seen = [0; 3];
+    for history in [2, 3, 33, 34, 35, 36] {
+        let ticks = ticks(&data, history..history + 10);
+        let mut session =
+            IncrementalSession::new(&program, &truncated(&data, history), &RunOptions::default())
+                .expect("a session");
+        for tick in &ticks {
+            let live = plotted(&session.advance(std::slice::from_ref(tick)));
+            for pair in live.chunks(2) {
+                for (number, shown) in pair[0].iter().zip(&pair[1]) {
+                    let expected = match number {
+                        Some(number) if *number > 115.0 => 1.0,
+                        _ => 2.0,
+                    };
+                    seen[number.map_or(0, |_| expected as usize)] += 1;
+                    assert_eq!(*shown, Some(expected), "{history}: {tick:?}");
+                }
+            }
+        }
+        // What a run over the same bars gives.
+        let bars = history + 10;
+        let whole = plotted(&run_program(
+            &program,
+            &truncated(&data, bars),
+            &RunOptions::default(),
+        ));
+        for pair in whole.chunks(2) {
+            for (number, shown) in pair[0].iter().zip(&pair[1]) {
+                let above = number.is_some_and(|number| number > 115.0);
+                assert_eq!(*shown, Some(if above { 1.0 } else { 2.0 }));
+            }
+        }
+    }
+    assert!(seen.iter().all(|&seen| seen > 20), "{seen:?}");
+}
+
 /// The bars of `data` but those with a number in `gone`.
 fn without(data: &MarketData, gone: &[usize]) -> MarketData {
     let kept = |bar: &usize| !gone.contains(bar);

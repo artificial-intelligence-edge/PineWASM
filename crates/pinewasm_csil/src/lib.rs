@@ -771,7 +771,8 @@ pub enum CsilInstr {
     /// `pinewasm_vm::resample` and docs/runtime.md, "secondary contexts").
     /// Metering: costs 1 unit (the VM memoizes the whole back-mapped series per
     /// site per run). Pushes **bool** when the tree has an `HtfExpr::BoolResult`
-    /// root, otherwise **float**. An HTF gap or `na` sub-result reads `na`.
+    /// root, otherwise **float**. An HTF gap or `na` sub-result reads `na`, or
+    /// false for a bool.
     ///
     /// A `selector` names the host's series for a symbol that is worked out in
     /// the run. The tree then runs when that symbol is the chart's.
@@ -1025,8 +1026,8 @@ pub enum CsilInstr {
     /// Metering: costs 1 unit.
     Select,
 
-    // Comparison (na-propagating; push bool). Numeric-polymorphic: int-int
-    // compares exactly, float-float as f64, mixed promotes the int side.
+    // Comparison (push bool; false with an na operand). Numeric-polymorphic:
+    // int-int compares exactly, float-float as f64, mixed promotes the int side.
     CmpGt,
     CmpGe,
     CmpLt,

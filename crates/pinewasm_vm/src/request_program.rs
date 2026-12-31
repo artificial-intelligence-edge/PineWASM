@@ -21,6 +21,7 @@ use pinewasm_mir::{heap::Heap, Value};
 use pinewasm_tz::{DaySession, SessionShape};
 
 use crate::{
+    missing_value,
     resample::{self, CalendarAlignment, FeedScan, Gaps, HtfBar, Lookahead, Resampled},
     session::{timeframe_from_seconds, timeframe_in_seconds},
     value_as_f64, GcThresholds, MarketData, RunOptions, RuntimeError, RuntimeErrorKind,
@@ -721,7 +722,7 @@ impl Vm {
             .get(read.program as usize)
             .and_then(|request| request.outputs.get(output as usize));
         let value = match (value, lane) {
-            (None, _) => Value::Na,
+            (None, lane) => missing_value(lane == Some(&Lane::Bool)),
             (Some(value), Some(Lane::I64)) if value.abs() >= INEXACT_INTS => {
                 return Err(self.fail(
                     RuntimeErrorKind::Unsupported,

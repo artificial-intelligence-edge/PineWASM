@@ -678,7 +678,8 @@ lexicographic ordering, so `<`/`<=`/`>`/`>=` on strings are rejected
 `str.replace`, `str.replace_all`, `str.contains`, `str.startswith`,
 `str.endswith`, `str.pos`, `str.upper`, `str.lower`, `str.trim`, `str.repeat`,
 `str.match`, `str.split`, and `str.format_time`. All are na-propagating, except
-`str.trim`, which returns an empty string for `na`. String
+`str.trim`, which returns an empty string for `na`, and `str.contains`,
+`str.startswith` and `str.endswith`, which return `false`. String
 length/position count Unicode **code points**; `str.upper`/`str.lower` change
 ASCII letters only. Notable subsets and limits (also tracked in
 `docs/pine-v6-coverage.md`): `str.format` handles plain `{N}` index placeholders
@@ -821,8 +822,7 @@ Binding powers, loosest to tightest (higher binds tighter):
   never faults on an empty array. Both operands contribute to the result
   qualifier. A read of a persistent variable on the skipped side can make
   the result a series, even though no write on that side runs.
-  An `na` lhs still evaluates the rhs and
-  combines with strong-Kleene three-valued logic — see
+  An operand is never `na`: a bool without data is `false` — see
   [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules) and
   [`runtime.md`](runtime.md#na-semantics).
 - Postfix call and history bind tightest and may chain syntactically
@@ -1395,12 +1395,11 @@ loops; the compiler currently reports `E0250` because it does not lower them.
   the magnitude is 1. A zero or negative explicit step compiles but aborts
   at runtime on the first executed bar with a `UserError` saying the step
   must be greater than zero.
-- An `na` bound makes the loop's comparison `na`, which — like an `na` `if`
-  condition — is treated as false, so the loop exits (assumed, consistent
-  with `if`).
+- An `na` bound makes the loop's comparison false, so the loop exits
+  (assumed).
 
 **`while` loop** — `while cond` runs its body while `cond` is `true`. The
-condition must be `bool` (`E0208`, like `if`; an `na` condition is treated as
+condition must be `bool` (`E0208`, like `if`; a condition without data is
 false and stops the loop) and is re-checked every iteration. A user function or
 method that the condition calls runs again for every check, and its effects
 happen in source order with the rest of the condition
@@ -2500,7 +2499,7 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `ta.crossover(a, b)` / `ta.crossunder(a, b)` | **bool** | True when `a > b` on this bar and `a <= b` on the previous one (crossunder: mirrored). Plain false — never `na` — on the first bar or when any of the four values is `na` (*assumed*). |
 | `ta.cross(a, b)` | **bool** | `crossover or crossunder`. |
 | `ta.barssince(condition)` | **int** | Bars since the condition was last true (0 on a true bar); `na` until it has ever been true. |
-| `ta.valuewhen(condition, source, occurrence)` | float, int, bool, or color, matching `source` | The `source` value captured on the `occurrence`-th most recent bar where `condition` was true (0 = most recent); `na` until enough occurrences exist. A captured `na` source stays `na`. The int path uses an f64 state cell, so integer values above 2^53 are not exact. |
+| `ta.valuewhen(condition, source, occurrence)` | float, int, bool, or color, matching `source` | The `source` value captured on the `occurrence`-th most recent bar where `condition` was true (0 = most recent); `na` until enough occurrences exist, or `false` for a bool `source`. A captured `na` source stays `na`. The int path uses an f64 state cell, so integer values above 2^53 are not exact. |
 | `ta.linreg(source, length, offset)` | float | Least-squares line over the window (x = 0 oldest .. length−1 newest), evaluated at `x = length − 1 − offset`. `length` 1 has an undefined slope → `na` (*assumed*). |
 | `ta.rising(source, length)` / `ta.falling(source, length)` | **bool** | True when the current value is greater/less than **every** one of the previous `length` values (compared with every value in the window, not bar-to-bar monotonicity). Plain false — never `na` — during warm-up or when the window holds an `na` (*assumed*). |
 | `ta.cci(source, length)` | float | `(source − sma) / (0.015 · dev)` with `dev` the mean absolute deviation; a flat window (`dev` 0) is `na`. |
@@ -3116,16 +3115,19 @@ and `chart.point` values by
 
 | Function | Result | Notes |
 |---|---|---|
-| `map.put(id, key, value)` | `V` | Insert or overwrite; returns the **previous** value for `key`, or `na` if new. An overwrite keeps the key's insertion position. int→float value/key widening only (`E0234` otherwise). Value-producing, so a bare `map.put(...)` statement warns `W0002`. |
-| `map.get(id, key)` | `V` | The value for `key`, or `na` if absent. |
+| `map.put(id, key, value)` | `V` | Insert or overwrite; returns the **previous** value for `key`, or `na` if new (`false` in a map with bool values). An overwrite keeps the key's insertion position. int→float value/key widening only (`E0234` otherwise). Value-producing, so a bare `map.put(...)` statement warns `W0002`. |
+| `map.get(id, key)` | `V` | The value for `key`, or `na` if absent (`false` in a map with bool values). |
 | `map.contains(id, key)` | `bool` | Membership test. |
-| `map.remove(id, key)` | `V` | Remove `key`; returns the removed value, or `na` if absent. |
+| `map.remove(id, key)` | `V` | Remove `key`; returns the removed value, or `na` if absent (`false` in a map with bool values). |
 | `map.size(id)` | `int` | Entry count. |
 | `map.clear(id)` | void | Remove all entries. |
 | `map.keys(id)` | `array<K>` | The keys, **in insertion order**. |
 | `map.values(id)` | `array<V>` | The values, **in insertion order**. |
 | `map.copy(id)` | `map<K, V>` | A shallow copy; mutating it leaves the source untouched. |
 | `map.put_all(dest, src)` | void | Copy every entry of `src` into `dest`, overwriting on key collision. Both maps must share key/value types (`E0234`). |
+
+The reference says `na` for a missing key in general. `false` for a bool value is
+**assumed**: it follows from the rule that [a bool is never `na`](https://www.tradingview.com/pine-script-docs/language/type-system/#bool).
 
 A key or value argument whose type does not match the map's key/value type is
 `E0234`; a non-map receiver is `E0235`. A map holds at most 50 000 pairs; growing
@@ -3170,13 +3172,13 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 
 | Function | Result | Notes |
 |---|---|---|
-| `matrix.new_<T>([rows[, columns[, initial_value]]])` | `matrix<T>` | Fresh matrix; dimensions default to zero and cells default to `na`. A supplied `initial_value` must be compatible with `T`. |
+| `matrix.new_<T>([rows[, columns[, initial_value]]])` | `matrix<T>` | Fresh matrix; dimensions default to zero and cells default to `na`, or to `false` in a bool matrix. A supplied `initial_value` must be compatible with `T`. |
 | `matrix.get(id, row, column)` | `T` | Cell accessor (bounds-checked). |
 | `matrix.set(id, row, column, value)` | void | Overwrite a cell (bounds-checked). |
 | `matrix.rows(id)` / `matrix.columns(id)` / `matrix.elements_count(id)` | `int` | Shape queries (`elements_count = rows * columns`). |
 | `matrix.fill(id, value[, from_row[, to_row[, from_column[, to_column]]]])` | void | Fill the whole matrix when bounds are omitted, or the half-open rectangular subrange `[from_row, to_row) × [from_column, to_column)` selected by the supplied prefix of bounds; pinned by [`matrix_fill_honors_its_row_and_column_bounds`](../crates/pinewasm_vm/src/tests.rs). |
 | `matrix.copy(id)` | `matrix<T>` | New, independently mutable matrix with shallow-copied cells. The VM copies a reference-valued cell as its handle. User-defined cells are constructible from source (`matrix.new<MyType>()`), but no test runs `matrix.copy` over reference-valued cells. |
-| `matrix.add_row(id, row, array<T>)` / `matrix.add_col(id, column, array<T>)` | void | Insert a line from an array (length must match the opposite dimension). An omitted or `na` index appends, and an omitted or `na` array inserts a line of `na`. |
+| `matrix.add_row(id, row, array<T>)` / `matrix.add_col(id, column, array<T>)` | void | Insert a line from an array (length must match the opposite dimension). An omitted or `na` index appends, and an omitted or `na` array inserts a line of `na`, or of `false` in a bool matrix (**assumed**, from the rule that [a bool is never `na`](https://www.tradingview.com/pine-script-docs/language/type-system/#bool)). |
 | `matrix.remove_row(id, row)` / `matrix.remove_col(id, column)` | `array<T>` | Mutate `id` and return the removed line. The explicit index is currently required; the optional-index form is deferred. Discarding the returned array is allowed without `W0002`. |
 | `matrix.swap_rows(id, a, b)` / `matrix.swap_columns(id, a, b)` | void | Swap two lines. |
 | `matrix.reverse(id)` | void | Reverse the element order across both axes. |
@@ -3452,19 +3454,19 @@ status.
    before bar 0, yields `false` for Boolean results and `na` otherwise.
    A nonnumeric offset is `E0210`. Negative-offset and `na`-offset behavior
    remains **assumed**, with existing tests pinning the local behavior.
-3. **`and`/`or` short-circuit, with Kleene three-valued `na` logic on top.** The rhs is skipped exactly when the lhs alone decides
+3. **`and`/`or` short-circuit, and [a bool is never `na`](https://www.tradingview.com/pine-script-docs/language/type-system/#bool).** The rhs is skipped exactly when the lhs alone decides
    (`false and …`, `true or …`), so a guarded rhs never runs — its runtime
    faults (an out-of-bounds `array.get` behind a size guard) never fire and
    its stateful `ta.*` calls do not execute on skipped bars (the behavior
-   W0008 warns about). PineWASM booleans can hold `na`: an `na` lhs is legal and
-   still evaluates the rhs so the strong-Kleene combine can decide
-   (`false and na` is `false`, `true or na` is `true`, `na and false` is
-   `false`, `na or true` is `true`, otherwise `na`).
-4. **Comparing against `na` yields `na`** (not `false`), keeping unknowns
-   explicit instead of silently collapsing them to a boolean.
-5. **An `if` condition that evaluates to `na` is treated as false** (the
-   branch is not taken), which avoids aborting the bar for undefined
-   conditions.
+   W0008 warns about). A bool result without data is `false`, so `not` of it is
+   `true`. Examples are a missing key of a map with bool values, `ta.valuewhen`
+   of a bool before its first occurrence, a string test on a missing string, and a
+   requested bool on a bar without a value. See
+   [`runtime.md`](runtime.md#bools-without-data) for all of them.
+4. **Comparing with `na` yields `false`**, for all six operators, also `!=`
+   and also inside a requested expression. Use `na(x)` to test for `na`.
+5. **An `if` condition without data is false** (the branch is not taken), as
+   every bool without data is.
 6. **Division by zero, any non-finite float result, and any int overflow
    produce `na`** so NaN/±Inf and wrapped integers never enter the value
    domain and every "no meaningful value" state funnels through one
