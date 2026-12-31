@@ -596,8 +596,8 @@ impl<'r> Analyzer<'r> {
                 ok = false;
                 continue;
             };
-            let point = self.analyze_expr(arg);
             let point_ty = Type::Object(DrawKind::Point.type_name().to_string());
+            let point = self.analyze_expr_expecting(arg, Some(&point_ty));
             if point.ty.is_error() {
                 ok = false;
                 continue;

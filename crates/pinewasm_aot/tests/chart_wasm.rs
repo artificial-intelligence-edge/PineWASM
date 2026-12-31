@@ -1909,15 +1909,18 @@ fn a_runtime_error_is_the_interpreters() {
     }
 }
 
-/// A setter whose drawing or point is a bare `na` stops both engines at the
-/// same instruction.
+/// A setter whose drawing or point is a bare `na`, or a constructor with such
+/// a point, stops both engines at the same instruction.
 #[test]
-fn a_setter_on_a_bare_na_stops_like_the_interpreter() {
+fn a_bare_na_drawing_or_point_stops_like_the_interpreter() {
     for call in [
         "line.set_x1(na, 1)",
         "box.set_lefttop(na, 1, 2.0)",
         "table.cell(na, 0, 0, \"x\")",
         "label.set_point(label.new(bar_index, close), na)",
+        "line.new(first_point=na, second_point=na)",
+        "label.new(point=na)",
+        "box.new(chart.point.now(1.0), na)",
     ] {
         let source = format!(
             "//@version=6\nindicator(\"Missing\")\nif bar_index == 5\n    {call}\nplot(close)\n"

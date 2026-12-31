@@ -206,6 +206,50 @@ fn point_setters_take_a_bare_na_point() {
 }
 
 #[test]
+fn point_constructors_take_a_bare_na_point() {
+    for (typed, bare) in [
+        (
+            "line.new(first_point=p, second_point=p)",
+            "line.new(first_point=na, second_point=na)",
+        ),
+        ("line.new(q, p)", "line.new(q, na)"),
+        ("line.new(q, p)", "line.new(q, (na))"),
+        ("line.new(q, p)", "line.new(q, close > 11 ? na : na)"),
+        ("label.new(point=p)", "label.new(point=na)"),
+        (
+            "label.new(text=\"x\", point=p)",
+            "label.new(text=\"x\", point=na)",
+        ),
+        (
+            "box.new(top_left=p, bottom_right=q)",
+            "box.new(top_left=na, bottom_right=q)",
+        ),
+        ("box.new(q, p)", "box.new(q, na)"),
+    ] {
+        let points = "chart.point p = na\nq = chart.point.now(1.0)\n";
+        for call in [typed, bare] {
+            let body = format!("{points}{call}\nplot(close)\n");
+            assert_stopped(&body, &run_body(&body));
+            // A call that never runs does not stop the script.
+            let body = format!("{points}if close < 0\n    {call}\nplot(close)\n");
+            assert_ran(&body, &run_body(&body));
+        }
+    }
+}
+
+#[test]
+fn a_constructor_point_of_another_type_is_still_refused_once() {
+    for call in [
+        "label.new(point=1)",
+        "line.new(chart.point.now(1.0), close > 11 ? 1 : na)",
+        "box.new(top_left=chart.point.now(1.0), bottom_right=line(na))",
+    ] {
+        let run = run_body(&format!("{call}\nplot(close)\n"));
+        assert_eq!(error_codes(&run), ["E0237"], "{call}");
+    }
+}
+
+#[test]
 fn a_receiver_of_another_type_is_still_refused_once() {
     for call in [
         "line.delete(1)",

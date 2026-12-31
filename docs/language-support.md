@@ -762,7 +762,11 @@ positions are inferable:
   type (float for the numeric parameters of `plot`, `ta.*`, and the
   `math.*`/`nz` family): `plot(na)` is a float `na`; `nz(na)` is `0.0`.
   The object of a drawing function works the same way: `line.delete(na)`
-  deletes an `na` line, which does nothing.
+  deletes an `na` line, which does nothing. A `chart.point` argument of
+  `line.new`, `label.new` and `box.new` can be a bare `na` when the call
+  shows that it takes points: `label.new(point=na)`, or `line.new(p, na)`
+  with a point `p`. A first positional `na`, as in `line.new(na, na)`,
+  selects the form with coordinates.
 - **A binary operand whose sibling types** — `na` adopts the other
   operand's type: `close + na` is float, `1 + na` is int (value `na`),
   `s == na` compares strings when `s` is a string. The logical operators
@@ -781,7 +785,9 @@ positions are inferable:
   (`close > 0 ? close : na` is float, `c ? na : 2` is int). When **both**
   branches are `na`, the surrounding context's expected type applies, as
   for a parenthesized `na`: `plot(c ? na : na)` is float, while
-  `x = c ? na : na` is `E0220` on each side.
+  `x = c ? na : na` is `E0220` on each side. A ternary that has only `na`
+  values does not take a type as the branch of another ternary:
+  `plot(c ? na : d ? na : na)` is `E0220`.
 
 Everywhere else — an *unannotated* declaration `x = na`, a `var`
 initializer without an annotation, a bare `na` statement, unary `-na`, an
@@ -2157,8 +2163,10 @@ handle, so a `<ns>.new(...)` receiver is never re-registered):
   `tooltip`/`text_font_family`/`text_formatting`; their single-field setters (`box.set_text`,
   `label.set_tooltip`, …) surface in the corresponding `drawings.*` DTO.
 
-An `na` receiver (or, for the point setters, an `na` point) is a structured
-runtime error, never a panic.
+For the setters, an `na` receiver (or, for the point setters, an `na` point) is
+a structured runtime error, never a panic. `line.get_price` on an `na` line
+returns `na`. An `na` point in `line.new`, `label.new` or `box.new` is the same
+runtime error as in a point setter.
 
 **Additional drawing namespaces.** Three further stateful namespaces
 reuse the same heap-reference-object model, live registry, GC, and
