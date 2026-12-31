@@ -835,6 +835,32 @@ fn a_stateful_call_that_would_run_for_every_check_is_e0222() {
             "timeframe.change(\"5\")",
         ),
         (
+            // Each check would count the bar once more. `ta.vwap` reads its
+            // day in statements of their own, as `ta.vwap(close)` does.
+            "ta.vwap that only some checks reach",
+            "int i = 0\nwhile i < 2 and close > ta.vwap\n    i += 1\nplot(i)",
+            "stateful `ta.vwap`",
+            "ta.vwap",
+        ),
+        (
+            "ta.vwap in one arm of a conditional",
+            "int i = 0\nwhile (i < 2 ? close >= ta.vwap : false)\n    i += 1\nplot(i)",
+            "stateful `ta.vwap`",
+            "ta.vwap",
+        ),
+        (
+            "ta.vwap after an or",
+            "int i = 0\nwhile not (i >= 2 or close < ta.vwap)\n    i += 1\nplot(i)",
+            "stateful `ta.vwap`",
+            "ta.vwap",
+        ),
+        (
+            "ta.vwap of a source without an anchor",
+            "int i = 0\nwhile i < 2 and close > ta.vwap(close)\n    i += 1\nplot(i)",
+            "stateful `ta.vwap`",
+            "ta.vwap(close)",
+        ),
+        (
             "history of an expression that changes in the loop",
             "over(x) =>\n    before = (close - x)[1]\n    before > 0\nint i = 0\nwhile over(i)\n    i += 1\nplot(i)",
             "history of an expression",

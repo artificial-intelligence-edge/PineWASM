@@ -2466,6 +2466,42 @@ fn ta_vwap_overloads_allocate_the_expected_engine_states() {
     );
 }
 
+/// The variable is the anchored call over `hlc3` with a daily start of its
+/// own. No diagnostic names `timeframe.change`, which the script does not call.
+#[test]
+fn ta_vwap_variable_is_an_anchored_call_over_hlc3() {
+    let (dump, diagnostics) = check("indicator(\"VW\")\nplot(ta.vwap)\n");
+    assert!(diagnostics.is_empty(), "diagnostics: {diagnostics:?}");
+    let parsed = parse("indicator(\"VW\")\nplot(ta.vwap)\n");
+    let states = analyze(&parsed.program).hir.ta_states;
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].func, pinewasm_hir::TaFunc::VwapAnchored);
+    assert!(states[0].params.is_empty());
+    let call = dump.split_once("ta.vwap state0").expect("the call").1;
+    let hlc3 = call.find("hlc3").expect("the source");
+    assert!(hlc3 < call.find("%tfc0").expect("the anchor"), "{dump}");
+
+    let (_, diagnostics) = check("indicator(\"VW\")\nplot(bar_index > 1 ? ta.vwap : na)\n");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code.as_deref(), Some("W0004"));
+    assert!(diagnostics[0].message.starts_with("`ta.vwap`"));
+
+    for (body, code) in [
+        ("plot(hlc3.vwap())", "E0202"),
+        ("ta.vwap := 2", "E0217"),
+        (
+            "float s = 0\nfor i = 0 to 1\n    s += ta.vwap\nplot(s)",
+            "E0222",
+        ),
+    ] {
+        let (_, diagnostics) = check(&format!("indicator(\"VW\")\n{body}\n"));
+        assert_eq!(error_codes(&diagnostics), vec![code], "{body}");
+        assert!(diagnostics
+            .iter()
+            .all(|d| !d.message.contains("timeframe.change")));
+    }
+}
+
 #[test]
 fn ta_vwap_band_overload_requires_destructuring_and_bool_anchor() {
     let (_, diagnostics) = check("indicator(\"VW\")\nplot(ta.vwap(close, true, 2.0))\n");

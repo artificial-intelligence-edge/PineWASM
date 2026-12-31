@@ -2564,9 +2564,10 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         ta_engine_function("ta.wad", TaFunc::Wad, vec![]),
         ta_engine_function("ta.wvad", TaFunc::Wvad, vec![]),
         ta_engine_function("ta.iii", TaFunc::Iii, vec![]),
-        // Bare variable `ta.vwap`; function overloads are intercepted by the
-        // analyzer to bind the optional daily anchor and select a tuple
-        // whenever stdev_mult is supplied.
+        // Bare variable `ta.vwap`, which the analyzer builds as an anchored
+        // call; the tag here only marks the variable. The analyzer also
+        // intercepts the function overloads, to bind the optional daily anchor
+        // and select a tuple whenever stdev_mult is supplied.
         ta_engine_function("ta.vwap", TaFunc::Vwap, vec![]),
         ta_engine_function(
             "ta.stoch",

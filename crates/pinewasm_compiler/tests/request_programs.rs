@@ -1554,6 +1554,73 @@ fn at_the_hours(values: &[Option<f64>]) -> Vec<Option<f64>> {
         .collect()
 }
 
+/// The variable `ta.vwap` in a request averages the requested bars of each
+/// requested day.
+#[test]
+fn the_ta_vwap_variable_restarts_on_the_requested_days() {
+    matches_the_hourly_chart("", "ta.vwap");
+    matches_the_hourly_chart("f() => ta.vwap", "f()");
+
+    // Four 6-hour bars on each of three days, with one price per bar.
+    let prices: Vec<f64> = [10.0, 20.0, 30.0]
+        .iter()
+        .flat_map(|day| (0..4).map(move |bar| day + f64::from(bar)))
+        .collect();
+    let mut data = MarketData {
+        open: prices.clone(),
+        high: prices.clone(),
+        low: prices.clone(),
+        close: prices.clone(),
+        volume: vec![1.0; 12],
+        time: (0..12).map(|bar| START + bar * 6 * 3_600_000).collect(),
+        timeframe: "360".into(),
+        ..MarketData::default()
+    };
+    let request =
+        |timeframe: &str| format!("request.security(syminfo.tickerid, \"{timeframe}\", ta.vwap)");
+    let tuple = "[v, c] = request.security(syminfo.tickerid, \"720\", [ta.vwap, close])";
+    let values = plots_of(
+        &script(
+            tuple,
+            &["v".into(), request("720"), request("1D"), request("")],
+        ),
+        &data,
+    );
+    // A 12-hour bar of the prices p and p + 1 has the hlc3 p + 2/3 and twice
+    // the volume. The second one of a day has p + 8/3.
+    let half_days = |day: f64| [day + 2.0 / 3.0, day + 5.0 / 3.0];
+    let half_days: Vec<f64> = [10.0, 20.0, 30.0].into_iter().flat_map(half_days).collect();
+    for bar in 0..12 {
+        for plot in &values[..2] {
+            match usize::div_ceil(bar, 2) {
+                0 => assert_eq!(plot[bar], None),
+                closed => assert!((plot[bar].unwrap() - half_days[closed - 1]).abs() < 1e-9),
+            }
+        }
+        // A day of the prices p to p + 3 has the hlc3 p + 2.
+        let day = [None, Some(12.0), Some(22.0), Some(32.0)][(bar + 1) / 4];
+        assert_eq!(values[2][bar], day, "bar {bar}");
+        let first = bar - bar % 4;
+        let average = f64::midpoint(prices[first], prices[bar]);
+        assert_eq!(values[3][bar], Some(average), "bar {bar}");
+    }
+
+    // The host's trading day decides here too: its second day starts with the
+    // chart's third bar.
+    data.trading_day = (0..12_i64)
+        .map(|bar| START + (bar + 2) / 4 * 86_400_000)
+        .collect();
+    let values = plots_of(&script("", &[request("720")]), &data);
+    assert!((values[0][3].unwrap() - (12.0 + 2.0 / 3.0)).abs() < 1e-9);
+    // The mean of the hlc3 of the prices 12 and 13 and of 20 and 21.
+    assert!((values[0][5].unwrap() - (16.0 + 2.0 / 3.0)).abs() < 1e-9);
+
+    let other = script("", &["request.security(\"X:Y\", \"720\", ta.vwap)".into()]);
+    let refused = compile(&other, CompileOptions::default());
+    assert!(!refused.success);
+    assert_eq!(refused.diagnostics[0].code.as_deref(), Some("E0244"));
+}
+
 #[test]
 fn ta_vwap_omitted_anchor_advances_on_the_requested_chart() {
     let chart = chart();

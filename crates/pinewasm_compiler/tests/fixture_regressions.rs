@@ -50,7 +50,9 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
     // bit for bit; every other fixture lane is unchanged.
     // The one-argument VWAP restarts each day. Writing its daily
     // anchor explicitly gives this same accumulator on the 60 daily bars.
-    plot("ta accumulator", 60, 0x4144_4926_8b5f_232f),
+    // So does the variable ta.vwap, from the first bar on. Reading
+    // ta.vwap(hlc3, true) in its place gives this value too.
+    plot("ta accumulator", 60, 0x4144_4a02_4a90_a28c),
     plot("ta checks passed", 60, 0x40a3_3800_0000_0000),
     // The two seed-7 calls advance one stream, the seed-3 call another.
     plot("math_str_color_acc", 60, 0x40fe_1070_d975_06a0),

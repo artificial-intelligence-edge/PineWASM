@@ -794,6 +794,16 @@ fn build_language_items() -> Vec<LanguageItem> {
     for function in registry.functions() {
         items.push(function_item(function));
     }
+    // The registry holds a variable that has a function form as a function.
+    items.push(LanguageItem {
+        name: "ta.vwap".to_string(),
+        kind: LanguageItemKind::Series,
+        detail: "series float: the volume-weighted average of `hlc3` since the start of the day"
+            .to_string(),
+        signature: Some("ta.vwap: series float".to_string()),
+        parameters: Vec::new(),
+        insert_text: "ta.vwap".to_string(),
+    });
     accessors::extend(&mut items);
     for constant in registry.constants() {
         items.push(LanguageItem {
@@ -1733,6 +1743,33 @@ mod tests {
             dual.language_item_at(call_offset).unwrap().0.kind,
             LanguageItemKind::Function
         );
+    }
+
+    #[test]
+    fn ta_vwap_is_shown_as_a_value_unless_it_is_called() {
+        let source = "x = ta.vwap\ny = ta.vwap(close)\nz = ta.\n";
+        let analysis = DocumentAnalysis::new("vwap.pine", source, Vec::new());
+        let value = analysis
+            .language_item_at(source.find("vwap").unwrap() as u32)
+            .unwrap()
+            .0;
+        assert_eq!(value.kind, LanguageItemKind::Series);
+        assert_eq!(value.signature.as_deref(), Some("ta.vwap: series float"));
+        assert!(value.detail.contains("`hlc3` since the start of the day"));
+        let call = source.rfind("vwap").unwrap() as u32;
+        assert_eq!(
+            analysis.language_item_at(call).unwrap().0.kind,
+            LanguageItemKind::Function
+        );
+        // The completion list keeps one entry per name, as for `time`.
+        let offered = analysis
+            .completion_items(source.len() as u32 - 1)
+            .into_iter()
+            .filter(|candidate| {
+                matches!(candidate, CompletionCandidate::Builtin(item) if item.name == "ta.vwap")
+            })
+            .count();
+        assert_eq!(offered, 1);
     }
 
     #[test]

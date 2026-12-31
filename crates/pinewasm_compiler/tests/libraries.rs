@@ -2577,6 +2577,55 @@ plot(nz(ta.obv.twice(), -1))
     );
 }
 
+/// `ta.vwap` starts again each day in every place that can name it.
+#[test]
+fn the_ta_vwap_variable_restarts_each_day_wherever_it_is_named() {
+    let library = "//@version=6\nlibrary(\"V\")\nexport vwap() => ta.vwap\n\
+                   export method twice(float x) => 2 * x\n";
+    let main = "//@version=6\nindicator(\"Places\")\nimport me/V/1 as v\n\
+                f(float x = ta.vwap) => x\n\
+                int n = 0\nfor i = 1 to int(ta.vwap)\n    n += 1\n\
+                plot(v.vwap())\nplot(f())\nplot(n)\nplot(ta.vwap.twice() / 2)\n\
+                plot((ta.vwap)[bar_index % 2])\n";
+    // Two 12-hour bars on each of two days.
+    let prices = vec![10.0, 12.0, 20.0, 24.0];
+    let data = MarketData {
+        open: prices.clone(),
+        high: prices.clone(),
+        low: prices.clone(),
+        close: prices,
+        volume: vec![1.0; 4],
+        time: (0..4).map(|bar| bar * 43_200_000).collect(),
+        timeframe: "720".into(),
+        ..MarketData::default()
+    };
+    let run = compile_and_run_with_libraries(
+        main,
+        &[("me/V/1".to_string(), library.to_string())],
+        &data,
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(run.plots.len(), 5, "{:?}", run.diagnostics);
+    for (plot, series) in run.plots.iter().enumerate() {
+        let expected = match plot {
+            2 => [10, 11, 20, 22].map(Value::Int),
+            4 => [10.0, 10.0, 20.0, 20.0].map(Value::Float),
+            _ => [10.0, 11.0, 20.0, 22.0].map(Value::Float),
+        };
+        let values: Vec<_> = series
+            .values
+            .iter()
+            .map(|value| match (plot, value) {
+                (2, Value::Float(count)) => Value::Int(*count as i64),
+                _ => value.clone(),
+            })
+            .collect();
+        assert_eq!(values, expected, "plot {plot}");
+    }
+}
+
 #[test]
 fn built_in_receiver_methods_preserve_order_and_lazy_execution() {
     let source = r#"//@version=6

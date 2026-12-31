@@ -574,8 +574,10 @@ the bucket start is settled for each case, `time(timeframe)`,
 `timeframe.change`, `request.security` and `ta.pivot_point_levels` group bars
 only where the session leaves no doubt. The same rules apply to
 `ta.vwap(source)` and `ta.vwap(source, stdev_mult=...)` through their
-implicit `timeframe.change("1D")` anchor. A standalone module that needs
-that anchor advertises `timeframe`, `timezone` and `session_hours` in its
+implicit `timeframe.change("1D")` anchor, and to the variable `ta.vwap`, which
+starts again each day. Where the day is not settled, a script that uses one of
+these stops with a message that names `time("1D")`. A standalone module that needs
+the day advertises `timeframe`, `timezone` and `session_hours` in its
 required fields. A user-supplied anchor can use its own reset rule.
 
 | Buckets | Grouped when | Otherwise |
@@ -812,6 +814,8 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   days; zero and negative lengths give `"1S"` and `na` gives `"0D"` (**verified**
   by `from_seconds_rounds_up_to_a_chart_timeframe`).
   `timeframe.change(tf)` returns `false` the first time a call site executes.
+  The daily start of the variable `ta.vwap` follows the same buckets, but its
+  first run counts as a start.
   The compiler records whether the call has run and the opening time
   returned by `time(tf)`. On later calls a different opening time marks a
   new bucket. Each call site has its own history, even if a condition

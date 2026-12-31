@@ -16154,6 +16154,111 @@ fn hourly_timeframe_feed() -> MarketData {
     data
 }
 
+/// The variable `ta.vwap` in the interpreter and in the native, linked and
+/// standalone modules, with a bar without volume and one whose volume is missing.
+#[test]
+fn ta_vwap_variable_restarts_each_day_in_vm_and_wasm() {
+    let mut data = hourly_timeframe_feed();
+    for (bar, close) in data.close.iter_mut().enumerate() {
+        *close += (bar % 5) as f64 * 0.125;
+    }
+    data.volume[2] = 3000.0;
+    data.volume[24] = 0.0;
+    data.volume[30] = f64::NAN;
+    let hlc3 = |bar: usize| (data.high[bar] + data.low[bar] + data.close[bar]) / 3.0;
+    let (mut sum, mut weight) = (0.0, 0.0);
+    let expected: Vec<Option<f64>> = (0..data.bars())
+        .map(|bar| {
+            if bar % 24 == 0 {
+                (sum, weight) = (0.0, 0.0);
+            }
+            if data.volume[bar].is_nan() {
+                return None;
+            }
+            sum += hlc3(bar) * data.volume[bar];
+            weight += data.volume[bar];
+            (weight != 0.0).then(|| sum / weight)
+        })
+        .collect();
+    assert_eq!(expected[24], None);
+
+    let body = "f() => ta.vwap\nplot(ta.vwap)\nplot(ta.vwap[1])\nplot(f())\n";
+    let trades = "if ta.crossover(close, ta.vwap)\n    strategy.entry(\"L\", strategy.long)\n\
+                  if ta.crossunder(close, ta.vwap)\n    strategy.close(\"L\")\n";
+    for (source, module_type) in [
+        (
+            format!("//@version=6\nindicator(\"VW\")\n{body}"),
+            StandaloneWasmModuleType::Indicator,
+        ),
+        (
+            format!("//@version=6\nstrategy(\"VW\")\n{body}{trades}"),
+            StandaloneWasmModuleType::Strategy,
+        ),
+    ] {
+        let program = compile_csil(&source);
+        let out = differential_program(&program, &data, "the variable ta.vwap");
+        let number = |value: &Value| match value {
+            Value::Float(value) => Some(*value),
+            Value::Na => None,
+            other => panic!("expected a numeric VWAP lane, got {other:?}"),
+        };
+        for bar in 0..data.bars() {
+            let now = number(&out.plots[0].values[bar]);
+            assert_eq!(now.is_some(), expected[bar].is_some(), "bar {bar}");
+            if let (Some(now), Some(expected)) = (now, expected[bar]) {
+                assert!((now - expected).abs() < 1e-9, "bar {bar}");
+            }
+            assert_eq!(out.plots[2].values[bar], out.plots[0].values[bar]);
+            if bar > 0 {
+                assert_eq!(out.plots[1].values[bar], out.plots[0].values[bar - 1]);
+            }
+        }
+        let wasm = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type,
+            },
+        )
+        .expect("the variable ta.vwap can run standalone");
+        let mut host = StandaloneWasmHost::new(&wasm);
+        let wire = standalone_wasm_wire(&data, None).replace(",\"volume\":NaN", "");
+        let clock = "\"timeframe\":\"60\",\"timezone\":\"UTC\",\"session_hours\":\"\",";
+        for field in ["timeframe", "timezone", "session_hours"] {
+            let partial = clock.replace(&format!("\"{field}\":"), "\"unused\":");
+            let refused = host
+                .evaluate(&wire.replace("\"bars\":", &format!("{partial}\"bars\":")))
+                .expect_err("a request without the field");
+            assert!(refused.contains(field), "{refused}");
+        }
+        host.evaluate(&wire.replace("\"bars\":", &format!("{clock}\"bars\":")))
+            .expect("the exchange clock is enough");
+        for (slot, plot) in out.plots.iter().enumerate() {
+            for (value, expected) in host.plot_lane(slot).iter().zip(&plot.values) {
+                let expected = number(expected);
+                assert_eq!(value.is_nan(), expected.is_none());
+                if let Some(expected) = expected {
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+}
+
+/// A program compiled when the variable `ta.vwap` was a running sum keeps it.
+#[test]
+fn an_earlier_ta_vwap_variable_keeps_its_running_sum_in_vm_and_wasm() {
+    let mut program = compile_csil("//@version=6\nindicator(\"VW\")\nplot(ta.obv)\n");
+    program.ta_states[0].func = pinewasm_hir::TaFunc::Vwap;
+    let data = hourly_timeframe_feed();
+    let out = differential_program(&program, &data, "an earlier ta.vwap");
+    let sum: f64 = data.close[..48].iter().sum();
+    let Value::Float(value) = out.plots[0].values[47] else {
+        panic!("a value on the second day");
+    };
+    assert!((value - sum / 48.0).abs() < 1e-9, "{value}");
+}
+
 #[test]
 fn ta_vwap_implicit_daily_anchor_matches_the_written_call_in_vm_and_wasm() {
     let data = hourly_timeframe_feed();

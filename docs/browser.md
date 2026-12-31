@@ -714,7 +714,7 @@ string, in Pine notation (`"240"`, `"1D"`), the value the interpreter reads
 from `MarketData.timeframe`. A module whose script reads it, through
 `timeframe.in_seconds()`, `timeframe.multiplier`, a `timeframe.is*` predicate
 other than `timeframe.isticks`, `time_close`, `timenow`, or a fixed-width
-`time(timeframe)` or `timeframe.change`, lists
+`time(timeframe)` or `timeframe.change` (also the daily start of `ta.vwap`), lists
 `"required_fields": ["timeframe"]` in its `pinewasm_capabilities` section and
 refuses a request without it. When the only chart timeframe read is
 `timeframe.isticks`, the field is optional. Omitting it gives the default
@@ -732,13 +732,15 @@ uses UTC and reports no error. Send `syminfo.timezone` with every request to
 such a module.
 
 A module that groups bars into higher-timeframe buckets (a same-symbol
-`request.security`, or a served `time(timeframe)` or `timeframe.change`) also
+`request.security`, a served `time(timeframe)` or `timeframe.change`, or
+`ta.vwap` without an anchor) also
 lists `"timeframe"`, `"timezone"` and `"session_hours"`: the chart
 timeframe and the market data's `syminfo.timezone` and
 `syminfo.session_hours`, sent as strings (`"session_hours":""` for none). It refuses a request without them. It groups
 bars on a fixed offset or on one of the exchange time zones it carries. An
 executed site stops with an `Indicator failure` message on any other timezone,
-an unsettled session, a bar outside a day session, and intraday buckets across
+an unsettled session (such as an overnight one, since a request has no
+`tradingDay`), a bar outside a day session, and intraday buckets across
 a clock change; see
 [the exchange clock and session](aot.md#the-exchange-clock-and-session).
 A module with a request also lists `request_timeframes`, the smallest
