@@ -9439,6 +9439,8 @@ fn request_security_memo_is_invalidated_on_a_realtime_appended_bar() {
 mod chart_relative_requests;
 #[path = "tests/collection_sizes.rs"]
 mod collection_sizes;
+#[path = "tests/daily_closes.rs"]
+mod daily_closes;
 #[path = "tests/day_session_buckets.rs"]
 mod day_session_buckets;
 mod dynamic_requests;

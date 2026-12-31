@@ -156,8 +156,8 @@ fn a_month_holds_its_last_day_for_every_stamp() {
     }
 }
 
-/// A week starts on Monday and holds the bars that close in it. A daily bar closes
-/// 24 hours after its stamp, so a Sunday bar stamped at the session's open starts
+/// A week starts on Monday and holds the bars that close in it. A daily bar without a
+/// supplied close counts as 24 hours long here, so a Sunday bar stamped at the session's open starts
 /// the week of the Monday after it. The month rule does not move it.
 #[test]
 fn a_week_holds_the_bars_that_close_in_it() {

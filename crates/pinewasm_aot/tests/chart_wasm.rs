@@ -705,6 +705,37 @@ fn calendar_offsets_in_linked_charts_match_the_interpreter() {
 }
 
 #[test]
+fn daily_bars_close_with_their_session_in_linked_charts() {
+    const FRIDAY: i64 = 1_709_908_200_000; // March 8 at 09:30 EST
+    const FRIDAY_CLOSE: i64 = 1_709_931_600_000;
+    const MONDAY_CLOSE: i64 = 1_710_187_200_000; // March 11, 16:00 EDT
+    let program = compile_csil(concat!(
+        "//@version=6\nindicator(\"Daily bars\")\n",
+        "plot(time_close)\n",
+        "plot(timenow)\n",
+        "plot(time_close(\"1D\"))\n",
+        "plot(time_close(\"1D\", bars_back = -1))\n",
+    ));
+    let module = compile_chart_wasm_program(&program).expect("linked module");
+    let options = RunOptions::default();
+    // At the open, at local midnight and at 00:00 UTC.
+    for open in [FRIDAY, 1_709_874_000_000, 1_709_856_000_000] {
+        let mut data = synthetic_data(1);
+        data.time = vec![open];
+        data.timeframe = "1D".into();
+        data.syminfo.timezone = "America/New_York".into();
+        data.syminfo.session_hours = "0930-1600:23456".into();
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, data.bars(), "daily bars");
+        for plot in 0..3 {
+            assert_eq!(chart.plots[plot][0], FRIDAY_CLOSE as f64);
+        }
+        assert_eq!(chart.plots[3][0], MONDAY_CLOSE as f64);
+    }
+}
+
+#[test]
 fn projected_monthly_bars_stay_in_their_quarter_in_linked_charts() {
     const MAY: i64 = 1_714_570_200_000; // May 1 at 09:30 EDT
     const JUNE: i64 = 1_717_421_400_000; // June 3 at 09:30 EDT

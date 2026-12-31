@@ -1314,7 +1314,8 @@ impl MarketData {
     }
 
     /// The close time (epoch ms) of bar `index`, from `timeClose` when
-    /// supplied. Without it weeks and months follow the exchange calendar.
+    /// supplied. Without it weeks and months follow the exchange calendar, and a
+    /// `1D` bar ends with the session of its trading day when the hours name it.
     /// A single daytime session can shorten its final intraday bar.
     /// Execution rejects an unrepresentable close before evaluating a script.
     ///
@@ -1323,6 +1324,28 @@ impl MarketData {
     /// Panics when a supplied `time` or `timeClose` lane is indexed outside
     /// its bounds. Execution validates these lengths before reading them.
     pub fn time_close_at(&self, index: usize) -> i64 {
+        self.end_at(index, pinewasm_tz::SessionShape::chart_close)
+    }
+
+    /// How far bar `index` reaches when bars are dated or completed: to its
+    /// [close](Self::time_close_at), except that a daily bar without a supplied
+    /// close keeps its 24 hours ([`pinewasm_tz::SessionShape::span_end`]).
+    pub(crate) fn span_end_at(&self, index: usize) -> i64 {
+        self.end_at(index, pinewasm_tz::SessionShape::span_end)
+    }
+
+    /// The supplied close of bar `index`, or else the one that `end` works out.
+    fn end_at(
+        &self,
+        index: usize,
+        end: fn(
+            pinewasm_tz::SessionShape,
+            &pinewasm_tz::TimeZone<'_>,
+            i64,
+            i64,
+            Option<pinewasm_tz::CalendarPeriod>,
+        ) -> Option<i64>,
+    ) -> i64 {
         if let Some(close) = vm_ops::time_close_lane(&self.time_close, index) {
             return close;
         }
@@ -1331,7 +1354,8 @@ impl MarketData {
         let Some(width) = seconds.checked_mul(1000) else {
             return vm_ops::time_close_fallback(open, seconds);
         };
-        self.chart_close(open, width).unwrap_or(i64::MAX)
+        let (zone, period) = (self.exchange_zone(), self.calendar_period());
+        end(self.session_shape(), &zone, open, width, period).unwrap_or(i64::MAX)
     }
 
     fn chart_close(&self, open: i64, width: i64) -> Option<i64> {

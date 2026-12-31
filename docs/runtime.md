@@ -417,7 +417,9 @@ metadata**:
   week and month units use the exchange calendar. A three-month bar
   starting in January on a continuous feed ends at local midnight on
   April 1. A fixed `"30D"` bar spans thirty days across February.
-  A single daytime session can shorten the final intraday bar. See
+  A `1D` bar ends with the session of its trading day, and a single daytime
+  session can shorten the final intraday bar. See
+  `a_daily_bar_closes_with_its_session`,
   `a_monthly_chart_publishes_every_month_including_february`,
   `a_multi_month_chart_ends_on_the_exchange_calendar` and
   `time_close_tracks_the_timeframe_string`.
@@ -578,6 +580,38 @@ timeframe above the chart's, `time_close(timeframe)` returns the bucket's close,
 which is never later than the session's. A width of the whole session or more
 gives one bucket a day.
 
+**Daily chart closes.** A supplied `timeClose` takes precedence. Otherwise, a `1D`
+bar ends with the session of its trading day. With `0930-1600:23456`, `time_close`,
+`time_close("")` and `time_close("1D")` give 16:00 on that day, and so does a
+chart-relative `request.security` of `time_close`. `timenow` is the last bar's close.
+A bar stamped at the session's open, at local midnight or at 00:00 UTC closes at the
+same instant. The close is read on the exchange's clock, also when that clock changes
+during the session.
+
+The next points are **assumed**, because the Pine reference does not settle them:
+
+- A day of several periods, such as `0900-1130,1230-1500`, ends with the last one.
+- When the evening before opens the trading day, as in `1700-1600:23456` or
+  `2100-2300,0900-1500:23456`, the bar ends on the date on which that day ends. The
+  evening of a closed day opens the next trading day. So a bar from Friday at 21:00
+  ends on Monday at 15:00, and the bar after it opens on Monday evening.
+- A bar on a weekday that the session leaves out ends at the usual time on its own
+  date, when the session opens and closes on one date.
+- A close that the clock reads twice is the first one.
+- A close never comes after the next open. A stamp of 00:00 UTC names a date and not
+  an open, so there the close can come after the next stamp: with `0400-2000` in New
+  York, a bar closes at 20:00, and in winter the next stamp is 19:00.
+
+A `1D` bar keeps 24 hours around the clock (`24x7` or `0000-0000`, with or without
+weekdays), without a declared session, and when the session's end is not after its
+stamp. It also does so when the last of several periods crosses midnight, as in
+`0900-1500,2100-0230`, because the list does not tell on which date the day ends. A
+`2D` or `30D` bar keeps its full width. PineWASM does not know holidays and early
+closes: without a `timeClose`, 3 July 2024 ends at 16:00 in New York, although the
+market closed at 13:00. — **verified**: `a_daily_bar_ends_with_its_session` and
+`every_daily_bar_ends_at_the_close_on_the_exchanges_clock` in
+`crates/pinewasm_tz/src/tests.rs`, and `crates/pinewasm_vm/src/tests/daily_closes.rs`.
+
 **Intraday chart closes.** A supplied `timeClose` takes precedence. Otherwise,
 on a `60` chart in the same session, `time_close`, `time_close("")` and
 `time_close("60")` all return 16:00 for the bar from 15:30. Ordinary chart
@@ -652,7 +686,8 @@ See `day_week_and_month_offsets_follow_observed_trading_days`,
 
 **The day of a bar in weeks and months.** A host's `tradingDay` settles it. Without
 one, a bar has the date on which it closes, minus one millisecond, on the
-exchange's clock. A weekly or monthly bar without a supplied `timeClose` ends with
+exchange's clock. A `1D` bar without a supplied `timeClose` counts as 24 hours long
+here: nothing trades between the end of its session and the next one. A weekly or monthly bar without a supplied `timeClose` ends with
 the last session of its period and has the date of that session. For example, the
 June 2024 New York bar opens on Monday June 3. On a weekday 09:30–16:00 session, it
 closes Friday June 28 at 16:00. An overnight session has the date on which it ends:
@@ -689,10 +724,11 @@ first day that has not ended by then, whether it is stamped at local midnight or
 the session's open. A day ends with the last period that the session lists, so a
 bar stamped in the evening of `2100-2300,0900-1500` covers the next day. A Friday
 evening covers Saturday, also where the trading day is Monday's (**verified**:
-`a_month_holds_its_last_day_for_every_stamp`).
+`a_month_holds_its_last_day_for_every_stamp`). This date is for months only: the
+`time_close` of that Friday evening's bar is on Monday.
 
 Weeks start on Monday and hold the bars that close in them. So a daily Sunday bar
-stamped at the session's open, which closes on Monday, starts the week of that
+stamped at the session's open, whose 24 hours end on Monday, starts the week of that
 Monday (**verified**: `a_week_holds_the_bars_that_close_in_it`).
 
 Around the clock on all days (`24x7`) a daily bar is dated by its close in months too. Stamped at
@@ -2370,6 +2406,11 @@ same nonzero length. Openings increase strictly, each close follows its open,
 and bars cannot overlap. A violation gives `MalformedMarketData` with the
 symbol and the timeframe. The bars need not cover the chart: a read is `na`
 before the first of them has closed, and keeps the last one after its close.
+
+Send the time at which each bar really closes. A `1D` chart with session hours
+closes with its session, so a feed whose bars close 24 hours after their open is read
+one chart bar later: at 16:00 its bar of that day has not closed yet
+(`a_daily_chart_reads_the_bars_that_closed_by_the_end_of_its_session`).
 
 **Discovery.** `RunResult::requested_feeds` lists distinct symbol and timeframe
 pairs in historical first-use order across all dynamic reads. An explicit chart

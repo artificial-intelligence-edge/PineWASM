@@ -2007,14 +2007,14 @@ fn calendar_buckets(
             dated(hours.date_of(&zone, open))
         } else {
             let width = chart_seconds.saturating_mul(1000);
-            let Some(close) = exchange.session.chart_close(&zone, open, width, period) else {
+            let Some(close) = exchange.session.span_end(&zone, open, width, period) else {
                 set_err(&[b"timeframe close time exceeds the i64 timestamp range"]);
                 return Err(SecurityError::Request);
             };
             if let Some(period) = period {
                 dated(exchange.session.last_date(&zone, open, period))
             } else {
-                // The exchange's offset at the bar's close.
+                // The exchange's offset where the bar ends (`MarketData::span_end_at`).
                 let close = close.saturating_sub(1);
                 (close, i64::from(zone.offset_at(close.div_euclid(1000))))
             }
@@ -2494,16 +2494,17 @@ pub unsafe extern "C" fn standalone_wasm_fill_chart_close(
         return -1;
     };
     let period = exchange.calendar_period();
-    // A fixed bar outside a single intraday session only needs its width.
-    // A missing zone must never turn an exchange date into a UTC date.
+    // A bar that follows no session only needs its width. A missing zone must never
+    // turn an exchange date into a UTC date.
+    let follows_session = match exchange.session {
+        pinewasm_tz::SessionShape::SinglePeriod(_) => exchange.chart.seconds <= 86_400,
+        pinewasm_tz::SessionShape::SeveralPeriods(_)
+        | pinewasm_tz::SessionShape::Overnight(Some(_)) => exchange.chart.seconds == 86_400,
+        _ => false,
+    };
     let zone = match exchange.zone {
         Some(zone) => zone,
-        None if period.is_none()
-            && (exchange.chart.seconds >= 86_400
-                || !matches!(exchange.session, pinewasm_tz::SessionShape::SinglePeriod(_))) =>
-        {
-            pinewasm_tz::TimeZone::Fixed(0)
-        }
+        None if period.is_none() && !follows_session => pinewasm_tz::TimeZone::Fixed(0),
         None => {
             set_err(&[b"time_close needs a fixed offset or a time zone the module carries"]);
             return -1;

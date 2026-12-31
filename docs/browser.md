@@ -167,7 +167,10 @@ when present, it must be strictly increasing and bar-aligned.
 specification (`"24x7"`, `"0930-1600"`) or empty; market data with anything
 else is refused. Higher-timeframe buckets on a non-UTC exchange need the
 session declared (see [exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
-`timeClose` supplies authoritative chart closing instants. `requestTimeClose`
+`timeClose` supplies authoritative chart closing instants. Without it, a `1D` bar ends
+with its session when `syminfo.session_hours` names one, and 24 hours after its open
+otherwise (see [Daily chart closes](runtime.md#exchange-time-zones-and-sessions)).
+Send it for days that close early. `requestTimeClose`
 maps time-based Pine timeframe keys to bar-aligned requested closing instants
 for the chart symbol and requires a complete `timeClose` lane. These clocks
 carry timestamps only; the VM derives requested values from OHLCV.
@@ -330,6 +333,12 @@ Each entry gives `{ symbol, timeframe, supplied }`. Supply missing pairs in
 levels accept a plain object or a `Map`. Each value is a `RequestTimeframeBars`
 with `time`, `timeClose` and five OHLCV arrays. A matching `requestData`
 price series takes precedence over the bars for that price alone.
+
+`timeClose` must be the time at which each bar really closes, such as 16:00 for a stock
+market. A chart bar reads the newest bar that has closed by its own close. On a `1D`
+chart with session hours, that is the end of the session. A feed bar that closes 24 hours
+after its open is then read one chart bar later. The example below has no session hours,
+so its bars last 24 hours.
 
 This example uses two daily bars and a local list of allowed symbols. The
 first run asks for `X:FALLBACK`. Once `a` has data the next run asks for
