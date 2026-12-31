@@ -5075,6 +5075,34 @@ plot(bar_index % 7 > 2 and ta.{func}(close, 4) > 0 ? 1 : 0)
 /// An int or bool source of `ta.change` keeps its lane at a changing length:
 /// exact ints above 2^53, an overflow, a kept quotient and a missing cell all
 /// give what the interpreter gives.
+/// The length of a skipped call follows the input that the host selects.
+#[test]
+fn skipped_lags_follow_a_selected_input_in_the_native_module() {
+    let data = random_window_feed(97, 23, 61);
+    for func in ["change", "mom", "roc"] {
+        let script = |length: &str| {
+            compile_csil(&format!(
+                "//@version=6\nindicator('Skipped lag')\nn = input.int(2)\n\
+                 plot(bar_index % 5 < 3 ? na : ta.{func}(close, {length}))\n"
+            ))
+        };
+        let program = script("n");
+        let module = compile_program_to_wasm(&program).expect("chart module");
+        assert!(!module.layout.imports_interpreter, "{func}");
+        for selected in [2, 6] {
+            let options = RunOptions {
+                inputs: [(0, InputValue::Int(selected))].into_iter().collect(),
+                ..RunOptions::default()
+            };
+            let expected = run(&script(&selected.to_string()), &data, &options);
+            assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+            let actual = run_aot(&module, &program, &data, &options);
+            assert_eq!(actual.status, status::OK, "{func} {selected}");
+            assert_outcomes_match(&expected, &actual, data.bars(), func);
+        }
+    }
+}
+
 #[test]
 fn runtime_lags_keep_int_and_bool_sources_in_their_own_lane() {
     let data = random_window_feed(257, 23, 61);

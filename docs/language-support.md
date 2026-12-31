@@ -2694,7 +2694,9 @@ Shared rules:
   one hidden series slot (`%h0`, `%h1`, ... — the same
   machinery as materialized history): when the site executes, it stores the
   current `source` value into the slot's current-bar cell. `ta.change` reads
-  that bar history; `ta.sma` separately tracks the slot's non-`na`
+  that bar history, and so do `ta.mom` and `ta.roc` where a changing condition
+  can skip them (`ta.roc` then uses a second slot for the earlier value).
+  Elsewhere those two keep engine state. `ta.sma` separately tracks the slot's non-`na`
   observations. Two identical call sites keep independent state.
 - **Not-every-bar execution warns (`W0004`).** A `ta.*` call inside an `if`
   branch should be executed on every bar for consistent results. A skipped
@@ -3687,7 +3689,7 @@ assignment.
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
 | W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. |
 | W0003 | warning | `//@version=` value above 6 (treated as 6) |
-| W0004 | warning | A materialized history site, a stateful builtin, or a function reading its parameter or local history can miss bars. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site records `na` for bars where the branch does not execute (unavailable history yields `false` for Boolean results and `na` otherwise), and an engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
+| W0004 | warning | A materialized history site, a stateful builtin, or a function reading its parameter or local history can miss bars. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site stores nothing on bars where the branch does not execute: `[n]`, `ta.change`, `ta.mom` and `ta.roc` read the last value stored as of the requested bar (before the first one, `false` for Boolean results and `na` otherwise), and `ta.sma` gets no observation. An engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
 | W0005 | warning | A repeated `//@version=` directive, which is ignored (the first one applies) |
 | W0006 | warning | A variable shadows a built-in variable |
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |

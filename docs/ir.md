@@ -177,8 +177,9 @@ name resolution, type checking, and qualifier checking, and produces a
   ring and read only the slot's current value.
   If a condition that can change from bar to bar can skip `ta.mom` or `ta.roc`,
   the call uses slot history for a fixed length too. `ta.mom` becomes the
-  `ta.change` form. `ta.roc` becomes an `EvalSequence` that stores the source,
-  then the earlier value in a second slot, and calculates the rate from both.
+  `ta.change` form. `ta.roc` becomes an `EvalSequence`. Its binding is a
+  `MaterializeHistory` that stores the source and gives the earlier value,
+  which a second slot holds, and its result calculates the rate from both.
   Its length on each bar uses the float `ta.valuewhen` tag. An input length has
   a `Change` binding on the source slot. The source slot is `persistent` when a
   bar can skip its store, so it carries the last stored value.

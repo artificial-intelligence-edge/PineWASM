@@ -402,3 +402,123 @@ plot(E ? (ta.rising(close, 2) ? 1 : 0) : na)
     assert_eq!(got[2], some([0.0, 0.0, 1.0, 0.0, 0.0]));
     assert_eq!(got[3], some([0.0, 0.0, 1.0, 1.0, 1.0]));
 }
+
+/// A request takes the call into a program of its own, with the length that
+/// an input selects.
+#[test]
+fn a_request_keeps_the_input_length_of_a_skipped_call() {
+    let request = |timeframe: &str, value: &str| {
+        format!("request.security(syminfo.tickerid, {timeframe}, {value})")
+    };
+    for function in FUNCTIONS {
+        for (inputs, length) in [(&[][..], 2), (&[3][..], 3)] {
+            let expected = even(function, length);
+            let positive = expected
+                .iter()
+                .map(|value| Some(f64::from(u8::from(value.is_some_and(|v| v > 0.0)))))
+                .collect::<Vec<_>>();
+            for timeframe in ["timeframe.period", "'3D'"] {
+                let script = |n: &str| {
+                    let call = format!("ta.{function}(close, {n})");
+                    let plain = request(timeframe, &format!("E ? {call} : na"));
+                    let lazy = request(timeframe, &format!("E and {call} > 0 ? 1 : 0"));
+                    let tuple = request(timeframe, &format!("[close, E ? {call} : na]"));
+                    let branch = request(timeframe, "f()");
+                    let passed = request(timeframe, &format!("g({n})"));
+                    let looped = request(timeframe, "h()");
+                    format!(
+                        "{HEAD}n = input.int(2)
+f() =>
+    float r = na
+    if E
+        r := {call}
+    r
+g(simple int l) => E ? ta.{function}(close, l) : na
+h() =>
+    i = 0
+    while E and i < 2 and {call} > 0
+        i += 1
+    i > 0 ? 1 : 0
+[_, t] = {tuple}
+plot({plain})
+plot(t)
+plot({branch})
+plot({passed})
+plot({lazy})
+plot({looped})
+unused = {plain}
+"
+                    )
+                };
+                let got = plots(&script("n"), inputs);
+                assert_eq!(got, plots(&script(&length.to_string()), &[]), "{timeframe}");
+                assert_eq!(got[0], got[1], "{function} {timeframe}");
+                assert_eq!(got[0], got[2], "{function} {timeframe}");
+                assert_eq!(got[0], got[3], "{function} {timeframe}");
+                assert_eq!(got[4], got[5], "{function} {timeframe}");
+                if timeframe == "timeframe.period" {
+                    assert_eq!(got[0], expected, "{function}");
+                    assert_eq!(got[4], positive, "{function}");
+                }
+            }
+        }
+    }
+}
+
+/// A counted loop uses its end for the direction and for each test. The call
+/// runs once, ahead of the loop.
+#[test]
+fn a_skipped_call_in_the_end_of_a_for_runs_once() {
+    for function in FUNCTIONS {
+        for (length, inputs, expected) in [
+            ("2", &[][..], 2),
+            ("n", &[], 2),
+            ("n", &[3], 3),
+            ("n + 1", &[2], 3),
+            ("bar_index % 1 + 3", &[], 3),
+        ] {
+            let end = format!("(ta.{function}(close, {length}) > 0 ? 1 : 0)");
+            let bodies = [
+                format!("if E\n    for i = 0 to {end}\n        s += 1"),
+                format!(
+                    "f() =>\n    t = 0\n    for i = 0 to {end}\n        t += 1\n    t\nif E\n    s := f()"
+                ),
+            ];
+            let passes = (0..).zip(even(function, expected)).map(|(bar, value)| {
+                Some(match value {
+                    Some(value) if value > 0.0 => 2.0,
+                    _ => f64::from(1 - bar % 2),
+                })
+            });
+            let passes: Vec<_> = passes.collect();
+            for body in bodies {
+                let script = format!("{HEAD}n = input.int(2)\ns = 0\n{body}\nplot(s)\n");
+                assert_eq!(plots(&script, inputs)[0], passes, "{script}");
+            }
+        }
+    }
+}
+
+/// A loop test that may skip the call, or that changes its source, would run
+/// it again on the same bar.
+#[test]
+fn a_loop_test_cannot_run_a_skipped_call_again() {
+    for function in FUNCTIONS {
+        for length in ["2", "n", "bar_index % 2 + 1"] {
+            for body in [
+                format!("for i = 0 to (E and ta.{function}(close, {length}) > 0 ? 1 : 0)\n    s += 1"),
+                format!("g(j) =>\n    x = E ? ta.{function}(close + j, {length}) : na\n    x\nwhile g(s) > s\n    s += 1"),
+            ] {
+                let script = format!("{HEAD}n = input.int(2)\ns = 0\n{body}\nplot(s)\n");
+                let result = compile(&script, CompileOptions::default());
+                let errors: Vec<_> = (result.diagnostics.iter())
+                    .filter(|d| d.code.as_deref().is_some_and(|code| code.starts_with('E')))
+                    .collect();
+                assert_eq!(errors.len(), 1, "{script}: {errors:?}");
+                assert_eq!(errors[0].code.as_deref(), Some("E0222"), "{script}");
+                let call = format!("stateful `ta.{function}` cannot run again");
+                assert!(errors[0].message.starts_with(&call), "{errors:?}");
+            }
+        }
+    }
+}

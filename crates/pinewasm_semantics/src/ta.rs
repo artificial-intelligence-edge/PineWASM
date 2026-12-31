@@ -1527,10 +1527,10 @@ impl<'r> Analyzer<'r> {
             qualifier: Qualifier::Series,
             span,
         };
-        let read = |slot: SeriesSlot, offset| {
+        let read = |slot: SeriesSlot| {
             float(HirExprKind::ReadVar {
                 symbol: SymbolId(slot.0),
-                offset,
+                offset: 0,
             })
         };
         let slot = self.allocate_synthetic_slot(Type::Float, span);
@@ -1582,25 +1582,28 @@ impl<'r> Analyzer<'r> {
             })
         };
         let past = self.allocate_synthetic_slot(Type::Float, span);
-        let bindings = match length {
-            Ok(length) => vec![(slot, source), (past, read(slot, length))],
-            Err(length) => {
-                // Stores the source, then gives the value `length` bars back.
-                let earlier = float(HirExprKind::TaCallDynamic {
-                    func: TaFunc::ValueWhen,
-                    slot,
-                    source: Box::new(source),
-                    length,
-                });
-                vec![(past, earlier)]
-            }
-        };
-        let change = binary(BinOp::Sub, read(slot, 0), read(past, 0));
+        // Each form stores the source, then gives the value `length` bars
+        // back. Loop tests and requests know both as calls that keep state.
+        let source = Box::new(source);
+        let earlier = float(match length {
+            Ok(offset) => HirExprKind::MaterializeHistory {
+                slot,
+                expr: source,
+                offset,
+            },
+            Err(length) => HirExprKind::TaCallDynamic {
+                func: TaFunc::ValueWhen,
+                slot,
+                source,
+                length,
+            },
+        });
+        let change = binary(BinOp::Sub, read(slot), read(past));
         let hundred = float(HirExprKind::ConstFloat(100.0));
         let scaled = binary(BinOp::Mul, hundred, change);
         float(HirExprKind::EvalSequence {
-            bindings,
-            result: Box::new(binary(BinOp::Div, scaled, read(past, 0))),
+            bindings: vec![(past, earlier)],
+            result: Box::new(binary(BinOp::Div, scaled, read(past))),
         })
     }
 

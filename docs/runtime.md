@@ -206,8 +206,10 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   non-persistent slot (compiled exactly like the materialized-history slots
   above). When the site executes, the program stores the call's
   source into the slot's current-bar cell and computes the
-  result from the slot's history. The slot of a `ta.change` that some bars
-  skip is persistent, as described below. `ta.sma` stores a float; `ta.change` keeps
+  result from the slot's history. A `ta.mom` or `ta.roc` that a changing
+  condition can skip uses such a slot too, and `ta.roc` a second one for the
+  earlier value. The source slot of a skipped `ta.change`, `ta.mom` or
+  `ta.roc` is persistent, as described below. `ta.sma` stores a float; `ta.change` keeps
   the source type (`STORE_USER_SLOT_CURRENT` +
   `READ_USER_SLOT`s for a fixed `ta.change` or `WINDOW_TA.CHANGE_DYNAMIC`
   for a changing offset, and `STORE_USER_SLOT_CURRENT` +
