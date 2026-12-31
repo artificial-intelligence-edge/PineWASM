@@ -160,3 +160,129 @@ fn formatting_a_collection_is_charged_per_element_and_pattern_length() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
 }
+
+#[test]
+fn array_substitutions_are_single_arguments_in_format_and_all_log_levels() {
+    assert_eq!(
+        logs(
+            r#"
+letters = array.from("p", "q")
+numbers = array.from(1.25, 2.0, 3.0)
+array.set(numbers, 1, na)
+log.info(str.format("{0}-{1}", letters, "tail"))
+log.info("{1} {0} {1}", letters, array.from(true, false))
+log.warning("{0,number,000.00}", numbers)
+log.error("{0,number,integer}", array.from(9007199254740991 + 2))
+log.info(str.format("{0,number,percent} {1}", array.from(0.25), array.new<int>(0)))
+log.info(str.format("'{0}' {0,date} {1}", letters))
+array.set(letters, 1, "r")
+log.info("{0}", letters)
+"#
+        ),
+        [
+            "[p, q]-tail",
+            "[true, false] [p, q] [true, false]",
+            "[001.25, NaN, 003.00]",
+            "[9,007,199,254,740,993]",
+            "[25%] []",
+            "{0} {0,date} {1}",
+            "[p, r]",
+        ]
+    );
+}
+
+#[test]
+fn substitution_arguments_exclude_matrices_maps_and_color_arrays() {
+    for value in [
+        "matrix.new<float>(1, 1)",
+        "map.new<string, int>()",
+        "array.from(color.red)",
+    ] {
+        for call in ["s = str.format", "log.info", "log.warning", "log.error"] {
+            let source = format!(
+                "//@version=6\nindicator(\"Types\")\n{call}(\"{{0}}\", {value})\nplot(close)\n"
+            );
+            let result = compile(&source, CompileOptions::default());
+            assert!(!result.success, "{source}");
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.is_error() && d.code.as_deref() == Some("E0205")),
+                "{source} {:?}",
+                result.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn array_substitutions_observe_work_character_and_byte_limits() {
+    use pinewasm_compiler::RuntimeErrorKind::{InstructionLimitExceeded, StringLimitExceeded};
+    let market = MarketData {
+        open: vec![10.0],
+        high: vec![11.0],
+        low: vec![9.0],
+        close: vec![10.5],
+        volume: vec![1.0],
+        time: vec![1],
+        ..MarketData::default()
+    };
+    for call in ["s = str.format", "log.warning"] {
+        for (fmt, value, bytes, error) in [
+            (
+                r##""{0,number," + str.repeat("#", 30000) + "}""##,
+                "array.new<int>(10000, 1)",
+                usize::MAX,
+                InstructionLimitExceeded,
+            ),
+            (
+                r#""{0}{0}""#,
+                r#"array.from(str.repeat("é", 20479))"#,
+                usize::MAX,
+                StringLimitExceeded,
+            ),
+            (
+                r#""{0}{0}""#,
+                "array.new<int>(40, 1)",
+                180,
+                StringLimitExceeded,
+            ),
+        ] {
+            let source = format!(
+                "//@version=6\nindicator(\"Budget\")\n{call}({fmt}, {value})\nplot(close)\n"
+            );
+            let options = RunOptions {
+                max_string_bytes_per_run: bytes,
+                ..RunOptions::default()
+            };
+            let result = compile_and_run(&source, &market, CompileOptions::default(), &options);
+            assert!(
+                result.compile.as_ref().is_some_and(|c| c.success),
+                "{source} {:?}",
+                result.diagnostics
+            );
+            assert!(
+                result.runtime_errors.iter().any(|e| e.kind == error),
+                "{source} {:?}",
+                result.runtime_errors
+            );
+            assert!(result.logs.is_empty(), "{source}");
+        }
+    }
+}
+
+#[test]
+fn format_skips_unused_arrays_and_accepts_exactly_the_character_limit() {
+    assert_eq!(
+        logs(
+            r#"
+large = array.new<int>(20000, 1)
+log.info("'{0}' {1}", large, "tail")
+log.info(str.format("{4} {1}", large, "second", 3, true, array.from(9)))
+log.info(str.tostring(str.length(str.format("{0}", array.from(str.repeat("水", 40958))))))
+"#
+        ),
+        ["{0} tail", "[9] second", "40960"]
+    );
+}
