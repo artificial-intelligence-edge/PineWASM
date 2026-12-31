@@ -424,6 +424,7 @@ mod tests {
         p.ta_states = vec![TaStateDecl {
             func: TaFunc::Alma,
             params: vec![2, 0.25f64.to_bits() as i64, 6.0f64.to_bits() as i64, 0],
+            runtime_params: 0,
         }];
         let b = binding(0, TaInputTarget::State { state: 0, param: 1 });
         for (input, expected) in [
