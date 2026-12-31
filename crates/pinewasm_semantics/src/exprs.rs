@@ -1274,6 +1274,20 @@ impl<'r> Analyzer<'r> {
         let rhs_first = !logical && lhs_na && !rhs_na;
         let (first_e, second_e) = if rhs_first { (rhs, lhs) } else { (lhs, rhs) };
         let first = self.analyze_expr_expecting(first_e, logical.then_some(&Type::Bool));
+        // A literal would acquire the drawing type from its sibling.
+        // Keep the distinction between that spelling and a typed missing ID.
+        if (lhs_na || rhs_na)
+            && matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
+            && matches!(first.ty, Type::Object(_))
+        {
+            self.error(
+                codes::E0207,
+                "cannot compare an object directly with the `na` literal",
+                second_e.span(),
+                "use `na(value)` to test whether an ID is missing",
+            );
+            return self.error_expr(span);
+        }
         // Statements the rhs desugared into — an if/switch-expression chain, or
         // an inlined UDF's leading statements and argument temps. For a logical
         // operator these must run only when the short-circuit does not skip the
@@ -1388,9 +1402,14 @@ impl<'r> Analyzer<'r> {
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => both_numeric.then_some(Type::Bool),
             BinOp::Eq | BinOp::Ne => {
                 // Same-type equality over int/float/bool/string/color and over
-                // matching enum types; mixed numeric equality promotes the int
-                // side. Two distinct enum types never compare (nominal typing).
+                // matching enum types. Only line and label IDs have reference
+                // equality, and the two IDs must be of the same drawing kind.
+                let drawing_ids = lhs_hir.ty == rhs_hir.ty
+                    && matches!(&lhs_hir.ty, Type::Object(name)
+                        if matches!(DrawKind::from_cast_name(name),
+                            Some(DrawKind::Line | DrawKind::Label)));
                 if both_numeric
+                    || drawing_ids
                     || (lhs_hir.ty.is_plot_display() && rhs_hir.ty.is_plot_display())
                     || (lhs_hir.ty == rhs_hir.ty
                         && matches!(

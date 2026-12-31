@@ -29008,6 +29008,55 @@ fn runtime_median_selection_matches_the_sorted_window_at_changing_lengths() {
 }
 
 #[test]
+fn drawing_id_equality_requires_two_live_ids_and_compares_identity() {
+    for (kind, constructor) in [
+        ("line", "line.new(bar_index, close, bar_index + 1, open)"),
+        ("label", "label.new(bar_index, close, \"a\")"),
+    ] {
+        let delete = format!("{kind}.delete(alias)");
+        for retire in [delete.as_str(), constructor] {
+            let source = format!(
+                r#"//@version=6
+indicator("IDs", max_lines_count=2, max_labels_count=2)
+var original = {constructor}
+var alias = original
+var other = original.copy()
+var cache = array.from(original)
+var {kind} absent = na
+if bar_index == 2
+    {retire}
+plot(original == alias ? 1 : 0)
+plot(cache.get(0) != other ? 1 : 0)
+plot(other != original ? 1 : 0)
+plot(original == original[1] ? 1 : 0)
+plot(original != alias or original == other ? 1 : 0)
+plot(absent != original or original != absent or absent == absent ? 1 : 0)
+plot(other == other ? 1 : 0)
+plot(na(original) ? 1 : 0)
+"#
+            );
+            let result = run_outcome(&source, &[1., 2., 3., 4.], &RunOptions::default());
+            assert!(result.errors.is_empty(), "{retire}: {:?}", result.errors);
+            let live = [1., 1., 0., 0.];
+            let expected = [
+                live,
+                live,
+                live,
+                [0., 1., 0., 0.],
+                [0.; 4],
+                [0.; 4],
+                [1.; 4],
+                [0., 0., 1., 1.],
+            ];
+            assert_eq!(result.plots.len(), expected.len());
+            for (i, (plot, values)) in result.plots.iter().zip(expected).enumerate() {
+                assert_eq!(floats(&plot.values), values.map(Some), "{retire}, plot {i}");
+            }
+        }
+    }
+}
+
+#[test]
 fn retired_drawing_missing_through_every_alias() {
     let source = r#"//@version=6
 indicator("Deleted drawings")

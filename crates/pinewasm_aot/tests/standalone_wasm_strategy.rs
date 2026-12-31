@@ -1777,6 +1777,15 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
     let gated =
         |value: &str| format!("{value}if x > 1\n    strategy.entry(\"L\", strategy.long)\n");
 
+    let drawing = feature_of(&gated(
+        "a = label.new(bar_index, close, \"a\")\nb = a.copy()\nx = a != b ? 2 : 0\n",
+    ));
+    assert!(
+        drawing.contains("drawing ID comparison (== / !=)"),
+        "{drawing}"
+    );
+    assert!(!drawing.contains("string comparison"), "{drawing}");
+
     // An array operation the native heap has no lowering for, was
     // "CallCollection". `array.from` has one and is held back only by
     // `array.median`, so it is not named.

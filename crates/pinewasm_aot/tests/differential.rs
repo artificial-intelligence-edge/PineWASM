@@ -5994,17 +5994,21 @@ fn a_script_cannot_read_a_drawing_or_object_handle() {
     // The handle a drawing or a user object holds differs between the
     // interpreter and a module with a native heap. That is only sound while
     // no script can turn one into a value: the checker refuses every route
-    // from a reference to a number, a string, or an ordering.
+    // from a reference to a number, a string, or an ordering. Lines and labels
+    // can be compared for identity. That answers a bool from the live drawing
+    // list, which both engines share, and never shows the handle.
     let header = "//@version=6\nindicator(\"h\", overlay=true)\n\
                   type T\n    float v\n\
                   t = T.new(close)\n\
                   lb = label.new(bar_index, close, \"x\")\n\
+                  bx = box.new(bar_index, high, bar_index + 1, low)\n\
                   all = label.all\n";
     for body in [
         "plot(int(lb))\n",
         "plot(float(lb))\n",
-        "plot(lb == lb[1] ? 1 : 0)\n",
-        "plot(lb != lb[1] ? 1 : 0)\n",
+        "plot(bx == bx[1] ? 1 : 0)\n",
+        "plot(bx != bx[1] ? 1 : 0)\n",
+        "plot(lb == bx ? 1 : 0)\n",
         "plot(lb > lb[1] ? 1 : 0)\n",
         "plot(t == t[1] ? 1 : 0)\n",
         "plot(lb + 1)\n",

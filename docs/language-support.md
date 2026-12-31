@@ -805,7 +805,7 @@ Binding powers, loosest to tightest (higher binds tighter):
 | 0     | `cond ? a : b`       | ternary conditional            | `bool, T, T → T` (mixed int/float branches → float) |
 | 1     | `or`                 | logical or                     | `bool, bool → bool`          |
 | 3     | `and`                | logical and                    | `bool, bool → bool`          |
-| 5     | `==` `!=`            | equality                       | numeric/numeric or same type (bool/string) → `bool` |
+| 5     | `==` `!=`            | equality                       | numeric/numeric or same type (bool/string/color/enum/line/label) → `bool` |
 | 7     | `<` `<=` `>` `>=`    | comparison                     | numeric, numeric → `bool`    |
 | 9     | `+` `-` (binary)     | addition, subtraction          | numeric, numeric → numeric   |
 | 11    | `*` `/` `%`          | multiplication, division, remainder | numeric, numeric → numeric |
@@ -1016,8 +1016,9 @@ sign = switch          // subjectless: arms are bool conditions
   for the fixed VM/native vectors; other builtin boundary combinations are not
   covered by tests.
 - **Equality requires matching types after promotion**: int==int (exact),
-  float==float, bool==bool, string==string. `1 == 1.0` works via
-  promotion; `true == 1` is `E0207`.
+  float==float, bool==bool, string==string, color==color, two members of one
+  enum, line==line and label==label (true for the same ID). `1 == 1.0` works
+  via promotion; `true == 1` is `E0207`.
 - **Unary `-`** maps int → int (checked; negating the most negative i64
   yields `na`) and float → float.
 

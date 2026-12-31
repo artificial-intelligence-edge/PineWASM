@@ -1169,7 +1169,7 @@ refer to `crates/pinewasm_vm/src/tests.rs` unless noted.
 | mixed int/float arithmetic, comparison, equality | int side promoted to float (explicit compile-time coercion)                      | **verified**: `mixed_division_is_float`, `int_comparisons_and_mixed_comparisons`                                                                                                                                              |
 | `< <= > >= == !=` with a missing numeric operand | result is `false` | VM: `missing_numeric_comparisons_are_false_in_v6`; native Wasm: `missing_numeric_comparisons_return_false_in_compiled_wasm`. All six operators, int/float and either/both operands missing. |
 | `< <= > >=` on ints                              | exact i64 comparison                                                             | **verified**: `int_comparisons_and_mixed_comparisons`, `bar_index_is_int_and_supports_modulo`                                                                                                                                 |
-| `== !=` with an `na` operand                     | result is `na`                                                                   | assumed (implemented in `CmpEq`/`CmpNe`; no dedicated test)                                                                                                                                                                   |
+| `== !=` with a missing operand | Both yield `false`. Comparing an ID directly to the `na` literal is a compile error. | VM: `missing_numeric_comparisons_are_false_in_v6`, `drawing_id_equality_requires_two_live_ids_and_compares_identity`. Compiler: `drawing_id_equality_is_same_kind_only_and_rejects_bare_na`. |
 | `and`                                            | `false and x = false`; `true and true = true`; otherwise (`na` involved) `na`    | **verified**: `logic_follows_kleene_semantics` (`na and true = na`)                                                                                                                                                           |
 | `or`                                             | `true or x = true`; `false or false = false`; otherwise (`na` involved) `na`     | **verified**: `logic_follows_kleene_semantics` (`na or true = true`)                                                                                                                                                          |
 | `not na`                                         | `na`                                                                             | assumed                                                                                                                                                                                                                       |
@@ -1354,6 +1354,11 @@ matrices, maps or object fields. Getters return `na`, and setters and repeated
 deletes have no effect. Rolling back a live tick restores the live list, so
 the previous id works again if that tick alone removed it. Copying a deleted or
 evicted drawing raises a runtime error.
+
+For two `line` IDs or two `label` IDs, `==` and `!=` compare identity.
+An alias names the same drawing. A copy has its own ID even if all its
+properties match. If either ID is missing, deleted or evicted, both operators
+return `false`. Linked chart modules consult the same live list as `na(id)`.
 
 A member that refers to another object (`line1`, `line2`, `points`) is `null`
 in `fields`. A linefill names its two lines under `lineRefs` by their drawing
