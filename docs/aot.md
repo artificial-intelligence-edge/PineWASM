@@ -1141,6 +1141,7 @@ grouped into alias classes (a value that provably cannot be a heap handle,
 such as a number read from an object field every write to which is a number,
 joins none), and `runtime.error`, a request whose
 [program](runtime.md#requested-expressions-that-run-as-programs) holds one,
+some requests with a `calc_bars_count` (see the list below),
 `math.random` and unknown opcodes are always live. A `ta.sma` or `ta.change` call
 of the chart whose length follows inputs stays in place, with the check of that length,
 unless the call reads the length on each bar. What else only erased code read goes with
@@ -1157,7 +1158,14 @@ Display code can still refuse the script in these cases
 - `runtime.error`, `math.random`, and a request whose program holds a
   `runtime.error`. They always stay, and a module can run none of them. That includes
   the errors that the compiler adds: for a step in `for ... by` that is not a positive
-  literal, and for a map that changes while a `for ... in` walks it.
+  literal, for a map that changes while a `for ... in` walks it, and for a
+  `request.security_lower_tf` timeframe above the chart's, unless
+  `ignore_invalid_timeframe` is a constant `true`.
+- A request with a [`calc_bars_count`](runtime.md#limiting-the-history-of-a-request) that
+  can stop the run or decide the count of another request. That is one whose count is not
+  a constant, such as an input, or one whose expression another request reads with
+  another count. The slice leaves out a request with a constant count if every request of
+  the same expression has that count (`a_counted_request_of_display_code_is_erased`).
 - A drawing, an object or a collection that is in one alias class with a collection or
   an object that the output reads. It is stored there, it takes a value straight out of
   there, or a choice gives a value from either. What a call on the collection returns

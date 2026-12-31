@@ -1227,8 +1227,8 @@ pub enum CsilInstr {
     /// `ReadRequestProgram` or `ReadLowerTfProgram` that it applies to: the program runs
     /// over at most that many of the last requested bars of the history, and zero is all
     /// of them. Of the reads that name the same `expression` and timeframe, the first one
-    /// to run with a count above zero decides for all. `expression` is the first request
-    /// program with the same code. A count that is negative or `na` stops the run.
+    /// to run with a count above zero decides for all. `expression` is the lowest-numbered
+    /// request program behind this instruction that has the same code. A count that is negative or `na` stops the run.
     /// Metering: 1 unit.
     LimitRequest {
         expression: u32,

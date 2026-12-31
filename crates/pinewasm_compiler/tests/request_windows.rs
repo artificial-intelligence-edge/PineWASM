@@ -641,6 +641,123 @@ fn the_first_call_decides_the_count() {
     both("f() =>\n    var float a = 0\n    a += 1\n    close + a - a\ng() =>\n    var float b = 0\n    b += 1\n    close + b - b\nplot(R(\"1W\", f(), calc_bars_count = 1))\nplot(R(\"1W\", g(), calc_bars_count = 2))", &one);
 }
 
+/// A variable or a parameter that passes a value on does not make another expression.
+#[test]
+fn a_value_in_a_variable_is_the_same_expression() {
+    let data = days(28);
+    let four = |code: &str, options: &RunOptions| {
+        let code = format!("f(x, n) => R(\"1D\", x, calc_bars_count = n)\ng(x, n) => f(x, n)\nh(x, n) => R(\"1D\", x, calc_bars_count = n + 0)\nk(x) =>\n    var float t = 0\n    t += x\n    t\nlen = input.int(2)\nfactor = input.float(1.5)\nfour = input.int(4)\nc = close\nfloat d = c\ni = bar_index\n{code}");
+        let plots = run_with(&code, &data, options);
+        for plot in &plots {
+            let shown = plot.iter().rposition(Option::is_none).map(|last| 27 - last);
+            assert_eq!(shown, Some(4), "{code}\n{plot:?}");
+        }
+    };
+    let pairs = [
+        ("c", "close"),
+        ("d", "close"),
+        ("i", "bar_index"),
+        ("c[1]", "close[1]"),
+        ("nz(c[four])", "nz(close[four])"),
+        ("d - c[1]", "close - close[1]"),
+        ("c * 2 + 1", "close * 2 + 1"),
+        ("c > open ? c : open", "close > open ? close : open"),
+        ("nz(ta.sma(c, 2)) + c", "nz(ta.sma(close, 2)) + close"),
+        ("nz(ta.sma(c, len))", "nz(ta.sma(close, len))"),
+        (
+            "nz(ta.ema(d, len + 1)) * factor",
+            "nz(ta.ema(close, len + 1)) * factor",
+        ),
+        ("nz(ta.change(c, len))", "nz(ta.change(close, len))"),
+        ("nz(ta.highest(c, 3)[1])", "nz(ta.highest(close, 3)[1])"),
+        ("k(c)", "k(close)"),
+        ("k(d + 1)", "k(close + 1)"),
+        (
+            "str.length(str.tostring(c) + \"a\")",
+            "str.length(str.tostring(close) + \"a\")",
+        ),
+    ];
+    let options = RunOptions::default();
+    let chosen = inputs(&[(0, InputValue::Int(3)), (1, InputValue::Float(0.5))]);
+    for (kept, direct) in pairs {
+        // Bars of the window without a value would hide where it starts.
+        let (kept, direct) = (format!("nz({kept})"), format!("nz({direct})"));
+        for (first, second) in [(&kept, &direct), (&direct, &kept)] {
+            for (one, two) in [("f", "R"), ("R", "g"), ("g", "h"), ("h", "f")] {
+                let call = |by: &str, value: &str, n: &str| match by {
+                    "R" => format!("plot(R(\"1D\", {value}, calc_bars_count = {n}))"),
+                    _ => format!("plot({by}({value}, {n}))"),
+                };
+                let (one, two) = (call(one, first, "four"), call(two, second, "2"));
+                for options in [&options, &chosen] {
+                    four(&format!("{one}\n{two}"), options);
+                }
+            }
+        }
+    }
+    // In a library too.
+    let library = "//@version=6\nlibrary(\"Weeks\")\nexport f(float x, simple int n) => request.security(syminfo.tickerid, \"1W\", x, calc_bars_count = n)\n";
+    let code = source(
+        "import me/Weeks/1 as w\nplot(w.f(close, 2))\nplot(R(\"1W\", close, calc_bars_count = 1))",
+    );
+    let libraries = [("me/Weeks/1".to_owned(), library.to_owned())];
+    let compiled = compile_with_libraries(&code, &libraries, CompileOptions::default());
+    let program = compiled.program.expect("a compiled program");
+    let plots = plots(&run_program(&program, &data, &options));
+    assert_eq!(
+        plots[1],
+        held(&[(20, None), (7, Some(21.0)), (1, Some(28.0))])
+    );
+}
+
+/// What a variable holds is another expression where the price is not the only value of it.
+#[test]
+fn a_variable_that_is_not_only_a_price_counts_on_its_own() {
+    let data = days(28);
+    for (expression, before) in [
+        ("nz(x)", "var float x = close"),
+        ("nz(x)", "float x = close\nif bar_index > 3\n    x := high"),
+        ("nz(x)", "float x = na\nif bar_index > 3\n    x := close"),
+        ("nz(x[1])", "x = close"),
+        ("nz(x)", "x = high"),
+        ("nz(x)", "x = input.float(1)"),
+    ] {
+        let code = format!("{before}\nplot(R(\"1D\", {expression}, calc_bars_count = 4))\nplot(R(\"1D\", nz(close), calc_bars_count = 2))");
+        let plots = run(&code, &data);
+        let shown = plots.iter().map(|plot| plot.iter().flatten().count());
+        assert_eq!(shown.collect::<Vec<_>>(), [4, 2], "{code}");
+    }
+}
+
+/// A request in an argument of another one runs first, so its count decides. The other one
+/// comes first in the script.
+#[test]
+fn a_request_in_an_argument_decides_the_count() {
+    let data = days(28);
+    let two = held(&[(20, None), (7, Some(21.0)), (1, Some(28.0))]);
+    let function = "g(int n) =>\n    y = R(\"1W\", close, calc_bars_count = n)\n    n\nmethod m(int n) => g(n)\nq() =>\n    var y = R(\"1W\", close, calc_bars_count = 2)\n    barmerge.gaps_off\n";
+    for request in [
+        "R(\"1W\", close, calc_bars_count = g(2))",
+        "R(\"1W\", close, calc_bars_count = g(2) + 1)",
+        "R(\"1W\", close, calc_bars_count = (2).m())",
+        "R(\"1W\", close, q(), calc_bars_count = 3)",
+        "R(timeframe = \"1W\", expression = close, calc_bars_count = g(2) - 1)",
+    ] {
+        let request = request.replace(
+            "R(timeframe",
+            "request.security(symbol = syminfo.tickerid, timeframe",
+        );
+        let code = format!("{function}plot({request})");
+        assert_eq!(run(&code, &data)[..], *std::slice::from_ref(&two), "{code}");
+    }
+    let code = format!("{function}[c, o] = R(\"1W\", [close, open], calc_bars_count = g(2))\nplot(c)\n[d, p] = R(\"1W\", [close, open], calc_bars_count = 1)\nplot(d)");
+    assert_eq!(run(&code, &data), [two.clone(), two]);
+    let data = with_rows(&[("60/Close", &[&[1.0, 2.0], &[3.0, 4.0], &[5.0, 6.0]])]);
+    let code = "g(int n) =>\n    y = L(\"60\", close * 2, calc_bars_count = n)\n    n\nx = L(\"60\", close * 2, calc_bars_count = g(3) - 2)";
+    let shown = arrays(code, &data, &RunOptions::default());
+    assert_eq!(shown, some(&[&[], &[8.0], &[10.0, 12.0]]));
+}
+
 /// The chart's own timeframe is one context, however the call gives it.
 #[test]
 fn the_charts_timeframe_is_one_context() {
@@ -981,19 +1098,18 @@ fn live_windows_equal_a_session_on_a_shortened_chart() {
 #[test]
 fn a_rolled_back_tick_decides_no_count() {
     let data = days(40);
-    let code = "varip int t = 0\nt += 1\nfloat x = na\nif bar_index == 28 and t == 1\n    x := R(\"1D\", close, calc_bars_count = 5)\nif bar_index == 28 and t >= 2\n    x := R(\"1D\", close, calc_bars_count = 2)\nif bar_index > 28\n    x := R(\"1D\", close, calc_bars_count = 9)\nplot(x)\nplot(bar_index > 28 ? R(\"1D\", close, calc_bars_count = 9)[2] : na)\nplot(R(\"1D\", bar_index + 0, calc_bars_count = 5))"
-        .replace("varip int t = 0\nt += 1", "varip int t = 0\nif bar_index == 28\n    t += 1")
-        .replace("R(\"1D\", close,", "R(\"1D\", bar_index,");
+    let code = "varip int t = 0\nif bar_index == 28\n    t += 1\nfloat x = na\nif bar_index == 28 and t == 1\n    x := R(\"1D\", bar_index, calc_bars_count = 5)\nif bar_index == 28 and t >= 2\n    x := R(\"1D\", bar_index, calc_bars_count = 2)\nif bar_index > 28\n    x := R(\"1D\", bar_index, calc_bars_count = 9)\nplot(x)\nplot(R(\"1D\", bar_index + 0, calc_bars_count = 5))";
     let ticks = [
         tick(&data, 28, 30.0, false),
         tick(&data, 28, 31.0, false),
         tick(&data, 28, 29.0, true),
         tick(&data, 29, 30.0, true),
     ];
-    let rows = live(&code, &cut(&data, 0..28), &ticks, &RunOptions::default());
-    // The live bar follows the 5 or the 2 bars of the window.
-    let shown: Vec<_> = rows.iter().map(|row| row[0]).collect();
-    assert_eq!(shown, [Some(5.0), Some(2.0), Some(2.0), Some(3.0)]);
+    let rows = live(code, &cut(&data, 0..28), &ticks, &RunOptions::default());
+    // The live bar follows the 5 or the 2 bars of the window. The other request read its
+    // window first on a closed bar.
+    let expected = [[5.0, 5.0], [2.0, 5.0], [2.0, 5.0], [3.0, 6.0]];
+    assert_eq!(rows, expected.map(|row| row.map(Some).to_vec()));
 }
 
 /// An empty history: every bar is live, and all of them belong to the window.
@@ -1130,6 +1246,20 @@ fn an_intrabar_count_shares_the_first_call() {
         ),
         one
     );
+    // Also where a variable or a parameter passes the price on.
+    for first in [
+        "c = close\ny = L(\"60\", c, calc_bars_count = 3)",
+        "y = f(close, 3)",
+        "y = f(close * 1, 3)\nz = y",
+    ] {
+        let price = if first.contains("* 1") {
+            "close * 1"
+        } else {
+            "close"
+        };
+        let code = format!("f(p, n) => L(\"60\", p, calc_bars_count = n)\n{first}\nx = L(\"60\", {price}, calc_bars_count = 1)");
+        assert_eq!(shown(&code), three, "{code}");
+    }
     // Another price, and a request of the chart's timeframe or above, count on their own.
     assert_eq!(
         shown(
@@ -1151,8 +1281,8 @@ fn an_intrabar_count_shares_the_first_call() {
     );
     assert_eq!(shown("[y, x] = L(\"60\", [high, close], calc_bars_count = 3)\nx := L(\"60\", close, calc_bars_count = 1)"), one);
     // The code of a function around a price runs on the chart, as without a count.
-    let code = "var n = 0\nf() =>\n    m = label.new(bar_index, close)\n    close\nx = L(\"60\", f(), calc_bars_count = 3)";
-    assert_eq!(shown(&code.replace("var n = 0\n", "")), three);
+    let code = "f() =>\n    m = label.new(bar_index, close)\n    close\nx = L(\"60\", f(), calc_bars_count = 3)";
+    assert_eq!(shown(code), three);
 }
 
 /// The timeframe that counts is the one that the text means. Each text has rows of its own.

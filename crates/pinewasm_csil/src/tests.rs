@@ -651,6 +651,17 @@ fn requests_with_a_count_name_their_expression_and_need_no_newer_abi() {
     assert!(error.to_string().contains("unknown variant"), "{error}");
 }
 
+/// The request in the argument comes first in the code, and its program has the higher
+/// number.
+#[test]
+fn an_expression_has_the_lowest_number_of_its_programs() {
+    let program = compile_to_csil(
+        "//@version=6\nindicator(\"Limits\")\ng(int n) =>\n    y = request.security(syminfo.tickerid, \"W\", close, calc_bars_count = n)\n    n\nplot(request.security(syminfo.tickerid, \"W\", close, calc_bars_count = g(2)))\n",
+    );
+    validate(&program).expect("a valid program");
+    assert_eq!(limits(&program), [(0, 1), (0, 0)]);
+}
+
 #[test]
 fn validator_rejects_a_count_that_belongs_to_no_read() {
     type Change = fn(&mut Vec<CsilInstr>, usize);

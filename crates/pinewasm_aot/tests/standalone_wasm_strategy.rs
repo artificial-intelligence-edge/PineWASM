@@ -1759,6 +1759,13 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
         )),
         "array.median"
     );
+    // The count of a request is named beside the request that it limits.
+    assert_eq!(
+        feature_of(&gated(
+            "x = request.security(syminfo.tickerid, \"1W\", close, calc_bars_count = 5)\n"
+        )),
+        "a request with calc_bars_count, request.security"
+    );
     // A drawing read back into the signal, was "NewObject".
     assert_eq!(
         feature_of(&gated(

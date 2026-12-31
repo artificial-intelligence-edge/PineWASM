@@ -810,6 +810,8 @@ pub(crate) enum SecurityRefusal {
     Shape(HtfShapeError),
     /// Its expression is a program of its own.
     Program,
+    /// Its `calc_bars_count` makes its expression a program of its own.
+    Limited,
 }
 
 impl SecurityRefusal {
@@ -889,6 +891,10 @@ impl std::fmt::Display for SecurityRefusal {
             Self::Shape(error) => write!(f, "{error}"),
             Self::Program => f.write_str(
                 "its expression runs as a program of its own, which the module does not carry",
+            ),
+            Self::Limited => f.write_str(
+                "its `calc_bars_count` makes it run as a program of its own, which the module \
+                 does not carry",
             ),
         }
     }
@@ -1575,7 +1581,11 @@ impl StandaloneWasmProjection {
                     {
                         Ok(spec) => (spec, false),
                         Err(SecurityRefusal::NotARequest) => continue,
-                        Err(refusal) => {
+                        Err(mut refusal) => {
+                            let before = pc.checked_sub(1).map(|at| &program.main().code[at]);
+                            if let Some(CsilInstr::LimitRequest { .. }) = before {
+                                refusal = SecurityRefusal::Limited;
+                            }
                             self.security_refusals.insert(pc, refusal);
                             continue;
                         }

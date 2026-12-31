@@ -1401,7 +1401,7 @@ fn rename_entry_aliases(code: &mut Vec<CsilInstr>, aliases: &Vec<u32>) {
 /// Written in the subset Aeneas extracts (index `while` loops, one match arm
 /// per jump opcode, fresh vectors instead of `Vec::retain` closures) so that the
 /// extracted code is exactly this code.
-fn retain_instructions(code: &mut Vec<CsilInstr>, spans: &mut Vec<Span>, keep: &[bool]) {
+pub(crate) fn retain_instructions(code: &mut Vec<CsilInstr>, spans: &mut Vec<Span>, keep: &[bool]) {
     let mut all_kept = true;
     let mut index = 0;
     while all_kept && index < keep.len() {
