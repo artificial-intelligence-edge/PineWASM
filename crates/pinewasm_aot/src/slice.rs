@@ -46,7 +46,8 @@
 //! * instructions with an effect the output can observe indirectly
 //!   (`runtime.error`, `math.random`, strategy orders) are always live, as
 //!   are a request whose program holds a `runtime.error` and any opcode this
-//!   pass does not know.
+//!   pass does not know. The error that the compiler adds to `line.get_price`
+//!   is live only together with the price that it protects.
 //!
 //! What only erased code read goes with it: a request, the table row of a
 //! length, and the runtime ABI that they needed
@@ -1216,6 +1217,8 @@ fn liveness(
     let mut observed = vec![false; n];
     let mut work: Vec<usize> = Vec::new();
     let mut designated = false;
+    // Each error of `line.get_price`, and the block that reads the price.
+    let mut price_errors: Vec<(usize, usize)> = Vec::new();
 
     for (pc, instr) in code.iter().enumerate() {
         match instr {
@@ -1234,6 +1237,9 @@ fn liveness(
             CsilInstr::Order { .. } => {
                 designated = true;
                 work.push(pc);
+            }
+            CsilInstr::RuntimeError if crate::is_line_price_error(program, pc) => {
+                price_errors.push((pc, flow.block_of(price_block(code, pc))));
             }
             _ if is_node(instr) && !erasable(program, instr) => work.push(pc),
             _ => {}
@@ -1264,7 +1270,17 @@ fn liveness(
             continue;
         }
         let Some(pc) = work.pop() else {
-            break;
+            // The error stays with the price that it protects.
+            price_errors.retain(|&(error, price)| {
+                if kept[price] {
+                    work.push(error);
+                }
+                !kept[price]
+            });
+            if work.is_empty() {
+                break;
+            }
+            continue;
         };
         if std::mem::replace(&mut live[pc], true) {
             continue;
@@ -1307,6 +1323,15 @@ fn liveness(
         }
     }
     Some(live)
+}
+
+/// Where the price is read after the error of `line.get_price` at `pc`: the
+/// error block jumps there or falls through to it.
+fn price_block(code: &[CsilInstr], pc: usize) -> usize {
+    match code.get(pc + 1) {
+        Some(CsilInstr::Jump { target }) => *target as usize,
+        _ => pc + 1,
+    }
 }
 
 /// Records that the output depends on something in `block`: the jumps that
@@ -1456,6 +1481,44 @@ mod tests {
         assert_eq!(conditional_jumps(&random), 1);
         let sliced = project_to_signal(&random, Anchor::Plot(0)).expect("the dead push is erased");
         assert_eq!(conditional_jumps(&sliced.program), 1);
+    }
+
+    #[test]
+    fn the_error_of_a_line_price_stays_exactly_with_the_price() {
+        const LINE: &str = "var l = line.new(0, 1.0, 10, 11.0)\n";
+        const SIGNAL: &str = "plot(close > open ? 1 : -1, \"Signal\")\n";
+        let errors = |program: &CsilProgram| {
+            let code = &program.main().code;
+            code.iter()
+                .filter(|instr| matches!(instr, CsilInstr::RuntimeError))
+                .count()
+        };
+        let sliced = |body: &str| {
+            let program = program(body);
+            let before = errors(&program);
+            let sliced = project_to_signal(&program, Anchor::Plot(0)).expect("sliced");
+            (before, errors(&sliced.program))
+        };
+        let read = "plot(l.get_price(bar_index))\n";
+        // Display code only, the signal only, and one call of each.
+        assert_eq!(sliced(&format!("{LINE}{SIGNAL}{read}")), (1, 0));
+        assert_eq!(sliced(&format!("{LINE}{read}")), (1, 1));
+        assert_eq!(sliced(&format!("{LINE}{read}{read}")), (2, 1));
+        // A call that decides a branch with a live store.
+        assert_eq!(
+            sliced(&format!(
+                "{LINE}s = 0\nif l.get_price(3) > close\n    s := 1\nplot(s)\n"
+            )),
+            (1, 1)
+        );
+        // An error of the script stays, also with the same text.
+        let error = pinewasm_hir::LINE_PRICE_ANCHOR_ERROR;
+        assert_eq!(
+            sliced(&format!(
+                "{SIGNAL}if close > 5\n    runtime.error(\"{error}\")\n"
+            )),
+            (1, 1)
+        );
     }
 
     #[test]

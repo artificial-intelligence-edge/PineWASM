@@ -756,7 +756,45 @@ fn lower_field_writes<E, S, H: LowerHost<E, S>>(
     }
 }
 
-/// `line.get_price`: evaluate the line handle once into a hidden slot;
+/// Stop the run when the line in `recv_slot` has times as x-coordinates.
+/// The error block falls through to the block that reads the price. The
+/// ahead-of-time compiler relies on that order.
+fn lower_line_price_guard(st: &mut LowerState, recv_slot: SeriesSlot, span: Span) {
+    let obj_read = read_slot(st, recv_slot, span);
+    let xloc = get_field(st, obj_read, super::line_xloc_field(), span);
+    let name = emit_const(st, super::bar_time_value(), span);
+    let is_name = binary_flags(st, BinOp::Eq, xloc, name, false, span);
+    let obj_read = read_slot(st, recv_slot, span);
+    let xloc = get_field(st, obj_read, super::line_xloc_field(), span);
+    let short = emit_const(st, super::bar_time_short_value(), span);
+    let is_short = binary_flags(st, BinOp::Eq, xloc, short, false, span);
+    let has_times = binary_flags(st, BinOp::Or, is_name, is_short, false, span);
+    let invalid = new_block(st);
+    let valid = new_block(st);
+    terminate(
+        st,
+        Terminator::Branch {
+            cond: has_times,
+            then_block: invalid,
+            else_block: valid,
+            span,
+        },
+    );
+    st.current = invalid;
+    let message = emit_const(st, super::line_price_anchor_error_value(), span);
+    emit(st, MirInstr::RuntimeError { message, span });
+    terminate(
+        st,
+        Terminator::Jump {
+            target: valid,
+            span,
+        },
+    );
+    st.current = valid;
+}
+
+/// `line.get_price`: evaluate the line handle once into a hidden slot, check
+/// that its x-coordinates are bar indices, then
 /// re-read it for each of the four endpoint field reads (x1,y1,x2,y2),
 /// coerce the int bar indices to float, and compute
 /// `y1 + (x - x1) * (y2 - y1) / (x2 - x1)`. Emitted in strict stack order so
@@ -769,6 +807,7 @@ fn lower_line_get_price<E, S, H: LowerHost<E, S>>(
     span: Span,
 ) -> ValueId {
     capture_receiver(host, st, expr, recv_slot, span);
+    lower_line_price_guard(st, recv_slot, span);
     // 1) y1 (kept at the bottom for the final Add).
     let obj_read = read_slot(st, recv_slot, span);
     let y1 = get_field(st, obj_read, 1, span);

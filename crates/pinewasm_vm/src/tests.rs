@@ -9458,6 +9458,8 @@ mod vm_session_group;
 
 #[path = "tests/drawing_na_getters.rs"]
 mod drawing_na_getters;
+#[path = "tests/line_price_anchor.rs"]
+mod line_price_anchor;
 
 /// ta.sma state rolls back across ticks: feeding the SAME tick twice yields
 /// the same output (no state leakage into the engine).

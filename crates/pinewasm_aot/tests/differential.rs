@@ -2221,6 +2221,35 @@ fn for_in_over_a_map_the_body_resizes_stops_in_vm_and_wasm() {
     assert_eq!(error.message, outcome.errors[0].message);
 }
 
+/// `line.get_price` stops a native module as it stops the interpreter once the
+/// line has bar times. Before that, both give `x + 1` for this line.
+#[test]
+fn the_price_of_a_line_with_bar_times_stops_in_vm_and_wasm() {
+    let source = "//@version=6\nindicator(\"Price\")\n\
+                  var l = line.new(0, 1.0, 10, 11.0)\n\
+                  if bar_index == 2\n    \
+                      l.set_xloc(time, time + 1000, xloc.bar_time)\n\
+                  plot(l.get_price(bar_index))\n";
+    let program = compile_csil(source);
+    let data = synthetic_data(4);
+    let options = RunOptions::default();
+    let outcome = run(&program, &data, &options);
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    assert_eq!(
+        outcome.errors[0].message,
+        pinewasm_hir::LINE_PRICE_ANCHOR_ERROR
+    );
+    assert_eq!(
+        outcome.plots[0].values[..2],
+        [Value::Float(1.0), Value::Float(2.0)]
+    );
+    let aot = compile_program_to_wasm(&program).expect("module");
+    let aot_run = run_aot(&aot, &program, &data, &options);
+    assert_eq!(aot_run.err_bar, 2);
+    let error = aot_run.host_error.expect("structured host error");
+    assert_eq!(error, outcome.errors[0]);
+}
+
 #[test]
 fn for_in_over_a_matrix_fits_one_row_in_the_budget_in_vm_and_wasm() {
     // A 4 x 2 matrix (8 elements) walked by a body that keeps each row in

@@ -3277,6 +3277,41 @@ fn a_display_array_of_numbers_does_not_keep_what_it_reads() {
 /// An array for a signal to read.
 const LEVELS: &str = "var levels = array.new_float()\nlevels.push(close)\nif levels.size() > 5\n    levels.shift()\n";
 
+/// The price of a line that only display code reads leaves the module with its
+/// check. A signal that reads it needs the host, as before, and a
+/// `runtime.error` of the script stays, also with the text of that check.
+#[test]
+fn a_display_price_of_a_line_leaves_the_module_with_its_check() {
+    let bars = spaced_walk(200, 3_600_000, false);
+    let signal = "plot(close > open ? 1 : -1, \"Signal\")\n";
+    let line = "var l = line.new(bar_index, low, bar_index + 5, high)\n";
+    for display in [
+        "plot(l.get_price(bar_index))\n",
+        "if close > l.get_price(bar_index)\n    label.new(bar_index, high, \"up\")\n",
+        "alertcondition(ta.crossover(close, l.get_price(bar_index)), \"up\")\n",
+        "var float p = na\nfor i = 0 to 3\n    p := nz(p) + l.get_price(i)\nplot(p)\n",
+    ] {
+        let source = format!("indicator(\"PRICE\")\n{line}{signal}{display}");
+        let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+            .unwrap_or_else(|error| panic!("{error}\n{source}"));
+        audit_standalone_wasm(&wasm).expect("importless");
+        let expected = vm_posture(&source, 0, &bars, "60");
+        assert!(expected.len() > 20, "the fixture must actually trade");
+        assert_same_signals(&posture_of(&wasm, &bars), &expected, display);
+    }
+    let error = format!(
+        "if bar_index == 2\n    runtime.error(\"{}\")\n",
+        pinewasm_hir::LINE_PRICE_ANCHOR_ERROR
+    );
+    for source in [
+        format!("indicator(\"PRICE\")\n{line}plot(close > l.get_price(bar_index) ? 1 : -1, \"Signal\")\n"),
+        format!("indicator(\"PRICE\")\n{signal}{error}"),
+    ] {
+        let refusal = compile_standalone_wasm_sliced(&source, 0, true).expect_err(&source);
+        assert!(refusal.to_string().contains("host.vm"), "{refusal}");
+    }
+}
+
 /// The display code that still refuses a module, each beside a form of it that does not.
 #[test]
 fn display_code_that_a_module_cannot_leave_out() {
