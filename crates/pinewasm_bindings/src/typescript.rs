@@ -274,6 +274,11 @@ export interface SymbolInfo {
    * none.
    */
   readonly session_hours?: string;
+  /**
+   * Optional regular hours nested in session_hours. Use matching weekdays,
+   * e.g. "0930-1600:23456" for a chart with "0400-2000:23456".
+   */
+  readonly regular_session_hours?: string;
   readonly volumetype?: string;
   readonly main_tickerid?: string;
   /** ISIN supplied by the symbol provider; empty when unavailable. */
@@ -423,7 +428,10 @@ export interface StrategyRunOverrides {
   readonly calcBarsCount?: number | null;
 }
 
-/** Omit unused properties; Serde rejects a property set to JavaScript `undefined`. */
+/**
+ * Omit unused properties. Serde rejects a property set to JavaScript
+ * `undefined`, unless its type also accepts null. There it acts as null.
+ */
 export interface RunOptions {
   readonly maxInstructionsPerBar?: IntegerInput;
   readonly maxInstructionsPerRun?: IntegerInput;
@@ -434,6 +442,13 @@ export interface RunOptions {
   readonly realtime?: { readonly ticks: ReadonlyArray<Tick> } | null;
   readonly realtimeTrace?: boolean;
   readonly profile?: boolean;
+  /**
+   * Seed for the math.random calls that pass no seed argument: a safe integer
+   * or a signed 64-bit bigint. Omit it, or pass null, for the built-in seed,
+   * which gives the same numbers on every run. Pass a new value for each run to
+   * get other numbers. Do not use the numbers for security.
+   */
+  readonly randomSeed?: IntegerInput | null;
   /** A native JavaScript Map keyed by the numeric id from Program.inputs. */
   readonly inputs?: Map<number, InputValue>;
   readonly externalSources?: Map<number, ExternalSourceLane>;
@@ -481,7 +496,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number };
 }
 
 export type DisplayKind =

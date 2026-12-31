@@ -94,9 +94,9 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `1d03c32e681cfbd5895a1d85426935e1c339db48b1fb0eedf3b04e1858e5c2c8` |
-| `pinewasm_aot_runtime_broker.wasm` | `af5e8e843e4ba12d12ec0b88c5aeae4b3693bbf0637416c4af6f25d9f750c489` |
-| `pinewasm_aot_runtime_ta.wasm` | `5abdd21dcc6951ff7e1660c3ff43d28db269588d7de7ad3ae1c6e0c52c7971ee` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `155638698a13967300cd14674f9dedaa400993e7f6ed8f7c01c48c7281c5a344` |
+| `pinewasm_aot_runtime_broker.wasm` | `9023b33a3be084ef2b6e81bef8a126b96cbd25224dd2db2fc659ca983c5c18f4` |
+| `pinewasm_aot_runtime_ta.wasm` | `dd707367641b2e971bd8bef9d82f4f0767cecba0c6a9fcf8552dca3c481f6e48` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
 dedicated hosted-CI reproducibility job then reject any byte difference from
@@ -149,12 +149,14 @@ percentage. It has no room for the identity of the selected input. The
 compiler and the imported host both check how a color input is used. They
 follow selections, local variables and history. An unused input, a channel
 read such as `color.r(c)`, an `na` check or a new color made with
-`color.new(c, 40)` can use the packed cell. A fractional transparency in
+`color.new(c, 40)` can use the packed cell. So can `==` and `!=`, which
+compare RGB and transparency even when the values come from different
+palette entries. A fractional transparency in
 an override still requires interpreter replay (`ABI_MISMATCH`). A standalone
 module uses the declared color default. A linked chart uses the host's
 color handle even when the script reads only the channels.
 
-If the input can reach a display, comparison, heap write or another use
+If the input can reach a display, a heap write or another use
 whose handling of identity is unknown, strict native analysis reports
 `color input provenance`. The universal artifact uses the interpreter-hosted
 tier, as it does for fractional or unproven transparency. The interpreter
@@ -598,10 +600,12 @@ layout choice: the header's `ring_mask` still publishes the deepest ring, and
 the standalone WebAssembly exports, JSON protocol, parameter bounds, and
 256 MiB memory maximum are unchanged.
 
-A `ta.sma`, `ta.vwma`, `ta.wma`, `ta.highest` or `ta.lowest` whose length is
-read on each bar keeps a separate observation window (two for `ta.vwma`). The
-slot itself needs only its current value. Each window normally reserves 131,072 cells, or
-1 MiB, to cover the maximum length of 100,000.
+A `ta.sma`, `ta.vwma`, `ta.wma`, `ta.mom`, `ta.roc`, `ta.highest` or
+`ta.lowest` whose length is read on each bar keeps a separate observation
+window (two for `ta.vwma`). The slot itself needs only its current value.
+Each window normally reserves 131,072 cells, or 1 MiB. This covers the
+100,001 observations needed for momentum and rate of change at the maximum
+offset. A changing `ta.change` offset uses the slot's bar history instead.
 
 At 250 full-sized windows the six builtin lanes and the windows alone would
 fill the 256 MiB standalone memory at 131,072 bars. With that many windows
@@ -711,8 +715,7 @@ notation (`"240"`, `"1D"`, `"30S"`), in JSON requests and binary metadata
 alike. The module then answers these reads itself:
 
 - `timeframe.multiplier` and the `timeframe.is*` predicates
-  (`timeframe.isticks` is always false, as in the interpreter, and needs no
-  timeframe);
+  including `timeframe.isticks` and `timeframe.isintraday` on tick charts;
 - `timeframe.in_seconds()`, and `timeframe.in_seconds(timeframe.period)` or
   `timeframe.in_seconds(timeframe.main_period)` written out;
 - `time_close`, computed on the exchange clock, and `timenow`, the last
@@ -724,18 +727,19 @@ alike. The module then answers these reads itself:
 - `time(timeframe)` over a fixed-width literal, and `timeframe.change`, which
   lowers onto it (below).
 
-The runtime's `standalone_wasm_fill_timeframe` reads the timeframe as the
-interpreter does: a bare number is minutes; a trailing `S`, `D`, `W` or `M`,
-in either case, is the unit; any other trailing letter means one day; and a
-numeral that does not parse counts as one. It accepts ASCII text without
-escapes and trims spaces. Like the interpreter, it refuses a timeframe whose
-length has no millisecond value and one that puts a bar's close beyond the
-`i64` range. A module that reads
-the timeframe refuses a request without the field (`missing required field:
-timeframe`), because the interpreter's `1D` default would silently mismeasure
-an intraday feed, and lists it in `pinewasm_capabilities` as
-`"required_fields": ["timeframe"]`. A module that reads no timeframe ignores
-the field, so a host can send it with every request. A bar time, in a JSON
+The runtime accepts ASCII text without escapes and trims spaces. A bare
+number names minutes. The other time-based units are `S`, `D`, `W` and `M`.
+It recognizes tick counts of 1, 10, 100 or 1,000 with the suffix `T`,
+including `T` alone for one tick. Unit matching is case insensitive. This
+classifies the chart without inferring a time span from the tick count.
+
+A module that reads only `timeframe.isticks` from the chart timeframe
+accepts requests without that field and returns false by default. An
+explicit field is validated and read on each evaluation. Other chart
+timeframe reads still require the field, as declared in
+`pinewasm_capabilities`. A module without such reads ignores the field.
+The runtime rejects a timeframe with an unrepresentable millisecond
+length or a bar close outside the `i64` range. A bar time, in a JSON
 request as in binary input, must be a safe integer, at most 2^53 − 1
 milliseconds from the epoch: the time lane holds a double, and a served read
 never sees a rounded time.
@@ -821,20 +825,26 @@ rules of the 97 exchange time zones that charting hosts offer
 the interpreter), under every name whose data in that release is the same, 226
 in all: `America/Denver` as well as `US/Mountain`, but not `Etc/GMT`, whose
 abbreviation is not that of `Etc/UTC`. Names match without regard to ASCII case
-and to spaces around them. A module that can group bars or reads chart
-closes carries one copy of this table, about 61 KB. Other modules omit it.
+and to spaces around them. A module that can group bars, reads chart closes or
+calls the numeric `timestamp()` without a timezone carries one copy of this
+table, about 61 KB. Other modules omit it.
 The decision for each grouping lane is made when the request fills it, and
 acted on only when a site reading it executes, as in the interpreter:
 
 - a chart-relative lane (`""`, `timeframe.period`, or a timeframe input
   that selects `""`): each bar is its own bucket, whatever the session or
   timezone, as in the interpreter;
-- a literal no longer than the chart's timeframe: never refused, whatever
-  the session or timezone. It still groups on its own grid, so a literal
-  equal to the chart period puts two bars that open within one slot of that
-  grid in one bucket, at the exchange's offset at the first bar, as the
-  interpreter does. Under a timezone the module does not carry it groups on
-  UTC;
+- a `request.security` timeframe equal to the chart's: each bar is its own
+  bucket as well, whatever the session or timezone. The interpreter does the
+  same unless its host supplies requested bars or closes for that timeframe,
+  which a request to a module does not carry. A tick chart, or a chart label
+  with an unknown unit or a malformed count, equals no explicit timeframe on
+  either route;
+- any other fixed width no longer than the chart's timeframe, and a
+  `time(timeframe)` or `timeframe.change` on the chart's own: never refused,
+  whatever the session or timezone. It groups on its own grid, at the
+  exchange's offset at the first bar. Under a timezone the module does not
+  carry it groups on UTC;
 - a fixed offset or a carried zone, with buckets the session settles
   (`docs/runtime.md`'s table, without a `tradingDay` lane, which requests do
   not carry): each bar's open read on the exchange's clock at that instant,
@@ -902,8 +912,10 @@ the evaluation fails with the interpreter's `timeframe close time exceeds the
 i64 timestamp range` error, whether or not a site reading the lane runs. The
 interpreter refuses such a request before any script runs.
 
-Each calendar lane then decides, in this order, mirroring the interpreter's
-`bucket_refusal_with`:
+A request for the chart's own calendar (`W` on a `1W` chart, `M` on a `1M`
+chart) then reads each bar as its own bucket. It is never refused, whatever
+the session or timezone. Each other calendar lane decides, in this order,
+mirroring the interpreter's `bucket_refusal_with`:
 
 - a weekly request on a monthly chart stops with status 18,
   `Indicator failure: standalone WebAssembly does not regroup a monthly chart into calendar weeks`.
@@ -913,10 +925,7 @@ Each calendar lane then decides, in this order, mirroring the interpreter's
   13, as the interpreter stops such a request. A fixed width below the chart
   is left to the host (`request_timeframes`), but a calendar lane refuses it;
 - a timezone that is neither a fixed offset nor a carried zone: status 17,
-  even for the chart's own calendar, because every calendar bucket follows
-  the exchange's date;
-- the chart's own calendar (`W` on a `1W` chart, `M` on a `1M` chart): never
-  refused, whatever the session;
+  because these buckets follow the exchange's date;
 - otherwise grouped when the session is `24x7` (or `0000-0000`), absent on a
   UTC exchange, or within one local day, and status 16 for anything else.
   This holds whatever the chart's length: unlike a fixed width, a calendar
@@ -938,16 +947,22 @@ side of a colon. Hours run to 14 and minutes to 59. Anything else keeps
 `host.vm`: an IANA name, whose clocks may change, and a name the
 interpreter would stop on. An `na` time gives
 `na`. A calendar call without a timezone
-reads the exchange timezone, which the request does not carry, and one whose
+needs the exchange timezone at its call site, and one whose
 timezone is chosen at run time reads a string the module does not have; both
 keep `host.vm`.
 
-The six-field `timestamp(year, month, day, hour, minute, second)` uses UTC.
+The six-field `timestamp(year, month, day, hour, minute, second)` reads
+the exchange clock. A standalone module resolves the optional `timezone`
+field once per evaluation. Omission selects UTC. The module accepts a
+fixed offset or a name in its exchange zone table. An unknown name stops
+the evaluation. The call alone requires neither a timeframe nor session
+hours. Previously compiled programs with the UTC tag keep that behavior.
+
 `timestamp(timezone, year, ...)` accepts a fixed offset or an IANA name as
 a string literal. Both forms call `standalone_wasm_timestamp`. Months carry
 into the year and out-of-range days, hours, minutes and seconds carry through.
-An `na` field or an intermediate outside `i64` gives `na`. The timezone form
-also gives `na` within two days of the `i64` limits before conversion.
+An `na` field, an intermediate outside `i64` or a wall-clock reading within
+two days of the `i64` limits gives `na`.
 
 The compiler embeds the transition data each literal needs. Aliases share
 one copy. The module and interpreter use the same conversion rules. A
@@ -1393,8 +1408,9 @@ from the interpreter:
 
 - A chart-relative request (`""`, `timeframe.period`, or a timeframe input
   that selects `""`) reads the chart's own bars, each bar its own bucket, on
-  both routes. A literal timeframe groups on its own grid on both routes (see
-  "The exchange clock and session"). The interpreter's error for a request
+  both routes. So does an explicit timeframe equal to the chart's, except
+  that the interpreter uses the requested bars or closes that its host
+  supplies for that timeframe. The interpreter's error for a request
   below the chart timeframe cannot be raised: such a request resamples into
   its own narrower buckets, which on regular bars reads the chart bar itself.
   A host can find such requests before a run from `request_timeframes` in
@@ -1484,12 +1500,14 @@ the program on `host.vm`. So does a request whose
 objects of its own: they count toward the script's element limit, and only the host
 runs the request.
 
-A typed constructor gives its array a lane at once. An `array.from` array's
-lane is the type of its arguments, which only the typed pass knows, so the
-first element pass leaves it open, and an open lane admits only `size` and
-`clear`. When that first gate fails, the analyzer takes each `array.from`
-site's lane from the typed pass and runs the element pass and the typed pass
-again with those lanes. It keeps the new analysis when the inferred lanes
+A typed constructor gives its array a lane at once. This includes
+`ArrayFromTyped`, which carries the type even if every argument is missing.
+The native implementation uses the declared numeric, boolean or color lane
+only when the operands agree with it. For `ArrayFrom` without a type tag,
+the first element pass leaves the lane open, and an open lane admits only
+`size` and `clear`. When that first gate fails, the analyzer takes each
+untagged site's lane from the typed pass and runs the element pass and the
+typed pass again with those lanes. It keeps the new analysis when the inferred lanes
 stabilize. Even when strings or object handles keep the heap on the host,
 those lanes tell the module how to read the result of an element access.
 
