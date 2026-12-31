@@ -738,6 +738,42 @@ fn aot_posture_matches_the_interpreter_position_sign_bar_for_bar() {
     );
 }
 
+/// Bar 2 opens at 105, above the best price of 102, and falls at once. Its
+/// open moves the trailing stop to 103, so the position closes on that bar. A
+/// stop still at 100 would leave it open.
+#[test]
+fn a_favorable_gap_moves_a_trailing_stop_in_a_standalone_module() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 102.0, 100.0, 102.0),
+        (105.0, 105.0, 102.5, 102.5),
+        (102.5, 102.5, 102.5, 102.5),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let source = "//@version=6\nstrategy(\"S\")\nif bar_index == 0\n    \
+        strategy.entry(\"L\", strategy.long)\n    \
+        strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=200)\nplot(close)\n";
+    let out = StandaloneWasm::new(&compile_strategy_sliced(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluates");
+    let signals = posture_signals(&out, &bars, bars.len());
+    assert_eq!(posture_lane(&signals, &bars), [0, 1, 0, 0]);
+    assert_eq!(
+        interpreter_posture(source, &market_data(&bars)),
+        [0, 1, 0, 0]
+    );
+}
+
 /// A strategy's standalone artifact links the broker runtime, which carries
 /// its own copy of the pivot rule: an equal older bar is allowed, an equal
 /// newer bar is not.
@@ -1648,6 +1684,17 @@ fn strategy_feature_gates_refuse_by_name() {
              strategy.entry(\"L\", strategy.long)\nplot(close)\n"
         ),
         "calc_bars_count"
+    );
+    assert_eq!(
+        feature_of(
+            "strategy(\"S\", use_bar_magnifier = true)\n\
+             strategy.entry(\"L\", strategy.long)\nplot(close)\n"
+        ),
+        "use_bar_magnifier"
+    );
+    compile_strategy_standalone_wasm(
+        "strategy(\"S\", use_bar_magnifier = false)\n\
+         strategy.entry(\"L\", strategy.long)\nplot(close)\n",
     );
     // Numeric trade accessors lower natively; only the string-valued ids
     // and comments still refuse, each by its own name.

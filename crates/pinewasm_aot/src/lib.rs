@@ -767,6 +767,12 @@ fn preflight_standalone_wasm(program: &CsilProgram) -> Result<(), AotError> {
         if info.calc_bars_count > 0 {
             return Err(feature("calc_bars_count"));
         }
+        // The broker inside the module walks the chart's own prices. The wire
+        // carries no lower bars and the result cannot report that they were
+        // missing.
+        if info.use_bar_magnifier {
+            return Err(feature("use_bar_magnifier"));
+        }
     }
     single_function(program)
 }

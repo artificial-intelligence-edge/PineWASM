@@ -174,14 +174,28 @@ carry timestamps only; the VM derives requested values from OHLCV.
 `requestBars` maps timeframe keys to complete OHLCV/time feeds for same-symbol
 requested bars, preserving higher-timeframe history omitted by sparse chart
 bars. These feeds require aligned, ordered arrays spanning the chart history.
+For a strategy with `use_bar_magnifier`, it also takes the lower bars that the
+broker walks inside each historical bar. On a `1D` chart these are hourly bars:
+
+```js
+const market = { ...chart, timeframe: "1D", requestBars: { "60": hourlyBars } };
+const { strategy } = compileAndRun(source, market, null, null);
+strategy.barMagnifier;
+// { timeframe: "60", barsMagnified: 250, barsWithoutData: 50, barsNotMatching: 2 }
+```
+
+`barMagnifier.timeframe` names the key that the chart needs, also when the app
+sent no lower bars. Bars without data, and bars whose lower bars have another
+open, high, low or close, keep the default fills. The lower bars can cover a
+part of the chart. See [bar magnifier](runtime.md#bar-magnifier).
 A chart-relative request (`""`, `timeframe.period`, a timeframe input that
 selects `""`, or a
 [worked-out timeframe](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run)
 that is the chart's own) reads the chart's own bars and ignores both lanes.
 [`requestFeeds`](#supplying-feeds-on-demand) supplies named bars for price
 requests that can switch contexts. An incremental append with authoritative
-clocks or a nonempty `requestFeeds` requires rebuilding a complete history
-snapshot. See [runtime publication clocks](runtime.md) for validation
+clocks, requested bars or a nonempty `requestFeeds` requires rebuilding a complete history
+snapshot. Bars for the bar magnifier do not. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
 
 `RunOptions` controls deterministic resource limits, bar limits, profiling,

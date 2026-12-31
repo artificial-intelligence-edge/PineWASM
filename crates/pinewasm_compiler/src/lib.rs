@@ -224,13 +224,13 @@ use pinewasm_span::{codes, has_errors, Diagnostics};
 pub use pinewasm_span::{Diagnostic, Label, Severity, SourceId, Span};
 #[doc(inline)]
 pub use pinewasm_vm::{
-    AlertEvent, DrawingObject, Drawings, ExternalSourceLane, FillSeries, HostFootprint,
-    HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries, PlotTickSample, PolyPointDto,
-    RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions, RuntimeError, RuntimeErrorKind,
-    StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto, Tick, UpcomingEvents,
-    VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR, DEFAULT_MAX_INSTRUCTIONS_PER_RUN,
-    DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN, DEFAULT_MAX_VM_BYTES_PER_RUN,
-    MAX_INCREMENTAL_BARS,
+    AlertEvent, BarMagnifierReport, DrawingObject, Drawings, ExternalSourceLane, FillSeries,
+    HostFootprint, HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries,
+    PlotTickSample, PolyPointDto, RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions,
+    RuntimeError, RuntimeErrorKind, StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto,
+    Tick, UpcomingEvents, VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR,
+    DEFAULT_MAX_INSTRUCTIONS_PER_RUN, DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN,
+    DEFAULT_MAX_VM_BYTES_PER_RUN, MAX_INCREMENTAL_BARS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

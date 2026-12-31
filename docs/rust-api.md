@@ -102,6 +102,7 @@ reexport ArrowRuntimeColorers = pinewasm_hir::ArrowRuntimeColorers
 reexport ArrowStaticColorOrigin = pinewasm_hir::ArrowStaticColorOrigin
 reexport ArrowStaticColors = pinewasm_hir::ArrowStaticColors
 reexport ArrowStaticRoleColor = pinewasm_hir::ArrowStaticRoleColor
+reexport BarMagnifierReport = pinewasm_vm::BarMagnifierReport
 reexport BoundStyleScalar = pinewasm_hir::BoundStyleScalar
 reexport BuiltinSeries = pinewasm_hir::builtins::BuiltinSeries
 reexport DEFAULT_MAX_COLLECTION_ELEMENTS = pinewasm_mir::heap::DEFAULT_MAX_COLLECTION_ELEMENTS
@@ -213,6 +214,10 @@ field ArrowStaticRoleColor::g
 field ArrowStaticRoleColor::origin
 field ArrowStaticRoleColor::r
 field ArrowStaticRoleColor::t
+field BarMagnifierReport::bars_magnified
+field BarMagnifierReport::bars_not_matching
+field BarMagnifierReport::bars_without_data
+field BarMagnifierReport::timeframe
 field BoundStyleScalar::expression
 field BoundStyleScalar::field
 field CompileOptions::chart_background
@@ -481,6 +486,7 @@ field Span::source
 field Span::start
 field StrategyOutcome::account_currency
 field StrategyOutcome::avg_trade
+field StrategyOutcome::bar_magnifier
 field StrategyOutcome::closed_trades
 field StrategyOutcome::currency_conversion_complete
 field StrategyOutcome::currency_rates

@@ -440,7 +440,10 @@ metadata**:
 `requestBars: HashMap<String, RequestTimeframeBars>` optionally supplies a
 complete same-symbol OHLCV history for a requested timeframe. Each feed uses
 equal-length `time`, `timeClose`, `open`, `high`, `low`, `close`, and `volume`
-arrays, ordered oldest first and spanning the full chart history. When present,
+arrays, ordered oldest first and spanning the full chart history. A timeframe
+below the chart's is refused, except the one that the
+[bar magnifier](#bar-magnifier) reads: those bars serve only the broker, can
+cover a part of the chart, and do not prevent a realtime append. When present,
 it supplies actual requested-bar values and history, including periods omitted
 from a sparse chart feed; an equivalent `requestTimeClose` lane must agree with
 its close times. These feeds are validated and included in VM memory accounting.
@@ -1398,6 +1401,7 @@ The defaults in this table are PineWASM's own choices.
 | `currency`                | `"NONE"`    | metadata only                                                                                                          |
 | `margin_long`             | `0.0`       | metadata only                                                                                                          |
 | `margin_short`            | `0.0`       | metadata only                                                                                                          |
+| `use_bar_magnifier`       | `false`     | honored on historical bars that have lower bars — see [bar magnifier](#bar-magnifier) (interpreter only)               |
 
 With `calc_on_order_fills = true`, multiple fills on one tick trigger a
 single extra calculation. The broker keeps the fills. The script rolls back
@@ -1415,6 +1419,92 @@ validated against the assumed token sets above; an out-of-set token is
 **verified**: `strategy_negative_initial_capital_is_rejected`). These token
 sets and the intrabar limit/stop fill-price ordering are marked **assumed**
 until a test pins them.
+
+### Bar magnifier
+
+With `use_bar_magnifier = true`, or with the run option
+`strategy.useBarMagnifier`, the broker fills historical orders along the
+prices of lower-timeframe bars instead of the chart bar's own four prices.
+The app supplies those bars in `requestBars`, under the timeframe that the
+[bar magnifier table](https://www.tradingview.com/support/solutions/43000669285-what-is-bar-magnifier-backtesting-mode/)
+gives for the chart. Each row holds up to the next one:
+
+| Chart timeframe from | Lower timeframe |
+| -------------------- | --------------- |
+| `2S`                 | `1S`            |
+| `30S`                | `5S`            |
+| `1`                  | `10S`           |
+| `5`                  | `30S`           |
+| `10`                 | `1`             |
+| `15`                 | `2`             |
+| `30`                 | `5`             |
+| `60`                 | `10`            |
+| `240`                | `30`            |
+| `1D`                 | `60`            |
+| `3D`                 | `240`           |
+| `1W`                 | `1D`            |
+
+`7D` counts as `1W`, and every month chart uses `1D` (**assumed**). The
+setting has no effect on a `1S` chart.
+
+The broker walks the lower bars in order:
+
+- Inside one lower bar the price moves as it does in a chart bar: from the open
+  to the nearer extreme, to the other extreme, to the close. When both are
+  equally near, the high comes first (**assumed**).
+- Between two lower bars the price jumps. A resting order in the jump fills at
+  the new open (**assumed**).
+- A lower bar belongs to the chart bar in which it opens. It must open before
+  the chart bar closes and before the next one opens. Other lower bars are
+  ignored (**assumed**).
+- The lower bars must have the open, high, low and close of the chart bar.
+  Prices less than half a `mintick` apart are the same price, and the broker
+  then uses the chart's (**assumed**).
+
+A bar that has no lower bars, or whose lower bars have other prices, keeps the
+default price path. `strategy.barMagnifier` in the result counts both cases, so
+an app can tell which part of a backtest was magnified:
+
+```text
+barMagnifier: {
+    timeframe?,        # the requestBars key; absent when the chart has none
+    barsMagnified,     # filled along the lower bars
+    barsWithoutData,   # no lower bars
+    barsNotMatching,   # lower bars with another open, high, low or close
+}
+```
+
+Bars that `calc_bars_count` skips are in no count. The section is absent when the
+setting is off. A lower bar that is missing from the middle of a chart bar cannot
+be noticed when the other bars still have the chart bar's prices.
+
+The setting changes only the broker. The closing calculation sees the same
+prices and volume. With `calc_on_every_history_tick` the script runs at each of
+the four prices of each lower bar. It then sees the high and low so far, and the
+volume of the finished lower bars plus a quarter of the current one for each of
+its prices, up to the chart bar's volume (**assumed**). A `1D` chart with 24 hourly bars runs
+96 times per bar, so a long replay can reach the instruction limit. A
+calculation after a fill (`calc_on_order_fills`) sees the whole chart bar, as
+without the magnifier.
+
+The lower bars need not cover the whole chart. PineWASM sets no limit on their
+number: the app decides how far back it sends them. They count toward the VM
+memory limit, and each lower bar costs four instructions of the run limit.
+Every script accepts them, also with the setting off, and no request can read
+them. Realtime ticks are not magnified, and a run with these bars can append
+realtime bars.
+
+Standalone strategy modules refuse `use_bar_magnifier = true`. A linked module
+leaves a run with lower bars to the interpreter. Without them it runs natively
+and returns the same report.
+
+**Verified** by the tests in
+`crates/pinewasm_vm/src/tests/vm_session_group/bar_magnifier.rs`, among them
+`the_leg_that_the_lower_bars_reach_first_fills`,
+`lower_bars_must_have_the_prices_of_the_chart_bar` and
+`fills_agree_with_an_independent_walk`, and by
+`chart_strategies_leave_lower_bars_to_the_interpreter` in
+`crates/pinewasm_aot/tests/differential.rs`.
 
 ### `strategy` section of `RunOutcome`
 
@@ -1534,7 +1624,9 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
 - `strategy.exit` supports trailing exits using `trail_price` or `trail_points`
   for activation plus `trail_offset` for the ratcheting stop (**verified**:
   `strategy_exit_uses_profit_loss_and_trailing_comments_and_alerts`,
-  `strategy_short_trailing_exit_ratchets_across_bars`).
+  `strategy_short_trailing_exit_ratchets_across_bars`). An open that jumps in
+  the direction of the position moves the stop too, before the price moves on
+  (**verified**: `a_favorable_gap_moves_a_trailing_stop`).
 - Strategies run through the realtime rollback model while the broker's orders,
   fills, and position persist across ticks. Both one-shot runs and incremental
   sessions execute against appended realtime bars (**verified**:
@@ -1619,7 +1711,8 @@ limit because each execution rebuilds the requested series
 `fill_and_regular_history_ticks_do_not_share_a_request_snapshot`).
 
 A complete `requestBars` feed or a `requestData` result supplied once per
-chart bar has no intrabar prices to replay. Reading either through
+chart bar has no intrabar prices to replay. (The lower bars of the
+[bar magnifier](#bar-magnifier) are not such a feed.) Reading either through
 `request.security` during historical tick replay stops with `Unsupported`.
 A `requestTimeClose` lane can set the publication clock while prices still
 come from the chart. Unused feeds, missing selectors and other `request.*`

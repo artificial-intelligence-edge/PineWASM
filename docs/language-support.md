@@ -301,7 +301,7 @@ Notes on the grammar:
   `strategy(...)` declaration; using one in an
   indicator (or with no strategy decl) is `E0241`. The broker emulator fills
   them — market orders at the next bar's open, limit/stop orders intrabar
-  against the bar's OHLC — and reports the resulting trades, signed position,
+  against the bar's OHLC, or against lower bars with `use_bar_magnifier` — and reports the resulting trades, signed position,
   and per-bar equity in `RunOutcome.strategy`. Stop-limit activation, trailing
   exits, OCA groups, named/reserved partial exits, and strategy execution over
   appended realtime ticks are implemented; see

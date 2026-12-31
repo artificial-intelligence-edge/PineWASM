@@ -598,6 +598,10 @@ pub fn rendering_contract() -> serde_json::Value {
                     json(domain::<pinewasm_vm::StrategyOutcome>()),
                 ),
                 (
+                    "BarMagnifierReport",
+                    json(domain::<pinewasm_vm::BarMagnifierReport>()),
+                ),
+                (
                     "StrategyTrade",
                     json(domain::<pinewasm_vm::StrategyTrade>()),
                 ),
@@ -1197,6 +1201,18 @@ mod tests {
                 "pnl",
                 "qty",
                 "sign",
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(fields("StrategyOutcome").contains("barMagnifier"));
+        assert_eq!(
+            fields("BarMagnifierReport"),
+            [
+                "barsMagnified",
+                "barsNotMatching",
+                "barsWithoutData",
+                "timeframe"
             ]
             .into_iter()
             .collect()

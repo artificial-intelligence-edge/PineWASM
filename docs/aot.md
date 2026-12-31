@@ -95,7 +95,7 @@ The reviewed runtime checksums for this source revision are:
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
 | `pinewasm_aot_runtime_standalone_wasm.wasm` | `1d03c32e681cfbd5895a1d85426935e1c339db48b1fb0eedf3b04e1858e5c2c8` |
-| `pinewasm_aot_runtime_broker.wasm` | `dfa215338cfd1ce2faaf72c1fd23d9688f6cf09444b59d631f0e57e227ccd281` |
+| `pinewasm_aot_runtime_broker.wasm` | `1496aa443063c7eddac2fb4d04551fdb98df2b5a1d7a919b2960697394ef68ee` |
 | `pinewasm_aot_runtime_ta.wasm` | `5abdd21dcc6951ff7e1660c3ff43d28db269588d7de7ad3ae1c6e0c52c7971ee` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -453,7 +453,8 @@ returns the interpreter's own strategy results, so the native result ABI still
 encodes no broker state. Recalculating after fills, on every historical tick or
 only over the last `calc_bars_count` bars changes which executions happen, so a
 declaration that asks for one stays interpreter-hosted, and a run override that
-asks for one, market data the interpreter rejects as malformed, or a bar of the
+asks for one, lower bars for `use_bar_magnifier` (the native run cannot walk
+them), market data the interpreter rejects as malformed, or a bar of the
 run whose closing tick would not show the script the supplied bar (a high or
 low that does not bound the bar's other prices, or is missing), makes the host
 refuse with that reason: the native run stops at its
@@ -689,7 +690,8 @@ historical bar phases as the VM: pending fills before the script body,
 `process_orders_on_close` after it, then equity and posture sampling. The standalone WebAssembly
 path refuses unsupported behavior by feature name rather than approximating
 it. Current examples include `calc_on_order_fills`,
-`calc_on_every_history_tick`, unsupported currency codes, `calc_bars_count`,
+`calc_on_every_history_tick`, `use_bar_magnifier`, unsupported currency codes,
+`calc_bars_count`,
 the string-valued per-trade accessors (`entry_id`, `exit_id`, `entry_comment`,
 `exit_comment`), currency conversions, and host-dependent operations that
 survive projection (for example `str.tostring` labels, tables, and drawings
