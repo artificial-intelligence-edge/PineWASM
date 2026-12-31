@@ -1767,9 +1767,10 @@ fn classify_standalone_wasm_refusal(
         | AotError::NotStandalone(_) => ("StandaloneWasmAuditFailed", None, None),
         // A strategy() source compiles to standalone WebAssembly natively; what
         // remains is the per-feature gate — calc_on_order_fills,
-        // use_bar_magnifier, non-default currency, the per-trade accessors — each named so the dialog can
-        // say exactly which declaration argument to change. This narrowed
-        // code replaces the former blanket strategy refusal.
+        // use_bar_magnifier, non-default currency, the per-trade accessors —
+        // each named so the dialog can say exactly which declaration argument
+        // to change. This narrowed code replaces the former blanket strategy
+        // refusal.
         AotError::StrategyFeatureUnsupported { feature, .. } => (
             "StandaloneWasmStrategyFeatureUnsupported",
             None,
@@ -1995,7 +1996,8 @@ fn compile_standalone_wasm_bytes(
 ///   An engine bug to report, never a user error.
 /// - `StandaloneWasmStrategyFeatureUnsupported` — a `strategy()` script using a feature
 ///   the native broker cannot export yet (`calc_on_order_fills`,
-///   `use_bar_magnifier`, unsupported currency codes, per-trade accessors, …); `feature` names it.
+///   `use_bar_magnifier`, unsupported currency codes, per-trade accessors, …);
+///   `feature` names it.
 /// - `StandaloneWasmProgramUnsupported` — outside the AOT subset entirely (unsupported
 ///   opcode, invalid/tampered CSIL, CSIL-version skew).
 #[wasm_bindgen(js_name = compileStandaloneWasmProgram, unchecked_return_type = "StandaloneWasmCompileResult")]

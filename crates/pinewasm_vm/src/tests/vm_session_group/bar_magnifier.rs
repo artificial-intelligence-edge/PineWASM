@@ -645,7 +645,7 @@ fn lower_bars_are_charged() {
     let data = magnified(DIP_FIRST, &DIP_FIRST_HOURS);
     let mut without = data.clone();
     without.request_bars.clear();
-    // The order does not change with the path: nothing depends on the fills.
+    // The script places no order, so both runs execute the same instructions.
     let program = compile("//@version=6\nstrategy(\"S\", use_bar_magnifier=true)\nplot(close)\n");
     let result = |data: &MarketData, limit: u64| {
         let options = RunOptions {
@@ -749,6 +749,54 @@ fn live_ticks_follow_a_magnified_history() {
     requested.request_bars.insert("3W".into(), week);
     let refused = run(&program, &requested, &options);
     assert!(refused.errors[0].message.contains("complete history"));
+}
+
+/// Ticks that run the last history bar again replace its magnified fills, so
+/// the bar leaves the count it was in. A second re-run changes nothing more.
+#[test]
+fn a_bar_that_ticks_run_again_leaves_the_counts() {
+    // The day before is flat. This one goes up to 110 first on its own path,
+    // and the ticks do too.
+    let days = daily(&[FLAT, DIP_FIRST]);
+    let with = |lower: &[Ohlc]| {
+        let mut data = days.clone();
+        data.request_bars.insert("60".into(), hours(1, lower));
+        data
+    };
+    let program = compile(&script(ON, &[LONG, BRACKET]));
+    let prices = [100.0, 110.0, 89.0, 100.0];
+    let ticks: Vec<_> = (0..8)
+        .map(|index| tick(1, prices[index % 4], index % 4 == 3))
+        .collect();
+    let options = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: ticks.clone(),
+        }),
+        ..RunOptions::default()
+    };
+    for (data, before, profit) in [
+        (with(&DIP_FIRST_HOURS), (1, 1, 0), -8.0),
+        (with(&[FLAT]), (0, 1, 1), 8.0),
+        (days.clone(), (0, 2, 0), 8.0),
+    ] {
+        let batch = run(&program, &data, &options);
+        assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+        assert_eq!(counts(&batch), (0, 1, 0));
+        assert_eq!(plot(&batch, 0), [0.0, 10.0]);
+
+        let mut session =
+            IncrementalSession::new(&program, &data, &RunOptions::default()).expect("a session");
+        let history = session.result();
+        assert_eq!(counts(&history), before);
+        assert_eq!(plot(&history, 0), [0.0, profit]);
+        for tick in &ticks {
+            let live = session.advance(std::slice::from_ref(tick));
+            assert!(live.errors.is_empty(), "{:?}", live.errors);
+            assert_eq!(counts(&live), (0, 1, 0));
+        }
+        // An appended bar is in no count either.
+        assert_eq!(counts(&session.advance(&[tick(2, 100.0, true)])), (0, 1, 0));
+    }
 }
 
 /// JSON from a run before the report existed still loads.

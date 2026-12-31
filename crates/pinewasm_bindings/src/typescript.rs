@@ -1022,7 +1022,8 @@ export interface StrategyOutcome {
   readonly barMagnifier?: BarMagnifierReport;
 }
 
-/** How many historical bars the bar magnifier could walk. */
+/** How many historical bars the bar magnifier could walk. A last bar that
+ * realtime ticks run again is in no count. */
 export interface BarMagnifierReport {
   /** The `requestBars` key it reads. Absent when the chart timeframe has none. */
   readonly timeframe?: string;

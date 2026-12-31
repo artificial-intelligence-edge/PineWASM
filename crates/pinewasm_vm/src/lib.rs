@@ -2452,7 +2452,8 @@ pub struct StrategyOutcome {
 /// What the bar magnifier did in the history of a run.
 ///
 /// Every historical bar that the strategy ran on is in one of the three
-/// counts. A chart timeframe without a magnifier timeframe leaves them zero.
+/// counts. A last bar that realtime ticks run again is in none. A chart
+/// timeframe without a magnifier timeframe leaves them zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BarMagnifierReport {
@@ -3811,6 +3812,9 @@ struct CommittedBarStart {
     bar: usize,
     state: StateSnapshot,
     broker: Option<broker::BarStartCheckpoint>,
+    /// The bar magnifier's report before a history bar, because a re-run bar
+    /// is no longer history. `None` for a realtime bar, which is in no count.
+    magnified: Option<BarMagnifierReport>,
 }
 
 /// The bodies of `Vm::snapshot` and `Vm::restore` as free functions, generic
@@ -6397,7 +6401,12 @@ impl Vm {
                     .broker
                     .as_mut()
                     .map(|broker| broker.bar_start_checkpoint(bar));
-                self.committed_bar_start = Some(CommittedBarStart { bar, state, broker });
+                self.committed_bar_start = Some(CommittedBarStart {
+                    bar,
+                    state,
+                    broker,
+                    magnified: self.bar_magnifier.as_ref().map(|it| it.report.clone()),
+                });
             }
             if let Some(broker) = self.broker.as_mut() {
                 let key = strategy_risk_session_key(&self.data, bar);
@@ -16781,11 +16790,13 @@ impl Vm {
                     let opening_new_bar = start == vm_tick::TickStart::Append;
                     // The bar-start snapshot of the last committed bar, if this
                     // tick re-runs it. An append makes it stale.
-                    let (committed_start, committed_broker) = self
+                    let (committed_start, committed_broker, magnified) = self
                         .committed_bar_start
                         .take()
                         .filter(|start| !opening_new_bar && start.bar == bar)
-                        .map_or((None, None), |start| (Some(start.state), start.broker));
+                        .map_or((None, None, None), |start| {
+                            (Some(start.state), start.broker, start.magnified)
+                        });
                     if opening_new_bar {
                         self.append_bar(tick.time, tick.trading_day)?;
                     }
@@ -16861,6 +16872,11 @@ impl Vm {
                                     span: None,
                                 });
                             }
+                        }
+                        if let (Some(magnifier), Some(report)) =
+                            (self.bar_magnifier.as_mut(), magnified)
+                        {
+                            magnifier.report = report;
                         }
                     } else if bar > 0 {
                         // Re-running the last committed bar with no recorded
@@ -17064,6 +17080,7 @@ impl Vm {
                         bar,
                         state,
                         broker: self.open_bar_broker_start.take(),
+                        magnified: None,
                     })
                 } else {
                     None
