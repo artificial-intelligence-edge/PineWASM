@@ -11291,7 +11291,7 @@ impl Vm {
                         pc,
                     ));
                 }
-                if idx < 0 || idx as usize > rows {
+                if idx < 0 || idx as u64 > rows as u64 {
                     return Err(self.oob(func, idx, rows, "row", pc));
                 }
                 // An empty row costs no cells, so the element budget cannot
@@ -11371,7 +11371,7 @@ impl Vm {
                         pc,
                     ));
                 }
-                if idx < 0 || idx as usize > cols {
+                if idx < 0 || idx as u64 > cols as u64 {
                     return Err(self.oob(func, idx, cols, "column", pc));
                 }
                 // Zero-height columns likewise need a dimension guard before
@@ -11447,7 +11447,7 @@ impl Vm {
             // ---- remove_row / remove_col ---------------------------------
             F::MatrixRemoveRow => {
                 let idx = self.index_arg(func, &args[1], pc)?;
-                if idx < 0 || idx as usize >= rows {
+                if idx < 0 || idx as u64 >= rows as u64 {
                     return Err(self.oob(func, idx, rows, "row", pc));
                 }
                 let ri = idx as usize;
@@ -11476,7 +11476,7 @@ impl Vm {
             }
             F::MatrixRemoveCol => {
                 let idx = self.index_arg(func, &args[1], pc)?;
-                if idx < 0 || idx as usize >= cols {
+                if idx < 0 || idx as u64 >= cols as u64 {
                     return Err(self.oob(func, idx, cols, "column", pc));
                 }
                 let ci = idx as usize;
@@ -11627,10 +11627,10 @@ impl Vm {
                 let tc = self.index_arg(func, &args[4], pc)?;
                 if fr < 0
                     || tr < fr
-                    || tr as usize > rows
+                    || tr as u64 > rows as u64
                     || fc < 0
                     || tc < fc
-                    || tc as usize > cols
+                    || tc as u64 > cols as u64
                 {
                     return Err(self.dim_err(
                         func,

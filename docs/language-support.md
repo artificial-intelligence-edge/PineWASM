@@ -3207,13 +3207,13 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 | `matrix.rows(id)` / `matrix.columns(id)` / `matrix.elements_count(id)` | `int` | Shape queries (`elements_count = rows * columns`). |
 | `matrix.fill(id, value[, from_row[, to_row[, from_column[, to_column]]]])` | void | Fill the whole matrix when bounds are omitted, or the half-open rectangular subrange `[from_row, to_row) × [from_column, to_column)` selected by the supplied prefix of bounds; pinned by [`matrix_fill_honors_its_row_and_column_bounds`](../crates/pinewasm_vm/src/tests.rs). |
 | `matrix.copy(id)` | `matrix<T>` | New, independently mutable matrix with shallow-copied cells. The VM copies a reference-valued cell as its handle. User-defined cells are constructible from source (`matrix.new<MyType>()`), but no test runs `matrix.copy` over reference-valued cells. |
-| `matrix.add_row(id, row, array<T>)` / `matrix.add_col(id, column, array<T>)` | void | Insert a line from an array (length must match the opposite dimension). An omitted or `na` index appends, and an omitted or `na` array inserts a line of `na`. |
-| `matrix.remove_row(id, row)` / `matrix.remove_col(id, column)` | `array<T>` | Mutate `id` and return the removed line. The explicit index is currently required; the optional-index form is deferred. Discarding the returned array is allowed without `W0002`. |
+| `matrix.add_row(id, [row], [array_id])` / `matrix.add_col(id, [column], [array_id])` | void | Insert a line from an array (length must match the opposite dimension). An omitted or `na` index appends, and an omitted or `na` array inserts a line of `na`. |
+| `matrix.remove_row(id, [row])` / `matrix.remove_col(id, [column])` | `array<T>` | Mutate `id` and return the removed line. Omitting the index removes the last row or column. An empty axis has no valid index. Discarding the returned array is allowed without `W0002`. |
 | `matrix.swap_rows(id, a, b)` / `matrix.swap_columns(id, a, b)` | void | Swap two lines. |
 | `matrix.reverse(id)` | void | Reverse the element order across both axes. |
 | `matrix.transpose(id)` | `matrix<T>` | New transposed matrix. |
 | `matrix.reshape(id, rows, columns)` | void | In-place reshape (same element count). |
-| `matrix.submatrix(id, from_row, to_row, from_column, to_column)` | `matrix<T>` | New matrix of a rectangular region (`to_*` exclusive). |
+| `matrix.submatrix(id, [from_row], [to_row], [from_column], [to_column])` | `matrix<T>` | Copy a rectangular region. Omitted starts default to zero and exclusive ends to the current dimensions after evaluating explicit arguments. |
 | `matrix.concat(id1, id2)` | `matrix<T>` | Append `id2`'s rows to `id1` (same column count); returns `id1`. |
 | `matrix.sum(id, matrix\|scalar)` / `matrix.diff(id, matrix\|scalar)` | `matrix<float>` | Elementwise (shape-checked) or scalar-broadcast add/subtract. |
 | `matrix.mult(id, matrix\|scalar)` | `matrix<float>` | Matrix product (inner-dimension check) or scalar scaling. |

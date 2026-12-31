@@ -6063,8 +6063,26 @@ fn matrix_structural_line_indices_must_be_int() {
 }
 
 #[test]
-fn matrix_removal_index_remains_required() {
-    for operation in ["matrix.remove_row(m)", "m.remove_col()"] {
+fn matrix_optional_indices_accept_omissions_but_reject_surplus_arguments() {
+    for operation in [
+        "matrix.remove_row(m)",
+        "m.remove_col()",
+        "m.submatrix(to_column = 1)",
+    ] {
+        let source = format!(
+            "indicator(\"M\")\nm = matrix.new<int>(1, 1, 0)\nv = {operation}\nplot(close)\n"
+        );
+        let (_, diagnostics) = check(&source);
+        assert!(diagnostics.is_empty(), "{operation}: {diagnostics:?}");
+    }
+    let (_, diagnostics) = check("indicator(\"M\")\nm = matrix.new<int>(2, 2, 0)\nm.remove_row()\nmatrix.remove_col(m)\nplot(close)\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for operation in [
+        "matrix.remove_row(m, 0, 1)",
+        "m.remove_col(0, 1)",
+        "m.submatrix(0, 1, 0, 1, 2)",
+        "matrix.submatrix(from_row = 0)",
+    ] {
         let source = format!(
             "indicator(\"M\")\nm = matrix.new<int>(1, 1, 0)\nv = {operation}\nplot(close)\n"
         );

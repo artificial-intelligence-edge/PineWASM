@@ -12071,6 +12071,93 @@ fn matrix_empty_line_insertions_preserve_the_established_zero_axis() {
 }
 
 #[test]
+fn matrix_optional_line_indices_follow_the_current_shape() {
+    let src = "indicator(\"M\")\n\
+               m = matrix.new<int>(1, 1, 4)\n\
+               m.add_row(array_id = array.from(7))\n\
+               matrix.add_col(array_id = array.from(8, 9), id = m)\n\
+               last_row = matrix.remove_row(id = m)\n\
+               last_col = m.remove_col()\n\
+               plot(last_row.get(1) * 100 + last_col.get(0) * 10 + m.get(0, 0))\n";
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(984.0)]);
+}
+
+#[test]
+fn matrix_optional_bounds_use_live_dimensions_in_either_call_form() {
+    let src = "indicator(\"M\")\n\
+               m = matrix.new<int>(2, 3, 4)\n\
+               m.set(1, 2, 9)\n\
+               full = m.submatrix()\n\
+               m.remove_row(0)\n\
+               tail = matrix.submatrix(id = m, from_column = 2)\n\
+               head = full.submatrix(to_column = 2, from_row = 1)\n\
+               other = matrix.submatrix(full, 1, 2, 2)\n\
+               plot(full.elements_count() * 1000 + tail.get(0, 0) * 100 + head.elements_count() * 10 + other.get(0, 0))\n";
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(6929.0)]);
+}
+
+#[test]
+fn matrix_optional_bounds_evaluate_the_receiver_once() {
+    let src = "indicator(\"M\")\n\
+               grow(matrix<int> m) =>\n    m.add_row(array_id = array.from(7))\n    m\n\
+               m = matrix.new<int>(1, 1, 4)\n\
+               part = matrix.submatrix(grow(m))\n\
+               row = matrix.remove_row(grow(m))\n\
+               plot(part.rows() * 100 + m.rows() * 10 + row.get(0))\n";
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(227.0)]);
+}
+
+#[test]
+fn matrix_optional_bounds_follow_mutations_in_an_explicit_argument() {
+    let src = "indicator(\"M\")\n\
+               grow(matrix<int> m) =>\n    m.add_row()\n    0\n\
+               m = matrix.new<int>(1, 1, 4)\n\
+               part = m.submatrix(from_column = grow(m))\n\
+               plot(part.rows() * 10 + m.rows())\n";
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(22.0)]);
+}
+
+#[test]
+fn matrix_optional_bounds_keep_explicit_invalid_indices_invalid() {
+    for (call, error) in [
+        (
+            "m.remove_row(-1)",
+            RuntimeErrorKind::CollectionIndexOutOfBounds,
+        ),
+        (
+            "m.remove_col(int(na))",
+            RuntimeErrorKind::CollectionIndexOutOfBounds,
+        ),
+        (
+            "m.submatrix(to_column = -1)",
+            RuntimeErrorKind::MatrixDimensionMismatch,
+        ),
+        (
+            "m.submatrix(from_row = 2)",
+            RuntimeErrorKind::MatrixDimensionMismatch,
+        ),
+        (
+            "m.submatrix(to_row = 4294967297)",
+            RuntimeErrorKind::MatrixDimensionMismatch,
+        ),
+        (
+            "m.remove_row(4294967296)",
+            RuntimeErrorKind::CollectionIndexOutOfBounds,
+        ),
+        (
+            "matrix.remove_col(matrix.new<int>())",
+            RuntimeErrorKind::CollectionIndexOutOfBounds,
+        ),
+    ] {
+        let src =
+            format!("indicator(\"M\")\nm = matrix.new<int>(1, 1, 4)\ns = {call}\nplot(close)\n");
+        let outcome = run_outcome(&src, &[1.0], &RunOptions::default());
+        assert_eq!(outcome.errors.len(), 1, "{call}: {:?}", outcome.errors);
+        assert_eq!(outcome.errors[0].kind, error, "{call}");
+    }
+}
+
+#[test]
 fn matrix_remove_row_shrinks() {
     let src = "indicator(\"M\")\n\
                m = matrix.new_float(3, 1, 0.0)\n\
