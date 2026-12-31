@@ -3438,7 +3438,7 @@ fn an_alias_used_twice_inside_a_library_is_an_error() {
     ] {
         let library =
             format!("//@version=6\nlibrary(\"L\")\n{first}\n{second}\nexport g() => {body}\n");
-        let error = repeated_alias(alias, 1, &library, first, second);
+        let expected = [repeated_alias(alias, 1, &library, first, second)];
         let through = "//@version=6\nlibrary(\"A\")\nimport me/L/1 as l\nexport g() => l.g()\n";
         let main = IMPORTS_L.replace("me/L/1", "me/A/1");
         let used = [
@@ -3448,10 +3448,10 @@ fn an_alias_used_twice_inside_a_library_is_an_error() {
             ("you/M/1", n),
             ("me/A/1", through),
         ];
-        assert_eq!(diagnostics(IMPORTS_L, &used), [error.clone()], "{library}");
-        assert_eq!(diagnostics(&main, &used), [error.clone()], "{library}");
+        assert_eq!(diagnostics(IMPORTS_L, &used), expected, "{library}");
+        assert_eq!(diagnostics(&main, &used), expected, "{library}");
         // One error for the statement, also when its own library is missing.
-        assert_eq!(diagnostics(IMPORTS_L, &used[..2]), [error], "{library}");
+        assert_eq!(diagnostics(IMPORTS_L, &used[..2]), expected, "{library}");
 
         let distinct = library.replace(second, "import me/N/1 as other");
         let used = [("me/L/1", distinct.as_str()), ("me/M/1", m), ("me/N/1", n)];
