@@ -639,6 +639,22 @@ plot(ta.change(close > open, n) ? 1 : 0)
 }
 
 #[test]
+fn typed_change_with_a_changing_length_matches_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Changing typed lags")
+n = bar_index % 4 + 1
+int x = bar_index % 9 == 5 ? na : 9007199254740992 + bar_index
+[d, changed] = request.security(syminfo.tickerid, "W", [ta.change(9007199254740992 + bar_index, n), ta.change(close > open, n)])
+plot(d)
+plot(changed ? 1 : 0)
+plot(ta.change(x, n))
+plot(ta.change(bar_index / 2, n))
+plot(ta.change(close > open, n) ? 1 : 0)
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 50]);
+}
+
+#[test]
 fn color_fixnan_keeps_fractional_transparency_in_linked_chart_memory() {
     let source = r#"//@version=6
 indicator("Color history")

@@ -9,8 +9,8 @@
 //! the bar of each one, since its confirmation distance counts bars.
 
 use crate::vm_window::{self, MeanCell, MeanOut, MeanView};
-use pinewasm_csil::{CsilInstr, CsilProgram, MAX_WINDOW_LENGTH};
-use pinewasm_hir::TaInputTarget;
+use pinewasm_csil::{reads_bar_history, CsilInstr, CsilProgram, MAX_WINDOW_LENGTH};
+use pinewasm_hir::{TaFunc, TaInputTarget};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -104,8 +104,15 @@ fn capacities(
                     .map_or(*length, |value| *value as u32),
             ),
             CsilInstr::WindowMeanDynamic { slot }
-            | CsilInstr::WindowExtremumDynamic { slot, .. }
-            | CsilInstr::WindowStatisticDynamic { slot, .. } => (*slot, MAX_WINDOW_LENGTH),
+            | CsilInstr::WindowExtremumDynamic { slot, .. } => (*slot, MAX_WINDOW_LENGTH),
+            // An offset of N reaches one cell past a window of N.
+            CsilInstr::WindowStatisticDynamic {
+                slot,
+                func: TaFunc::Mom | TaFunc::Roc,
+            } => (*slot, MAX_WINDOW_LENGTH + 1),
+            // `ta.change` reads the bar history of its slot.
+            CsilInstr::WindowStatisticDynamic { func, .. } if reads_bar_history(*func) => continue,
+            CsilInstr::WindowStatisticDynamic { slot, .. } => (*slot, MAX_WINDOW_LENGTH),
             // `leftbars + rightbars + 1` cells at most.
             CsilInstr::WindowPivotDynamic { slot, .. } => (*slot, 2 * MAX_WINDOW_LENGTH + 1),
             _ => continue,
@@ -222,6 +229,23 @@ impl States {
         let start = state.observations - length;
         scratch.extend((start..state.observations).map(|i| state.cells[i & mask]));
         true
+    }
+
+    /// Record the current observation, even when missing. The lag counts
+    /// executions, including missing ones, and a second execution on the
+    /// same bar replaces the first. Only the endpoints affect the result.
+    pub(crate) fn lagged(
+        &mut self,
+        slot: u32,
+        bar: usize,
+        source: Option<f64>,
+        length: usize,
+    ) -> Option<f64> {
+        let state = self.0.get_mut(slot as usize)?.as_mut()?;
+        let mask = state.observe(bar, Some(source.unwrap_or(f64::NAN)));
+        let past = state.observations.checked_sub(length + 1)?;
+        let cell = state.cells[past & mask];
+        cell.is_finite().then_some(cell)
     }
 
     /// The run-time-length `ta.wma`: the linearly weighted mean of the newest

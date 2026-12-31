@@ -459,6 +459,10 @@ fn slot_read(instr: &CsilInstr) -> Option<usize> {
         CsilInstr::ReadUserSlot { slot, .. } | CsilInstr::ReadUserSlotDynamic { slot } => {
             Some(*slot as usize)
         }
+        // The cell a run-time number of bars back.
+        CsilInstr::WindowStatisticDynamic { slot, func } if crate::reads_past_cell(*func) => {
+            Some(*slot as usize)
+        }
         _ => None,
     }
 }

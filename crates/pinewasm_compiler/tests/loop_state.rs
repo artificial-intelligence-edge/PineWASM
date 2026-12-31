@@ -207,24 +207,12 @@ fn a_length_that_the_loop_changes_is_read_in_every_iteration() {
             format!("int n = 1\nfloat x = na\nfor j = 0 to 1\n    for i = 0 to 1\n        x := {call}n)\n    n := 3"),
         ]
     };
-    for name in ["sma", "wma", "highest", "lowest"] {
+    for name in ["sma", "wma", "change", "highest", "lowest"] {
         for looped in ways(name) {
             let body = format!("{looped}\nplot(x)\nplot(ta.{name}(close, 3))");
             let result = plots(&body);
             assert_eq!(result[0], result[1], "{body}");
         }
-    }
-    // `ta.change` needs one length for the whole run.
-    for looped in ways("change") {
-        let compiled = compile(
-            &script(&format!("{looped}\nplot(x)")),
-            CompileOptions::default(),
-        );
-        let error = compiled.diagnostics.iter().find(|d| d.is_error()).unwrap();
-        assert_eq!(error.code.as_deref(), Some("E0219"), "{looped}");
-        assert!(error
-            .message
-            .ends_with("must stay the same, but the loop changes it"));
     }
     // A copy from before the loop keeps its value.
     for name in ["sma", "wma", "change", "highest", "lowest"] {

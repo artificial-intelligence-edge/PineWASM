@@ -560,6 +560,15 @@ pub fn lane_pushes(
         | CsilInstr::WindowExtremumDynamic { .. }
         | CsilInstr::WindowPivotDynamic { .. }
         | CsilInstr::EmaSimpleDynamic { .. } => vec![Tag::Is(Lane::F64)],
+        // The tag of the cell it reads, as for a history read.
+        CsilInstr::WindowStatisticDynamic { slot, func } if crate::reads_past_cell(*func) => {
+            let index = *slot as usize;
+            vec![if index < env.slots.len() {
+                place_read(env.slots[index])
+            } else {
+                Tag::Top(Why::Host)
+            }]
+        }
         CsilInstr::WindowStatisticDynamic { func, .. } => vec![match func.engine_result() {
             TaResult::Int => Tag::Top(Why::Host),
             _ => Tag::Is(Lane::F64),

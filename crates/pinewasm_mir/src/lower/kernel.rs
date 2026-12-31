@@ -25,7 +25,7 @@ use crate::{BlockId, MirBlock, MirInstr, Terminator, Value, ValueId};
 use pinewasm_hir::{
     BinOp, BuiltinSeries, CellAttr, CollectionFunc, DrawKind, FillSlot, HtfExpr, LogLevel,
     OrderKind, PivotSystem, PlotColorRole, PlotSlot, PureFunc, RequestFunc, SeriesSlot, SymbolId,
-    UnOp, VisualSlot,
+    TaFunc, UnOp, VisualSlot,
 };
 use pinewasm_span::Span;
 
@@ -42,6 +42,49 @@ pub(crate) enum ChangeKind {
     Float,
     Int,
     Bool,
+}
+
+/// `ta.change` of a stored int or bool source whose length is read at run
+/// time. The cell `length` bars back keeps its type until the subtraction or
+/// comparison.
+pub(crate) fn lower_change_dynamic(
+    st: &mut LowerState,
+    slot: SeriesSlot,
+    now: ValueId,
+    length: ValueId,
+    kind: &ChangeKind,
+    span: Span,
+) -> ValueId {
+    let past = new_value(st);
+    emit(
+        st,
+        MirInstr::WindowStatisticDynamic {
+            dst: past,
+            slot,
+            length,
+            func: match kind {
+                ChangeKind::Float => TaFunc::ValueWhen,
+                ChangeKind::Int => TaFunc::ValueWhenInt,
+                ChangeKind::Bool => TaFunc::ValueWhenBool,
+            },
+            span,
+        },
+    );
+    combine_change(st, now, past, kind, span)
+}
+
+fn combine_change(
+    st: &mut LowerState,
+    now: ValueId,
+    past: ValueId,
+    kind: &ChangeKind,
+    span: Span,
+) -> ValueId {
+    match kind {
+        ChangeKind::Float => binary_flags(st, BinOp::Sub, now, past, false, span),
+        ChangeKind::Int => binary_flags(st, BinOp::Sub, now, past, true, span),
+        ChangeKind::Bool => binary_flags(st, BinOp::Ne, now, past, false, span),
+    }
 }
 
 /// The mutable lowering state: the blocks built so far, the block receiving
@@ -1124,11 +1167,7 @@ pub(crate) fn lower_expr<E, S, H: LowerHost<E, S>>(
                     span,
                 },
             );
-            match kind {
-                ChangeKind::Float => binary_flags(st, BinOp::Sub, now, past, false, span),
-                ChangeKind::Int => binary_flags(st, BinOp::Sub, now, past, true, span),
-                ChangeKind::Bool => binary_flags(st, BinOp::Ne, now, past, false, span),
-            }
+            combine_change(st, now, past, &kind, span)
         }
         ExprShape::TaSma { slot, length } => {
             // ta.sma: the dedicated windowed-mean instruction.

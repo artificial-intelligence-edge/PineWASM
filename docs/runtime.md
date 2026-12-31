@@ -215,14 +215,21 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   syntactic `ta.change(...)`/`ta.sma(...)` call site owns its own hidden,
   non-persistent slot (compiled exactly like the materialized-history slots
   above). When the site executes, the program stores the call's
-  float-coerced source into the slot's current-bar cell and computes the
-  result from the slot's history (`STORE_USER_SLOT_CURRENT` +
-  `READ_USER_SLOT`s for `ta.change`; `STORE_USER_SLOT_CURRENT` +
+  source into the slot's current-bar cell and computes the
+  result from the slot's history. `ta.sma` stores a float; `ta.change` keeps
+  the source type (`STORE_USER_SLOT_CURRENT` +
+  `READ_USER_SLOT`s for a fixed `ta.change` or `WINDOW_TA.CHANGE_DYNAMIC`
+  for a changing offset, and `STORE_USER_SLOT_CURRENT` +
   `WINDOW_MEAN` for fixed `ta.sma` lengths or `WINDOW_MEAN_DYNAMIC` for
   runtime integer lengths). Variable-length `ta.highest` and `ta.lowest`
   similarly use `WINDOW_HIGHEST_DYNAMIC` and `WINDOW_LOWEST_DYNAMIC`. The
-  dynamic opcodes evaluate length on each bar and check 1..=100000. The
-  extrema, run-time SMA and WMA each read the site's own observation ring.
+  dynamic opcodes check 1..=100000 when executed. Momentum and rate of
+  change record the current value even when missing and read the observation
+  `length` calls earlier. Calls skipped by control flow add no observation.
+  A second evaluation on one bar replaces its observation. The site
+  retains up to 100,001 observations plus ring padding. `ta.change` reads
+  the slot `length` bars earlier, including gaps left by skipped calls.
+  The extrema, run-time SMA and WMA each read the site's own observation ring.
   These rings retain the newest present values through gaps. In the
   interpreter the ring holds the longest valid window or every bar of the run,
   whichever is less.

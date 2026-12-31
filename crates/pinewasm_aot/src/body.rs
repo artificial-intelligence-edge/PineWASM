@@ -2777,6 +2777,18 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             } => {
                 self.emit_window_weighted_mean_dynamic(pc, *slot);
             }
+            Csil::WindowStatisticDynamic {
+                slot,
+                func:
+                    func @ (pinewasm_hir::TaFunc::Change
+                    | pinewasm_hir::TaFunc::Mom
+                    | pinewasm_hir::TaFunc::Roc),
+            } => self.emit_dynamic_lag(pc, *slot, *func),
+            Csil::WindowStatisticDynamic { slot, func }
+                if pinewasm_csil::reads_past_cell(*func) =>
+            {
+                self.emit_past_cell(pc, *slot);
+            }
             Csil::WindowStatisticDynamic { .. } | Csil::WindowPivotDynamic { .. } => {
                 return Err(self.unsup(instr))
             }

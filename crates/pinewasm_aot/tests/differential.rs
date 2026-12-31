@@ -4248,17 +4248,27 @@ fn is_runtime_average(instr: &pinewasm_csil::CsilInstr) -> bool {
     )
 }
 
-/// Compile a script with run-time window averages to both native modules and
-/// require the interpreter's bits from each on every bar of `data`.
+/// Compare run-time moving averages on both native routes.
 fn runtime_averages_match(
     source: &str,
     data: &MarketData,
     options: &RunOptions,
     context: &str,
 ) -> pinewasm_vm::RunOutcome {
+    runtime_windows_match(source, data, options, context, is_runtime_average)
+}
+
+/// Compile to both native modules and require the interpreter's bits on every bar.
+fn runtime_windows_match(
+    source: &str,
+    data: &MarketData,
+    options: &RunOptions,
+    context: &str,
+    is_dynamic: fn(&pinewasm_csil::CsilInstr) -> bool,
+) -> pinewasm_vm::RunOutcome {
     let program = compile_csil(source);
     assert!(
-        program.main().code.iter().any(is_runtime_average),
+        program.main().code.iter().any(is_dynamic),
         "{context}: the length must be read at run time"
     );
     let expected = run(&program, data, options);
@@ -4631,14 +4641,14 @@ fn runtime_averages_charge_the_selected_length_even_during_warmup() {
 }
 
 #[test]
-fn runtime_averages_only_reject_invalid_lengths_when_the_call_executes() {
+fn runtime_windows_only_reject_invalid_lengths_when_the_call_executes() {
     let data = synthetic_data(7);
     let options = RunOptions::default();
-    for func in ["sma", "wma", "vwma"] {
+    for func in ["sma", "wma", "vwma", "change", "mom", "roc"] {
         for invalid in ["0", "-1", "100001", "int(na)"] {
             let context = format!("{func}: {invalid}");
             let source = format!(
-                "//@version=6\nindicator('Reached average')\n\
+                "//@version=6\nindicator('Reached window')\n\
                  n = bar_index >= 2 ? {invalid} : 1\n\
                  plot(bar_index < 2 or bar_index >= 5 ? ta.{func}(high, n) : close)\n"
             );
@@ -4983,6 +4993,138 @@ fn dynamic_ta_median_mode_and_range_use_hosted_wasm_with_matching_values() {
             ),
             "{call}: {refused:?}"
         );
+    }
+}
+
+fn is_runtime_lag(instr: &pinewasm_csil::CsilInstr) -> bool {
+    use pinewasm_hir::TaFunc;
+    matches!(
+        instr,
+        pinewasm_csil::CsilInstr::WindowStatisticDynamic {
+            func: TaFunc::Change
+                | TaFunc::Mom
+                | TaFunc::Roc
+                | TaFunc::ValueWhenInt
+                | TaFunc::ValueWhenBool,
+            ..
+        }
+    )
+}
+
+#[test]
+fn runtime_lags_use_the_right_clock_and_preserve_missing_endpoints() {
+    let mut data = random_window_feed(257, 23, 61);
+    data.close[6] = 0.0;
+    data.close[41] = -0.0;
+    data.close[29] = f64::MAX;
+    data.close[30] = -f64::MAX;
+    for func in ["change", "mom", "roc"] {
+        let source = format!(
+            "//@version=6
+indicator('Variable lag')
+n = int(open)
+x = bar_index % 11 == 1 ? na : close
+plot(bar_index % 5 == 3 ? na : ta.{func}(x, n))
+plot(ta.{func}(close, 1 + bar_index % 2))
+plot(ta.{func}(bar_index, n))
+"
+        );
+        runtime_windows_match(&source, &data, &RunOptions::default(), func, is_runtime_lag);
+    }
+}
+
+/// An int or bool source of `ta.change` keeps its lane at a changing length:
+/// exact ints above 2^53, an overflow, a kept quotient and a missing cell all
+/// give what the interpreter gives.
+#[test]
+fn runtime_lags_keep_int_and_bool_sources_in_their_own_lane() {
+    let data = random_window_feed(257, 23, 61);
+    for (name, body) in [
+        (
+            "int",
+            "int x = bar_index % 11 == 1 ? na : 9007199254740992 + bar_index * bar_index
+int d = ta.change(x, n)
+plot(d)
+plot(bar_index % 5 == 3 ? na : ta.change(x, n))
+plot(na(d) ? -1 : d % 7)",
+        ),
+        (
+            "overflow",
+            "int d = ta.change(bar_index % 3 == 0 ? -2 : 9223372036854775807, n)
+plot(d)",
+        ),
+        (
+            "quotient",
+            "int d = ta.change(bar_index / 2, n)
+plot(d)
+plot(d * 2 + ta.change(bar_index, n))",
+        ),
+        (
+            "bool",
+            "bool b = ta.change(close > open, n)
+plot(b ? 1 : 0)
+plot(b[1] ? 1 : 0)
+bool c = false
+if bar_index % 5 != 3
+    c := ta.change(bar_index % 7 < 3, n)
+plot(c ? 1 : 0)",
+        ),
+    ] {
+        let source =
+            format!("//@version=6\nindicator('Typed variable lag')\nn = int(open)\n{body}\n");
+        runtime_windows_match(&source, &data, &RunOptions::default(), name, is_runtime_lag);
+    }
+}
+
+#[test]
+fn typed_runtime_lags_keep_the_oldest_legal_endpoint_across_a_wrap() {
+    let longest = pinewasm_csil::MAX_WINDOW_LENGTH as usize;
+    let wrap = (longest + 1).next_power_of_two();
+    let data = synthetic_data(wrap + 3);
+    let source = "//@version=6\nindicator('Wrapped typed lags')\n\
+        n = bar_index % 2 == 0 ? 100000 : 1\n\
+        plot(ta.change(bar_index, n))\nplot(ta.change(bar_index >= 5, n) ? 1 : 0)\n";
+    let options = RunOptions {
+        max_vm_bytes_per_run: 4 << 30,
+        ..RunOptions::default()
+    };
+    let result = runtime_windows_match(source, &data, &options, "typed wrap", is_runtime_lag);
+    let ints = plot_floats(&result, 0);
+    let bools = plot_floats(&result, 1);
+    assert_eq!(ints[longest - 2], None);
+    for bar in [longest, wrap, wrap + 2] {
+        assert_eq!(ints[bar], Some(longest as f64), "bar {bar}");
+    }
+    assert_eq!(bools[longest + 4], Some(1.0));
+    assert_eq!(bools[longest + 6], Some(0.0));
+}
+
+#[test]
+fn runtime_lags_keep_the_oldest_legal_endpoint_across_a_wrap() {
+    let longest = pinewasm_csil::MAX_WINDOW_LENGTH as usize;
+    let wrap = (longest + 1).next_power_of_two();
+    let data = synthetic_data(wrap + 3);
+    let source = "//@version=6\nindicator('Wrapped lags')\n\
+        n = bar_index % 2 == 0 ? 100000 : 1\n\
+        plot(ta.change(close, n))\nplot(ta.mom(close, n))\nplot(ta.roc(close, n))\n";
+    let options = RunOptions {
+        max_vm_bytes_per_run: 4 << 30,
+        ..RunOptions::default()
+    };
+    let result = runtime_windows_match(source, &data, &options, "wrapped lag", is_runtime_lag);
+    for plot in 0..3 {
+        let values = plot_floats(&result, plot);
+        assert_eq!(values[longest - 2], None);
+        for bar in [longest, wrap, wrap + 2] {
+            let past = data.close[bar - longest];
+            let delta = data.close[bar] - past;
+            let expected = if plot == 2 {
+                100.0 * delta / past
+            } else {
+                delta
+            };
+            assert_eq!(values[bar], Some(expected), "plot {plot} bar {bar}");
+        }
     }
 }
 
@@ -16383,10 +16525,12 @@ fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
             ("60 % n - 1", 7, 7, 0),
             ("math.max(n, m) * 2", -1, 9, -1),
         ] {
-            // `ta.sma` and `ta.vwma` read a guarded `math.max` at run time, so
-            // no input binding carries it. The call still checks it.
-            let read_at_run_time =
-                length.contains("math.max") && (site.contains("ta.sma") || site.contains("vwma"));
+            // `ta.sma`, `ta.vwma` and `ta.change` read a guarded `math.max` at
+            // run time, so no input binding carries it. The call still checks it.
+            let read_at_run_time = length.contains("math.max")
+                && ["ta.sma", "ta.vwma", "ta.change"]
+                    .iter()
+                    .any(|function| site.contains(function));
             for reached in [false, true] {
                 let guard = if reached { "bar_index >= 5" } else { "n > 0" };
                 let source = format!(

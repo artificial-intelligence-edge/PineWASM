@@ -600,10 +600,12 @@ layout choice: the header's `ring_mask` still publishes the deepest ring, and
 the standalone WebAssembly exports, JSON protocol, parameter bounds, and
 256 MiB memory maximum are unchanged.
 
-A `ta.sma`, `ta.vwma`, `ta.wma`, `ta.highest` or `ta.lowest` whose length is
-read on each bar keeps a separate observation window (two for `ta.vwma`). The
-slot itself needs only its current value. Each window normally reserves 131,072 cells, or
-1 MiB, to cover the maximum length of 100,000.
+A `ta.sma`, `ta.vwma`, `ta.wma`, `ta.mom`, `ta.roc`, `ta.highest` or
+`ta.lowest` whose length is read on each bar keeps a separate observation
+window (two for `ta.vwma`). The slot itself needs only its current value.
+Each window normally reserves 131,072 cells, or 1 MiB. This covers the
+100,001 observations needed for momentum and rate of change at the maximum
+offset. A changing `ta.change` offset uses the slot's bar history instead.
 
 At 250 full-sized windows the six builtin lanes and the windows alone would
 fill the 256 MiB standalone memory at 131,072 bars. With that many windows

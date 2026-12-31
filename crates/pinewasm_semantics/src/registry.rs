@@ -1212,11 +1212,11 @@ impl BuiltinRegistry {
 
         // Stateful ta.* functions. Adding one is a table entry: name, the
         // TaFunc tag, and whether the length is optional.
-        // The length qualifier is the analyzer's route: `ta.sma` also has a
-        // run-time window (`WINDOW_MEAN_DYNAMIC`), `ta.change` does not.
+        // The length qualifier is the analyzer's route: both functions also
+        // read a length that has no fixed value when the call runs.
         functions.insert(
             "ta.change",
-            ta_function("ta.change", TaFunc::Change, Some(1), Qualifier::Input),
+            ta_function("ta.change", TaFunc::Change, Some(1), Qualifier::Series),
         );
         functions.insert(
             "ta.sma",
@@ -2473,8 +2473,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             BuiltinSeries::Low,
             Qualifier::Input,
         ),
-        src_len("ta.mom", TaFunc::Mom),
-        src_len("ta.roc", TaFunc::Roc),
+        src_runtime_len("ta.mom", TaFunc::Mom, Qualifier::Series),
+        src_runtime_len("ta.roc", TaFunc::Roc, Qualifier::Series),
         ta_engine_function("ta.cum", TaFunc::Cum, vec![src("source")]),
         ta_engine_function("ta.max", TaFunc::Max, vec![src("source")]),
         ta_engine_function("ta.min", TaFunc::Min, vec![src("source")]),

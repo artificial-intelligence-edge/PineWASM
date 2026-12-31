@@ -665,6 +665,23 @@ impl<'de> Deserialize<'de> for F64Bits {
     }
 }
 
+/// Whether the function tag of a [`CsilInstr::WindowStatisticDynamic`] pushes
+/// the slot's cell `length` bars back unchanged: a float, int or bool.
+#[must_use]
+pub const fn reads_past_cell(func: TaFunc) -> bool {
+    matches!(
+        func,
+        TaFunc::ValueWhen | TaFunc::ValueWhenInt | TaFunc::ValueWhenBool
+    )
+}
+
+/// Whether the function tag of a [`CsilInstr::WindowStatisticDynamic`] reads
+/// its slot's bar history, up to [`MAX_WINDOW_LENGTH`] bars back.
+#[must_use]
+pub const fn reads_bar_history(func: TaFunc) -> bool {
+    matches!(func, TaFunc::Change) || reads_past_cell(func)
+}
+
 /// Stack-machine opcodes, version 2.
 ///
 /// Conventions:
@@ -931,6 +948,13 @@ pub enum CsilInstr {
     /// function tag preserves integer result types. Median, mode and range
     /// retain the history reservation for existing artifacts, although
     /// their observation ring only reads the slot's current value.
+    ///
+    /// Lags read two endpoints instead of a window. `ta.change` reads the
+    /// float cell `length` bars back and subtracts it from the current one.
+    /// `ta.mom` and `ta.roc` use a per-site ring for the endpoints `length`
+    /// executions apart, missing ones included. The `ta.valuewhen` tags
+    /// ([`reads_past_cell`]) push the cell `length` bars back as it is, for
+    /// a `ta.change` whose int or bool source must not pass through a float.
     WindowStatisticDynamic {
         slot: u32,
         func: TaFunc,

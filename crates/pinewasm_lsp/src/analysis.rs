@@ -1542,7 +1542,8 @@ mod tests {
                 .clone()
         };
         assert_eq!(length("ta.sma"), "series int");
-        assert_eq!(length("ta.change"), "input int = 1");
+        assert_eq!(length("ta.change"), "series int = 1");
+        assert_eq!(length("ta.mom"), "series int (1..=100000)");
         assert_eq!(length("ta.ema"), "simple int (1..=100000)");
         assert_eq!(length("ta.wma"), "series int (1..=100000)");
         assert_eq!(length("ta.rsi"), "input int (1..=100000)");

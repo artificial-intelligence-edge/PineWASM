@@ -1099,8 +1099,19 @@ fn ta_length_violations_are_e0219() {
         "diagnostics: {diagnostics:?}"
     );
     // ta.change's optional length obeys the same rule when given.
-    let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.change(close, int(close)))\n");
-    assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
+    // One that varies by bar is read when the call runs, for every source type.
+    for (source, ty) in [
+        ("close", "float"),
+        ("bar_index", "int"),
+        ("close > open", "bool"),
+    ] {
+        let (dump, diagnostics) = check(&format!(
+            "indicator(\"TA\")\nx = ta.change({source}, int(close))\nplot(close)\n"
+        ));
+        assert!(!has_errors(&diagnostics), "diagnostics: {diagnostics:?}");
+        assert!(dump.contains("TaCallDynamic ta.change"), "{dump}");
+        assert!(dump.contains(&format!(": series {ty}")), "{dump}");
+    }
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.change(close, 0))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 }

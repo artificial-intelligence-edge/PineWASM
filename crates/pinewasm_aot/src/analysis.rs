@@ -531,6 +531,11 @@ fn can_produce_valid_i64_min_from_slices(
         | CsilInstr::IntNeg
         | CsilInstr::IntDiv
         | CsilInstr::IntRem => false,
+        // The cell it reads was stored by a producer this gate also checks.
+        CsilInstr::WindowStatisticDynamic {
+            func: pinewasm_ta::TaFunc::ValueWhenInt,
+            ..
+        } => false,
         CsilInstr::CallPure {
             func: PureFunc::MathRound,
             argc: 1,
@@ -3921,10 +3926,18 @@ pub(crate) fn slot_gc_depths(program: &CsilProgram) -> Vec<(u32, bool)> {
                 CsilInstr::ReadUserSlot { slot, offset } => (*slot, *offset),
                 CsilInstr::ReadUserSlotDynamic { slot } => (*slot, program.metadata.max_bars_back),
                 CsilInstr::WindowMean { slot, length } => (*slot, length.saturating_sub(1)),
-                // A run-time WMA, pivot or extremum reads its own ring
+                CsilInstr::WindowStatisticDynamic { slot, func }
+                    if pinewasm_csil::reads_bar_history(*func) =>
+                {
+                    (*slot, pinewasm_csil::MAX_WINDOW_LENGTH)
+                }
+                // WMA, momentum, ROC, pivots and extrema read their own rings
                 // and only the current cell of its slot.
                 CsilInstr::WindowStatisticDynamic {
-                    func: pinewasm_hir::TaFunc::Wma,
+                    func:
+                        pinewasm_hir::TaFunc::Wma
+                        | pinewasm_hir::TaFunc::Mom
+                        | pinewasm_hir::TaFunc::Roc,
                     ..
                 }
                 | CsilInstr::WindowExtremumDynamic { .. }
@@ -5053,7 +5066,11 @@ impl<'p> TypeInference<'p> {
             I::WindowMeanDynamic { slot }
             | I::WindowStatisticDynamic {
                 slot,
-                func: pinewasm_hir::TaFunc::Wma,
+                func:
+                    pinewasm_hir::TaFunc::Wma
+                    | pinewasm_hir::TaFunc::Mom
+                    | pinewasm_hir::TaFunc::Roc
+                    | pinewasm_hir::TaFunc::Change,
             } => {
                 let fresh = self.consult(*slot);
                 if self.slot_pin[*slot as usize].is_none()
@@ -5063,7 +5080,7 @@ impl<'p> TypeInference<'p> {
                 }
                 if self.slot_pin[*slot as usize] != Some(VTy::F64) {
                     return Err(AotError::TypeConflict(format!(
-                        "run-time window average over non-f64 slot {slot}"
+                        "run-time window over non-f64 slot {slot}"
                     )));
                 }
                 if matches!(instr, I::WindowMeanDynamic { .. }) {
@@ -5074,13 +5091,43 @@ impl<'p> TypeInference<'p> {
                     };
                     ops.push(ty);
                 } else {
-                    // `ta.wma` takes an int. A fractional int never reaches
+                    // WMA and lags take an int. A fractional int never reaches
                     // the length (`fraction::reads_whole_part`).
                     demand_pop!(VTy::I64);
                     ops.push(VTy::I64);
                 }
                 results.push(VTy::F64);
                 stack.push(Cell::Ty(VTy::F64));
+            }
+            // The slot's cell a run-time number of bars back, in the slot's
+            // own lane.
+            I::WindowStatisticDynamic {
+                slot,
+                func:
+                    func @ (pinewasm_hir::TaFunc::ValueWhen
+                    | pinewasm_hir::TaFunc::ValueWhenInt
+                    | pinewasm_hir::TaFunc::ValueWhenBool),
+            } => {
+                let ty = match func {
+                    pinewasm_hir::TaFunc::ValueWhenInt => VTy::I64,
+                    pinewasm_hir::TaFunc::ValueWhenBool => VTy::Bool3,
+                    _ => VTy::F64,
+                };
+                let fresh = self.consult(*slot);
+                if self.slot_pin[*slot as usize].is_none()
+                    && self.pin_fresh_slot(*slot, ty, fresh)?
+                {
+                    return Ok(None);
+                }
+                if self.slot_pin[*slot as usize] != Some(ty) {
+                    return Err(AotError::TypeConflict(format!(
+                        "a past {ty:?} cell read from slot {slot} of another type"
+                    )));
+                }
+                demand_pop!(VTy::I64);
+                ops.push(VTy::I64);
+                results.push(ty);
+                stack.push(Cell::Ty(ty));
             }
             I::WindowExtremumDynamic { slot, .. } => {
                 let fresh = self.consult(*slot);

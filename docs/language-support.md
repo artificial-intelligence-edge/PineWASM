@@ -1043,7 +1043,7 @@ sign = switch          // subjectless: arms are bool conditions
   `x / 2`, keeps the input default and reports `W0010`, or is `E0219` if it
   uses `nz`. An `input.*` call written inside the calculation
   (`ta.rma(src, input.int(20) / 2)`) is not folded and stays `E0219`.
-  `ta.wma` folds the same calculations to a fixed length first. It reads at run
+  `ta.wma`, `ta.mom` and `ta.roc` try a fixed length first. They read at run
   time an `int` length with no compile-time value, such as
   `bar_index % 3 + 2` or `input.int(20) / 2`, and some lengths that use `nz`.
   Documented runtime-length forms, including `ta.sma`, follow their own
@@ -1559,8 +1559,8 @@ not one for each iteration. So these can run in a loop:
 
 - the history of an expression, `(close + i)[1]`
   ([`the_history_of_an_expression_holds_one_value_per_bar`](../crates/pinewasm_compiler/tests/loop_state.rs)),
-- `ta.sma`, `ta.wma`, `ta.highest` and `ta.lowest`, also with a length that the
-  loop changes, and `ta.change` with a length that stays the same
+- `ta.sma`, `ta.wma`, `ta.change`, `ta.highest` and `ta.lowest`, also with a
+  length that the loop changes
   ([`a_loop_repeats_a_window_without_advancing_it`](../crates/pinewasm_compiler/tests/loop_state.rs),
   [`a_length_can_follow_the_loop`](../crates/pinewasm_compiler/tests/loop_state.rs),
   [`a_length_that_the_loop_changes_is_read_in_every_iteration`](../crates/pinewasm_compiler/tests/loop_state.rs)).
@@ -2513,8 +2513,8 @@ ago from the current value. A missing endpoint yields `na`. Integer
 subtraction happens before any conversion for plotting. For booleans,
 the result is true when two available values differ. A missing observation
 yields false, including during the first `length` bars. A color source
-is rejected. The length can be fixed or input-backed. A bar-varying length
-still produces `E0219`.
+is rejected. The length can be fixed, input-backed or different on every
+bar, and the source keeps its type in each case.
 
 ```
 ta.sma(source: series numeric, length) → series float
@@ -2578,10 +2578,21 @@ Shared rules:
   `W0010`, for a calculation that divides, rounds or casts
   (`ta.rsi(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`; see
   [Calculated fixed arguments](#calculated-fixed-arguments)), while a
-  run-time-length function such as `ta.sma` reads it on each bar. Pass the
-  input directly to keep such a length adjustable. `ta.change` retains its
-  fixed-length restrictions and defaults to length 1. Wrong argument counts
-  are `E0204`, and non-numeric sources are `E0205`. See compatibility note 14.
+  run-time-length function such as `ta.sma` or `ta.change` reads it on each
+  bar. `ta.mom` and `ta.roc` accept a run-time length, but they also keep the
+  defaults' value for such a calculation, with `W0010`, unless it uses `nz`.
+  Pass the input directly to keep such a length adjustable. Wrong argument
+  counts are `E0204`, and non-numeric sources are `E0205`. See compatibility
+  note 14.
+- **Changing offsets.** `ta.change`, `ta.mom` and `ta.roc` accept a
+  `series int` length. Omitting it on `ta.change` selects one bar.
+  The interpreter and both native WebAssembly routes read the current
+  offset when the call executes. A missing offset or a value outside
+  1 through 100,000 raises `InvalidTaLength`. An invalid literal still
+  fails at compile time. The two endpoints alone determine the result.
+  `ta.change` counts chart bars. A skipped call leaves a gap in that history.
+  Momentum and rate of change count observations at the call site, including
+  missing values. See the [variable offset tests](../crates/pinewasm_compiler/tests/runtime_lags.rs).
 - **Lengths checked when the call runs.** An int parameter of a chart `ta.*`
   call or `math.sum` that comes from inputs (a length, the `ta.linreg` offset,
   each length of `ta.macd`) is checked when execution reaches the call, not
@@ -2610,8 +2621,8 @@ Shared rules:
   - in every function except `ta.ema`, a calculation of more than 32
     operations or with a constant above 2^53 - 1;
   - in a function without a run-time length, such as `ta.rsi`, and in
-    `ta.wma`, a calculation that divides, rounds, casts or uses `math.abs`
-    or `math.sqrt` (`n / 2`);
+    `ta.wma`, `ta.mom` and `ta.roc`, a calculation that divides, rounds, casts
+    or uses `math.abs` or `math.sqrt` (`n / 2`);
   - in those functions and `ta.ema`, an input held in a variable declared
     `series int` (`series int l = n`).
 
@@ -2647,6 +2658,12 @@ Shared rules:
     `options` that the length stays at 1 or more. It does not look through
     `-`, `*` or a sign.
 
+  `ta.change`, `ta.mom` and `ta.roc` also read the length when the call runs
+  if one of these is true. `ta.mom`, `ta.roc` and `ta.wma` have one exception:
+  a calculation that cannot be carried, has no `nz` and reads no `var` that a
+  later `:=` changes, such as `math.max(n / 2, 1)`, keeps the defaults' value,
+  with `W0010`. An illegal default is then `E0219`.
+
   A length that is read when the call runs is also checked only then, so a
   selection of 0 can turn off `n > 0 ? ta.sma(close, nz(n)) : close`. A carried
   length follows the rule above: with `math.max(n, 1)` in that script,
@@ -2671,8 +2688,7 @@ Shared rules:
 - **Not-every-bar execution warns (`W0004`).** A `ta.*` call inside an `if`
   branch should be executed on every bar for consistent results. A skipped
   call adds no SMA observation; bar-history operations such as `ta.change`
-  still encounter a missing history cell. Conditional SMA source semantics
-  have local regression coverage; other control paths are not tested; see
+  still encounter a missing history cell. For conditional SMA coverage see
   [`ta_sma_in_a_branch_warns_and_gap_bars_produce_na_windows`](../crates/pinewasm_vm/src/tests.rs).
   A `ta.*` call inside a **`var` initializer** also warns `W0004`, with
   run-once wording: the call executes when the variable initializes, and

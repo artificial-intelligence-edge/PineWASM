@@ -1030,7 +1030,7 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        // Any other `series` length (`ta.wma`) uses the generic run-time
+        // Other `series` lengths (WMA, momentum and ROC) use the generic run-time
         // window; the routes above already took theirs.
         let runtime_length = series_length && args.len() == 2;
         match self.build_ta_engine_call(func, ta, args, span, runtime_length) {

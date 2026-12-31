@@ -2743,6 +2743,7 @@ fn typed_pushes<T: TypedTables>(
         | CsilInstr::EmaSimpleDynamic { .. } => vec![F64],
         CsilInstr::WindowStatisticDynamic { func, .. } => vec![match func.engine_result() {
             pinewasm_hir::TaResult::Int => Int,
+            pinewasm_hir::TaResult::Bool => Bool,
             _ => F64,
         }],
         CsilInstr::CallPure { func, argc } => vec![pure_result_ty(*func, *argc, popped)],
