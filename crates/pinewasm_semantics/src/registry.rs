@@ -737,11 +737,12 @@ impl BuiltinFunction {
     }
 }
 
-// Chart-type context variables are stored as literals: each is true for the
-// one chart type listed with it, so the seven values cannot contradict,
-// but this catalog classifies them as Simple and permits their direct history. Keep
-// registration, qualification and history capability on this exact catalog;
-// neither the `chart.` prefix nor a non-Const qualifier grants that capability.
+// The chart-type context variables, each with the one chart type for which it
+// is true. They all follow from one type, so they cannot contradict each other.
+// They are stored as literals, but this catalog classifies them as Simple and
+// permits their direct history. Keep registration, qualification and history
+// capability on this exact catalog; neither the `chart.` prefix nor a non-Const
+// qualifier grants that capability.
 const CHART_TYPE_PREDICATES: [(&str, ChartType); 7] = [
     ("chart.is_standard", ChartType::Standard),
     ("chart.is_heikinashi", ChartType::HeikinAshi),
