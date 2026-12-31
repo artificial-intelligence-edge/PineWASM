@@ -483,6 +483,163 @@ export both() => n * 10 + m
 }
 
 #[test]
+fn unread_library_initializers_keep_writes_in_expression_blocks() {
+    let library = r#"//@version=6
+library("L")
+var n = 0
+var m = 0
+var write_only = 0
+unused = if close > 0
+    switch
+        close > 0 =>
+            n += 1
+            m += 2
+            write_only := 1
+            1
+        => 0
+else
+    0
+also_unused = switch
+    close > 0 =>
+        n += 4
+        1
+    => 0
+shadowed_demo = if close > 0
+    n = 1
+    n := 2
+    runtime.error("a local write should not retain demonstration code")
+    n
+else
+    0
+if close > 0
+    write_only := 2
+    runtime.error("a write-only dependency needs only its declaration")
+export both() => n * 10 + m
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.both())\n";
+    let run = compile_and_run_with_libraries(
+        main,
+        &libraries,
+        &flat_data(),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(
+        run.compile.as_ref().unwrap().success,
+        "{:?}",
+        run.diagnostics
+    );
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(
+        run.plots[0].values,
+        [52.0, 104.0, 156.0, 208.0].map(Value::Float)
+    );
+}
+
+#[test]
+fn unread_library_loop_values_keep_their_writes() {
+    let library = r#"//@version=6
+library("L")
+var n = 0
+var m = 0
+unused = for i = 1 to 2
+    n += i
+    n
+also_unused = while m % 10 < 3
+    m += 1
+    m
+shadowed_demo = for v in array.from(1, 2)
+    n = v
+    runtime.error("a local value should not retain demonstration code")
+    n
+export both() => n * 10 + m
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.both())\n";
+    assert_eq!(first_plot(main, &libraries), Value::Float(33.0));
+}
+
+#[test]
+fn a_field_write_in_a_kept_statement_keeps_the_object_assignment() {
+    let library = r#"//@version=6
+library("L")
+type P
+    float value
+var P p = na
+if barstate.isfirst
+    p := P.new(0)
+var n = 0
+unused = if close > 0
+    p.value := 5
+    n += 1
+    1
+else
+    0
+export f() => n
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.f())\n";
+    let run = compile_and_run_with_libraries(
+        main,
+        &libraries,
+        &flat_data(),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(run.diagnostics.is_empty(), "{:?}", run.diagnostics);
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(run.plots[0].values, [1.0, 2.0, 3.0, 4.0].map(Value::Float));
+}
+
+#[test]
+fn local_reads_do_not_pull_demo_writers_into_a_retained_initializer() {
+    let library = r#"//@version=6
+library("L")
+scratch = 0
+if close > 0
+    scratch := 100
+    runtime.error("the global scratch is only for the demonstration")
+n = 0
+unused = if close > 0
+    scratch = 3
+    scratch += 1
+    n := scratch
+    1
+else
+    0
+export result() => n
+"#;
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.result())\n";
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    assert_eq!(first_plot(main, &libraries), Value::Float(4.0));
+}
+
+#[test]
+fn parameters_locals_and_loop_bindings_hide_only_their_own_names() {
+    let library = r#"//@version=6
+library("L")
+base = 2
+temp = 0
+i = 0
+v = 0
+if close > 0
+    temp := 1
+    i := 1
+    v := 1
+    runtime.error("unrelated demonstration")
+export calc(int v) =>
+    temp = v + base
+    for i = 1 to 2
+        temp += i
+    temp
+"#;
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.calc(7))\n";
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    assert_eq!(first_plot(main, &libraries), Value::Float(12.0));
+}
+
+#[test]
 fn a_top_level_iterable_temporary_is_not_a_library_global() {
     let library = r#"//@version=6
 library("L")
@@ -1852,7 +2009,7 @@ fn hoisted_library_initializers_keep_their_own_request_and_loop_controls() {
 library("ContextInit")
 initialize() =>
     for i = 0 to 1
-        held = ta.sma(close, 2)
+        held = ta.ema(close, 2)
     close
 retainedRequest = initialize()
 unusedPrivateReader() => retainedRequest
@@ -2346,6 +2503,140 @@ fn input_defaults_inside_imported_code_track_private_helpers() {
 }
 
 #[test]
+fn built_in_values_dispatch_user_methods_without_parentheses() {
+    let source = r#"//@version=6
+indicator("Receivers")
+method twice(float x) => 2 * x
+method twice(int x) => x + 7
+method point(bool x) => x ? 1 : 0
+method characters(string x) => str.length(x)
+method red(color x) => color.r(x)
+method pair(float x) => [x, x + 1]
+[a, b] = close.pair()
+plot(close.twice().twice())
+plot(bar_index.twice())
+plot(barstate.isfirst.point())
+plot(timeframe.period.characters() - str.length(timeframe.period))
+plot(color.blue.red() - color.r(color.blue))
+plot(math.pi.twice() - (math.pi).twice())
+plot(10 * a + b)
+plot(ta.vwap.twice())
+plot(na(ta.tr.twice()) ? 1 : 0)
+plot(nz(ta.obv.twice(), -1))
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [4., 7., 1., 0., 0., 0., 12., 2., 1., -1.].map(Value::Float)
+    );
+}
+
+#[test]
+fn built_in_receiver_methods_preserve_order_and_lazy_execution() {
+    let source = r#"//@version=6
+indicator("Order")
+xs = array.from(7, 5, 2)
+method take(float x) =>
+    t = xs.pop()
+    t
+method forward(float x, int y) => y
+plot(xs.pop() * 10 + close.take())
+plot(false ? close.take() : xs.size())
+plot(xs.pop())
+ys = array.from(7, 5, 2)
+plot(ys.pop() * 10 + close.forward(ys.pop()))
+plot(ys.size())
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [25., 1., 7., 25., 1.].map(Value::Float)
+    );
+}
+
+#[test]
+fn built_in_receiver_resolution_respects_bindings_and_imports() {
+    let library = r#"//@version=6
+library("L")
+export method twice(float x) => x * 2
+export read() => close.twice()
+export score() => 42
+"#;
+    let libs = [("me/L/1".to_owned(), library.to_owned())];
+    let importer = r#"//@version=6
+indicator("Importer")
+import me/L/1 as lib
+method twice(int x) => x * 3
+f(int close) => close.twice()
+plot(close.twice())
+plot(lib.read())
+plot(f(7))
+"#;
+    assert_eq!(
+        first_bar_values(importer, &libs),
+        [2., 2., 21.].map(Value::Float)
+    );
+    let alias = r#"//@version=6
+indicator("Alias")
+import me/L/1 as close
+method score(float x) => -1
+plot(close.score())
+"#;
+    assert_eq!(first_bar_values(alias, &libs), [42.].map(Value::Float));
+}
+
+#[test]
+fn built_in_receiver_dispatch_keeps_script_and_namespace_checks() {
+    let prefix = "//@version=6\nindicator(\"Bad\")\nmethod twice(float x) => 2*x\n";
+    for (body, code) in [
+        ("plot(strategy.position_size.twice())", "E0241"),
+        ("plot(ta.sma.twice())", "E0202"),
+        ("plot(close.unknown())", "E0202"),
+        ("plot(close.twice())\nclose = 1.0\nplot(close)", "E0211"),
+        (
+            "method monday(int x) => x\nplot(dayofweek.monday())",
+            "E0203",
+        ),
+        (
+            "method broken(float x) => unknown_value\nplot(close.broken())",
+            "E0201",
+        ),
+    ] {
+        let result = compile(&format!("{prefix}{body}"), CompileOptions::default());
+        assert!(!result.success, "{body}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some(code)),
+            "{body}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn built_in_receivers_stage_computed_arguments_to_choose_an_overload() {
+    let source = r#"//@version=6
+indicator("Staged")
+method pick(float self, int x, int y) => self * 100 + x * 10 + y
+method pick(float self, string x, string y) => -1
+xs = array.from(8, 7, 6, 5, 4, 3, 2, 1)
+next() => xs.pop()
+tag() => "tag"
+plot(close.pick(next(), next()))
+plot(close.pick(y = next(), x = next()))
+plot(close.pick(tag(), tag()))
+plot(pick(close, next(), next()))
+plot(false ? close.pick(next(), next()) : xs.size())
+plot(barstate.isfirst ? ta.vwap.pick(int(xs.pop()), next()) : 0)
+plot(xs.size())
+"#;
+    assert_eq!(
+        first_bar_values(source, &[]),
+        [112., 134., -1., 156., 2., 178., 0.].map(Value::Float)
+    );
+}
+
+#[test]
 fn collection_methods_overload_the_builtin_by_argument_type_or_count() {
     let source = r#"//@version=6
 indicator("Overloads")
@@ -2405,6 +2696,101 @@ plot(indices.size())
         first_bar_values(source, &libs),
         [102., 8., 1.].map(Value::Float)
     );
+}
+
+#[test]
+fn a_fitting_imported_method_comes_before_the_builtin() {
+    let by_index = r#"//@version=6
+library("ByIndex")
+export method get(array<int> self, int index) => index + 200
+export method size(array<int> self) => 100
+export method get_y(label self) => 7
+"#;
+    let by_name = r#"//@version=6
+library("ByName")
+export method get(array<int> self, string key) => 300
+export method first(array<int> self, int extra) => extra
+"#;
+    let libs = [
+        ("me/ByName/1".to_owned(), by_name.to_owned()),
+        ("me/ByIndex/1".to_owned(), by_index.to_owned()),
+    ];
+    // The script's own methods do not fit these calls.
+    let own = r#"//@version=6
+indicator("Own and imported")
+import me/ByName/1 as named
+import me/ByIndex/1 as indexed
+method get(array<int> self, bool flag) => flag ? 1 : 0
+method size(array<int> self, int extra) => extra
+method get_y(label self, int extra) => extra
+a = array.from(4, 5)
+later = array.from(1, 0)
+pick() => later.pop()
+lb = label.new(bar_index, 3)
+plot(a.get(1))
+plot(a.get("key"))
+plot(a.get(true))
+plot(a.get(pick()))
+plot(later.size())
+plot(a.size(9))
+plot(lb.get_y())
+plot(a.first())
+plot(a.last())
+"#;
+    assert_eq!(
+        first_bar_values(own, &libs),
+        [201., 300., 1., 200., 100., 9., 7., 4., 5.].map(Value::Float)
+    );
+    // The order of the imports does not matter.
+    for imports in [
+        "import me/ByName/1 as named\nimport me/ByIndex/1 as indexed",
+        "import me/ByIndex/1 as indexed\nimport me/ByName/1 as named",
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"Imported\")\n{imports}\na = array.from(4, 5)\n\
+             plot(a.get(1))\nplot(a.get(\"key\"))\nplot(a.first())\n"
+        );
+        assert_eq!(
+            first_bar_values(&source, &libs),
+            [201., 300., 4.].map(Value::Float)
+        );
+    }
+}
+
+#[test]
+fn a_fitting_own_method_does_not_count_the_methods_of_libraries() {
+    // Eight libraries with 60 overloads each. None of them is compared with a
+    // call that the script's own method can take.
+    let types = ["int", "float", "bool", "string"];
+    let overloads: String = (0..60)
+        .map(|i| {
+            let params: Vec<_> = (0..3)
+                .map(|digit| format!("{} q{digit}", types[i / 4_usize.pow(digit) % 4]))
+                .collect();
+            format!(
+                "export method get(array<int> self, string p, {}) => 0\n",
+                params.join(", ")
+            )
+        })
+        .collect();
+    let libs: Vec<_> = (0..8)
+        .map(|i| {
+            (
+                format!("me/L{i}/1"),
+                format!("//@version=6\nlibrary(\"L{i}\")\n{overloads}"),
+            )
+        })
+        .collect();
+    let imports: String = (0..8)
+        .map(|i| format!("import me/L{i}/1 as l{i}\n"))
+        .collect();
+    let source = format!(
+        "//@version=6\nindicator(\"Many\")\n{imports}method get(array<int> self, int k) => 7\n\
+         f(array<int> x) =>\n    int s = 0\n{}    s\nx = array.from(4, 5)\nint t = 0\n{}plot(t)\n",
+        "    s += x.get(1)\n".repeat(50),
+        "t += f(x)\n".repeat(50)
+    );
+    assert_eq!(first_bar_values(&source, &libs), [Value::Float(17_500.)]);
 }
 
 #[test]

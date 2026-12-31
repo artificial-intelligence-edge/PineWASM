@@ -209,13 +209,18 @@ pub fn assert_plot_lanes_match(
     json_plots: &serde_json::Value,
     expected: &RunOutcome,
 ) {
-    let want = vm_plot_lanes(expected);
-    assert_eq!(lanes.len(), want.len(), "plot lane count (memory)");
     assert_eq!(
         json_plots.as_array().map(Vec::len),
-        Some(want.len()),
+        Some(expected.plots.len()),
         "plot lane count (JSON)"
     );
+    assert_memory_plots_match(lanes, expected);
+}
+
+/// Compare every plot lane read directly from a module's memory.
+pub fn assert_memory_plots_match(lanes: &[Vec<f64>], expected: &RunOutcome) {
+    let want = vm_plot_lanes(expected);
+    assert_eq!(lanes.len(), want.len(), "plot lane count (memory)");
     for (plot, (got, want)) in lanes.iter().zip(&want).enumerate() {
         assert_eq!(got.len(), want.len(), "plot {plot} length");
         for (bar, (got, want)) in got.iter().zip(want).enumerate() {

@@ -1565,6 +1565,7 @@ impl<'r> Analyzer<'r> {
             self.ta_states.push(TaStateDecl {
                 func: TaFunc::Ema,
                 params: vec![length],
+                runtime_params: 0,
             });
             id
         };
