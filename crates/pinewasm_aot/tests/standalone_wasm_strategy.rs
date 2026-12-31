@@ -4790,6 +4790,40 @@ fn a_position_opened_and_stopped_inside_one_bar_is_a_closed_trade() {
 }
 
 #[test]
+fn repeated_calls_keep_the_state_of_waiting_orders() {
+    // Both calls repeat on every bar. The entry stop of 105 is reached on bar
+    // 1 and the limit of 103 on bar 2. The trail starts at 104 and has its
+    // best price of 110 on bar 3, so its stop is 107.
+    let source = concat!(
+        "//@version=6\n",
+        "strategy(\"Waiting\", initial_capital=10000)\n",
+        "if strategy.position_size == 0 and strategy.closedtrades == 0\n",
+        "    strategy.entry(\"L\", strategy.long, stop = 105, limit = 103)\n",
+        "strategy.exit(\"X\", \"L\", trail_points = 100, trail_offset = 300)\n",
+        "plot(close)\n",
+    );
+    let bars = [
+        bar(0, 100.0, 100.0, 100.0, 100.0),
+        bar(1, 104.0, 106.0, 104.0, 104.5),
+        bar(2, 104.5, 104.8, 102.2, 102.5),
+        bar(3, 103.0, 110.0, 103.0, 109.0),
+        bar(4, 108.0, 108.0, 101.0, 102.0),
+        bar(5, 102.0, 102.0, 102.0, 102.0),
+    ];
+    let document = assert_trade_results("waiting orders", source, &bars, DEFAULT_ECONOMICS);
+    let rows = rows(&document);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (int(&rows[0], "entryBar"), num(&rows[0], "entryPrice")),
+        (2, 103.0)
+    );
+    assert_eq!(
+        (int(&rows[0], "exitBar"), num(&rows[0], "exitPrice")),
+        (4, 107.0)
+    );
+}
+
+#[test]
 fn a_stop_out_and_same_direction_reentry_inside_one_bar_are_two_trades() {
     // The stop fills during the bar and the script, seeing a flat position
     // at the close, re-enters on that bar's close pass. The bar-close posture

@@ -304,9 +304,13 @@ Notes on the grammar:
   against the bar's OHLC — and reports the resulting trades, signed position,
   and per-bar equity in `RunOutcome.strategy`. Stop-limit activation, trailing
   exits, OCA groups, named/reserved partial exits, and strategy execution over
-  appended realtime ticks are implemented; see
+  appended realtime ticks are implemented. A repeated call with the same id
+  changes the waiting order: an active trail keeps its best price, and an
+  activated stop-limit order stays activated while its stop is the same. See
   [`stop_limit_activates_before_limit_and_persists_across_bars`](../crates/pinewasm_vm/src/tests.rs),
   [`strategy_short_trailing_exit_ratchets_across_bars`](../crates/pinewasm_vm/src/tests.rs),
+  [`a_repeated_trailing_exit_keeps_its_best_price`](../crates/pinewasm_vm/src/tests/strategy_replaced_orders.rs),
+  [`a_repeated_stop_limit_order_stays_activated`](../crates/pinewasm_vm/src/tests/strategy_replaced_orders.rs),
   [`strategy_oca_cancel_none_and_reduce_apply_to_entry_order_groups`](../crates/pinewasm_vm/src/tests.rs),
   [`separately_reserved_partial_exits_survive_each_others_fills`](../crates/pinewasm_vm/src/tests.rs),
   and

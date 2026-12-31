@@ -1531,10 +1531,41 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   stop-limit order: crossing the stop activates a limit that can fill later on
   the same bar or a subsequent bar (**verified**:
   `stop_limit_activates_before_limit_and_persists_across_bars`).
+  A repeated call with the same id and direction changes the waiting order. An
+  activated order stays activated while its stop is the same, and a new limit
+  counts at once. A new stop must be reached itself (**assumed**). The order
+  starts again after `strategy.cancel`, or when a call has another direction
+  or no stop and limit pair (**verified**:
+  `a_repeated_stop_limit_order_stays_activated`,
+  `a_changed_limit_uses_the_activated_stop`,
+  `a_changed_or_new_stop_limit_order_must_reach_its_stop`).
 - `strategy.exit` supports trailing exits using `trail_price` or `trail_points`
   for activation plus `trail_offset` for the ratcheting stop (**verified**:
   `strategy_exit_uses_profit_loss_and_trailing_comments_and_alerts`,
-  `strategy_short_trailing_exit_ratchets_across_bars`).
+  `strategy_short_trailing_exit_ratchets_across_bars`). A bar that opens
+  beyond the best price moves the stop before the rest of the bar counts
+  (**verified**: `an_open_beyond_the_best_price_moves_the_trail`).
+- A repeated `strategy.exit` call with the same id changes the waiting exit, so
+  a script can make the call on every bar. A trail that is active stays active
+  and keeps its best price. Each trade has its own trail (**verified**:
+  `a_repeated_trailing_exit_keeps_its_best_price`,
+  `each_trade_keeps_its_own_trail`). The
+  [Pine reference](https://www.tradingview.com/pine-script-reference/v6/#fun_strategy.exit)
+  says that such a call modifies the order. It does not describe these cases,
+  so they are **assumed**:
+  - A new `trail_offset` counts from the best price so far
+    (`a_new_offset_keeps_the_best_price`).
+  - A new `trail_price` or `trail_points` counts only while the trail is not
+    active (`a_new_level_does_not_stop_an_active_trail`).
+  - The trail ends when a calculation of the script leaves the exit without
+    one, for example with an `na` offset. A later call starts a new trail
+    (`a_trail_starts_again_after_a_call_without_one`).
+  - Of several calls in one calculation, the last one that reaches the trade
+    decides (`the_last_exit_call_of_a_calculation_decides_about_the_trail`).
+
+  `strategy.cancel`, `strategy.cancel_all` and a fill also end the trail, and
+  another exit id has its own (`a_cancelled_trail_starts_again`,
+  `a_filled_partial_exit_does_not_pass_its_trail_on`).
 - Strategies run through the realtime rollback model while the broker's orders,
   fills, and position persist across ticks. Both one-shot runs and incremental
   sessions execute against appended realtime bars (**verified**:

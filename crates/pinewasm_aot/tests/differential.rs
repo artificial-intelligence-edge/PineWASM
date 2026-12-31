@@ -8971,7 +8971,7 @@ fn fixture_trailing_exit_by_trail_price() {
         (100.00, 102.00, 99.50, 101.50), // entry fills at open 100
         (101.50, 103.50, 101.00, 103.00),
         (103.00, 105.00, 102.50, 104.50), // crosses the 104 activation
-        (104.50, 108.00, 104.00, 107.50), // best 108 → stop 107
+        (104.50, 108.00, 104.10, 107.50), // stop 104 holds; best 108 → stop 107
         (106.50, 106.80, 104.00, 104.50), // gap under the stop → exit at open
         (104.50, 105.50, 103.50, 104.00),
     ];
@@ -8989,10 +8989,9 @@ fn fixture_trailing_exit_by_trail_price() {
         1,
         "the trailing stop closed the long"
     );
-    assert!(
-        strategy.trades[0].exit_price > 104.0,
-        "the ratchet ran the stop above the activation level: {}",
-        strategy.trades[0].exit_price
+    assert_eq!(
+        strategy.trades[0].exit_price, 106.5,
+        "the call on every bar keeps the best price of 108"
     );
     assert_eq!(signals.last().map(|s| s.1), Some(0), "flat after the stop");
 }
@@ -9004,7 +9003,7 @@ fn fixture_trailing_exit_by_trail_points() {
         (100.00, 102.00, 99.50, 101.50),
         (101.50, 103.50, 101.00, 103.00),
         (103.00, 105.00, 102.50, 104.50),
-        (104.50, 108.00, 104.00, 107.50),
+        (104.50, 108.00, 104.10, 107.50),
         (106.50, 106.80, 104.00, 104.50),
         (104.50, 105.50, 103.50, 104.00),
     ];
@@ -9024,8 +9023,28 @@ fn fixture_trailing_exit_by_trail_points() {
         1,
         "the trailing stop closed the long"
     );
-    assert!(strategy.trades[0].exit_price > 104.0);
+    assert_eq!(strategy.trades[0].exit_price, 106.5);
     assert_eq!(signals.last().map(|s| s.1), Some(0));
+}
+
+#[test]
+fn fixture_repeated_stop_limit_entry_stays_activated() {
+    let mut rows = vec![
+        (100.00, 100.50, 99.50, 100.00),
+        (104.00, 106.00, 103.50, 104.50), // reaches the 105 stop
+        (104.50, 104.80, 102.20, 102.50), // falls to the 103 limit
+        (102.50, 103.00, 102.00, 102.50),
+    ];
+    rows.extend(drift(102.0, 4));
+    let data = fixture_data(&rows);
+    let source = "strategy(\"StopLimitAgain\")\n\
+                  if strategy.position_size == 0 and bar_index < 4\n\
+                  \tstrategy.entry(\"L\", strategy.long, stop=105.0, limit=103.0)\n\
+                  plot(close)\n";
+    let (signals, outcome) = assert_strategy_differential("stop-limit-again", source, &data, None);
+    assert_eq!(event_bars(&signals, &data), vec![(2, 1)]);
+    let strategy = outcome.strategy.expect("strategy outcome");
+    assert_eq!(strategy.position.avg_price, 103.0);
 }
 
 #[test]
