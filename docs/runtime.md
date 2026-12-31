@@ -328,16 +328,23 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `ta_engine_call_inside_a_branch_warns_w0004` /
   `ta_engine_call_in_var_initializer_warns_w0004`
   (`crates/pinewasm_semantics/src/tests.rs`).
-  **Warm-up and seeding.** `ta.wma`, `ta.median`, `ta.mode` and `ta.range`
-  use the last `length` present values. On a missing value their window
-  remains in place and the call still pays for its full length.
+  **Warm-up and seeding.** `math.sum`, `ta.bb`, `ta.bbw`, `ta.dev`, `ta.wma`,
+  `ta.median`, `ta.mode` and `ta.range` use the last `length` present source
+  observations. They return `na` until that many exist. A missing source then
+  retains the window and its established result. The call still pays for its
+  full length. `ta.cci` uses the newest present observations for mean and
+  deviation. Its numerator needs the current price, so a missing current price
+  produces `na`. `ta.cog` weights the most recent present observations.
+  `ta.correlation` counts complete pairs from the same bar. These last two
+  functions hold their result through a gap.
   `ta.hma` advances both its source and intermediate windows only on a
   present price, so a held inner average never counts twice.
   The money-flow sums in `ta.mfi` skip missing products. Direction
   still compares adjacent bars. `ta.rising` and `ta.falling` compare a
   present current value with the preceding `length` present values.
   A missing current value returns false. Other fixed windows can require
-  consecutive values. `ta.mom` and `ta.roc` use the two endpoints. Recursive functions (`ta.ema`,
+  consecutive values. `ta.mom` and `ta.roc` need only the two endpoints.
+  Recursive functions (`ta.ema`,
   `ta.rma`, and their derivatives `ta.rsi`, `ta.atr`) seed with the mean
   of the first `length` **non-na** inputs — equal to the sma on the seed
   bar (**verified by tests** `ta_ema_seeds_with_sma_then_recurses`,

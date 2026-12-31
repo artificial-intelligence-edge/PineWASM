@@ -4497,6 +4497,42 @@ plot(ta.falling(x, 2) ? 1 : 0)
 }
 
 #[test]
+fn sparse_sums_and_bands_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Sparse prices")
+n = input.int(2, minval=1, maxval=12)
+x = bar_index % 7 < 3 ? na : close
+[m, u, l] = ta.bb(x, n, 1.5)
+plot(math.sum(x, n))
+plot(m)
+plot(u)
+plot(l)
+plot(ta.bbw(x, n, 1.5))
+plot(ta.dev(x, n))
+"#;
+    for n in [1, 2, 9] {
+        let options = RunOptions {
+            inputs: std::collections::HashMap::from([(0, InputValue::Int(n))]),
+            ..RunOptions::default()
+        };
+        assert_source_matches(source, &options, &[1, 50]);
+    }
+}
+
+#[test]
+fn sparse_oscillators_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Sparse oscillators")
+x = bar_index % 13 < 7 ? na : close
+y = bar_index % 11 == 0 ? na : open
+plot(ta.cci(x, 3))
+plot(ta.cog(x, 3))
+plot(ta.correlation(x, y, 3))
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 50]);
+}
+
+#[test]
 fn linked_message_fields_match_the_interpreter() {
     let source = r#"//@version=6
 indicator("Substitutions")
