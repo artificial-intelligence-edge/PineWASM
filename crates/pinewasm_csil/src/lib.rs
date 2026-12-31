@@ -948,9 +948,8 @@ pub enum CsilInstr {
     /// function's value. Most numeric functions are stateless and O(1);
     /// `MathRandom` advances the deterministic per-run PRNG, time/calendar
     /// functions read run context, and string functions may scan or allocate
-    /// proportional to their UTF-8 inputs/results. Functions propagate `na`
-    /// except where their contract inspects or replaces it (`Na`/`Nz`). The
-    /// validator enforces per-function argument bounds and operand types.
+    /// proportional to their UTF-8 inputs/results. Most functions propagate
+    /// `na`; docs/runtime.md describes the exceptions. The validator enforces per-function argument bounds and operand types.
     /// Metering charges the dispatch unit plus string bytes inspected or
     /// projected, and string-producing calls reserve the run-wide string-byte
     /// budget (see docs/ir.md and docs/runtime.md).

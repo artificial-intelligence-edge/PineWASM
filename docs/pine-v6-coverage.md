@@ -238,7 +238,7 @@ builtin.
 | na propagation through arithmetic | verified | [`na_propagates_through_arithmetic_and_comparison`](../crates/pinewasm_vm/src/tests.rs), [`core_example_produces_na_2_minus1`](../crates/pinewasm_vm/src/tests.rs) | Any arithmetic with an na operand is na. |
 | Comparison with na yields false | verified | [`slots_history_mixed_pairs_missing_and_exact_large_ints_keep_their_boundaries`](../crates/pinewasm_aot/tests/float_comparison_tolerance.rs) | One-sided missing numeric operands in both orientations produce ordinary false for all six comparison operators. These are regression expectations for PineWASM's current behaviour. |
 | na `if`-condition treated as false | partial | [`na_propagates_through_arithmetic_and_comparison`](../crates/pinewasm_vm/src/tests.rs), [`logic_follows_kleene_semantics`](../crates/pinewasm_vm/src/tests.rs) | **Assumed** — encoded as a test. |
-| Kleene three-valued `and`/`or` over na | partial | [`logic_follows_kleene_semantics`](../crates/pinewasm_vm/src/tests.rs), [`na_lhs_still_evaluates_rhs_for_kleene_logic`](../crates/pinewasm_vm/src/tests.rs) | `na or true = true`, `na and true = na`. Short-circuiting follows the documented rule (a decisive lhs skips the rhs); an `na` lhs, which only a program built by hand can have, still evaluates the rhs so the strong-Kleene combine decides. |
+| Kleene three-valued `and`/`or` over na | partial | [`logic_follows_kleene_semantics`](../crates/pinewasm_vm/src/tests.rs), [`na_lhs_still_evaluates_rhs_for_kleene_logic`](../crates/pinewasm_vm/src/tests.rs), [`bool_kernels_follow_the_kleene_truth_tables`](../crates/pinewasm_vm/src/tests/kernel_edges/vm_ops_contracts.rs) | `na or true = true`, `na and true = na`. Short-circuiting follows the documented rule (a decisive lhs skips the rhs); an `na` lhs, which only a program built by hand can have, still evaluates the rhs so the strong-Kleene combine decides. |
 | Non-finite input data reads as na | verified | [`non_finite_market_data_reads_as_na`](../crates/pinewasm_vm/src/tests.rs) | Assumed. |
 | na serializes to JSON `null` in plot output | verified | [`golden_close_difference_example`](../crates/pinewasm_compiler/tests/pipeline.rs) | |
 | `na` built-in variable/literal | verified | [`na_literal_flows_through_arithmetic_and_stores`](../crates/pinewasm_vm/src/tests.rs), [`na_literal_adopts_the_sibling_operand_type`](../crates/pinewasm_semantics/src/tests.rs), [`uninferable_na_literal_is_e0220`](../crates/pinewasm_semantics/src/tests.rs), [`na_and_nz.pine`](../tests/compile-pass/na_and_nz.pine) | The `na` keyword adopts the type its context expects (function argument, typed binary sibling, `:=` target); uninferable positions are `E0220` (the language requires an explicit type annotation in an otherwise uninferable declaration, e.g. `float x = na`; that annotated form is supported). |
@@ -536,7 +536,7 @@ All functions propagate `na` (any `na` argument → `na` result); domain edges
 ### 2.6 `str.*`
 
 The `str.*` namespace lowers to the `CALL_PURE` opcode (`PureFunc` tags), and
-all functions are na-propagating. The two formerly blocked functions are now
+most functions are na-propagating; the rows name the exceptions. The two formerly blocked functions are now
 implemented: `str.split`
 returns an `array<string>` (arrays are implemented — 2.7 — so it rides the
 `CALL_COLLECTION` machinery like an array constructor), and `str.format_time`
@@ -1365,7 +1365,7 @@ The chart-timeframe values and predicates above carry Pine's `simple` qualifier.
 | Feature | Status | Tests | Notes |
 |---|---|---|---|
 | `barmerge.gaps_off` | verified | [`security_close_weekly_gaps_off_lookahead_off_repeats_completed_htf_close`](../crates/pinewasm_vm/src/tests.rs) | The default `gaps` mode — `request.security` repeats the last completed HTF value on intermediate chart bars. |
-| `barmerge.gaps_on` | verified | [`security_close_weekly_gaps_on_yields_na_between_closes`](../crates/pinewasm_vm/src/tests.rs) | `request.security` yields `na` on chart bars that are not the close of their HTF bucket. |
+| `barmerge.gaps_on` | verified | [`security_close_weekly_gaps_on_yields_na_between_closes`](../crates/pinewasm_vm/src/tests.rs) | `request.security` yields `na` (`false` for a bool) on chart bars that are not the close of their HTF bucket. |
 | `barmerge.lookahead_off` | verified | [`security_close_weekly_gaps_off_lookahead_off_repeats_completed_htf_close`](../crates/pinewasm_vm/src/tests.rs) | The default `lookahead` mode — a chart bar sees only HTF buckets that have already closed (no repaint). |
 | `barmerge.lookahead_on` | verified | [`security_close_weekly_lookahead_on_repaints_forming_bucket`](../crates/pinewasm_vm/src/tests.rs) | A chart bar sees the forming HTF bucket's value — leaks the future close onto earlier bars (repaints; documented in runtime.md). |
 | `position.top_left` | verified | [`d2_full_position_and_alert_freq_member_lists_are_registered`](../crates/pinewasm_semantics/src/tests.rs), [`d2_position_and_alert_freq_constants_round_trip_as_distinct_strings`](../crates/pinewasm_vm/src/tests.rs) | Const-string token. |

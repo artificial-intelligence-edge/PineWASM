@@ -5,8 +5,8 @@
 //! neither would give 3.
 
 use pinewasm_compiler::{
-    compile, run_program, CompileOptions, MarketData, PreparedProgram, Program, RunOptions,
-    RunResult, Value,
+    compile, run_program, CompileOptions, InputValue, MarketData, PreparedProgram, Program,
+    RunOptions, RunResult, Value,
 };
 
 type Values = Vec<Option<f64>>;
@@ -61,21 +61,24 @@ fn plotted(run: &RunResult) -> Vec<Values> {
 /// The plots of a script, which a saved and a prepared copy of its program
 /// give too.
 fn plots(body: &str, data: &MarketData) -> Vec<Values> {
+    plots_with(body, data, &RunOptions::default())
+}
+
+fn plots_with(body: &str, data: &MarketData, options: &RunOptions) -> Vec<Values> {
     let source = format!("//@version=6\nindicator(\"t\")\n{body}");
     let result = compile(&source, CompileOptions::default());
     assert!(result.success, "{source}\n{:?}", result.diagnostics);
     let program = result.program.expect("a compiled program");
-    let options = RunOptions::default();
-    let plots = plotted(&run_program(&program, data, &options));
+    let plots = plotted(&run_program(&program, data, options));
     let json = serde_json::to_string(&program).expect("a saved program");
     let saved: Program = serde_json::from_str(&json).expect("the program again");
     assert_eq!(
-        plotted(&run_program(&saved, data, &options)),
+        plotted(&run_program(&saved, data, options)),
         plots,
         "saved: {source}"
     );
     let prepared = PreparedProgram::new(saved).expect("a prepared program");
-    let run = prepared.run_profiled(data, &options, None);
+    let run = prepared.run_profiled(data, options, None);
     assert_eq!(plotted(&run), plots, "prepared: {source}");
     plots
 }
@@ -373,6 +376,55 @@ fn a_comparison_in_a_request_is_never_missing() {
         ),
     ] {
         assert_bool(&format!("{choice}{}", request(value)), &expected);
+    }
+}
+
+/// The run's inputs can leave a requested number missing on every bar: an enum
+/// choice without a branch, or a history offset that is `na`.
+#[test]
+fn a_requested_comparison_with_a_number_that_the_inputs_leave_out_is_false() {
+    let inputs = "enum E\n    a\n    b\ne = input.enum(E.a)\noff = input.int(0)\nx = e == E.b ? close : na\nf() =>\n    r = if e == E.b\n        close\n    r != 5\ng() =>\n    r = switch e\n        E.b => close\n    not (r != 5)\n";
+    let present = [2, 2, 1, 1, 1, 1, 1, 1];
+    // The last column holds the result when the inputs select a number.
+    for (value, missing, selected) in [
+        ("x != 5", FALSE, present),
+        ("5 != x", FALSE, present),
+        ("x != close", FALSE, FALSE),
+        ("x != x", FALSE, FALSE),
+        ("-x != 5", FALSE, present),
+        ("x[1] != 5", FALSE, [2, 2, 2, 2, 2, 1, 1, 1]),
+        ("not (x != 5)", present, FALSE),
+        ("(x != 5) == false", present, FALSE),
+        ("f()", FALSE, present),
+        ("g()", present, FALSE),
+        ("close[10 / off] != 5", FALSE, [2, 2, 2, 2, 2, 1, 1, 1]),
+        ("close[10 / off] != close", FALSE, [2, 2, 2, 2, 2, 1, 1, 1]),
+        (
+            "not (close[10 / off] != 5)",
+            present,
+            [2, 2, 1, 1, 1, 2, 2, 2],
+        ),
+        // The history of a bool is false there.
+        (
+            "(close > 5)[10 / off] == false",
+            present,
+            [2, 2, 1, 1, 1, 2, 2, 2],
+        ),
+    ] {
+        let body =
+            format!("{inputs}b = request.security(syminfo.tickerid, \"3D\", {value})\n{SHOWN}");
+        assert_eq!(plots(&body, &daily())[0], whole(&missing), "{value}");
+        let branch = InputValue::Enum {
+            name: "E".into(),
+            index: 1,
+            member: "b".into(),
+            title: None,
+        };
+        let mut options = RunOptions::default();
+        options.inputs.insert(0, branch);
+        options.inputs.insert(1, InputValue::Int(10));
+        let run = plots_with(&body, &daily(), &options);
+        assert_eq!(run[0], whole(&selected), "selected: {value}");
     }
 }
 

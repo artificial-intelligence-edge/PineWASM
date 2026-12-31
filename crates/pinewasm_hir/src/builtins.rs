@@ -1408,8 +1408,8 @@ pub enum PureFunc {
     MathRoundToMintick,
 
     // ---- str.* namespace -------------------------------------------------
-    // Any `na` argument yields `na`, also for the int-returning functions.
-    // The bool tests give false instead, and `str.trim` gives `""`.
+    // Most yield `na` for any `na` argument, also the int-returning functions.
+    // The bool tests give false instead; docs/runtime.md names the others.
     /// `str.tostring(value)` / `str.tostring(value, format)` — value is
     /// int/float/bool/string; the optional second argument is a const format
     /// string. Returns a string.

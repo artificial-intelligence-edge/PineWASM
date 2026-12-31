@@ -677,9 +677,10 @@ lexicographic ordering, so `<`/`<=`/`>`/`>=` on strings are rejected
 `str.tostring`, `str.tonumber`, `str.format`, `str.length`, `str.substring`,
 `str.replace`, `str.replace_all`, `str.contains`, `str.startswith`,
 `str.endswith`, `str.pos`, `str.upper`, `str.lower`, `str.trim`, `str.repeat`,
-`str.match`, `str.split`, and `str.format_time`. All are na-propagating, except
-`str.trim`, which returns an empty string for `na`, and `str.contains`,
-`str.startswith` and `str.endswith`, which return `false`. String
+`str.match`, `str.split`, and `str.format_time`. Most are na-propagating.
+`str.contains`, `str.startswith` and `str.endswith` return `false` for `na`
+instead, and [some text functions](runtime.md#pure-builtins-and-na) such as
+`str.tostring` return text. String
 length/position count Unicode **code points**; `str.upper`/`str.lower` change
 ASCII letters only. Notable subsets and limits (also tracked in
 `docs/pine-v6-coverage.md`): `str.format` handles plain `{N}` index placeholders
@@ -3011,8 +3012,9 @@ elements. This has three observable consequences:
 
 **Typed constructors:** `array.new_float(size = 0,
 initial = na)` and its `array.new_int`/`new_bool`/`new_string`/`new_color`
-siblings, plus `array.from(v0, v1, …)` with 1 to 255 arguments (`E0204`
-outside that range). The element type is inferred from the arguments.
+siblings (`array.new_bool` starts with `false`), plus `array.from(v0, v1, …)`
+with 1 to 255 arguments (`E0204` outside that range). The element type is
+inferred from the arguments.
 Mixed int and float values widen to float. Mixed unrelated types give
 `E0234` ([boundary tests](../crates/pinewasm_compiler/tests/for_bounds.rs)).
 

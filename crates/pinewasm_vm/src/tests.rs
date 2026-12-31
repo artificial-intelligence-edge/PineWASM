@@ -2466,7 +2466,7 @@ fn compound_history_of_int_series_stays_int() {
 #[test]
 fn string_series_history_via_variables_still_works() {
     // Strings flow through user slots and history reads like any value:
-    // s[1] is na on bar 0 (na == "a" is na → condition false), "a" after.
+    // s[1] is na on bar 0 (na == "a" is false), "a" after.
     let program = compile("indicator(\"S\")\ns = \"a\"\nt = s[1]\nplot(t == \"a\" ? 1 : na)\n");
     let outcome = run(
         &program,
@@ -28042,6 +28042,30 @@ fn na_of_empty_string_is_true_and_non_empty_is_false() {
     assert!(result.errors.is_empty());
     assert_eq!(result.logs[0].message, "true");
     assert_eq!(result.logs[1].message, "false");
+}
+
+#[test]
+fn missing_string_color_and_enum_comparisons_are_false_in_v6() {
+    for (ty, value) in [
+        ("string", "\"a\""),
+        ("color", "color.red"),
+        ("Kind", "Kind.one"),
+    ] {
+        for op in ["==", "!="] {
+            for expr in [
+                format!("missing {op} value"),
+                format!("value {op} missing"),
+                format!("missing {op} missing"),
+            ] {
+                let source = format!("//@version=6\nindicator(\"Missing comparison\")\nenum Kind\n    one\n    two\n{ty} missing = na\n{ty} value = {value}\nresult = {expr}\nplot(not result ? 1 : 0)\n");
+                assert_eq!(
+                    run_plot(&source, &[1.0, 2.0]),
+                    vec![Some(1.0), Some(1.0)],
+                    "{ty}: {expr}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

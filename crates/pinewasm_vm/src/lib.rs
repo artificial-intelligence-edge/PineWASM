@@ -8669,7 +8669,9 @@ impl Vm {
                 bucket,
                 realtime_bucket,
             ),
-            HtfExpr::Const(v) => Some(*v),
+            // An enum choice without a branch and a history read with an `na`
+            // offset are resolved to a NaN constant, which is a missing value.
+            HtfExpr::Const(v) => (!v.is_nan()).then_some(*v),
             HtfExpr::BarstateIslast => Some(if bucket as usize + 1 == lanes.0.len() {
                 1.0
             } else {
@@ -13054,10 +13056,10 @@ impl Vm {
     }
 
     /// Evaluate one pure builtin over its popped arguments (in argument
-    /// order). Every function propagates `na` (any `na` argument → `na`
-    /// result) except `na()`/`nz()`; domain errors (√-1, log 0, asin 2,
-    /// overflow) surface as `na` through the usual non-finite → `na`
-    /// normalization.
+    /// order). Most functions propagate `na` (any `na` argument → `na`
+    /// result); docs/runtime.md describes the exceptions. Domain errors (√-1,
+    /// log 0, asin 2, overflow) surface as `na` through the usual
+    /// non-finite → `na` normalization.
     /// Resolve the optional trailing `timezone` argument shared by the
     /// `weekofyear`/`year`/`month`/... calendar function forms, and
     /// `str.format_time`. `None` (argument omitted) uses `syminfo.timezone`;
@@ -13607,10 +13609,10 @@ impl Vm {
             }
 
             // ---- str.* namespace -----------------------------------------
-            // Any `na` argument yields `na`, except in the bool tests, which
-            // are false, and in `str.trim`. String operands are extracted with
-            // `pure_str`; the compiled programs pass exactly the operand shapes
-            // the checker/validator enforce.
+            // Most yield `na` for any `na` argument; docs/runtime.md describes the
+            // exceptions. String operands are extracted with `pure_str`; the
+            // compiled programs pass exactly the operand shapes the
+            // checker/validator enforce.
             // A formatted collection's length is known only once it is
             // written: charge the bytes written, whether or not they fit.
             PureFunc::StrTostring => match (&args[0], args.get(1)) {

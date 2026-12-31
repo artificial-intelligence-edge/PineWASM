@@ -1595,8 +1595,7 @@ fn lower_for<E, S, H: LowerHost<E, S>>(
     // Header: evaluate the stopping boundary on every iteration, then run
     // while the counter has not passed it, with the direction taken from the step's sign
     // (`step >= 0 ? counter <= end : counter >= end`). An `na` bound makes
-    // the comparison `na`, which `Branch` treats as false → the loop
-    // exits, matching `if`.
+    // the comparison false, so the loop exits.
     st.current = header;
     let end_now = lower_expr(host, st, host.stmt_expr(stmt, 1));
     emit(

@@ -1160,7 +1160,7 @@ refer to `crates/pinewasm_vm/src/tests.rs` unless noted.
 | mixed int/float arithmetic, comparison, equality | int side promoted to float (explicit compile-time coercion)                      | **verified**: `mixed_division_is_float`, `int_comparisons_and_mixed_comparisons`                                                                                                                                              |
 | `< <= > >= == !=` with a missing numeric operand | result is `false` | VM: `missing_numeric_comparisons_are_false_in_v6`; native Wasm: `missing_numeric_comparisons_return_false_in_compiled_wasm`. All six operators, int/float and either/both operands missing. |
 | `< <= > >=` on ints                              | exact i64 comparison                                                             | **verified**: `int_comparisons_and_mixed_comparisons`, `bar_index_is_int_and_supports_modulo`                                                                                                                                 |
-| `== !=` with an `na` operand of any type | result is `false` | **verified**: `missing_numeric_comparisons_are_false_in_v6`, `a_requested_comparison_with_a_missing_operand_is_false` |
+| `== !=` with an `na` operand of any type | result is `false` | **verified**: `missing_numeric_comparisons_are_false_in_v6`, `missing_string_color_and_enum_comparisons_are_false_in_v6`; in a requested expression `a_comparison_in_a_request_is_never_missing` (`crates/pinewasm_compiler/tests/missing_bools.rs`) |
 | `and` | `false and x = false`; `true and true = true` | **verified**: `logic_follows_kleene_semantics` |
 | `or` | `true or x = true`; `false or false = false` | **verified**: `logic_follows_kleene_semantics` |
 | `not` of a bool without data | `true`: the bool is `false` | **verified**: `a_bool_without_data_is_false` (`crates/pinewasm_compiler/tests/missing_bools.rs`) |
@@ -1179,8 +1179,8 @@ that is `na` counts as false.
 
 ### Pure builtins and na
 
-A `CALL_PURE` function propagates `na` — any `na` argument produces
-an `na` result — with these exceptions:
+Most `CALL_PURE` functions propagate `na`: any `na` argument produces
+an `na` result. Among the exceptions are:
 
 - `na(x)` pushes a plain bool (`true` iff `x` is `na`), never `na`
   itself — **verified by test** `na_function_on_history_and_literals`.
@@ -1193,6 +1193,11 @@ an `na` result — with these exceptions:
   `a_string_test_on_a_missing_string_is_false`
   (`crates/pinewasm_compiler/tests/missing_bools.rs`).
 - `str.trim` pushes an empty string.
+- `str.tostring` writes an `na` value as `NaN`, and `str.format` does so for an
+  `na` value of a placeholder. An `na` `format` of `str.tostring` counts as
+  omitted.
+- An `na` `begin_pos` of `str.substring` and an `na` `time` of
+  `str.format_time` count as 0.
 
 Domain errors are not runtime errors: `math.sqrt(-1)`, `math.log(0)`,
 `math.asin(2)`, and float overflow produce non-finite raw results that
