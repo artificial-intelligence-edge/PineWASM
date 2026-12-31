@@ -2350,13 +2350,18 @@ See `tests/compile-pass/drawings.pine`.
 
 **Compound and point-taking setters.** Beyond the single-field
 `set_<field>`, the drawing namespaces offer setters that touch several fields at
-once, always evaluating the receiver **exactly once** (a hidden slot captures the
-handle, so a `<ns>.new(...)` receiver is never re-registered):
+once. They evaluate the receiver **exactly once** (a hidden slot captures the
+handle, so a `<ns>.new(...)` receiver is never re-registered). They calculate
+all of their values, from left to right in parameter order, before they write
+the first field. A value that reads the same drawing sees it as it was before
+the call, so `l.set_xy2(x, l.get_price(x))` extends a line along its slope
+([tests](../crates/pinewasm_compiler/tests/v6_drawing_setter_values.rs)).
 
 - **Compound coordinate setters** — `line.set_xy1(id, x, y)`/`set_xy2`,
   `label.set_xy(id, x, y)`, `box.set_lefttop(id, left, top)`/`set_rightbottom`
-  write two adjacent coordinate fields; `box.set_xloc(id, left, right, xloc)`
-  writes the two x-bounds plus the `xloc.*` token.
+  write two adjacent coordinate fields; `line.set_xloc(id, x1, x2, xloc)`,
+  `label.set_xloc(id, x, xloc)` and `box.set_xloc(id, left, right, xloc)` write
+  the x-coordinates plus the `xloc.*` token.
 - **`chart.point`-taking setters** — `line.set_first_point(id, point)`/
   `set_second_point`, `label.set_point(id, point)`, `box.set_top_left_point`/
   `set_bottom_right_point` read the point's `index`→x-field and `price`→y-field.

@@ -3729,8 +3729,11 @@ pub enum HirExprKind {
     },
     /// A compound drawing setter that writes several fields of ONE object in a
     /// single call (`line.set_xy1`, `box.set_lefttop`, the `chart.point`-taking
-    /// setters, ...). `obj` is evaluated **once**; each `(field_idx, value)`
-    /// write targets that same handle. Produces **void**. Distinct from
+    /// setters, ...). `obj` is evaluated **once**, then every value, left to
+    /// right; only then does each `(field_idx, value)` write target that same
+    /// handle. A value that reads the object, as in
+    /// `line.set_xy2(l, x, line.get_price(l, x))`, therefore sees it as it was
+    /// before the call. Produces **void**. Distinct from
     /// [`HirExprKind::SetFieldExpr`] precisely so the receiver (which may be a
     /// side-effecting `<ns>.new(...)`) is not re-evaluated per field. An `na`
     /// receiver is a structured runtime error (each underlying field write
