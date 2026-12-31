@@ -395,3 +395,23 @@ fn both_session_calendars_read_one_daily_closing_lane() {
         ],
     );
 }
+
+#[test]
+fn tick_charts_use_the_regular_calendar_and_the_host_closing_times() {
+    let mut data = extended_hours(&[4, 10, 15, 19]);
+    data.timeframe = "1T".into();
+    let program = compile(EXTENDED);
+    let options = RunOptions::default();
+    check_sessions(
+        &run(&program, &data, &options),
+        ["0110", "1000", "0001", "1000", "0000", "0100", "0000"],
+    );
+    data.time_close = [10, 15, 16, 20].map(|hour| MONDAY + hour * HOUR).into();
+    check_sessions(
+        &run(&program, &data, &options),
+        ["0110", "1000", "0001", "1000", "0001", "0100", "0010"],
+    );
+    data.time.clear();
+    data.time_close.clear();
+    assert!(data.validate().is_err());
+}

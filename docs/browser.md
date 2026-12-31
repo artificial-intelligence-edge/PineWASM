@@ -691,9 +691,11 @@ from `MarketData.timeframe`. A module whose script reads it, through
 other than `timeframe.isticks`, `time_close`, `timenow`, or a fixed-width
 `time(timeframe)` or `timeframe.change`, lists
 `"required_fields": ["timeframe"]` in its `pinewasm_capabilities` section and
-refuses a request without it; every other module ignores the field. Send the
-timeframe of the bars being evaluated with every request: the same module
-serves each dataset it is evaluated on. Bar times must be safe integer
+refuses a request without it. When the only chart timeframe read is
+`timeframe.isticks`, the field is optional. Omitting it gives the default
+daily answer, while `T`, `1T`, `10T`, `100T` and `1000T` identify tick charts.
+For accurate classification, supply the timeframe of the bars on every
+evaluation. Bar times must be safe integer
 milliseconds in a JSON request, as they must in binary input. See
 [the chart timeframe in the AOT guide](aot.md#the-chart-timeframe-and-fixed-timezone-calendars).
 

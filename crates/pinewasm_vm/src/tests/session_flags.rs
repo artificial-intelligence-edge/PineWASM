@@ -109,6 +109,34 @@ fn session_flags_mark_each_dated_daily_bar() {
 }
 
 #[test]
+fn session_flags_treat_tick_charts_as_intraday() {
+    // A tick bar has no nominal length. Without the host's closing times no
+    // bar is known to reach the close.
+    let mut data = hourly(&[9, 12, 15, 33, 39], "0900-1600:23456");
+    data.timeframe = "10T".into();
+    let program = compile(FLAGS);
+    let options = RunOptions::default();
+    assert_flags(
+        &run(&program, &data, &options),
+        &[1., 0., 0., 1., 0.],
+        &[0.; 5],
+    );
+    data.syminfo.session_hours = "24x7".into();
+    assert_flags(
+        &run(&program, &data, &options),
+        &[1., 0., 0., 1., 0.],
+        &[0.; 5],
+    );
+    data.syminfo.session_hours = "0900-1600:23456".into();
+    data.time_close = [12, 15, 16, 39, 40].map(|hour| MONDAY + hour * HOUR).into();
+    assert_flags(
+        &run(&program, &data, &options),
+        &[1., 0., 0., 1., 0.],
+        &[0., 0., 1., 0., 1.],
+    );
+}
+
+#[test]
 fn overnight_without_a_host_clock_stays_on_one_trading_day() {
     // UTC midnight falls inside the session. Tuesday's missing final
     // interval cannot turn its last visible bar into the closing one.

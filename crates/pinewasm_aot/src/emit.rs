@@ -122,7 +122,7 @@ fn append_metadata_sections(
         let mut required = Vec::new();
         let has_lane = !spec.projection.security_specs.is_empty();
         // A lane compares its timeframe with the chart's, too.
-        if spec.projection.reads_timeframe() || has_lane {
+        if spec.projection.requires_timeframe() || has_lane {
             required.push("timeframe");
         }
         if has_lane {
@@ -4014,14 +4014,16 @@ fn emit_standalone_wasm_evaluate(
         f.instruction(&I::End);
     }
 
-    // standalone_wasm_fill_timeframe(json', len, slice_end, first_cell), in a
-    // module whose program reads the chart timeframe: the request must name
-    // it.
+    // standalone_wasm_fill_timeframe(json', len, slice_end, first_cell, required).
+    // An isticks-only read can take the default if the field is absent.
     if spec.projection.reads_timeframe() {
         f.instruction(&I::LocalGet(jsonp))
             .instruction(&I::LocalGet(1))
             .instruction(&I::LocalGet(slice_end))
             .instruction(&I::I32Const(spec.projection.timeframe_cells as i32))
+            .instruction(&I::I32Const(i32::from(
+                spec.projection.requires_timeframe() || !spec.projection.security_specs.is_empty(),
+            )))
             .instruction(&blob(standalone_wasm::FILL_TIMEFRAME))
             .instruction(&I::If(BlockType::Empty));
         fail(&mut f);

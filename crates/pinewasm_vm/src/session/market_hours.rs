@@ -2,7 +2,8 @@
 //! Both calendars are expressed in minutes on the exchange clock.
 
 use super::{pine_dayofweek_from_days, TimeSession, TimeSessionPeriod};
-use crate::{timeframe_in_seconds, BuiltinSeries, MarketData, Value};
+use crate::session_flags::{Calendar, Kept};
+use crate::{BuiltinSeries, MarketData, Value};
 use pinewasm_tz::TimeZone;
 use std::cell::Cell;
 
@@ -13,8 +14,8 @@ pub(crate) struct MarketHours {
     chart: std::sync::Arc<[TimeSessionPeriod]>,
     regular: TimeSessionPeriod,
     days: [bool; 8],
-    /// The open of a bar, and where that is in the session.
-    place: Cell<Option<(i64, Option<Place>)>>,
+    /// Where a bar opens in the session.
+    place: Cell<Option<Kept<Option<Place>>>>,
 }
 
 /// The trading period that a bar opens in, with the instants that the flags
@@ -133,13 +134,17 @@ impl MarketData {
 
 impl MarketHours {
     /// The trading period that a bar with this open is in, or `None` for a
-    /// bar outside of the session. It is kept for the other flags of the bar.
+    /// bar outside of the session.
     fn place(&self, zone: &TimeZone<'_>, open: i64) -> Option<Place> {
-        if let Some((_, place)) = self.place.get().filter(|(from, _)| *from == open) {
+        if let Some(place) = self.place.get().and_then(|kept| kept.at(open)) {
             return place;
         }
         let place = self.find_place(zone, open);
-        self.place.set(Some((open, place)));
+        let end = place.map_or(open, |place| {
+            let next = instant(zone, place.day + 1, self.chart[0].start_minute);
+            instant(zone, place.day, self.chart[place.period].end_minute).min(next)
+        });
+        self.place.set(Some(Kept::new(zone, open, end, place)));
         place
     }
 
@@ -170,12 +175,12 @@ impl MarketHours {
         })
     }
 
-    /// `zone` is the exchange timezone of `data`, and `daily_closes` the
-    /// host's daily closing lane, if it supplies one.
+    /// `calendar` is the one of `data`, and `daily_closes` the host's daily
+    /// closing lane, if it supplies one.
     pub(crate) fn flag(
         &self,
         data: &MarketData,
-        zone: &TimeZone<'_>,
+        calendar: &Calendar,
         daily_closes: Option<&[i64]>,
         source: BuiltinSeries,
         index: usize,
@@ -184,10 +189,11 @@ impl MarketHours {
             SessionIsfirstbar, SessionIsfirstbarRegular, SessionIslastbar, SessionIslastbarRegular,
             SessionIsmarket, SessionIspostmarket, SessionIspremarket,
         };
-        if timeframe_in_seconds(&data.timeframe) >= 86_400 {
+        if calendar.daily {
             return Value::Bool(!matches!(source, SessionIspremarket | SessionIspostmarket));
         }
         let open = data.time_at(index);
+        let zone = &calendar.zone;
         let Some(place) = self.place(zone, open) else {
             return Value::Bool(false);
         };
@@ -221,14 +227,13 @@ impl MarketHours {
                 }
             }
             SessionIslastbar | SessionIslastbarRegular => {
-                let close = data.time_close_at(index);
                 let host_end = daily_closes.and_then(|closes| closes.get(index).copied());
                 let end = if source == SessionIslastbarRegular {
                     host_end.map_or(regular_end, |end| end.min(regular_end))
                 } else {
                     host_end.unwrap_or(place.day_end)
                 };
-                close >= end
+                calendar.bar_reaches(data, index, end)
             }
             _ => unreachable!("only session predicates use the two schedules"),
         })

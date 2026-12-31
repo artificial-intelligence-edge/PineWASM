@@ -1114,7 +1114,7 @@ impl MarketData {
             {
                 return Err(malformed("syminfo.regular_session_hours requires ordered windows within syminfo.session_hours with matching weekdays and shared breaks".into()));
             }
-            if n > 0 && self.time.is_empty() && timeframe_in_seconds(&self.timeframe) < 86_400 {
+            if n > 0 && self.time.is_empty() && !self.bars_cover_sessions() {
                 return Err(malformed(
                     "syminfo.regular_session_hours requires intraday opening times".into(),
                 ));
@@ -7599,7 +7599,10 @@ impl Vm {
             BuiltinSeries::TimeframeIsintraday => {
                 self.read_timeframe(vm_ops::TimeframeSeries::Isintraday)
             }
-            // No tick timeframes in this VM.
+            BuiltinSeries::TimeframeIsticks if session::tick_timeframe(&self.data.timeframe) => {
+                Value::Bool(true)
+            }
+            // The position-only kernel supplies the default for time-based bars.
             BuiltinSeries::TimeframeIsticks => {
                 vm_ops::bar_flag_value(vm_ops::BarFlag::TimeframeIsticks, index, self.bars)
             }
@@ -7744,8 +7747,8 @@ impl Vm {
             | BuiltinSeries::SessionIspremarket
             | BuiltinSeries::SessionIspostmarket => {
                 if let Some(hours) = &self.market_hours {
-                    let zone = self.session_clock.calendar(&self.data).1;
-                    return hours.flag(&self.data, &zone, self.daily_closes(), source, index);
+                    let calendar = self.session_clock.calendar(&self.data);
+                    return hours.flag(&self.data, calendar, self.daily_closes(), source, index);
                 }
                 let flag = match source {
                     BuiltinSeries::SessionIsfirstbar | BuiltinSeries::SessionIsfirstbarRegular => {
@@ -7818,6 +7821,14 @@ impl Vm {
     #[inline(always)]
     fn read_timeframe(&self, series: vm_ops::TimeframeSeries) -> Value {
         let (mult, unit) = timeframe_parts(&self.data.timeframe);
+        // A tick count is a chart class, not a unit of elapsed time.
+        if unit == Some('T') && session::tick_timeframe(&self.data.timeframe) {
+            return match series {
+                vm_ops::TimeframeSeries::Multiplier => Value::Int(mult),
+                vm_ops::TimeframeSeries::Isintraday => Value::Bool(true),
+                _ => Value::Bool(false),
+            };
+        }
         vm_ops::timeframe_series_value(series, mult, unit)
     }
 

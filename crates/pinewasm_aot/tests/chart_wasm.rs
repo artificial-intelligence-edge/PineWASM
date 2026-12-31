@@ -4408,3 +4408,26 @@ plot(timestamp("1970-01-0" + str.tostring(bar_index + 1)))
         assert_eq!(assert_agrees(&reference, &chart, text), outcome);
     }
 }
+
+#[test]
+fn tick_chart_predicates_match_the_interpreter() {
+    let program = compile_csil(concat!(
+        "//@version=6\nindicator(\"Tick metadata\")\n",
+        "plot(timeframe.isticks ? timeframe.multiplier : 0)\n",
+        "plot(timeframe.isintraday ? 1 : 0)\nplot(timeframe.isdwm ? 1 : 0)\n",
+        "plot(timeframe.isticks[1] ? 1 : 0)\nplot(time)\n",
+        "plot(timeframe.period == \"10T\" ? 1 : 0)\n",
+    ));
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let options = RunOptions::default();
+    for tf in [
+        "1T", "10T", "100T", "1000T", "T", " 10t ", "00T", "11T", "1D",
+    ] {
+        let mut data = synthetic_data(4);
+        data.timeframe = tf.into();
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, tf), Agreement::Finished);
+    }
+}

@@ -766,8 +766,11 @@ except the `session.is*` flags, which follow the trading day and its sessions.
 - **`timeframe.*`** derive from `MarketData::timeframe` (default `"1D"`):
   `period`/`main_period` (string, the tf itself), `multiplier` (int, the
   numeric part), and the unit predicates `isdaily`/`isweekly`/`ismonthly`/
-  `isdwm`/`isintraday`/`isminutes`/`isseconds` (bool). `isticks` is always
-  false (no tick timeframes). The functions `timeframe.in_seconds(tf)`
+  `isdwm`/`isintraday`/`isminutes`/`isseconds`/`isticks` (bool). Tick
+  charts use `T`, `1T`, `10T`, `100T` or `1000T`. They are intraday and
+  have no minute or second unit. Classification does not add tick resampling
+  or real tick closing times. Supply the host opening and closing lanes for
+  observed times. The functions `timeframe.in_seconds(tf)`
   (`pine_timeframe_in_seconds`: `timeframe_in_seconds`, except that a month is
   2,628,003 seconds, `PINE_MONTH_SECONDS`, for every month count, while
   request comparisons use a 30-day month) and `timeframe.from_seconds(seconds)` are
@@ -864,7 +867,8 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   available bar and the bar that reaches the session close. A missing final
   trade can leave a day with no last bar. An incomplete day does not become
   complete merely because the feed stops. Dated daily and longer bars have
-  both flags. A feed with no dates keeps a single session for the run.
+  both flags. A tick chart is intraday, and its last flag needs the host's
+  closing times. A feed with no dates keeps a single session for the run.
   On intraday charts a host trading-day lane identifies new days, and a
   daily `requestTimeClose` lane can supply an early close. Otherwise the VM
   uses the exchange schedule and timezone. A split session spans its break.

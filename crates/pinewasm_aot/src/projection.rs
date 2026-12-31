@@ -1293,10 +1293,19 @@ impl StandaloneWasmProjection {
         Ok(())
     }
 
-    /// Whether a served site reads the request's chart timeframe, which the
-    /// request must then carry: the module's entry point then calls the
-    /// runtime's `standalone_wasm_fill_timeframe`.
+    /// A read may need the chart scratch cells even when the host is
+    /// allowed to omit the timeframe field.
     pub fn reads_timeframe(&self) -> bool {
+        self.requires_timeframe()
+            || self
+                .chart_site
+                .values()
+                .any(|site| matches!(site, ChartSite::Builtin(BuiltinSeries::TimeframeIsticks)))
+    }
+
+    /// An `isticks` read alone historically needed no timeframe. Keep
+    /// the interpreter's daily default for callers that omit it.
+    pub fn requires_timeframe(&self) -> bool {
         // A served `time(timeframe)` compares its timeframe with the chart's.
         self.time_open_site.values().any(|seconds| *seconds > 0)
             || self.chart_site.values().any(|site| match site {

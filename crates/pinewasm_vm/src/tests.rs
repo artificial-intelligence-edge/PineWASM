@@ -25761,6 +25761,83 @@ fn timeframe_period_and_isdaily_default_to_one_day() {
 }
 
 #[test]
+fn tick_chart_predicates_check_the_whole_timeframe() {
+    let source = concat!(
+        "indicator(\"Ticks\")\n",
+        "plot(timeframe.isticks ? 1 : 0)\n",
+        "plot(timeframe.isintraday ? 1 : 0)\n",
+        "plot(timeframe.isdaily or timeframe.isweekly or timeframe.ismonthly or timeframe.isdwm ? 1 : 0)\n",
+        "plot(timeframe.isseconds or timeframe.isminutes ? 1 : 0)\n",
+        "plot(timeframe.multiplier)\n",
+        "plot(timeframe.isticks[1] ? 1 : 0)\n",
+        "plot(timeframe.period == \"10t\" and timeframe.main_period == \"10t\" ? 1 : 0)\n",
+        "plot(time)\nplot(year(time))\nplot(time_close)\n",
+    );
+    let program = compile(source);
+    for (tf, count) in [
+        ("T", 1.0),
+        ("1T", 1.0),
+        ("10T", 10.0),
+        ("100T", 100.0),
+        ("1000T", 1000.0),
+        (" 10t ", 10.0),
+    ] {
+        let mut data = data_from_close(&[1.0, 2.0]);
+        data.timeframe = tf.into();
+        data.time = vec![1_704_067_200_000, 1_704_067_200_013];
+        data.time_close = vec![1_704_067_200_009, 1_704_067_200_034];
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{tf:?}: {:?}", outcome.errors);
+        for (lane, expected) in [1.0, 1.0, 0.0, 0.0, count].into_iter().enumerate() {
+            assert_eq!(
+                floats(&outcome.plots[lane].values),
+                vec![Some(expected); 2],
+                "{tf:?} lane {lane}"
+            );
+        }
+        assert_eq!(floats(&outcome.plots[5].values), [Some(0.0), Some(1.0)]);
+        let text = if tf == " 10t " { 1.0 } else { 0.0 };
+        assert_eq!(floats(&outcome.plots[6].values), vec![Some(text); 2]);
+        assert_eq!(
+            floats(&outcome.plots[7].values)[1],
+            Some(1_704_067_200_013.0)
+        );
+        assert_eq!(floats(&outcome.plots[8].values)[1], Some(2024.0));
+        assert_eq!(
+            floats(&outcome.plots[9].values)[1],
+            Some(1_704_067_200_034.0)
+        );
+    }
+    for tf in [
+        "",
+        "0T",
+        "2T",
+        "11T",
+        "99T",
+        "101T",
+        "1001T",
+        "1TT",
+        "01T",
+        "+1T",
+        "1 T",
+        "1.0T",
+        "badT",
+        "999999999999999999999T",
+        "60",
+        "10S",
+        "1D",
+        "1W",
+        "1M",
+    ] {
+        assert_eq!(
+            plot_one_bar_tf("indicator(\"T\")\nplot(timeframe.isticks ? 1 : 0)\n", tf)[0],
+            Some(0.0),
+            "{tf:?}"
+        );
+    }
+}
+
+#[test]
 fn timeframe_predicates_track_the_chart_timeframe() {
     // A 30-second intraday timeframe: isseconds/isintraday true, multiplier 30.
     assert_eq!(
@@ -25804,7 +25881,7 @@ fn timeframe_predicates_track_the_chart_timeframe() {
         )[0],
         Some(1.0)
     );
-    // No tick timeframes: isticks is always false.
+    // The default chart is daily.
     assert_eq!(
         plot_one_bar("indicator(\"T\")\nplot(timeframe.isticks ? 1.0 : 0.0)\n")[0],
         Some(0.0)

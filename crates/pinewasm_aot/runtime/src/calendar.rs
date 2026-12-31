@@ -23,6 +23,7 @@ pub(crate) mod flag {
     pub const MONTHLY: i64 = 1 << 4;
     pub const DWM: i64 = 1 << 5;
     pub const INTRADAY: i64 = 1 << 6;
+    pub const TICKS: i64 = 1 << 7;
 }
 
 /// A request's timeframe as the emitted code reads it: four scratch
@@ -67,12 +68,18 @@ pub(crate) fn chart_timeframe(raw: &[u8]) -> Option<ChartTimeframe> {
     };
     // A numeral that does not parse counts as one.
     let parsed = parse_i64_decimal(numeral).unwrap_or(1);
-    let flags = match unit_class(unit) {
-        Class::Seconds => flag::SECONDS | flag::INTRADAY,
-        Class::Minutes => flag::MINUTES | flag::INTRADAY,
-        Class::Daily => flag::DAILY | flag::DWM,
-        Class::Weekly => flag::WEEKLY | flag::DWM,
-        Class::Monthly => flag::MONTHLY | flag::DWM,
+    // Mirror pinewasm_vm::session::tick_timeframe before malformed counts
+    // can fall back to one. A chart class does not set a bar duration.
+    let flags = if unit == Some(b'T') && matches!(numeral, b"" | b"1" | b"10" | b"100" | b"1000") {
+        flag::TICKS | flag::INTRADAY
+    } else {
+        match unit_class(unit) {
+            Class::Seconds => flag::SECONDS | flag::INTRADAY,
+            Class::Minutes => flag::MINUTES | flag::INTRADAY,
+            Class::Daily => flag::DAILY | flag::DWM,
+            Class::Weekly => flag::WEEKLY | flag::DWM,
+            Class::Monthly => flag::MONTHLY | flag::DWM,
+        }
     };
     Some(ChartTimeframe {
         seconds: nominal_timeframe_seconds(parsed, unit),

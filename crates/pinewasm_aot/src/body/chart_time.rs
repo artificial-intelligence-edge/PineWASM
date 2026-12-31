@@ -47,6 +47,7 @@ fn timeframe_flag(source: BuiltinSeries) -> Option<i64> {
         B::TimeframeIsmonthly => 1 << 4,
         B::TimeframeIsdwm => 1 << 5,
         B::TimeframeIsintraday => 1 << 6,
+        B::TimeframeIsticks => 1 << 7,
         _ => return None,
     })
 }
@@ -113,10 +114,6 @@ impl BodyEmitter<'_, '_> {
                 self.f.instruction(&I::I32WrapI64);
             }
             ChartSite::Builtin(B::TimeframeMultiplier) => self.timeframe_cell(MULTIPLIER),
-            // There are no tick timeframes in the interpreter either.
-            ChartSite::Builtin(B::TimeframeIsticks) => {
-                self.f.instruction(&I::I32Const(0));
-            }
             // The runtime filled one i64 lane of chart closes. Keep the
             // exactness guard on the f64 bar open used to compute each one.
             ChartSite::Builtin(B::TimeClose | B::Timenow) => {

@@ -1261,8 +1261,7 @@ fn binary_and_resident_requests_carry_the_timeframe() {
 
 #[test]
 fn timeframe_isticks_alone_needs_no_timeframe() {
-    // There are no tick charts, so the predicate is false whatever the
-    // timeframe; the module answers it without one.
+    // Older callers can omit the field. Supplying it must change the answer.
     let source = "strategy(\"Ticks\")\nplot(timeframe.isticks ? 1 : 0)\n";
     let wasm = build(source).expect("compiles");
     let capabilities = custom_section(&wasm, "pinewasm_capabilities").expect("capabilities");
@@ -1274,6 +1273,60 @@ fn timeframe_isticks_alone_needs_no_timeframe() {
     .expect("no timeframe needed");
     let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
     assert_eq!(out["plots"], serde_json::json!([[0.0, 0.0, 0.0]]));
+}
+
+#[test]
+fn tick_timeframes_match_the_interpreter_on_both_routes() {
+    let source = concat!(
+        "strategy(\"Ticks\")\n",
+        "plot(timeframe.isticks ? timeframe.multiplier : 0)\n",
+        "plot(timeframe.isticks[1] ? 1 : 0)\n",
+        "plot(timeframe.isintraday ? 1 : 0)\nplot(timeframe.isdwm ? 1 : 0)\n",
+        "plot(timeframe.isseconds or timeframe.isminutes ? 1 : 0)\n",
+        "plot(timeframe.isdaily or timeframe.isweekly or timeframe.ismonthly ? 1 : 0)\n",
+        "plot(timeframe.period == \"10T\" ? 1 : 0)\nplot(time)\nplot(year(time, \"UTC\"))\n",
+    );
+    let bars = walk(3, JAN_2024, 17);
+    for kind in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let wasm = build_as(source, kind).expect("chart timeframe");
+        for tf in [
+            "T", "1T", "10T", "100T", "1000T", " 10t ", "", "0T", "2T", "11T", "01T", "+1T", "1 T",
+            "1TT", "badT", "1001T", "60", "30S", "1D",
+        ] {
+            assert_matches_interpreter(source, &wasm, &bars, tf);
+        }
+        let alone =
+            build_as("strategy(\"T\")\nplot(timeframe.isticks ? 1 : 0)\n", kind).expect("optional");
+        let capabilities = custom_section(&alone, "pinewasm_capabilities").expect("capabilities");
+        assert!(capabilities.get("required_fields").is_none());
+        for (field, expected) in [
+            ("", 0.0),
+            ("\"timeframe\":\"10T\",", 1.0),
+            ("\"timeframe\":\"10\",", 0.0),
+        ] {
+            let fields = format!("{field}\"include_results\":true,");
+            let bytes = evaluate(&alone, request(&bars, &fields).as_bytes()).expect("tick query");
+            let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                actual["plots"],
+                serde_json::json!([[expected, expected, expected]])
+            );
+        }
+        for invalid in [
+            "\"timeframe\":1,",
+            "\"timeframe\":\"10T\",\"timeframe\":\"60\",",
+            "\"timeframe\":\"1\\u0054\",",
+        ] {
+            assert!(evaluate(&alone, request(&bars, invalid).as_bytes()).is_err());
+        }
+        let metadata = br#"{"version":1,"params":{},"timeframe":"1000T","include_results":true}"#;
+        let bytes = evaluate(&alone, &binary_packet(&bars, metadata)).expect("binary tick query");
+        let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(actual["plots"], serde_json::json!([[1.0, 1.0, 1.0]]));
+    }
 }
 
 #[test]
