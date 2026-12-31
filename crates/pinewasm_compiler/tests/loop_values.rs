@@ -170,6 +170,26 @@ fn without_a_finished_value_the_result_is_missing() {
     }
 }
 
+/// A loop that gives no string gives `na`, as an unmatched `switch` does. Only an
+/// omitted `else` in its body gives empty text.
+#[test]
+fn a_string_loop_without_a_value_is_unavailable_and_not_empty() {
+    let shown = "\nplot(na(x) ? 1 : 0)\nplot(x == \"\" ? 1 : 0)";
+    for (looped, empty) in [
+        ("x = for v in array.new_string()\n    v", 0.0),
+        ("[x, y] = for v in array.new_string()\n    [v, 1]", 0.0),
+        ("string x = for i = 0 to 2\n    na", 0.0),
+        ("x = for i = 0 to 2\n    if i > 5\n        \"a\"", 1.0),
+        (
+            "[x, y] = for i = 0 to 2\n    if i > 5\n        [\"a\", 1]",
+            1.0,
+        ),
+        ("x = for i = 0 to 2\n    string s = na", 1.0),
+    ] {
+        every_bar(&format!("{looped}{shown}"), &[1.0, empty]);
+    }
+}
+
 #[test]
 fn break_and_continue_keep_the_latest_value() {
     every_bar(

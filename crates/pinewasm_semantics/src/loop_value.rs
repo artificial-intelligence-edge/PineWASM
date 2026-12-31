@@ -105,7 +105,7 @@ impl Analyzer<'_> {
             }
         }
         if matches!(value.kind, HirExprKind::Tuple { .. }) {
-            let missing = Self::missing_tuple_value(&value, span);
+            let missing = Self::tuple_default(&value, span, Self::missing_value);
             let mut stores = [(std::mem::take(body), value), (Vec::new(), missing)];
             let read = self.prepare_tuple_value_blocks(&mut stores, Qualifier::Series, span)?;
             let [(filled, _), (reset, _)] = stores;

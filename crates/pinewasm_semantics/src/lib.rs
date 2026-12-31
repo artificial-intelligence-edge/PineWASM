@@ -2106,7 +2106,7 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        // Attach the `//@strategy_alert_message=...` annotation (parsed in the
+        // Attach the `//@strategy_alert_message ...` annotation (parsed in the
         // parser, carried on the Program) as strategy metadata. It is meaningful
         // only for a strategy script; on an indicator/library it is ignored.
         if let (Some(strategy), Some(msg)) =
@@ -2380,6 +2380,13 @@ pub fn validate_function_parameter_declarations(def: &ast::FuncDef) -> Vec<Diagn
 /// True for the numeric types (`int` and `float`).
 fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Float)
+}
+
+/// Substitutions for `str.format` and the formatted overload of `log.*`.
+/// One array is one argument. Matrices and enums belong to `str.tostring`.
+fn format_substitution(ty: &Type) -> bool {
+    let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool | Type::String);
+    scalar(ty) || matches!(ty, Type::Array(elem) if scalar(elem))
 }
 
 fn const_string_hir(expr: &HirExpr) -> Option<String> {
@@ -2813,18 +2820,26 @@ fn style_positive_u32(
     bind: &StyleBinder<'_>,
 ) -> u32 {
     bind_dynamic_style(style, field, supplied, expr, bind);
-    match expr.and_then(const_i64_hir) {
-        Some(value) if value > 0 && u32::try_from(value).is_ok() => value as u32,
-        Some(_) => {
-            push_unsupported(
-                style,
-                field,
-                "value is outside the positive 32-bit display range",
-            );
-            1
-        }
-        None => 1,
+    let Some(width) = expr.and_then(const_i64_hir) else {
+        return 1;
+    };
+    if width <= 0 {
+        push_unsupported(style, field, "line width must be positive");
+        return 1;
     }
+    if let Ok(width) = u32::try_from(width) {
+        return width;
+    }
+    // Preserve a wide literal in the same exact integer binding used by
+    // named constants. The binding overrides the static field on the host.
+    push_bound_scalar(
+        style,
+        field,
+        InputActiveExpr::Value {
+            value: InputValue::Int(width),
+        },
+    );
+    1
 }
 
 fn plotchar_literal_glyph(value: &str) -> String {
