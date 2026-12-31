@@ -60,7 +60,7 @@ fn an_entry_that_is_cancelled_and_placed_again_on_every_bar_stays_in_the_book() 
 /// place back.
 #[test]
 fn only_the_cancelled_order_gives_its_place_back() {
-    // (pyramiding, ids that wait from bars 0 and 1, the cancel, size)
+    // (pyramiding, the cancel, (size, average price))
     for (pyramiding, cancel, expected) in [
         // A waits with a limit of 5 and keeps the only place. B was dropped.
         (1, "strategy.cancel(\"B\")", (1.0, 5.0)),
@@ -269,8 +269,8 @@ fn market_entries_and_basic_orders_after_a_cancel() {
     assert_eq!(position(&source, &then(2, DIP)), (1.0, 5.0));
 }
 
-/// Two entries in one OCA group: a fill cancels the peer. The next run sees
-/// the freed place without a cancel call, and with one.
+/// Both entries of an OCA group are cancelled and placed again on every bar.
+/// A fill then removes the peer.
 #[test]
 fn entries_of_an_oca_group_can_be_placed_again_on_every_bar() {
     for placed in 1..=5 {
@@ -288,6 +288,94 @@ fn entries_of_an_oca_group_can_be_placed_again_on_every_bar() {
         };
         assert_eq!(position(&source, &bars(SPIKE)), (1.0, 12.0), "{placed}");
         assert_eq!(position(&source, &bars(DIP)), (-1.0, 8.0), "{placed}");
+    }
+}
+
+/// The fill of `L` on bar 1 cancels its OCA peer `S`. The run of that bar finds
+/// the short place free without a cancel call, and with one.
+#[test]
+fn an_oca_fill_frees_the_place_of_the_peer() {
+    for cancel in ["", "strategy.cancel(\"S\")", "strategy.cancel_all()"] {
+        let source = format!(
+            "{}if bar_index == 0\n    \
+             strategy.entry(\"L\", strategy.long, limit=8, oca_name=\"g\", oca_type=strategy.oca.cancel)\n    \
+             strategy.entry(\"S\", strategy.short, limit=15, oca_name=\"g\", oca_type=strategy.oca.cancel)\n\
+             if bar_index == 1\n    {cancel}\n    \
+             strategy.entry(\"S2\", strategy.short, limit=12)\nplot(close)\n",
+            header("")
+        );
+        assert_eq!(position(&source, &[FLAT, DIP]), (1.0, 8.0), "{cancel:?}");
+        assert_eq!(
+            position(&source, &[FLAT, DIP, SPIKE]),
+            (-1.0, 12.0),
+            "{cancel:?}"
+        );
+    }
+}
+
+/// Without a cancel, a place that is taken when a run begins stays taken for
+/// the entries with a price of that run. The next run can use it. Market
+/// entries use the count at the time of the call.
+#[test]
+fn a_place_that_is_freed_without_a_cancel_is_free_in_the_next_run() {
+    let limit = "strategy.entry(\"B\", strategy.long, limit=8)";
+    let market = "strategy.entry(\"B\", strategy.long)";
+    let open = "strategy.entry(\"A\", strategy.long)";
+    let waiting = "strategy.entry(\"A\", strategy.long, limit=5)";
+    // (bar 0, bar 1, the entry B, position with B on bar 1, with B on bar 2)
+    for (first, change, entry, same_run, next_run) in [
+        (
+            open,
+            "strategy.close_all(immediately=true)",
+            limit,
+            None,
+            (1.0, 8.0),
+        ),
+        (
+            open,
+            "strategy.close(\"A\", immediately=true)",
+            limit,
+            None,
+            (1.0, 8.0),
+        ),
+        (
+            open,
+            "strategy.close_all(immediately=true)",
+            market,
+            Some((1.0, 10.0)),
+            (1.0, 10.0),
+        ),
+        (
+            waiting,
+            "strategy.entry(\"A\", strategy.short, limit=20)",
+            limit,
+            None,
+            (1.0, 8.0),
+        ),
+        (
+            waiting,
+            "strategy.order(\"A\", strategy.long, limit=6)",
+            limit,
+            Some((1.0, 6.0)),
+            (2.0, 7.0),
+        ),
+    ] {
+        let run = |bar: usize| {
+            let source = format!(
+                "{}if bar_index == 0\n    {first}\nif bar_index == 1\n    {change}\n\
+                 if bar_index == {bar}\n    {entry}\nplot(close)\n",
+                header("")
+            );
+            run_strategy(&source, &then(3, DIP)).position
+        };
+        let (same, next) = (run(1), run(2));
+        match same_run {
+            Some(expected) => {
+                assert_eq!((same.size, same.avg_price), expected, "{change}, {entry}")
+            }
+            None => assert_eq!(same.size, 0.0, "{change}, {entry}"),
+        }
+        assert_eq!((next.size, next.avg_price), next_run, "{change}, {entry}");
     }
 }
 
