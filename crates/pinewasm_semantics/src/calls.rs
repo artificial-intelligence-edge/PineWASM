@@ -16,29 +16,48 @@ pub(crate) fn singleton_overload_index(candidate_count: usize) -> Option<usize> 
 }
 
 impl<'r> Analyzer<'r> {
-    /// Try to interpret a dotted `callee.name` (`receiver.method`) as a
-    /// method call on a collection value. Returns `Some(result)` when the
-    /// receiver prefix resolves to an array/matrix/map-typed variable — the
-    /// whole call is then desugared to the namespace form
-    /// (`a.push(x)` ≡ `array.push(a, x)`) — and `None` when the prefix is not
-    /// a collection variable (so the caller falls through to its normal
-    /// unknown-function handling). A dotted name whose prefix *is* a
-    /// collection value but whose method is unknown for that receiver type is
-    /// a reported `E0235` (returned as `Some(error_expr)`).
+    /// Resolve a built-in value's type without reading it. Method selection
+    /// and argument ordering both need this before any body can be inlined.
+    pub(crate) fn builtin_receiver_type(&self, name: &str) -> Option<Type> {
+        if let Some(series) = self.registry.lookup_series(name) {
+            return Some(series.value_type());
+        }
+        if let Some(constant) = self.registry.lookup_constant(name) {
+            return Some(constant.ty.clone());
+        }
+        let func = self.registry.lookup_function(name)?;
+        func.variable_ta().map(|_| func.ret.clone())
+    }
+
+    /// Try a method on a named value after looking up the full function
+    /// name. Unknown methods on collections are reported here as E0235.
     pub(crate) fn try_method_call(
         &mut self,
         callee: &ast::Ident,
         args: &[ast::CallArg],
         span: Span,
     ) -> Option<HirExpr> {
-        // Split on the LAST dot: `receiver.method`. The receiver may itself be
-        // a plain identifier (dotted receivers are not values here).
         let (prefix, method) = callee.name.rsplit_once('.')?;
+        // A direct built-in receiver (`close.f()`, `barstate.isfirst.f()`)
+        // has no symbol. Keep local bindings, import aliases and complete
+        // built-in names ahead of this interpretation. Pass the original
+        // identifier through expansion so its normal read checks still run.
+        let head = prefix.split('.').next()?;
+        let binding = self.lookup_variable(head);
+        if binding.is_none() && self.resolve_alias(head).is_none() {
+            if let Some(ty) = self.builtin_receiver_type(prefix) {
+                if self.builtin_receiver_type(&callee.name).is_some() {
+                    return None;
+                }
+                let key = (Self::value_type_key(&ty), method.to_string());
+                let found = self.find_method(&key)?;
+                return Some(self.expand_method_call(prefix, &key, found, args, span));
+            }
+        }
         // A field chain on a value, or an enum member (`Side.up.label()`), is
         // an expression receiver, not a namespace.
         if prefix.contains('.') {
-            let head = prefix.split('.').next()?;
-            if self.lookup_variable(head).is_none() {
+            if binding.is_none() {
                 // The receiver is an enum member: everything before its last
                 // segment names the enum, possibly through an import alias
                 // (`lib.Trend.up.sign()`).
@@ -58,7 +77,7 @@ impl<'r> Analyzer<'r> {
                 span,
             ));
         }
-        let symbol_id = self.lookup_variable(prefix)?;
+        let symbol_id = binding?;
         let recv_ty = self.symbols[symbol_id.0 as usize].ty.clone();
 
         // A user-defined method declared on the receiver's type wins over
