@@ -250,6 +250,9 @@ their service.
 Every `input.*` declaration becomes an entry in `program.inputs`. Each entry
 has a stable numeric id, kind, title, declared default, constraints,
 presentation metadata, and any bounded host-reactive `active` expression.
+A host that evaluates this expression must follow the rule for bools: a comparison
+with a missing number is false, also `ne`. A division by zero is missing, so
+`not (10.0 / z > 1)` is true for a `z` of 0.
 
 At execution time, `RunOptions.inputs` is a map keyed by that numeric id. A
 missing override uses the declared default. An override with the wrong type is
