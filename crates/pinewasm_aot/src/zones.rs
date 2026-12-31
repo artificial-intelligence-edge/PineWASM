@@ -1,13 +1,13 @@
-//! The time zones a standalone module carries to group bars or clip chart
-//! closes on an exchange's clock the way the interpreter does
-//! (`standalone_wasm.rs`, `carried_zone`).
+//! The exchange time zones a standalone module uses to group bars, compute
+//! chart closes and evaluate numeric timestamps (`standalone_wasm.rs`,
+//! `carried_zone_bytes`).
 //!
 //! The list is the exchange time zones that charting hosts offer: every
 //! named zone a host is expected to send, less `Asia/Astana`, which the
 //! IANA database does not name and the interpreter refuses too. A module also
 //! carries every other name the embedded database gives one of these zones,
 //! such as `America/Denver` for `US/Mountain`: a name whose `TZif` bytes are
-//! the same. It refuses any other name (status 17) where the interpreter,
+//! the same. It refuses any other name where the interpreter,
 //! which embeds the whole database, would accept it. Fixed offsets (`UTC-5`)
 //! need no entry.
 //!

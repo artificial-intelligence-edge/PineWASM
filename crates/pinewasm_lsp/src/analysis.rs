@@ -3,10 +3,11 @@
 use pinewasm_compiler::{
     compile_with_libraries, CompileOptions, CompileResult, PhaseTimings, MAX_SOURCE_LEN,
 };
-use pinewasm_hir::{BuiltinSeries, Type};
+use pinewasm_hir::{BuiltinSeries, TaFunc, Type};
 use pinewasm_parse::{lex, parse};
 use pinewasm_semantics::{
-    cast_result_type, BuiltinFunction, BuiltinRegistry, ParamTypeRule, TaParam, TaParamKind,
+    cast_result_type, BuiltinFunction, BuiltinFunctionKind, BuiltinRegistry, ParamTypeRule,
+    TaParam, TaParamKind,
 };
 use pinewasm_span::{Diagnostic, Severity, SourceId, Span};
 use pinewasm_syntax::{self as ast, Item, Stmt, Token, TokenKind};
@@ -17,6 +18,7 @@ use std::sync::OnceLock;
 use crate::text::LineIndex;
 
 mod accessors;
+mod annotations;
 pub(crate) use accessors::overloads;
 
 pub const LANGUAGE_ID: &str = "pine";
@@ -199,6 +201,7 @@ pub struct DocumentAnalysis {
     tokens: Vec<Token>,
     once_keyword_starts: HashSet<u32>,
     symbols: Vec<LocalSymbol>,
+    documentation: annotations::Documentation,
     compile: CompileResult,
 }
 
@@ -213,27 +216,42 @@ impl DocumentAnalysis {
         // Navigation must honor the same source boundary as compilation. An
         // oversized open buffer still carries its E0001 diagnostic, but must
         // not build a second token stream or a parse-only symbol tree first.
-        let (symbols, tokens, once_keyword_starts) = if source.len() <= MAX_SOURCE_LEN {
-            let parsed = parse(&source);
-            (
-                collect_symbols(&parsed.program),
-                lex(&source).tokens,
-                parsed
-                    .once_keyword_spans
-                    .iter()
-                    .map(|span| span.start)
-                    .collect(),
-            )
-        } else {
-            (Vec::new(), Vec::new(), HashSet::new())
-        };
+        let line_index = LineIndex::new(source.clone());
+        let (symbols, tokens, once_keyword_starts, documentation) =
+            if source.len() <= MAX_SOURCE_LEN {
+                let parsed = parse(&source);
+                let mut collector = collect_symbols(&parsed.program);
+                let tokens = lex(&source).tokens;
+                collector.documentation.attach(
+                    &line_index,
+                    &tokens,
+                    &parsed.program,
+                    &collector.symbols,
+                );
+                (
+                    collector.symbols,
+                    tokens,
+                    parsed
+                        .once_keyword_spans
+                        .iter()
+                        .map(|span| span.start)
+                        .collect(),
+                    collector.documentation,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    HashSet::new(),
+                    annotations::Documentation::default(),
+                )
+            };
         let compiler_libraries: Vec<_> = libraries
             .iter()
             .map(|library| (library.import_path.clone(), library.source.clone()))
             .collect();
         let compile =
             compile_with_libraries(&source, &compiler_libraries, CompileOptions::default());
-        let line_index = LineIndex::new(source.clone());
         Self {
             source,
             file_name,
@@ -242,6 +260,7 @@ impl DocumentAnalysis {
             tokens,
             once_keyword_starts,
             symbols,
+            documentation,
             compile,
         }
     }
@@ -526,7 +545,14 @@ impl DocumentAnalysis {
             .trim_start()
             .starts_with('(');
         let item = if called {
+            // In `ln.get_y1()`, the receiver `ln` is a variable of the script.
+            // Only the member is the builtin.
+            let on_receiver = language_function(name).is_none()
+                && self
+                    .identifier_at(byte_offset)
+                    .is_some_and(|(_, part)| part.start == span.start);
             self.callable_at(name, span.start)
+                .filter(|_| !on_receiver)
                 .or_else(|| language_item(name))
         } else {
             language_item(name)
@@ -555,9 +581,16 @@ impl DocumentAnalysis {
     pub(crate) fn callable_at(&self, name: &str, start: u32) -> Option<&'static LanguageItem> {
         language_function(name).or_else(|| {
             let (receiver, member) = name.split_once('.')?;
-            self.drawing_methods(receiver, start)
+            let method = self
+                .drawing_methods(receiver, start)
                 .iter()
-                .find(|item| item.name == member)
+                .find(|item| item.name == member)?;
+            // A method of the script wins over the builtin of the same name.
+            let own = self.resolve_local(receiver, start).is_some_and(|owner| {
+                self.documentation
+                    .has_method(&self.symbols, &owner.detail, member)
+            });
+            (!own).then_some(method)
         })
     }
 
@@ -818,7 +851,7 @@ fn language_item_priority(kind: LanguageItemKind) -> u8 {
 }
 
 fn function_item(function: &BuiltinFunction) -> LanguageItem {
-    let parameters: Vec<ParameterInfo> = if let Some(engine) = &function.ta_engine {
+    let mut parameters: Vec<ParameterInfo> = if let Some(engine) = &function.ta_engine {
         engine.iter().map(ta_parameter).collect()
     } else {
         function
@@ -840,7 +873,22 @@ fn function_item(function: &BuiltinFunction) -> LanguageItem {
             })
             .collect()
     };
-    callable(function.name, parameters, &function.ret.describe())
+    // The source determines the result type for these families.
+    let source_types = match function.kind {
+        BuiltinFunctionKind::Ta(TaFunc::Change) => Some(ParamTypeRule::NumericOrBool.describe()),
+        BuiltinFunctionKind::Ta(TaFunc::Fixnan) => Some(ParamTypeRule::NumericOrColor.describe()),
+        BuiltinFunctionKind::Ta(TaFunc::ValueWhen) => Some("int, float, bool, or color"),
+        _ => None,
+    };
+    let result = if let Some(types) = source_types {
+        if let Some(source) = parameters.iter_mut().find(|p| p.label == "source") {
+            source.detail = format!("series {types}");
+        }
+        "series of the source type".to_owned()
+    } else {
+        function.ret.describe()
+    };
+    callable(function.name, parameters, &result)
 }
 
 fn callable(name: &str, parameters: Vec<ParameterInfo>, result: &str) -> LanguageItem {
@@ -937,6 +985,7 @@ fn builtin_series_type(series: BuiltinSeries) -> Type {
 }
 
 struct SymbolCollector {
+    documentation: annotations::Documentation,
     symbols: Vec<LocalSymbol>,
     next_scope_id: u32,
 }
@@ -946,6 +995,7 @@ impl SymbolCollector {
         Self {
             symbols: Vec::new(),
             next_scope_id: 1,
+            documentation: annotations::Documentation::default(),
         }
     }
 
@@ -969,7 +1019,7 @@ fn block_span(statements: &[Stmt]) -> Option<Span> {
     Some(statements.first()?.span().to(statements.last()?.span()))
 }
 
-fn collect_symbols(program: &ast::Program) -> Vec<LocalSymbol> {
+fn collect_symbols(program: &ast::Program) -> SymbolCollector {
     let mut collector = SymbolCollector::new();
     for item in &program.items {
         match item {
@@ -987,7 +1037,18 @@ fn collect_symbols(program: &ast::Program) -> Vec<LocalSymbol> {
                 scope: LexicalScope::GLOBAL,
             }),
             Item::FuncDef(function) => {
-                let kind = if function.receiver.is_some() {
+                let kind = if let Some(receiver) = &function.receiver {
+                    let owner = receiver.describe();
+                    collector
+                        .documentation
+                        .receivers
+                        .insert(function.name.span.start, owner.clone());
+                    if let Some(parameter) = function.params.first() {
+                        collector
+                            .documentation
+                            .receivers
+                            .insert(parameter.name.span.start, owner);
+                    }
                     LocalSymbolKind::Method
                 } else {
                     LocalSymbolKind::Function
@@ -1099,7 +1160,7 @@ fn collect_symbols(program: &ast::Program) -> Vec<LocalSymbol> {
     collector
         .symbols
         .sort_by_key(|symbol| (symbol.span.start, symbol.span.end));
-    collector.symbols
+    collector
 }
 
 /// Parse-only symbol collection for cheap workspace-wide symbol search.
@@ -1108,7 +1169,7 @@ pub fn symbols_from_source(source: &str) -> Vec<LocalSymbol> {
     if source.len() > MAX_SOURCE_LEN {
         return Vec::new();
     }
-    collect_symbols(&parse(source).program)
+    collect_symbols(&parse(source).program).symbols
 }
 
 /// Resolve only exported top-level library declarations by their source name.
@@ -1131,9 +1192,14 @@ pub(crate) fn exported_symbol_from_source(source: &str, name: &str) -> Option<Lo
             _ => None,
         })
         .collect::<HashSet<_>>();
-    collect_symbols(&program).into_iter().find(|symbol| {
-        symbol.name == name && symbol.container.is_none() && exported_spans.contains(&symbol.span)
-    })
+    collect_symbols(&program)
+        .symbols
+        .into_iter()
+        .find(|symbol| {
+            symbol.name == name
+                && symbol.container.is_none()
+                && exported_spans.contains(&symbol.span)
+        })
 }
 
 fn collect_stmt_symbols(
@@ -1151,32 +1217,44 @@ fn collect_stmt_symbols(
                 is_var,
                 is_varip,
                 value,
-            } => collector.symbols.push(LocalSymbol {
-                name: name.name.clone(),
-                kind: LocalSymbolKind::Variable,
-                detail: annotation.as_ref().map_or_else(
-                    || {
-                        if let ast::Expr::Call { callee, .. } = value {
-                            if let Some(ty) = accessors::object_return(&callee.name) {
-                                return ty.to_string();
+            } => {
+                collector
+                    .documentation
+                    .single_declarations
+                    .insert(name.span.start);
+                collector.symbols.push(LocalSymbol {
+                    name: name.name.clone(),
+                    kind: LocalSymbolKind::Variable,
+                    detail: annotation.as_ref().map_or_else(
+                        || {
+                            if let ast::Expr::Call { callee, .. } = value {
+                                if let Some(owner) = callee.name.strip_suffix(".new") {
+                                    collector
+                                        .documentation
+                                        .receivers
+                                        .insert(name.span.start, owner.to_owned());
+                                }
+                                if let Some(ty) = accessors::object_return(&callee.name) {
+                                    return ty.to_string();
+                                }
                             }
-                        }
-                        if *is_varip {
-                            "varip series".to_string()
-                        } else if *is_var {
-                            "persistent series".to_string()
-                        } else {
-                            "series variable".to_string()
-                        }
-                    },
-                    |annotation| annotation.kind.describe(),
-                ),
-                span: name.span,
-                full_span: *span,
-                container: container.map(str::to_string),
-                signature: None,
-                scope,
-            }),
+                            if *is_varip {
+                                "varip series".to_string()
+                            } else if *is_var {
+                                "persistent series".to_string()
+                            } else {
+                                "series variable".to_string()
+                            }
+                        },
+                        |annotation| annotation.kind.describe(),
+                    ),
+                    span: name.span,
+                    full_span: *span,
+                    container: container.map(str::to_string),
+                    signature: None,
+                    scope,
+                });
+            }
             Stmt::Destructure { targets, span, .. } => {
                 for target in targets {
                     collector.symbols.push(LocalSymbol {
@@ -1590,6 +1668,29 @@ mod tests {
     }
 
     #[test]
+    fn type_preserving_ta_signatures_describe_the_source_overloads() {
+        for (name, types) in [
+            ("ta.change", "int, float, or bool"),
+            ("fixnan", "int, float, or color"),
+            ("ta.valuewhen", "int, float, bool, or color"),
+        ] {
+            let detail = &language_function(name).unwrap().detail;
+            assert!(
+                detail.contains(&format!("source: series {types}")),
+                "{detail}"
+            );
+            assert!(
+                detail.ends_with(" -> series of the source type"),
+                "{detail}"
+            );
+        }
+        assert!(language_function("ta.sma")
+            .unwrap()
+            .detail
+            .ends_with(" -> float"));
+    }
+
+    #[test]
     fn compiler_registry_drives_builtin_intelligence() {
         let sma = language_item("ta.sma").expect("ta.sma registered");
         assert_eq!(sma.kind, LanguageItemKind::Function);
@@ -1606,7 +1707,8 @@ mod tests {
                 .clone()
         };
         assert_eq!(length("ta.sma"), "series int");
-        assert_eq!(length("ta.change"), "input int = 1");
+        assert_eq!(length("ta.change"), "series int = 1");
+        assert_eq!(length("ta.mom"), "series int (1..=100000)");
         assert_eq!(length("ta.ema"), "simple int (1..=100000)");
         assert_eq!(length("ta.wma"), "series int (1..=100000)");
         assert_eq!(length("ta.rsi"), "input int (1..=100000)");

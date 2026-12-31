@@ -553,7 +553,11 @@ fn completion(state: &ServerState, params: CompletionParams) -> RequestResult {
                 ),
                 documentation: Some(Documentation::MarkupContent(MarkupContent {
                     kind: MarkupKind::Markdown,
-                    value: local_markdown(symbol, analysis.line_index()),
+                    value: local_markdown(
+                        symbol,
+                        analysis.line_index(),
+                        analysis.local_documentation(symbol),
+                    ),
                 })),
                 insert_text: Some(
                     if matches!(
@@ -715,7 +719,15 @@ fn signature_help(state: &ServerState, params: SignatureHelpParams) -> RequestRe
         return to_value(Some(SignatureHelp {
             signatures: vec![SignatureInformation {
                 label: symbol.signature.clone().unwrap_or_default(),
-                documentation: Some(Documentation::String(symbol.detail.clone())),
+                documentation: Some(analysis.call_documentation(symbol).map_or_else(
+                    || Documentation::String(symbol.detail.clone()),
+                    |text| {
+                        Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: text.to_owned(),
+                        })
+                    },
+                )),
                 parameters: None,
                 active_parameter: Some(call.argument as u32),
             }],
@@ -1494,8 +1506,8 @@ mod tests {
         }
     }
 
-    fn accessors_request(body: &str, method: &str) -> Value {
-        let (sandbox, root) = scratch_workspace("accessors");
+    fn editor_request(body: &str, method: &str) -> Value {
+        let (sandbox, root) = scratch_workspace("editor");
         let mut state = ServerState::new(Workspace::new(&root).unwrap());
         let uri = Url::from_file_path(root.join("main.pine")).unwrap();
         let mut source = format!("//@version=6\nindicator(\"Editor\")\n{body}\n");
@@ -1530,7 +1542,7 @@ mod tests {
             ("line ln = na\nln.|", "get_y1", "get_y1()"),
             ("ln = line.new(0,1,1,2)\nln.ge|", "set_xy1", "set_xy1("),
         ] {
-            let result = accessors_request(body, "completion");
+            let result = editor_request(body, "completion");
             let items = result.as_array().unwrap();
             let found: Vec<_> = items.iter().filter(|v| v["label"] == name).collect();
             assert_eq!(found.len(), 1, "{body} {name}");
@@ -1552,7 +1564,7 @@ mod tests {
                 // A drawing of another kind does not change what the name means.
                 format!("linefill {namespace} = na\n{namespace}.|"),
             ] {
-                let result = accessors_request(&body, "completion");
+                let result = editor_request(&body, "completion");
                 let items = result.as_array().unwrap();
                 for (name, insert) in [("new", "new("), ("delete", "delete("), ("all", "all")] {
                     let found: Vec<_> = items.iter().filter(|v| v["label"] == name).collect();
@@ -1561,17 +1573,17 @@ mod tests {
                 }
             }
         }
-        let result = accessors_request("var line line = na\nline.|", "completion");
+        let result = editor_request("var line line = na\nline.|", "completion");
         let items = result.as_array().unwrap();
         assert!(items.iter().any(|v| v["label"] == "style_dashed"));
         // `label.` has no `get_y1`, so the method of the `line` gives no signature.
-        let result = accessors_request("line label = na\nplot(label.get_y1(|))", "signature");
+        let result = editor_request("line label = na\nplot(label.get_y1(|))", "signature");
         assert!(result.is_null(), "{result}");
     }
 
     #[test]
     fn drawing_signatures_keep_overloads_named_parameters_and_method_arguments() {
-        let result = accessors_request(
+        let result = editor_request(
             "a = line.new(first_point=chart.point.from_index(0, 1.0), second_point=|)",
             "signature",
         );
@@ -1594,14 +1606,14 @@ mod tests {
             ),
             ("table.cell(table_id=|)", 0, "table_id"),
         ] {
-            let result = accessors_request(body, "signature");
+            let result = editor_request(body, "signature");
             assert_eq!(result["activeParameter"], active, "{body}: {result}");
             assert_eq!(
                 result["signatures"][0]["parameters"][active]["label"], label,
                 "{body}"
             );
         }
-        let result = accessors_request("line ln = na\nplot(ln.get_y1(|))", "signature");
+        let result = editor_request("line ln = na\nplot(ln.get_y1(|))", "signature");
         assert!(result["activeParameter"].is_null());
         assert_eq!(result["signatures"][0]["parameters"], json!([]));
     }
@@ -1616,7 +1628,7 @@ mod tests {
             "label mark = na\nplot(mark.get_y1(|))",
             "plot(volume_row.unknown(|))",
         ] {
-            assert!(accessors_request(body, "signature").is_null(), "{body}");
+            assert!(editor_request(body, "signature").is_null(), "{body}");
         }
     }
 
@@ -2328,13 +2340,82 @@ mod tests {
         server_thread.join().unwrap();
     }
     #[test]
+    fn local_help_and_completion_share_the_hover_documentation() {
+        let source = "//@function Echoes the price.\n//@param x Input series.\n//@returns Unchanged price.\necho(float x) => x";
+        let signature = editor_request(&format!("{source}\nplot(echo(|close))"), "signature");
+        let completion = editor_request(&format!("{source}\nplot(ec|)"), "completion");
+        let item = completion
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["label"] == "echo")
+            .unwrap();
+        let hover = editor_request(&format!("{source}\nplot(ec|ho(close))"), "hover");
+        for value in [
+            &signature["signatures"][0]["documentation"]["value"],
+            &item["documentation"]["value"],
+            &hover["contents"]["value"],
+        ] {
+            let text = value.as_str().unwrap();
+            for phrase in ["Echoes the price.", "Input series.", "Unchanged price."] {
+                assert!(text.contains(phrase), "{text}");
+            }
+        }
+    }
+    #[test]
+    fn drawing_help_and_local_documentation_work_on_the_same_names() {
+        let hover = |body: &str| {
+            let value = editor_request(body, "hover");
+            value["contents"]["value"].as_str().unwrap().to_owned()
+        };
+        // The type comes from the drawing call, the text from the comment.
+        for declaration in ["ln = line.new(0, 1, 1, 2)", "var ln = line.copy(na)"] {
+            let text = hover(&format!(
+                "//@variable Trend line.\n{declaration}\nplot(l|n.get_y1())"
+            ));
+            assert!(
+                text.contains("\nline\n") && text.contains("Trend line."),
+                "{text}"
+            );
+            let text = hover(&format!(
+                "//@variable Trend line.\n{declaration}\nplot(ln.get|_y1())"
+            ));
+            assert!(
+                text.contains("get_y1() -> series float") && !text.contains("Trend line."),
+                "{text}"
+            );
+            let text = hover(&format!(
+                "//@function Moves the line.\nmethod shift(line self) => self.get_y1()\n{declaration}\nplot(ln.sh|ift())"
+            ));
+            assert!(text.contains("Moves the line."), "{text}");
+        }
+        // A method of the script wins over the builtin of the same name, but
+        // only for its own receiver type.
+        let source =
+            "//@function Own price.\nmethod get_y1(line self) => 42.0\nline ln = na\nplot(ln.";
+        let text = hover(&format!("{source}get|_y1())"));
+        assert!(
+            text.contains("Own price.") && !text.contains("-> series float"),
+            "{text}"
+        );
+        assert!(editor_request(&format!("{source}get_y1(|))"), "signature").is_null());
+        let text = hover(
+            "//@function Own price.\nmethod get_y1(label self) => 42.0\nline ln = na\nplot(ln.get|_y1())",
+        );
+        assert!(
+            text.contains("get_y1() -> series float") && !text.contains("Own price."),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn an_earlier_named_point_argument_still_selects_the_point_overload() {
         for body in [
             "ln = line.new(color=color.red, first_point=p, width=|)",
             "ln = line.new(color=color.blue, second_point=p, |",
             "ln = line.new(\n    // supply the points below\n    first_point=p, color=|)",
         ] {
-            let result = accessors_request(body, "signature");
+            let result = editor_request(body, "signature");
             assert_eq!(result["activeSignature"], 1, "{body}: {result}");
         }
     }

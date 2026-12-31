@@ -417,6 +417,150 @@
     }
   },
   {
+    "name": "hover-doc-library",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\n//@description Published helpers.\nlibrary(\"Tools\")\nexport echo(float x) => x\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 2,
+        "character": 3
+      }
+    }
+  },
+  {
+    "name": "hover-doc-function",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Notes\")\n//@function Unique hover probe\n//@param value A copied number\n//@returns The same number\ncopyOf(float value) => value\nplot(copyOf(close))\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 6,
+        "character": 9
+      }
+    }
+  },
+  {
+    "name": "hover-doc-parameter",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Notes\")\n//@param value Outer argument.\none(float value) => value\n//@param value Other argument.\ntwo(float value) => value\nplot(one(close))\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 3,
+        "character": 22
+      }
+    }
+  },
+  {
+    "name": "hover-doc-type",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Notes\")\n//@type Custom note\ntype State\n    float value\nx = State.new(close)\nplot(x.value)\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 5,
+        "character": 6
+      }
+    }
+  },
+  {
+    "name": "hover-doc-field",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Notes\")\n//@field value Field description\ntype State\n    float value\n//@field value Unrelated field\ntype Other\n    float value\nx = State.new(close)\nplot(x.value)\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 9,
+        "character": 9
+      }
+    }
+  },
+  {
+    "name": "hover-doc-enum",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Notes\")\n//@enum Enum note\nenum Side\n    Up\n    Down\ns = Side.Up\nplot(s == Side.Up ? close : open)\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 7,
+        "character": 11
+      }
+    }
+  },
+  {
+    "name": "hover-doc-member",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Notes\")\n//@field Up Higher price\nenum Side\n    Up\n    Down\ns = Side.Up\nplot(s == Side.Up ? close : open)\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 6,
+        "character": 10
+      }
+    }
+  },
+  {
+    "name": "hover-doc-variable",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Notes\")\n//@variable Custom variable\nx = close\nplot(x)\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 4,
+        "character": 6
+      }
+    }
+  },
+  {
+    "name": "hover-doc-detached",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Notes\")\n//@variable Should not appear\n\nx = close\nplot(x)\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 5,
+        "character": 6
+      }
+    }
+  },
+  {
     "name": "hover-line-getter",
     "request": {
       "schemaVersion": 1,
