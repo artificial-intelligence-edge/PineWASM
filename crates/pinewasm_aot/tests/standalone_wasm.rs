@@ -7184,3 +7184,37 @@ plot(bar_index % 2 == 0 ? previous(bar_index + 10) : 0)
         assert_eq!(&values[1..], &[0.0, 10.0, 0.0, 12.0, 0.0]);
     }
 }
+
+/// Closes 10, 11, 13, 13, 14.5, 16 with calls on even bars. A standalone
+/// module holds about 256 one-MiB rings, so 300 calls with short lengths show
+/// that a skipped call keeps a short history.
+#[test]
+fn skipped_lags_carry_committed_values_in_the_standalone_module() {
+    let mut bars = alternating(6);
+    for (bar, close) in bars.iter_mut().zip([10.0, 11.0, 13.0, 13.0, 14.5, 16.0]) {
+        bar.close = close;
+    }
+    let change = [f64::NAN, 0.0, 3.0, 0.0, 1.5, 0.0];
+    let rate = [f64::NAN, 0.0, 30.0, 0.0, 150.0 / 13.0, 0.0];
+    for (call, expected) in [
+        ("ta.change(close)", change),
+        ("ta.mom(close, 2)", change),
+        ("ta.roc(close, 2)", rate),
+        ("ta.roc(close, bar_index % 2 + 2)", rate),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator('Skipped lag')\nplot(bar_index % 2 == 0 ? {call} : 0)\n"
+        );
+        let module = compile_standalone_program(&compile_csil(&source)).unwrap();
+        assert_same_values(&run_standalone_plot0(&module.wasm, &bars), &expected, call);
+    }
+    let mut many =
+        String::from("//@version=6\nindicator('Many')\nfloat total = 0\nif bar_index % 2 == 0\n");
+    for _ in 0..150 {
+        many.push_str("    total += nz(ta.mom(close, 1)) + nz(ta.roc(close, 1))\n");
+    }
+    many.push_str("plot(total)\n");
+    let module = compile_standalone_program(&compile_csil(&many)).unwrap();
+    let values = run_standalone_plot0(&module.wasm, &bars);
+    assert_eq!(&values[..4], &[0.0, 0.0, 150.0 * 33.0, 0.0]);
+}

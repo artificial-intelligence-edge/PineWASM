@@ -3607,7 +3607,8 @@ pub enum HirExprKind {
     /// source and length are evaluated on every execution of the call site.
     /// Windows keep a per-site ring of present observations. The lags `ta.change`,
     /// `ta.mom` and `ta.roc` read two endpoints; change keeps an int or bool
-    /// source as it is. EMA uses the slot as a state
+    /// source as it is. The float `ta.valuewhen` tag gives the earlier endpoint
+    /// alone. EMA uses the slot as a state
     /// identity. Fixed literals and direct inputs keep their existing
     /// specialized paths.
     TaCallDynamic {

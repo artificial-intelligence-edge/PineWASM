@@ -5004,6 +5004,7 @@ fn is_runtime_lag(instr: &pinewasm_csil::CsilInstr) -> bool {
             func: TaFunc::Change
                 | TaFunc::Mom
                 | TaFunc::Roc
+                | TaFunc::ValueWhen
                 | TaFunc::ValueWhenInt
                 | TaFunc::ValueWhenBool,
             ..
@@ -5012,7 +5013,7 @@ fn is_runtime_lag(instr: &pinewasm_csil::CsilInstr) -> bool {
 }
 
 #[test]
-fn runtime_lags_use_the_right_clock_and_preserve_missing_endpoints() {
+fn runtime_lags_carry_over_skipped_bars_and_preserve_missing_endpoints() {
     let mut data = random_window_feed(257, 23, 61);
     data.close[6] = 0.0;
     data.close[41] = -0.0;
@@ -5023,13 +5024,51 @@ fn runtime_lags_use_the_right_clock_and_preserve_missing_endpoints() {
             "//@version=6
 indicator('Variable lag')
 n = int(open)
+k = input.int(3)
 x = bar_index % 11 == 1 ? na : close
 plot(bar_index % 5 == 3 ? na : ta.{func}(x, n))
 plot(ta.{func}(close, 1 + bar_index % 2))
 plot(ta.{func}(bar_index, n))
+plot(bar_index % 5 == 3 ? na : ta.{func}(x, 1))
+plot(bar_index % 7 < 5 ? na : ta.{func}(x, 3))
+plot(bar_index % 7 < 5 ? na : ta.{func}(x, k + 1))
+plot(bar_index % 7 > 2 and ta.{func}(close, 4) > 0 ? 1 : 0)
 "
         );
-        runtime_windows_match(&source, &data, &RunOptions::default(), func, is_runtime_lag);
+        let result =
+            runtime_windows_match(&source, &data, &RunOptions::default(), func, is_runtime_lag);
+        // Bars whose remainder is in the range skip the call.
+        let skipped = [
+            (5, 3..4, 0, None),
+            (5, 3..4, 3, Some(1)),
+            (7, 0..5, 4, Some(3)),
+            (7, 0..5, 5, Some(4)),
+        ];
+        for (modulus, range, plot, length) in skipped {
+            let skips = |bar: usize| range.contains(&(bar % modulus));
+            let values = plot_floats(&result, plot);
+            for (bar, got) in values.iter().enumerate() {
+                let length = length.unwrap_or(data.open[bar] as usize);
+                let x = |bar: usize| (bar % 11 != 1).then_some(data.close[bar]);
+                let expected = (!skips(bar))
+                    .then(|| {
+                        (0..=bar.checked_sub(length)?)
+                            .rev()
+                            .find(|&past| !skips(past))
+                    })
+                    .flatten()
+                    .and_then(|past| {
+                        let (now, past) = (x(bar)?, x(past)?);
+                        Some(if func == "roc" {
+                            100.0 * (now - past) / past
+                        } else {
+                            now - past
+                        })
+                    })
+                    .filter(|value| value.is_finite());
+                assert_eq!(*got, expected, "{func} plot {plot} bar {bar}");
+            }
+        }
     }
 }
 
@@ -5106,7 +5145,9 @@ fn runtime_lags_keep_the_oldest_legal_endpoint_across_a_wrap() {
     let data = synthetic_data(wrap + 3);
     let source = "//@version=6\nindicator('Wrapped lags')\n\
         n = bar_index % 2 == 0 ? 100000 : 1\n\
-        plot(ta.change(close, n))\nplot(ta.mom(close, n))\nplot(ta.roc(close, n))\n";
+        plot(ta.change(close, n))\nplot(ta.mom(close, n))\nplot(ta.roc(close, n))\n\
+        skip = bar_index == 31072\n\
+        plot(skip ? na : ta.mom(close, n))\nplot(skip ? na : ta.roc(close, n))\n";
     let options = RunOptions {
         max_vm_bytes_per_run: 4 << 30,
         ..RunOptions::default()
@@ -5126,6 +5167,13 @@ fn runtime_lags_keep_the_oldest_legal_endpoint_across_a_wrap() {
             assert_eq!(values[bar], Some(expected), "plot {plot} bar {bar}");
         }
     }
+    // The endpoint of this bar was skipped, so the bar before it counts.
+    let bar = wrap;
+    assert_eq!((bar % 2, bar - longest), (0, 31072));
+    let past = data.close[bar - longest - 1];
+    let delta = data.close[bar] - past;
+    assert_eq!(plot_floats(&result, 3)[bar], Some(delta));
+    assert_eq!(plot_floats(&result, 4)[bar], Some(100.0 * delta / past));
 }
 
 #[test]

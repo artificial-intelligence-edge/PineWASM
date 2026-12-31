@@ -2595,9 +2595,15 @@ Shared rules:
   offset when the call executes. A missing offset or a value outside
   1 through 100,000 raises `InvalidTaLength`. An invalid literal still
   fails at compile time. The two endpoints alone determine the result.
-  `ta.change` counts chart bars. A skipped call leaves a gap in that history.
-  Momentum and rate of change count observations at the call site, including
-  missing values. See the [variable offset tests](../crates/pinewasm_compiler/tests/runtime_lags.rs).
+  All three count chart bars. In code that skips bars, the earlier value is
+  the last one the call stored as of `length` bars ago, like
+  [`source[length]`](#history-references) there. If the call runs on bars 0
+  and 2, lengths 1 and 2 on bar 2 both compare with bar 0. So
+  `cond and ta.change(close) > 0` compares with the last bar on which `cond`
+  was true, and a missing value counts as a value. See the
+  [execution model](https://www.tradingview.com/pine-script-docs/language/execution-model/#time-series-in-scopes),
+  the [skipped call tests](../crates/pinewasm_compiler/tests/skipped_lags.rs) and the
+  [variable offset tests](../crates/pinewasm_compiler/tests/runtime_lags.rs).
 - **Lengths checked when the call runs.** An int parameter of a chart `ta.*`
   call or `math.sum` that comes from inputs (a length, the `ta.linreg` offset,
   each length of `ta.macd`) is checked when execution reaches the call, not
@@ -2685,15 +2691,15 @@ Shared rules:
   (`ta.rsi(close, nz(n + 1))`), and rejects `nz` in a calculation that divides,
   rounds or casts (`nz(n) / 2`) with `E0219`.
 - **One hidden slot per call site.** Each syntactic `ta.*` call site owns
-  one hidden, non-persistent series slot (`%h0`, `%h1`, ... — the same
+  one hidden series slot (`%h0`, `%h1`, ... — the same
   machinery as materialized history): when the site executes, it stores the
   current `source` value into the slot's current-bar cell. `ta.change` reads
   that bar history; `ta.sma` separately tracks the slot's non-`na`
   observations. Two identical call sites keep independent state.
 - **Not-every-bar execution warns (`W0004`).** A `ta.*` call inside an `if`
   branch should be executed on every bar for consistent results. A skipped
-  call adds no SMA observation; bar-history operations such as `ta.change`
-  still encounter a missing history cell. For conditional SMA coverage see
+  call adds no SMA observation; `ta.change`, `ta.mom` and `ta.roc` compare
+  with the last value the call stored as of `length` bars ago. For conditional SMA coverage see
   [`ta_sma_in_a_branch_warns_and_gap_bars_produce_na_windows`](../crates/pinewasm_vm/src/tests.rs).
   A `ta.*` call inside a **`var` initializer** also warns `W0004`, with
   run-once wording: the call executes when the variable initializes, and
@@ -2731,8 +2737,8 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `ta.variance(source, length, biased = true)` | float | As `ta.stdev` without the square root. |
 | `ta.highest(source = high, length)` / `ta.lowest(source = low, length)` | float | Highest/lowest of the latest `length` non-`na` source values observed where this call ran. Missing values and skipped bars leave earlier observations available. The first result can appear on bar `length - 1`, even with fewer observations. An empty window gives `na`. The one-argument and named-`length` forms read the default high/low series. Runtime integer lengths, including `math.max(nz(n, 0), 1)` and lengths that change on each bar, run in chart and standalone WebAssembly. |
 | `ta.highestbars(source = high, length)` / `ta.lowestbars(source = low, length)` | **int** | Offset (≤ 0) of the highest/lowest bar in the window: 0 = current bar, −1 = one bar back, ... The one-argument and named-`length` forms read the default high/low series. The same window and warm-up as `ta.highest` and `ta.lowest` apply. The most recent equal extreme wins. Offsets count chart bars, so a gap can make the distance greater than `length - 1`. |
-| `ta.mom(source, length)` | float | `source − source[length]` (endpoints only; middle `na`s do not poison). |
-| `ta.roc(source, length)` | float | `100 · (source − source[length]) / source[length]`; a zero denominator is `na`. |
+| `ta.mom(source, length)` | float | `source − source[length]` (endpoints only; middle `na`s do not poison). In code that skips bars, `source[length]` is the last value the call stored as of that bar. |
+| `ta.roc(source, length)` | float | `100 · (source − source[length]) / source[length]`; a zero denominator is `na`. In code that skips bars, `source[length]` is the same value as for `ta.mom`. |
 | `ta.cum(source)` | float | Running total of every non-na `source` value the site has seen; `na` input yields `na` without touching the total (*assumed*). |
 | `ta.crossover(a, b)` / `ta.crossunder(a, b)` | **bool** | True when `a > b` on this bar and `a <= b` on the previous one (crossunder: mirrored). Plain false — never `na` — on the first bar or when any of the four values is `na` (*assumed*). |
 | `ta.cross(a, b)` | **bool** | `crossover or crossunder`. |

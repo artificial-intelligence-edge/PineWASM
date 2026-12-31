@@ -1711,21 +1711,21 @@ fn and_short_circuits_a_false_lhs_before_a_faulting_rhs() {
 #[test]
 fn lazy_or_skips_a_stateful_ta_call_in_the_rhs() {
     // W0008 covers a stateful `ta.*` call in a lazily-evaluated rhs: it does
-    // not execute on bars where the lhs decides, so its per-site series slot
-    // keeps na for those bars and later executions see the gap.
+    // not execute on bars where the lhs decides, so later executions compare
+    // with the last value it stored.
     let src = "indicator(\"SC\")\n\
-               x = close >= 5.0 or ta.change(close, 1) > -100.0\n\
+               x = close >= 5.0 or ta.change(close, 1) > 0.0\n\
                plot(x ? 1.0 : 0.0)\n";
     let outcome = run_outcome(src, &[1.0, 5.0, 2.0, 6.0], &RunOptions::default());
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
     // Bar 0: lhs false, rhs runs, change = 1 - na = na → `false or na` = na
     //   → 0. Bar 1: lhs true, rhs skipped (no slot store) → 1.
-    // Bar 2: lhs false, rhs runs, change = 2 - na(bar 1's unstored cell) =
-    //   na → 0 (eager evaluation would have stored 5.0 on bar 1 and plotted
-    //   1). Bar 3: lhs true → 1.
+    // Bar 2: lhs false, rhs runs, change = 2 - 1 (bar 0's value, the last
+    //   stored) = 1 → 1. Eager evaluation would have stored 5.0 on bar 1,
+    //   and 2 - 5 would plot 0. Bar 3: lhs true → 1.
     assert_eq!(
         floats(&outcome.plots[0].values),
-        vec![Some(0.0), Some(1.0), Some(0.0), Some(1.0)]
+        vec![Some(0.0), Some(1.0), Some(1.0), Some(1.0)]
     );
 }
 
@@ -30449,7 +30449,8 @@ fn runtime_wma_ring_rolls_back_with_realtime_ticks() {
 }
 
 /// Bar 4 executes all three calls on two ticks and skips them on its
-/// closing tick. Bar 5 sees a missing chart cell but an observation of 12.5.
+/// closing tick. So bar 5 sees the 12.5 that bar 3 stored, one bar back and
+/// two bars back alike.
 #[test]
 fn runtime_lags_keep_only_committed_observations() {
     let program = compile(
@@ -30459,6 +30460,9 @@ n = close > 9 ? 1 : 2
 plot(close > 5 ? ta.change(close, n) : na)
 plot(close > 5 ? ta.mom(close, n) : na)
 plot(close > 5 ? ta.roc(close, n) : na)
+plot(close > 5 ? ta.change(close) : na)
+plot(close > 5 ? ta.mom(close, 2) : na)
+plot(close > 5 ? ta.roc(close, 2) : na)
 ",
     );
     let history = data_from_close(&[1.0, 8.5, 6.0, 12.5]);
@@ -30487,9 +30491,9 @@ plot(close > 5 ? ta.roc(close, n) : na)
     assert!(historical.errors.is_empty(), "{:?}", historical.errors);
     let values = plot_bits(&realtime);
     assert_eq!(values, plot_bits(&historical));
-    assert_eq!(values[0][5], None);
-    assert_eq!(values[1][5], Some((-1.5f64).to_bits()));
-    assert_eq!(values[2][5], Some((-12.0f64).to_bits()));
+    for (plot, expected) in [-1.5f64, -1.5, -12.0, -1.5, -1.5, -12.0].iter().enumerate() {
+        assert_eq!(values[plot][5], Some(expected.to_bits()), "plot {plot}");
+    }
 }
 
 #[test]

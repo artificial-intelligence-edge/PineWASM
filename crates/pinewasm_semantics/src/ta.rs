@@ -307,6 +307,14 @@ impl<'r> Analyzer<'r> {
         !self.assignment_controls.is_empty() || self.conditional_operand_depth > 0
     }
 
+    /// Whether a condition that can change from bar to bar decides if the call
+    /// being analyzed runs: the calls that report `W0004` or `W0008`. A branch
+    /// that an input or a constant controls runs on every bar or on none, so
+    /// unlike [`Self::call_may_be_skipped`] this does not count it.
+    fn call_can_skip_bars(&self) -> bool {
+        self.in_conditional_branch() || self.conditional_stateful_context.is_some()
+    }
+
     /// A lower bound of a length formula over the values its inputs can be
     /// set to, from their declared `minval` or `options`. `None` is no known
     /// bound, which orders below every integer, or a remainder whose divisor
@@ -1006,6 +1014,9 @@ impl<'r> Analyzer<'r> {
         if ta == TaFunc::Wma && args.len() == 2 && self.loop_depth > 0 {
             return self.analyze_looped_wma(func, args, span);
         }
+        if matches!(ta, TaFunc::Mom | TaFunc::Roc) && self.call_can_skip_bars() {
+            return self.analyze_skipped_lag(func, ta, args, span);
+        }
         // `ta.vwap(...)` shares one registry entry across three tags; the scalar
         // forms map to `VwapSource`/`VwapAnchored`, while the 3-arg banded form
         // maps to tuple-only `VwapBands` (rejected as a scalar value below).
@@ -1474,6 +1485,123 @@ impl<'r> Analyzer<'r> {
             qualifier: Qualifier::Series,
             span,
         }
+    }
+
+    /// `ta.mom` or `ta.roc` behind a condition that can skip bars. Like
+    /// `source[length]`, the past value is the last one the call stored as of
+    /// `length` bars ago, so the call reads the history of a slot. The engine
+    /// state of the other form counts the bars that ran the call.
+    ///
+    /// Momentum is the difference that `ta.change` calculates. The rate of
+    /// change needs the past value twice, and a length that follows an input
+    /// may size only one read, so a second slot holds that value for the bar.
+    #[inline(never)]
+    fn analyze_skipped_lag(
+        &mut self,
+        func: &BuiltinFunction,
+        ta: TaFunc,
+        args: &[&ast::Expr],
+        span: Span,
+    ) -> HirExpr {
+        if !self.check_engine_call(func, args, span) {
+            return self.error_expr(span);
+        }
+        let param = &func.ta_engine.as_ref().expect("checked signature")[1];
+        let TaParamKind::ConstInt { min, max, .. } = param.kind else {
+            unreachable!("the second parameter of a lag is its length");
+        };
+        let source = self.ta_source_argument(func.name, "source", args[0]);
+        let mode = IntArgumentMode {
+            allow_runtime: true,
+            validate_direct_input_on_call: false,
+            pivot_width: false,
+            simple_runtime: false,
+        };
+        let length = self.ta_int_argument(func.name, param.name, args[1], min..=max, true, mode);
+        let Some((source, _)) = source else {
+            return self.error_expr(span);
+        };
+        let float = |kind| HirExpr {
+            kind,
+            ty: Type::Float,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let read = |slot: SeriesSlot, offset| {
+            float(HirExprKind::ReadVar {
+                symbol: SymbolId(slot.0),
+                offset,
+            })
+        };
+        let slot = self.allocate_synthetic_slot(Type::Float, span);
+        let length = match length {
+            IntArgument::Rejected => return self.error_expr(span),
+            IntArgument::Fixed(length, input) => {
+                if let Some(input) = input {
+                    self.push_ta_param_input(
+                        input,
+                        pinewasm_hir::TaInputTarget::Change { slot: slot.0 },
+                        args[1].span(),
+                        func.name,
+                        param.name,
+                    );
+                }
+                Ok(length as u32)
+            }
+            IntArgument::Runtime(length) => Err(Box::new(length)),
+        };
+        self.warn_if_not_executed_every_bar(
+            &format!("`{}` call", func.name),
+            "this call's series state",
+            span,
+        );
+        if ta == TaFunc::Mom {
+            let func = TaFunc::Change;
+            let source = Box::new(source);
+            return float(match length {
+                Ok(length) => HirExprKind::TaCall {
+                    func,
+                    slot,
+                    source,
+                    length,
+                },
+                Err(length) => HirExprKind::TaCallDynamic {
+                    func,
+                    slot,
+                    source,
+                    length,
+                },
+            });
+        }
+        debug_assert_eq!(ta, TaFunc::Roc);
+        let binary = |op, lhs, rhs| {
+            float(HirExprKind::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        };
+        let past = self.allocate_synthetic_slot(Type::Float, span);
+        let bindings = match length {
+            Ok(length) => vec![(slot, source), (past, read(slot, length))],
+            Err(length) => {
+                // Stores the source, then gives the value `length` bars back.
+                let earlier = float(HirExprKind::TaCallDynamic {
+                    func: TaFunc::ValueWhen,
+                    slot,
+                    source: Box::new(source),
+                    length,
+                });
+                vec![(past, earlier)]
+            }
+        };
+        let change = binary(BinOp::Sub, read(slot, 0), read(past, 0));
+        let hundred = float(HirExprKind::ConstFloat(100.0));
+        let scaled = binary(BinOp::Mul, hundred, change);
+        float(HirExprKind::EvalSequence {
+            bindings,
+            result: Box::new(binary(BinOp::Div, scaled, read(past, 0))),
+        })
     }
 
     fn analyze_simple_length_ema(

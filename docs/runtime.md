@@ -147,7 +147,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   each execution. If a call or branch skips a bar, a later history read
   sees the latest value committed as of the requested bar. If a parameter
   was last set three bars ago, offsets 1, 2 and 3 can all return that value.
-  A stored `na` is a value and supersedes earlier observations. Offsets
+  A stored `na` is a value and supersedes earlier observations. The right
+  side of `and` and `or` counts as skipped code too. Offsets
   before the first value retain the usual warm-up result.
   The carry policy leaves initialization and ordinary assignment unchanged.
   A `var` initializer still executes only once. The compiler warns with
@@ -205,19 +206,19 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   non-persistent slot (compiled exactly like the materialized-history slots
   above). When the site executes, the program stores the call's
   source into the slot's current-bar cell and computes the
-  result from the slot's history. `ta.sma` stores a float; `ta.change` keeps
+  result from the slot's history. The slot of a `ta.change` that some bars
+  skip is persistent, as described below. `ta.sma` stores a float; `ta.change` keeps
   the source type (`STORE_USER_SLOT_CURRENT` +
   `READ_USER_SLOT`s for a fixed `ta.change` or `WINDOW_TA.CHANGE_DYNAMIC`
   for a changing offset, and `STORE_USER_SLOT_CURRENT` +
   `WINDOW_MEAN` for fixed `ta.sma` lengths or `WINDOW_MEAN_DYNAMIC` for
   runtime integer lengths). Variable-length `ta.highest` and `ta.lowest`
   similarly use `WINDOW_HIGHEST_DYNAMIC` and `WINDOW_LOWEST_DYNAMIC`. The
-  dynamic opcodes check 1..=100000 when executed. Momentum and rate of
-  change record the current value even when missing and read the observation
-  `length` calls earlier. Calls skipped by control flow add no observation.
-  A second evaluation on one bar replaces its observation. The site
-  retains up to 100,001 observations plus ring padding. `ta.change` reads
-  the slot `length` bars earlier, including gaps left by skipped calls.
+  dynamic opcodes check 1..=100000 when executed. `ta.change` reads
+  the slot `length` bars earlier. Momentum and rate of change that run on
+  every bar, with a length read on each bar, keep up to 100,001 values plus
+  ring padding, missing ones included. A second evaluation on one bar
+  replaces its value.
   The extrema, run-time SMA and WMA each read the site's own observation ring.
   These rings retain the newest present values through gaps. In the
   interpreter the ring holds the longest valid window or every bar of the run,
@@ -245,9 +246,15 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   Two textually identical calls keep independent state — **verified by test**
   `ta_call_sites_keep_independent_state`. **Conditional-execution rule:**
   a call site inside an `if` branch stores nothing on bars where the branch
-  does not execute. That leaves an `na` gap in its bar history, so a
-  `ta.change` read that lands on a gap is `na`, or `false` for a bool
-  source. A `ta.sma` records no
+  does not execute. `ta.change`, `ta.mom` and `ta.roc` then follow the rule of
+  a local history reference (see "History of a local expression" above): the earlier
+  value is the last one the call stored as of `length` bars ago. If the call
+  runs on bars 0 and 2, lengths 1 and 2 on bar 2 both compare with bar 0, and
+  length 3 gives `na`. A stored `na` counts as a value. The same holds after
+  `and` and `or`, in a `?:` arm and in a function that a branch calls
+  (**verified by tests** in
+  [`skipped_lags.rs`](../crates/pinewasm_compiler/tests/skipped_lags.rs)).
+  A `ta.sma` records no
   observation on such a bar, so its window reaches back past the gap
   (**verified by test** `native_sma_in_a_branch_reaches_back_past_skipped_bars`,
   `crates/pinewasm_aot/tests/sma_expected_values.rs`). The compiler
@@ -256,8 +263,7 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   only once — one bar of state, result permanently `na` after the first
   bar — and warns `W0004` with run-once wording (**verified by test**
   `ta_call_in_var_initializer_warns_w0004`,
-  `crates/pinewasm_semantics/src/tests.rs`). `ta.change` uses the same gap
-  rule as hidden history slots (**assumed**). The `ta.sma` warning, and its
+  `crates/pinewasm_semantics/src/tests.rs`). The `ta.sma` warning, and its
   warm-up after a skipped first bar, are **verified by test**
   `ta_sma_in_a_branch_warns_and_gap_bars_produce_na_windows`. Warm-up:
   `ta.change` is `na` for the first `length` bars, or `false` for a bool
@@ -314,9 +320,26 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   advances **only when its `CALL_TA` instruction executes**. On bars
   where control flow skips the site, the state simply does not see that
   bar: windows and recursions resume over the bars the site actually
-  executed on (this differs subtly from `ta.change` above, where skipped
-  bars leave `na` cells in the bar history that it reads — the engine has no
-  per-bar cells to leave gaps in; **assumed**). `W0004`
+  executed on (**assumed**). For the functions that look at earlier values,
+  this means:
+
+  - `ta.cross`, `ta.crossover`, `ta.crossunder` and `timeframe.change` compare
+    with the last run of the call, which is also what `[1]` reads there. The
+    change from bar to bar inside `ta.rsi`, `ta.cmo`, `ta.tsi`, `ta.mfi`,
+    `ta.obv` and the other running totals is taken the same way, and so are
+    the earlier highs and lows of `ta.dmi` and `ta.sar`.
+  - `ta.tr`, and the true range in `ta.atr`, `ta.kc`, `ta.supertrend` and
+    `ta.dmi`, read the close of the previous chart bar. The averages and bands
+    calculated from it advance on runs only.
+  - `math.sum`, the moving averages (`ta.swma` included), `ta.rising`,
+    `ta.falling`, the extrema, the pivots and the statistics use the values of
+    the last runs. `ta.highestbars`, `ta.lowestbars` and the pivots measure
+    the distance to a value in chart bars.
+  - `ta.valuewhen` counts the runs in which its condition was true.
+    `ta.barssince` counts the runs since then, not the chart bars.
+
+  `ta.mom` and `ta.roc` use engine state only where no changing condition can
+  skip them. In skipped code they read the history of a slot, as above. `W0004`
   warns at such sites exactly as for the slot-based functions, and a site
   inside a `var` initializer advances exactly once — **verified by tests**
   `ta_engine_state_freezes_when_its_branch_does_not_execute`
