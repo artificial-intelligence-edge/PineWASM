@@ -6870,10 +6870,137 @@ fn str_upper_lower_are_ascii_only() {
 }
 
 #[test]
+fn str_trim_only_removes_ascii_space_and_controls_at_the_edges() {
+    let program = compile(
+        r#"//@version=6
+indicator("Trim")
+text = input.string("ab")
+plot(str.length(str.trim(text)))
+plot(str.trim(text) == "ab" ? 1 : 0)
+"#,
+    );
+    let data = data_from_close(&[1.0]);
+    let check = |text: String, length: f64, same: bool| {
+        let mut options = RunOptions::default();
+        options.inputs.insert(
+            program.inputs[0].id,
+            pinewasm_hir::InputValue::String(text.clone()),
+        );
+        let out = run(&program, &data, &options);
+        assert!(out.errors.is_empty(), "{text:?}: {:?}", out.errors);
+        assert_eq!(floats(&out.plots[0].values), [Some(length)], "{text:?}");
+        assert_eq!(
+            floats(&out.plots[1].values),
+            [Some(f64::from(same))],
+            "{text:?}"
+        );
+    };
+    for c in (0..=32u8).chain([127]).map(char::from) {
+        check(format!("{c}{c}ab{c}"), 2.0, true);
+        check(format!("a{c}b"), 3.0, false);
+        check(c.to_string(), 0.0, false);
+    }
+    for c in ['\u{85}', '\u{a0}', '\u{2003}', '\u{3000}'] {
+        check(format!(" {c}ab{c} "), 4.0, false);
+    }
+}
+
+#[test]
 fn str_trim_strips_ascii_whitespace() {
     assert_eq!(str_eq_check("str.trim(\"  hi \t\")", "hi"), Some(1.0));
     // Interior whitespace is preserved.
     assert_eq!(str_eq_check("str.trim(\" a b \")", "a b"), Some(1.0));
+}
+
+#[test]
+fn str_replace_empty_targets_progress_at_unicode_boundaries() {
+    for (source, expected) in [
+        ("", "."),
+        ("abc", ".a.b.c."),
+        ("é💡", ".é.💡."),
+        ("a\u{301}", ".a.\u{301}."),
+    ] {
+        assert_eq!(
+            crate::str_replace_all(source, "", "."),
+            Value::String(expected.into())
+        );
+        for (occurrence, (at, _)) in source
+            .char_indices()
+            .chain([(source.len(), '\0')])
+            .enumerate()
+        {
+            let mut inserted = source.to_owned();
+            inserted.insert(at, '.');
+            assert_eq!(
+                crate::str_replace_nth(source, "", ".", occurrence as f64),
+                Value::String(inserted)
+            );
+        }
+        for occurrence in [-1.0, (source.chars().count() + 1) as f64, i64::MAX as f64] {
+            assert_eq!(
+                crate::str_replace_nth(source, "", ".", occurrence),
+                Value::String(source.into())
+            );
+        }
+    }
+    assert_eq!(
+        str_eq_check(r#"str.replace_all("a❤b", "", ".")"#, ".a.❤.b."),
+        Some(1.0)
+    );
+    assert_eq!(
+        str_eq_check(r#"str.replace("a❤b", "", ".", 2)"#, "a❤.b"),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn str_replace_empty_targets_are_charged_before_allocation() {
+    use pinewasm_hir::PureFunc;
+    let program = compile("indicator('S')\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let mut args = ["é💡", "", "❤"].map(|s| Value::String(s.into())).to_vec();
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplaceAll, &args),
+        Some(15)
+    );
+    args.push(Value::Int(2));
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplace, &args),
+        Some(9)
+    );
+    args[3] = Value::Int(i64::MAX);
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplace, &args),
+        Some(6)
+    );
+    // Nine input bytes cost eight units beyond dispatch. All fifteen
+    // output bytes must fit before a single one is allocated.
+    let mut budget = 22;
+    let before = vm.string_bytes_allocated;
+    let failure = vm
+        .charge_pure_string_work(PureFunc::StrReplaceAll, &args[..3], 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(failure.kind, RuntimeErrorKind::InstructionLimitExceeded);
+    assert_eq!(vm.string_bytes_allocated, before);
+    let mut budget = 23;
+    assert_eq!(
+        vm.charge_pure_string_work(PureFunc::StrReplaceAll, &args[..3], 0, &mut budget)
+            .unwrap(),
+        Some(15)
+    );
+    assert_eq!(budget, 0);
+    assert_eq!(vm.string_bytes_allocated, before + 15);
+    let large = "x".repeat(500_000);
+    assert_eq!(crate::str_replace_all("a", "", &large), Value::Na);
+    assert_eq!(
+        crate::str_replace_nth(&large, "", &large, 0.0),
+        Value::String("x".repeat(1_000_000))
+    );
+    assert_eq!(
+        crate::str_replace_nth(&large, "", &"x".repeat(500_001), 0.0),
+        Value::Na
+    );
 }
 
 #[test]
@@ -6990,6 +7117,93 @@ fn str_match_returns_first_regex_match() {
     );
     // Absent -> empty string.
     assert_eq!(str_eq_check("str.match(\"hello\", \"z+\")", ""), Some(1.0));
+}
+
+#[test]
+fn str_match_quotes_literal_regions_without_disabling_surrounding_patterns() {
+    for (expr, expected) in [
+        (r#"str.match("abc123", "\\Qabc\\E")"#, "abc"),
+        (r#"str.match("a[^abc]b", "\\Q[^abc]\\E")"#, "[^abc]"),
+        (r#"str.match("x<A&B>y", "\\Q<A&B>\\E")"#, "<A&B>"),
+        (r#"str.match("abc", "\\Q.\\E")"#, ""),
+        (r#"str.match("aaa.bbb", "\\Qa.b\\E+")"#, "a.bbb"),
+        (r#"str.match("a.b[1]", "(?<=a)\\Q.\\E.\\Q[1]\\E")"#, ".b[1]"),
+        (r#"str.match("x a # ☃", "(?x)\\Q a # ☃\\E")"#, " a # ☃"),
+        (r#"str.match("aa2", "(a)\\1\\Q2\\E")"#, "aa2"),
+        (r#"str.match("---", "[\\Q]-^\\E]+")"#, "---"),
+    ] {
+        assert_eq!(str_eq_check(expr, expected), Some(1.0), "{expr}");
+    }
+}
+
+#[test]
+fn str_match_respects_escaped_backslashes_and_literal_quote_boundaries() {
+    let program = compile("indicator(\"S\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).expect("small VM state");
+    let mut budget = u64::MAX;
+    for (source, pattern, expected) in [
+        (r"\Qabc\E", r"\\Qabc\\E", r"\Qabc\E"),
+        (r"\.abc", r"\\\Q.\E", r"\."),
+        (r"\", r"\Q\\E", r"\"),
+        (r"\E", r"\Q\E\\E\Q\E", r"\E"),
+        (r"a\Qb", r"\Qa\Qb\E", r"a\Qb"),
+        ("ab.", r"\Qb.", "b."),
+        ("a", r"\Q\Ea", "a"),
+    ] {
+        let args = [Value::String(source.into()), Value::String(pattern.into())];
+        assert_eq!(
+            vm.call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+                .unwrap(),
+            Value::String(expected.into()),
+            "{pattern}"
+        );
+    }
+    let args = [Value::String(String::new()), Value::String(r"\E".into())];
+    let err = vm
+        .call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Unsupported);
+}
+
+#[test]
+fn str_match_bounds_translated_patterns_and_only_charges_cache_misses() {
+    let program = compile("indicator(\"S\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).expect("small VM state");
+    let mut budget = u64::MAX;
+    let pattern = format!(
+        r"\Q{}\E",
+        "+".repeat(crate::MAX_REGEX_PATTERN_BYTES / 2 + 1)
+    );
+    let oversized = [Value::String(String::new()), Value::String(pattern)];
+    let err = vm
+        .call_pure(PureFunc::StrMatch, &oversized, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
+    assert_eq!(vm.string_bytes_allocated, 0);
+    assert!(vm.regex_memo.is_empty());
+
+    let pattern = r"\Q.+\E";
+    let args = [Value::String(String::new()), Value::String(pattern.into())];
+    // One translation, the two builder copies and the original memo key.
+    let needed = 3 * r"\.\+".len() + pattern.len();
+    for _ in 0..2 {
+        vm.call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+            .unwrap();
+        assert_eq!(vm.string_bytes_allocated, needed);
+        assert_eq!(vm.regex_memo_bytes, pattern.len());
+    }
+    let options = RunOptions {
+        max_string_bytes_per_run: needed - 1,
+        ..RunOptions::default()
+    };
+    let mut limited = crate::Vm::new(&program, &data, &options).expect("small VM state");
+    let err = limited
+        .call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
+    assert!(limited.regex_memo.is_empty());
 }
 
 #[test]
@@ -7380,10 +7594,9 @@ fn unit_str_replace_nth_selects_occurrence() {
         crate::str_replace_nth("a.a.a", ".", "-", 1.0),
         Value::String("a.a-a".into())
     );
-    // Empty target is a no-op.
     assert_eq!(
         crate::str_replace_nth("abc", "", "-", 0.0),
-        Value::String("abc".into())
+        Value::String("-abc".into())
     );
     // A replacement that would blow past the size cap refuses rather than
     // growing without bound — but only when a match is actually found.
@@ -10675,6 +10888,54 @@ fn array_abs_builds_new_array() {
                plot(array.sum(b) + array.get(a, 0))\n";
     // sum(b)=12, get(a,0)=-3 -> 9.
     assert_eq!(run_plot(src, &[1.0]), vec![Some(9.0)]);
+}
+
+#[test]
+fn array_standardize_returns_a_new_empty_array_without_observations() {
+    for input in [
+        "array.new_float(0)",
+        "array.new_float(3, na)",
+        "array.new_int(3, na)",
+    ] {
+        let source = format!(
+            r#"indicator("Standardize")
+a = {input}
+before = a.size()
+b = array.standardize(a)
+empty = b.size()
+b.push(7.5)
+plot(empty)
+plot(a.size() - before)
+plot(b.get(0))
+"#
+        );
+        let result = run_outcome(&source, &[1.0, 2.0], &RunOptions::default());
+        assert!(result.errors.is_empty(), "{input}: {:?}", result.errors);
+        for (plot, expected) in result.plots.iter().zip([0.0, 0.0, 7.5]) {
+            assert_eq!(floats(&plot.values), vec![Some(expected); 2], "{input}");
+        }
+        assert_eq!(result.plots.len(), 3);
+    }
+}
+
+#[test]
+fn array_standardize_keeps_positions_when_observations_are_present() {
+    let result = run_outcome(
+        r#"indicator("Positions")
+a = array.from(2.0, float(na), 4.0)
+b = a.standardize()
+plot(b.size())
+plot(b.get(0))
+plot(b.get(1))
+plot(b.get(2))
+plot(array.standardize(array.new_float(3, 1.0)).size())
+"#,
+        &[1.0],
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let actual: Vec<_> = result.plots.iter().map(|p| floats(&p.values)[0]).collect();
+    assert_eq!(actual, [Some(3.0), Some(-1.0), None, Some(1.0), Some(3.0)]);
 }
 
 #[test]
