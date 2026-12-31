@@ -75,7 +75,7 @@ Computed from the rows below (one row = one feature; recount when editing).
 | 2.21 `log.*` | 0 | 3 | 0 | 0 | 3 |
 | 2.22 `ticker.*` | 0 | 1 | 0 | 8 | 9 |
 | 2.23 `barstate.*` | 0 | 0 | 0 | 7 | 7 |
-| 2.24 `syminfo.*` | 0 | 1 | 0 | 26 | 27 |
+| 2.24 `syminfo.*` | 0 | 1 | 0 | 27 | 28 |
 | 2.25 `timeframe.*` | 0 | 4 | 0 | 10 | 14 |
 | 2.26 `session.*` | 0 | 7 | 0 | 2 | 9 |
 | 2.27 `dayofweek.*` | 0 | 0 | 0 | 7 | 7 |
@@ -83,7 +83,7 @@ Computed from the rows below (one row = one feature; recount when editing).
 | 2.29 Misc constant namespaces | 0 | 0 | 0 | 39 | 39 |
 | 2.30 Newer v6 namespaces | 0 | 3 | 0 | 17 | 20 |
 | 3. Runtime idiosyncrasies | 0 | 1 | 0 | 13 | 14 |
-| **Total** | **0** | **134** | **3** | **693** | **830** |
+| **Total** | **0** | **134** | **3** | **694** | **831** |
 
 The counts describe evidence coverage for the scope stated in each row; they are not a
 percentage-complete or overall coverage score. The partial rows identify concrete
@@ -245,7 +245,7 @@ builtin.
 | `na(x)` function | partial | [`na_function_on_history_and_literals`](../crates/pinewasm_vm/src/tests.rs), [`na_function_accepts_nullable_scalar_types_and_returns_bool`](../crates/pinewasm_semantics/src/tests.rs) | Numeric missing values and empty strings return true. Boolean operands are rejected at all qualifiers; numeric results are at least simple, other results series. Remaining type exclusions and runtime cross-products are unverified; see local regression tests. |
 Omitted color replacement is transparent black. Consumer delivery and complete independent combinations remain open; see local regression tests. |
 | `fixnan(x)` | partial | [`fixnan_carries_the_last_non_na_value`](../crates/pinewasm_vm/src/tests.rs), [`fixnan_integer_source_carries_integer_values`](../crates/pinewasm_vm/src/tests.rs), [`fixnan_preserves_integer_source_type`](../crates/pinewasm_semantics/src/tests.rs), [`ta_engine.pine`](../tests/compile-pass/ta_engine.pine) | Stateful: replaces `na` with the last non-na value seen at the call site; `na` until one exists. Integer and float sources retain their static result type, and ordinary integer values carry forward correctly. The engine still transports numeric sources in an `f64` cell, so integers above 2^53 can lose precision; exact full-range integer precision is not yet guaranteed. Engine-backed (`CALL_TA`; see `docs/ir.md`). |
-| `nz(x[, replacement])` | partial | [`nz_replaces_na_per_type`](../crates/pinewasm_vm/src/tests.rs), [`nz_default_replacement_is_typed_zero`](../crates/pinewasm_semantics/src/tests.rs), [`nz_replacement_type_mismatch_is_e0221`](../crates/pinewasm_semantics/src/tests.rs), [`na_and_nz.pine`](../tests/compile-pass/na_and_nz.pine) | Behavior and limitations are covered by the linked local regression tests. |
+| `nz(x[, replacement])` | partial | [`nz_replaces_na_per_type`](../crates/pinewasm_vm/src/tests.rs), [`nz_default_replacement_is_typed_zero`](../crates/pinewasm_semantics/src/tests.rs), [`nz_replacement_type_mismatch_is_e0221`](../crates/pinewasm_semantics/src/tests.rs), [`na_and_nz.pine`](../tests/compile-pass/na_and_nz.pine), [`nz_v6_color_default_and_bare_literal_inference`](../crates/pinewasm_vm/src/tests.rs), [`nz_v6_color_and_literal_inference`](../crates/pinewasm_semantics/src/tests.rs), [`nz_v6_color_defaults_match_compiled_wasm`](../crates/pinewasm_aot/tests/differential.rs) | For a missing numeric value the default is zero of the inferred numeric type. For a missing color it is fully transparent black (red, green and blue all 0, transparency 100). This is a present color, so `na(nz(c))` is false. An explicit color replacement such as `nz(c, color.red)` supplies the fallback instead. Mixing a color and a number gives `E0221`. |
 
 ### 1.9 Series & history
 
@@ -1197,14 +1197,20 @@ PineWASM provides a `simple` and a `series` overload of every `ticker.*` functio
 | `barstate.isfirst` | verified | [`barstate_truth_table`](../crates/pinewasm_vm/src/tests.rs) | True only on `bar_index == 0`. |
 | `barstate.ishistory` | verified | [`barstate_truth_table`](../crates/pinewasm_vm/src/tests.rs) | True on a committed historical bar, false on the open realtime bar's executions. |
 | `barstate.islast` | verified | [`barstate_truth_table`](../crates/pinewasm_vm/src/tests.rs), [`barstate_historical_only`](../crates/pinewasm_vm/src/tests.rs) | The last bar of the run — the realtime bar when a realtime segment exists, else the last historical bar. With a realtime segment the last historical bar is NOT `islast` (it is `islastconfirmedhistory`). |
-| `barstate.islastconfirmedhistory` | verified | [`barstate_truth_table`](../crates/pinewasm_vm/src/tests.rs), [`barstate_historical_only`](../crates/pinewasm_vm/src/tests.rs) | The last historical bar once a realtime segment exists; always false for a history-only run (**assumed** boundary reading, pinned by test). |
+| `barstate.islastconfirmedhistory` | verified | [`barstate_truth_table`](../crates/pinewasm_vm/src/tests.rs), [`barstate_historical_only`](../crates/pinewasm_vm/src/tests.rs), [`barstate_historical_guard_emits_terminal_polyline`](../crates/pinewasm_vm/src/tests.rs) | True on the final historical bar. In a history-only run that bar is also `barstate.islast`. When realtime ticks follow, the last historical bar precedes the first realtime bar. |
 | `barstate.isnew` | verified | [`barstate_truth_table`](../crates/pinewasm_vm/src/tests.rs) | First execution of a bar — every historical bar and the realtime bar's opening tick. |
 | `barstate.isrealtime` | verified | [`barstate_truth_table`](../crates/pinewasm_vm/src/tests.rs) | The inverse of `ishistory` — true only while executing the realtime bar. |
 
 ### 2.24 `syminfo.*`
 
 <details>
-<summary>Variables (all verified; `syminfo.ticker`/`syminfo.tickerid` are the feed-alias tokens for `request.security`)</summary>
+<summary>Symbol variables and host defaults</summary>
+
+The values below describe the metadata PineWASM reads from the host and
+the defaults it uses for missing fields. For example, an unavailable
+`syminfo.isin` gives an empty string while an unavailable
+`syminfo.current_contract` gives `na`. The chart symbol aliases in
+`request.security` are covered [separately](runtime.md#requestsecurity-and-secondary-contexts).
 
 | Feature | Status | Tests | Notes |
 |---|---|---|---|
@@ -1213,6 +1219,7 @@ PineWASM provides a `simple` and a `series` overload of every `ticker.*` functio
 | `syminfo.currency` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`); the test asserts the default and a host-supplied `"USD"`. |
 | `syminfo.description` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`). |
 | `syminfo.industry` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`). |
+| `syminfo.isin` | verified | [`isin_uses_host_value_and_empty_unavailable_default`](../crates/pinewasm_vm/src/tests.rs), [`isin_host_string_matches_compiled_wasm`](../crates/pinewasm_aot/tests/differential.rs) | Reads the host's ISIN string. The default is `""`. |
 | `syminfo.main_tickerid` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`). |
 | `syminfo.current_contract` | verified | [`syminfo_current_contract_is_the_hosts_contract_or_na`](../crates/pinewasm_compiler/tests/v6_rejected_forms.rs) | Host-or-default `simple string`: the host's `current_contract`, or `na` when it supplies none. |
 | `syminfo.mincontract` | verified | [`syminfo_numeric_reads_defaults`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default float (default `1.0`). |
@@ -1239,6 +1246,11 @@ PineWASM provides a `simple` and a `series` overload of every `ticker.*` functio
 </details>
 
 ### 2.25 `timeframe.*`
+
+By default, the period is `1D` and the multiplier is 1. On a `30S` chart the
+multiplier is 30 and both `isseconds` and `isintraday` are true.
+The [predicate tests](../crates/pinewasm_vm/src/tests.rs) also check
+`isminutes` on `5`, `isweekly` on `1W` and `ismonthly` on `3M`.
 
 | Feature | Status | Tests | Notes |
 |---|---|---|---|
