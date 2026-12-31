@@ -2392,15 +2392,7 @@ impl<'r> Analyzer<'r> {
                 continue;
             };
             if let Some(&first) = seen.get(decl.alias.name.as_str()) {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        codes::E0243,
-                        format!("import alias `{}` is already used", decl.alias.name),
-                    )
-                    .with_label(decl.span, "reused here")
-                    .with_label(first, "first bound here")
-                    .with_note("each import must bind a distinct alias"),
-                );
+                self.diagnostics.push(repeated_import_alias(decl, first));
                 continue;
             }
             seen.insert(decl.alias.name.as_str(), decl.span);
@@ -2425,6 +2417,18 @@ pub fn unresolved_import(decl: &ast::ImportDecl) -> Diagnostic {
         decl.span,
         "the library is not in the provided source map; imports never reach the network",
     )
+}
+
+/// The error (`E0243`) for an `import` whose alias the import at `first` in the
+/// same source already has. Reported like [`unresolved_import`].
+pub fn repeated_import_alias(decl: &ast::ImportDecl, first: Span) -> Diagnostic {
+    Diagnostic::error(
+        codes::E0243,
+        format!("import alias `{}` is already used", decl.alias.name),
+    )
+    .with_label(decl.span, "reused here")
+    .with_label(first, "first bound here")
+    .with_note("each import must bind a distinct alias")
 }
 
 /// Validate parameter declaration rules shared by local scripts and imported

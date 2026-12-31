@@ -2071,6 +2071,23 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_used_twice_inside_a_library_marks_the_script_import() {
+        let twice = "import me/K/1 as k\nimport me/M/1 as k\nexport g() => k.f()\n";
+        let f = "export f() => 1\n";
+        let analysis = with_libraries(
+            IMPORTS_L,
+            &[("me/L/1", twice), ("me/K/1", f), ("me/M/1", f)],
+        );
+        assert_eq!(
+            script_errors(&analysis),
+            [(
+                "error in library `me/L/1`: import alias `k` is already used",
+                "import me/L/1 as l"
+            )]
+        );
+    }
+
+    #[test]
     fn the_direct_import_of_a_library_is_marked_before_an_indirect_one() {
         let script = "//@version=6\nindicator(\"T\")\nimport me/A/1 as a\nimport me/L/1 as l\nplot(a.g() + l.g())\n";
         let a = "import me/L/1 as l\nexport g() => l.g()\n";
