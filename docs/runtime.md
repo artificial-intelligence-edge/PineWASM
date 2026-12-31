@@ -3129,6 +3129,12 @@ differ: on an `na` drawing id they return `na`.
 scans the footprint's rows and returns the first `volume_row` whose
 `[down_price, up_price]` range contains `price`, or `na`.
 
+Every accessor can be called as a function or as a method of its object:
+`fp.poc().up_price()` is `volume_row.up_price(footprint.poc(fp))`, and
+`fp.get_row_by_price(price)` leaves out only the `id`. Both forms give the same
+values and runtime errors. A method that the script declares for the type wins over
+the built-in one.
+
 **Host-table backed.** The VM reads the per-bar sample from the optional table
 `MarketData::footprint_data: HashMap<String, Vec<Option<HostFootprint>>>`, keyed
 by the selector. A **missing** key or a `null`/absent bar entry (the default)
@@ -3143,7 +3149,7 @@ If several rows qualify, POC prefers the greatest finite total volume,
 VAH prefers a matching upper edge and VAL prefers a matching lower edge.
 Host order breaks ties. An unmatched level returns `na`. Guard it with
 `na()` before reading a field. For example, use
-`na(p) ? na : volume_row.up_price(p)` with `p = footprint.poc(fp)`.
+`na(p) ? na : p.up_price()` with `p = fp.poc()`.
 Cached programs using `BUILD_FOOTPRINT` keep their numeric fields.
 
 No real order-flow feed is involved — data sourcing stays a host concern. The

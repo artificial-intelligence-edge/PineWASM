@@ -3,6 +3,9 @@
 //! pure-builtin / `timestamp` call families.
 
 use crate::*;
+use pinewasm_hir::footprint::{
+    FOOTPRINT_FIELDS, FOOTPRINT_TYPE, VOLUME_ROW_FIELDS, VOLUME_ROW_TYPE,
+};
 use pinewasm_hir::TickerFunc;
 
 /// Resolve the fast path for a user-function call with exactly one collected
@@ -187,7 +190,9 @@ impl<'r> Analyzer<'r> {
     }
 
     /// A method on an object receiver with no user-defined method of that
-    /// name. `obj.copy()` is the method form of `Type.copy(obj)`; any
+    /// name. `obj.copy()` is the method form of `Type.copy(obj)`, and a
+    /// `footprint` or `volume_row` accessor called on its object is the method
+    /// form of the namespace call (`fp.poc()` is `footprint.poc(fp)`). Any
     /// other name is an unknown method.
     fn object_method_fallback(
         &mut self,
@@ -198,23 +203,36 @@ impl<'r> Analyzer<'r> {
         callee: &ast::Ident,
         span: Span,
     ) -> HirExpr {
+        let receiver = ast::CallArg {
+            name: None,
+            value: ast::Expr::Ident(ast::Ident {
+                name: receiver.to_string(),
+                span: callee.span,
+            }),
+            span: callee.span,
+        };
         if method == "copy" && args.is_empty() {
-            let receiver = ast::CallArg {
-                name: None,
-                value: ast::Expr::Ident(ast::Ident {
-                    name: receiver.to_string(),
-                    span: callee.span,
-                }),
+            return self.analyze_object_copy(type_name, &[receiver], span);
+        }
+        if matches!(type_name, FOOTPRINT_TYPE | VOLUME_ROW_TYPE) {
+            let accessor = ast::Ident {
+                name: format!("{type_name}.{method}"),
                 span: callee.span,
             };
-            return self.analyze_object_copy(type_name, &[receiver], span);
+            let mut full_args = Vec::with_capacity(args.len() + 1);
+            full_args.push(receiver);
+            full_args.extend_from_slice(args);
+            if let Some(result) = self.analyze_footprint_call(&accessor, &full_args, span) {
+                return result;
+            }
         }
         self.unknown_object_method(type_name, method, args, callee, span)
     }
 
     /// Report an unknown method on an object receiver (`E0237`), analyzing the
     /// argument expressions for their own errors and offering a did-you-mean
-    /// over the methods declared for this receiver type.
+    /// over the methods declared for this receiver type and, for a footprint
+    /// object, its built-in accessors.
     pub(crate) fn unknown_object_method(
         &mut self,
         type_name: &str,
@@ -229,10 +247,17 @@ impl<'r> Analyzer<'r> {
         )
         .with_label(callee.span, "unknown method on this object type");
         let methods = &self.methods;
+        let (accessors, row_scan) = match type_name {
+            FOOTPRINT_TYPE => (FOOTPRINT_FIELDS, Some("get_row_by_price")),
+            VOLUME_ROW_TYPE => (VOLUME_ROW_FIELDS, None),
+            _ => (&[][..], None),
+        };
         if let Some(suggestion) = self.suggestions.among(method, || {
             methods
                 .keys()
                 .map(|(ty, name)| (ty == type_name).then_some(name.as_str()))
+                .chain(accessors.iter().map(|accessor| Some(accessor.name)))
+                .chain(row_scan.map(Some))
         }) {
             diag = diag.with_note(format!("did you mean `{suggestion}`?"));
         }

@@ -216,8 +216,9 @@ Notes on the grammar:
   semantic analysis: the namespace form wins whenever the dotted name is
   itself a registered builtin; otherwise, if the prefix resolves to a
   collection variable, it is a method call. An unknown method on a collection
-  receiver is `E0235` (with a did-you-mean over that type's methods); a
-  method-style call on a non-collection value falls through to the normal
+  receiver is `E0235` (with a did-you-mean over that type's methods). Objects
+  have methods too (see [Methods](#methods)). A method-style call on any other
+  value, for whose type no method is declared, falls through to the normal
   unknown-function handling.
 - **`for … in`.** `for element in arr` / `for [index, element] in arr`
   iterates an `array<T>`. It desugars to a counted loop over
@@ -424,7 +425,8 @@ Notes on the grammar:
   `alertcondition`'s `message` may skip `title`, a named `timezone` may skip
   `str.format_time`'s `format`, a single `log.*` argument may be named
   `message` or `formatString`, and the `footprint.*`/`volume_row.*`
-  accessors bind `id` (and `price`). `request.footprint` and a few bespoke
+  accessors bind `id` (and `price`). Called as a method (`fp.poc()`), an
+  accessor takes its object as `id`. `request.footprint` and a few bespoke
   host interfaces remain explicitly positional. The generic
   `array.new<UDT>`, `array.new<MyEnum>` and drawing array constructors bind
   `size` and `initial_value` by name
@@ -1850,6 +1852,11 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   receiver is evaluated once and its type picks the method, exactly as for
   `obj.f(args)`; a receiver of a type with no such method is `E0237`. This
   also works on the right of a tuple destructure (`[a, b] = f(obj)`).
+- **Built-in objects.** The `footprint.*` and `volume_row.*` functions are also
+  methods of their objects: `fp.poc().up_price()` reads
+  `volume_row.up_price(footprint.poc(fp))`. A method that the script or an
+  imported library declares for the type wins over the built-in one
+  ([`a_user_method_wins_over_the_accessor`](../crates/pinewasm_compiler/tests/footprint_methods.rs)).
 - **Dispatch** keys on the receiver's concrete type, so the same method name may
   be declared on two different types without collision (`(type, name)` is the
   key). Overloading one name across arities on the same type is not yet
