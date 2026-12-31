@@ -2067,10 +2067,10 @@ realtime bar when a segment exists, else the last historical bar), `ishistory`
 / `isrealtime` (committed bar vs. the open realtime bar), `isconfirmed` (the
 closing execution of a bar — every historical bar, or a realtime bar's
 `is_bar_close` tick), `isnew` (the first execution of a bar), and
-`islastconfirmedhistory` (the last historical bar once a realtime segment
-exists; **assumed** false for a history-only run — there is no realtime
-frontier). With a realtime segment the last historical bar is
-`islastconfirmedhistory`, not `islast` — the realtime frontier owns `islast`.
+`islastconfirmedhistory` (the last historical bar). In a history-only run,
+both `islast` and `islastconfirmedhistory` are true on the final bar.
+When realtime ticks follow, `islastconfirmedhistory` marks the historical
+bar just before them and `islast` marks the realtime bar.
 
 **Determinism.** The realtime path is as deterministic as the historical one:
 the same tick script produces byte-identical `RunOutcome`s, and `math.random`
