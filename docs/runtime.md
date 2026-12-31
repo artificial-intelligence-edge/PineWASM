@@ -760,7 +760,7 @@ These are more `ReadBuiltin` reads — no new opcode. `BuiltinSeries` gained a
 third type partition, `is_string()`, alongside `is_int()`/`is_bool()`, so the
 resolver and the CSIL validator agree on the string-typed accessors from one
 source of truth. All are **per-run constants** (the same value on every bar)
-except the `session.is*bar*` predicates, which track the run's first/last bar.
+except the `session.is*bar*` predicates, which follow the trading day.
 
 - **`timeframe.*`** derive from `MarketData::timeframe` (default `"1D"`):
   `period`/`main_period` (string, the tf itself), `multiplier` (int, the
@@ -2792,8 +2792,8 @@ values that the same code plots on a chart of that timeframe
   that chart does
   (`the_calendar_of_a_request_is_that_of_a_chart_of_its_timeframe`).
 - **Its session.** `session.isfirstbar`, `session.islastbar` and their `_regular`
-  forms are refused (`E0244`). PineWASM marks the first and the last bar of a run
-  with them, and requested bars are those of many sessions.
+  forms are refused (`E0244`). PineWASM works them out for the chart's bars and does
+  not follow the sessions of the requested bars.
   `timeframe.change("1D")` marks each new day after the first requested day
   (`a_request_cannot_read_which_bar_of_its_session_it_is`).
 - **Its trading day.** With the host's `tradingDay`, a requested bar has the trading

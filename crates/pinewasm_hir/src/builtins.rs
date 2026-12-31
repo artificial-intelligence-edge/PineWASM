@@ -595,8 +595,8 @@ impl BuiltinSeries {
     }
 
     /// Whether this series marks the first or the last bar of a session. PineWASM
-    /// marks those of the run and not of each session, so a request, whose bars are
-    /// those of many sessions, cannot read it.
+    /// works these out for the chart's bars and does not follow the sessions of
+    /// requested bars, so a request cannot read it.
     pub fn marks_session_bar(self) -> bool {
         matches!(
             self,
