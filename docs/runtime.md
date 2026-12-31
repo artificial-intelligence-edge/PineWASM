@@ -1049,9 +1049,7 @@ operations raise three `RuntimeErrorKind`s: `CollectionIndexOutOfBounds`
 `first`/`last`/`pop`/`shift` on an empty array; `get`/`set`/`remove` count a
 negative index from the end, so only an index outside `[-size, size)` fails), `CollectionLimitExceeded` (above), and `NaMethodReceiver` (calling a
 method on an `na` array **or** `na` map — an unassigned collection variable is
-`na`; `map.*` has no index errors, but a lookup on an `na` map is this error). An `na` map *key* is
-not an error, except for a missing `bool` key, which is a `TypeMismatch`
-(see [`na` keys](language-support.md#collections-maps)).
+`na`; `map.*` has no index errors, but a lookup on an `na` map is this error).
 Each is a structured error that aborts the run at that bar (`bars_executed`
 reflects the abort); all three are **verified** (`oob_get_is_structured_error_and_aborts`,
 `oob_set_insert_remove_are_structured_errors`, `pop_on_empty_is_structured_error`,
@@ -1060,6 +1058,8 @@ reflects the abort); all three are **verified** (`oob_get_is_structured_error_an
 A missing (`na`) index is distinct: `array.get` returns `na`, and `array.set`
 leaves the array unchanged, covered by local regression tests and
 `missing_array_index_returns_na_and_makes_set_inert`.
+An `na` map key is not an error either, except for a missing `bool` key, which
+is a `TypeMismatch` (see [`na` keys](language-support.md#collections-maps)).
 
 **Wire format.** A raw handle is meaningless outside its run and never appears
 as a plot value (plots are scalar), so `Ref` serializes to `null` — the same

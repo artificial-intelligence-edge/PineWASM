@@ -5284,13 +5284,18 @@ fn sort_indices(items: &[Value], descending: bool) -> Vec<usize> {
     idx
 }
 
+/// Whether a value is `na` or an empty string, which Pine treats as a missing
+/// string.
+fn missing_or_empty(value: &Value) -> bool {
+    value.is_na() || matches!(value, Value::String(text) if text.is_empty())
+}
+
 /// Comparison for the sort functions. na elements and empty strings sort as
 /// the greatest values. Numbers compare
 /// numerically and strings by code point; `descending` reverses the order.
 fn sort_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let missing = |v: &Value| v.is_na() || matches!(v, Value::String(s) if s.is_empty());
-    let ord = match (missing(a), missing(b)) {
+    let ord = match (missing_or_empty(a), missing_or_empty(b)) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
@@ -5338,9 +5343,10 @@ fn values_equal(a: &Value, b: &Value) -> bool {
 }
 
 /// Whether two map keys name the same pair. `na` is one key of its own, so it
-/// matches `na` here, unlike in [`values_equal`] and in the script's `==`.
+/// matches `na` here, unlike in [`values_equal`] and in the script's `==`. An
+/// empty string is a missing string, so it is that same key.
 fn same_map_key(a: &Value, b: &Value) -> bool {
-    (a.is_na() && b.is_na()) || values_equal(a, b)
+    (missing_or_empty(a) && missing_or_empty(b)) || values_equal(a, b)
 }
 
 /// Count a float's Display representation without allocating the temporary
@@ -10740,7 +10746,7 @@ impl Vm {
         if key.is_na() && key_ty == ElemType::Bool {
             return Err(self.fail(
                 RuntimeErrorKind::TypeMismatch,
-                "map key must not be `na`".to_string(),
+                "a `bool` map key must not be `na`".to_string(),
                 pc,
             ));
         }

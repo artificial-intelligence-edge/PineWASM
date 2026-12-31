@@ -143,17 +143,75 @@ fn a_map_loop_that_writes_values_reads_the_na_key_from_its_snapshot() {
 }
 
 #[test]
-fn an_empty_string_and_na_are_two_keys() {
-    // `na("")` is true, but `""` is a string that equals itself, so it stays
-    // the key it was before `na` could be one.
-    let body = "m = map.new<string, int>()\n\
-                m.put(\"\", 1)\n\
-                plot(m.contains(na) ? 1 : 0)\n\
-                m.put(na, 2)\n\
-                plot(m.size())\n\
-                plot(m.get(\"\"))\n\
-                plot(m.get(na))\n";
-    assert_eq!(first(body), [0, 2, 1, 2]);
+fn an_empty_string_and_na_are_the_same_key() {
+    // The first and the second key of one pair: `na`, its cast to a string
+    // (an empty string) and a literal empty string, in every order. A blank is
+    // another key.
+    let keys = ["missing", "string(na)", "\"\""];
+    for first_key in keys {
+        for second_key in keys {
+            let body = format!(
+                "string missing = na\n\
+                 m = map.new<string, int>()\n\
+                 plot(m.put({first_key}, 5))\n\
+                 plot(m.get({second_key}))\n\
+                 plot(m.contains({second_key}) ? 1 : 0)\n\
+                 m.put(\" \", 9)\n\
+                 plot(m.put({second_key}, 6))\n\
+                 plot(m.size())\n\
+                 plot(m.get({first_key}))\n\
+                 d = map.new<string, int>()\n\
+                 d.put({second_key}, 1)\n\
+                 d.put_all(m)\n\
+                 plot(d.size() * 10 + d.get({second_key}))\n\
+                 plot(m.remove({second_key}))\n\
+                 plot(m.contains({first_key}) ? 1 : 0)\n\
+                 plot(m.size())\n"
+            );
+            assert_eq!(
+                first(&body),
+                [-1, 5, 1, 5, 2, 6, 26, 6, 0, 1],
+                "{first_key} then {second_key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_missing_string_key_reads_back_as_first_stored() {
+    // A later `put` replaces the value, not the key. An empty string equals an
+    // empty string; `na` equals nothing.
+    let body = "string missing = na\n\
+                a = map.new<string, int>()\n\
+                a.put(\"\", 1)\n\
+                a.put(missing, 2)\n\
+                b = map.new<string, int>()\n\
+                b.put(missing, 1)\n\
+                b.put(\"\", 2)\n\
+                plot(a.keys().get(0) == \"\" ? 1 : 0)\n\
+                plot(b.keys().get(0) == \"\" ? 1 : 0)\n\
+                plot(na(a.keys().get(0)) and na(b.keys().get(0)) ? 1 : 0)\n\
+                plot(a.size() * 10 + b.size())\n";
+    assert_eq!(first(body), [1, 0, 1, 11]);
+}
+
+#[test]
+fn an_enum_member_with_an_empty_title_is_not_the_na_key() {
+    let source = "//@version=6\nindicator(\"M\")\nenum Signal\n    a = \"\"\n    b\n\
+                  m = map.new<Signal, int>()\n\
+                  m.put(Signal.a, 1)\n\
+                  m.put(na, 2)\n\
+                  plot(m.size())\n\
+                  plot(m.get(Signal.a))\n\
+                  plot(m.get(na))\n";
+    let outcome = run(
+        &compile(source),
+        &data_from_close(&[1.0]),
+        &RunOptions::default(),
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let rows = outcome.plots.iter().map(|plot| floats(&plot.values)[0]);
+    assert_eq!(rows.collect::<Vec<_>>(), [2.0, 1.0, 2.0].map(Some));
 }
 
 #[test]
@@ -221,6 +279,9 @@ fn a_missing_bool_key_still_stops_the_run() {
         let outcome = outcome(&body, 1, &RunOptions::default());
         assert_eq!(outcome.errors.len(), 1, "{call}: {:?}", outcome.errors);
         assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::TypeMismatch);
-        assert_eq!(outcome.errors[0].message, "map key must not be `na`");
+        assert_eq!(
+            outcome.errors[0].message,
+            "a `bool` map key must not be `na`"
+        );
     }
 }

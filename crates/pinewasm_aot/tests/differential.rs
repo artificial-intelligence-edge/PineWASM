@@ -15515,6 +15515,25 @@ fn a_map_finds_its_na_key_natively() {
 }
 
 #[test]
+fn a_map_finds_its_na_string_key_under_an_empty_string_natively() {
+    // One pair, stored under `""`, read and replaced through `na` and
+    // `string(na)`.
+    map_element_case(
+        "empty string and na key",
+        "string k = na\n\
+         m = map.new<string, int>()\n\
+         m.put(\"\", 3)\n\
+         plot(m.get(k))\n\
+         plot(m.put(string(na), 7))\n\
+         plot(m.put(k, 8))\n\
+         plot(m.size())\n\
+         plot(m.remove(\"\"))\n\
+         plot(m.contains(k) ? 1 : 0)\n",
+        &[3.0, 3.0, 7.0, 1.0, 8.0, 0.0],
+    );
+}
+
+#[test]
 fn map_held_in_an_object_field_keeps_element_types_natively() {
     // The map handle travels through a UDT field (NewObject, GetField).
     map_element_case(

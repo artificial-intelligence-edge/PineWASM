@@ -765,7 +765,7 @@ observable), `var` maps persist across bars, and calling a method on an `na` map
 is a structured runtime error. Maps are **insertion-ordered** — `map.keys()` and
 `map.values()` return arrays in insertion order (verified). Keys are scalar
 value types (float/int/bool/string/color) or enum types. `na` is one key of its
-own for every key type except `bool`
+own for every key type except `bool`, and an empty string is that same key
 ([`an_na_key_is_found_replaced_and_removed_like_any_key`](../crates/pinewasm_vm/src/tests/map_na_keys.rs)). Values accept those same
 scalar or enum types. Object values require the generic form: a user-defined type
 (`map.new<K, MyType>()`, value-tested by

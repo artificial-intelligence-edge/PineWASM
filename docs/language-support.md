@@ -3132,14 +3132,16 @@ and `put_all` find it like any other key, and `keys` and a `for...in` loop
 return it in its place. The Pine manual allows
 [`na` as a key of a map with enum keys](https://www.tradingview.com/pine-script-docs/language/enums/#collecting-enum-members).
 PineWASM uses the same rule for `int`, `float`, `string` and `color` keys; that
-part is **assumed**. An empty string is a different key from `na`, although
-`na("")` is `true` (**assumed**). The `==` operator and `array.indexof` still do
+part is **assumed**. An empty string and an `na` string are the same key, because
+the Pine reference describes an `na` string as
+[the same as `""`](https://www.tradingview.com/pine-script-reference/v6/#type_string).
+`keys` and a loop return whichever of the two was stored first. The `==` operator and `array.indexof` still do
 not match `na` with `na`. A Pine `bool` has no `na`: a literal `na` for a `bool`
 key is `E0220`. A `bool` that is missing at run time, for example from
 `map.get` with an absent key, stops the run with a `TypeMismatch` error
 ([`an_na_enum_key_counts_as_a_pair_of_its_own`](../crates/pinewasm_vm/src/tests/map_na_keys.rs),
 [`an_na_key_is_found_replaced_and_removed_like_any_key`](../crates/pinewasm_vm/src/tests/map_na_keys.rs),
-[`an_empty_string_and_na_are_two_keys`](../crates/pinewasm_vm/src/tests/map_na_keys.rs),
+[`an_empty_string_and_na_are_the_same_key`](../crates/pinewasm_vm/src/tests/map_na_keys.rs),
 [`a_missing_bool_key_still_stops_the_run`](../crates/pinewasm_vm/src/tests/map_na_keys.rs),
 [`a_map_finds_its_na_key_natively`](../crates/pinewasm_aot/tests/differential.rs)).
 
