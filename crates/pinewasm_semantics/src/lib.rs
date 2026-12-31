@@ -675,6 +675,9 @@ struct Analyzer<'r> {
     /// qualifier. Global-only calls (`plot`, `hline`, `alertcondition`, ...)
     /// may not appear there.
     ternary_operand_depth: u32,
+    /// Depth of operands of `and` and `or` being analyzed, on either side.
+    /// `plot` and `hline` may not appear there either.
+    logical_operand_depth: u32,
     /// Depth of ternary arms, right sides of `and`/`or` and conditions of
     /// later `switch` arms being analyzed, whatever decides them: a call
     /// there may be skipped.
@@ -1454,6 +1457,7 @@ impl<'r> Analyzer<'r> {
             builtin_reads: HashMap::new(),
             ternary_branch_depth: 0,
             ternary_operand_depth: 0,
+            logical_operand_depth: 0,
             conditional_operand_depth: 0,
             repeated_operand_depth: 0,
             conditional_stateful_context: None,

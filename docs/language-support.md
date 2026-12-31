@@ -1337,9 +1337,9 @@ Each branch body is an indented block. `else if` chains desugar to an
 - Redeclaring within the *same* scope is `E0211` (see above).
 - Name lookup searches scopes innermost-first.
 - Plot-family calls and `alertcondition()` are global-scope-only. Using one in
-  an `if` branch, loop, or user function, or a `plot()`/`hline()` call as a
-  ternary operand, is `E0254`; compute a conditional series locally and pass
-  that value to one top-level plot call.
+  an `if` branch, loop, or user function, or a `plot()`/`hline()` call in a
+  branch of a ternary or in an operand of `and` or `or`, is `E0254`; compute a
+  conditional series locally and pass that value to one top-level plot call.
 - A scope may declare at most 1,000 variables, and a script may use at most 64
   plot counts (one per plotted value series, plus one per color argument in
   the series form; see the [coverage matrix](pine-v6-coverage.md)). Going over
@@ -2764,7 +2764,7 @@ Signatures (nuances not pinned by tests are marked *assumed*):
 
 | Function | Result | Notes |
 |---|---|---|
-| `na(value)` | `bool` | True iff `value` is `na`; accepts any value type; never `na` itself. |
+| `na(value)` | `bool` | True iff `value` is `na`; accepts any value type except `bool`, `plot` and `hline` (`E0205`); never `na` itself. |
 | `nz(source)` | source's type | `na` replaced by the typed zero: `0`, `0.0`, or `false`. `source` must be int, float, or bool (`E0205`). |
 | `nz(source, replacement)` | source's type | `na` replaced by `replacement`, which must match the source's type — mixed int/float widens both to float; any other mix is `E0221`. |
 | `math.abs(x)` | int → int, float → float | Checked: `math.abs` of the most negative int is `na`. |
@@ -3326,7 +3326,7 @@ assignment.
 | E0251 | error | A `strategy.risk.*` argument cannot be evaluated ahead of the script. Either it is too large: with the variables it reads replaced by the expressions that define them, it has more than 4096 expression nodes or 256 nested levels, or the risk arguments of the script have more than 262144 nodes together. Or it has no single value: it stands in a loop and reads a variable that the same loop changes |
 | E0252 | error | The compiler cannot prove that a persistent value or request control is fixed before a metadata or other weak-qualified consumer. A possible later write can reach an earlier read across executions. This is a local compiler limitation, not a claim that the script is invalid; data and per-bar paint keep their runtime meaning. |
 | E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,000 variables declared in one scope. |
-| E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call as a ternary operand |
+| E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call in a branch of a ternary or in an operand of `and` or `or` |
 | E9999 | error | Internal compiler error (a compiler bug, not an error in the script) |
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
 | W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. |
@@ -3438,7 +3438,9 @@ explicit mention. The
 status.
 
 1. **Plot-family calls are global-scope only.** Calls inside an
-   `if`, loop, or user function are rejected with `E0254`.
+   `if`, loop, or user function are rejected with `E0254`, and so are
+   `plot()` and `hline()` calls in a branch of a ternary or in an operand of
+   `and` or `or`.
    The diagnostic covers the complete call span and is pinned by
    [`plot_family_calls_in_local_scope_are_rejected_with_e0254_and_full_call_spans`](../crates/pinewasm_semantics/src/tests.rs).
 2. **History offsets accept a literal or a numeric expression.** A

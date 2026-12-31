@@ -206,7 +206,7 @@ pub const E0252: &str = "E0252";
 /// or more than 1,000 variables in one scope.
 pub const E0253: &str = "E0253";
 /// Cannot use a plot-family call or `alertcondition()` in local scope, or a
-/// plot handle as a ternary operand.
+/// `plot()` or `hline()` call in a branch of a ternary or an operand of `and` or `or`.
 pub const E0254: &str = "E0254";
 
 // -- internal ------------------------------------------------------------------

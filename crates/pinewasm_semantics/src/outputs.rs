@@ -353,12 +353,16 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
-        if self.in_local_scope() || self.ternary_operand_depth > 0 {
-            let place = if self.in_local_scope() {
-                "local scope"
-            } else {
-                "a ternary operand"
-            };
+        let place = if self.in_local_scope() {
+            Some("local scope")
+        } else if self.ternary_operand_depth > 0 {
+            Some("a ternary operand")
+        } else if self.logical_operand_depth > 0 {
+            Some("an operand of `and` or `or`")
+        } else {
+            None
+        };
+        if let Some(place) = place {
             self.error(
                 codes::E0254,
                 format!("Cannot use \"{}\" in {place}", callee.name),

@@ -507,7 +507,8 @@ pub enum ParamTypeRule {
     NumericOrColor,
     /// Any value-producing type.
     AnyValue,
-    /// Value-producing types other than bool; booleans cannot be na.
+    /// Value-producing types other than bool, plot and hline: booleans cannot
+    /// be na, and a plot or hline ID always names its output.
     NonBooleanValue,
     /// Exactly `string` (the `str.*` string parameters).
     StringOnly,
@@ -524,7 +525,7 @@ impl ParamTypeRule {
             ParamTypeRule::NumericOrBool => "int, float, or bool",
             ParamTypeRule::NumericOrColor => "int, float, or color",
             ParamTypeRule::AnyValue => "any value",
-            ParamTypeRule::NonBooleanValue => "a non-boolean value",
+            ParamTypeRule::NonBooleanValue => "a non-boolean value other than a plot or hline ID",
             ParamTypeRule::StringOnly => "string",
             ParamTypeRule::Stringable => "int, float, bool, or string",
         }
