@@ -658,8 +658,10 @@ struct Analyzer<'r> {
     /// The pivot widths that a second analysis of the script may fold; `None`
     /// in the first one.
     kept_widths: Option<HashSet<Site>>,
-    /// Definition-only lexical scans are independent of call-site arguments.
-    temporal_summarized_functions: HashSet<Span>,
+    /// The definitions of the functions and methods whose bodies a call
+    /// analyzed. A scan that depends on the definition alone runs once for each
+    /// of them.
+    analyzed_functions: HashSet<Span>,
     /// Built-in variables the script declares a variable over, by name, at
     /// the first declaration (shadowing).
     shadowed_builtins: HashMap<String, Span>,
@@ -1449,7 +1451,7 @@ impl<'r> Analyzer<'r> {
             temporal_fixedness: std::cell::RefCell::default(),
             folded_widths: Vec::new(),
             kept_widths: None,
-            temporal_summarized_functions: HashSet::new(),
+            analyzed_functions: HashSet::new(),
             shadowed_builtins: HashMap::new(),
             builtin_reads: HashMap::new(),
             ternary_branch_depth: 0,

@@ -2,6 +2,7 @@
 //! resolution, user-function and library-call inlining, and the cast /
 //! pure-builtin / `timestamp` call families.
 
+use crate::exprs::{declared_below_note, head_segment};
 use crate::*;
 use pinewasm_hir::TickerFunc;
 
@@ -343,12 +344,7 @@ impl<'r> Analyzer<'r> {
                     "new" => return self.analyze_object_new(type_name, args, span),
                     "copy" => return self.analyze_object_copy(type_name, args, span),
                     _ => {
-                        self.error(
-                            codes::E0237,
-                            format!("type `{type_name}` has no method `{method}`"),
-                            callee.span,
-                            "a user-defined type supports `.new(...)` and `.copy(obj)`",
-                        );
+                        self.report_unknown_type_member(type_name, method, callee.span);
                         for arg in args {
                             let _ = self.analyze_expr(&arg.value);
                         }
@@ -373,12 +369,7 @@ impl<'r> Analyzer<'r> {
                     BuiltinFunctionKind::AlertCondition | BuiltinFunctionKind::Display(_)
                         if self.in_local_scope() =>
                     {
-                        self.error(
-                            codes::E0254,
-                            format!("Cannot use \"{}\" in local scope", func.name),
-                            span,
-                            "plot-family calls are only allowed in global scope",
-                        );
+                        self.report_global_only_call(func.name, span);
                         for arg in args {
                             let _ = self.analyze_expr(&arg.value);
                         }
@@ -528,22 +519,10 @@ impl<'r> Analyzer<'r> {
                         "this name is a value, not a function",
                     );
                 } else {
-                    let mut diag = Diagnostic::error(
-                        codes::E0202,
-                        format!("unknown function `{}`", callee.name),
-                    )
-                    .with_label(callee.span, "not a known built-in function");
-                    if let Some(suggestion) = self.suggestions.builtin(self.registry, &callee.name)
-                    {
-                        diag = diag.with_note(format!("did you mean `{suggestion}`?"));
-                    }
-                    let head = callee.name.split('.').next().unwrap_or(&callee.name);
-                    if self.global_declared_below_function(head).is_some() {
-                        diag = diag.with_note(crate::exprs::declared_below_note(head));
-                    } else if callee.name.contains('.') {
-                        diag = diag.with_note(NAMESPACE_NOTE);
-                    }
-                    self.diagnostics.push(diag);
+                    let declared_below = self
+                        .global_declared_below_function(head_segment(&callee.name))
+                        .is_some();
+                    self.report_unknown_function(callee, declared_below);
                 }
                 for arg in args {
                     let _ = self.analyze_expr(&arg.value);
@@ -551,6 +530,79 @@ impl<'r> Analyzer<'r> {
                 self.error_expr(span)
             }
         }
+    }
+
+    /// Report a call of a name that no function has (`E0202`). `declared_below`
+    /// tells that a global of that name is declared below the calling function.
+    pub(crate) fn report_unknown_function(&mut self, callee: &ast::Ident, declared_below: bool) {
+        let mut diag =
+            Diagnostic::error(codes::E0202, format!("unknown function `{}`", callee.name))
+                .with_label(callee.span, "not a known built-in function");
+        if let Some(suggestion) = self.suggestions.builtin(self.registry, &callee.name) {
+            diag = diag.with_note(format!("did you mean `{suggestion}`?"));
+        }
+        if declared_below {
+            diag = diag.with_note(declared_below_note(head_segment(&callee.name)));
+        } else if callee.name.contains('.') {
+            diag = diag.with_note(NAMESPACE_NOTE);
+        }
+        self.diagnostics.push(diag);
+    }
+
+    /// Report a call `Type.member(...)` other than `new` and `copy` (`E0237`).
+    pub(crate) fn report_unknown_type_member(&mut self, type_name: &str, member: &str, span: Span) {
+        self.error(
+            codes::E0237,
+            format!("type `{type_name}` has no method `{member}`"),
+            span,
+            "a user-defined type supports `.new(...)` and `.copy(obj)`",
+        );
+    }
+
+    /// Report an output call outside the global scope (`E0254`).
+    pub(crate) fn report_global_only_call(&mut self, name: &str, span: Span) {
+        self.error(
+            codes::E0254,
+            format!("Cannot use \"{name}\" in local scope"),
+            span,
+            "plot-family calls are only allowed in global scope",
+        );
+    }
+
+    /// Report a call through an import alias of a function that the library
+    /// does not export, or does not define at all (`E0243`).
+    pub(crate) fn report_missing_export(
+        &mut self,
+        alias: &str,
+        fname: &str,
+        defined: bool,
+        span: Span,
+    ) {
+        if defined {
+            self.error(
+                codes::E0243,
+                format!("`{fname}` is not exported by library `{alias}`"),
+                span,
+                "only functions declared with `export` are callable through an import alias",
+            );
+        } else {
+            self.error(
+                codes::E0243,
+                format!("library `{alias}` has no exported function `{fname}`"),
+                span,
+                "the library does not define a function of this name",
+            );
+        }
+    }
+
+    /// Report a call that makes the function `name` recursive (`E0224`).
+    pub(crate) fn report_recursion(&mut self, name: &str, span: Span) {
+        self.error(
+            codes::E0224,
+            format!("function `{name}` is recursive"),
+            span,
+            "recursion (direct or mutual) is not supported",
+        );
     }
 
     /// Analyze a chained method call `receiver.method(args)`, where the
@@ -739,21 +791,8 @@ impl<'r> Analyzer<'r> {
             return self.expand_lib_method_as_function(unit, alias, fname, callee, args, span);
         }
         if candidates.is_empty() {
-            if functions.is_empty() && methods.is_empty() {
-                self.error(
-                    codes::E0243,
-                    format!("library `{alias}` has no exported function `{fname}`"),
-                    callee.span,
-                    "the library does not define a function of this name",
-                );
-            } else {
-                self.error(
-                    codes::E0243,
-                    format!("`{fname}` is not exported by library `{alias}`"),
-                    callee.span,
-                    "only functions declared with `export` are callable through an import alias",
-                );
-            }
+            let defined = !(functions.is_empty() && methods.is_empty());
+            self.report_missing_export(alias, fname, defined, callee.span);
             for arg in args {
                 let _ = self.analyze_expr(&arg.value);
             }
@@ -2251,7 +2290,7 @@ impl<'r> Analyzer<'r> {
             self.function_parameters.insert(*id);
         }
         self.call_stack.push(frame);
-        if self.temporal_summarized_functions.insert(def.span) {
+        if self.analyzed_functions.insert(def.span) {
             self.persistent_write_plan.potential_carried_reads.extend(
                 persistent_writes::function_potential_reads(&def.body, self.registry),
             );
@@ -3851,13 +3890,7 @@ impl binder::ExpandHost for ExpandCtx<'_, '_, '_> {
     }
 
     fn report_recursive(&mut self, dense: &[binder::Choice]) {
-        let name = self.name;
-        self.an.error(
-            codes::E0224,
-            format!("function `{name}` is recursive"),
-            self.span,
-            "recursion (direct or mutual) is not supported",
-        );
+        self.an.report_recursion(self.name, self.span);
         self.analyze_dense(dense);
     }
 
