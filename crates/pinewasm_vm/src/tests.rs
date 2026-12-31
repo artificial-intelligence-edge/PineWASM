@@ -3207,6 +3207,64 @@ fn na_literal_flows_through_arithmetic_and_stores() {
 }
 
 #[test]
+fn math_random_seed_reservation_is_atomic_and_reuse_is_free() {
+    let program = compile("indicator('R')\nplot(math.random())\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let limit = vm.options.max_vm_bytes_per_run;
+    vm.bytes_reserved = limit - crate::random_streams::SeededDraws::ENTRY_BYTES;
+    let first = vm.random_draw(7, 0).unwrap();
+    assert_eq!(vm.bytes_reserved, limit);
+    for _ in 0..2 {
+        assert_eq!(
+            vm.random_draw(8, 0).unwrap_err().kind,
+            RuntimeErrorKind::VmMemoryLimitExceeded
+        );
+    }
+    assert_eq!(
+        vm.random_draw(7, 0).unwrap(),
+        crate::vm_tick::splitmix64_at(7, 1)
+    );
+    vm.seeded_draws.rewind(vm.bar);
+    assert_eq!(vm.random_draw(7, 0).unwrap(), first);
+    assert_eq!(vm.bytes_reserved, limit);
+}
+
+#[test]
+fn math_random_interleaved_seeds_use_independent_positions() {
+    let prices = [1.0; 8];
+    let outcome = run_outcome(
+        r#"//@version=6
+indicator("Independent streams")
+plot(math.random(0, 1, 7))
+plot(math.random())
+plot(math.random(0, 1, -9))
+plot(math.random(float(na), 1, 7))
+plot(math.random(0, 1, 7))
+"#,
+        &prices,
+        &RunOptions::default(),
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.plots.len(), 5);
+    let by_itself = |args: &str| {
+        run_plot(
+            &format!("indicator('Solo')\nplot(math.random({args}))\n"),
+            &[1.0; 16],
+        )
+    };
+    let seven = by_itself("0, 1, 7");
+    let lanes: Vec<_> = outcome.plots.iter().map(|p| floats(&p.values)).collect();
+    for i in 0..prices.len() {
+        assert_eq!(lanes[0][i], seven[2 * i]);
+        assert_eq!(lanes[4][i], seven[2 * i + 1]);
+    }
+    assert_eq!(lanes[1], &by_itself("")[..8]);
+    assert_eq!(lanes[2], &by_itself("0, 1, -9")[..8]);
+    assert_eq!(lanes[3], vec![None; 8]);
+}
+
+#[test]
 fn math_random_is_deterministic_and_in_range() {
     // Unseeded: uniform in [0, 1), deterministic across runs.
     let program = compile("indicator(\"R\")\nplot(math.random())\n");
@@ -6870,10 +6928,137 @@ fn str_upper_lower_are_ascii_only() {
 }
 
 #[test]
+fn str_trim_only_removes_ascii_space_and_controls_at_the_edges() {
+    let program = compile(
+        r#"//@version=6
+indicator("Trim")
+text = input.string("ab")
+plot(str.length(str.trim(text)))
+plot(str.trim(text) == "ab" ? 1 : 0)
+"#,
+    );
+    let data = data_from_close(&[1.0]);
+    let check = |text: String, length: f64, same: bool| {
+        let mut options = RunOptions::default();
+        options.inputs.insert(
+            program.inputs[0].id,
+            pinewasm_hir::InputValue::String(text.clone()),
+        );
+        let out = run(&program, &data, &options);
+        assert!(out.errors.is_empty(), "{text:?}: {:?}", out.errors);
+        assert_eq!(floats(&out.plots[0].values), [Some(length)], "{text:?}");
+        assert_eq!(
+            floats(&out.plots[1].values),
+            [Some(f64::from(same))],
+            "{text:?}"
+        );
+    };
+    for c in (0..=32u8).chain([127]).map(char::from) {
+        check(format!("{c}{c}ab{c}"), 2.0, true);
+        check(format!("a{c}b"), 3.0, false);
+        check(c.to_string(), 0.0, false);
+    }
+    for c in ['\u{85}', '\u{a0}', '\u{2003}', '\u{3000}'] {
+        check(format!(" {c}ab{c} "), 4.0, false);
+    }
+}
+
+#[test]
 fn str_trim_strips_ascii_whitespace() {
     assert_eq!(str_eq_check("str.trim(\"  hi \t\")", "hi"), Some(1.0));
     // Interior whitespace is preserved.
     assert_eq!(str_eq_check("str.trim(\" a b \")", "a b"), Some(1.0));
+}
+
+#[test]
+fn str_replace_empty_targets_progress_at_unicode_boundaries() {
+    for (source, expected) in [
+        ("", "."),
+        ("abc", ".a.b.c."),
+        ("é💡", ".é.💡."),
+        ("a\u{301}", ".a.\u{301}."),
+    ] {
+        assert_eq!(
+            crate::str_replace_all(source, "", "."),
+            Value::String(expected.into())
+        );
+        for (occurrence, (at, _)) in source
+            .char_indices()
+            .chain([(source.len(), '\0')])
+            .enumerate()
+        {
+            let mut inserted = source.to_owned();
+            inserted.insert(at, '.');
+            assert_eq!(
+                crate::str_replace_nth(source, "", ".", occurrence as f64),
+                Value::String(inserted)
+            );
+        }
+        for occurrence in [-1.0, (source.chars().count() + 1) as f64, i64::MAX as f64] {
+            assert_eq!(
+                crate::str_replace_nth(source, "", ".", occurrence),
+                Value::String(source.into())
+            );
+        }
+    }
+    assert_eq!(
+        str_eq_check(r#"str.replace_all("a❤b", "", ".")"#, ".a.❤.b."),
+        Some(1.0)
+    );
+    assert_eq!(
+        str_eq_check(r#"str.replace("a❤b", "", ".", 2)"#, "a❤.b"),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn str_replace_empty_targets_are_charged_before_allocation() {
+    use pinewasm_hir::PureFunc;
+    let program = compile("indicator('S')\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let mut args = ["é💡", "", "❤"].map(|s| Value::String(s.into())).to_vec();
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplaceAll, &args),
+        Some(15)
+    );
+    args.push(Value::Int(2));
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplace, &args),
+        Some(9)
+    );
+    args[3] = Value::Int(i64::MAX);
+    assert_eq!(
+        vm.projected_pure_string_bytes(PureFunc::StrReplace, &args),
+        Some(6)
+    );
+    // Nine input bytes cost eight units beyond dispatch. All fifteen
+    // output bytes must fit before a single one is allocated.
+    let mut budget = 22;
+    let before = vm.string_bytes_allocated;
+    let failure = vm
+        .charge_pure_string_work(PureFunc::StrReplaceAll, &args[..3], 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(failure.kind, RuntimeErrorKind::InstructionLimitExceeded);
+    assert_eq!(vm.string_bytes_allocated, before);
+    let mut budget = 23;
+    assert_eq!(
+        vm.charge_pure_string_work(PureFunc::StrReplaceAll, &args[..3], 0, &mut budget)
+            .unwrap(),
+        Some(15)
+    );
+    assert_eq!(budget, 0);
+    assert_eq!(vm.string_bytes_allocated, before + 15);
+    let large = "x".repeat(500_000);
+    assert_eq!(crate::str_replace_all("a", "", &large), Value::Na);
+    assert_eq!(
+        crate::str_replace_nth(&large, "", &large, 0.0),
+        Value::String("x".repeat(1_000_000))
+    );
+    assert_eq!(
+        crate::str_replace_nth(&large, "", &"x".repeat(500_001), 0.0),
+        Value::Na
+    );
 }
 
 #[test]
@@ -6990,6 +7175,93 @@ fn str_match_returns_first_regex_match() {
     );
     // Absent -> empty string.
     assert_eq!(str_eq_check("str.match(\"hello\", \"z+\")", ""), Some(1.0));
+}
+
+#[test]
+fn str_match_quotes_literal_regions_without_disabling_surrounding_patterns() {
+    for (expr, expected) in [
+        (r#"str.match("abc123", "\\Qabc\\E")"#, "abc"),
+        (r#"str.match("a[^abc]b", "\\Q[^abc]\\E")"#, "[^abc]"),
+        (r#"str.match("x<A&B>y", "\\Q<A&B>\\E")"#, "<A&B>"),
+        (r#"str.match("abc", "\\Q.\\E")"#, ""),
+        (r#"str.match("aaa.bbb", "\\Qa.b\\E+")"#, "a.bbb"),
+        (r#"str.match("a.b[1]", "(?<=a)\\Q.\\E.\\Q[1]\\E")"#, ".b[1]"),
+        (r#"str.match("x a # ☃", "(?x)\\Q a # ☃\\E")"#, " a # ☃"),
+        (r#"str.match("aa2", "(a)\\1\\Q2\\E")"#, "aa2"),
+        (r#"str.match("---", "[\\Q]-^\\E]+")"#, "---"),
+    ] {
+        assert_eq!(str_eq_check(expr, expected), Some(1.0), "{expr}");
+    }
+}
+
+#[test]
+fn str_match_respects_escaped_backslashes_and_literal_quote_boundaries() {
+    let program = compile("indicator(\"S\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).expect("small VM state");
+    let mut budget = u64::MAX;
+    for (source, pattern, expected) in [
+        (r"\Qabc\E", r"\\Qabc\\E", r"\Qabc\E"),
+        (r"\.abc", r"\\\Q.\E", r"\."),
+        (r"\", r"\Q\\E", r"\"),
+        (r"\E", r"\Q\E\\E\Q\E", r"\E"),
+        (r"a\Qb", r"\Qa\Qb\E", r"a\Qb"),
+        ("ab.", r"\Qb.", "b."),
+        ("a", r"\Q\Ea", "a"),
+    ] {
+        let args = [Value::String(source.into()), Value::String(pattern.into())];
+        assert_eq!(
+            vm.call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+                .unwrap(),
+            Value::String(expected.into()),
+            "{pattern}"
+        );
+    }
+    let args = [Value::String(String::new()), Value::String(r"\E".into())];
+    let err = vm
+        .call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Unsupported);
+}
+
+#[test]
+fn str_match_bounds_translated_patterns_and_only_charges_cache_misses() {
+    let program = compile("indicator(\"S\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).expect("small VM state");
+    let mut budget = u64::MAX;
+    let pattern = format!(
+        r"\Q{}\E",
+        "+".repeat(crate::MAX_REGEX_PATTERN_BYTES / 2 + 1)
+    );
+    let oversized = [Value::String(String::new()), Value::String(pattern)];
+    let err = vm
+        .call_pure(PureFunc::StrMatch, &oversized, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
+    assert_eq!(vm.string_bytes_allocated, 0);
+    assert!(vm.regex_memo.is_empty());
+
+    let pattern = r"\Q.+\E";
+    let args = [Value::String(String::new()), Value::String(pattern.into())];
+    // One translation, the two builder copies and the original memo key.
+    let needed = 3 * r"\.\+".len() + pattern.len();
+    for _ in 0..2 {
+        vm.call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+            .unwrap();
+        assert_eq!(vm.string_bytes_allocated, needed);
+        assert_eq!(vm.regex_memo_bytes, pattern.len());
+    }
+    let options = RunOptions {
+        max_string_bytes_per_run: needed - 1,
+        ..RunOptions::default()
+    };
+    let mut limited = crate::Vm::new(&program, &data, &options).expect("small VM state");
+    let err = limited
+        .call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
+    assert!(limited.regex_memo.is_empty());
 }
 
 #[test]
@@ -7380,10 +7652,9 @@ fn unit_str_replace_nth_selects_occurrence() {
         crate::str_replace_nth("a.a.a", ".", "-", 1.0),
         Value::String("a.a-a".into())
     );
-    // Empty target is a no-op.
     assert_eq!(
         crate::str_replace_nth("abc", "", "-", 0.0),
-        Value::String("abc".into())
+        Value::String("-abc".into())
     );
     // A replacement that would blow past the size cap refuses rather than
     // growing without bound — but only when a match is actually found.
@@ -10678,6 +10949,54 @@ fn array_abs_builds_new_array() {
 }
 
 #[test]
+fn array_standardize_returns_a_new_empty_array_without_observations() {
+    for input in [
+        "array.new_float(0)",
+        "array.new_float(3, na)",
+        "array.new_int(3, na)",
+    ] {
+        let source = format!(
+            r#"indicator("Standardize")
+a = {input}
+before = a.size()
+b = array.standardize(a)
+empty = b.size()
+b.push(7.5)
+plot(empty)
+plot(a.size() - before)
+plot(b.get(0))
+"#
+        );
+        let result = run_outcome(&source, &[1.0, 2.0], &RunOptions::default());
+        assert!(result.errors.is_empty(), "{input}: {:?}", result.errors);
+        for (plot, expected) in result.plots.iter().zip([0.0, 0.0, 7.5]) {
+            assert_eq!(floats(&plot.values), vec![Some(expected); 2], "{input}");
+        }
+        assert_eq!(result.plots.len(), 3);
+    }
+}
+
+#[test]
+fn array_standardize_keeps_positions_when_observations_are_present() {
+    let result = run_outcome(
+        r#"indicator("Positions")
+a = array.from(2.0, float(na), 4.0)
+b = a.standardize()
+plot(b.size())
+plot(b.get(0))
+plot(b.get(1))
+plot(b.get(2))
+plot(array.standardize(array.new_float(3, 1.0)).size())
+"#,
+        &[1.0],
+        &RunOptions::default(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let actual: Vec<_> = result.plots.iter().map(|p| floats(&p.values)[0]).collect();
+    assert_eq!(actual, [Some(3.0), Some(-1.0), None, Some(1.0), Some(3.0)]);
+}
+
+#[test]
 fn array_standardize_zero_mean_unit_stdev() {
     // standardize([2,4,6]) -> [-1.224..., 0, 1.224...]; sum ~ 0, middle = 0.
     let src = "indicator(\"C\")\n\
@@ -11431,6 +11750,53 @@ fn array_get_set_and_remove_count_negative_indices_from_the_end() {
         run_plot(src, &[1.0]),
         vec![Some(11_000_000.0 + 330_000.0 + 2_000.0 + 2.0)]
     );
+}
+
+#[test]
+fn array_insert_counts_from_the_original_end_and_preserves_append() {
+    let src = r#"//@version=6
+indicator("Insertion")
+a = array.from(1, 2, 3)
+alias = a
+a.insert(-1, 7)
+array.insert(index = -a.size(), value = 8, id = a)
+a.insert(a.size(), 9)
+plot(alias.first() * 100 + alias.get(1) * 10 + alias.get(2))
+plot(alias.get(-3) * 100 + alias.get(-2) * 10 + alias.last())
+"#;
+    let result = run_outcome(src, &[1.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    // [8, 1, 2, 7, 3, 9] through the original alias.
+    assert_eq!(floats(&result.plots[0].values), [Some(812.0)]);
+    assert_eq!(floats(&result.plots[1].values), [Some(739.0)]);
+}
+
+#[test]
+fn negative_insert_charges_for_shifting_and_growing_the_array() {
+    let src = "indicator('Growth')\na = array.new_float(100, 1.0)\na.insert(-100, 2.0)\nplot(a.first())\n";
+    let outcome = |work, cells| {
+        run_outcome(
+            src,
+            &[1.0],
+            &RunOptions {
+                max_instructions_per_bar: work,
+                max_collection_elements: cells,
+                ..RunOptions::default()
+            },
+        )
+    };
+    // Enough for construction alone. The insert charges the original length.
+    assert_eq!(
+        outcome(165, 101).errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    assert_eq!(
+        outcome(265, 100).errors[0].kind,
+        RuntimeErrorKind::CollectionLimitExceeded
+    );
+    let ok = outcome(265, 101);
+    assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+    assert_eq!(floats(&ok.plots[0].values), [Some(2.0)]);
 }
 
 #[test]
@@ -24818,6 +25184,68 @@ fn syminfo_string_reads_default_and_host_supplied() {
     assert_eq!(floats(&outcome.plots[0].values)[0], Some(1.0));
     // Default timezone is "UTC".
     assert_eq!(str_eq_check("syminfo.timezone", "UTC"), Some(1.0));
+}
+
+#[test]
+fn session_names_default_on_omission_and_preserve_host_values() {
+    use crate::SymInfo;
+    use serde_json::json;
+
+    assert_eq!(SymInfo::default().session, "regular");
+    let program = compile(
+        r#"//@version=6
+indicator("Named session")
+plot(syminfo.session == session.regular ? 1 : 0)
+plot(syminfo.session == session.extended ? 1 : 0)
+plot(str.length(syminfo.session))
+"#,
+    );
+    for (fields, expected) in [
+        (json!({}), "regular"),
+        (json!({"session_hours": "0900-1600:23456"}), "regular"),
+        (json!({"session": "extended"}), "extended"),
+        (json!({"session": "us_regular"}), "us_regular"),
+        (json!({"session": "24h"}), "24h"),
+        (json!({"session": "EXTENDED"}), "EXTENDED"),
+        (json!({"session": ""}), ""),
+    ] {
+        let mut data = data_from_close(&[1.0]);
+        data.syminfo = serde_json::from_value(fields).unwrap();
+        assert_eq!(data.syminfo.session, expected);
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.plots.len(), 3);
+        for (plot, value) in outcome.plots.iter().zip([
+            f64::from(expected == "regular"),
+            f64::from(expected == "extended"),
+            f64::from(u32::try_from(expected.len()).unwrap()),
+        ]) {
+            assert_eq!(floats(&plot.values), vec![Some(value)], "{expected:?}");
+        }
+    }
+}
+
+#[test]
+fn session_names_are_exact_strings_in_inputs_and_ticker_ids() {
+    let program = compile(
+        r#"//@version=6
+indicator("Session names")
+s = input.string(session.regular, options=[session.regular, session.extended])
+plot(s == "regular" and session.extended == "extended" ? 1 : 0)
+plot(session.regular != "session.regular" and session.extended != "EXTENDED" ? 1 : 0)
+plot(ticker.new("X", "Y", session.regular) == ticker.new("X", "Y", "regular") ? 1 : 0)
+plot(ticker.modify("X:Y", session.extended) == ticker.modify("X:Y", "extended") ? 1 : 0)
+plot(ticker.new("X", "Y", syminfo.session) == ticker.new("X", "Y", "us_regular") ? 1 : 0)
+"#,
+    );
+    let mut data = data_from_close(&[1.0]);
+    data.syminfo.session = "us_regular".into();
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.plots.len(), 5);
+    for plot in &outcome.plots {
+        assert_eq!(floats(&plot.values), vec![Some(1.0)]);
+    }
 }
 
 #[test]

@@ -2771,8 +2771,8 @@ impl<'r> Analyzer<'r> {
     /// - `int(x)`   — `x` is numeric or `na`; truncates a float toward zero.
     /// - `float(x)` — `x` is numeric or `na`; widens an int.
     /// - `bool(x)`  — `x` is numeric/bool or `na`; `na`/`0`/`false` → `false`.
-    /// - `string(x)`— `x` is any scalar; equals `str.tostring(x)` (reuses that
-    ///   `PureFunc`).
+    /// - `string(x)` — preserves a string operand, takes literal `na` to
+    ///   empty text and formats numeric and Boolean values.
     /// - `color(x)` — `x` is a color or `na`; identity.
     /// - `line(x)`/… — `x` is `na` or the matching drawing object; a
     ///   compile-time-checked identity (returns `x` retyped; no runtime op).
@@ -2831,8 +2831,6 @@ impl<'r> Analyzer<'r> {
         }
 
         // The literal missing operand has the constant string-cast value "".
-        // Preserve typed-missing variable storage and the existing
-        // present-scalar formatting path separately.
         if name == "string" {
             let h = self.analyze_expr_expecting(arg, Some(&Type::Float));
             if !h.ty.is_error()
@@ -2854,6 +2852,12 @@ impl<'r> Analyzer<'r> {
                     qualifier,
                     span,
                 };
+            }
+            // The string overloads preserve the value and qualifier. Keep
+            // the operand so constant metadata can still fold it and an
+            // unavailable string does not become the formatted text "NaN".
+            if h.ty == Type::String {
+                return HirExpr { span, ..h };
             }
             return HirExpr {
                 kind: HirExprKind::CallPure {

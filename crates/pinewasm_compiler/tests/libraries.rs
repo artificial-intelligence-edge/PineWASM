@@ -483,6 +483,140 @@ export both() => n * 10 + m
 }
 
 #[test]
+fn unread_library_initializers_keep_writes_in_expression_blocks() {
+    let library = r#"//@version=6
+library("L")
+var n = 0
+var m = 0
+var write_only = 0
+unused = if close > 0
+    switch
+        close > 0 =>
+            n += 1
+            m += 2
+            write_only := 1
+            1
+        => 0
+else
+    0
+also_unused = switch
+    close > 0 =>
+        n += 4
+        1
+    => 0
+shadowed_demo = if close > 0
+    n = 1
+    n := 2
+    runtime.error("a local write should not retain demonstration code")
+    n
+else
+    0
+if close > 0
+    write_only := 2
+    runtime.error("a write-only dependency needs only its declaration")
+export both() => n * 10 + m
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.both())\n";
+    let run = compile_and_run_with_libraries(
+        main,
+        &libraries,
+        &flat_data(),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(
+        run.compile.as_ref().unwrap().success,
+        "{:?}",
+        run.diagnostics
+    );
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(
+        run.plots[0].values,
+        [52.0, 104.0, 156.0, 208.0].map(Value::Float)
+    );
+}
+
+#[test]
+fn a_field_write_in_a_kept_statement_keeps_the_object_assignment() {
+    let library = r#"//@version=6
+library("L")
+type P
+    float value
+var P p = na
+if barstate.isfirst
+    p := P.new(0)
+var n = 0
+unused = if close > 0
+    p.value := 5
+    n += 1
+    1
+else
+    0
+export f() => n
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.f())\n";
+    let run = compile_and_run_with_libraries(
+        main,
+        &libraries,
+        &flat_data(),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(run.diagnostics.is_empty(), "{:?}", run.diagnostics);
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(run.plots[0].values, [1.0, 2.0, 3.0, 4.0].map(Value::Float));
+}
+
+#[test]
+fn local_reads_do_not_pull_demo_writers_into_a_retained_initializer() {
+    let library = r#"//@version=6
+library("L")
+scratch = 0
+if close > 0
+    scratch := 100
+    runtime.error("the global scratch is only for the demonstration")
+n = 0
+unused = if close > 0
+    scratch = 3
+    scratch += 1
+    n := scratch
+    1
+else
+    0
+export result() => n
+"#;
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.result())\n";
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    assert_eq!(first_plot(main, &libraries), Value::Float(4.0));
+}
+
+#[test]
+fn parameters_locals_and_loop_bindings_hide_only_their_own_names() {
+    let library = r#"//@version=6
+library("L")
+base = 2
+temp = 0
+i = 0
+v = 0
+if close > 0
+    temp := 1
+    i := 1
+    v := 1
+    runtime.error("unrelated demonstration")
+export calc(int v) =>
+    temp = v + base
+    for i = 1 to 2
+        temp += i
+    temp
+"#;
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.calc(7))\n";
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    assert_eq!(first_plot(main, &libraries), Value::Float(12.0));
+}
+
+#[test]
 fn a_top_level_iterable_temporary_is_not_a_library_global() {
     let library = r#"//@version=6
 library("L")

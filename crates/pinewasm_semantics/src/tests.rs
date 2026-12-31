@@ -8400,12 +8400,15 @@ fn context_accessors_registry() {
     use pinewasm_hir::Type;
     let registry = crate::BuiltinRegistry::standard();
     // session.regular / session.extended are const-string session tokens.
-    for member in ["session.regular", "session.extended"] {
+    for (member, value) in [
+        ("session.regular", "regular"),
+        ("session.extended", "extended"),
+    ] {
         let c = registry
             .lookup_constant(member)
             .unwrap_or_else(|| panic!("{member} not registered"));
         assert_eq!(c.ty, Type::String, "{member} must be a const string");
-        assert_eq!(c.string_value, Some(member));
+        assert_eq!(c.string_value, Some(value));
     }
     // The timeframe.*/syminfo.*/session.* variables register as builtin series
     // with the expected scalar type.
