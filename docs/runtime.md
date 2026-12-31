@@ -562,11 +562,11 @@ only where the session leaves no doubt:
 A zone that has only ever kept one offset (`"Etc/UTC"`, a lower-case
 `"utc"`) is that fixed offset. A host that supplies the requested
 timeframe's own bars (`requestBars`, `requestTimeClose`) settles that
-timeframe for `request.security` whatever the session;
-`ta.pivot_point_levels` groups the chart's own bars, and with a
-`tradingDay` lane its daily anchor follows the lane. A refusal
-stops the run when the grouping first executes (`Unsupported`, naming the
-timeframe and the session). Grouped buckets walk from local midnight on the
+timeframe for `request.security` whatever the session. On the chart,
+`ta.pivot_point_levels` works on the chart's own bars, and with a
+`tradingDay` lane its daily anchor follows the lane. In a request it works on
+the requested bars. A refusal stops the run when the grouping first executes
+(`Unsupported`, naming the timeframe and the session). Grouped buckets walk from local midnight on the
 exchange's clock, daylight-saving changes included, except the ones described
 next.
 
@@ -2715,8 +2715,8 @@ The same holds for a symbol that the run works out, because it can be another on
 On the chart's own symbol, an expression that the tree above cannot hold is
 compiled into a program of its own (`READ_REQUEST_PROGRAM`). That covers
 conditional expressions, `and`/`or`, `math.*`, `nz` and the other pure functions,
-every `ta.*` function but `ta.pivot_point_levels`, and functions with statements:
-`if`, `switch`, loops, reassigned and `var` variables, collections and objects.
+every `ta.*` function, and functions with statements: `if`, `switch`, loops,
+reassigned and `var` variables, collections and objects.
 The same engine runs the program on the requested bars, so a request has the
 values that the same code plots on a chart of that timeframe
 (`crates/pinewasm_compiler/tests/request_programs.rs` compares the two, with every
@@ -2774,6 +2774,14 @@ values that the same code plots on a chart of that timeframe
 
   Counting the objects, or adding up their fields, needs no list and is accepted
   (`a_new_list_of_the_scripts_objects_counts_as_the_scripts`).
+- **Pivot levels.** `ta.pivot_point_levels` takes its type, its anchor, its developing
+  flag and its prices from the requested bars. The result of a request is a float, an int
+  or a bool, not an array, so read the levels inside the expression, as in
+  `ta.pivot_point_levels("DM", timeframe.change("1W")).get(0)`, or return several of them
+  from a function as a tuple (`pivot_levels_are_calculated_on_the_requested_bars`,
+  `weekly_pivots_can_be_requested_from_daily_bars`). On live ticks the requested bar runs
+  again from where it started, so it closes a pivot period only once
+  (`a_tick_does_not_close_the_period_that_the_tick_before_it_began`).
 - **What it can read about its bar.** The prices and the volume, `bar_index`,
   `last_bar_index`, `time`, `last_bar_time`, the calendar fields of `time` such as
   `hour`, `timeframe.*`, `session.ismarket`, `session.ispremarket` and
@@ -2934,11 +2942,10 @@ values that the same code plots on a chart of that timeframe
   to a collection, an object or a drawing of the script, a change that the program
   cannot run, confirmation flags, projected closing times, trading days or session flags,
   something that [a loop around the call](#requests-in-loops) changes, the end of a
-  `for`, a `varip` variable, another request,
-  `ta.pivot_point_levels`, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a
-  value that the host supplies for the chart's bars alone (`bid`, `ask`,
-  `dividends.future_*`, `earnings.future_*`, `chart.*_visible_bar_time`), or a result of
-  another type.
+  `for`, a `varip` variable, another request, a drawing, `log.*`,
+  `alert`, `math.random`, `strategy.*`, a value that the host supplies for the chart's
+  bars alone (`bid`, `ask`, `dividends.future_*`, `earnings.future_*`,
+  `chart.*_visible_bar_time`), or a result of another type.
 
 A linked chart module asks its host for these values and gives the same ones. A script
 that writes a requested `int / int` into text has no such module, as with a quotient of

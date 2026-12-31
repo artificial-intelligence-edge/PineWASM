@@ -850,6 +850,9 @@ An `CsilProgram` contains:
   `READ_BUILTIN_DYNAMIC` instruction on the requested clock. Older validators
   that disallow this series in a request reject these programs even at ABI 5.
   The VM stops a request that reads it without a known clock.
+  A program may hold `CALL_PIVOT_POINT_LEVELS`, which runs on the requested bars.
+  Older validators refuse it in a request program, even at ABI 5.
+  `READ_PIVOT_LEVELS` stays refused.
 - `metadata` — the program title from `indicator(...)`, plus the
   `strategy` field: `Some(StrategyInfo { … })` const-folded from a
   `strategy(...)` declaration, `None` for indicators. It carries the

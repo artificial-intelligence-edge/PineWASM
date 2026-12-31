@@ -1299,7 +1299,6 @@ fn request_program_allows(instr: &CsilInstr) -> bool {
                 | CsilInstr::BuildFootprint { .. }
                 | CsilInstr::ReadSecurityLowerTf { .. }
                 | CsilInstr::ReadPivotLevels { .. }
-                | CsilInstr::CallPivotPointLevels { .. }
                 | CsilInstr::FootprintRowByPrice
                 | CsilInstr::VisualColor { .. }
                 | CsilInstr::FillColor { .. }
