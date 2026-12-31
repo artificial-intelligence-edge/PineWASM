@@ -12,6 +12,7 @@ use pinewasm_hir::{
     is_currency_code, CurrencyOperand, CurrencySelector, DynamicSecurity, SecuritySymbol,
     NO_CURRENCY,
 };
+use std::collections::HashSet;
 
 /// Who evaluates a requested expression.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -586,6 +587,72 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Report a merge setting where a request needs a string. Both are constant text
+    /// in the program, so the type is what tells them apart.
+    fn refuse_option_as_string(
+        &mut self,
+        callee: &str,
+        param: &str,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        if !value.ty.is_merge_mode() {
+            return false;
+        }
+        self.error(
+            codes::E0205,
+            format!(
+                "`{callee}` argument `{param}` must be string, found {}",
+                value.ty.describe()
+            ),
+            span,
+            "expected string",
+        );
+        true
+    }
+
+    /// Check the `gaps` or `lookahead` argument of a request: a value of the
+    /// `expected` type that is the same each time the call runs.
+    fn check_merge_mode(
+        &mut self,
+        callee: &str,
+        param: &str,
+        expected: &Type,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        if value.ty.is_error() {
+            return false;
+        }
+        if value.ty != *expected {
+            let expected = expected.describe();
+            self.error(
+                codes::E0205,
+                format!(
+                    "`{callee}` argument `{param}` must be {expected}, found {}",
+                    value.ty.describe()
+                ),
+                span,
+                format!("expected {expected}"),
+            );
+            return false;
+        }
+        if value.qualifier > Qualifier::Simple
+            || self.loop_changes_value(value)
+            || self.for_end_changes_value(value)
+        {
+            self.error(
+                codes::E0206,
+                format!("`{callee}` argument `{param}` must be simple or weaker, found series"),
+                span,
+                "expected a simple value",
+            );
+            return false;
+        }
+        self.defer_temporal_fixedness_at(value, callee, param, span);
+        true
+    }
+
     /// An empty or chart-symbol string resolves to the chart's own feed
     /// (`syminfo.tickerid`). A constant empty symbol, written directly or
     /// through a const binding, is read as `syminfo.tickerid`, so every later
@@ -796,8 +863,9 @@ impl<'r> Analyzer<'r> {
     ///    into an `HtfExpr` tree. Same-feed compound expressions execute in a
     ///    secondary context; external-symbol compounds use a canonical host
     ///    selector that identifies the expression and merge modes;
-    ///  - `gaps` / `lookahead` (optional) must be the matching `barmerge.*`
-    ///    tokens; they default to `gaps_off` / `lookahead_off`. Requesting
+    ///  - `gaps` / `lookahead` (optional) must be `barmerge.*` values of the
+    ///    matching type that the compiler knows; they default to `gaps_off` /
+    ///    `lookahead_off`. Requesting
     ///    either as `_on` for a plain external-symbol read is rejected
     ///    (`E0242`): that fast path has no HTF bucketing on our side for these
     ///    flags to affect. External compound selectors encode the modes for the
@@ -860,8 +928,8 @@ impl<'r> Analyzer<'r> {
     ) -> HirExpr {
         // Older requests in an end use the values from before the loop.
         // A counted loop inside the request still rechecks its own end.
-        let ends = std::mem::take(&mut self.for_ends);
-        let result = self.analyze_security_operands(args, span, shape);
+        let mut ends = std::mem::take(&mut self.for_ends);
+        let result = self.analyze_security_operands(args, span, shape, &mut ends);
         self.for_ends = ends;
         result
     }
@@ -871,6 +939,7 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
         shape: RequestShape,
+        ends: &mut Vec<HashSet<SymbolId>>,
     ) -> HirExpr {
         // Bind by position then name, keeping the sparse layout: the optional
         // `gaps`/`lookahead` can be supplied by name independently (a named
@@ -921,7 +990,13 @@ impl<'r> Analyzer<'r> {
         );
         let chart_alias = self.chart_symbol_for_empty(&symbol_hir);
         let fixed_symbol = chart_alias.as_ref().unwrap_or(&symbol_hir);
-        let mut ok = !symbol_hir.ty.is_error();
+        let mut ok = !symbol_hir.ty.is_error()
+            && !self.refuse_option_as_string(
+                "request.security",
+                "symbol",
+                &symbol_hir,
+                symbol_arg.span(),
+            );
         let mut external_symbol: Option<String> = None;
         let mut symbol_input = None;
         let mut evaluator = Evaluator::Chart;
@@ -988,7 +1063,14 @@ impl<'r> Analyzer<'r> {
         let mut calendar_months = None;
         let mut tf_token = None;
         let mut timeframe_expr = None;
-        if !tf_hir.ty.is_error() {
+        if self.refuse_option_as_string(
+            "request.security",
+            "timeframe",
+            &tf_hir,
+            timeframe_arg.span(),
+        ) {
+            ok = false;
+        } else if !tf_hir.ty.is_error() {
             if chart_tf {
                 // Zero is reserved for the chart's actual timeframe. The VM
                 // resolves it before validation and resampling; external
@@ -1166,10 +1248,14 @@ impl<'r> Analyzer<'r> {
             ..
         } = requested;
 
-        // --- gaps / lookahead: optional barmerge.* tokens --------------------
+        // --- gaps / lookahead: optional barmerge.* values --------------------
+        // They are settled here, so in the end of a `for` a variable that the
+        // loop changes cannot give its value from before the loop.
+        std::mem::swap(&mut self.for_ends, ends);
         let gaps_on = match self.security_barmerge_flag(
             bound.get(3).copied().flatten(),
             "gaps",
+            &Type::BarmergeGaps,
             "barmerge.gaps_off",
             "barmerge.gaps_on",
         ) {
@@ -1182,6 +1268,7 @@ impl<'r> Analyzer<'r> {
         let lookahead_on = match self.security_barmerge_flag(
             bound.get(4).copied().flatten(),
             "lookahead",
+            &Type::BarmergeLookahead,
             "barmerge.lookahead_off",
             "barmerge.lookahead_on",
         ) {
@@ -1191,6 +1278,7 @@ impl<'r> Analyzer<'r> {
                 false
             }
         };
+        std::mem::swap(&mut self.for_ends, ends);
         if let Some(arg) = bound.get(5).copied().flatten() {
             let hir = self.analyze_expr_expecting(arg, Some(&Type::Bool));
             if !hir.ty.is_error() && hir.ty != Type::Bool {
@@ -1213,7 +1301,9 @@ impl<'r> Analyzer<'r> {
         // unconverted values (the same rule as `gaps`/`lookahead` above).
         if let Some(arg) = bound.get(6).copied().flatten() {
             let hir = self.analyze_expr_expecting(arg, Some(&Type::String));
-            if !hir.ty.is_error() {
+            if self.refuse_option_as_string("request.security", "currency", &hir, arg.span()) {
+                ok = false;
+            } else if !hir.ty.is_error() {
                 self.defer_temporal_fixedness_at(&hir, "request.security", "currency", arg.span());
                 match &hir.kind {
                     HirExprKind::ConstString(code) if code == "NONE" => {}
@@ -2981,36 +3071,43 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Resolve an optional `barmerge.*` argument to its on/off flag. `None`
-    /// (argument omitted) is the `off` default. A supplied argument must be the
-    /// exact matching `off_token`/`on_token`; anything else is `E0242`.
-    pub(crate) fn security_barmerge_flag(
+    /// (argument omitted) is the `off` default. Any value of the `expected` type
+    /// that the compiler can work out is taken; another one is `E0242`.
+    fn security_barmerge_flag(
         &mut self,
         arg: Option<&ast::Expr>,
         param: &str,
+        expected: &Type,
         off_token: &str,
         on_token: &str,
     ) -> Result<bool, ()> {
         let Some(arg) = arg else {
             return Ok(false); // omitted → default off
         };
-        let hir = self.analyze_expr(arg);
-        if hir.ty.is_error() {
+        let hir = self.analyze_expr_expecting(arg, Some(expected));
+        if !self.check_merge_mode("request.security", param, expected, &hir, arg.span()) {
             return Err(());
         }
-        self.defer_temporal_fixedness_at(&hir, "request.security", param, arg.span());
-        match &hir.kind {
-            HirExprKind::ConstString(s) if s == off_token => Ok(false),
-            HirExprKind::ConstString(s) if s == on_token => Ok(true),
-            _ => {
-                self.error(
-                    codes::E0242,
-                    format!("`request.security` `{param}` must be `{off_token}` or `{on_token}`"),
-                    arg.span(),
-                    format!("pass `{off_token}` or `{on_token}`"),
-                );
-                Err(())
-            }
+        if let Some(text) = self.constant_request_text(&hir) {
+            // The type has these two values.
+            debug_assert!([off_token, on_token].contains(&text.as_str()));
+            return Ok(text.as_str() == on_token);
         }
+        self.diagnostics.push(
+            Diagnostic::error(
+                codes::E0242,
+                format!("`request.security` `{param}` must be known when the script is compiled"),
+            )
+            .with_label(
+                arg.span(),
+                format!("pass `{off_token}` or `{on_token}`, or choose with `?:` and constants"),
+            )
+            .with_note(
+                "a choice by an input or by a property of the chart is not supported, and the \
+                 value of an `if` or a `switch` is not followed",
+            ),
+        );
+        Err(())
     }
 
     /// Check a scalar `request.*` external-data interface call.
@@ -3027,7 +3124,7 @@ impl<'r> Analyzer<'r> {
     ///    they are folded into a stable selector key that the VM looks up in the
     ///    host table (a non-constant identifier is `E0242`, `request.*`);
     ///  - binds positional and named arguments against the complete per-function
-    ///    signature and type-checks optional arguments (`gaps`, `lookahead`,
+    ///    signature and checks optional arguments (`gaps`, `lookahead`,
     ///    invalid-symbol flags, currency, and history caps); these parameters
     ///    remain host concerns because the interface returns a supplied value or
     ///    `na` without fetching or transforming data itself.
@@ -3119,7 +3216,10 @@ impl<'r> Analyzer<'r> {
             "timeframe",
             timeframe_arg.span(),
         );
-        let timeframe = match self.known_request_text(&tf_hir) {
+        let timeframe = match self
+            .known_request_text(&tf_hir)
+            .filter(|_| !tf_hir.ty.is_merge_mode())
+        {
             Some(tf) => tf,
             None => {
                 if !tf_hir.ty.is_error() && tf_hir.ty != Type::String {
@@ -3750,12 +3850,28 @@ impl<'r> Analyzer<'r> {
                     RequestParamKind::String
                     | RequestParamKind::Selector
                     | RequestParamKind::Currency => Some(&Type::String),
+                    RequestParamKind::Gaps => Some(&Type::BarmergeGaps),
+                    RequestParamKind::Lookahead => Some(&Type::BarmergeLookahead),
                     RequestParamKind::Bool => Some(&Type::Bool),
                     RequestParamKind::Int => Some(&Type::Int),
                     RequestParamKind::Numeric => Some(&Type::Float),
                 },
             );
             if hir.ty.is_error() {
+                ok = false;
+                continue;
+            }
+            // The app decides what its series holds, so a merge setting is
+            // checked and then dropped.
+            if let Some(expected) = kind.merge_mode() {
+                ok &= self.check_merge_mode(&callee, param, &expected, &hir, arg.span());
+                continue;
+            }
+            if matches!(
+                kind,
+                RequestParamKind::Selector | RequestParamKind::Currency
+            ) && self.refuse_option_as_string(&callee, param, &hir, arg.span())
+            {
                 ok = false;
                 continue;
             }
@@ -3825,8 +3941,11 @@ impl<'r> Analyzer<'r> {
             }
 
             let valid = match kind {
-                RequestParamKind::Selector | RequestParamKind::Currency => {
-                    unreachable!("names of the data handled above")
+                RequestParamKind::Selector
+                | RequestParamKind::Currency
+                | RequestParamKind::Gaps
+                | RequestParamKind::Lookahead => {
+                    unreachable!("names of the data and merge settings handled above")
                 }
                 RequestParamKind::String => hir.ty == Type::String,
                 RequestParamKind::Bool => hir.ty == Type::Bool,
@@ -3837,6 +3956,8 @@ impl<'r> Analyzer<'r> {
                 let expected = match kind {
                     RequestParamKind::Selector
                     | RequestParamKind::Currency
+                    | RequestParamKind::Gaps
+                    | RequestParamKind::Lookahead
                     | RequestParamKind::String => "string",
                     RequestParamKind::Bool => "bool",
                     RequestParamKind::Int => "int",

@@ -314,6 +314,16 @@ impl<'r> Analyzer<'r> {
                 );
                 self.error_expr(span)
             }
+            // The branch that gives none may also be missing from the source.
+            Some(ty) if ty.is_merge_mode() => {
+                self.error(
+                    codes::E0220,
+                    format!("a {} value cannot be missing", ty.describe()),
+                    span,
+                    "give a value on every branch, or leave the argument out",
+                );
+                self.error_expr(span)
+            }
             Some(ty) => HirExpr {
                 kind: HirExprKind::ConstNa,
                 ty: ty.clone(),
@@ -1430,6 +1440,8 @@ impl<'r> Analyzer<'r> {
                             Type::Bool
                                 | Type::String
                                 | Type::TextFormat
+                                | Type::BarmergeGaps
+                                | Type::BarmergeLookahead
                                 | Type::Color
                                 | Type::Enum(_)
                         ))
@@ -1633,8 +1645,9 @@ impl<'r> Analyzer<'r> {
 
     /// Let a hidden slot keep what is known before the run about the value it
     /// captures, as a variable declared with it would: its constant, the
-    /// inputs and constants it is calculated from, and whether the script's
-    /// own values fix it. Metadata such as `active =`, a request timeframe,
+    /// inputs and constants it is calculated from, whether the script's own
+    /// values fix it, and what it reads, which a loop around it can change.
+    /// Metadata such as `active =`, a request timeframe,
     /// and a request under an `if` it decides read these instead of the
     /// statements that store the slot. The inputs it reads are kept even when
     /// the value cannot be described for the host, so `active =` still lists
@@ -1647,6 +1660,7 @@ impl<'r> Analyzer<'r> {
         }
         self.record_slot_origin(slot, origin, source_closed);
         self.keep_const_input_value(slot, value);
+        self.note_slot_sources(slot, value);
     }
 
     /// The ternary conditional `cond ? a : b`. The condition always expects
@@ -2568,6 +2582,9 @@ impl<'r> Analyzer<'r> {
             );
             return self.error_expr(span);
         }
+        if result_ty.is_merge_mode() && !has_default {
+            return self.analyze_na_literal(span, Some(&result_ty));
+        }
 
         // Build the chain. Each arm stores its coerced value into the result
         // slot; the tail else stores the default arm's value or `na`.
@@ -2875,6 +2892,9 @@ impl<'r> Analyzer<'r> {
         result_ty: &Type,
         span: Span,
     ) -> HirExpr {
+        if result_ty.is_merge_mode() && (is_na || matches!(value.kind, HirExprKind::ConstNa)) {
+            return self.analyze_na_literal(span, Some(result_ty));
+        }
         if is_na {
             if result_ty.is_text_format() || result_ty.is_plot_display() {
                 return self.analyze_na_literal(span, Some(result_ty));
@@ -2925,6 +2945,12 @@ impl<'r> Analyzer<'r> {
                 "provide an explicit text.format_none result",
             );
             return None;
+        }
+        for value in [&then_val, &else_val] {
+            if value.ty.is_merge_mode() && matches!(value.kind, HirExprKind::ConstNa) {
+                self.analyze_na_literal(span, Some(&value.ty));
+                return None;
+            }
         }
         let ty = if then_val.ty == else_val.ty {
             then_val.ty.clone()
@@ -3002,15 +3028,22 @@ impl<'r> Analyzer<'r> {
         true
     }
 
-    fn reject_text_format_history(&mut self, value: &HirExpr, span: Span) -> bool {
-        if !value.ty.is_text_format() {
+    fn reject_option_history(&mut self, value: &HirExpr, span: Span) -> bool {
+        let label = if value.ty.is_text_format() {
+            "compute the formatting flags for the current bar"
+        } else if value.ty.is_merge_mode() {
+            "use the value of the current bar"
+        } else {
             return false;
-        }
+        };
         self.error(
             codes::E0209,
-            "history references are not defined for built-in text_format values",
+            format!(
+                "history references are not defined for built-in {} values",
+                value.ty.describe()
+            ),
             span,
-            "compute the formatting flags for the current bar",
+            label,
         );
         true
     }
@@ -3074,7 +3107,7 @@ impl<'r> Analyzer<'r> {
                 if base.ty.is_error() {
                     return self.error_expr(span);
                 }
-                if self.reject_text_format_history(&base, span) {
+                if self.reject_option_history(&base, span) {
                     return self.error_expr(span);
                 }
                 if self.reject_object_field_history(target_expr, &base) {
@@ -3105,7 +3138,7 @@ impl<'r> Analyzer<'r> {
                 if target_hir.ty.is_error() {
                     return self.error_expr(span);
                 }
-                if self.reject_text_format_history(&target_hir, span) {
+                if self.reject_option_history(&target_hir, span) {
                     return self.error_expr(span);
                 }
                 if self.reject_object_field_history(other, &target_hir) {
@@ -3194,7 +3227,7 @@ impl<'r> Analyzer<'r> {
         if base.ty.is_error() {
             return self.error_expr(span);
         }
-        if self.reject_text_format_history(&base, span) {
+        if self.reject_option_history(&base, span) {
             return self.error_expr(span);
         }
         if self.reject_object_field_history(target_expr, &base) {

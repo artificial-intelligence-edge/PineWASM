@@ -15671,6 +15671,60 @@ plot(request.security(syminfo.tickerid, "240", close))
     }
 }
 
+/// A named setting and a constant choice of one compile to the request that the constant
+/// in the call gives.
+#[test]
+fn constant_merge_settings_match_the_written_ones_in_vm_and_wasm() {
+    let data = hourly_timeframe_feed();
+    let source = |before: &str, gaps: &str, lookahead: &str| {
+        format!(
+            "//@version=6\nindicator(\"Settings\")\n{before}\
+             plot(request.security(syminfo.tickerid, \"240\", close, {gaps}, {lookahead}))\n"
+        )
+    };
+    // The close of an hour is 100 + hour % 7. `gaps_on` with `lookahead_on` shows the close
+    // of four hours on the first of them, and `gaps_on` alone on the last.
+    let expected = |shown: usize| -> Vec<f64> {
+        (0..data.bars())
+            .map(|hour| {
+                if hour % 4 == shown {
+                    100.0 + ((hour / 4 * 4 + 3) % 7) as f64
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect()
+    };
+    for (lookahead, shown) in [("on", 0), ("off", 3)] {
+        let expected: Vec<u64> = expected(shown).into_iter().map(f64::to_bits).collect();
+        let constant = format!("barmerge.lookahead_{lookahead}");
+        let named = format!("G = barmerge.gaps_on\nL = {constant}\n");
+        for (name, source) in [
+            ("written", source("", "barmerge.gaps_on", &constant)),
+            ("named", source(&named, "G", "L")),
+            (
+                "chosen",
+                source(
+                    &named,
+                    "true ? barmerge.gaps_on : barmerge.gaps_off",
+                    "1 > 2 ? barmerge.lookahead_off : L",
+                ),
+            ),
+        ] {
+            let outcome = differential_program(&compile_csil(&source), &data, name);
+            let found: Vec<u64> = outcome.plots[0]
+                .values
+                .iter()
+                .map(|value| match value {
+                    Value::Float(value) => value.to_bits(),
+                    _ => f64::NAN.to_bits(),
+                })
+                .collect();
+            assert_eq!(found, expected, "{name} {lookahead}");
+        }
+    }
+}
+
 /// Hourly UTC bars from Monday 2024-01-01 00:00 over twenty days.
 fn hourly_timeframe_feed() -> MarketData {
     let mut data = MarketData::default();

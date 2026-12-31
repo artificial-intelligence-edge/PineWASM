@@ -176,6 +176,11 @@ impl Analyzer<'_> {
         found.append(&mut names);
     }
 
+    /// The hidden variable `slot` gets its value from what `value` reads.
+    pub(crate) fn note_slot_sources(&mut self, slot: SymbolId, value: &HirExpr) {
+        note_reads(value, self.names.sources.entry(slot).or_default());
+    }
+
     /// Start with library globals resolved by the body (including calls
     /// to private helpers) or an omitted default. A caller's arguments and
     /// same-named locals are outside this scope.

@@ -2232,6 +2232,9 @@ selector.
   chart bar of the bucket with lookahead_on. Other chart bars yield `na`
   (`security_close_weekly_gaps_off_lookahead_off_repeats_completed_htf_close`,
   `security_close_weekly_gaps_on_yields_na_between_closes`).
+  The setting can also be a constant that the compiler works out: a name for it, a `?:` with
+  a constant condition, or the result or a parameter of a function that holds these
+  (`constant_settings_equal_the_ones_written_in_the_call`). The same is true of `lookahead`.
 - **`lookahead`.** `barmerge.lookahead_off` (default) exposes only COMPLETED HTF
   buckets — no future leak; `barmerge.lookahead_on` exposes the still-forming
   bucket's final value on its earlier chart bars and therefore **REPAINTS**, as
@@ -2248,8 +2251,15 @@ selector.
   selector (`security_external_symbol_reads_host_request_data`); a missing host
   table reads `na` (`security_external_symbol_defaults_to_na_without_host_data`).
   A requested timeframe lower than the chart's is a same-feed runtime error
-  (`security_lower_timeframe_is_a_clean_runtime_error`). The `barmerge.*`
-  constants are registered (`fa1_barmerge_constants_are_const_string`). `gaps`
+  (`security_lower_timeframe_is_a_clean_runtime_error`). `gaps` and `lookahead` each take
+  [values of a type of their own](language-support.md#merge-settings-of-requests)
+  (`merge_modes_have_types_of_their_own`): text, another type and the other setting are
+  `E0205`, and a value that changes from bar to bar, or in a loop around the call, is
+  `E0206`. Pine also takes a choice by an input or by a property of the chart here.
+  PineWASM does not: a setting that is not known when the script is compiled is `E0242`.
+  That includes the value of an `if` or a `switch`, a component of a tuple, and a `var`
+  passed to a function, also where they hold only constants
+  (`a_choice_that_the_compiler_does_not_know_is_refused_in_security_only`). `gaps`
   and `lookahead` are honored only for same-feed requests. A host-backed
   external price uses the default merge modes. Requesting either as `_on`
   for a plain price of an external literal symbol is
@@ -3037,6 +3047,11 @@ for i = 1 to 3
   the expression is (`older_requests_keep_the_values_from_before_the_loop`). [Some that only
   the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) are refused instead
   (`E0242`), and so is each in the condition of a `while`.
+- **The merge settings of a fixed or a changing request.** `gaps` and `lookahead` are read
+  before the run. One that the loop changes is refused (`E0206`), in the body, in the
+  condition of a `while` and in the end of a `for`
+  (`a_setting_that_changes_in_the_run_is_refused`,
+  `the_end_of_a_for_does_not_keep_the_first_setting`).
 - **TradingView.** Its error CE10052 refuses loop variables and mutable variables from the
   loop's own scope in a requested expression. What it does with a variable from outside
   the loop that the loop changes has not been measured. A timeframe that the loop changes
@@ -3066,6 +3081,13 @@ name](#currency-of-dividends-earnings-and-financials). Optional
 merge/invalid-symbol/history-cap arguments are
 type-checked but otherwise remain host concerns: this interface returns the
 host value or `na` without fetching, merging, or converting data.
+
+**Merge settings.** `gaps` and `lookahead` take [values of their own
+types](language-support.md#merge-settings-of-requests) that are the same on every bar,
+such as a constant or a choice by an input. They are checked but not applied. The host's
+series is returned as supplied, so `barmerge.gaps_on` puts no `na` into it, and the name of
+the series does not hold the setting (`data_requests_return_the_series_as_supplied`). A host
+that wants gaps supplies them.
 
 **Host-table backed.** At runtime the VM reads the per-bar value from the
 optional table `MarketData::request_data: HashMap<String, Vec<f64>>`, keyed by
@@ -3125,7 +3147,7 @@ other. `na` written as the identifier is `E0242`. One that is `na` in the run
 names no data: the run stops at that bar with `Unsupported`, or the call gives `na` when
 its `ignore_invalid_symbol` (`ignore_invalid_currency`) is true. A series that the
 host did not supply is `na` in both cases, as for a constant name. The merge
-arguments are type-checked and stay host concerns. Two equal currencies give 1
+settings are checked and [not applied](#request-external-data-interfaces). Two equal currencies give 1
 and need no series.
 
 **Discovery.** `RunResult::requested_data` lists the names that these calls put

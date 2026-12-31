@@ -368,3 +368,51 @@ fn ta_length_rows_report_the_run_time_routes() {
     assert_eq!(stdev[2]["name"], "biased");
     assert_eq!(stdev[2]["maxQualifier"], "const");
 }
+
+#[test]
+fn merge_settings_are_listed_with_their_own_types() {
+    let catalog = builtin_catalog();
+    let settings = |function: &str| -> Vec<(String, String, String)> {
+        let table = &entry(&catalog, "functions", function)["tables"]["registry"];
+        let text = |row: &Value, key: &str| row[key].as_str().unwrap().to_owned();
+        let rows = table.as_array().unwrap().iter();
+        rows.map(|row| {
+            (
+                text(row, "name"),
+                text(row, "type"),
+                text(row, "maxQualifier"),
+            )
+        })
+        .filter(|(name, ..)| name == "gaps" || name == "lookahead")
+        .collect()
+    };
+    let expected = |qualifier: &str, count: usize| {
+        let mut rows = vec![
+            ("gaps".into(), "barmerge_gaps".into(), qualifier.into()),
+            (
+                "lookahead".into(),
+                "barmerge_lookahead".into(),
+                qualifier.into(),
+            ),
+        ];
+        rows.truncate(count);
+        rows
+    };
+    assert_eq!(settings("request.security"), expected("const", 2));
+    for (function, count) in [
+        ("dividends", 2),
+        ("splits", 2),
+        ("earnings", 2),
+        ("financial", 1),
+        ("economic", 1),
+        ("quandl", 1),
+        ("seed", 0),
+        ("currency_rate", 0),
+        ("security_lower_tf", 0),
+    ] {
+        let function = format!("request.{function}");
+        assert_eq!(settings(&function), expected("simple", count), "{function}");
+    }
+    let gaps_on = entry(&catalog, "constants", "barmerge.gaps_on");
+    assert_eq!(gaps_on["type"], "barmerge_gaps");
+}

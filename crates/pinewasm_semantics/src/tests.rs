@@ -6854,18 +6854,18 @@ fn d2_full_position_and_alert_freq_member_lists_are_registered() {
 }
 
 // -----------------------------------------------------------------------
-// `barmerge.*` merge-behavior constants for `request.security`.
-// Opaque string tokens (gap and lookahead modes), same model as the
-// enum-like constant namespaces above.
+// `barmerge.*` merge settings of requests. The two families have types of
+// their own, and the values keep their member names.
 // -----------------------------------------------------------------------
 
 #[test]
-fn fa1_barmerge_constants_are_const_string() {
-    for member in [
-        "barmerge.gaps_on",
-        "barmerge.gaps_off",
-        "barmerge.lookahead_on",
-        "barmerge.lookahead_off",
+fn merge_modes_have_types_of_their_own() {
+    use pinewasm_hir::Type::{BarmergeGaps, BarmergeLookahead};
+    for (member, ty) in [
+        ("barmerge.gaps_on", BarmergeGaps),
+        ("barmerge.gaps_off", BarmergeGaps),
+        ("barmerge.lookahead_on", BarmergeLookahead),
+        ("barmerge.lookahead_off", BarmergeLookahead),
     ] {
         let src = format!("indicator(\"D\")\ns = {member}\nplot(str.length(s))\n");
         let (dump, diagnostics) = check(&src);
@@ -6874,14 +6874,14 @@ fn fa1_barmerge_constants_are_const_string() {
             "{member}: unexpected diagnostics: {diagnostics:?}"
         );
         assert!(
-            dump.contains(&format!("ConstString {member:?} : const string")),
-            "{member}: dump did not carry the const string token:\n{dump}"
+            dump.contains(&format!("ConstString {member:?} : const {}", ty.describe())),
+            "{member}: dump did not carry the typed constant:\n{dump}"
         );
         let registry = crate::BuiltinRegistry::standard();
         let c = registry
             .lookup_constant(member)
             .unwrap_or_else(|| panic!("{member} not registered"));
-        assert_eq!(c.ty, pinewasm_hir::Type::String);
+        assert_eq!(c.ty, ty);
         assert_eq!(c.string_value, Some(member));
     }
 }

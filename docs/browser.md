@@ -399,7 +399,8 @@ serve.
 `request.economic`, `request.currency_rate` and `request.seed` can [take identifiers
 that change while the script runs](runtime.md#identifiers-read-on-each-execution). Each
 name is a key of `market.requestData`, the same one that constant identifiers
-give, such as `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`. The interpreter reads a
+give, such as `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`. The `gaps` and `lookahead` of a
+call change neither the name nor the values of the series. The interpreter reads a
 missing one as `na` and reports it in `result.requestedData`, as `{ name, supplied }`. The
 field is absent when no call named its data in the run or asked for a currency. Supply one
 number for each chart bar under that name and run the same program again:

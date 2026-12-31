@@ -1965,6 +1965,8 @@ impl<'r> Analyzer<'r> {
                             | Type::String
                             | Type::Color
                             | Type::Enum(_)
+                            | Type::BarmergeGaps
+                            | Type::BarmergeLookahead
                     )
             });
         // An explicit ceiling constrains initialization and writes; it does
@@ -1976,7 +1978,14 @@ impl<'r> Analyzer<'r> {
                 .contains(&name.span)
             && matches!(
                 declared_ty,
-                Type::Int | Type::Float | Type::Bool | Type::String | Type::Color | Type::Enum(_)
+                Type::Int
+                    | Type::Float
+                    | Type::Bool
+                    | Type::String
+                    | Type::Color
+                    | Type::Enum(_)
+                    | Type::BarmergeGaps
+                    | Type::BarmergeLookahead
             );
         let symbol_qualifier = value_hir
             .qualifier
@@ -2500,6 +2509,8 @@ impl<'r> Analyzer<'r> {
                                     | Type::String
                                     | Type::Color
                                     | Type::Enum(_)
+                                    | Type::BarmergeGaps
+                                    | Type::BarmergeLookahead
                             )
                     })
                     .unwrap_or(Qualifier::Series)

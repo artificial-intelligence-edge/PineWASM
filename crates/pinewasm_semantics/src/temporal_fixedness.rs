@@ -403,6 +403,8 @@ impl Analyzer<'_> {
                     | Type::TextFormat
                     | Type::PlotDisplay
                     | Type::PlotSimpleDisplay
+                    | Type::BarmergeGaps
+                    | Type::BarmergeLookahead
             );
         let can_reset_each_execution = !is_temporal_root
             && !declaration.persistent

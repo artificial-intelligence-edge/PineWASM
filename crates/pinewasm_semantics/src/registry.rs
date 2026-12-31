@@ -665,7 +665,8 @@ pub const GENERIC_INPUT_SOURCE_PARAM_NAMES: [&str; 7] = [
 
 /// Parameter taxonomy shared by the host-backed `request.*` analyzer and the
 /// public compiler metadata generator. Selector strings and the currency name the
-/// host's series; the other parameters are ordinary series-capable values.
+/// host's series, and a merge setting is fixed for the run; the other parameters are
+/// ordinary series-capable values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestParamKind {
     Selector,
@@ -674,18 +675,31 @@ pub(crate) enum RequestParamKind {
     Int,
     Numeric,
     Currency,
+    Gaps,
+    Lookahead,
+}
+
+impl RequestParamKind {
+    /// The type of a `barmerge.*` setting, or `None` for another parameter.
+    pub(crate) fn merge_mode(self) -> Option<Type> {
+        match self {
+            Self::Gaps => Some(Type::BarmergeGaps),
+            Self::Lookahead => Some(Type::BarmergeLookahead),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn request_param_signature(func: RequestFunc) -> &'static [RequestParamKind] {
-    use RequestParamKind::{Bool, Currency, Int, Numeric, Selector, String};
+    use RequestParamKind::{Bool, Currency, Gaps, Int, Lookahead, Numeric, Selector, String};
 
-    const DIVIDENDS: &[RequestParamKind] = &[Selector, Selector, String, String, Bool, Currency];
-    const SPLITS: &[RequestParamKind] = &[Selector, Selector, String, String, Bool];
-    const FINANCIAL: &[RequestParamKind] = &[Selector, Selector, Selector, String, Bool, Currency];
-    const ECONOMIC: &[RequestParamKind] = &[Selector, Selector, String, Bool];
+    const DIVIDENDS: &[RequestParamKind] = &[Selector, Selector, Gaps, Lookahead, Bool, Currency];
+    const SPLITS: &[RequestParamKind] = &[Selector, Selector, Gaps, Lookahead, Bool];
+    const FINANCIAL: &[RequestParamKind] = &[Selector, Selector, Selector, Gaps, Bool, Currency];
+    const ECONOMIC: &[RequestParamKind] = &[Selector, Selector, Gaps, Bool];
     const CURRENCY_RATE: &[RequestParamKind] = &[Selector, Selector, Bool];
     const SEED: &[RequestParamKind] = &[Selector, Selector, Numeric, Bool, Int];
-    const QUANDL: &[RequestParamKind] = &[String, String, Int, Bool];
+    const QUANDL: &[RequestParamKind] = &[String, Gaps, Int, Bool];
 
     match func {
         RequestFunc::SecurityExpression => {
@@ -1406,6 +1420,10 @@ impl BuiltinRegistry {
                 Type::PlotSimpleDisplay
             } else if name.starts_with("display.") {
                 Type::PlotDisplay
+            } else if name.starts_with("barmerge.gaps_") {
+                Type::BarmergeGaps
+            } else if name.starts_with("barmerge.lookahead_") {
+                Type::BarmergeLookahead
             } else {
                 Type::String
             },
@@ -1538,7 +1556,7 @@ impl BuiltinRegistry {
             "strategy.oca.none",
             "strategy.oca.reduce",
             // `barmerge.*` — `request.security` merge-behavior tokens.
-            // Opaque string tokens like the blocks above; the security
+            // Two types of their own over the member names; the security
             // analyzer maps `gaps_on`/`gaps_off` to a gap mode and
             // `lookahead_on`/`lookahead_off` to a lookahead mode (see
             // `pinewasm_vm::resample`).
@@ -1985,8 +2003,13 @@ fn security_params() -> Vec<ParamSpec> {
         declared_param("symbol", Type::String, Qualifier::Simple, true),
         declared_param("timeframe", Type::String, Qualifier::Const, true),
         numeric_or_bool_qualified_param("expression", Qualifier::Series, true),
-        declared_param("gaps", Type::String, Qualifier::Const, false),
-        declared_param("lookahead", Type::String, Qualifier::Const, false),
+        declared_param("gaps", Type::BarmergeGaps, Qualifier::Const, false),
+        declared_param(
+            "lookahead",
+            Type::BarmergeLookahead,
+            Qualifier::Const,
+            false,
+        ),
         declared_param(
             "ignore_invalid_symbol",
             Type::Bool,
@@ -2054,6 +2077,12 @@ fn request_params(func: RequestFunc) -> Vec<ParamSpec> {
                 }
                 RequestParamKind::String | RequestParamKind::Currency => {
                     declared_param(name, Type::String, Qualifier::Series, required)
+                }
+                RequestParamKind::Gaps => {
+                    declared_param(name, Type::BarmergeGaps, Qualifier::Simple, required)
+                }
+                RequestParamKind::Lookahead => {
+                    declared_param(name, Type::BarmergeLookahead, Qualifier::Simple, required)
                 }
                 RequestParamKind::Bool => {
                     declared_param(name, Type::Bool, Qualifier::Series, required)

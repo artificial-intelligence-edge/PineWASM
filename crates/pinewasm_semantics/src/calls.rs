@@ -3038,9 +3038,15 @@ impl<'r> Analyzer<'r> {
                     ParamTypeRule::NumericOrColor => is_numeric(&hir.ty) || hir.ty == Type::Color,
                     ParamTypeRule::AnyValue => hir.ty != Type::Void,
                     ParamTypeRule::NonBooleanValue => {
-                        !matches!(hir.ty, Type::Void | Type::Bool) && !hir.ty.is_text_format()
+                        !matches!(hir.ty, Type::Void | Type::Bool)
+                            && !hir.ty.is_text_format()
+                            && !hir.ty.is_merge_mode()
                     }
-                    ParamTypeRule::StringOnly => hir.ty == Type::String,
+                    // Older scripts take the length of the name of a merge setting.
+                    ParamTypeRule::StringOnly => {
+                        hir.ty == Type::String
+                            || (pure == PureFunc::StrLength && hir.ty.is_merge_mode())
+                    }
                     ParamTypeRule::Stringable => {
                         is_numeric(&hir.ty)
                             || matches!(hir.ty, Type::Bool | Type::String)

@@ -112,6 +112,10 @@ pub enum Type {
     /// lane.
     PlotDisplay,
     PlotSimpleDisplay,
+    /// Built-in `barmerge.gaps_*` constants, encoded by member name.
+    BarmergeGaps,
+    /// Built-in `barmerge.lookahead_*` constants, encoded by member name.
+    BarmergeLookahead,
     /// An RGBA color (`#RRGGBB`/`#RRGGBBAA` literals, `color.*` constants and
     /// functions). Values are `Value::Color { r, g, b, t }`.
     Color,
@@ -159,6 +163,8 @@ impl Type {
             Type::TextFormat => text_format::TEXT_FORMAT_TYPE.into(),
             Type::PlotDisplay => display_set::PLOT_DISPLAY_TYPE.into(),
             Type::PlotSimpleDisplay => "plot_simple_display".into(),
+            Type::BarmergeGaps => "barmerge_gaps".into(),
+            Type::BarmergeLookahead => "barmerge_lookahead".into(),
             Type::Color => "color".into(),
             Type::Void => "void".into(),
             Type::Plot => "plot".into(),
@@ -187,6 +193,12 @@ impl Type {
     /// not a string and not a valid explicit Pine type keyword.
     pub fn is_plot_display(&self) -> bool {
         matches!(self, Type::PlotDisplay | Type::PlotSimpleDisplay)
+    }
+
+    /// The nominal types of the two merge settings of a request. Neither is a
+    /// string or a valid explicit Pine type keyword, and neither is ever `na`.
+    pub fn is_merge_mode(&self) -> bool {
+        matches!(self, Type::BarmergeGaps | Type::BarmergeLookahead)
     }
 
     /// True for the reference-typed collection shapes (`array`/`matrix`/`map`).
