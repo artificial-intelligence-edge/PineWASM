@@ -191,10 +191,7 @@ impl Analyzer<'_> {
             let declared = &self.symbols[symbol.0 as usize];
             // One that nothing writes keeps its first value.
             if (declared.persistent || declared.varip)
-                && !self
-                    .persistent_write_plan
-                    .unwritten
-                    .contains(&declared.decl_span)
+                && self.persistent_write_plan.can_write(declared.decl_span)
             {
                 return true;
             }

@@ -474,6 +474,9 @@ fn a_variable_that_nothing_writes_is_fixed() {
     ] {
         refused(&fixed(&code), "E0242", CANNOT_CHANGE);
     }
+    // A call that never runs needs no known symbol, as before.
+    let dead = "f() =>\n    n = 0\n    if false\n        var series string s = syminfo.tickerid\n        n := L(s, \"5\", close).size()\n    n\nplot(f())";
+    program(&fixed(dead));
     // Its first value comes from one that is written.
     let code = "f() =>\n    var string q = \"\"\n    n = 0\n    if bar_index == 2\n        var s = q\n        n := L(s, \"5\", close).size()\n    q := \"NYSE:IBM\"\n    n\nplot(f())";
     stops(code, 2);

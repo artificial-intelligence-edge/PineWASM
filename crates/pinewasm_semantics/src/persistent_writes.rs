@@ -38,9 +38,11 @@ pub(super) struct Summary {
     /// hide one before a possibly reachable write. Normal typed HIR must
     /// discharge unresolved guards before fixed capture.
     pub potential_carried_reads: HashSet<Span>,
-    /// Declarations of a `var` or `varip` that a complete scan found no possible write
-    /// to. One that is missing here can change.
-    pub unwritten: HashSet<Span>,
+    /// Declarations of a `var` or `varip` that a statement can write. One in code that
+    /// never runs is not among them.
+    written: HashSet<Span>,
+    /// A scan stopped early, so `written` can lack some.
+    incomplete: bool,
     #[cfg(test)]
     pub(super) operation_counts: OperationCounts,
 }
@@ -170,7 +172,10 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
     let mut initial = Scan::new(registry, &helpers, &empty, &empty);
     initial.program(program);
     if !initial.complete {
-        return Summary::default();
+        return Summary {
+            incomplete: true,
+            ..Summary::default()
+        };
     }
     let readonly = initial
         .bindings
@@ -192,7 +197,10 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
     // summary cannot finish within that same bound, retain old behavior rather
     // than introducing a different limit or trusting an incomplete summary.
     if !scan.complete {
-        return Summary::default();
+        return Summary {
+            incomplete: true,
+            ..Summary::default()
+        };
     }
     let unknown_effect_epochs = scan
         .scopes
@@ -209,7 +217,7 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         })
         .filter_map(|b| b.declaration)
         .collect();
-    let unwritten = unwritten(&scan.bindings);
+    let written = written(&scan.bindings);
     let known_carried_reads = scan
         .bindings
         .iter()
@@ -262,20 +270,28 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         floors,
         known_carried_reads,
         potential_carried_reads,
-        unwritten,
+        written,
+        incomplete: false,
         #[cfg(test)]
         operation_counts,
     }
 }
 
-/// The persistent declarations among `bindings` that no statement can write.
-fn unwritten(bindings: &[Binding]) -> HashSet<Span> {
-    let kept = bindings.iter().filter(|b| b.persistent && !b.written);
+impl Summary {
+    /// Whether a statement can write the persistent variable declared at `declaration`.
+    pub fn can_write(&self, declaration: Span) -> bool {
+        self.incomplete || self.written.contains(&declaration)
+    }
+}
+
+/// The persistent declarations among `bindings` that a statement can write.
+fn written(bindings: &[Binding]) -> HashSet<Span> {
+    let kept = bindings.iter().filter(|b| b.persistent && b.written);
     kept.filter_map(|b| b.declaration).collect()
 }
 
 /// Function bodies are instantiated by the normal analyzer. Retain only a
-/// possible temporal dependency here, and what is never written; parameter/capture
+/// possible temporal dependency here, and what can be written; parameter/capture
 /// values and overloads are resolved by that actual instantiation, never by this
 /// lexical pass. No declaration floor or known-Series proof is imported from this scan.
 pub(super) fn add_function(summary: &mut Summary, body: &[ast::Stmt], registry: &BuiltinRegistry) {
@@ -286,9 +302,10 @@ pub(super) fn add_function(summary: &mut Summary, body: &[ast::Stmt], registry: 
         scan.stmt(statement);
     }
     if !scan.complete {
+        summary.incomplete = true;
         return;
     }
-    summary.unwritten.extend(unwritten(&scan.bindings));
+    summary.written.extend(written(&scan.bindings));
     let unknown_effect_epochs = scan
         .scopes
         .iter()
