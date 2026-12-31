@@ -264,6 +264,92 @@ if n == 1
     }
 }
 
+/// The run is between two ticks, and the end of the move is worse than the
+/// exit's limit. A stop or trailing stop that is reached too still fills there.
+#[test]
+fn a_reached_stop_fills_at_the_end_of_the_move_beside_a_reached_limit() {
+    // The paths are 100, 95, 110, 96 and 100, 105, 90, 104. The entry fills
+    // between the last two ticks. The next bar opens at 120 or 80.
+    let long = [
+        (100., 100., 100., 100.),
+        (100., 110., 95., 96.),
+        (120., 125., 119., 121.),
+    ];
+    let short = [
+        (100., 100., 100., 100.),
+        (100., 105., 90., 104.),
+        (80., 81., 75., 79.),
+    ];
+    for (direction, bars, at, entry, end, next, legs) in [
+        (
+            "long",
+            long,
+            110,
+            105.,
+            96.,
+            120.,
+            ["limit=100", "stop=1000", "trail_price=1, trail_offset=0"],
+        ),
+        (
+            "short",
+            short,
+            90,
+            95.,
+            104.,
+            80.,
+            ["limit=100", "stop=1", "trail_price=1000, trail_offset=0"],
+        ),
+    ] {
+        let [limit, stop, trail] = legs;
+        for (exit, bar, price, comment) in [
+            (stop.to_string(), 1, end, "sl"),
+            (trail.to_string(), 1, end, "trail"),
+            (format!("{limit}, {stop}"), 1, end, "sl"),
+            (format!("{limit}, {trail}"), 1, end, "trail"),
+            // The limit alone rests, also beside a stop that is not reached.
+            (limit.to_string(), 2, next, "tp"),
+            (format!("{limit}, stop={end}"), 2, next, "tp"),
+        ] {
+            let body = format!(
+                "if bar_index == 1 and close == {at}
+    strategy.entry(\"E\", strategy.{direction}, limit={entry})
+if n == 7
+    strategy.exit(\"X\", {exit}, comment_profit=\"tp\", comment_loss=\"sl\", comment_trailing=\"trail\")
+"
+            );
+            let outcome = run_strategy_full(&counting(FILLS_AND_TICKS, &body), &bars);
+            let what = format!("{direction} {exit}");
+            assert_eq!(trades(&outcome), [(entry, bar, price)], "{what}");
+            let trade = &outcome.strategy.as_ref().unwrap().trades[0];
+            assert_eq!(trade.comment.as_deref(), Some(comment), "{what}");
+        }
+    }
+}
+
+/// An order from a run between two ticks that is not reached at the price of
+/// that run does not fill on the rest of the move. If the end of the move
+/// reaches it, it fills at the start of the next move and has its own run.
+#[test]
+fn an_order_reached_only_at_the_end_of_a_move_fills_with_the_next_move() {
+    // The path is 100, 110, 90, 104. A fills at 99 on the way to 90, and B at 90.
+    for (order, runs) in [
+        ("limit=95", [3., 9., 13., 17.]),
+        // Reached at 99, so it shares the run at 90.
+        ("limit=99", [3., 8., 12., 16.]),
+    ] {
+        let body = format!(
+            "if bar_index == 0
+    strategy.order(\"A\", strategy.long, limit=99)
+if n == 6
+    strategy.order(\"B\", strategy.long, {order})
+"
+        );
+        let outcome = run_strategy_full(&counting(FILLS_AND_TICKS, &body), &DOWN_LAST);
+        assert_runs(&outcome, &runs, &[0., 2., 2., 2.], order);
+        assert_eq!(plot(&outcome, 3)[1], Some(94.5), "{order}");
+    }
+}
+
 /// Prices after the fill of a closing order are not part of its trade, and
 /// those before it are.
 #[test]
@@ -448,6 +534,39 @@ if bar_index == 0 or {again}
     }
 }
 
+/// If the entry fills between two ticks, the exit that waited for it fills when
+/// the next move starts. After the last move of a bar that is the next open.
+#[test]
+fn an_exit_that_waited_for_an_entry_between_ticks_fills_with_the_next_move() {
+    // The path is 100, 110, 90, 104, and the next open is 104.
+    for (settings, entry, exit) in [
+        ("limit=99", 99., 90.),
+        ("stop=105", 105., 110.),
+        ("limit=100", 100., 100.),
+    ]
+    .into_iter()
+    .flat_map(|(order, entry, exit)| ["", FILLS].map(|s| ((s, order), entry, exit)))
+    {
+        let (settings, order) = settings;
+        let body = format!(
+            "if bar_index == 0
+    strategy.entry(\"L\", strategy.long, {order})
+    strategy.exit(\"X\", \"L\", stop=1000)
+"
+        );
+        let outcome = run_strategy_full(&counting(settings, &body), &DOWN_LAST);
+        assert_eq!(trades(&outcome), [(entry, 1, exit)], "{settings} {order}");
+    }
+    let mut gap = DOWN_LAST;
+    gap[2] = (106., 112., 95., 106.);
+    let body = "if bar_index == 1 and close == 90
+    strategy.entry(\"L\", strategy.long, stop=95)
+    strategy.exit(\"X\", \"L\", stop=1000)
+";
+    let outcome = run_strategy_full(&counting(TICKS, body), &gap);
+    assert_eq!(trades(&outcome), [(95., 2, 106.)]);
+}
+
 /// A run that changes an order judges its new price at its own tick.
 #[test]
 fn a_changed_order_is_judged_at_the_tick_that_changes_it() {
@@ -510,6 +629,45 @@ fn a_reached_order_from_a_live_tick_fills_on_the_next_tick() {
         );
         for outcome in live_outcomes(&counting(settings, &body), &ticks) {
             assert_eq!(plot(&outcome, 3)[2], Some(average), "{settings}{price}");
+        }
+    }
+}
+
+/// No path is known between two bars or two live ticks. A stop that is not
+/// reached any more at the new price rests, also with default settings.
+#[test]
+fn a_reached_stop_rests_if_a_gap_takes_the_price_back() {
+    let bars = [
+        (100., 100., 100., 100.),
+        (100., 108., 99., 107.),
+        (104., 105., 103., 104.),
+        (104., 107., 103., 104.),
+    ];
+    for settings in ["", FILLS, TICKS] {
+        for (order, average) in [
+            ("stop=106", [None, None, None, Some(106.)]),
+            ("stop=104", [None, None, Some(104.), Some(104.)]),
+        ] {
+            let body = format!(
+                "if bar_index == 1 and close == 107
+    strategy.order(\"o\", strategy.long, {order})
+"
+            );
+            let outcome = run_strategy_full(&counting(settings, &body), &bars);
+            assert_eq!(plot(&outcome, 3), average, "{settings} {order}");
+        }
+    }
+    let ticks = [
+        tick(2, 107., false),
+        tick(2, 104., false),
+        tick(2, 103., true),
+    ];
+    for (order, average) in [("stop=106", None), ("stop=104", Some(104.))] {
+        let body = format!(
+            "if bar_index == 2 and close == 107\n    strategy.order(\"o\", strategy.long, {order})\n"
+        );
+        for outcome in live_outcomes(&counting(", calc_on_every_tick=true", &body), &ticks) {
+            assert_eq!(plot(&outcome, 3)[2], average, "live {order}");
         }
     }
 }

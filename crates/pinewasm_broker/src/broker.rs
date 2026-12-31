@@ -3194,7 +3194,8 @@ impl Broker {
     /// order cannot trade at `placed_at`. If its price is reached there, it
     /// fills at the next tick like a market order. A limit order never fills
     /// worse than its limit: if the next tick is worse, the order fills at the
-    /// limit on the way.
+    /// limit on the way. After a crossing it is too late for that, but a
+    /// reached stop of the same exit still fills at the next tick.
     fn fill_of_new_order(
         &self,
         order: &mut PendingOrder,
@@ -3204,18 +3205,7 @@ impl Broker {
     ) -> NewOrderFill {
         // After a missing price, the next known one decides.
         let placed_at = if placed_at.is_nan() { price } else { placed_at };
-        let trail_best = order.trail_best;
-        let reached = self.fill_price(
-            order,
-            placed_at,
-            placed_at,
-            placed_at,
-            placed_at,
-            FillWindow::Segment,
-        );
-        // A look at one price must not move the trail. A stop that activated
-        // its limit order there stays activated.
-        order.trail_best = trail_best;
+        let reached = self.fill_at_one_price(order, placed_at);
         if price.is_nan() && (reached.is_some() || placed_at.is_nan()) {
             // Nothing trades at a missing price.
             order.new_from_run = true;
@@ -3228,7 +3218,20 @@ impl Broker {
                 if window == FillWindow::AfterCrossing && !at_end {
                     // The account is already marked at `price`, so a fill
                     // before it would come too late.
-                    return NewOrderFill::Waits;
+                    if !order.reduce_only {
+                        return NewOrderFill::Waits;
+                    }
+                    // The stop legs of an exit do not need its limit.
+                    order.limit = None;
+                    let stop = if order.has_price() {
+                        self.fill_at_one_price(order, placed_at)
+                    } else {
+                        None
+                    };
+                    order.limit = Some(limit);
+                    return stop.map_or(NewOrderFill::Waits, |(_, kind)| {
+                        NewOrderFill::At(price, kind, true)
+                    });
                 }
                 let fill = self.limit_execution_price(buy, limit, price);
                 NewOrderFill::At(fill, FillKind::Limit, at_end)
@@ -3237,6 +3240,16 @@ impl Broker {
             (None, _) if window == FillWindow::AfterCrossing => NewOrderFill::Waits,
             (None, _) => NewOrderFill::NotReached,
         }
+    }
+
+    /// The fill of `order` if the market only trades at `price`. This look must
+    /// not move the trail. A stop that activated its limit order there stays
+    /// activated.
+    fn fill_at_one_price(&self, order: &mut PendingOrder, price: f64) -> Option<(f64, FillKind)> {
+        let trail_best = order.trail_best;
+        let fill = self.fill_price(order, price, price, price, price, FillWindow::Segment);
+        order.trail_best = trail_best;
+        fill
     }
 
     /// Determine the raw (pre-slippage) fill price for `order` against a bar,

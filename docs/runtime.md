@@ -1426,11 +1426,13 @@ These fills still add a run:
   (`an_order_from_a_run_between_ticks_shares_the_closing_run`,
   `a_reached_order_from_a_run_between_ticks_fills_at_the_end_of_the_move`).
 - These fills count as fills between two ticks: a reached limit order that
-  fills at its limit on the way to a worse tick, and an exit that waited for
-  its entry and fills at the entry's price (see
+  fills at its limit on the way to a worse tick, an exit that waited for its
+  entry, and an order from a run between two ticks that only the end of that
+  move reaches (see
   [orders that are already reached](#orders-that-are-already-reached)). So does
   a limit order, not reached when placed, that
-  `backtest_fill_limits_assumption` delays until the end of a move.
+  `backtest_fill_limits_assumption` delays until the end of a move. A fill at
+  the next bar's open is a fill at that tick.
 - An immediate close from a run at a tick, or a fill of
   `process_orders_on_close`, comes after the last calculation of that tick, so
   the script runs once more
@@ -1717,8 +1719,10 @@ session day is kept, and regroups the calendar memos once over the whole feed
 #### Orders that are already reached
 
 A limit, stop or trailing order can have a price that is already reached at
-the tick whose run places or changes it. It does not fill on that tick. Like a
-market order, it fills at the
+the tick whose run places or changes it. It does not fill on that tick, except
+with `process_orders_on_close`, which asks for a fill on the same closing tick
+(`the_close_pass_fills_a_reached_order_on_its_own_tick`). Like a market order,
+it fills at the
 [next available tick](https://www.tradingview.com/pine-script-docs/concepts/strategies/#orders-and-trades)
 and shares the run of that tick (`a_reached_order_fills_on_the_next_tick`,
 `only_reached_orders_run_four_times_a_bar`). With default settings that tick is
@@ -1726,20 +1730,35 @@ the next bar's open.
 
 - A limit order never fills worse than its limit. If the next tick of the same
   bar is worse, the order fills at the limit on the way there (**assumed**,
-  `a_reached_limit_never_fills_worse_than_its_limit`). If no path is known, as
-  between two bars or two live ticks, it rests until the price comes back.
-- A reached stop order fills at the next tick, with slippage. The reached stop
-  of a stop-limit order activates its limit order at once, which then follows
-  the rule above.
+  `a_reached_limit_never_fills_worse_than_its_limit`).
+- A reached stop order fills at the next tick of the same bar, with slippage.
+  The reached stop of a stop-limit order activates its limit order at once,
+  which then follows the rule above.
+- No path is known between two bars or two live ticks. There the order is judged
+  again at the new price. A limit, stop or stop-limit order that is not reached
+  there rests until the price comes back
+  (`a_reached_stop_rests_if_a_gap_takes_the_price_back`).
 - `strategy.exit` follows the same rules. A trailing stop is reached if its stop
   level is, for example with `trail_offset=0`. If several legs are reached, the
   limit comes first
   (`an_exit_that_is_reached_when_placed_waits_for_the_next_tick`).
 - An order from a run between two ticks is judged at the price of the fill that
   caused the run. If the end of that move is worse than a reached limit, the
-  order rests from there on (**assumed**).
-- An exit that waited for its entry was placed earlier. If it is already reached
-  at the entry's price, it fills at that price on the same tick (**assumed**).
+  order rests from there on (**assumed**). If the same `strategy.exit` also has
+  a reached stop or trailing stop, that one fills at the end of the move
+  (**assumed**,
+  `a_reached_stop_fills_at_the_end_of_the_move_beside_a_reached_limit`).
+- An order from a run between two ticks that is not reached at that price does
+  not fill on the rest of the move. If the end of the move reaches it, it fills
+  when the next move starts, and that fill has its own run. After the last move
+  of a bar, it is judged at the next open (**assumed**,
+  `an_order_reached_only_at_the_end_of_a_move_fills_with_the_next_move`).
+- An exit that waited for its entry was placed earlier. If the entry fills at a
+  tick and the exit is already reached at the entry's price, the exit fills at
+  that price on the same tick (**assumed**). If the entry fills between two
+  ticks, a reached exit fills when the next move starts, so at the price of the
+  next tick, or at the next open after the last move of a bar
+  (`an_exit_that_waited_for_an_entry_between_ticks_fills_with_the_next_move`).
   An exit that the run at the entry's fill calls again counts as placed by that
   run, also with the same values
   (`an_exit_that_waited_for_its_entry_can_fill_with_it`).
