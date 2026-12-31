@@ -188,10 +188,21 @@ pub enum MirInstr {
     },
     /// Build the current bar's order-flow `footprint` object from the optional
     /// host table. Lowers 1:1 to
-    /// `pinewasm_csil::CsilInstr::BuildFootprint`.
+    /// `pinewasm_csil::CsilInstr::BuildFootprintRows`.
     BuildFootprint {
         dst: ValueId,
         selector: String,
+        span: Span,
+    },
+    /// Build the same object for the host-table key that the three numeric
+    /// arguments of `request.footprint` name. Lowers 1:1 to
+    /// `pinewasm_csil::CsilInstr::BuildFootprintRequest`. The last argument is
+    /// on top of the stack.
+    BuildFootprintRequest {
+        dst: ValueId,
+        ticks_per_row: ValueId,
+        va_percent: ValueId,
+        imbalance_percent: ValueId,
         span: Span,
     },
     /// Build the current bar's `array<float>` of intrabar values from the
@@ -568,6 +579,7 @@ impl MirInstr {
             | MirInstr::ReadRequestProgram { span, .. }
             | MirInstr::ReadRequest { span, .. }
             | MirInstr::BuildFootprint { span, .. }
+            | MirInstr::BuildFootprintRequest { span, .. }
             | MirInstr::ReadSecurityLowerTf { span, .. }
             | MirInstr::ReadPivotLevels { span, .. }
             | MirInstr::CallPivotPointLevels { span, .. }
@@ -956,6 +968,19 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                 }
                 MirInstr::BuildFootprint { dst, selector, .. } => {
                     let _ = writeln!(out, "  v{} = build_footprint [{selector}]", dst.0);
+                }
+                MirInstr::BuildFootprintRequest {
+                    dst,
+                    ticks_per_row,
+                    va_percent,
+                    imbalance_percent,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  v{} = build_footprint_request v{}, v{}, v{}",
+                        dst.0, ticks_per_row.0, va_percent.0, imbalance_percent.0
+                    );
                 }
                 MirInstr::ReadSecurityLowerTf { dst, selector, .. } => {
                     let _ = writeln!(out, "  v{} = read_security_lower_tf [{selector}]", dst.0);

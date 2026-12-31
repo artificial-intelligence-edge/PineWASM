@@ -1113,6 +1113,7 @@ fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
             0,
         ),
         HirExprKind::BuildFootprint { selector } => (CallKind::BuildFootprint(selector.clone()), 0),
+        HirExprKind::BuildFootprintRequest { .. } => (CallKind::BuildFootprintRequest, 3),
         HirExprKind::ReadSecurityLowerTf { selector } => {
             (CallKind::ReadSecurityLowerTf(selector.clone()), 0)
         }
@@ -1370,6 +1371,7 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
             | HirExprKind::CallCollection { args, .. }
             | HirExprKind::ReadDynamicSecurity { args, .. }
             | HirExprKind::CallPivotPointLevels { args }
+            | HirExprKind::BuildFootprintRequest { args }
             | HirExprKind::NewObject { fields: args, .. } => &args[index],
             HirExprKind::SetFields { writes, .. } => &writes[index].1,
             HirExprKind::SetCell { writes, .. } => &writes[index].1,

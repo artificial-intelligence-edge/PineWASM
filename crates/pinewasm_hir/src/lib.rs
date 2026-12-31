@@ -3479,6 +3479,15 @@ pub enum HirExprKind {
     BuildFootprint {
         selector: String,
     },
+    /// `request.footprint(ticks_per_row, va_percent, imbalance_percent)` with
+    /// the numeric arguments of the public manual, all three present and in
+    /// that order: an int, a float and a float. The VM works out the key of
+    /// the host table from their values ([`footprint::request_key`]), so an
+    /// input or a chart-dependent value chooses the entry. The object is the
+    /// one that [`HirExprKind::BuildFootprint`] builds.
+    BuildFootprintRequest {
+        args: Vec<HirExpr>,
+    },
     /// `request.security_lower_tf(symbol, timeframe, expression, ...)` — build the
     /// current bar's `array<float>` of intrabar values. `selector`
     /// is a stable, run-deterministic key from the (constant) symbol/timeframe
@@ -4653,6 +4662,12 @@ fn dump_expr_kind(
         }
         HirExprKind::BuildFootprint { selector } => {
             let _ = writeln!(out, "BuildFootprint [{selector}] : {ty}");
+        }
+        HirExprKind::BuildFootprintRequest { args } => {
+            let _ = writeln!(out, "BuildFootprintRequest argc={} : {ty}", args.len());
+            for arg in args {
+                dump_expr(out, program, arg, depth + 1, annotate);
+            }
         }
         HirExprKind::ReadSecurityLowerTf { selector } => {
             let _ = writeln!(out, "ReadSecurityLowerTf [{selector}] : {ty}");

@@ -1988,7 +1988,8 @@ enum Elem {
     /// results and to the map's own element operands and results.
     Map(VTy, MapValue),
     Opaque,
-    /// What `BUILD_FOOTPRINT_ROWS` pushes: a host object, never native.
+    /// What `BUILD_FOOTPRINT_ROWS` and `BUILD_FOOTPRINT_REQUEST` push: a host
+    /// object, never native.
     Footprint,
     Mixed,
 }
@@ -2867,7 +2868,10 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                             // Non-heap opcodes never produce native handles
                             // (host refs — drawings, footprints — are opaque
                             // to the native heap).
-                            stack.push(Elem::Opaque);
+                            stack.push(match other {
+                                CsilInstr::BuildFootprintRequest => Elem::Footprint,
+                                _ => Elem::Opaque,
+                            });
                         }
                     }
                 }
@@ -3177,7 +3181,8 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
                 None => HostedAlloc::Unbounded,
             }
         }
-        CsilInstr::CallPivotPointLevels { .. }
+        CsilInstr::BuildFootprintRequest
+        | CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadDynamicSecurity { .. }
@@ -6047,6 +6052,14 @@ impl<'p> TypeInference<'p> {
                 self.host_site[pc] = true;
                 self.push_result(Some(VTy::Ref), pc, stack, &mut results);
             }
+            I::BuildFootprintRequest => {
+                self.host_site[pc] = true;
+                demand_pop!(VTy::F64); // imbalance_percent
+                demand_pop!(VTy::F64); // va_percent
+                demand_pop!(VTy::I64); // ticks_per_row
+                ops.extend([VTy::I64, VTy::F64, VTy::F64]);
+                self.push_result(Some(VTy::Ref), pc, stack, &mut results);
+            }
             I::CallPivotPointLevels { .. } => {
                 self.host_site[pc] = true;
                 demand_pop!(VTy::Bool3); // developing
@@ -6632,7 +6645,7 @@ pub fn host_builtin_vty(source: BuiltinSeries) -> Option<VTy> {
 }
 
 /// Whether a footprint field is one of the levels, which hold a row of a
-/// footprint that `BUILD_FOOTPRINT_ROWS` built.
+/// footprint that `BUILD_FOOTPRINT_ROWS` or `BUILD_FOOTPRINT_REQUEST` built.
 fn footprint_level(field_idx: u32) -> bool {
     use pinewasm_hir::footprint::{FpFieldTy, FOOTPRINT_FIELDS};
     FOOTPRINT_FIELDS

@@ -168,19 +168,19 @@ pub const E0243: &str = "E0243";
 /// the secondary context cannot evaluate.
 pub const E0244: &str = "E0244";
 /// Order-flow footprint accessor error (`footprint.*` / `volume_row.*`):
-/// wrong arity, wrong receiver object type, or named arguments where the
-/// interface is positional.
+/// wrong arity, wrong receiver object type, or named arguments after the
+/// leading string of the host form of `request.footprint`.
 pub const E0245: &str = "E0245";
-/// `request.*` order-flow interface restriction (`request.footprint`):
-/// named arguments, or a symbol other than `syminfo.tickerid` (the chart's
-/// own feed).
+/// `request.*` order-flow interface restriction (`request.footprint`): a
+/// symbol other than `syminfo.tickerid` (the chart's own feed).
 pub const E0246: &str = "E0246";
 /// `ta.pivot_point_levels` pivot-system argument error: not a constant
 /// string literal, or not a supported system name.
 pub const E0247: &str = "E0247";
 /// Numeric builtin argument: a statically-known value outside the
 /// function's valid range, e.g. `math.round`'s `precision` outside `[0, 100]`.
-/// A runtime value is clamped instead (see `pinewasm_num::clamp_precision`).
+/// A runtime precision is clamped instead (see `pinewasm_num::clamp_precision`);
+/// a runtime `request.footprint` argument out of range stops the run.
 pub const E0248: &str = "E0248";
 /// `//@version=` value below 6. Earlier versions give some identical-looking
 /// code a different meaning (integer division, lazy `and`/`or`, boolean

@@ -1855,6 +1855,7 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         I::ReadSecurityLowerTf { .. } => "request.security_lower_tf".to_string(),
         I::ReadRequest { func, .. } => format!("request.{}", func.member()),
         I::ReadTimeTf { .. } => "time with a session or timeframe".to_string(),
+        I::BuildFootprintRequest => "footprint data".to_string(),
         I::ReadPivotLevels { .. } | I::CallPivotPointLevels { .. } => {
             "ta.pivot_point_levels".to_string()
         }

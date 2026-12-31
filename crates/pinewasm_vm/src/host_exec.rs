@@ -187,6 +187,10 @@ impl Vm {
                 let value = self.build_footprint(selector, levels, pc, budget)?;
                 self.push(value, pc)
             }
+            CsilInstr::BuildFootprintRequest => {
+                let value = self.build_requested_footprint(pc, budget)?;
+                self.push(value, pc)
+            }
             CsilInstr::ReadSecurityLowerTf { selector } => {
                 let value = self.build_security_lower_tf(selector, pc)?;
                 self.push(value, pc)

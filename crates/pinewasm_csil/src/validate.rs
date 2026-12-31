@@ -1304,6 +1304,7 @@ fn request_program_allows(instr: &CsilInstr) -> bool {
                 | CsilInstr::BuildFootprintRows { .. }
                 | CsilInstr::ReadSecurityLowerTf { .. }
                 | CsilInstr::ReadPivotLevels { .. }
+                | CsilInstr::BuildFootprintRequest
                 | CsilInstr::CallPivotPointLevels { .. }
                 | CsilInstr::FootprintRowByPrice
                 | CsilInstr::VisualColor { .. }
@@ -2532,6 +2533,9 @@ fn typed_reqs<T: TypedTables>(tables: &T, instr: &CsilInstr) -> Vec<Req> {
         CsilInstr::CallPivotPointLevels { .. } => {
             vec![Req::Exact(Bool), Req::Exact(Bool), Req::Exact(Str)]
         }
+        CsilInstr::BuildFootprintRequest => {
+            vec![Req::Exact(F64), Req::Exact(F64), Req::Exact(Int)]
+        }
         CsilInstr::Order { kind } => tables.order_reqs(*kind),
         // NEW_OBJECT pops `field_count` field values (any type each).
         CsilInstr::NewObject { field_count, .. } => {
@@ -2713,6 +2717,7 @@ fn typed_pushes<T: TypedTables>(
         | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. }
+        | CsilInstr::BuildFootprintRequest
         | CsilInstr::CallPivotPointLevels { .. } => vec![Ref],
         // `time(timeframe)` / `time_close(timeframe)` push the enclosing
         // bucket's open/close time — a `series int` (epoch ms).

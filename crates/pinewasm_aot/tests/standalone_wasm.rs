@@ -2706,6 +2706,50 @@ fn display_code_outside_the_signal_no_longer_refuses_the_script() {
     assert_same_signals(&got, &expected, "display code must not change the signal");
 }
 
+/// Both forms of `request.footprint` need the host. One that only display code reads is
+/// erased with it; one that the signal reads refuses the module.
+#[test]
+fn a_display_only_footprint_does_not_refuse_the_module() {
+    let signal =
+        "fast = ta.ema(close, 3)\nplot(close > fast ? 1 : close < fast ? -1 : 0, \"Signal\")\n";
+    let bars = walk(300);
+    let bare = format!("indicator(\"FOOTPRINT\")\n{signal}");
+    let expected = posture_of(
+        &compile_standalone_wasm_sliced(&bare, 0, true).expect("bare signal"),
+        &bars,
+    );
+    assert!(expected.len() > 20, "the fixture must actually trade");
+    for call in [
+        "request.footprint(\"XYZ\")",
+        "request.footprint(10)",
+        "request.footprint(ticks_per_row = input.int(10), va_percent = 68.5)",
+    ] {
+        let display = format!(
+            "indicator(\"FOOTPRINT\")\nfp = {call}\nplot(footprint.delta(fp), \"Delta\")\n\
+             if barstate.islast\n    label.new(bar_index, high, str.tostring(footprint.total_volume(fp)))\n"
+        );
+        let source = format!("{display}{signal}");
+        let refused = compile_standalone_wasm_sliced(&source, 1, false)
+            .expect_err("the whole program needs a host");
+        assert!(
+            matches!(refused, AotError::StandaloneWasmNotStandalone(_)),
+            "{call}: {refused:?}"
+        );
+        let wasm = compile_standalone_wasm_sliced(&source, 1, true)
+            .unwrap_or_else(|error| panic!("{call}: {error:?}"));
+        audit_standalone_wasm(&wasm).expect("the sliced module is standalone");
+        assert_same_signals(&posture_of(&wasm, &bars), &expected, call);
+
+        let read = format!("{display}plot(footprint.delta(fp) > 0 ? 1 : -1, \"Signal\")\n");
+        let refused = compile_standalone_wasm_sliced(&read, 1, true)
+            .expect_err("the footprint feeds the signal");
+        assert!(
+            matches!(refused, AotError::StandaloneWasmNotStandalone(_)),
+            "{call}: {refused:?}"
+        );
+    }
+}
+
 #[test]
 fn a_host_value_that_reaches_the_signal_still_refuses() {
     // A request for another symbol's feed, as a filter on the signal: the

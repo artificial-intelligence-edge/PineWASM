@@ -864,6 +864,15 @@ pub enum CsilInstr {
     BuildFootprint {
         selector: String,
     },
+    /// Pop the imbalance percentage (top, float), the value-area percentage
+    /// (float) and the ticks per row (int), and push the `footprint` object of
+    /// the host-table entry that they name. Backs the documented form of
+    /// `request.footprint`. The key is `pinewasm_hir::footprint::request_key`;
+    /// without an entry under it the VM reads the entry `footprint`. Everything
+    /// else is as for [`CsilInstr::BuildFootprintRows`]: the levels are row
+    /// handles, and each host row costs one unit on top of the first. A value
+    /// outside its range, or `na`, is a structured runtime error.
+    BuildFootprintRequest,
     /// Build the current bar's `array<float>` of intrabar values
     /// (`request.security_lower_tf`) from the optional host table
     /// `MarketData::security_lower_tf_data`, keyed by `selector`; a miss (the
@@ -1378,7 +1387,7 @@ impl CsilInstr {
             | CsilInstr::BoolOr
             | CsilInstr::FootprintRowByPrice
             | CsilInstr::StrConcat => Fixed { pops: 2, pushes: 1 },
-            CsilInstr::Select => Fixed { pops: 3, pushes: 1 },
+            CsilInstr::Select | CsilInstr::BuildFootprintRequest => Fixed { pops: 3, pushes: 1 },
             CsilInstr::CallPure { argc, .. } | CsilInstr::CallPivotPointLevels { argc } => {
                 Payload {
                     pops: usize::from(*argc),

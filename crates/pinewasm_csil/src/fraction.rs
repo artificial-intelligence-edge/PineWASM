@@ -182,6 +182,8 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::WindowPivotDynamic { .. } => true,
         // (source, length): the source is a float.
         CsilInstr::EmaSimpleDynamic { .. } => operand == 1,
+        // (ticks per row, value area, imbalance): the percentages are floats.
+        CsilInstr::BuildFootprintRequest => operand == 0,
 
         // Take the value as a number, fraction included ([`classify`]).
         CsilInstr::IntAdd

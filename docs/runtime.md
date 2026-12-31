@@ -3242,9 +3242,9 @@ four aggregates (`buy_volume`, `sell_volume`, `total_volume`, `delta`), three
 (`has_buy_imbalance`, `has_sell_imbalance`).
 
 **Object model.** `request.footprint(...)` lowers to the `BUILD_FOOTPRINT_ROWS`
-opcode. The analyzer folds the call's leading constant-string arguments into a
-selector (`footprint/…`, mirroring `request.*`) and ignores trailing options
-(e.g. `imbalance_percent`, `row_size`). At runtime the VM materializes the object
+opcode, or to `BUILD_FOOTPRINT_REQUEST` when it names a row size. The analyzer folds the call's leading constant-string arguments into a
+selector (`footprint/…`, mirroring `request.*`) when the call starts with a
+string (see **Arguments** below). At runtime the VM materializes the object
 from the optional host table — allocating a `volume_row` heap object per host
 row, the `rows` array, then the `footprint` object — and pushes its handle. Each
 `footprint.*`/`volume_row.*` accessor is a plain field read (`GET_FIELD`) over
@@ -3275,6 +3275,49 @@ Cached programs using `BUILD_FOOTPRINT` keep their numeric fields.
 No real order-flow feed is involved — data sourcing stays a host concern. The
 names and signatures are listed in the coverage matrix; host-dependent
 behavior and unspecified edge cases remain matrix-noted assumptions.
+
+**Arguments.** The signature is the one of the
+[Pine manual](https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/#requestfootprint):
+`request.footprint(ticks_per_row, va_percent, imbalance_percent)`.
+
+| Parameter | Type | Default | Accepted values |
+|---|---|---|---|
+| `ticks_per_row` | `simple int` | none, required | 1 or more |
+| `va_percent` | `simple float` | 70 | 0 to 100 |
+| `imbalance_percent` | `simple float` | 300 | 0 or more |
+
+Arguments may be positional or named. An `int` is accepted where a `float` is
+expected. A `series` argument is `E0206`. A number the compiler can work out that
+is outside the accepted values is `E0248`, and so is the literal `na`. Any other
+value outside them, such as an input or a constant that holds `na`, is a runtime
+error on the bar where the call runs. The manual gives the range of
+`ticks_per_row` only. The other two ranges are PineWASM's reading of what the
+manual says the percentages mean, and so is the refusal of `na`.
+
+The three values choose the entry of the host table. For
+`request.footprint(100, imbalance_percent = 250)` the key is:
+
+```text
+footprint:ticks_per_row=100,va_percent=70,imbalance_percent=250
+```
+
+A key always names all three values, defaults included. A percentage is written
+as its shortest exact decimal, without an exponent (`70`, `68.5`). A host can
+read the arguments of a call from its key, or build the key from the input
+values it passes to the run. If the table has no such key, the call reads the
+entry `footprint`. A host that has one set of footprints can supply it there, but
+it then answers every combination of arguments. The compiler does not count
+these calls: the manual allows one footprint request in a script, and PineWASM
+accepts more.
+
+**The form that starts with a string.** A call without arguments, or whose first
+argument is positional and a string, is PineWASM's own host form. Its leading
+string literals make the key: `request.footprint()` reads `footprint` and
+`request.footprint("XYZ")` reads `footprint/XYZ`. The other arguments are ignored
+and cannot be named. The two forms share the entry `footprint` and no other key.
+The documented form lowers to the `BUILD_FOOTPRINT_REQUEST` opcode, which works out
+its key in the run and builds the same object, with the same level rows and the
+same charge per host row.
 
 ### Market-entry funding
 

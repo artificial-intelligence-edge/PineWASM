@@ -25335,35 +25335,40 @@ fn footprint_level_selection_is_budgeted_before_allocating_the_rows() {
         ..HostFootprint::default()
     };
     data.footprint_data
-        .insert("footprint/XYZ".into(), vec![Some(sample)]);
-    let program = compile(FP_SRC_TOTAL);
-    let outcome = run(
-        &program,
-        &data,
-        &RunOptions {
-            max_instructions_per_bar: 50,
-            max_collection_elements: 10,
-            ..RunOptions::default()
-        },
-    );
-    assert_eq!(outcome.errors.len(), 1);
-    assert_eq!(
-        outcome.errors[0].kind,
-        RuntimeErrorKind::InstructionLimitExceeded
-    );
-    let outcome = run(
-        &program,
-        &data,
-        &RunOptions {
-            max_collection_elements: 10,
-            ..RunOptions::default()
-        },
-    );
-    assert_eq!(outcome.errors.len(), 1);
-    assert_eq!(
-        outcome.errors[0].kind,
-        RuntimeErrorKind::CollectionLimitExceeded
-    );
+        .insert("footprint/XYZ".into(), vec![Some(sample.clone())]);
+    data.footprint_data
+        .insert("footprint".into(), vec![Some(sample)]);
+    let documented = "indicator(\"FP\")\nplot(footprint.total_volume(request.footprint(10)))\n";
+    for source in [FP_SRC_TOTAL, documented] {
+        let program = compile(source);
+        let outcome = run(
+            &program,
+            &data,
+            &RunOptions {
+                max_instructions_per_bar: 50,
+                max_collection_elements: 10,
+                ..RunOptions::default()
+            },
+        );
+        assert_eq!(outcome.errors.len(), 1);
+        assert_eq!(
+            outcome.errors[0].kind,
+            RuntimeErrorKind::InstructionLimitExceeded
+        );
+        let outcome = run(
+            &program,
+            &data,
+            &RunOptions {
+                max_collection_elements: 10,
+                ..RunOptions::default()
+            },
+        );
+        assert_eq!(outcome.errors.len(), 1);
+        assert_eq!(
+            outcome.errors[0].kind,
+            RuntimeErrorKind::CollectionLimitExceeded
+        );
+    }
 }
 
 #[test]

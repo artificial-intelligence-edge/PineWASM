@@ -1352,7 +1352,8 @@ fn held_reads(expr: &HirExpr, references: &References<'_>, found: &mut Vec<Symbo
         | HirExprKind::ReadSecurityLowerTf { .. }
         | HirExprKind::ReadPivotLevels { .. }
         | HirExprKind::CallPivotPointLevels { .. }
-        | HirExprKind::BuildFootprint { .. } => {}
+        | HirExprKind::BuildFootprint { .. }
+        | HirExprKind::BuildFootprintRequest { .. } => {}
         _ => {
             let before = found.len();
             reference_reads(expr, references, found);
@@ -1986,7 +1987,8 @@ fn expression_effect(expr: &HirExpr) -> Option<String> {
         | HirExprKind::ReadRequestProgram { .. }
         | HirExprKind::ReadRequest { .. }
         | HirExprKind::ReadSecurityLowerTf { .. }
-        | HirExprKind::BuildFootprint { .. } => "another request",
+        | HirExprKind::BuildFootprint { .. }
+        | HirExprKind::BuildFootprintRequest { .. } => "another request",
         HirExprKind::FootprintRowByPrice { .. } => "a footprint",
         HirExprKind::ReadPivotLevels { .. } | HirExprKind::CallPivotPointLevels { .. } => {
             "`ta.pivot_point_levels`"
@@ -2234,6 +2236,7 @@ impl Renumbered {
             | HirExprKind::ReadRequestProgram { .. }
             | HirExprKind::ReadRequest { .. }
             | HirExprKind::BuildFootprint { .. }
+            | HirExprKind::BuildFootprintRequest { .. }
             | HirExprKind::ReadSecurityLowerTf { .. }
             | HirExprKind::ReadPivotLevels { .. }
             | HirExprKind::CallPivotPointLevels { .. }
