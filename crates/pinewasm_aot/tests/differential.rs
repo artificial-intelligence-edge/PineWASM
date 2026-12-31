@@ -9450,6 +9450,33 @@ fn fixture_repeated_stop_limit_entry_stays_activated() {
 }
 
 #[test]
+fn fixture_one_exit_id_for_both_sides() {
+    let mut rows = vec![
+        (100.00, 100.00, 100.00, 100.00),
+        (100.00, 101.00, 99.00, 100.00),
+        (100.00, 100.50, 94.00, 94.50), // falls through the 95 stop
+        (94.50, 95.00, 90.00, 91.00),
+    ];
+    rows.extend(drift(91.0, 4));
+    let data = fixture_data(&rows);
+    let long = "strategy.exit(\"X\", \"Long\", stop=95.0)\n";
+    let short = "strategy.exit(\"X\", \"Short\", stop=105.0)\n";
+    for (label, calls) in [
+        ("shared-exit-long-short", format!("{long}{short}")),
+        ("shared-exit-short-long", format!("{short}{long}")),
+    ] {
+        let source = format!(
+            "strategy(\"SharedExit\")\nif bar_index == 0\n\tstrategy.entry(\"Long\", strategy.long)\n{calls}plot(close)\n"
+        );
+        let (signals, outcome) = assert_strategy_differential(label, &source, &data, None);
+        assert_eq!(event_bars(&signals, &data), vec![(1, 1), (2, 0)], "{label}");
+        let trades = outcome.strategy.expect("strategy outcome").trades;
+        assert_eq!(trades.len(), 1, "{label}");
+        assert_eq!((trades[0].exit_bar, trades[0].exit_price), (2, 95.0));
+    }
+}
+
+#[test]
 fn fixture_partial_exit_that_stays_long_emits_no_event() {
     let data = fixture_data(&drift(100.0, 12));
     let source = "strategy(\"Partial\", default_qty_value=10)\n\

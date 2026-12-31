@@ -1627,6 +1627,30 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   earlier partial fill (**verified**:
   `strategy_close_closes_a_named_entry_with_partial_qty`,
   `separately_reserved_partial_exits_survive_each_others_fills`).
+- A `strategy.exit` call with `from_entry` creates, changes or removes only the
+  exits of the trades and the waiting entries it names. A call that names none
+  of them does nothing, as the
+  [Pine manual](https://www.tradingview.com/pine-script-docs/concepts/strategies/#strategyexit)
+  says. So one exit id can serve a long and a short entry, with both calls on
+  every bar. A call without `from_entry` applies to all trades and waiting
+  entries, and to later entries until the position closes. `strategy.cancel`
+  with an exit id removes the exits of every entry (**verified**:
+  `one_exit_id_serves_a_long_and_a_short_entry`,
+  `exits_wait_for_the_entry_they_name`,
+  `an_unnamed_exit_still_serves_later_entries`,
+  `cancel_removes_a_shared_exit_from_every_entry`). The manual does not
+  describe these cases, so they are **assumed**:
+  - Trades that are open together and share an exit id each keep the exit of
+    the last call that names them (`two_trades_keep_their_own_exit`).
+  - When calls with and without `from_entry` share an exit id, the last call
+    that reaches a trade or a waiting entry decides
+    (`calls_with_and_without_from_entry_share_an_id`).
+  - A named call without a usable price or size removes the exit of its own
+    entries only
+    (`a_named_call_without_an_order_removes_only_its_own_exit`).
+  - Calls for two entries are two commands in an `oca_name` group, also with
+    one exit id: a fill of one reduces the other
+    (`calls_for_two_entries_share_a_named_oca_group`).
 - `strategy.entry`/`strategy.order` support `strategy.oca.none`, `.cancel`, and
   `.reduce`; exit brackets use OCA-reduce behavior and accept named OCA groups
   (**verified**: `strategy_oca_cancel_none_and_reduce_apply_to_entry_order_groups`,
@@ -1658,8 +1682,8 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   `strategy_short_trailing_exit_ratchets_across_bars`). A bar that opens
   beyond the best price moves the stop before the rest of the bar counts
   (**verified**: `an_open_beyond_the_best_price_moves_the_trail`).
-- A repeated `strategy.exit` call with the same id changes the waiting exit, so
-  a script can make the call on every bar. A trail that is active stays active
+- A repeated `strategy.exit` call with the same id changes the waiting exits of
+  the entries it names, so a script can make the call on every bar. A trail that is active stays active
   and keeps its best price. Each trade has its own trail (**verified**:
   `a_repeated_trailing_exit_keeps_its_best_price`,
   `each_trade_keeps_its_own_trail`). The
@@ -1673,10 +1697,10 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   - The trail ends when a calculation of the script leaves the exit without
     one, for example with an `na` offset. A later call starts a new trail
     (`a_trail_starts_again_after_a_call_without_one`).
-  - Of several calls with one id in a calculation, the last one decides. If it
-    reaches the trade and has a trail, the best price is kept, whatever the
-    earlier calls said. If it names another entry, it removes the exit from
-    this trade (`the_last_exit_call_of_a_calculation_decides_about_the_trail`).
+  - Of several calls with one id in a calculation, the last one that reaches
+    the trade decides. If it has a trail, the best price is kept, whatever the
+    earlier calls said. A call for another entry does not count
+    (`the_last_exit_call_of_a_calculation_decides_about_the_trail`).
 
   `strategy.cancel`, `strategy.cancel_all` and a fill also end the trail, and
   another exit id has its own (`a_cancelled_trail_starts_again`,

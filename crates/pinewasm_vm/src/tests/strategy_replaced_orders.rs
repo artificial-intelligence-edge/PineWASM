@@ -165,20 +165,16 @@ fn the_last_exit_call_of_a_calculation_decides_about_the_trail() {
         format!(
             "strategy.exit(\"X\", \"L\", stop=50)\nstrategy.exit(\"X\", \"L\", stop=60)\n{TRAIL}"
         ),
+        format!("{TRAIL}strategy.exit(\"X\", \"S\", trail_points=100, trail_offset=300)\n"),
         format!("{TRAIL}{TRAIL}"),
     ] {
         assert_eq!(exit_fills(&long(&exits, &RISE)), [(3, 107.0)], "{exits}");
     }
-    for last in [
-        // This call has no trail.
-        "strategy.exit(\"X\", \"L\", stop=50)\n",
-        // This call is for another entry and takes the exit from this trade.
-        "strategy.exit(\"X\", \"S\", trail_points=100, trail_offset=300)\n",
-    ] {
-        let outcome = long(&format!("{TRAIL}{last}"), &RISE);
-        assert_eq!(exit_fills(&outcome), [], "{last}");
-        assert_eq!(outcome.position.size, 1.0, "{last}");
-    }
+    // This last call has no trail.
+    let last = "strategy.exit(\"X\", \"L\", stop=50)\n";
+    let outcome = long(&format!("{TRAIL}{last}"), &RISE);
+    assert_eq!(exit_fills(&outcome), []);
+    assert_eq!(outcome.position.size, 1.0);
 }
 
 #[test]

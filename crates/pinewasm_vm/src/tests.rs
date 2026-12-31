@@ -10646,6 +10646,8 @@ mod request_selectors;
 mod run_sized_buffers;
 #[path = "tests/strategy_replaced_orders.rs"]
 mod strategy_replaced_orders;
+#[path = "tests/strategy_shared_exit_ids.rs"]
+mod strategy_shared_exit_ids;
 #[path = "tests/time_htf_realtime.rs"]
 mod time_htf_realtime;
 mod vm_session_group;

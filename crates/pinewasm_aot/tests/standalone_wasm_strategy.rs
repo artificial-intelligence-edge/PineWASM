@@ -4930,6 +4930,34 @@ fn repeated_calls_keep_the_state_of_waiting_orders() {
 }
 
 #[test]
+fn one_exit_id_serves_both_sides() {
+    // The long from 100 reaches its stop of 95 on bar 2. The call for the
+    // short entry has the same exit id and changes nothing.
+    let long = "strategy.exit(\"X\", \"Long\", stop = 95)\n";
+    let short = "strategy.exit(\"X\", \"Short\", stop = 105)\n";
+    let bars = [
+        bar(0, 100.0, 100.0, 100.0, 100.0),
+        bar(1, 100.0, 101.0, 99.0, 100.0),
+        bar(2, 100.0, 100.5, 94.0, 94.5),
+        bar(3, 94.5, 95.0, 90.0, 91.0),
+        bar(4, 91.0, 92.0, 90.0, 91.0),
+    ];
+    for calls in [format!("{long}{short}"), format!("{short}{long}")] {
+        let source = format!(
+            "//@version=6\nstrategy(\"Shared\", initial_capital=10000)\nif bar_index == 0\n    strategy.entry(\"Long\", strategy.long)\n{calls}plot(close)\n"
+        );
+        let document = assert_trade_results("shared exit id", &source, &bars, DEFAULT_ECONOMICS);
+        let rows = rows(&document);
+        assert_eq!(rows.len(), 1, "{calls}");
+        assert_eq!(
+            (int(&rows[0], "exitBar"), num(&rows[0], "exitPrice")),
+            (2, 95.0),
+            "{calls}"
+        );
+    }
+}
+
+#[test]
 fn a_stop_out_and_same_direction_reentry_inside_one_bar_are_two_trades() {
     // The stop fills during the bar and the script, seeing a flat position
     // at the close, re-enters on that bar's close pass. The bar-close posture

@@ -30,6 +30,9 @@
 //! * **A repeated call** that modifies a waiting order keeps what the order has
 //!   reached. An activated trailing stop keeps its best price, and an activated
 //!   stop-limit order stays activated while its stop is the same.
+//! * **An exit call with `from_entry`** changes only the exits of the trades and
+//!   waiting entries it names, also when other entries share its exit id. A call
+//!   without it changes the exits of all of them.
 //! * **Slippage**: `slippage` ticks × `mintick` are added adversely to market
 //!   and stop fills (worse for the filling side), not to limit-only fills.
 //! * **Commission**: `percent` (of fill notional), `cash_per_contract`, or
@@ -379,6 +382,8 @@ pub struct PendingOrder {
     /// (`"Close entry(s) order <id>"`) or `strategy.close_all`
     /// (`"Close position order"`). `None` for every other order.
     exit_order_name: Option<String>,
+    /// This exit child came from a `strategy.exit` call with a `from_entry`.
+    exit_names_entry: bool,
 }
 
 /// The three `strategy.oca.*` policies.  The group identity is the pair
@@ -462,14 +467,17 @@ enum OrderPriceKind {
     Stop,
 }
 
-/// The price/sizing recipe retained for a `strategy.exit()` call without a
-/// `from_entry` argument. Pine keeps such a call alive until the position is
-/// flat and creates a separate exit child for every later entry. Storing the
-/// recipe (rather than a pre-resolved aggregate order) is important because
-/// relative price levels are based on each trade's own entry price.
+/// The price/sizing recipe of a `strategy.exit()` call. Pine keeps a call
+/// without a `from_entry` argument alive until the position is flat and creates
+/// a separate exit child for every later entry. A call with one can wait for
+/// its entry (see [`DeferredNamedExit`]). Storing the recipe (rather than a
+/// pre-resolved aggregate order) is important because relative price levels are
+/// based on each trade's own entry price.
 #[derive(Debug, Clone)]
 struct PersistentExit {
     id: String,
+    /// The entry id the call names, or `None` for every entry.
+    from_entry: Option<String>,
     qty: Option<f64>,
     qty_percent: Option<f64>,
     profit: Option<f64>,
@@ -485,6 +493,8 @@ struct PersistentExit {
 /// A named exit issued after a matching opening order was placed but before it
 /// filled. The recipe is scoped to those exact order generations; unlike a
 /// no-`from_entry` persistent exit, it never attaches to later same-id entries.
+/// For the entries it waits for, it stands in for a persistent exit with the
+/// same exit id: a later call without `from_entry` would have removed it.
 #[derive(Debug, Clone)]
 struct DeferredNamedExit {
     template: PersistentExit,
@@ -2302,6 +2312,7 @@ impl Broker {
             trail_offset_ticks,
             trail_best: None,
             exit_order_name: None,
+            exit_names_entry: template.from_entry.is_some(),
         })
     }
 
@@ -2373,22 +2384,26 @@ impl Broker {
         }
     }
 
-    fn attach_persistent_exits_to_lot(&mut self, lot_id: u64) {
-        let templates = self.persistent_exits.clone();
-        for template in templates {
-            self.add_exit_children(&template, core::iter::once(&lot_id));
-        }
-    }
-
-    fn attach_deferred_named_exits_to_lot(&mut self, lot_id: u64, placement: Option<u64>) {
-        let Some(placement) = placement else {
-            return;
+    /// Create the exits that wait for the entry which opened `lot_id`. A named
+    /// exit takes the place of a persistent one with the same exit id, because
+    /// its call came later.
+    fn attach_waiting_exits_to_lot(&mut self, lot_id: u64, placement: Option<u64>) {
+        let named = || {
+            self.deferred_named_exits
+                .iter()
+                .filter(|deferred| {
+                    placement.is_some_and(|placement| {
+                        deferred.eligible_opening_placements.contains(&placement)
+                    })
+                })
+                .map(|deferred| &deferred.template)
         };
         let templates: Vec<PersistentExit> = self
-            .deferred_named_exits
+            .persistent_exits
             .iter()
-            .filter(|deferred| deferred.eligible_opening_placements.contains(&placement))
-            .map(|deferred| deferred.template.clone())
+            .filter(|persistent| !named().any(|later| later.id == persistent.id))
+            .chain(named())
+            .cloned()
             .collect();
         for template in templates {
             self.add_exit_children(&template, core::iter::once(&lot_id));
@@ -2458,9 +2473,14 @@ impl Broker {
             // trade. Those same-id children must all remain executable; OCA
             // only makes their alternative legs mutually exclusive (already
             // represented by each child) or connects *different* exit calls.
+            // Calls that name different entries are different, also with one id.
             && !(filled.id == candidate.id
                 && filled.target_lot.is_some()
-                && filled.target_lot != candidate.target_lot)
+                && filled.target_lot != candidate.target_lot
+                && (candidate.target_lot.is_none()
+                    || (filled.exit_names_entry == candidate.exit_names_entry
+                        && (!filled.exit_names_entry
+                            || filled.target_entry == candidate.target_entry))))
     }
 
     /// Apply a successful fill's OCA policy to orders that were not executable
@@ -2592,6 +2612,7 @@ impl Broker {
             trail_offset_ticks: None,
             trail_best: None,
             exit_order_name: None,
+            exit_names_entry: false,
         };
 
         // Repeated calls with one id in the same calculation modify that
@@ -2689,6 +2710,7 @@ impl Broker {
             trail_offset_ticks: None,
             trail_best: None,
             exit_order_name: None,
+            exit_names_entry: false,
         };
         // `strategy.order` ignores pyramiding but still modifies an opening
         // generation with the same id. If several generations share the id,
@@ -2807,6 +2829,7 @@ impl Broker {
             trail_offset_ticks: None,
             trail_best: None,
             exit_order_name,
+            exit_names_entry: false,
         };
         if let Some((bar, price)) = immediate_tick.filter(|(_, price)| price.is_finite()) {
             self.mark_open_lots(price, price, price);
@@ -2833,6 +2856,9 @@ impl Broker {
     /// take-profit (`profit` points or a `limit` price) and/or a stop-loss
     /// (`loss` points or a `stop` price). Absolute `limit`/`stop` take
     /// precedence over the point offsets.
+    ///
+    /// The call replaces the exits with its id of the trades and waiting
+    /// entries it applies to: those of `from_entry`, or all of them without it.
     #[allow(clippy::too_many_arguments)]
     pub fn place_exit(
         &mut self,
@@ -2854,6 +2880,7 @@ impl Broker {
         let from_entry = from_entry.filter(|entry| !entry.is_empty());
         let template = PersistentExit {
             id: id.clone(),
+            from_entry: from_entry.clone(),
             qty,
             qty_percent,
             profit,
@@ -2867,12 +2894,14 @@ impl Broker {
         };
 
         // A later call with the same exit id modifies the existing exit
-        // children. Removing them first also releases their reservations so
+        // children of the entries it names, and leaves those of other entries
+        // alone. Removing them first also releases their reservations so
         // the updated call can reclaim quantity in source order. An active
         // trail continues in the new child with its best price.
         let replaced_trails = &mut self.replaced_trails;
         self.pending.retain(|order| {
-            let Some(lot_id) = order.target_lot.filter(|_| order.id == id) else {
+            let named = from_entry.is_none() || order.target_entry == from_entry;
+            let Some(lot_id) = order.target_lot.filter(|_| order.id == id && named) else {
                 return true;
             };
             if let Some(best) = order.trail_best {
@@ -2891,10 +2920,14 @@ impl Broker {
             }
             false
         });
-        self.persistent_exits
-            .retain(|persistent| persistent.id != id);
-        self.deferred_named_exits
-            .retain(|deferred| deferred.template.id != id);
+        if from_entry.is_none() {
+            self.persistent_exits
+                .retain(|persistent| persistent.id != id);
+        }
+        self.deferred_named_exits.retain(|deferred| {
+            deferred.template.id != id
+                || (from_entry.is_some() && deferred.template.from_entry != from_entry)
+        });
 
         let eligible_opening_placements: Vec<u64> = from_entry
             .as_deref()
@@ -3966,8 +3999,7 @@ impl Broker {
                 });
             self.update_account_drawdown(adverse_move, open_entry_fees);
             self.update_trade_anchored_equity_runups();
-            self.attach_persistent_exits_to_lot(lot_id);
-            self.attach_deferred_named_exits_to_lot(lot_id, order.opening_placement_id);
+            self.attach_waiting_exits_to_lot(lot_id, order.opening_placement_id);
             self.max_trade_contracts_held = self.max_trade_contracts_held.max(open_qty);
             if sign > 0.0 {
                 self.max_trade_contracts_held_long =
@@ -4041,6 +4073,7 @@ impl Broker {
             trail_offset_ticks: None,
             trail_best: None,
             exit_order_name: None,
+            exit_names_entry: false,
         };
         self.mark_open_lots(raw_price, raw_price, raw_price);
         self.update_percent_equity_path(raw_price, raw_price, raw_price, raw_price);
@@ -4477,6 +4510,7 @@ impl Broker {
             trail_offset_ticks: None,
             trail_best: None,
             exit_order_name: None,
+            exit_names_entry: false,
         };
         let liquidation_price = self.apply_slippage(price, order.sign.signum());
         self.mark_open_lots(price, price, price);
@@ -9011,26 +9045,28 @@ mod tests {
     /// run, and only for the same exit.
     #[test]
     fn a_removed_trail_ends_with_its_run_or_a_cancel() {
-        let other_entry = |b: &mut Broker| {
+        let exit = |b: &mut Broker, from_entry: Option<&str>, stop: Option<f64>| {
             b.place_exit(
                 "X".into(),
-                Some("S".into()),
+                from_entry.map(String::from),
                 None,
                 None,
                 None,
                 None,
                 None,
-                Some(50.0),
+                stop,
                 None,
                 None,
                 None,
                 ExitMetadata::default(),
             );
         };
+        // A call without a price removes the exit.
+        let remove = |b: &mut Broker| exit(b, Some("L"), None);
         for (cancel, best) in [(0, Some(110.0)), (1, None), (2, None), (3, Some(110.0))] {
             let (mut broker, trail) = broker_with_an_active_trail();
             broker.begin_script_execution();
-            other_entry(&mut broker);
+            remove(&mut broker);
             assert_eq!(best_prices(&broker), []);
             match cancel {
                 1 => broker.cancel("X"),
@@ -9043,16 +9079,24 @@ mod tests {
         }
         let (mut broker, trail) = broker_with_an_active_trail();
         broker.begin_script_execution();
-        other_entry(&mut broker);
+        remove(&mut broker);
         broker.begin_script_execution();
         trail.place(&mut broker, "X");
         assert_eq!(best_prices(&broker), [None], "a later run");
 
         let (mut broker, trail) = broker_with_an_active_trail();
         broker.begin_script_execution();
-        other_entry(&mut broker);
+        remove(&mut broker);
         trail.place(&mut broker, "Y");
         assert_eq!(best_prices(&broker), [None], "another id");
+
+        // A call for another entry does not touch the trail.
+        let (mut broker, _) = broker_with_an_active_trail();
+        for stop in [Some(50.0), None] {
+            broker.begin_script_execution();
+            exit(&mut broker, Some("S"), stop);
+            assert_eq!(best_prices(&broker), [Some(110.0)], "stop {stop:?}");
+        }
     }
 
     /// A bar that runs again starts from the trail it started with.
@@ -9066,5 +9110,410 @@ mod tests {
             });
         });
         assert_eq!(best_prices(&after), [Some(120.0)]);
+    }
+
+    /// One bar tick by tick. The script runs at the close and, with
+    /// `on_fills`, after each part of the bar that fills an order. `check` runs
+    /// after each part.
+    fn walk_bar(
+        broker: &mut Broker,
+        bar: usize,
+        (open, high, low, close): (f64, f64, f64, f64),
+        on_fills: bool,
+        script: &mut dyn FnMut(&mut Broker, f64),
+        check: &mut dyn FnMut(&Broker),
+    ) {
+        broker.begin_session(bar as i64, bar, open);
+        let path = if high - open <= open - low {
+            [open, high, low, close]
+        } else {
+            [open, low, high, close]
+        };
+        let mut previous = open;
+        for price in path {
+            let (fills, _) = broker.process_tick_segment(bar, previous, price);
+            broker.observe_market(bar, price, price, price, price);
+            check(broker);
+            if on_fills && fills > 0 {
+                broker.capture_script_snapshot(bar);
+                broker.begin_script_execution();
+                script(broker, price);
+                check(broker);
+            }
+            previous = price;
+        }
+        broker.capture_script_snapshot(bar);
+        broker.begin_script_execution();
+        script(broker, close);
+        check(broker);
+        broker.finish_bar(bar, close).expect("no caps set");
+        check(broker);
+    }
+
+    const SHARED_IDS: [&str; 2] = ["X", "Y"];
+    const SHARED_ENTRIES: [(&str, f64); 4] = [("L1", 1.0), ("L2", 1.0), ("S1", -1.0), ("S2", -1.0)];
+
+    /// One random calculation of a strategy with two exit ids and four entries.
+    /// With `separate`, each entry has its own exit ids, such as `X|L1`.
+    fn draw_calculation(
+        draw: &mut Draw,
+        broker: &mut Broker,
+        (bar, price): (usize, f64),
+        separate: bool,
+        unmatched: &mut usize,
+    ) {
+        let exit_id = |id: &str, entry: &str| {
+            if separate {
+                alloc::format!("{id}|{entry}")
+            } else {
+                id.to_string()
+            }
+        };
+        let distance = |draw: &mut Draw| draw.below(20) as f64 * 0.25;
+        for _ in 0..=draw.below(6) {
+            let (entry, sign) = SHARED_ENTRIES[draw.below(4) as usize];
+            let id = SHARED_IDS[draw.below(2) as usize];
+            match draw.below(12) {
+                0 | 1 => {
+                    let away = distance(draw);
+                    let kind = draw.below(3);
+                    broker.place_entry(
+                        entry.into(),
+                        sign,
+                        Some((1 + draw.below(4)) as f64),
+                        (kind == 1).then_some(price - sign * away),
+                        (kind == 2).then_some(price + sign * away),
+                        OrderMetadata {
+                            oca_name: draw.one_in(4).then(|| "g".into()),
+                            oca_type: OcaType::Reduce,
+                            ..OrderMetadata::default()
+                        },
+                    );
+                }
+                2 if draw.one_in(2) => {
+                    let now = draw.one_in(2).then_some((bar, price));
+                    let part = draw.one_in(3).then_some(50.0);
+                    let metadata = OrderMetadata::default();
+                    broker.place_close(Some(entry.into()), None, part, metadata, now);
+                }
+                3 if draw.one_in(3) => {
+                    if separate {
+                        for (entry, _) in SHARED_ENTRIES {
+                            broker.cancel(&exit_id(id, entry));
+                        }
+                    } else {
+                        broker.cancel(id);
+                    }
+                }
+                4 if draw.one_in(3) => broker.cancel(entry),
+                _ => {
+                    let reaches = broker.lots.iter().any(|lot| lot.entry_id == entry)
+                        || broker
+                            .pending
+                            .iter()
+                            .any(|order| !order.reduce_only && order.id == entry);
+                    *unmatched += usize::from(!reaches);
+                    let mut leg = |chance| draw.one_in(chance).then(|| distance(draw));
+                    let (limit, stop) = (leg(3), leg(2));
+                    let (profit, loss, trail) = (leg(5), leg(5), leg(4));
+                    let (qty, percent) = match draw.below(4) {
+                        0 => (Some(draw.below(4) as f64), None),
+                        1 => (None, Some(50.0)),
+                        _ => (None, None),
+                    };
+                    broker.place_exit(
+                        exit_id(id, entry),
+                        Some(entry.into()),
+                        qty,
+                        percent,
+                        profit.map(|away| away * 4.0),
+                        limit.map(|away| price + sign * away),
+                        loss.map(|away| away * 4.0),
+                        stop.map(|away| price - sign * away),
+                        None,
+                        trail,
+                        trail.map(|_| draw.below(16) as f64),
+                        ExitMetadata {
+                            oca_name: draw.one_in(4).then(|| "g".into()),
+                            ..ExitMetadata::default()
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// `text` with the exit ids of [`draw_calculation`] in their shared form.
+    /// It splits at one character: Miri is slow with a longer pattern.
+    fn with_shared_ids(text: &str) -> String {
+        let mut parts = text.split('|');
+        let mut out = String::from(parts.next().unwrap_or_default());
+        for part in parts {
+            let mut entries = SHARED_ENTRIES.iter();
+            let rest = entries.find_map(|(entry, _)| part.strip_prefix(entry));
+            out.push_str(rest.expect("an entry id"));
+        }
+        if cfg!(miri) {
+            without_zero_signs(&out)
+        } else {
+            out
+        }
+    }
+
+    /// Named exit calls with one id for several entries give the same broker,
+    /// down to the order of the book, as calls with an own id for each entry.
+    #[test]
+    fn a_shared_exit_id_trades_like_separate_ids() {
+        let cases = if cfg!(miri) { 2 } else { 3_000 };
+        let (mut trades, mut shared, mut unmatched) = (0, 0, 0);
+        for seed in 0..cases {
+            let mut draw = Draw(seed);
+            let bars = draw.bars(24);
+            let cfg = BrokerConfig {
+                initial_capital: 1e6,
+                pyramiding: 1 + draw.below(3) as u32,
+                process_orders_on_close: draw.one_in(3),
+                margin_long: 0.0,
+                margin_short: 0.0,
+                close_entries_rule: if draw.one_in(2) { "ANY" } else { "FIFO" }.into(),
+                ..config()
+            };
+            let on_fills = draw.one_in(2);
+            let mut run = |separate: bool| {
+                let mut draw = Draw(seed ^ 0x5EED);
+                let mut broker = Broker::new_with_symbol(&cfg, 0.25, 1.0, 1.0, "USD");
+                let mut books = Vec::new();
+                for (bar, prices) in bars.iter().enumerate() {
+                    walk_bar(
+                        &mut broker,
+                        bar,
+                        *prices,
+                        on_fills,
+                        &mut |b, price| {
+                            draw_calculation(&mut draw, b, (bar, price), separate, &mut unmatched);
+                        },
+                        &mut |b| {
+                            books.push(with_shared_ids(&alloc::format!(
+                                "{:?} {:?} {:?}",
+                                b.pending,
+                                b.deferred_named_exits,
+                                b.replaced_trails
+                            )));
+                            for lot in &b.lots {
+                                let own = b.pending.iter().filter(|o| o.target_lot == Some(lot.id));
+                                let reserved: f64 = own.filter_map(|o| o.magnitude).sum();
+                                // An immediate close shrinks its exits at the
+                                // next price.
+                                let settled = b.immediate_fill_count == 0;
+                                assert!(!settled || reserved <= lot.qty.abs(), "seed {seed}");
+                            }
+                            shared += usize::from(SHARED_IDS.iter().any(|id| {
+                                let mut entries = b.pending.iter().filter(|o| o.id == *id);
+                                let first = entries.next().map(|o| &o.target_entry);
+                                entries.any(|o| Some(&o.target_entry) != first)
+                            }));
+                        },
+                    );
+                    broker.take_immediate_fill_count();
+                }
+                trades += broker.trades.len();
+                (books, with_shared_ids(&broker_state(&broker)))
+            };
+            let (books, state) = run(false);
+            let (separate_books, separate_state) = run(true);
+            for (part, (one, own)) in books.iter().zip(&separate_books).enumerate() {
+                assert_eq!(one, own, "seed {seed}, part {part}");
+            }
+            assert_eq!(state, separate_state, "seed {seed}");
+        }
+        if !cfg!(miri) {
+            assert!(
+                trades > 40_000 && shared > 2_000 && unmatched > 100_000,
+                "{trades} trades, {shared} times one id for two entries, {unmatched} calls for no entry"
+            );
+        }
+    }
+
+    /// What the last exit call that reaches a trade says about it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Decided {
+        /// The stop price, or `None` for no exit.
+        Stop(Option<f64>),
+        /// The position may have closed between the call and the entry, within
+        /// one part of a bar.
+        Unknown,
+    }
+
+    /// Calls with and without `from_entry` share one id. For each trade the
+    /// last call that reaches it decides: a call without `from_entry` reaches
+    /// every trade of the position, also a later one, and a named call reaches
+    /// the trades and the waiting orders of its entry.
+    #[test]
+    fn the_last_exit_call_that_reaches_a_trade_decides() {
+        /// `(entry, what it says, waiting orders it reaches)`
+        type Call = (Option<&'static str>, Decided, Vec<u64>);
+        let cases = if cfg!(miri) { 2 } else { 3_000 };
+        let (mut checked, mut untouched, mut later) = (0, 0, 0);
+        for seed in 0..cases {
+            let mut draw = Draw(seed);
+            let bars = draw.bars(24);
+            let mut broker = trail_broker(1 + draw.below(3) as u32, draw.one_in(3), 0);
+            let on_fills = draw.one_in(2);
+            // The calls that can still reach an entry, the last one at the end.
+            let calls = core::cell::RefCell::new(Vec::<Call>::new());
+            let decided = core::cell::RefCell::new(Vec::<(u64, Decided)>::new());
+            // The order that each entry comment belongs to.
+            let orders = core::cell::RefCell::new(Vec::<(String, u64)>::new());
+            let mut count = 0;
+            let mut next_lot = broker.next_lot_id;
+            for (bar, prices) in bars.iter().enumerate() {
+                walk_bar(
+                    &mut broker,
+                    bar,
+                    *prices,
+                    on_fills,
+                    &mut |b, price| {
+                        for _ in 0..=draw.below(4) {
+                            let (entry, sign) = SHARED_ENTRIES[draw.below(4) as usize];
+                            let away = (1 + draw.below(24)) as f64 * 0.25;
+                            match draw.below(8) {
+                                0..=2 => {
+                                    count += 1;
+                                    let kind = draw.below(3);
+                                    b.place_entry(
+                                        entry.into(),
+                                        sign,
+                                        Some(1.0),
+                                        (kind == 1).then_some(price - sign * away),
+                                        (kind == 2).then_some(price + sign * away),
+                                        OrderMetadata {
+                                            comment: Some(count.to_string()),
+                                            ..OrderMetadata::default()
+                                        },
+                                    );
+                                }
+                                3 if draw.one_in(4) => {
+                                    b.cancel("X");
+                                    calls.borrow_mut().clear();
+                                    for lot in decided.borrow_mut().iter_mut() {
+                                        lot.1 = Decided::Stop(None);
+                                    }
+                                }
+                                4 if draw.one_in(3) => b.cancel(entry),
+                                _ => {
+                                    let named = (!draw.one_in(3)).then_some(entry);
+                                    let side = if b.lots.is_empty() {
+                                        sign
+                                    } else {
+                                        b.position_sign()
+                                    };
+                                    let stop = (!draw.one_in(5)).then_some(price - side * away);
+                                    b.place_exit(
+                                        "X".into(),
+                                        named.map(String::from),
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        stop,
+                                        None,
+                                        None,
+                                        None,
+                                        ExitMetadata::default(),
+                                    );
+                                    for lot in &b.lots {
+                                        if named.is_none_or(|entry| lot.entry_id == entry) {
+                                            let mut decided = decided.borrow_mut();
+                                            let own =
+                                                decided.iter_mut().find(|(id, _)| *id == lot.id);
+                                            own.expect("a known trade").1 = Decided::Stop(stop);
+                                        } else {
+                                            untouched += 1;
+                                        }
+                                    }
+                                    let waiting: Vec<u64> = b
+                                        .pending
+                                        .iter()
+                                        .filter(|o| named.is_some_and(|entry| o.id == entry))
+                                        .filter_map(|o| o.opening_placement_id)
+                                        .collect();
+                                    let lives = !b.lots.is_empty()
+                                        || b.pending
+                                            .iter()
+                                            .any(|o| o.opening_placement_id.is_some());
+                                    if named.is_none() {
+                                        // It replaces every call before it.
+                                        calls.borrow_mut().clear();
+                                    }
+                                    if named.is_some() || lives {
+                                        let says = Decided::Stop(stop);
+                                        calls.borrow_mut().push((named, says, waiting));
+                                    }
+                                }
+                            }
+                        }
+                        for order in &b.pending {
+                            if let (Some(comment), Some(placement)) =
+                                (&order.comment, order.opening_placement_id)
+                            {
+                                orders.borrow_mut().push((comment.clone(), placement));
+                            }
+                        }
+                    },
+                    &mut |b| {
+                        let mut decided = decided.borrow_mut();
+                        let mut calls = calls.borrow_mut();
+                        let before = decided.len();
+                        decided.retain(|(id, _)| b.lots.iter().any(|lot| lot.id == *id));
+                        // Every trade before this part has closed, or a trade
+                        // opened and closed within it.
+                        let new = b.next_lot_id - next_lot;
+                        next_lot = b.next_lot_id;
+                        let still_open = b.lots.len() - decided.len();
+                        let ended = decided.is_empty() && (before > 0 || new > still_open as u64);
+                        if ended && b.lots.is_empty() {
+                            // A call without an entry ends with its position.
+                            calls.retain(|(named, ..)| named.is_some());
+                        } else if ended {
+                            for (_, says, _) in calls.iter_mut().filter(|call| call.0.is_none()) {
+                                *says = Decided::Unknown;
+                            }
+                        }
+                        for lot in &b.lots {
+                            if decided.iter().any(|(id, _)| *id == lot.id) {
+                                continue;
+                            }
+                            let comment = lot.entry_comment.as_ref().expect("a comment");
+                            let orders = orders.borrow();
+                            let order = orders.iter().rev().find(|(own, _)| own == comment);
+                            let placement = order.expect("a waiting order").1;
+                            let last = calls.iter().rev().find(|(named, _, waiting)| {
+                                named.is_none() || waiting.contains(&placement)
+                            });
+                            later += usize::from(last.is_some());
+                            let says = last.map_or(Decided::Stop(None), |(_, says, _)| *says);
+                            decided.push((lot.id, says));
+                        }
+                        for (lot, reached) in decided.iter() {
+                            let Decided::Stop(stop) = reached else {
+                                continue;
+                            };
+                            let own = b.pending.iter().filter(|o| o.target_lot == Some(*lot));
+                            let stops: Vec<_> = own.map(|o| o.stop).collect();
+                            let expected: Vec<_> = stop.iter().map(|stop| Some(*stop)).collect();
+                            assert_eq!(stops, expected, "seed {seed}, bar {bar}, trade {lot}");
+                            checked += 1;
+                        }
+                    },
+                );
+            }
+        }
+        if !cfg!(miri) {
+            assert!(
+                checked > 200_000 && untouched > 40_000 && later > 15_000,
+                "{checked} checks, {untouched} trades a call left alone, {later} trades with a waiting exit"
+            );
+        }
     }
 }
