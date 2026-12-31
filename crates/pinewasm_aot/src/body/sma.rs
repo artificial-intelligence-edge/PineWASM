@@ -53,13 +53,11 @@ impl BodyEmitter<'_, '_> {
         self.emit_observation_mean(slot);
     }
 
-    /// `ta.wma` whose length is on the stack. Every execution records one
-    /// observation, a missing source as NaN, so a window that reaches one is
-    /// `na`.
+    /// Weight the same present observations as the runtime SMA.
     pub(super) fn emit_window_weighted_mean_dynamic(&mut self, pc: usize, slot: u32) {
         self.emit_window_length(pc as u32);
         self.begin_observation(slot);
-        self.record_observation(slot, false);
+        self.record_observation(slot, true);
         self.emit_observation_weighted_mean(slot);
     }
 
@@ -153,6 +151,26 @@ impl BodyEmitter<'_, '_> {
         self.pushed(VTy::F64);
     }
 
+    /// Push the slot's cell a run-time number of bars back in the slot's own
+    /// lane. A bar before the first one is `na`.
+    pub(super) fn emit_past_cell(&mut self, pc: usize, slot: u32) {
+        let l = self.ctx.locals;
+        let ty = self.ctx.analysis.slot_ty[slot as usize];
+        self.check_window_length(pc as u32);
+        self.f
+            .instruction(&I::LocalGet(l.bar))
+            .instruction(&I::LocalGet(l.ti0))
+            .instruction(&I::I32WrapI64)
+            .instruction(&I::I32LtU)
+            .instruction(&I::If(BlockType::Result(super::val_type(ty))));
+        self.na_const(ty);
+        self.f.instruction(&I::Else);
+        self.push_slot_addr(slot, super::SlotIndex::DynamicTi0);
+        self.emit_typed_load(ty);
+        self.f.instruction(&I::End);
+        self.pushed(ty);
+    }
+
     /// Leave the state's base in t32a and the number of observations before
     /// this evaluation in t32b, undoing an earlier evaluation on this bar.
     pub(super) fn begin_observation(&mut self, slot: u32) {
@@ -202,7 +220,8 @@ impl BodyEmitter<'_, '_> {
     }
 
     /// Append the slot's current value and store the new count, also left in
-    /// t32b. With `skip_missing`, a missing value appends nothing. Save the
+    /// t32b. With `skip_missing`, a missing value appends nothing; a lag that
+    /// counts executions records it as NaN instead. Save the
     /// overwritten cell so a second evaluation on this bar can restore the
     /// prior history.
     pub(super) fn record_observation(&mut self, slot: u32, skip_missing: bool) {
@@ -344,7 +363,7 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::F64Const(2.0.into()))
             .instruction(&I::F64Div)
             .instruction(&I::F64Div);
-        // A missing observation or an overflow is one canonical na.
+        // A non-finite arithmetic result becomes one canonical na.
         self.canonicalize_carried_f64();
         self.f.instruction(&I::End);
         self.pushed(VTy::F64);

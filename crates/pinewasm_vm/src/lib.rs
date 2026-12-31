@@ -273,9 +273,12 @@ mod loop_bound;
 mod math_chain;
 mod numeric_call;
 mod numeric_stack;
+mod random_streams;
+mod regex_pattern;
 mod request_program;
 mod request_selector;
 mod session;
+mod session_flags;
 mod slot_branch;
 mod slot_pair;
 mod sma;
@@ -330,14 +333,14 @@ pub use pinewasm_broker::strategy_metrics;
 
 use broker::Broker;
 use format::{
-    default_num_string, format_placeholders, parse_pine_number, str_repeat, str_replace_all,
-    str_replace_nth, str_substring, tostring_value, MAX_STRING_LEN,
+    default_num_string, parse_pine_number, str_repeat, str_replace_all, str_replace_nth,
+    str_substring, tostring_value, MAX_STRING_LEN,
 };
 #[cfg(test)]
 use format::{format_number, format_pattern, format_pattern_int};
 use linalg::{
-    identity_matrix, is_symmetric, jacobi_eigen, lu_determinant, lu_inverse, matmul,
-    matrix_predicate, matrix_rank, pinv_full_rank,
+    eigenpairs, identity_matrix, lu_determinant, lu_inverse, matmul, matrix_predicate, matrix_rank,
+    pseudoinverse,
 };
 use session::{
     civil_from_epoch_ms, format_time_string, pine_timeframe_from_seconds, timeframe_parts,
@@ -675,9 +678,8 @@ pub struct SymInfo {
     /// series parse the fixed-offset form (full IANA is not implemented).
     pub timezone: String,
     // ---- the remainder of the string `syminfo.*` surface. Each is a
-    // per-run constant backing the same-named builtin; a missing host value
-    // defaults to the empty string (the default for a symbol
-    // without that metadata). ----
+    // per-run constant backing the same-named builtin. Missing strings
+    // default to empty unless the property documents another default. ----
     /// `syminfo.basecurrency` — the symbol's base currency (default "").
     #[serde(default)]
     pub basecurrency: String,
@@ -699,8 +701,8 @@ pub struct SymInfo {
     /// `syminfo.prefix` — the exchange prefix (default "").
     #[serde(default)]
     pub prefix: String,
-    /// `syminfo.session` — the session specification (default "").
-    #[serde(default)]
+    /// `syminfo.session` — the active session name. Omission uses
+    /// `SymInfo::default` ("regular"). Preserve provider names verbatim.
     pub session: String,
     /// The hours the symbol trades, as a session specification
     /// read on the exchange's clock: `"24x7"`, `"0930-1600"`,
@@ -711,6 +713,10 @@ pub struct SymInfo {
     /// `docs/runtime.md`). Empty (the default) declares none.
     #[serde(default)]
     pub session_hours: String,
+    /// Optional regular trading windows within the visible session.
+    /// Both schedules share the same exchange timezone and weekdays.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub regular_session_hours: String,
     /// `syminfo.volumetype` — the volume type (default "").
     #[serde(default)]
     pub volumetype: String,
@@ -849,8 +855,9 @@ impl Default for SymInfo {
             sector: String::new(),
             root: String::new(),
             prefix: String::new(),
-            session: String::new(),
+            session: "regular".to_string(),
             session_hours: String::new(),
+            regular_session_hours: String::new(),
             volumetype: String::new(),
             main_tickerid: String::new(),
             isin: String::new(),
@@ -1097,6 +1104,21 @@ impl MarketData {
                 "syminfo.session_hours `{}` is not a session specification such as `24x7` or `0930-1600:23456`",
                 self.syminfo.session_hours
             )));
+        }
+        if !self.syminfo.regular_session_hours.is_empty() {
+            if session::MarketHours::parse(
+                &self.syminfo.session_hours,
+                &self.syminfo.regular_session_hours,
+            )
+            .is_none()
+            {
+                return Err(malformed("syminfo.regular_session_hours requires ordered windows within syminfo.session_hours with matching weekdays and shared breaks".into()));
+            }
+            if n > 0 && self.time.is_empty() && !self.bars_cover_sessions() {
+                return Err(malformed(
+                    "syminfo.regular_session_hours requires intraday opening times".into(),
+                ));
+            }
         }
         if resolve_timezone(&self.syminfo.timezone).is_none() {
             return Err(malformed(format!(
@@ -3102,12 +3124,13 @@ fn give_back_room<T>(items: &mut Vec<T>) {
 }
 
 /// Whether `instr` gathers its window into `Vm::window_scratch`: the
-/// bar-indexed run-time median, mode and range. Weighted means and lags read
+/// run-time median, mode and range. Weighted means and lags read
 /// their observations directly.
 fn uses_window_scratch(instr: &CsilInstr) -> bool {
     matches!(instr, CsilInstr::WindowStatisticDynamic {
         func, ..
-    } if !matches!(func, TaFunc::Wma | TaFunc::Change | TaFunc::Mom | TaFunc::Roc))
+    } if !matches!(func, TaFunc::Wma | TaFunc::Mom | TaFunc::Roc)
+        && !pinewasm_csil::reads_bar_history(*func))
 }
 
 /// A cell for every bar of a run of `bars` bars, as a power of two, and at
@@ -3175,10 +3198,11 @@ fn user_slot_gc_depths(program: &CsilProgram, values: &HashMap<TaInputTarget, i6
                         .map_or(*length, |value| *value as u32)
                         .saturating_sub(1),
                 ),
-                CsilInstr::WindowStatisticDynamic {
-                    slot,
-                    func: TaFunc::Change,
-                } => (*slot, MAX_WINDOW_LENGTH),
+                CsilInstr::WindowStatisticDynamic { slot, func }
+                    if pinewasm_csil::reads_bar_history(*func) =>
+                {
+                    (*slot, MAX_WINDOW_LENGTH)
+                }
                 // A run-time WMA, momentum, ROC, extremum or pivot keeps its
                 // window in its own per-site ring (`sma::States`)
                 // and reads only the current cell of its slot, so the slot
@@ -3218,6 +3242,10 @@ struct Vm {
     /// OHLCV in place (and may append a bar), so the VM owns it rather than
     /// borrowing the caller's immutable data. The clone is one-time per run.
     data: MarketData,
+    /// The host's spelling of its daily closing lane, see `daily_closes`.
+    daily_clock: Option<String>,
+    session_clock: session_flags::SessionClock,
+    market_hours: Option<session::MarketHours>,
     options: Arc<RunOptions>,
     /// One history ring per user series slot. Slot `s` keeps the bar `b`
     /// cell at `b & (user_slots[s].len() - 1)`; [`vm_layout::ring_cell`]
@@ -3308,10 +3336,10 @@ struct Vm {
     /// local per-bar counter this is never reset at a bar or realtime-tick
     /// boundary.
     instructions_remaining: u64,
-    /// How many `math.random` values have been drawn this run. Together
-    /// with the (per-call) seed key it fully determines every draw, so
-    /// runs are byte-for-byte reproducible (see docs/runtime.md).
+    /// Draw count for the default seed. Its scalar checkpoint is part of
+    /// the existing bar-start snapshot. Other keys have their own undo log.
     random_draws: u64,
+    seeded_draws: random_streams::SeededDraws,
     // ---- realtime / barstate driver state -----------------------------
     /// True while executing a realtime tick (not a historical bar). Drives
     /// `barstate.isrealtime` / `ishistory`.
@@ -3812,7 +3840,7 @@ pub(crate) mod vm_rollback {
         pub(crate) cells: CellSnapshot<T>,
         /// A clone of every ta engine state.
         pub(crate) ta_state: Ta,
-        /// `math.random` draw counter (so a rolled-back tick redraws identically).
+        /// Draw counter for the default random seed.
         pub(crate) random_draws: u64,
         /// The bar-start heap. Restore overlays mutations to preexisting
         /// objects reachable from `varip` roots and remaps only reachable
@@ -4260,8 +4288,8 @@ pub(crate) mod vm_heap_ops {
         grow_array(heap, allocated, max_string, h, elem_ty, value, Place::Front)
     }
 
-    /// `array.insert(recv, index, value)`: the index must lie in `[0, len]`
-    /// (append at the end).
+    /// `array.insert(recv, index, value)` inserts before the selected element.
+    /// Valid indices are in `[-len, len]`, where `len` appends.
     pub(crate) fn array_insert(
         heap: &mut Heap,
         allocated: &mut usize,
@@ -4282,9 +4310,9 @@ pub(crate) mod vm_heap_ops {
             Ok(idx) => idx,
             Err(error) => return Err(error),
         };
-        if idx < 0 || idx as usize > len {
+        let Some(position) = crate::array_get::insertion_index(idx, len) else {
             return Err(HeapOpError::OutOfBounds { index: idx, len });
-        }
+        };
         grow_array(
             heap,
             allocated,
@@ -4292,7 +4320,7 @@ pub(crate) mod vm_heap_ops {
             h,
             elem_ty,
             value,
-            Place::At(idx as usize),
+            Place::At(position),
         )
     }
 
@@ -5218,30 +5246,47 @@ enum BinarySearchMode {
 /// index (or `-1` for the not-found `Exact` case) — never panics on any input.
 fn binary_search(items: &[Value], target: f64, mode: BinarySearchMode) -> i64 {
     let key = |v: &Value| value_as_f64(v).unwrap_or(f64::INFINITY);
-    let n = items.len();
+    binary_search_by(
+        items.len(),
+        |i| {
+            key(&items[i])
+                .partial_cmp(&target)
+                .unwrap_or(std::cmp::Ordering::Greater)
+        },
+        mode,
+    )
+}
+
+/// [`binary_search`] over `n` elements, where `compare(i)` orders element `i`
+/// against the target.
+fn binary_search_by(
+    n: usize,
+    compare: impl Fn(usize) -> std::cmp::Ordering,
+    mode: BinarySearchMode,
+) -> i64 {
     if n == 0 {
         // No elements: -1 for the exact case and, honestly, for the leftmost /
         // rightmost cases too (there is no valid index to point at).
         return -1;
     }
-    // lower_bound: first index with key >= target.
+    // lower_bound: first index that is not below the target.
     let mut lo = 0usize;
     let mut hi = n;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if key(&items[mid]) < target {
+        if compare(mid).is_lt() {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
     let lower = lo;
-    // upper_bound: first index with key > target.
+    // upper_bound: first index above the target.
     let mut lo2 = lower;
     let mut hi2 = n;
     while lo2 < hi2 {
         let mid = lo2 + (hi2 - lo2) / 2;
-        if key(&items[mid]) <= target {
+        if compare(mid).is_le() {
             lo2 = mid + 1;
         } else {
             hi2 = mid;
@@ -5313,6 +5358,37 @@ fn sort_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => Ordering::Equal,
             },
+        },
+    };
+    if descending {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+/// Comparison for a sort or search that reads one field of each object, and
+/// for `matrix.sort`. `na` and empty strings are the greatest values, as in
+/// [`sort_cmp`]. Integers compare exactly. Values of different types, which
+/// one field cannot hold, are ordered by their type so that the order is total.
+fn sort_key_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let missing = |v: &Value| v.is_na() || matches!(v, Value::String(s) if s.is_empty());
+    let rank = |v: &Value| match v {
+        Value::Int(_) => 0,
+        Value::Float(_) => 1,
+        Value::String(_) => 2,
+        _ => 3,
+    };
+    let ord = match (missing(a), missing(b)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x.cmp(y),
+            (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+            (Value::String(x), Value::String(y)) => x.cmp(y),
+            _ => rank(a).cmp(&rank(b)),
         },
     };
     if descending {
@@ -5652,6 +5728,17 @@ fn vm_preallocation_bytes_for_rings(
         .checked_add(fill_roles)?;
 
     let mut bytes = 0usize;
+    if !data.syminfo.regular_session_hours.is_empty() {
+        add_product(
+            &mut bytes,
+            data.syminfo.session_hours.split(',').count(),
+            size_of::<session::TimeSessionPeriod>(),
+        )?;
+    }
+    // The VM retains the spelling of the daily host key.
+    if let Some(key) = data.daily_clock_key() {
+        bytes = bytes.checked_add(key.len())?;
+    }
     let declarations = plots.checked_add(visuals)?.checked_add(fills)?;
 
     // Output lanes exist once inside Vm and once in the returned snapshot.
@@ -5885,6 +5972,8 @@ fn vm_preallocation_bytes_for_rings(
         &data.syminfo.root,
         &data.syminfo.prefix,
         &data.syminfo.session,
+        &data.syminfo.session_hours,
+        &data.syminfo.regular_session_hours,
         &data.syminfo.volumetype,
         &data.syminfo.main_tickerid,
     ] {
@@ -6173,6 +6262,9 @@ impl Vm {
         let heap = Heap::with_limit(options.max_collection_elements);
         Ok(Vm {
             program: Arc::clone(&program_owner),
+            daily_clock: data.daily_clock_key().cloned(),
+            session_clock: session_flags::SessionClock::default(),
+            market_hours: data.market_hours(),
             data: data.clone(),
             options: Arc::new(options.clone()),
             user_slots: layout.user_slots,
@@ -6215,6 +6307,7 @@ impl Vm {
             bars,
             instructions_remaining: options.max_instructions_per_run,
             random_draws: 0,
+            seeded_draws: random_streams::SeededDraws::default(),
             realtime_active: false,
             has_realtime: options
                 .realtime
@@ -6419,6 +6512,19 @@ impl Vm {
             let row = &mut self.user_slots[slot];
             let mask = vm_layout::ring_mask(row.len());
             vm_history_step::history_cell_current(row, def.persistent, bar, mask, Value::Na);
+            // Rollback scans all varip cells, but the collector marks only
+            // readable offsets. Retire the one reference that just left
+            // that window after carrying its value into the current cell.
+            // If the ring is full, the preamble already overwrote it.
+            if def.varip {
+                let depth = self.gc_history_depths[slot] as usize;
+                if depth < mask && bar > depth {
+                    let expired = vm_layout::ring_cell(bar - depth - 1, row.len());
+                    if matches!(row[expired], Value::Ref(_)) {
+                        row[expired] = Value::Na;
+                    }
+                }
+            }
         }
         // Collect here and nowhere else: the preamble has just dropped the
         // last reference to every bar-local collection the previous bar
@@ -7502,7 +7608,10 @@ impl Vm {
             BuiltinSeries::TimeframeIsintraday => {
                 self.read_timeframe(vm_ops::TimeframeSeries::Isintraday)
             }
-            // No tick timeframes in this VM.
+            BuiltinSeries::TimeframeIsticks if session::tick_timeframe(&self.data.timeframe) => {
+                Value::Bool(true)
+            }
+            // The position-only kernel supplies the default for time-based bars.
             BuiltinSeries::TimeframeIsticks => {
                 vm_ops::bar_flag_value(vm_ops::BarFlag::TimeframeIsticks, index, self.bars)
             }
@@ -7635,23 +7744,34 @@ impl Vm {
             BuiltinSeries::EarningsFutureTime => {
                 self.read_host(vm_ops::HostSeries::EarningsFutureTime)
             }
-            // ---- session.*: this headless VM models one continuous
-            // regular session, so the extended-session predicates are false and
-            // the regular ones track the first/last bar of the whole run. ----
-            BuiltinSeries::SessionIsfirstbar | BuiltinSeries::SessionIsfirstbarRegular => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIsfirstbar, index, self.bars)
-            }
-            BuiltinSeries::SessionIslastbar | BuiltinSeries::SessionIslastbarRegular => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIslastbar, index, self.bars)
-            }
-            BuiltinSeries::SessionIsmarket => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIsmarket, index, self.bars)
-            }
-            BuiltinSeries::SessionIspremarket => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIspremarket, index, self.bars)
-            }
-            BuiltinSeries::SessionIspostmarket => {
-                vm_ops::bar_flag_value(vm_ops::BarFlag::SessionIspostmarket, index, self.bars)
+            // The host's regular hours separate the visible session from the
+            // regular one. Without them every bar is regular, and the first
+            // and last flags follow the exchange day. A session name alone
+            // cannot identify extended trading hours.
+            BuiltinSeries::SessionIsfirstbar
+            | BuiltinSeries::SessionIsfirstbarRegular
+            | BuiltinSeries::SessionIslastbar
+            | BuiltinSeries::SessionIslastbarRegular
+            | BuiltinSeries::SessionIsmarket
+            | BuiltinSeries::SessionIspremarket
+            | BuiltinSeries::SessionIspostmarket => {
+                if let Some(hours) = &self.market_hours {
+                    let calendar = self.session_clock.calendar(&self.data);
+                    return hours.flag(&self.data, calendar, self.daily_closes(), source, index);
+                }
+                let flag = match source {
+                    BuiltinSeries::SessionIsfirstbar | BuiltinSeries::SessionIsfirstbarRegular => {
+                        return self.session_boundary(index, true);
+                    }
+                    BuiltinSeries::SessionIslastbar | BuiltinSeries::SessionIslastbarRegular => {
+                        return self.session_boundary(index, false);
+                    }
+                    BuiltinSeries::SessionIsmarket => vm_ops::BarFlag::SessionIsmarket,
+                    BuiltinSeries::SessionIspremarket => vm_ops::BarFlag::SessionIspremarket,
+                    BuiltinSeries::SessionIspostmarket => vm_ops::BarFlag::SessionIspostmarket,
+                    _ => unreachable!("only session predicates"),
+                };
+                vm_ops::bar_flag_value(flag, index, self.bars)
             }
             // Symbol trading day supplied by the host, with exchange-local
             // calendar midnight as the deterministic no-lane fallback.
@@ -7710,6 +7830,14 @@ impl Vm {
     #[inline(always)]
     fn read_timeframe(&self, series: vm_ops::TimeframeSeries) -> Value {
         let (mult, unit) = timeframe_parts(&self.data.timeframe);
+        // A tick count is a chart class, not a unit of elapsed time.
+        if unit == Some('T') && session::tick_timeframe(&self.data.timeframe) {
+            return match series {
+                vm_ops::TimeframeSeries::Multiplier => Value::Int(mult),
+                vm_ops::TimeframeSeries::Isintraday => Value::Bool(true),
+                _ => Value::Bool(false),
+            };
+        }
         vm_ops::timeframe_series_value(series, mult, unit)
     }
 
@@ -7891,12 +8019,10 @@ impl Vm {
     /// resampling and a call that never runs cannot fail, and the result is
     /// kept for the run.
     ///
-    /// The returned flag is `true` for a chart-relative request: operand 0
-    /// (`""` or `timeframe.period` written in the call), an input that selects
-    /// exactly `""`, or a worked-out timeframe that is `na`, exactly `""`, or
-    /// built from the chart's properties and the chart's own. Such a request
-    /// reads the chart's own bars, one bucket per bar, instead of grouping
-    /// on the chart period's grid. A blank `" "` is not chart-relative.
+    /// The returned flag is `true` if the request reads the chart's own bars.
+    /// Chart-relative operands (`""`, `timeframe.period`, or their resolved
+    /// equivalents) always do. An equal explicit timeframe does too when
+    /// the host has supplied no matching requested bars or closing clock.
     fn security_timeframe(
         &mut self,
         htf_seconds: i64,
@@ -7904,22 +8030,39 @@ impl Vm {
         calendar_months: Option<u32>,
         pc: usize,
     ) -> Result<SecurityTimeframe, RuntimeError> {
-        if timeframe_expr.is_none() && htf_seconds > 0 {
-            return Ok((
+        if let Some(&resolved) = self.request_timeframes.get(&pc) {
+            return Ok(resolved);
+        }
+        let (seconds, calendar, relative) = if timeframe_expr.is_none() && htf_seconds > 0 {
+            (
                 htf_seconds,
                 calendar_months.map_or(
                     resample::CalendarAlignment::Fixed,
                     resample::CalendarAlignment::Months,
                 ),
                 false,
-            ));
-        }
-        if let Some(&resolved) = self.request_timeframes.get(&pc) {
-            return Ok(resolved);
-        }
-        let resolved = self.resolve_security_timeframe(htf_seconds, timeframe_expr, pc)?;
+            )
+        } else {
+            self.resolve_security_timeframe(htf_seconds, timeframe_expr, pc)?
+        };
+        let resolved = self.chart_security_timeframe(seconds, calendar, relative);
         self.request_timeframes.insert(pc, resolved);
         Ok(resolved)
+    }
+
+    /// An explicit request for the chart timeframe uses chart bars when the
+    /// host hasn't supplied a separate requested feed or publication clock.
+    fn chart_security_timeframe(
+        &self,
+        seconds: i64,
+        calendar: resample::CalendarAlignment,
+        relative: bool,
+    ) -> SecurityTimeframe {
+        let timeframe = (seconds, calendar);
+        let own = relative
+            || (resample::host_timeframe_key(&self.data.timeframe) == Some(timeframe)
+                && !self.data.has_requested_clock(seconds, calendar));
+        (seconds, calendar, own)
     }
 
     /// Stop the run when the feed's bars cannot be grouped into `seconds`
@@ -9262,10 +9405,8 @@ impl Vm {
         pc: usize,
     ) -> Result<Option<i64>, RuntimeError> {
         let session = session.trim();
-        // `session.regular` and `session.extended` name a session type, not
-        // hours: both
-        // stand for the symbol's own session, like an omitted argument. The
-        // constants carry their own names as values; accept the bare tokens too.
+        // The two named session constants use the symbol's own hours here.
+        // Accept the old prefixed spellings in time filters for compatibility.
         let session_type = session.strip_prefix("session.").unwrap_or(session);
         if session.is_empty()
             || session_type.eq_ignore_ascii_case("regular")
@@ -10366,7 +10507,7 @@ impl Vm {
             }
         };
         match func {
-            F::ArrayFrom => args.len() as u64,
+            F::ArrayFrom | F::ArrayFromTyped(_) => args.len() as u64,
             // str.split cost: the source length (an upper bound on the number of
             // produced pieces). A non-string source costs 1 (it aborts anyway).
             F::StrSplit => match args.first() {
@@ -10398,6 +10539,10 @@ impl Vm {
                 }
                 _ => 1,
             },
+            // Each output element needs one dot product. Also cover
+            // zero-width rows (one zero per row) and the all-na tag check.
+            F::MatrixMultVectorInt | F::MatrixMultVectorFloat => matrix_dims(&args[0])
+                .map_or(1, |(rows, cols)| rows.max(1).saturating_mul(cols.max(1))),
             // matrix.mult(A[r×c], B[c×c2]) performs r*c*c2 multiply-adds (every
             // output cell sums over the inner dimension), so charge the full
             // triple product — charging only A's grid would let one call do
@@ -10444,15 +10589,27 @@ impl Vm {
         }
     }
 
-    /// Execute one `array.*` collection call. Constructors allocate; operations
-    /// resolve the receiver handle (na → structured error) and mutate/read the
-    /// heap object. Every void mutator returns `Value::Na` (the placeholder the
-    /// stack discipline expects).
+    #[cfg(test)]
     fn call_collection(
         &mut self,
         func: CollectionFunc,
         args: &[Value],
         pc: usize,
+    ) -> Result<Value, RuntimeError> {
+        let mut budget = u64::MAX;
+        self.call_collection_with_budget(func, args, pc, &mut budget)
+    }
+
+    /// Execute one collection call. Constructors allocate; operations
+    /// resolve the receiver handle (na → structured error) and mutate/read the
+    /// heap object. Every void mutator returns `Value::Na` (the placeholder the
+    /// stack discipline expects).
+    fn call_collection_with_budget(
+        &mut self,
+        func: CollectionFunc,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
     ) -> Result<Value, RuntimeError> {
         use CollectionFunc as F;
         match func {
@@ -10511,23 +10668,53 @@ impl Vm {
                 .map_err(|error| self.heap_op_error(func, error, args, 1, pc))?;
                 Ok(Value::Ref(h))
             }
-            F::ArrayFrom => {
-                // Element type inferred from the first non-na arg (the checker
-                // has verified they all agree); default to float if all na.
-                let elem_ty = args
-                    .iter()
-                    .find_map(|value| {
-                        elem_type_of_value(value).or_else(|| match value {
-                            Value::Ref(handle) => match self.heap.get(*handle) {
-                                Some(HeapObj::Object { type_id, .. }) => {
-                                    Some(ElemType::Object(*type_id))
-                                }
+            F::ArrayFrom | F::ArrayFromTyped(_) => {
+                use pinewasm_hir::ArrayFromType as A;
+                let elem_ty = if let F::ArrayFromTyped(storage) = func {
+                    match storage {
+                        A::Float => ElemType::Float,
+                        A::Int => ElemType::Int,
+                        A::Bool => ElemType::Bool,
+                        A::String => ElemType::String,
+                        A::Color => ElemType::Color,
+                        A::Object(id) => {
+                            if id as usize >= self.program.object_types.len() {
+                                return Err(self.fail(
+                                    RuntimeErrorKind::InvalidProgram,
+                                    "array.from object type is out of range".to_owned(),
+                                    pc,
+                                ));
+                            }
+                            // A reference on the CSIL stack may also denote a
+                            // collection or an instance of another object type.
+                            // A table another one displaced reads as na.
+                            if args.iter().any(|v| match v {
+                                v if v.is_na() => false,
+                                Value::Ref(h) => !matches!(self.heap.get(*h), Some(HeapObj::Object { type_id, .. }) if *type_id == id),
+                                _ => true,
+                            }) {
+                                return Err(self.fail(RuntimeErrorKind::TypeMismatch,
+                                    "array.from expected matching object references".to_owned(), pc));
+                            }
+                            ElemType::Object(id)
+                        }
+                    }
+                } else {
+                    // Keep the original inference rule for legacy artifacts.
+                    args.iter()
+                        .find_map(|value| {
+                            elem_type_of_value(value).or_else(|| match value {
+                                Value::Ref(handle) => match self.heap.get(*handle) {
+                                    Some(HeapObj::Object { type_id, .. }) => {
+                                        Some(ElemType::Object(*type_id))
+                                    }
+                                    _ => None,
+                                },
                                 _ => None,
-                            },
-                            _ => None,
+                            })
                         })
-                    })
-                    .unwrap_or(ElemType::Float);
+                        .unwrap_or(ElemType::Float)
+                };
                 self.check_capacity(CollectionKind::Array, args.len(), pc)?;
                 let string_bytes = self.projected_string_clone_bytes(args.iter(), pc)?;
                 let charged_before = self.string_bytes_allocated;
@@ -10677,6 +10864,8 @@ impl Vm {
             | F::MatrixSum
             | F::MatrixDiff
             | F::MatrixMult
+            | F::MatrixMultVectorInt
+            | F::MatrixMultVectorFloat
             | F::MatrixDet
             | F::MatrixInv
             | F::MatrixTrace
@@ -10703,7 +10892,7 @@ impl Vm {
             | F::MatrixEigenvalues
             | F::MatrixEigenvectors
             | F::MatrixPinv
-            | F::MatrixSort => self.call_matrix_op(func, args, pc),
+            | F::MatrixSort => self.call_matrix_op(func, args, pc, budget),
 
             // ---- array operations ----------------------------------------
             _ => self.call_array_op(func, args, pc),
@@ -11119,15 +11308,16 @@ impl Vm {
     }
 
     /// The receiver-taking `matrix.*` operations. Resolves the receiver handle
-    /// (`na` → structured error), then reads/mutates the heap matrix. Numeric
-    /// linear-algebra ops operate on an `f64` snapshot and allocate a fresh
-    /// float matrix. Every void mutator returns `Value::Na`; structural line
+    /// (`na` → structured error), then reads/mutates the heap matrix. Vector
+    /// products use checked integer arithmetic for integer operands. Most
+    /// other numeric operations use an `f64` snapshot. Structural line
     /// operations allocate `array<T>` values carrying the matrix element tag.
     fn call_matrix_op(
         &mut self,
         func: CollectionFunc,
         args: &[Value],
         pc: usize,
+        budget: &mut u64,
     ) -> Result<Value, RuntimeError> {
         use CollectionFunc as F;
         let h = self.receiver_handle(func, &args[0], pc)?;
@@ -11285,7 +11475,7 @@ impl Vm {
                         pc,
                     ));
                 }
-                if idx < 0 || idx as usize > rows {
+                if idx < 0 || idx as u64 > rows as u64 {
                     return Err(self.oob(func, idx, rows, "row", pc));
                 }
                 // An empty row costs no cells, so the element budget cannot
@@ -11365,7 +11555,7 @@ impl Vm {
                         pc,
                     ));
                 }
-                if idx < 0 || idx as usize > cols {
+                if idx < 0 || idx as u64 > cols as u64 {
                     return Err(self.oob(func, idx, cols, "column", pc));
                 }
                 // Zero-height columns likewise need a dimension guard before
@@ -11441,7 +11631,7 @@ impl Vm {
             // ---- remove_row / remove_col ---------------------------------
             F::MatrixRemoveRow => {
                 let idx = self.index_arg(func, &args[1], pc)?;
-                if idx < 0 || idx as usize >= rows {
+                if idx < 0 || idx as u64 >= rows as u64 {
                     return Err(self.oob(func, idx, rows, "row", pc));
                 }
                 let ri = idx as usize;
@@ -11470,7 +11660,7 @@ impl Vm {
             }
             F::MatrixRemoveCol => {
                 let idx = self.index_arg(func, &args[1], pc)?;
-                if idx < 0 || idx as usize >= cols {
+                if idx < 0 || idx as u64 >= cols as u64 {
                     return Err(self.oob(func, idx, cols, "column", pc));
                 }
                 let ci = idx as usize;
@@ -11621,10 +11811,10 @@ impl Vm {
                 let tc = self.index_arg(func, &args[4], pc)?;
                 if fr < 0
                     || tr < fr
-                    || tr as usize > rows
+                    || tr as u64 > rows as u64
                     || fc < 0
                     || tc < fc
-                    || tc as usize > cols
+                    || tc as u64 > cols as u64
                 {
                     return Err(self.dim_err(
                         func,
@@ -11766,7 +11956,112 @@ impl Vm {
                 self.alloc_float_matrix(rows, cols, out, pc)
             }
 
-            // ---- mult (matrix product, scalar, or vector) ----------------
+            // ---- mult (matrix by column vector) -------------------------
+            F::MatrixMultVectorInt | F::MatrixMultVectorFloat => {
+                let vector = self.receiver_handle(func, &args[1], pc)?;
+                let (
+                    Some(HeapObj::Matrix { items: cells, .. }),
+                    Some(HeapObj::Array {
+                        elem_ty: vector_ty,
+                        items: values,
+                    }),
+                ) = (self.heap.get(h), self.heap.get(vector))
+                else {
+                    return Err(self.fail(
+                        RuntimeErrorKind::InvalidProgram,
+                        "`matrix.mult` expected an array operand".to_owned(),
+                        pc,
+                    ));
+                };
+                if cols != values.len() {
+                    return Err(self.dim_err(
+                        func,
+                        &format!(
+                            "a {rows}x{cols} matrix requires a vector of length {cols}, found {}",
+                            values.len()
+                        ),
+                        pc,
+                    ));
+                }
+                if rows.checked_mul(cols) != Some(cells.len()) {
+                    return Err(self.fail(
+                        RuntimeErrorKind::InvalidProgram,
+                        "`matrix.mult` matrix shape does not match its cell count".to_owned(),
+                        pc,
+                    ));
+                }
+                // An untyped `ArrayFrom` in an earlier program takes its
+                // runtime tag from the first non-na value and defaults to
+                // float when every value is missing. An integer written to
+                // such an array later is stored as a float. `ArrayFromTyped`
+                // keeps integer storage.
+                let integer = func == F::MatrixMultVectorInt;
+                let whole = |value: &Value| match value {
+                    Value::Int(n) => Some(*n),
+                    // 2^63 is exact as a float and one past the largest i64.
+                    Value::Float(x)
+                        if x.fract() == 0.0
+                            && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+                                .contains(x) =>
+                    {
+                        Some(*x as i64)
+                    }
+                    _ => None,
+                };
+                let valid = if integer {
+                    elem_ty == ElemType::Int
+                        && (*vector_ty == ElemType::Int
+                            || (*vector_ty == ElemType::Float
+                                && values.iter().all(|v| v.is_na() || whole(v).is_some())))
+                } else {
+                    matches!(
+                        (elem_ty, *vector_ty),
+                        (ElemType::Float, ElemType::Int | ElemType::Float)
+                            | (ElemType::Int, ElemType::Float)
+                    )
+                };
+                if !valid {
+                    return Err(self.fail(
+                        RuntimeErrorKind::TypeMismatch,
+                        "`matrix.mult` operands do not match the selected vector overload"
+                            .to_owned(),
+                        pc,
+                    ));
+                }
+                self.check_capacity(CollectionKind::Array, rows, pc)?;
+                let mut items = Vec::with_capacity(rows);
+                for row in 0..rows {
+                    let start = row * cols;
+                    let mut pairs = cells[start..start + cols].iter().zip(values);
+                    // As for ordinary Pine arithmetic, a missing term or
+                    // overflow makes that row na. Keep integer products exact.
+                    let value = if integer {
+                        pairs
+                            .try_fold(0_i64, |sum, (a, b)| {
+                                sum.checked_add(whole(a)?.checked_mul(whole(b)?)?)
+                            })
+                            .map_or(Value::Na, Value::Int)
+                    } else {
+                        pairs
+                            .try_fold(0.0, |sum, (a, b)| {
+                                Some(sum + value_as_f64(a)? * value_as_f64(b)?)
+                            })
+                            .map_or(Value::Na, Value::from_f64)
+                    };
+                    items.push(value);
+                }
+                let elem_ty = if integer {
+                    ElemType::Int
+                } else {
+                    ElemType::Float
+                };
+                self.heap
+                    .alloc(HeapObj::Array { elem_ty, items })
+                    .map(Value::Ref)
+                    .map_err(|error| self.heap_limit_err(error, pc))
+            }
+
+            // ---- mult (matrix product or scalar) ------------------------
             F::MatrixMult => {
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
                 if let Value::Ref(h2) = &args[1] {
@@ -11979,77 +12274,52 @@ impl Vm {
             }
 
             // ---- eigen / pinv / sort -------------------------------------
-            // Eigenvalues of a SYMMETRIC matrix via cyclic Jacobi → a fresh
-            // array<float> (descending). Non-square / non-symmetric / non-finite
-            // input is a structured error (general spectra are out of scope).
-            F::MatrixEigenvalues => {
+            F::MatrixEigenvalues | F::MatrixEigenvectors => {
                 if rows != cols {
-                    return Err(self.dim_err(func, "eigenvalues require a square matrix", pc));
+                    return Err(self.dim_err(
+                        func,
+                        "eigendecomposition requires a square matrix",
+                        pc,
+                    ));
                 }
+                let vectors = func == F::MatrixEigenvectors;
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
                 if a.iter().any(|x| !x.is_finite()) {
-                    return Err(self.dim_err(
-                        func,
-                        "eigenvalues require a matrix with no na cells",
-                        pc,
-                    ));
+                    return Err(self.dim_err(func, "eigendecomposition requires finite cells", pc));
                 }
-                if !is_symmetric(&a, rows, 1e-9) {
-                    return Err(self.dim_err(
+                let (values, columns) = eigenpairs(&a, rows, vectors, |work| {
+                    self.charge_extra_work(budget, work, pc)
+                })?
+                .ok_or_else(|| {
+                    self.dim_err(
                         func,
-                        "eigenvalues are supported only for symmetric matrices (general/complex spectra are out of scope)",
+                        "could not resolve a finite real eigendecomposition",
                         pc,
-                    ));
+                    )
+                })?;
+                if vectors {
+                    self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
+                    self.alloc_float_matrix(rows, cols, columns, pc)
+                } else {
+                    self.alloc_float_array(values.into_iter().map(Value::from_f64).collect(), pc)
                 }
-                let (values, _) = jacobi_eigen(&a, rows);
-                let items: Vec<Value> = values.into_iter().map(Value::from_f64).collect();
-                self.alloc_float_array(items, pc)
             }
-            // Eigenvectors of a SYMMETRIC matrix → a new matrix whose columns are
-            // the unit eigenvectors (matched to the descending eigenvalue order).
-            F::MatrixEigenvectors => {
-                if rows != cols {
-                    return Err(self.dim_err(func, "eigenvectors require a square matrix", pc));
-                }
-                let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
-                if a.iter().any(|x| !x.is_finite()) {
-                    return Err(self.dim_err(
-                        func,
-                        "eigenvectors require a matrix with no na cells",
-                        pc,
-                    ));
-                }
-                if !is_symmetric(&a, rows, 1e-9) {
-                    return Err(self.dim_err(
-                        func,
-                        "eigenvectors are supported only for symmetric matrices (general/complex spectra are out of scope)",
-                        pc,
-                    ));
-                }
-                let (_, vectors) = jacobi_eigen(&a, rows);
-                self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
-                self.alloc_float_matrix(rows, cols, vectors, pc)
-            }
-            // Moore-Penrose pseudo-inverse of a full-rank matrix (normal
-            // equations). Rank-deficient input (singular Gram matrix) is a
-            // structured error (the SVD-based general pinv is out of scope).
             F::MatrixPinv => {
+                self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
-                match pinv_full_rank(&a, rows, cols) {
-                    Some(p) => {
-                        self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
-                        // A^+ has the transposed shape: cols × rows.
-                        self.alloc_float_matrix(cols, rows, p, pc)
-                    }
-                    None => Err(self.fail(
-                        RuntimeErrorKind::MatrixSingular,
-                        format!(
-                            "`{}`: matrix is rank-deficient (the SVD-based general pseudo-inverse is out of scope)",
-                            func.name()
-                        ),
-                        pc,
-                    )),
-                }
+                // Dispatch paid for the input scan. Meter each inverse, check,
+                // rank test, Jacobi sweep and final product before it starts.
+                let work = (a.len() as u64).saturating_mul(rows.min(cols) as u64);
+                let p = pseudoinverse(&a, rows, cols, || self.charge_extra_work(budget, work, pc))?
+                    .ok_or_else(|| {
+                        self.fail(
+                            RuntimeErrorKind::MatrixSingular,
+                            "`matrix.pinv` requires finite cells and a convergent, finite result"
+                                .into(),
+                            pc,
+                        )
+                    })?;
+                self.alloc_float_matrix(cols, rows, p, pc)
             }
             // Sort the receiver's rows by a column under an order constant
             // (0 = ascending, else descending). Stable and in-place.
@@ -12070,86 +12340,18 @@ impl Vm {
                         Some(Value::Int(index)) if *index >= 0 => *index as usize,
                         _ => 0,
                     };
-                    (0..rows)
-                        .map(|row| {
-                            let object_handle = match &a[row * cols + ci] {
-                                Value::Ref(handle) => *handle,
-                                Value::Na | Value::DisplacedTable(_) => {
-                                    return Err(self.fail(
-                                        RuntimeErrorKind::NaFieldAccess,
-                                        "`matrix.sort` cannot read a sort field from an na object".to_string(),
-                                        pc,
-                                    ));
-                                }
-                                _ => {
-                                    return Err(self.fail(
-                                        RuntimeErrorKind::TypeMismatch,
-                                        "`matrix.sort` expected a user-defined object in the sort column".to_string(),
-                                        pc,
-                                    ));
-                                }
-                            };
-                            match self.heap.get(object_handle) {
-                                Some(HeapObj::Object { type_id, fields, .. })
-                                    if *type_id == expected_type => fields
-                                        .get(sort_field)
-                                        .cloned()
-                                        .ok_or_else(|| {
-                                            self.fail(
-                                                RuntimeErrorKind::TypeMismatch,
-                                                "`matrix.sort` sort field is outside the object layout".to_string(),
-                                                pc,
-                                            )
-                                        }),
-                                _ => Err(self.fail(
-                                    RuntimeErrorKind::TypeMismatch,
-                                    "`matrix.sort` object type does not match the matrix element type".to_string(),
-                                    pc,
-                                )),
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
+                    self.object_sort_keys(
+                        func,
+                        (0..rows).map(|row| &a[row * cols + ci]),
+                        Some(expected_type),
+                        sort_field,
+                        pc,
+                    )?
                 } else {
-                    (0..rows).map(|row| a[row * cols + ci].clone()).collect()
+                    (0..rows).map(|row| &a[row * cols + ci]).collect()
                 };
                 let mut order: Vec<usize> = (0..rows).collect();
-                order.sort_by(|&r1, &r2| {
-                    let k1 = &keys[r1];
-                    let k2 = &keys[r2];
-                    let missing = |key: &Value| {
-                        key.is_na() || matches!(key, Value::String(value) if value.is_empty())
-                    };
-                    let na_order = match (missing(k1), missing(k2)) {
-                        (true, true) => Some(std::cmp::Ordering::Equal),
-                        (true, false) => Some(if descending {
-                            std::cmp::Ordering::Less
-                        } else {
-                            std::cmp::Ordering::Greater
-                        }),
-                        (false, true) => Some(if descending {
-                            std::cmp::Ordering::Greater
-                        } else {
-                            std::cmp::Ordering::Less
-                        }),
-                        (false, false) => None,
-                    };
-                    if let Some(cmp) = na_order {
-                        return cmp;
-                    }
-                    let cmp = match (k1, k2) {
-                        (Value::Int(a), Value::Int(b)) => a.cmp(b),
-                        (Value::Float(a), Value::Float(b)) => {
-                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                        }
-                        (Value::String(a), Value::String(b)) => a.cmp(b),
-                        _ => std::cmp::Ordering::Equal,
-                    };
-                    if descending {
-                        cmp.reverse()
-                    } else {
-                        cmp
-                    }
-                });
+                order.sort_by(|&r1, &r2| sort_key_cmp(keys[r1], keys[r2], descending));
                 let mut out = Vec::with_capacity(rows * cols);
                 for &src_row in &order {
                     out.extend_from_slice(&a[src_row * cols..src_row * cols + cols]);
@@ -12187,6 +12389,105 @@ impl Vm {
                 pc,
             )),
         }
+    }
+
+    /// The value of field `field` in each object of `objects`, for `func` to
+    /// compare. An `na` object is `NaFieldAccess`. `expected_type` is the type
+    /// id of the objects where the collection records it.
+    fn object_sort_keys<'v>(
+        &'v self,
+        func: CollectionFunc,
+        objects: impl Iterator<Item = &'v Value>,
+        expected_type: Option<u32>,
+        field: usize,
+        pc: usize,
+    ) -> Result<Vec<&'v Value>, RuntimeError> {
+        let name = func.name();
+        let mismatch = |what: &str| {
+            self.fail(
+                RuntimeErrorKind::TypeMismatch,
+                format!("`{name}` {what}"),
+                pc,
+            )
+        };
+        objects
+            .map(|object| {
+                let handle = match object {
+                    Value::Ref(handle) => *handle,
+                    Value::Na | Value::DisplacedTable(_) => {
+                        return Err(self.fail(
+                            RuntimeErrorKind::NaFieldAccess,
+                            format!("`{name}` cannot read a sort field from an na object"),
+                            pc,
+                        ));
+                    }
+                    _ => return Err(mismatch("expected a user-defined object")),
+                };
+                match self.heap.get(handle) {
+                    Some(HeapObj::Object {
+                        type_id, fields, ..
+                    }) if expected_type.is_none_or(|expected| *type_id == expected) => fields
+                        .get(field)
+                        .ok_or_else(|| mismatch("sort field is outside the object layout")),
+                    _ => Err(mismatch("object type does not match the element type")),
+                }
+            })
+            .collect()
+    }
+
+    /// The compared field of every object in array `h`, where `field` is the
+    /// field-index operand.
+    fn array_sort_keys(
+        &self,
+        func: CollectionFunc,
+        h: HandleId,
+        field: &Value,
+        pc: usize,
+    ) -> Result<Vec<&Value>, RuntimeError> {
+        let field = match field {
+            Value::Int(index) => usize::try_from(*index).unwrap_or(usize::MAX),
+            _ => usize::MAX,
+        };
+        match self.heap.get(h) {
+            Some(HeapObj::Array { items, .. }) => {
+                self.object_sort_keys(func, items.iter(), None, field, pc)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The stable permutation that sorts the objects of array `h` by a field.
+    fn object_sort_order(
+        &self,
+        func: CollectionFunc,
+        h: HandleId,
+        field: &Value,
+        descending: bool,
+        pc: usize,
+    ) -> Result<Vec<usize>, RuntimeError> {
+        let keys = self.array_sort_keys(func, h, field, pc)?;
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|&i, &j| sort_key_cmp(keys[i], keys[j], descending));
+        Ok(order)
+    }
+
+    /// Search array `h`, sorted ascending by a field, for the object whose
+    /// field equals `target`. A missing target matches nothing.
+    fn search_objects(
+        &self,
+        func: CollectionFunc,
+        h: HandleId,
+        target: &Value,
+        field: &Value,
+        mode: BinarySearchMode,
+        pc: usize,
+    ) -> Result<Value, RuntimeError> {
+        let keys = self.array_sort_keys(func, h, field, pc)?;
+        if target.is_na() || matches!(target, Value::String(text) if text.is_empty()) {
+            return Ok(Value::Int(-1));
+        }
+        let index = binary_search_by(keys.len(), |i| sort_key_cmp(keys[i], target, false), mode);
+        Ok(Value::Int(index))
     }
 
     /// Charge `count` cells for growing the collection `h` in place
@@ -12829,6 +13130,9 @@ impl Vm {
                     F::ArrayBinarySearchLeftmost => BinarySearchMode::Leftmost,
                     _ => BinarySearchMode::Rightmost,
                 };
+                if let Some(field) = args.get(2) {
+                    return self.search_objects(func, h, &args[1], field, mode, pc);
+                }
                 let target = match value_as_f64(&args[1]) {
                     Some(v) => v,
                     // A non-numeric / `na` target: nothing can match it.
@@ -12857,6 +13161,11 @@ impl Vm {
             }
             F::ArrayStandardize => {
                 let xs = self.numeric_elements(h);
+                // With no observations the result is a fresh empty array.
+                // A nonempty constant sample still keeps its original shape.
+                if xs.is_empty() {
+                    return self.alloc_float_array(Vec::new(), pc);
+                }
                 let m = mean(&xs);
                 let sd = variance(&xs).sqrt();
                 let items: Vec<Value> = match self.heap.get(h) {
@@ -12876,15 +13185,22 @@ impl Vm {
             // args = [id, order]; order 0 = ascending, else descending.
             F::ArraySort => {
                 let descending = matches!(&args[1], Value::Int(i) if *i != 0);
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                if let Some(field) = args.get(2) {
+                    let order = self.object_sort_order(func, h, field, descending, pc)?;
+                    if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                        // The elements are handles: this moves references.
+                        *items = order.iter().map(|&i| items[i].clone()).collect();
+                    }
+                } else if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
                     sort_values(items, descending);
                 }
                 Ok(Value::Na)
             }
             F::ArraySortIndices => {
                 let descending = matches!(&args[1], Value::Int(i) if *i != 0);
-                let indices = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => sort_indices(items, descending),
+                let indices = match (args.get(2), self.heap.get(h)) {
+                    (Some(field), _) => self.object_sort_order(func, h, field, descending, pc)?,
+                    (None, Some(HeapObj::Array { items, .. })) => sort_indices(items, descending),
                     _ => Vec::new(),
                 };
                 let items: Vec<Value> = indices.into_iter().map(|i| Value::Int(i as i64)).collect();
@@ -12906,6 +13222,7 @@ impl Vm {
             | F::ArrayNewColor
             | F::ArrayNewObject
             | F::ArrayFrom
+            | F::ArrayFromTyped(_)
             | F::StrSplit => unreachable!("constructors handled in call_collection"),
 
             // Map functions are routed to `call_map_op` in `call_collection`.
@@ -12945,6 +13262,8 @@ impl Vm {
             | F::MatrixSum
             | F::MatrixDiff
             | F::MatrixMult
+            | F::MatrixMultVectorInt
+            | F::MatrixMultVectorFloat
             | F::MatrixDet
             | F::MatrixInv
             | F::MatrixTrace
@@ -13086,6 +13405,18 @@ impl Vm {
         })
     }
 
+    /// Interpret calendar fields as wall time. Keep the same checked range
+    /// and overlap/gap rule with both implicit and explicit timezones.
+    fn timestamp_in_zone(fields: &[Value], zone: &pinewasm_tz::TimeZone<'_>) -> Value {
+        match Self::eval_timestamp(fields, 0) {
+            Value::Int(local) if session::local_ms_in_range(local) => {
+                Value::Int(session::utc_from_local_ms(zone, local))
+            }
+            Value::Int(_) => Value::Na,
+            other => other,
+        }
+    }
+
     /// Evaluate a `timestamp` from six ordered `int` date/time fields
     /// (`year, month, day, hour, minute, second`) and a timezone offset (0 for
     /// the UTC overload). Any na field, a non-int field, or i64 overflow of any
@@ -13185,6 +13516,12 @@ impl Vm {
                 let Some(Value::String(fmt)) = args.first() else {
                     return Some(0);
                 };
+                // A numeric pattern is applied separately to each referenced
+                // array element. Charge that work and the actual output in
+                // format_message, then reserve the resulting string once.
+                if args[1..].iter().any(|v| matches!(v, Value::Ref(_))) {
+                    return None;
+                }
                 // Each opening brace can introduce at most one substitution.
                 // Escapes/malformed placeholders only make this an overestimate.
                 let placeholders = fmt.bytes().filter(|b| *b == b'{').count();
@@ -13214,7 +13551,7 @@ impl Vm {
                 else {
                     return Some(0);
                 };
-                if target.is_empty() || rep.len() <= target.len() {
+                if rep.len() <= target.len() {
                     Some(source.len())
                 } else {
                     // Input bytes are charged before this scan. The exact
@@ -13238,12 +13575,11 @@ impl Vm {
                     return Some(0);
                 };
                 let occurrence = match args.get(3) {
-                    Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                    Some(Value::Int(n)) if *n >= 0 => usize::try_from(*n).unwrap_or(usize::MAX),
                     Some(Value::Float(n)) if *n >= 0.0 => *n as usize,
                     _ => return Some(source.len()),
                 };
-                let found =
-                    !target.is_empty() && source.match_indices(target).nth(occurrence).is_some();
+                let found = source.match_indices(target).nth(occurrence).is_some();
                 Some(if found {
                     source
                         .len()
@@ -13286,7 +13622,10 @@ impl Vm {
                 }
             }
             PureFunc::StrMatch => Some(string_len(0)),
-            PureFunc::StrFormatTime => Some(string_len(1).saturating_mul(8).saturating_add(64)),
+            PureFunc::StrFormatTime => Some(match args.get(1) {
+                Some(Value::String(pattern)) => session::format_time_bytes(pattern),
+                _ => 64,
+            }),
             PureFunc::TimeframeFromSeconds => Some(64),
             PureFunc::Ticker(_) => Some(
                 args.iter()
@@ -13552,16 +13891,14 @@ impl Vm {
                     _ => Value::Na,
                 }
             }
-            // math.random(min, max[, seed]): one keyed, counter-based
-            // splitmix64 stream per run (see docs/runtime.md for the
-            // determinism contract).
+            // Each seed advances only when its call has three present inputs.
             PureFunc::MathRandom => {
                 let min = self.pure_num(func, &args[0], pc)?;
                 let max = self.pure_num(func, &args[1], pc)?;
                 let seed = match args.get(2) {
                     None => Some(DEFAULT_RANDOM_SEED),
                     Some(Value::Na | Value::DisplacedTable(_)) => None,
-                    Some(Value::Int(s)) => Some(*s as u64),
+                    Some(Value::Int(s)) => Some(u64::from_ne_bytes(s.to_ne_bytes())),
                     Some(other) => {
                         return Err(self.fail(
                             RuntimeErrorKind::TypeMismatch,
@@ -13575,8 +13912,7 @@ impl Vm {
                 };
                 match (min, max, seed) {
                     (Some(lo), Some(hi), Some(key)) => {
-                        let (draw, draws) = vm_tick::random_draw(key, self.random_draws);
-                        self.random_draws = draws;
+                        let draw = self.random_draw(key, pc)?;
                         // Top 53 bits → uniform in [0, 1).
                         let unit = (draw >> 11) as f64 / (1u64 << 53) as f64;
                         Value::from_f64(lo + unit * (hi - lo))
@@ -13656,10 +13992,11 @@ impl Vm {
             PureFunc::StrTrim => match self.pure_str(func, &args[0], pc)? {
                 // na source gives an empty string.
                 None => Value::String(String::new()),
-                // Strip spaces, tabs, and newlines from both ends.
+                // Pine removes ASCII space and controls at either edge.
+                // Unicode whitespace and interior characters are preserved.
                 Some(s) => Value::String(
-                    s.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n' || c == '\r')
-                        .to_string(),
+                    s.trim_matches(|c: char| c == ' ' || c.is_ascii_control())
+                        .to_owned(),
                 ),
             },
             PureFunc::StrContains | PureFunc::StrStartswith | PureFunc::StrEndswith => {
@@ -13711,8 +14048,9 @@ impl Vm {
                         // RegexBuilder owns one pattern string and build()
                         // clones it into the compiled representation. Charge
                         // both before either allocation.
-                        self.reserve_string_bytes(pat.len().saturating_mul(2), pc)?;
-                        let mut builder = RegexBuilder::new(pat);
+                        let translated = self.regex_pattern(pat, pc)?;
+                        self.reserve_string_bytes(translated.len().saturating_mul(2), pc)?;
+                        let mut builder = RegexBuilder::new(&translated);
                         builder
                             .backtrack_limit(REGEX_BACKTRACK_LIMIT)
                             .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
@@ -13766,11 +14104,14 @@ impl Vm {
                     Some(_) => pinewasm_hir::STR_FORMAT_TIME_DEFAULT_FORMAT,
                 };
                 // timezone: optional; default `syminfo.timezone`. na -> na.
-                let off = match self.calendar_zone(args.get(2), pc)? {
-                    Some(zone) => session::offset_at_ms(&zone, time),
-                    None => return Ok(Value::Na),
+                let Some(zone) = self.calendar_zone(args.get(2), pc)? else {
+                    return Ok(Value::Na);
                 };
-                Value::String(format_time_string(time, format, off))
+                let name = match args.get(2) {
+                    Some(Value::String(id)) => id,
+                    _ => &self.data.syminfo.timezone,
+                };
+                Value::String(format_time_string(time, format, &zone, name))
             }
             PureFunc::StrSubstring => {
                 let source = self.pure_str(func, &args[0], pc)?;
@@ -13822,7 +14163,7 @@ impl Vm {
                     _ => Value::Na,
                 }
             }
-            PureFunc::StrFormat => self.str_format(args, pc)?,
+            PureFunc::StrFormat => self.str_format(args, pc, budget)?,
 
             // ---- color.* namespace -------------------------------------
             // new(color, transp): replace transparency (clamped 0..=100). An
@@ -13968,9 +14309,25 @@ impl Vm {
                     _ => Value::Na,
                 }
             }
+            PureFunc::TimestampString => match &args[0] {
+                Value::String(text) => {
+                    Value::Int(pinewasm_tz::parse_date_string(text).ok_or_else(|| {
+                        self.fail(
+                            RuntimeErrorKind::Unsupported,
+                            "timestamp date string is not a recognized calendar date or timezone"
+                                .into(),
+                            pc,
+                        )
+                    })?)
+                }
+                _ => Value::Na,
+            },
             // timestamp(year, month, day, hour, minute, second): six ints (UTC
             // overload). Any na field yields na; i64 overflow yields na.
             PureFunc::Timestamp => Self::eval_timestamp(&args[..6], 0),
+            PureFunc::TimestampExchange => {
+                Self::timestamp_in_zone(&args[..6], &self.data.exchange_zone())
+            }
             // timestamp(timezone, year, month, day, hour, minute, second): the
             // fields are a wall-clock reading in the timezone; na tz → na. A
             // reading that occurs twice is the earlier instant, and one that
@@ -13980,15 +14337,7 @@ impl Vm {
                 Value::Na | Value::DisplacedTable(_) => Value::Na,
                 Value::String(tz) => {
                     let zone = self.script_zone(tz, pc)?;
-                    match Self::eval_timestamp(&args[1..7], 0) {
-                        // `na` where the conversion could leave i64, as the
-                        // calendar arithmetic is.
-                        Value::Int(local) if session::local_ms_in_range(local) => {
-                            Value::Int(session::utc_from_local_ms(&zone, local))
-                        }
-                        Value::Int(_) => Value::Na,
-                        other => other,
-                    }
+                    Self::timestamp_in_zone(&args[1..7], &zone)
                 }
                 _ => Value::Na,
             },
@@ -14443,14 +14792,18 @@ impl Vm {
 
     /// `str.format(formatString, arg0, ...)`: `{N}` placeholder substitution.
     /// A `na` format string yields `na`; individual `na` args stringify to
-    /// `"NaN"`. Implements plain `{N}` plus the `MessageFormat` `number`
-    /// type (`{0,number,#.##}`, `integer`/`currency`/`percent` keywords —
-    /// see `render_placeholder`); `date`/`time`/`choice` types are not
-    /// implemented.
-    fn str_format(&self, args: &[Value], pc: usize) -> Result<Value, RuntimeError> {
+    /// `"NaN"`. Implements plain `{N}` plus the `MessageFormat` `number`,
+    /// `date`, `time` and `choice` types (see `format::placeholder` and
+    /// `format::choice`).
+    fn str_format(
+        &mut self,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Value, RuntimeError> {
         let fmt = match &args[0] {
             Value::Na | Value::DisplacedTable(_) => return Ok(Value::Na),
-            Value::String(f) => f.clone(),
+            Value::String(f) => f.as_str(),
             other => {
                 return Err(self.fail(
                     RuntimeErrorKind::TypeMismatch,
@@ -14462,12 +14815,102 @@ impl Vm {
                 ))
             }
         };
-        let subs = &args[1..];
-        Ok(Value::String(format_placeholders(
-            &fmt,
-            subs,
-            self.data.mintick,
-        )))
+        self.format_message(fmt, &args[1..], pc, budget)
+            .map(Value::String)
+    }
+
+    /// The same placeholders are used by `str.format` and formatted logs.
+    /// Limit a single expanded result even if the cumulative run limit is
+    /// larger. An array is read only when its placeholder is used. Each use
+    /// pays for the entire array and each element's copy of the number pattern.
+    fn format_message(
+        &mut self,
+        fmt: &str,
+        subs: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<String, RuntimeError> {
+        if !subs.iter().any(|v| matches!(v, Value::Ref(_))) {
+            return format::message(fmt, subs, self.data.mintick).ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::StringLimitExceeded,
+                    format!("formatted message exceeds {MAX_STRING_LEN} bytes"),
+                    pc,
+                )
+            });
+        }
+        const MAX_CHARS: usize = 40_960;
+        let too_long = |vm: &Self| {
+            vm.fail(
+                RuntimeErrorKind::StringLimitExceeded,
+                format!("formatted array exceeds the limit of {MAX_CHARS} characters"),
+                pc,
+            )
+        };
+        let text = format::format_placeholders(fmt, subs, |out, value, pattern| {
+            // Bound the temporary output even when one array or scalar is
+            // repeated many times. Count Unicode scalars once on completion.
+            const MAX_BYTES: usize = MAX_CHARS * 4;
+            let written = if let Value::Ref(handle) = value {
+                // Date and time fields take one timestamp, never an array.
+                let style = match pattern {
+                    None => "",
+                    Some(format::Pattern::Number(style)) => style,
+                    Some(format::Pattern::Utc(_)) => return Ok(false),
+                };
+                let n = self.format_array(*handle, pc)?.len();
+                let cost = n.saturating_mul(1 + style.len());
+                self.charge_extra_work(budget, cost as u64, pc)?;
+                out.push('[');
+                for (index, item) in self.format_array(*handle, pc)?.iter().enumerate() {
+                    if matches!(
+                        item,
+                        Value::Ref(_) | Value::DisplacedTable(_) | Value::Color { .. }
+                    ) {
+                        return Err(self.fail(
+                            RuntimeErrorKind::TypeMismatch,
+                            "unexpected element in a format substitution array".into(),
+                            pc,
+                        ));
+                    }
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    format::append_scalar(out, item, pattern, self.data.mintick);
+                    if out.len() > MAX_BYTES {
+                        break;
+                    }
+                }
+                out.push(']');
+                true
+            } else {
+                format::append_scalar(out, value, pattern, self.data.mintick)
+            };
+            if out.len() > MAX_BYTES {
+                self.charge_extra_work(budget, out.len() as u64, pc)?;
+                return Err(too_long(self));
+            }
+            Ok(written)
+        })?;
+        self.charge_extra_work(budget, text.len() as u64, pc)?;
+        if text.len() > MAX_CHARS && text.chars().nth(MAX_CHARS).is_some() {
+            return Err(too_long(self));
+        }
+        Ok(text)
+    }
+
+    fn format_array(&self, handle: HandleId, pc: usize) -> Result<&[Value], RuntimeError> {
+        match self.heap.get(handle) {
+            Some(HeapObj::Array {
+                elem_ty: ElemType::Float | ElemType::Int | ElemType::Bool | ElemType::String,
+                items,
+            }) => Ok(items),
+            _ => Err(self.fail(
+                RuntimeErrorKind::TypeMismatch,
+                "format substitution expects an array of numbers, bools or strings".into(),
+                pc,
+            )),
+        }
     }
 
     /// Order arguments already occupy a contiguous stack tail in slot order.
@@ -14867,6 +15310,32 @@ impl Vm {
         Ok(())
     }
 
+    /// The error of a reached call whose calculated parameter is refused.
+    #[cold]
+    #[inline(never)]
+    fn refused_ta_param(
+        &self,
+        decl: &pinewasm_hir::TaStateDecl,
+        error: ta::RuntimeParamError,
+        pc: usize,
+    ) -> RuntimeError {
+        match error {
+            ta::RuntimeParamError::Type(found) => self.fail(
+                RuntimeErrorKind::TypeMismatch,
+                format!(
+                    "{} requires numeric parameters, found {found}",
+                    decl.func.name()
+                ),
+                pc,
+            ),
+            ta::RuntimeParamError::Range { param, number } => self.fail(
+                RuntimeErrorKind::InvalidTaLength,
+                ta::RuntimeParamError::range_message(decl, param, number),
+                pc,
+            ),
+        }
+    }
+
     /// The error of a reached call whose selected int parameter is illegal.
     #[cold]
     #[inline(never)]
@@ -14996,7 +15465,7 @@ impl Vm {
 
     /// A run-time-length `ta.wma`: store nothing but the current cell's
     /// observation in the call site's own ring (`sma::States::weighted_mean`),
-    /// which advances once per execution, as the fixed `ta.wma` state does.
+    /// which advances once for each present source value, like fixed `ta.wma`.
     fn exec_window_weighted_mean_dynamic(
         &mut self,
         slot: u32,
@@ -15047,6 +15516,38 @@ impl Vm {
         self.push(value, pc)
     }
 
+    /// Push the slot's cell `length` bars back as it is, for the subtraction
+    /// or comparison of a `ta.change` whose source is an int or a bool. A bar
+    /// before the first one is `na`.
+    fn exec_past_cell(
+        &mut self,
+        slot: u32,
+        func: TaFunc,
+        length: usize,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let history = &self.user_slots[slot as usize];
+        let cell = self
+            .bar
+            .checked_sub(length)
+            .map(|bar| &history[vm_layout::ring_cell(bar, history.len())]);
+        let value = match cell {
+            None | Some(Value::Na) => Value::Na,
+            Some(value @ Value::Bool(_)) if func == TaFunc::ValueWhenBool => value.clone(),
+            Some(value @ (Value::Int(_) | Value::Float(_))) if func != TaFunc::ValueWhenBool => {
+                value.clone()
+            }
+            Some(value) => {
+                return Err(self.fail(
+                    RuntimeErrorKind::TypeMismatch,
+                    format!("ta.change cannot read a past {} cell", value.type_name()),
+                    pc,
+                ));
+            }
+        };
+        self.push(value, pc)
+    }
+
     fn exec_window_statistic_dynamic(
         &mut self,
         slot: u32,
@@ -15060,29 +15561,12 @@ impl Vm {
         let extra = (length as u64).saturating_sub(1);
         self.charge_instructions(budget, extra, pc)?;
         self.profile_extra(pc, extra);
+        let source = self.current_numeric_cell(slot, "dynamic TA statistic", pc)?;
         let mut scratch = std::mem::take(&mut self.window_scratch);
-        scratch.clear();
-        let result = if self.bar + 1 < length {
-            Value::Na
-        } else {
-            let history = self.user_slots.get(slot as usize).ok_or_else(|| {
-                self.fail(
-                    RuntimeErrorKind::InvalidProgram,
-                    format!("series slot {slot} out of range"),
-                    pc,
-                )
-            })?;
-            let mut offset = length;
-            while offset > 0 {
-                offset -= 1;
-                let cell = &history[vm_layout::ring_cell(self.bar - offset, history.len())];
-                let Ok(value) = numeric_cell(cell) else {
-                    let error = self.not_numeric("dynamic TA statistic", cell, pc);
-                    self.window_scratch = scratch;
-                    return Err(error);
-                };
-                scratch.push(value.unwrap_or(f64::NAN));
-            }
+        let result = if self
+            .sma
+            .statistic(slot, self.bar, source, length, &mut scratch)
+        {
             match func {
                 TaFunc::Median | TaFunc::MedianInt => {
                     // Select the middle rank(s) instead of sorting the
@@ -15120,23 +15604,11 @@ impl Vm {
                 }
                 TaFunc::Range | TaFunc::RangeInt => {
                     let (mut high, mut low) = (f64::MIN, f64::MAX);
-                    let mut present = false;
                     for &value in &scratch {
-                        present |= !value.is_nan();
                         high = high.max(value);
                         low = low.min(value);
                     }
-                    if present {
-                        // A zero maximum is
-                        // `+0.0`, which fixes the difference whatever the
-                        // sign of a zero minimum.
-                        ta::decode(func, canonical_window_zero(high) - low)
-                    } else {
-                        // A window with no value has no range. Without this
-                        // the fold's start values gave `-inf`, which the int
-                        // form decoded as `i64::MIN`.
-                        Value::Na
-                    }
+                    ta::decode(func, canonical_window_zero(high) - low)
                 }
                 _ => {
                     self.window_scratch = scratch;
@@ -15147,6 +15619,8 @@ impl Vm {
                     ));
                 }
             }
+        } else {
+            Value::Na
         };
         self.window_scratch = scratch;
         self.push(result, pc)
@@ -15526,6 +16000,9 @@ impl Vm {
                     TaFunc::Change | TaFunc::Mom | TaFunc::Roc => {
                         self.exec_dynamic_lag(*slot, *func, length, pc)?;
                     }
+                    TaFunc::ValueWhen | TaFunc::ValueWhenInt | TaFunc::ValueWhenBool => {
+                        self.exec_past_cell(*slot, *func, length, pc)?;
+                    }
                     _ => self.exec_window_statistic_dynamic(*slot, *func, length, pc, budget)?,
                 }
             }
@@ -15687,7 +16164,7 @@ impl Vm {
             }
 
             CsilInstr::Log { level, argc } => {
-                self.exec_log(*level, *argc, pc)?;
+                self.exec_log(*level, *argc, pc, budget)?;
             }
 
             CsilInstr::Alert => {
@@ -15721,7 +16198,8 @@ impl Vm {
                 self.charge_instructions(budget, extra, pc)?;
                 self.profile_extra(pc, extra);
 
-                let arity = decl.func.engine_operands().len();
+                let operands = decl.func.engine_operand_count();
+                let arity = decl.operand_count();
                 if self.stack.len() < arity {
                     return Err(self.fail(
                         RuntimeErrorKind::StackUnderflow,
@@ -15734,7 +16212,16 @@ impl Vm {
                 // The TA bridge only borrows them, so avoid moving them
                 // through an initialized Value buffer on every call.
                 let base = self.stack.len() - arity;
-                let args = &self.stack[base..];
+                if decl.runtime_params != 0 {
+                    if let Err(error) = self.ta_state.install_runtime_params(
+                        *state,
+                        decl,
+                        &self.stack[base + operands..],
+                    ) {
+                        return Err(self.refused_ta_param(decl, error, pc));
+                    }
+                }
+                let args = &self.stack[base..base + operands];
                 let data = &self.data;
                 let bar = self.bar;
                 if decl.func.is_tuple() {
@@ -16423,6 +16910,7 @@ impl Vm {
         // `restore_state` leaves `varip` cells alone; point their handles at
         // the rebuilt heap.
         pinewasm_mir::heap::rewrite_varip_cells(&mut self.user_slots, &remapped_roots);
+        self.seeded_draws.rewind(bar);
         self.restore_historical_aliases();
         Ok(())
     }
@@ -16761,32 +17249,11 @@ impl Vm {
                     // Only carry a varip slot forward on a genuine append, where
                     // its fresh cell is `na`.
                     if opening_new_bar {
-                        // A genuinely fresh bar, so its ring cell still holds
-                        // bar - ring and must be cleared or carried, exactly
-                        // like a historical bar.
-                        for (slot, def) in self.program.series_slots.iter().enumerate() {
-                            let row = &mut self.user_slots[slot];
-                            let mask = vm_layout::ring_mask(row.len());
-                            let (cur, prev) = (bar & mask, bar.wrapping_sub(1) & mask);
-                            row[cur] = if def.persistent && bar > 0 {
-                                row[prev].clone()
-                            } else {
-                                Value::Na
-                            };
-                        }
-                        // Same collection point as the historical loop, for the
-                        // same reason: an incremental session runs up to
-                        // MAX_INCREMENTAL_BARS appended bars, so a per-bar
-                        // collection would otherwise stay charged for the
-                        // session the way it used to for a chart. Only on a
-                        // genuine append: re-running the last committed bar is
-                        // owned by the per-tick snapshot, whose heap clone must
-                        // not be collected out from under it. The collector
-                        // keeps the history cells the current bar can read, so
-                        // the bar number comes first: with the previous one it
-                        // would keep one bar more than the historical loop.
+                        // Use the historical preamble on a genuine append. It
+                        // retires unreadable references before collection.
+                        // A rerun below restores its own snapshot instead.
                         self.bar = bar;
-                        self.maybe_collect_heap();
+                        self.begin_bar(bar);
                     } else if let Some(snapshot) = committed_start.as_ref() {
                         // Re-running the last committed bar from its start.
                         // Its committed state already holds the bar's effects
@@ -17456,9 +17923,13 @@ mod initial_ta_budget_guard_tests {
 /// own state.
 pub(crate) struct AotVmState {
     data: MarketData,
+    daily_clock: Option<String>,
+    session_clock: session_flags::SessionClock,
+    market_hours: Option<session::MarketHours>,
     stack: Vec<Value>,
     call_args: Vec<Value>,
     random_draws: u64,
+    seeded_draws: random_streams::SeededDraws,
     last_table_identity: u64,
     heap: Heap,
     distance_cache: distance_scan::Cache,
@@ -17653,10 +18124,14 @@ impl AotVmState {
             unshown_bar,
             module_roots: Vec::new(),
             gc_due: GcThresholds::fresh(&heap),
+            daily_clock: data.daily_clock_key().cloned(),
+            session_clock: session_flags::SessionClock::default(),
+            market_hours: data.market_hours(),
             data,
             stack: Vec::new(),
             call_args: Vec::new(),
             random_draws: 0,
+            seeded_draws: random_streams::SeededDraws::default(),
             last_table_identity: 0,
             heap,
             distance_cache: distance_scan::Cache::default(),
@@ -17860,6 +18335,9 @@ impl Vm {
         Vm {
             program: Arc::clone(program),
             data: std::mem::take(&mut st.data),
+            daily_clock: st.daily_clock.take(),
+            session_clock: std::mem::take(&mut st.session_clock),
+            market_hours: st.market_hours.take(),
             options: Arc::clone(options),
             // The native tier drives its own bar loop, so this Vm never reaches
             // `run_history`'s collection point: this is inert here.
@@ -17891,6 +18369,7 @@ impl Vm {
             // duplicate counter inert so work is charged exactly once.
             instructions_remaining: u64::MAX,
             random_draws: st.random_draws,
+            seeded_draws: std::mem::take(&mut st.seeded_draws),
             realtime_active: false,
             has_realtime: false,
             bar_is_new: true,
@@ -17944,6 +18423,9 @@ impl Vm {
     /// hold no parked interpreter (one would own the same containers).
     pub(crate) fn into_aot_state(mut self, st: &mut AotVmState) {
         st.data = std::mem::take(&mut self.data);
+        st.daily_clock = self.daily_clock.take();
+        st.session_clock = std::mem::take(&mut self.session_clock);
+        st.market_hours = self.market_hours.take();
         st.user_slots = std::mem::take(&mut self.user_slots);
         st.gc_history_depths = std::mem::take(&mut self.gc_history_depths);
         st.run_inputs = std::mem::take(&mut self.run_inputs);
@@ -17958,6 +18440,7 @@ impl Vm {
         st.stack = std::mem::take(&mut self.stack);
         st.call_args = std::mem::take(&mut self.call_args);
         st.random_draws = self.random_draws;
+        st.seeded_draws = std::mem::take(&mut self.seeded_draws);
         st.last_table_identity = self.last_table_identity;
         st.heap = std::mem::take(&mut self.heap);
         st.distance_cache = std::mem::take(&mut self.distance_cache);

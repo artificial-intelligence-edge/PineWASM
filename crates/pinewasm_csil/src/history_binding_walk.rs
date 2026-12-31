@@ -98,8 +98,13 @@ pub(crate) fn observer<L: Lookup>(instr: &CsilInstr, values: &L) -> Option<histo
         }),
         // Change needs both endpoints, including the one MAX_WINDOW_LENGTH
         // full bars before this one. No input override applies to its lag.
+        // The `ta.valuewhen` tags read the same endpoint of an int or bool.
         CsilInstr::WindowStatisticDynamic {
-            func: pinewasm_hir::TaFunc::Change,
+            func:
+                pinewasm_hir::TaFunc::Change
+                | pinewasm_hir::TaFunc::ValueWhen
+                | pinewasm_hir::TaFunc::ValueWhenInt
+                | pinewasm_hir::TaFunc::ValueWhenBool,
             ..
         } => Some(history::DepthObserver::ReadUserSlot {
             offset: crate::MAX_WINDOW_LENGTH,
@@ -318,7 +323,11 @@ mod tests {
                         });
                     }
                     CsilInstr::WindowStatisticDynamic {
-                        func: TaFunc::Change,
+                        func:
+                            TaFunc::Change
+                            | TaFunc::ValueWhen
+                            | TaFunc::ValueWhenInt
+                            | TaFunc::ValueWhenBool,
                         ..
                     } => out.push(history::DepthObserver::ReadUserSlot {
                         offset: crate::MAX_WINDOW_LENGTH,
@@ -675,7 +684,8 @@ mod tests {
                     .saturating_sub(1),
             )),
             I::WindowStatisticDynamic {
-                func: TaFunc::Change,
+                func:
+                    TaFunc::Change | TaFunc::ValueWhen | TaFunc::ValueWhenInt | TaFunc::ValueWhenBool,
                 slot,
             } => Some((*slot, crate::MAX_WINDOW_LENGTH)),
             I::WindowStatisticDynamic {
@@ -799,6 +809,9 @@ mod tests {
                 TaFunc::Change,
                 TaFunc::Mom,
                 TaFunc::Roc,
+                TaFunc::ValueWhen,
+                TaFunc::ValueWhenInt,
+                TaFunc::ValueWhenBool,
             ] {
                 out.push(CsilInstr::WindowStatisticDynamic { slot, func });
             }
@@ -845,7 +858,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 3 * 4 * 18);
+        assert_eq!(checked, 3 * 4 * 21);
         // Reads of a slot past the declared count charge nothing (the
         // validator rejects them before any run).
         let functions = vec![function(

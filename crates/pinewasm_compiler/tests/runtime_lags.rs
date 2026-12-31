@@ -189,3 +189,127 @@ plot(ta.{f}(close, n))
         assert!(bits(&result.plots[0].values[6]).is_some());
     }
 }
+
+/// Int and bool sources keep their type at a changing length, as at a fixed
+/// one: exact ints above 2^53, `na` for a missing endpoint or an overflow, and
+/// false for a missing bool endpoint.
+#[test]
+fn typed_changes_match_fixed_calls_at_changing_offsets() {
+    const LENGTHS: [usize; 4] = [1, 2, 5, 16];
+    const SOURCES: [(&str, &str, &str); 5] = [
+        (
+            "int",
+            "bar_index % 11 == 4 ? na : 9007199254740992 + bar_index * bar_index",
+            "V",
+        ),
+        ("int", "bar_index % 3 == 0 ? -2 : 9223372036854775807", "V"),
+        ("int", "bar_index / 2", "V"),
+        ("bool", "bar_index % 7 < 3", "V ? 1 : 0"),
+        ("bool", "close > close[2]", "V ? 1 : 0"),
+    ];
+    for (ty, source, shown) in SOURCES {
+        let mut script = format!(
+            "//@version=6
+indicator('Typed lags')
+i = bar_index % 4
+{ty} x = {source}
+run = bar_index % 5 != 2
+"
+        );
+        let missing = if ty == "int" { "na" } else { "false" };
+        for (index, length) in
+            std::iter::once("i == 0 ? 1 : i == 1 ? 2 : i == 2 ? 5 : 16".to_owned())
+                .chain(LENGTHS.map(|length| length.to_string()))
+                .enumerate()
+        {
+            script.push_str(&format!(
+                "{ty} v{index} = run ? ta.change(x, {length}) : {missing}\nplot({})\n",
+                shown.replace('V', &format!("v{index}"))
+            ));
+        }
+        let result = compile_and_run(
+            &script,
+            &market(97),
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert!(
+            result.compile.as_ref().unwrap().success,
+            "{script}: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result.runtime_errors.is_empty(),
+            "{script}: {:?}",
+            result.runtime_errors
+        );
+        let mut present = 0;
+        for (bar, value) in result.plots[0].values.iter().enumerate() {
+            let fixed = &result.plots[1 + bar % LENGTHS.len()].values[bar];
+            assert_eq!(value, fixed, "{source} on bar {bar}");
+            present += usize::from(!matches!(value, Value::Na));
+        }
+        assert!(present > 5, "{source}");
+    }
+}
+
+#[test]
+fn a_typed_change_checks_its_changing_offset_and_its_result_type() {
+    for source in ["bar_index", "bar_index % 2 == 0"] {
+        for invalid in ["0", "100001", "int(na)"] {
+            let script = format!("//@version=6\nindicator('Lag bound')\nn = bar_index == 2 ? {invalid} : 1\nx = ta.change({source}, n)\nplot(na(x ? 1 : 0) ? 1 : 0)\n");
+            let script = if source == "bar_index" {
+                script.replace("na(x ? 1 : 0) ? 1 : 0", "x")
+            } else {
+                script
+            };
+            let result = compile_and_run(
+                &script,
+                &market(4),
+                CompileOptions::default(),
+                &RunOptions::default(),
+            );
+            let [error] = result.runtime_errors.as_slice() else {
+                panic!("{script}: {:?}", result.diagnostics)
+            };
+            assert_eq!(error.kind, RuntimeErrorKind::InvalidTaLength);
+            assert_eq!(error.bar_index, Some(2));
+        }
+    }
+    let n = "//@version=6\nindicator('Types')\nn = bar_index % 2 + 1\n";
+    for (body, accepted) in [
+        ("int d = ta.change(bar_index, n)\nplot(d)", true),
+        ("bool b = ta.change(close > open, n)\nplot(b ? 1 : 0)", true),
+        ("int d = ta.change(close, n)\nplot(d)", false),
+        ("plot(ta.change(close > open, n))", false),
+        ("bool b = ta.change(color.red, n)\nplot(b ? 1 : 0)", false),
+    ] {
+        let result = compile(&format!("{n}{body}\n"), CompileOptions::default());
+        assert_eq!(result.success, accepted, "{body}: {:?}", result.diagnostics);
+    }
+}
+
+#[test]
+fn typed_changes_read_requested_bars_at_changing_offsets() {
+    let source = "//@version=6
+indicator('Requested typed lags')
+n = 1 + bar_index % 3
+[d, b] = request.security(syminfo.tickerid, timeframe.period, [ta.change(9007199254740992 + bar_index, n), ta.change(bar_index % 4 == 0, n)])
+int e = ta.change(9007199254740992 + bar_index, n)
+bool c = ta.change(bar_index % 4 == 0, n)
+plot(d)
+plot(b ? 1 : 0)
+plot(e)
+plot(c ? 1 : 0)
+";
+    let result = compile_and_run(
+        source,
+        &market(23),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(result.runtime_errors.is_empty() && !result.plots.is_empty());
+    assert_eq!(result.plots[0].values, result.plots[2].values);
+    assert_eq!(result.plots[1].values, result.plots[3].values);
+    assert_eq!(bits(&result.plots[2].values[8]), Some(3.0f64.to_bits()));
+}

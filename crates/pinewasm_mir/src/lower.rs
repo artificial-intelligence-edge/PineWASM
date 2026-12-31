@@ -1154,6 +1154,15 @@ fn color_roles(colors: &[(PlotColorRole, HirExpr)]) -> Vec<PlotColorRole> {
     colors.iter().map(|(role, _)| *role).collect()
 }
 
+/// How `ta.change` combines its two cells, from the type of its source.
+fn change_kind(ty: &Type) -> kernel::ChangeKind {
+    match ty {
+        Type::Int => kernel::ChangeKind::Int,
+        Type::Bool => kernel::ChangeKind::Bool,
+        _ => kernel::ChangeKind::Float,
+    }
+}
+
 impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
     fn ternary_arms_total(&self, expr: &HirExpr) -> bool {
         // A literal cannot fail, and neither can a unary operator applied to
@@ -1242,6 +1251,7 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
             } => ExprShape::TaChange {
                 slot: *slot,
                 length: *length,
+                kind: change_kind(&expr.ty),
             },
             HirExprKind::TaCall {
                 func: TaFunc::Sma,
@@ -1447,6 +1457,19 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
                             span: expr.span,
                         },
                     );
+                }
+                // An int or bool change subtracts or compares the two cells as
+                // they are, like the fixed form. The current one goes on the
+                // stack before the length.
+                if *func == TaFunc::Change {
+                    let kind = change_kind(&expr.ty);
+                    if !matches!(kind, kernel::ChangeKind::Float) {
+                        let now = kernel::read_slot(st, *slot, expr.span);
+                        let length = kernel::lower_expr(self, st, length);
+                        return kernel::lower_change_dynamic(
+                            st, *slot, now, length, &kind, expr.span,
+                        );
+                    }
                 }
                 let length = kernel::lower_expr(self, st, length);
                 let dst = kernel::new_value(st);
