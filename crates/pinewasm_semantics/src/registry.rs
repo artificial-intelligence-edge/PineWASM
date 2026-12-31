@@ -1999,7 +1999,7 @@ fn security_params() -> Vec<ParamSpec> {
 
 fn security_lower_tf_params() -> Vec<ParamSpec> {
     vec![
-        declared_param("symbol", Type::String, Qualifier::Simple, true),
+        declared_param("symbol", Type::String, Qualifier::Series, true),
         declared_param("timeframe", Type::String, Qualifier::Const, true),
         numeric_or_bool_qualified_param("expression", Qualifier::Series, true),
         declared_param(

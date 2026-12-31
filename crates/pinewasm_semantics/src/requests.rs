@@ -40,6 +40,9 @@ enum SecExpr {
     Either(HtfExpr, HtfExpr),
 }
 
+/// How many characters of another symbol the check of `request.security_lower_tf` shows.
+const SHOWN_OF_A_SYMBOL: i64 = 100;
+
 /// Whether `symbol` is a `ticker.*` call for another chart type, which is never the chart.
 fn is_other_chart_type(symbol: &HirExpr) -> bool {
     use pinewasm_hir::TickerFunc as Ticker;
@@ -3375,7 +3378,10 @@ impl<'r> Analyzer<'r> {
             "timeframe",
             timeframe_arg.span(),
         );
-        let timeframe = match self.known_request_text(&tf_hir) {
+        // An input has a check in the run. Nothing else sees a later pass of a loop.
+        let changes = tf_hir.qualifier == Qualifier::Const && self.a_pass_changes_value(&tf_hir);
+        let known = self.known_request_text(&tf_hir);
+        let timeframe = match known.filter(|_| !changes) {
             Some(tf) => tf,
             None => {
                 if !tf_hir.ty.is_error() && tf_hir.ty != Type::String {
@@ -3592,16 +3598,11 @@ impl<'r> Analyzer<'r> {
             );
             return Err(());
         }
-        // What is known of the value here can be wrong on a later pass or bar. A value
-        // that is not `series` has the proof of its fixedness instead.
-        let changes = self.loop_changes_value(&value)
-            || self.for_end_changes_value(&value)
-            || (value.qualifier == Qualifier::Series && self.reads_a_kept_value(&value));
+        let changes = self.known_value_changes(&value);
         if !changes {
             if self.chart_symbol_for_empty(&value).is_some()
                 || self.current_feed_symbol_for_expr(&value).is_some()
             {
-                self.defer_temporal_fixedness_at(&value, callee, "symbol", arg.span());
                 return Ok(None);
             }
             if self.report_long_const_string(&value, arg.span()) {
@@ -3618,11 +3619,18 @@ impl<'r> Analyzer<'r> {
             }
         }
         if !self.dynamic_requests_enabled() {
-            if changes || value.qualifier == Qualifier::Series {
+            // Below, a value that is not `series` gets the proof that no later bar changes
+            // it. Of the `series` ones, only an input is known to stay the same.
+            let fixed = if value.qualifier == Qualifier::Series {
+                !changes && self.input_origin_for_expr(&value).is_some()
+            } else {
+                !self.a_pass_changes_value(&value)
+            };
+            if !fixed {
                 self.error(
                     codes::E0242,
                     format!(
-                        "`{callee}` symbol cannot change when the declaration sets `dynamic_requests = false`"
+                        "`{callee}` symbol must be known to stay the same when the declaration sets `dynamic_requests = false`"
                     ),
                     arg.span(),
                     "use a string that is the same on every bar, or enable `dynamic_requests`",
@@ -3656,18 +3664,25 @@ impl<'r> Analyzer<'r> {
             .map(|name| guard_binary(BinOp::Eq, symbol.clone(), name, Type::Bool, span))
             .reduce(|lhs, rhs| guard_binary(BinOp::Or, lhs, rhs, Type::Bool, span))
             .expect("the chart has names");
-        // `na("")` is true, so only a symbol that is none of the names can be missing.
-        let missing = HirExpr {
-            kind: HirExprKind::CallPure {
-                func: PureFunc::Na,
-                args: vec![symbol.clone()],
-            },
-            ty: Type::Bool,
+        let call = |func, args, ty| HirExpr {
+            kind: HirExprKind::CallPure { func, args },
+            ty,
             qualifier: Qualifier::Series,
             span,
         };
+        // `na("")` is true, so only a symbol that is none of the names can be missing.
+        let missing = call(PureFunc::Na, vec![symbol.clone()], Type::Bool);
+        // A message with a very long symbol would itself be too long, and then `na`.
+        let number = |value| HirExpr {
+            kind: HirExprKind::ConstInt(value),
+            ty: Type::Int,
+            qualifier: Qualifier::Const,
+            span,
+        };
+        let shown = vec![symbol.clone(), number(0), number(SHOWN_OF_A_SYMBOL)];
+        let shown = call(PureFunc::StrSubstring, shown, Type::String);
         let start = "request.security_lower_tf can only read the chart's own symbol, not `";
-        let other = join(join(text(start), symbol.clone()), text("`"));
+        let other = join(join(text(start), shown), text("`"));
         let refuse = HirStmt::If {
             cond: missing,
             then_branch: vec![guard_stop(

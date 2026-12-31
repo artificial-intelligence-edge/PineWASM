@@ -334,6 +334,15 @@ fn ta_parameter_qualifiers_are_the_ones_the_checker_accepts() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The symbol can change between bars, and the timeframe is fixed.
+#[test]
+fn lower_tf_rows_report_a_series_symbol() {
+    let catalog = builtin_catalog();
+    let rows = &entry(&catalog, "functions", "request.security_lower_tf")["tables"]["registry"];
+    let qualifiers = [0, 1].map(|row| rows[row]["maxQualifier"].as_str());
+    assert_eq!(qualifiers, [Some("series"), Some("const")]);
+}
+
 #[test]
 fn ta_length_rows_report_the_run_time_routes() {
     let catalog = builtin_catalog();

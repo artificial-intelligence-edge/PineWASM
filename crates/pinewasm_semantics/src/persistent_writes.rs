@@ -38,6 +38,9 @@ pub(super) struct Summary {
     /// hide one before a possibly reachable write. Normal typed HIR must
     /// discharge unresolved guards before fixed capture.
     pub potential_carried_reads: HashSet<Span>,
+    /// Declarations of a `var` or `varip` that a complete scan found no possible write
+    /// to. One that is missing here can change.
+    pub unwritten: HashSet<Span>,
     #[cfg(test)]
     pub(super) operation_counts: OperationCounts,
 }
@@ -206,6 +209,7 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         })
         .filter_map(|b| b.declaration)
         .collect();
+    let unwritten = unwritten(&scan.bindings);
     let known_carried_reads = scan
         .bindings
         .iter()
@@ -258,19 +262,23 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         floors,
         known_carried_reads,
         potential_carried_reads,
+        unwritten,
         #[cfg(test)]
         operation_counts,
     }
 }
 
+/// The persistent declarations among `bindings` that no statement can write.
+fn unwritten(bindings: &[Binding]) -> HashSet<Span> {
+    let kept = bindings.iter().filter(|b| b.persistent && !b.written);
+    kept.filter_map(|b| b.declaration).collect()
+}
+
 /// Function bodies are instantiated by the normal analyzer. Retain only a
-/// possible temporal dependency here; parameter/capture values and overloads
-/// are resolved by that actual instantiation, never by this lexical pass.
-/// No declaration floor or known-Series proof is imported from this scan.
-pub(super) fn function_potential_reads(
-    body: &[ast::Stmt],
-    registry: &BuiltinRegistry,
-) -> HashSet<Span> {
+/// possible temporal dependency here, and what is never written; parameter/capture
+/// values and overloads are resolved by that actual instantiation, never by this
+/// lexical pass. No declaration floor or known-Series proof is imported from this scan.
+pub(super) fn add_function(summary: &mut Summary, body: &[ast::Stmt], registry: &BuiltinRegistry) {
     let helpers = HelperDefinitions::new();
     let empty = HashSet::new();
     let mut scan = Scan::new(registry, &helpers, &empty, &empty);
@@ -278,14 +286,16 @@ pub(super) fn function_potential_reads(
         scan.stmt(statement);
     }
     if !scan.complete {
-        return HashSet::new();
+        return;
     }
+    summary.unwritten.extend(unwritten(&scan.bindings));
     let unknown_effect_epochs = scan
         .scopes
         .iter()
         .map(|scope| scope.unknown_effect_epoch)
         .collect::<Vec<_>>();
-    scan.bindings
+    let reads = scan
+        .bindings
         .into_iter()
         .filter(|binding| {
             binding.persistent
@@ -294,8 +304,8 @@ pub(super) fn function_potential_reads(
                     || has_unknown_effect(binding, &unknown_effect_epochs)
                     || binding.loop_write)
         })
-        .filter_map(|binding| binding.declaration)
-        .collect()
+        .filter_map(|binding| binding.declaration);
+    summary.potential_carried_reads.extend(reads);
 }
 
 fn has_unknown_effect(binding: &Binding, scope_epochs: &[u64]) -> bool {

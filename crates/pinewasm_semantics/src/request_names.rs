@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, SymbolId, Type};
+use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, Qualifier, SymbolId, Type};
 use pinewasm_span::Span;
 use pinewasm_syntax as ast;
 
@@ -159,9 +159,25 @@ impl Analyzer<'_> {
         false
     }
 
-    /// Whether `value` can come from a `var` or a `varip`, which can hold what a later
-    /// statement gave it on an earlier bar.
-    pub(crate) fn reads_a_kept_value(&self, value: &HirExpr) -> bool {
+    /// Whether `value` can be another one on a later pass of a loop around it.
+    pub(crate) fn a_pass_changes_value(&self, value: &HirExpr) -> bool {
+        self.loop_changes_value(value) || self.for_end_changes_value(value)
+    }
+
+    /// Whether what is known of `value` here can be wrong on a later pass of a loop or on
+    /// a later bar.
+    pub(crate) fn known_value_changes(&self, value: &HirExpr) -> bool {
+        self.a_pass_changes_value(value)
+            || if value.qualifier == Qualifier::Series {
+                self.reads_a_kept_value(value)
+            } else {
+                self.temporal_dependencies(value)
+            }
+    }
+
+    /// Whether `value` can come from a `var` or a `varip` that some statement writes. It
+    /// can hold what a later statement gave it on an earlier bar.
+    fn reads_a_kept_value(&self, value: &HirExpr) -> bool {
         let mut pending = Vec::new();
         visit_expr(value, &mut |expr| {
             if let HirExprKind::ReadVar { symbol, .. }
@@ -173,7 +189,13 @@ impl Analyzer<'_> {
         let mut seen = HashSet::new();
         while let Some(symbol) = pending.pop() {
             let declared = &self.symbols[symbol.0 as usize];
-            if declared.persistent || declared.varip {
+            // One that nothing writes keeps its first value.
+            if (declared.persistent || declared.varip)
+                && !self
+                    .persistent_write_plan
+                    .unwritten
+                    .contains(&declared.decl_span)
+            {
                 return true;
             }
             if seen.insert(symbol) {

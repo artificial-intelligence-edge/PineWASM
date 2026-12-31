@@ -121,7 +121,7 @@ fn refused(source: &str, code: &str, message: &str) {
 }
 
 const ONLY_THE_CHART: &str = "`request.security_lower_tf` can only read the chart's own symbol";
-const CANNOT_CHANGE: &str = "`request.security_lower_tf` symbol cannot change when the declaration sets `dynamic_requests = false`";
+const CANNOT_CHANGE: &str = "`request.security_lower_tf` symbol must be known to stay the same when the declaration sets `dynamic_requests = false`";
 
 /// Every way to name the chart, with the code that it needs before the call.
 const CHART: [(&str, &str); 21] = [
@@ -362,6 +362,9 @@ fn a_symbol_that_a_variable_keeps_is_checked_on_each_bar() {
             ("", "var series string s = \"\"", "s"),
             ("", "varip series string s = syminfo.tickerid", "s"),
             ("", "var string s = input.symbol(\"\")", "s"),
+            ("", "var s = syminfo.tickerid", "s"),
+            ("", "var string s = \"\"", "s"),
+            ("", "varip s = syminfo.ticker", "s"),
             (
                 "",
                 "var string s = syminfo.tickerid\n    series string q = s",
@@ -401,14 +404,127 @@ fn a_symbol_that_a_variable_keeps_is_checked_on_each_bar() {
     }
     let tuple = "f() =>\n    var series string s = syminfo.tickerid\n    [a, b] = L(s, \"5\", [close, close * 2])\n    n = a.size() + b.size()\n";
     stops(&format!("{tuple}{later}"), 2);
-    for start in ["syminfo.tickerid", "\"\""] {
+}
+
+/// The first value of the variable is another symbol, which only a skipped call sees.
+#[test]
+fn a_variable_can_start_as_another_symbol() {
+    for declaration in [
+        "var s",
+        "var string s",
+        "var series string s",
+        "varip s",
+        "varip series string s",
+    ] {
+        let code = |guard: &str| {
+            format!("f() =>\n    {declaration} = \"NYSE:IBM\"\n    n = {guard}L(s, \"5\", close).size()\n    s := \"\"\n    n\nplot(f())")
+        };
+        let expected = [Some(-1.0), Some(1.0), Some(0.0), Some(3.0)];
+        assert_eq!(values(&code("bar_index == 0 ? -1 : ")), expected);
+        stops(&code(""), 0);
+    }
+    // Nothing writes this one, so it is known.
+    let code = "f() =>\n    var s = \"NYSE:IBM\"\n    L(s, \"5\", close).size()\nplot(f())";
+    refused(&source(code), "E0246", ONLY_THE_CHART);
+}
+
+/// A `var` that nothing writes keeps its first value, however it reaches the call.
+#[test]
+fn a_variable_that_nothing_writes_is_fixed() {
+    let call = "L(s, \"5\", close).size()";
+    let fixed = |code: &str| source(code).replace("(\"t\")", "(\"t\", dynamic_requests = false)");
+    for (start, checked) in [
+        ("syminfo.tickerid", false),
+        ("syminfo.ticker", false),
+        ("input.symbol(\"\")", true),
+    ] {
+        for code in [
+            format!("var s = {start}\nplot({call})"),
+            format!("var series string s = {start}\nplot({call})"),
+            format!("varip series string s = {start}\nplot({call})"),
+            format!("series string s = {start}\nplot({call})"),
+            format!("var q = {start}\nseries string s = q\nplot({call})"),
+            format!("var q = {start}\nf(series string s) => {call}\nplot(f(q))"),
+            format!("f() =>\n    var series string s = {start}\n    {call}\nplot(f())"),
+            format!("var series string s = {start}\nplot({call})\nif false\n    s := \"NYSE:IBM\""),
+        ] {
+            assert_eq!(values(&code), some([2, 1, 0, 3]), "{code}");
+            if checked && code.contains("f(q)") {
+                // As in `request.security`, a parameter does not pass on that a `var` is
+                // an input.
+                refused(&fixed(&code), "E0242", CANNOT_CHANGE);
+                continue;
+            }
+            let program = program(&fixed(&code));
+            let outcome = run_program(&program, &chart(), &RunOptions::default());
+            assert!(outcome.runtime_errors.is_empty(), "{code}\n{outcome:?}");
+            assert_eq!(plots(&outcome)[0], some([2, 1, 0, 3]), "{code}");
+            let text = pinewasm_csil::dump_csil(&program);
+            assert_eq!(text.contains("own symbol, not"), checked, "{code}\n{text}");
+        }
+    }
+    let empty = program(&fixed(&format!("var s = \"\"\nplot({call})")));
+    let outcome = run_program(&empty, &chart(), &RunOptions::default());
+    assert_eq!(plots(&outcome)[0], some([2, 1, 0, 3]));
+    let written = "\nif bar_index == 1\n    s := \"NYSE:IBM\"";
+    for code in [
+        format!("var series string s = \"\"\nplot({call}){written}"),
+        format!("var s = \"\"\nf() => {call}\nplot(f()){written}"),
+        format!("var s = \"\"\nseries string q = s\nplot(L(q, \"5\", close).size()){written}"),
+    ] {
+        refused(&fixed(&code), "E0242", CANNOT_CHANGE);
+    }
+    // Its first value comes from one that is written.
+    let code = "f() =>\n    var string q = \"\"\n    n = 0\n    if bar_index == 2\n        var s = q\n        n := L(s, \"5\", close).size()\n    q := \"NYSE:IBM\"\n    n\nplot(f())";
+    stops(code, 2);
+}
+
+/// The entry has the timeframe in its name, so no pass can ask for another one.
+#[test]
+fn a_loop_cannot_change_the_timeframe() {
+    let message = "`request.security_lower_tf` timeframe must be a fixed string or timeframe input";
+    for request in ["close", "close * 2", "close, calc_bars_count = 9"] {
+        let call = format!("L(\"\", tf, {request}).size()");
+        for head in ["for i = 0 to 1", "for v in array.from(1, 2)", "while n < 1"] {
+            let looped = |before: &str, first: &str, last: &str| {
+                format!("{before}\nint n = 0\n{head}\n    {first}\n    n += 1 + {call}\n    {last}\nplot(n)")
+            };
+            let code = looped("tf = \"5\"", "n += 0", "tf := \"15\"");
+            refused(&source(&code), "E0246", message);
+            let code = looped("t = \"5\"", "tf = t", "t := \"15\"");
+            refused(&source(&code), "E0246", message);
+        }
+        // Each pass declares it again.
         let code = format!(
-            "f() =>\n    var series string s = {start}\n    L(s, \"5\", close).size()\nplot(f())"
+            "int n = 0\nfor i = 0 to 1\n    tf = \"5\"\n    n += {call}\n    tf := \"15\"\nplot(n)"
         );
-        assert_eq!(values(&code), some([2, 1, 0, 3]), "{code}");
-        let declaration = "indicator(\"t\", dynamic_requests = false)";
-        let source = source(&code).replace("indicator(\"t\")", declaration);
-        refused(&source, "E0242", CANNOT_CHANGE);
+        assert_eq!(values(&code), some([4, 2, 0, 6]), "{code}");
+    }
+    // The run checks an input.
+    let code = |next: &str| {
+        format!("tf = input.timeframe(\"5\")\nint n = 0\nfor i = 0 to 1\n    n += L(\"\", tf, close).size()\n    tf := {next}\nplot(n)")
+    };
+    assert_eq!(values(&code("\"5\"")), some([4, 2, 0, 6]));
+    let changed =
+        "request.security_lower_tf cannot use a changed timeframe input with a fixed host selector";
+    stops_with(
+        &code("\"15\""),
+        &chart(),
+        &RunOptions::default(),
+        0,
+        changed,
+    );
+}
+
+/// A message that holds a very long symbol would be too long itself.
+#[test]
+fn the_message_shows_the_start_of_a_long_symbol() {
+    let code = "plot(L(input.symbol(\"\"), \"5\", close).size())";
+    for length in [100, 101, 999_990] {
+        let options = text_input(&"é".repeat(length.min(499_990)));
+        stops_with(code, &chart(), &options, 0, &other(&"é".repeat(100)));
+        let options = text_input(&"x".repeat(length));
+        stops_with(code, &chart(), &options, 0, &other(&"x".repeat(100)));
     }
 }
 
@@ -574,6 +690,8 @@ fn a_built_ticker_never_gives_the_rows_of_the_chart() {
         "ticker.modify(syminfo.tickerid, session.extended)",
         "ticker.new(\"NYSE\", \"IBM\")",
         "ticker.inherit(syminfo.tickerid, \"NYSE:IBM\")",
+        "ticker.new(syminfo.prefix, syminfo.ticker)",
+        "ticker.standard(syminfo.tickerid)",
     ] {
         let source = source(&format!("plot(L({symbol}, \"5\", close).size())"));
         let outcome = run_program(&program(&source), &chart(), &RunOptions::default());
@@ -589,20 +707,23 @@ fn a_built_ticker_never_gives_the_rows_of_the_chart() {
 /// The check spends instructions like the script's own code.
 #[test]
 fn the_check_counts_towards_the_instruction_limit() {
-    let program = program(&source("plot(L(input.symbol(\"\"), \"5\", close).size())"));
-    let enough = (1..60).find(|&limit| {
-        let options = RunOptions {
-            max_instructions_per_bar: limit,
-            ..RunOptions::default()
-        };
-        let errors = run_program(&program, &chart(), &options).runtime_errors;
-        let kinds = errors.iter().map(|error| error.kind);
-        assert!(kinds.eq(errors
-            .iter()
-            .map(|_| RuntimeErrorKind::InstructionLimitExceeded)));
-        errors.is_empty()
-    });
-    assert!(enough.is_some_and(|limit| limit > 10), "{enough:?}");
+    let least = |symbol: &str| {
+        let program = program(&source(&format!("plot(L({symbol}, \"5\", close).size())")));
+        let enough = (1..60).find(|&limit| {
+            let options = RunOptions {
+                max_instructions_per_bar: limit,
+                ..RunOptions::default()
+            };
+            let errors = run_program(&program, &chart(), &options).runtime_errors;
+            let mut kinds = errors.iter().map(|error| error.kind);
+            assert!(kinds.all(|kind| kind == RuntimeErrorKind::InstructionLimitExceeded));
+            errors.is_empty()
+        });
+        enough.expect("a limit that is enough")
+    };
+    // At least a read and a comparison for each of the four names.
+    let (unchecked, checked) = (least("syminfo.tickerid"), least("input.symbol(\"\")"));
+    assert!(checked >= unchecked + 8, "{checked} and {unchecked}");
 }
 
 /// A program from before every name of the chart had one entry reads the entry that it

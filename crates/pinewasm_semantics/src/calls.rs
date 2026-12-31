@@ -861,9 +861,8 @@ impl<'r> Analyzer<'r> {
         let globals = self.libs.units[unit].globals.clone();
         // A library initializes its own persistent bindings before the
         // script. Their earlier reads can still observe a later bar's write.
-        self.persistent_write_plan.potential_carried_reads.extend(
-            persistent_writes::function_potential_reads(&globals, self.registry),
-        );
+        let plan = &mut self.persistent_write_plan;
+        persistent_writes::add_function(plan, &globals, self.registry);
         // Analyze the globals with the library namespace active and its scope as
         // the sole (global) scope, so names resolve library-locally.
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
@@ -2257,9 +2256,8 @@ impl<'r> Analyzer<'r> {
         }
         self.call_stack.push(frame);
         if self.temporal_summarized_functions.insert(def.span) {
-            self.persistent_write_plan.potential_carried_reads.extend(
-                persistent_writes::function_potential_reads(&def.body, self.registry),
-            );
+            let plan = &mut self.persistent_write_plan;
+            persistent_writes::add_function(plan, &def.body, self.registry);
         }
         let (held, noted) = (self.held_requests.len(), self.earlier_changes.len());
         // A function body's trailing statement may be a tuple expression

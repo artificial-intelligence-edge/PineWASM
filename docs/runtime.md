@@ -3198,6 +3198,8 @@ The selector uses a fixed string or a string input's default value. A
 changed input that selects a higher interval follows the same rule above.
 A changed input that selects an eligible interval stops with an explicit
 error because the instruction cannot select a different host key at run time.
+A constant timeframe that a loop around the call changes is refused (`E0246`,
+`a_loop_cannot_change_the_timeframe`).
 
 For an equal or lower interval, the VM reads the optional table
 `MarketData::security_lower_tf_data: HashMap<String, Vec<Vec<f64>>>`. An entry has one
@@ -3230,10 +3232,19 @@ closes = request.security_lower_tf(symbol, "5", close)
   `ticker.kagi` or `ticker.pointfigure` is another symbol too
   (`another_constant_symbol_is_refused_when_the_script_is_compiled`).
 - **Another symbol that only the run knows** stops the script at the call, with a message
-  that names it. The result is never the chart's data and never an empty array
+  that names it, by its first 100 characters if it is longer
+  (`the_message_shows_the_start_of_a_long_symbol`). The result is never the chart's data
+  and never an empty array
   (`the_app_can_set_the_symbol_of_an_input`, `a_symbol_can_change_between_bars`,
   `a_loop_that_changes_the_symbol_is_checked_on_each_pass`). A call that does not run does
-  not check its symbol (`a_skipped_call_does_not_check_its_symbol`).
+  not check its symbol (`a_skipped_call_does_not_check_its_symbol`). What `ticker.new`,
+  `ticker.standard`, `ticker.modify` and `ticker.inherit` build is never one of the chart's
+  names here, also when it is built from them, so such a call stops
+  (`a_built_ticker_never_gives_the_rows_of_the_chart`). Use `syminfo.tickerid`.
+- **Kept variables.** A `var` or `varip` that a statement writes can hold another symbol on
+  a later bar, so the run checks it on each bar
+  (`a_symbol_that_a_variable_keeps_is_checked_on_each_bar`,
+  `a_variable_can_start_as_another_symbol`). One that nothing writes keeps its first value.
 - **A missing symbol.** *Assumed:* a symbol that is `na` in the run stops the script at the
   call (`a_missing_symbol_stops_the_run`). `request.security` takes a fixed `na` as the
   chart's symbol.
@@ -3242,11 +3253,11 @@ closes = request.security_lower_tf(symbol, "5", close)
   checked before the timeframe, and neither `ignore_invalid_symbol` nor
   `ignore_invalid_timeframe` turns the check off
   (`the_ignore_flags_do_not_hide_another_symbol`).
-- **Fixed symbols.** With `dynamic_requests = false` the symbol cannot change (`E0242`,
-  `a_script_without_dynamic_requests_needs_a_fixed_symbol`). In a function, a `var` that
-  starts as `syminfo.tickerid`, `syminfo.ticker` or `""` and that a later statement can
-  change is refused (`E0252`). Declare it as `var series string`, and the run checks it on
-  each bar (`a_symbol_that_a_variable_keeps_is_checked_on_each_bar`).
+- **Fixed symbols.** With `dynamic_requests = false` the symbol must be known to stay the
+  same (`a_script_without_dynamic_requests_needs_a_fixed_symbol`). One that can change is
+  refused (`E0242`, or `E0252` for a `var` in a function), and so is a `series string` that
+  is not set to just an input, `syminfo.tickerid` or `syminfo.ticker`. A `var` that nothing
+  writes stays the same (`a_variable_that_nothing_writes_is_fixed`).
 
 ### Expressions on lower-timeframe bars
 
