@@ -627,6 +627,7 @@ field SymInfo::recommendations_hold
 field SymInfo::recommendations_sell
 field SymInfo::recommendations_sell_strong
 field SymInfo::recommendations_total
+field SymInfo::regular_session_hours
 field SymInfo::root
 field SymInfo::sector
 field SymInfo::session

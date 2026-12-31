@@ -2104,8 +2104,9 @@ passed as `session`, they stand for the symbol's own session, as if the argument
 were omitted.
 
 **Context accessors: `timeframe.*` / `syminfo.*` / `session.*`.** More
-builtin-series reads (no new opcode), all **per-run constants** except the
-`session.is*bar*` predicates (which follow the trading day).
+builtin-series reads (no new opcode). The `timeframe.*` and `syminfo.*`
+variables are **per-run constants**. The `session.is*` predicates can change
+from bar to bar, because they follow the trading day and its sessions.
 `BuiltinSeries` grew an `is_string()` partition beside `is_int()`/`is_bool()`.
 
 - `timeframe.period`/`.main_period` (`string`), `.multiplier` (`int`), and the
@@ -2136,8 +2137,11 @@ builtin-series reads (no new opcode), all **per-run constants** except the
   `.ismarket`/`.ispremarket`/`.ispostmarket` return `series bool` values.
   The first and last bar flags follow the trading day. A host daily close can
   mark an early close. A sparse feed can have no last bar for a given day.
-  The regular flags use the chart session. A feed without dates keeps the
-  single-session behavior. The first four flags and the integer
+  With both visible and regular schedules the VM distinguishes premarket,
+  regular trading and postmarket, including split and overnight schedules.
+  Without a regular schedule the regular flags use the chart session. A feed
+  without dates then keeps the single-session behavior. See the
+  [runtime guide](runtime.md). The first four flags and the integer
   `time_tradingday` are `E0244` in a `request.security` expression. The
   `const string` values of `session.regular` and `session.extended` are
   `"regular"` and `"extended"`. They can be compared directly with

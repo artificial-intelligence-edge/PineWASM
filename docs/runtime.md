@@ -761,7 +761,7 @@ These are more `ReadBuiltin` reads — no new opcode. `BuiltinSeries` gained a
 third type partition, `is_string()`, alongside `is_int()`/`is_bool()`, so the
 resolver and the CSIL validator agree on the string-typed accessors from one
 source of truth. All are **per-run constants** (the same value on every bar)
-except the `session.is*bar*` predicates, which follow the trading day.
+except the `session.is*` flags, which follow the trading day and its sessions.
 
 - **`timeframe.*`** derive from `MarketData::timeframe` (default `"1D"`):
   `period`/`main_period` (string, the tf itself), `multiplier` (int, the
@@ -855,9 +855,34 @@ except the `session.is*bar*` predicates, which follow the trading day.
   daily `requestTimeClose` lane can supply an early close. Otherwise the VM
   uses the exchange schedule and timezone. A split session spans its break.
   A schedule without a unique overnight close needs the host closing lane.
-  The regular flags follow the same schedule. Without a separate extended
+  The regular flags follow the same schedule. Without a separate regular
   schedule, `session.ismarket` stays true and the premarket and postmarket
-  flags stay false. `session.regular` and `session.extended`
+  flags stay false.
+
+  All seven `session.is*` flags distinguish premarket, regular and postmarket
+  bars when the host gives both `syminfo.session_hours` (the visible chart)
+  and `syminfo.regular_session_hours` (the regular session). For example,
+  use `0400-2000:23456` and `0930-1600:23456` for a weekday chart with
+  extended hours. Both follow the exchange clock. Classify each bar by its
+  opening instant. The first and last flags refer to the full session or,
+  for the `_regular` forms, to the regular part. They then follow these two
+  schedules and not the trading-day lane. A missing final trade need
+  not produce a last bar. A daily closing lane can shorten a session. It names
+  the close of the whole session, so an earlier regular close on a day that
+  still has postmarket trading cannot be given.
+
+  Intraday bars need opening timestamps. Both schedules must use the same
+  weekdays and list their periods in order. An earlier period that starts
+  after the last one ends belongs to the evening before, as in
+  `2100-2300,0900-1130,1330-1500`. When the last of several periods crosses
+  midnight, as in `0900-1500,2100-0230`, the list does not tell on which date
+  the day ends, and the run stops. The regular periods must fit
+  inside the chart and share its breaks within regular hours. An overnight
+  trading day uses its closing date. A break does not restart the session.
+  Rows outside all periods have no active phase. Dated daily and longer bars
+  represent regular trading.
+
+  `session.regular` and `session.extended`
   are the strings `"regular"` and `"extended"`. The name in `syminfo.session`
   defaults to `"regular"` when omitted. A host can supply a provider-specific
   name. Set the trading hours separately in `syminfo.session_hours`.

@@ -37,24 +37,24 @@ impl SessionClock {
 impl MarketData {
     /// Validation makes equivalent daily keys unique. Look up the spelling
     /// once, including when an emitted chart uses the VM for individual reads.
-    pub(super) fn daily_clock_key(&self) -> Option<String> {
-        self.request_time_close
-            .keys()
-            .find(|tf| {
-                resample::host_timeframe_key(tf)
-                    == Some((86_400, resample::CalendarAlignment::Fixed))
-            })
-            .cloned()
+    pub(super) fn daily_clock_key(&self) -> Option<&String> {
+        self.request_time_close.keys().find(|tf| {
+            resample::host_timeframe_key(tf) == Some((86_400, resample::CalendarAlignment::Fixed))
+        })
     }
 }
 
 impl Vm {
+    /// The host's daily close at each bar, for either session calendar.
+    pub(super) fn daily_closes(&self) -> Option<&[i64]> {
+        let key = self.daily_clock.as_ref()?;
+        self.data.request_time_close.get(key).map(Vec::as_slice)
+    }
+
+    /// The first or last bar flag of a chart without separate regular hours.
     pub(super) fn session_boundary(&self, index: usize, first: bool) -> Value {
         let data = &self.data;
-        let daily = self
-            .daily_clock
-            .as_ref()
-            .and_then(|k| data.request_time_close.get(k));
+        let daily = self.daily_closes();
         if data.time.is_empty() && data.trading_day.is_empty() && daily.is_none() {
             // Undated feeds keep the single-session convention. Synthetic
             // timestamps do not establish that a new market session opened.

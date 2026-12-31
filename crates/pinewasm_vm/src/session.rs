@@ -785,7 +785,10 @@ pub(crate) fn timestamp_at(fields: &[i64], tz_offset_seconds: i64) -> Option<i64
     )
 }
 
-#[derive(Debug, Clone, Copy)]
+mod market_hours;
+pub(crate) use market_hours::MarketHours;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimeSessionPeriod {
     start_minute: i64,
     end_minute: i64,

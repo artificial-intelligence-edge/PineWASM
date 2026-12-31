@@ -16692,6 +16692,31 @@ plot(session.islastbar_regular[1] ? 1 : 0)
 }
 
 #[test]
+fn extended_session_flags_survive_hosted_reads_and_history() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Regular hours")
+plot(session.ismarket ? 1 : 0)
+plot(session.isfirstbar_regular ? 1 : 0)
+plot(session.islastbar_regular[1] ? 1 : 0)
+plot(session.ispostmarket ? 1 : 0)
+"#,
+    );
+    let mut data = synthetic_data(5);
+    data.timeframe = "60".into();
+    data.time = [4, 10, 15, 16, 19]
+        .map(|hour| 1_704_067_200_000 + hour * 3_600_000)
+        .into();
+    data.syminfo.session_hours = "0400-2000:23456".into();
+    data.syminfo.regular_session_hours = "0930-1600:23456".into();
+    let out = differential_program(&program, &data, "regular session");
+    assert_eq!(out.plots[0].values, [0., 1., 1., 0., 0.].map(Value::Float));
+    assert_eq!(out.plots[1].values, [0., 1., 0., 0., 0.].map(Value::Float));
+    assert_eq!(out.plots[2].values[3], Value::Float(1.0));
+    assert_eq!(out.plots[3].values, [0., 0., 0., 1., 1.].map(Value::Float));
+}
+
+#[test]
 fn array_from_preserves_the_static_lane_for_missing_and_dynamic_values() {
     for (name, body) in [
         ("missing_int", "int x = na\na = array.from(x)\na.set(0,9007199254740993)\nplot(a.get(0)-9007199254740992)"),
