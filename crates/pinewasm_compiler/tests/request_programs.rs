@@ -1741,6 +1741,7 @@ fn a_live_session_matches_a_fresh_run_after_every_tick() {
                 volume: data.volume[bar],
                 time: data.time[bar],
                 trading_day: None,
+                time_now: None,
                 is_bar_close,
             };
             let last = data.close[bar];

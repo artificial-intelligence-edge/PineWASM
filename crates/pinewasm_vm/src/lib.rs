@@ -1547,6 +1547,13 @@ pub struct Tick {
     /// timezone rather than carrying the previous day forward.
     #[serde(default)]
     pub trading_day: Option<i64>,
+    /// What `timenow` reads on this tick, in epoch milliseconds. The bar keeps
+    /// the value of its last tick once it is over. `None` keeps the value that
+    /// an earlier tick supplied. If none did, `timenow` follows
+    /// [`RunOptions::time_now`]. Every `i64` is accepted, also one that is lower
+    /// than the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_now: Option<i64>,
     /// True on the tick that closes the bar: the execution commits and the
     /// next tick starts a new bar. `barstate.isconfirmed` is true on exactly
     /// this execution.
@@ -1743,6 +1750,12 @@ pub struct RunOptions {
     /// instruction.
     #[serde(default)]
     pub profile: bool,
+    /// What `timenow` reads on every bar, in epoch milliseconds. `None` gives
+    /// the close of the last bar. The VM never reads the system clock, so the
+    /// same options give the same result. A live tick can bring a later value
+    /// ([`Tick::time_now`]). Every `i64` is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_now: Option<i64>,
     /// Host overrides for `input.*` declarations, keyed by the input **id**
     /// (its index in `CsilProgram::inputs`). An override replaces the declared
     /// default for that input for the whole run; an id with no entry uses the
@@ -1810,6 +1823,7 @@ impl Default for RunOptions {
             realtime: None,
             realtime_trace: false,
             profile: false,
+            time_now: None,
             inputs: HashMap::new(),
             external_sources: HashMap::new(),
             strategy: StrategyRunOverrides::default(),

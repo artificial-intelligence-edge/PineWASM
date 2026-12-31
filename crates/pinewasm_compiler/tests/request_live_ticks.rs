@@ -73,6 +73,7 @@ fn ticks(data: &MarketData, bars: std::ops::Range<usize>) -> Vec<Tick> {
             volume,
             time: data.time[bar],
             trading_day: None,
+            time_now: None,
             is_bar_close,
         };
         let close = data.close[bar];
@@ -102,6 +103,7 @@ fn requested_chart(
         volume: feed.volume[first..].iter().sum(),
         time: feed.time[first],
         trading_day: None,
+        time_now: None,
         is_bar_close: false,
     };
     let mut requested = chart(0);

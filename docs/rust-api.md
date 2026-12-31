@@ -455,6 +455,7 @@ field RunOptions::profile
 field RunOptions::realtime
 field RunOptions::realtime_trace
 field RunOptions::strategy
+field RunOptions::time_now
 field RunResult::alerts
 field RunResult::bars_executed
 field RunResult::compile
@@ -668,6 +669,7 @@ field Tick::is_bar_close
 field Tick::low
 field Tick::open
 field Tick::time
+field Tick::time_now
 field Tick::trading_day
 field Tick::volume
 field UnsupportedVisualOption::field
