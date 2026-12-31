@@ -298,25 +298,12 @@ impl<'r> Analyzer<'r> {
         span: Span,
         allow_tuple: bool,
     ) -> HirExpr {
-        // A call that the compiler built means the built-in; from here on it has the
-        // name that messages show.
-        let built;
-        let callee = if let Some(name) = callee.name.strip_prefix(BUILTIN_IDENT_PREFIX) {
-            built = ast::Ident {
-                name: name.to_string(),
-                span: callee.span,
-            };
-            &built
-        } else {
-            if let Some((unit, alias, fname)) = self.library_call(&callee.name, generic) {
-                // As with any alias, a value of that name comes first.
-                if let Some(result) = self.try_method_call(callee, args, span) {
-                    return result;
-                }
-                return self.expand_lib_call(unit, alias, fname, callee, args, span);
-            }
-            callee
-        };
+        if let Some(name) = callee.name.strip_prefix(BUILTIN_IDENT_PREFIX) {
+            return self.analyze_compiler_built_call(name, callee.span, args, span, allow_tuple);
+        }
+        if self.library_call(&callee.name, generic).is_some() {
+            return self.analyze_library_call(callee, args, span);
+        }
         if matches!(
             self.registry.lookup_function(&callee.name).map(|f| f.kind),
             Some(BuiltinFunctionKind::Ta(_))
@@ -782,6 +769,46 @@ impl<'r> Analyzer<'r> {
             // As with any alias, a type of that name comes first.
             && !self.names_declared_type(alias))
         .then_some((unit, alias, function))
+    }
+
+    /// Analyze a call of the built-in `name` that the compiler built, under the name
+    /// that messages show. Like [`Self::analyze_library_call`], this is not part of
+    /// `analyze_call_expr`, whose frame is on the stack once per nested call.
+    #[inline(never)]
+    fn analyze_compiler_built_call(
+        &mut self,
+        name: &str,
+        name_span: Span,
+        args: &[ast::CallArg],
+        span: Span,
+        allow_tuple: bool,
+    ) -> HirExpr {
+        let callee = ast::Ident {
+            name: name.to_string(),
+            span: name_span,
+        };
+        // As for a call with type arguments, no library function takes its place.
+        self.analyze_call_expr(&callee, args, &[], true, span, allow_tuple)
+    }
+
+    /// Analyze a call that [`Self::library_call`] accepts.
+    #[inline(never)]
+    fn analyze_library_call(
+        &mut self,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        // As with any alias, a value of that name comes first.
+        if let Some(result) = self.try_method_call(callee, args, span) {
+            return result;
+        }
+        match self.library_call(&callee.name, false) {
+            Some((unit, alias, fname)) => {
+                self.expand_lib_call(unit, alias, fname, callee, args, span)
+            }
+            None => self.error_expr(span),
+        }
     }
 
     /// Whether `name` is an object type that the current source declares.
