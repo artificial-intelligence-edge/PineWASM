@@ -168,7 +168,7 @@ impl<'r> Analyzer<'r> {
                 method,
                 args,
                 span,
-            } => self.analyze_method_call_expr(receiver, method, args, *span),
+            } => self.analyze_method_call_expr(receiver, method, args, *span, false),
             ast::Expr::FieldAccess {
                 receiver,
                 field,
@@ -350,6 +350,11 @@ impl<'r> Analyzer<'r> {
     }
 
     pub(crate) fn analyze_ident(&mut self, ident: &ast::Ident, offset: u32) -> HirExpr {
+        // The selected signature's binder determines when this argument
+        // runs, including named arguments supplied out of parameter order.
+        if let Some(stmts) = self.method_arg_stmts.remove(&ident.name) {
+            self.pending_stmts.extend(stmts);
+        }
         // An enum-member reference `Name.member`: `Name` names a collected
         // enum. Resolves to a const integer variant index typed as the enum.
         // Enum values have no history (`Name.member[1]` is E0209), like any

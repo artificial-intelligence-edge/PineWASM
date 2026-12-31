@@ -407,10 +407,22 @@ Notes on the grammar:
   signature, or a second method with the same receiver type and signature. A
   method overloaded by its other parameters links every overload, and a call
   picks one by its arguments, as for an overloaded function.
-  **Subset (matrix notes):** exported UDTs/enums parse (and carry the `export`
-  flag) but are not yet importable, so a library method whose receiver is a type
-  the library declares itself does not link; `overlay` is validated for type but
-  carries no runtime effect.
+  A matching method on a collection or drawing overrides the built-in.
+  When the declared parameters cannot bind the call or their known types
+  disagree, the compiler tries the methods of the other imported libraries that
+  have this name, and then the built-in. For a name that no built-in method
+  has, only the first namespace that has it counts. For example, a method
+  `get(array<int> a, string key)` leaves `a.get(0)` available.
+  Computed arguments can disambiguate a method even when several types
+  are unknown before analysis. Each argument runs once, in the selected
+  signature's parameter order. A bare `na` and a ternary such as
+  `cond ? na : na` take their type from the selected parameter. Neither can
+  distinguish overloads on its own. A ternary with one typed arm can.
+  An error in an argument or in the chosen method body ends analysis of
+  that call.
+  Exported types and enums link through the library alias. A method
+  can have an exported library type as its receiver. The compiler
+  checks the type of a library's `overlay` flag but it has no runtime effect.
 - Calls chain only directly off an identifier: `(f)(x)` is a parse error.
 - **Named arguments.** Registry-bound built-ins, declaration calls, scalar
   requests, `request.security_lower_tf`, and user functions accept
@@ -3688,7 +3700,7 @@ The current high-level boundaries are:
   library function import/export are implemented. `matrix<T>` and `map<K, V>`
   annotations are implemented with compile-time tests only (see
   [Type annotations](#type-annotations)). Remaining tracked subsets include
-  linking exported UDTs/enums/methods; input-of-UDT; per-field UDT history;
+  input-of-UDT; per-field UDT history;
   test coverage for `matrix<UDT>` operations beyond construction, `get`/`set`,
   `rows`/`columns`, and field sorting; the `array.new<MyEnum>()`,
   `matrix.new<MyEnum>()`, `map.new<MyEnum, V>()`, and `map.new<K, MyEnum>()`
@@ -3903,9 +3915,10 @@ status.
     resolve differently only when a definition below it shares the called
     name: PineWASM chooses among every overload of the name, and a user method
     defined below a call takes precedence over a built-in method of the same
-    name (`a.sum()` on an `array<float>`). A plain user function cannot take a
-    built-in function's name (`E0211`). Recursion is still `E0224`, and a
-    body's globals still follow its own definition (entry 21).
+    name if it fits the arguments (`a.sum()` on an `array<float>`). If no user
+    method fits, the call uses the built-in method. A plain user function
+    cannot take a built-in function's name (`E0211`). Recursion is still
+    `E0224`, and a body's globals still follow its own definition (entry 21).
 
 ### Numeric types and declarations
 

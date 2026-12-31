@@ -15,6 +15,15 @@ pub(crate) fn singleton_overload_index(candidate_count: usize) -> Option<usize> 
     }
 }
 
+/// What a method call resolves to when a built-in method can have its name.
+enum BuiltinOverload {
+    /// The user's methods to select from.
+    User(MethodSet),
+    /// A built-in method has the name, and no user's method fits. This is
+    /// the analyzed built-in call.
+    Builtin(HirExpr),
+}
+
 impl<'r> Analyzer<'r> {
     /// Resolve a built-in value's type without reading it. Method selection
     /// and argument ordering both need this before any body can be inlined.
@@ -51,7 +60,7 @@ impl<'r> Analyzer<'r> {
                 }
                 let key = (Self::value_type_key(&ty), method.to_string());
                 let found = self.find_method(&key)?;
-                return Some(self.expand_method_call(prefix, &key, found, args, span));
+                return Some(self.expand_method_call(prefix, &key, found, args, span, false));
             }
         }
         // A field chain on a value, or an enum member (`Side.up.label()`), is
@@ -75,6 +84,7 @@ impl<'r> Analyzer<'r> {
                 },
                 args,
                 span,
+                false,
             ));
         }
         let symbol_id = binding?;
@@ -87,7 +97,7 @@ impl<'r> Analyzer<'r> {
         // (`array<float>` receivers).
         let method_key = (Self::value_type_key(&recv_ty), method.to_string());
         if let Some(found) = self.find_method(&method_key) {
-            return Some(self.expand_method_call(prefix, &method_key, found, args, span));
+            return Some(self.expand_method_call(prefix, &method_key, found, args, span, false));
         }
 
         if let Some(result) =
@@ -584,6 +594,7 @@ impl<'r> Analyzer<'r> {
         method: &ast::Ident,
         args: &[ast::CallArg],
         span: Span,
+        function_form: bool,
     ) -> HirExpr {
         let Some((recv_name, recv_ty)) = self.bind_method_receiver(receiver, span) else {
             for arg in args {
@@ -593,7 +604,7 @@ impl<'r> Analyzer<'r> {
         };
         let key = (Self::value_type_key(&recv_ty), method.name.clone());
         if let Some(found) = self.find_method(&key) {
-            return self.expand_method_call(&recv_name, &key, found, args, span);
+            return self.expand_method_call(&recv_name, &key, found, args, span, function_form);
         }
         if let Some(result) = self.try_drawing_method_call(
             &recv_name,
@@ -853,7 +864,7 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        self.expand_method_call(&recv_name, &key, (defs, Some(unit)), rest, span)
+        self.expand_method_call(&recv_name, &key, (defs, Some(unit)), rest, span, true)
     }
 
     /// Return the library unit's global scope, analyzing its top-level
@@ -973,16 +984,34 @@ impl<'r> Analyzer<'r> {
     /// function — so a method body gets fresh per-call-site state (`var`/`ta.*`)
     /// and reference semantics on the receiver object flow through the ordinary
     /// argument temp. A method imported from a library runs in that library's
-    /// namespace, like `alias.fn(...)`.
+    /// namespace, like `alias.fn(...)`. In the `function_form`, `f(obj, args)`,
+    /// the name is the user's alone and never falls back to a built-in method.
     pub(crate) fn expand_method_call(
         &mut self,
         recv: &str,
         key: &(String, String),
-        found: (Overloads, Option<usize>),
+        found: MethodSet,
         args: &[ast::CallArg],
         span: Span,
+        function_form: bool,
     ) -> HirExpr {
-        let (defs, unit) = found;
+        // A nested call has its own staging area. Drop any unconsumed
+        // argument statements on errors, including a rejected signature.
+        let enclosing = std::mem::take(&mut self.method_arg_stmts);
+        let result = self.expand_method_overload(recv, key, found, args, span, function_form);
+        self.method_arg_stmts = enclosing;
+        result
+    }
+
+    fn expand_method_overload(
+        &mut self,
+        recv: &str,
+        key: &(String, String),
+        found: MethodSet,
+        args: &[ast::CallArg],
+        span: Span,
+        function_form: bool,
+    ) -> HirExpr {
         // Prepend the receiver as the first argument (binds the typed receiver
         // parameter). Method arguments are positional after the receiver.
         let receiver_arg = ast::CallArg {
@@ -999,6 +1028,14 @@ impl<'r> Analyzer<'r> {
         // A distinct call-stack display name (`Type.method`) so a method that
         // recurses on itself is caught, without colliding with a plain function.
         let display = format!("{}.{}", key.0, key.1);
+        let (defs, unit) = if function_form {
+            found
+        } else {
+            match self.builtin_method_overload(recv, key, found, &mut full_args, span) {
+                BuiltinOverload::User(found) => found,
+                BuiltinOverload::Builtin(result) => return result,
+            }
+        };
         let mut selected = self.select_overload(&defs, &full_args);
         if selected == Err(OverloadMiss::Ambiguous) {
             // Overloads such as `Scene.add(Mesh)` and `Scene.add(Label3D)` are
@@ -1006,7 +1043,9 @@ impl<'r> Analyzer<'r> {
             // source alone (`s.add(Mesh.new())`, `s.add(f())`). Evaluate each
             // such argument once, in order, into a hidden variable whose type
             // is then known, and choose again.
-            full_args = self.bind_untyped_args(full_args, span);
+            if !self.stage_method_args(&mut full_args[1..]) {
+                return self.error_expr(span);
+            }
             selected = self.select_overload(&defs, &full_args);
         }
         let def = match selected {
@@ -1022,31 +1061,154 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// `args` with every argument whose type [`Self::inferred_arg_type`]
-    /// cannot tell (other than a bare `na`) evaluated once, in order, into a
-    /// hidden variable and replaced by a reference to it. Each binding runs
-    /// before the enclosing statement, as a method receiver's does, so every
-    /// argument is still evaluated exactly once and left to right.
-    fn bind_untyped_args(&mut self, args: Vec<ast::CallArg>, span: Span) -> Vec<ast::CallArg> {
-        args.into_iter()
-            .map(|arg| {
-                if self.inferred_arg_type(&arg.value).is_some()
-                    || matches!(arg.value, ast::Expr::Na { .. })
-                {
-                    return arg;
+    /// A user method overrides a matching signature. Other argument lists
+    /// can still select a built-in method on the same receiver. `first` holds
+    /// the methods that [`Self::find_method`] found. When none of them fits,
+    /// those of the other imported libraries come before the built-in.
+    fn builtin_method_overload(
+        &mut self,
+        recv: &str,
+        key: &(String, String),
+        first: MethodSet,
+        args: &mut [ast::CallArg],
+        span: Span,
+    ) -> BuiltinOverload {
+        let Some((ty, collection)) = self.builtin_method(recv, &key.1) else {
+            return BuiltinOverload::User(first);
+        };
+        // Leave the built-in's ordinary argument analysis untouched if
+        // shape or known types already rule out every user method.
+        let mut types: Vec<_> = args
+            .iter()
+            .map(|arg| self.inferred_arg_type(&arg.value))
+            .collect();
+        let mut fits = self.fitting_methods(key, &first, args, &types);
+        if fits.is_some() && !types.iter().all(Option::is_some) {
+            // An analysis error is final, never a signature mismatch.
+            if !self.stage_method_args(&mut args[1..]) {
+                return BuiltinOverload::Builtin(self.error_expr(span));
+            }
+            for (ty, arg) in types.iter_mut().zip(args.iter()) {
+                if ty.is_none() {
+                    *ty = self.inferred_arg_type(&arg.value);
                 }
-                match self.bind_method_receiver(&arg.value, span) {
-                    Some((name, _)) => ast::CallArg {
-                        value: ast::Expr::Ident(ast::Ident {
-                            name,
-                            span: arg.value.span(),
-                        }),
-                        ..arg
-                    },
-                    None => arg,
-                }
+            }
+            fits = self.fitting_methods(key, &first, args, &types);
+        }
+        if let Some(found) = fits {
+            return BuiltinOverload::User(found);
+        }
+        // The caller expected a user method, whose parameter stores
+        // normally sequence argument effects. Restore the builtin frame.
+        let result = self.with_ordered_call_args(args, |this| match collection {
+            Some(func) => Some(this.analyze_collection_call(func, args, span)),
+            None => this.try_drawing_method_call(recv, span, &ty, &key.1, &args[1..], span),
+        });
+        result.map_or(BuiltinOverload::User(first), BuiltinOverload::Builtin)
+    }
+
+    /// The methods of the first namespace that has one for `args`: `first`,
+    /// or those of an imported library after it.
+    fn fitting_methods(
+        &mut self,
+        key: &(String, String),
+        first: &MethodSet,
+        args: &[ast::CallArg],
+        types: &[Option<Type>],
+    ) -> Option<MethodSet> {
+        if self.any_method_fits(&first.0, args, types) {
+            return Some(first.clone());
+        }
+        self.find_methods(key)
+            .into_iter()
+            .skip(1)
+            .find(|(defs, _)| {
+                // Each of them is compared with the arguments, in each call.
+                self.count_in_function(defs.len());
+                self.any_method_fits(defs, args, types)
             })
-            .collect()
+    }
+
+    /// Whether one of `defs` can bind `args`, as far as their types are
+    /// known.
+    fn any_method_fits(
+        &self,
+        defs: &[Rc<ast::FuncDef>],
+        args: &[ast::CallArg],
+        types: &[Option<Type>],
+    ) -> bool {
+        defs.iter().any(|def| {
+            accepts_call_args(def, args) && self.overload_type_score(def, args, types).is_some()
+        })
+    }
+
+    /// The type of the receiver `recv` when it has a built-in method called
+    /// `method`, with the collection function behind it. A drawing's method
+    /// has none.
+    fn builtin_method(&self, recv: &str, method: &str) -> Option<(Type, Option<CollectionFunc>)> {
+        let id = self.lookup_variable(recv)?;
+        let ty = self.symbols[id.0 as usize].ty.clone();
+        let namespace = match &ty {
+            Type::Array(_) => "array",
+            Type::Matrix(_) => "matrix",
+            Type::Map(..) => "map",
+            Type::Object(name) => name.as_str(),
+            _ => return None,
+        };
+        let name = format!("{namespace}.{method}");
+        if matches!(ty, Type::Object(_)) {
+            pinewasm_hir::drawing::drawing_function_spec(&name)?;
+            return Some((ty, None));
+        }
+        match self.registry.lookup_function(&name)?.kind {
+            BuiltinFunctionKind::Collection(func) => Some((ty, Some(func))),
+            _ => None,
+        }
+    }
+
+    /// A bare `na` or a ternary with two `na` arms needs the selected
+    /// parameter's type. Staging it as an untyped assignment loses that
+    /// context. A single missing arm instead takes its sibling's type, so
+    /// the argument can still distinguish overloads.
+    fn method_arg_needs_context(expr: &ast::Expr) -> bool {
+        match Self::ungroup_expr(expr) {
+            ast::Expr::Na { .. } => true,
+            ast::Expr::Ternary { then_e, else_e, .. } => {
+                Self::na_literal_span(then_e).is_some() && Self::na_literal_span(else_e).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolve an unknown argument once into a typed hidden variable.
+    /// Delay its setup until the winning binder reads the variable. This
+    /// keeps an earlier inline read ahead of a later call, and lets named
+    /// arguments run in the signature's order, including built-in fallback.
+    fn stage_method_args(&mut self, args: &mut [ast::CallArg]) -> bool {
+        // Discovery is not consumption by the enclosing call. Nested
+        // expressions still build their own argument-order frames.
+        let frames = std::mem::take(&mut self.arg_order_frames);
+        let mark = self.diagnostics.mark();
+        let mut ok = true;
+        for arg in args {
+            if self.inferred_arg_type(&arg.value).is_some()
+                || Self::method_arg_needs_context(&arg.value)
+            {
+                continue;
+            }
+            let span = arg.value.span();
+            let saved = std::mem::take(&mut self.pending_stmts);
+            let bound = self.bind_method_receiver(&arg.value, span);
+            let setup = std::mem::replace(&mut self.pending_stmts, saved);
+            if let Some((name, _)) = bound {
+                self.method_arg_stmts.insert(name.clone(), setup);
+                arg.value = ast::Expr::Ident(ast::Ident { name, span });
+            } else {
+                ok = false;
+            }
+        }
+        self.arg_order_frames = frames;
+        ok && !self.diagnostics.errors_since(mark)
     }
 
     /// The methods (overloads) a receiver of key `key.0` calls as `key.1`. The current
@@ -1054,25 +1216,42 @@ impl<'r> Analyzer<'r> {
     /// library's own methods), then the methods exported by the libraries it
     /// imports, in arena order. The unit is `Some` for an imported method,
     /// whose body must run in that library's namespace.
-    pub(crate) fn find_method(&self, key: &(String, String)) -> Option<(Overloads, Option<usize>)> {
-        let own = match self.lib_ctx.last() {
-            Some(frame) => self.lib_methods.get(frame.unit).and_then(|m| m.get(key)),
-            None => self.methods.get(key),
-        };
-        if let Some(defs) = own.filter(|defs| !defs.is_empty()) {
-            return Some((defs.clone(), None));
-        }
-        self.imported_units().into_iter().find_map(|unit| {
-            let defs: Overloads = self
-                .lib_methods
-                .get(unit)?
-                .get(key)?
-                .iter()
-                .filter(|def| def.exported)
-                .cloned()
-                .collect();
-            (!defs.is_empty()).then_some((defs, Some(unit)))
+    pub(crate) fn find_method(&self, key: &(String, String)) -> Option<MethodSet> {
+        self.own_methods(key).or_else(|| {
+            self.imported_units()
+                .into_iter()
+                .find_map(|unit| self.exported_methods(unit, key))
         })
+    }
+
+    /// The methods of every namespace that has them, in the search order of
+    /// [`Self::find_method`].
+    fn find_methods(&self, key: &(String, String)) -> Vec<MethodSet> {
+        let imported = self.imported_units().into_iter();
+        self.own_methods(key)
+            .into_iter()
+            .chain(imported.filter_map(|unit| self.exported_methods(unit, key)))
+            .collect()
+    }
+
+    fn own_methods(&self, key: &(String, String)) -> Option<MethodSet> {
+        let own = match self.lib_ctx.last() {
+            Some(frame) => self.lib_methods.get(frame.unit)?.get(key)?,
+            None => self.methods.get(key)?,
+        };
+        (!own.is_empty()).then(|| (own.clone(), None))
+    }
+
+    fn exported_methods(&self, unit: usize, key: &(String, String)) -> Option<MethodSet> {
+        let defs: Overloads = self
+            .lib_methods
+            .get(unit)?
+            .get(key)?
+            .iter()
+            .filter(|def| def.exported)
+            .cloned()
+            .collect();
+        (!defs.is_empty()).then_some((defs, Some(unit)))
     }
 
     /// The arena units the current namespace imports, ascending and distinct.
@@ -1131,7 +1310,7 @@ impl<'r> Analyzer<'r> {
             }
             return Some(self.error_expr(span));
         };
-        Some(self.analyze_method_call_expr(&receiver.value, callee, rest, span))
+        Some(self.analyze_method_call_expr(&receiver.value, callee, rest, span, true))
     }
 
     /// The overload in `defs` that a call with `args` resolves to. A lone
@@ -1167,7 +1346,7 @@ impl<'r> Analyzer<'r> {
             .collect();
         let scored: Vec<(usize, u32)> = fitting
             .iter()
-            .filter_map(|&i| Some((i, overload_type_score(&defs[i], args, &types)?)))
+            .filter_map(|&i| Some((i, self.overload_type_score(&defs[i], args, &types)?)))
             .collect();
         let Some(top) = scored.iter().map(|&(_, score)| score).max() else {
             return Err(OverloadMiss::NoneFits);
@@ -1185,8 +1364,11 @@ impl<'r> Analyzer<'r> {
             let mut declared = scored
                 .iter()
                 .map(|&(i, _)| param_for_arg(&defs[i], j, arg).and_then(|p| p.ty.as_ref()));
-            let first = declared.next().flatten().map(fmt_field_type_key);
-            if declared.any(|ty| ty.map(fmt_field_type_key) != first) {
+            let first = declared
+                .next()
+                .flatten()
+                .map(|ty| self.declared_type_key(ty));
+            if declared.any(|ty| ty.map(|ty| self.declared_type_key(ty)) != first) {
                 return Err(OverloadMiss::Ambiguous);
             }
         }

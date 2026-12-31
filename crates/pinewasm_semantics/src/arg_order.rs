@@ -530,8 +530,9 @@ impl<'r> Analyzer<'r> {
             | ast::Expr::Bool { .. }
             | ast::Expr::Na { .. }
             | ast::Expr::Str { .. }
-            | ast::Expr::Color { .. }
-            | ast::Expr::Ident(_) => false,
+            | ast::Expr::Color { .. } => false,
+            // Capture earlier reads before a staged argument runs its setup.
+            ast::Expr::Ident(id) => self.method_arg_stmts.contains_key(&id.name),
             ast::Expr::Unary { operand, .. } => any(&[operand]),
             ast::Expr::Binary { lhs, rhs, .. } => any(&[lhs, rhs]),
             ast::Expr::Ternary {
