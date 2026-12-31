@@ -3172,11 +3172,12 @@ second-`CsilFunction` execution — data sourcing is a host concern).
 **`request.security_lower_tf` (MISC).** `request.security_lower_tf(symbol,
 timeframe, expression, ignore_invalid_symbol?, currency?,
 ignore_invalid_timeframe?, calc_bars_count?)` accepts all seven arguments by
-position or name. The symbol must select the chart feed and the timeframe must
+position or name. The symbol must be [the chart's
+own](#the-symbol-of-a-lower-timeframe-request) and the timeframe must
 have a fixed host key (`E0246`). The expression is a price, or a
 [calculation on the lower-timeframe bars](#expressions-on-lower-timeframe-bars).
 The host supplies the values of each price in its own entry,
-`security_lower_tf/<symbol>/<timeframe>/<Price>`. The remaining host controls
+`security_lower_tf/syminfo.tickerid/<timeframe>/<Price>`. The remaining host controls
 (`ignore_invalid_symbol` and `currency`) are type-checked and leave the supplied rows
 unchanged. `calc_bars_count` [limits](#limiting-the-history-of-a-request) how many of the
 last lower-timeframe bars the call sees. A price then runs as a program too
@@ -3205,6 +3206,47 @@ earliest first. For a price on its own (`READ_SECURITY_LOWER_TF`), the VM builds
 `array<float>` of the row of the current bar. A **missing** key or an uncovered bar (the
 default) yields an **empty** array, and a non-finite value `na`. This VM only aggregates
 _up_, so lower-timeframe intrabar decomposition stays a host concern (matrix note).
+
+### The symbol of a lower-timeframe request
+
+`request.security_lower_tf` reads the lower-timeframe bars of the chart's own symbol. The
+symbol can be any string: a literal, an input that the app can set, a variable, a
+parameter of a function, or a value that changes between bars or passes of a loop.
+
+```pine
+symbol = input.symbol("")
+closes = request.security_lower_tf(symbol, "5", close)
+```
+
+- **The chart's names.** They are `""`, `syminfo.tickerid`, `syminfo.ticker` and
+  `syminfo.prefix + ":" + syminfo.ticker`, compared exactly, as for
+  [`request.security`](#symbols-and-timeframes-that-are-worked-out-in-the-run)
+  (`every_name_of_the_chart_reads_its_rows`). All of them read the same entries, those of
+  `syminfo.tickerid` (`the_compiled_entry_is_always_that_of_tickerid`). Older versions read
+  other entries for `syminfo.ticker`.
+- **Another symbol that the compiler knows** is refused (`E0246`). That includes a name
+  that the script writes out, also when it is the chart's own: write `syminfo.tickerid` or
+  `""` instead. A direct call of `ticker.heikinashi`, `ticker.renko`, `ticker.linebreak`,
+  `ticker.kagi` or `ticker.pointfigure` is another symbol too
+  (`another_constant_symbol_is_refused_when_the_script_is_compiled`).
+- **Another symbol that only the run knows** stops the script at the call, with a message
+  that names it. The result is never the chart's data and never an empty array
+  (`the_app_can_set_the_symbol_of_an_input`, `a_symbol_can_change_between_bars`,
+  `a_loop_that_changes_the_symbol_is_checked_on_each_pass`). A call that does not run does
+  not check its symbol (`a_skipped_call_does_not_check_its_symbol`).
+- **A missing symbol.** *Assumed:* a symbol that is `na` in the run stops the script at the
+  call (`a_missing_symbol_stops_the_run`). `request.security` takes a fixed `na` as the
+  chart's symbol.
+- **The other arguments.** The symbol is worked out once for each call that runs, before
+  the arguments after it (`the_symbol_is_worked_out_once_and_in_order`). *Assumed:* it is
+  checked before the timeframe, and neither `ignore_invalid_symbol` nor
+  `ignore_invalid_timeframe` turns the check off
+  (`the_ignore_flags_do_not_hide_another_symbol`).
+- **Fixed symbols.** With `dynamic_requests = false` the symbol cannot change (`E0242`,
+  `a_script_without_dynamic_requests_needs_a_fixed_symbol`). In a function, a `var` that
+  starts as `syminfo.tickerid`, `syminfo.ticker` or `""` and that a later statement can
+  change is refused (`E0252`). Declare it as `var series string`, and the run checks it on
+  each bar (`a_symbol_that_a_variable_keeps_is_checked_on_each_bar`).
 
 ### Expressions on lower-timeframe bars
 

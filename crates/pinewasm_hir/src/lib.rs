@@ -3482,8 +3482,8 @@ pub enum HirExprKind {
     },
     /// `request.security_lower_tf(symbol, timeframe, expression, ...)` — build the
     /// current bar's `array<float>` of intrabar values. `selector`
-    /// is a stable, run-deterministic key from the (constant) symbol/timeframe
-    /// arguments; the VM materializes a fresh float array from the optional host
+    /// is a stable, run-deterministic key for the chart's symbol and the fixed
+    /// timeframe; the VM materializes a fresh float array from the optional host
     /// table `MarketData::security_lower_tf_data`, defaulting to an EMPTY array.
     /// This VM only aggregates UP, so lower-timeframe intrabar decomposition is
     /// a host concern — no real intrabar feed is involved. The
@@ -4081,8 +4081,8 @@ pub struct RequestProgram<P> {
 /// the values of each price in an entry of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntrabarFeed {
-    /// How the call names the chart's symbol: `syminfo.tickerid` or
-    /// `syminfo.ticker`.
+    /// The chart's symbol in the names of the entries. The compiler writes
+    /// `syminfo.tickerid`. Older stored programs can have `syminfo.ticker`.
     pub symbol: String,
     /// The timeframe as the call gives it. Blank is the chart's.
     pub timeframe: String,

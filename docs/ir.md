@@ -854,7 +854,8 @@ An `CsilProgram` contains:
   `{ symbol, timeframe }`, the names in the keys of the host's rows. Only
   `READ_LOWER_TF_PROGRAM` reads such an entry, and `READ_REQUEST_PROGRAM` only one
   without the field. The symbol must be `syminfo.tickerid` or `syminfo.ticker`, and the
-  timeframe a valid one. The validator also refuses everything in it that needs the time
+  timeframe a valid one. The compiler writes `syminfo.tickerid`, however the script names
+  the chart. Older programs can have `syminfo.ticker`. The validator also refuses everything in it that needs the time
   of its bar: `time`, `timenow`, the calendar and session series, `CALL_PURE time`,
   `READ_TIME_TF` and a `CALL_TA` of `timeframe.change`. The field changes execution only
   through the new opcode, which an older reader cannot decode, so it needs no ABI number

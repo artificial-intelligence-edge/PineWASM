@@ -319,3 +319,59 @@ fn an_engine_that_was_given_up_starts_again_with_the_same_values() {
     assert_eq!((both, one), (2, 1));
     assert_eq!(roomy, tight);
 }
+
+/// A symbol that the run works out is checked on every tick, and the rows of a live bar
+/// are those of a fresh run.
+#[test]
+fn a_symbol_from_the_run_is_checked_on_live_ticks() {
+    let calls = ["close", "close * 2", "close, calc_bars_count = 3"];
+    for call in calls {
+        let program = compile(&format!("//@version=6\nindicator(\"Rows\")\ns = input.symbol(\"\")\nx = request.security_lower_tf(barstate.isrealtime and close > 20 ? \"NYSE:IBM\" : s, \"60\", {call})\nplot(x.sum())\n"));
+        let mut data = chart(3, 2);
+        data.syminfo.ticker = "AAPL".into();
+        for symbol in ["", "AAPL"] {
+            let mut options = RunOptions::default();
+            let input = crate::InputValue::String(symbol.into());
+            options.inputs.insert(0, input);
+            let mut session =
+                IncrementalSession::new(&program, &data, &options).expect("a session");
+            let mut fresh = data.clone();
+            for bar in 3..6 {
+                let row = vec![bar as f64, 4.0];
+                set_row(&mut session, bar, &row);
+                let table = &mut fresh.security_lower_tf_data;
+                table
+                    .get_mut(&format!("{KEY}Close"))
+                    .expect("rows")
+                    .push(row);
+                for prices in [
+                    &mut fresh.open,
+                    &mut fresh.high,
+                    &mut fresh.low,
+                    &mut fresh.close,
+                    &mut fresh.volume,
+                ] {
+                    prices.push(10.0);
+                }
+                if !fresh.time.is_empty() {
+                    fresh
+                        .time
+                        .push(data.time_at(0) + bar as i64 * crate::MS_PER_DAY);
+                }
+                let expected = run(&program, &fresh, &options);
+                assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+                for is_bar_close in [false, true] {
+                    let live = session.advance(&[tick(&data, bar, 10.0, is_bar_close)]);
+                    assert!(live.errors.is_empty(), "{:?}", live.errors);
+                    let value = &live.plots[0].values[bar];
+                    assert_eq!(value, &expected.plots[0].values[bar], "{call}");
+                    assert_ne!(value, &Value::Na, "{call}");
+                }
+            }
+            let live = session.advance(&[tick(&data, 6, 30.0, false)]);
+            assert_eq!(live.errors.len(), 1, "{call}: {:?}", live.errors);
+            let message = &live.errors[0].message;
+            assert!(message.ends_with("not `NYSE:IBM`"), "{message}");
+        }
+    }
+}

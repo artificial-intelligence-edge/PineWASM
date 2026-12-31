@@ -462,13 +462,23 @@ from an earlier run is read without an error in two cases:
 
 `request.security_lower_tf` reads `market.securityLowerTfData`. Each entry has the
 values of one price. Its name is
-`security_lower_tf/<symbol>/<timeframe>/<Price>`:
+`security_lower_tf/syminfo.tickerid/<timeframe>/<Price>`:
 
-- `<symbol>` is `syminfo.tickerid`, or `syminfo.ticker` where the script writes that. It
-  is this text, and not the name of the chart's symbol. An empty symbol is
-  `syminfo.tickerid`.
+- `syminfo.tickerid` is this text, and not the name of the chart's symbol. It is the same
+  however the script names the chart: `syminfo.tickerid`, `syminfo.ticker`, an empty symbol
+  or a symbol input.
 - `<timeframe>` is the text in the script, or the default of its timeframe input.
 - `<Price>` is `Open`, `High`, `Low`, `Close`, `Volume`, `Hl2`, `Hlc3`, `Ohlc4` or `Hlcc4`.
+
+A script can let the user pick the symbol. The names of the chart come from
+`market.syminfo`: supply its `ticker`, `prefix` and `tickerid`, so that the script
+recognizes them. [Any other symbol](runtime.md#the-symbol-of-a-lower-timeframe-request)
+stops the script with an error.
+
+Older versions read `security_lower_tf/syminfo.ticker/...` where the script writes
+`syminfo.ticker`. A program that such a version compiled still reads that entry. When you
+compile the script again, supply the `syminfo.tickerid` entry. Without it the arrays are
+empty, and there is no error.
 
 An entry is an array with one row for each chart bar. A row has the values on the
 lower-timeframe bars in that chart bar, earliest first. It can be empty.

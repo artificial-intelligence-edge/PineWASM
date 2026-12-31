@@ -137,6 +137,52 @@ impl Analyzer<'_> {
         })
     }
 
+    /// Whether the end of a `for` around `value`, which is worked out before every
+    /// pass, can find another value in it on a later pass.
+    pub(crate) fn for_end_changes_value(&self, value: &HirExpr) -> bool {
+        let mut pending = Vec::new();
+        visit_expr(value, &mut |expr| {
+            if let HirExprKind::ReadVar { symbol, .. } = expr.kind {
+                pending.push(symbol);
+            }
+        });
+        let mut seen = HashSet::new();
+        while let Some(symbol) = pending.pop() {
+            if self.changes_during_for_end(symbol) {
+                return true;
+            }
+            // Only a parameter of a function in the end gets its value again.
+            if seen.insert(symbol) && self.names.parameter(symbol).is_some() {
+                pending.extend(self.names.sources.get(&symbol).into_iter().flatten());
+            }
+        }
+        false
+    }
+
+    /// Whether `value` can come from a `var` or a `varip`, which can hold what a later
+    /// statement gave it on an earlier bar.
+    pub(crate) fn reads_a_kept_value(&self, value: &HirExpr) -> bool {
+        let mut pending = Vec::new();
+        visit_expr(value, &mut |expr| {
+            if let HirExprKind::ReadVar { symbol, .. }
+            | HirExprKind::ReadVarDynamic { symbol, .. } = expr.kind
+            {
+                pending.push(symbol);
+            }
+        });
+        let mut seen = HashSet::new();
+        while let Some(symbol) = pending.pop() {
+            let declared = &self.symbols[symbol.0 as usize];
+            if declared.persistent || declared.varip {
+                return true;
+            }
+            if seen.insert(symbol) {
+                pending.extend(self.names.sources.get(&symbol).into_iter().flatten());
+            }
+        }
+        false
+    }
+
     /// Where the names of the next value or expression start.
     pub(crate) fn names_found(&self) -> usize {
         self.names.found.borrow().len()
