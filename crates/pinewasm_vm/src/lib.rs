@@ -15301,6 +15301,32 @@ impl Vm {
         Ok(())
     }
 
+    /// The error of a reached call whose calculated parameter is refused.
+    #[cold]
+    #[inline(never)]
+    fn refused_ta_param(
+        &self,
+        decl: &pinewasm_hir::TaStateDecl,
+        error: ta::RuntimeParamError,
+        pc: usize,
+    ) -> RuntimeError {
+        match error {
+            ta::RuntimeParamError::Type(found) => self.fail(
+                RuntimeErrorKind::TypeMismatch,
+                format!(
+                    "{} requires numeric parameters, found {found}",
+                    decl.func.name()
+                ),
+                pc,
+            ),
+            ta::RuntimeParamError::Range { param, number } => self.fail(
+                RuntimeErrorKind::InvalidTaLength,
+                ta::RuntimeParamError::range_message(decl, param, number),
+                pc,
+            ),
+        }
+    }
+
     /// The error of a reached call whose selected int parameter is illegal.
     #[cold]
     #[inline(never)]
@@ -16119,7 +16145,8 @@ impl Vm {
                 self.charge_instructions(budget, extra, pc)?;
                 self.profile_extra(pc, extra);
 
-                let arity = decl.func.engine_operands().len();
+                let operands = decl.func.engine_operand_count();
+                let arity = decl.operand_count();
                 if self.stack.len() < arity {
                     return Err(self.fail(
                         RuntimeErrorKind::StackUnderflow,
@@ -16132,7 +16159,16 @@ impl Vm {
                 // The TA bridge only borrows them, so avoid moving them
                 // through an initialized Value buffer on every call.
                 let base = self.stack.len() - arity;
-                let args = &self.stack[base..];
+                if decl.runtime_params != 0 {
+                    if let Err(error) = self.ta_state.install_runtime_params(
+                        *state,
+                        decl,
+                        &self.stack[base + operands..],
+                    ) {
+                        return Err(self.refused_ta_param(decl, error, pc));
+                    }
+                }
+                let args = &self.stack[base..base + operands];
                 let data = &self.data;
                 let bar = self.bar;
                 if decl.func.is_tuple() {

@@ -5399,6 +5399,30 @@ fn history_limit_error_matches_interpreter() {
     }
 }
 
+#[test]
+fn runtime_ta_parameters_match_the_interpreter() {
+    let source = "indicator(\"P\")\nx = input.float(2.0)\n\
+        [m, u, l] = ta.bb(close, 5, x / 2)\nplot(m)\nplot(u)\nplot(l)\n\
+        [k, ku, kl] = ta.kc(close, 5, x / 2)\nplot(ku)\nplot(kl)\n\
+        [s, d] = ta.supertrend(close > open ? x : x / 3, 4)\nplot(s)\nplot(d)\n\
+        plot(ta.bbw(close, 5, x / 2))\nplot(ta.kcw(close, 5, x / 2))\n\
+        plot(ta.alma(close, 6, x / 4, x * 2))\nplot(ta.sar(x / 100, x / 90, x / 10))\n\
+        plot(ta.percentile_linear_interpolation(close, 7, x * 20))\n\
+        plot(ta.percentile_nearest_rank(close, 7, x * 20))\n\
+        plot(ta.linreg(close, 5, math.round(x)))\n\
+        plot(ta.bbw(close, 5, x * float(na)))\n";
+    let program = compile_csil(source);
+    assert!(program
+        .ta_states
+        .iter()
+        .all(|call| call.runtime_params != 0));
+    let native = compile_program(&program).expect("lowers natively");
+    assert!(!native.layout.imports_vm);
+    for bars in [1, 6, 120] {
+        differential(source, &synthetic_data(bars));
+    }
+}
+
 // ---- fallback classification -------------------------------------------------
 
 #[test]

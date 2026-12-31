@@ -2503,6 +2503,108 @@ fn a_copy_of_a_missing_object_is_the_interpreters_to_report_under_any_budget() {
     );
 }
 
+/// A `ta.*` call reads a parameter that is calculated from an input, or that
+/// changes, in the module's own code. A second run with another selected value
+/// uses that one.
+#[test]
+fn runtime_ta_parameters_match_the_interpreter() {
+    let calls = [
+        ("[a, b, c] = ta.bb(close, 5, x / 2)", "a + b * 2 + c * 3"),
+        ("a = ta.bbw(close, 5, x / 2)", "a"),
+        ("[a, b, c] = ta.kc(close, 5, x / 2)", "a + b * 2 + c * 3"),
+        ("a = ta.kcw(close, 5, x / 2, false)", "a"),
+        ("[a, b] = ta.supertrend(x / 2, 4)", "a + b"),
+        (
+            "[a, b] = ta.supertrend(bar_index % 3 == 0 ? x : x / 3, 4)",
+            "a + b",
+        ),
+        ("a = ta.alma(close, 6, x / 4, x * 2)", "a"),
+        ("a = ta.sar(x / 100, x / 90, x / 10)", "a"),
+        (
+            "a = ta.percentile_linear_interpolation(close, 7, x * 20)",
+            "a",
+        ),
+        ("a = ta.percentile_nearest_rank(close, 7, x * 20)", "a"),
+        ("a = ta.linreg(close, 5, math.round(x))", "a"),
+    ];
+    for (call, value) in calls {
+        let source = format!(
+            "//@version=6\nindicator(\"P\")\nx = input.float(2.0)\n{call}\nplot({value})\n"
+        );
+        let program = compile_csil(&source);
+        assert_ne!(program.ta_states[0].runtime_params, 0, "{call}");
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        assert!(module.layout.host_sites.is_empty(), "{call}");
+        for selected in [None, Some(0.5), Some(3.25), Some(2.0)] {
+            let options = RunOptions {
+                inputs: selected
+                    .map(|value| (0, pinewasm_hir::InputValue::Float(value)))
+                    .into_iter()
+                    .collect(),
+                ..RunOptions::default()
+            };
+            for bars in [1, 3, 90] {
+                let data = synthetic_data(bars);
+                let reference = run(&program, &data, &options);
+                let chart = run_chart(&module, &program, &data, &options);
+                assert_eq!(
+                    assert_agrees(&reference, &chart, &source),
+                    Agreement::Finished,
+                    "{call} {selected:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A parameter out of range stops the interpreter at its call. The module
+/// hands that run back, and also one whose `ta.supertrend` factor is `na`,
+/// which the interpreter finishes.
+#[test]
+fn a_ta_parameter_the_module_cannot_use_is_handed_back() {
+    let data = synthetic_data(40);
+    for (call, bad) in [
+        ("ta.alma(close, 6, 0.85, x - 1)", 1.0),
+        ("ta.sar(x - 1, 0.02, 0.2)", 0.5),
+        ("ta.percentile_nearest_rank(close, 7, x * 20)", 5.5),
+        ("ta.linreg(close, 5, math.round(x) - 2)", 1.0),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"P\")\nx = input.float(2.0)\nplot(bar_index < 20 ? close : {call})\n"
+        );
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let options = RunOptions {
+            inputs: [(0, pinewasm_hir::InputValue::Float(bad))].into(),
+            ..RunOptions::default()
+        };
+        let reference = run(&program, &data, &options);
+        assert_eq!(
+            reference.errors[0].kind,
+            pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+            "{call}"
+        );
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(chart.status, status::ABI_MISMATCH, "{call}");
+        assert_eq!(
+            Some(chart.err_pc),
+            reference.errors[0].instruction_offset,
+            "{call}"
+        );
+        assert_eq!(
+            assert_agrees(&reference, &chart, &source),
+            Agreement::HandedBack
+        );
+    }
+    let source = "//@version=6\nindicator(\"P\")\n[a, b] = ta.supertrend(bar_index == 20 ? na : 1.5, 4)\nplot(a)\nplot(b)\n";
+    let program = compile_csil(source);
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let reference = run(&program, &data, &RunOptions::default());
+    assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+    let chart = run_chart(&module, &program, &data, &RunOptions::default());
+    assert_eq!((chart.status, chart.err_bar), (status::ABI_MISMATCH, 20));
+}
+
 /// A history offset computed at run time that passes `max_bars_back` stops
 /// the run in the module's own code. The linked host builds the
 /// interpreter's error for it, which names the offset and the limit.

@@ -1409,6 +1409,26 @@ fn validate_ta_declaration(program: &CsilProgram, index: usize, errors: &mut Vec
         ));
         return;
     }
+    for param in decl.runtime_param_indexes() {
+        if decl.runtime_param_name(param).is_none() {
+            bad(format!(
+                "`{}` param {param} cannot be read on each call",
+                decl.func.name()
+            ));
+        }
+        let bound = |binding: &pinewasm_hir::TaInputBinding| match binding.target {
+            pinewasm_hir::TaInputTarget::State { state, param: row } => {
+                state as usize == index && row == param
+            }
+            _ => false,
+        };
+        if program.ta_input_bindings.iter().any(bound) {
+            bad(format!(
+                "`{}` param {param} is both bound to an input and read on each call",
+                decl.func.name()
+            ));
+        }
+    }
     for (i, (rule, value)) in rules.iter().zip(&decl.params).enumerate() {
         match rule {
             TaParamRule::Length { min } => {
@@ -2403,18 +2423,18 @@ impl TypedTables for ProgramTables<'_> {
     fn ta_reqs(&self, state: u32) -> Vec<Req> {
         // Requirements are listed top-of-stack first: reverse the
         // argument-order operand table (last operand on top).
-        self.program.ta_states[state as usize]
-            .func
-            .engine_operands()
-            .iter()
-            .rev()
-            .map(|op| match op {
-                TaOperand::Num => Req::Exact(AbstractTy::F64),
-                TaOperand::Cond => Req::Exact(AbstractTy::Bool),
-                TaOperand::Bool => Req::Exact(AbstractTy::Bool),
-                TaOperand::Color => Req::Exact(AbstractTy::Color),
-            })
-            .collect()
+        // The parameters read on each call lie above the operands.
+        let decl = &self.program.ta_states[state as usize];
+        let parameters = decl
+            .runtime_param_indexes()
+            .map(|_| Req::Exact(AbstractTy::F64));
+        let operands = decl.func.engine_operands().iter().rev().map(|op| match op {
+            TaOperand::Num => Req::Exact(AbstractTy::F64),
+            TaOperand::Cond => Req::Exact(AbstractTy::Bool),
+            TaOperand::Bool => Req::Exact(AbstractTy::Bool),
+            TaOperand::Color => Req::Exact(AbstractTy::Color),
+        });
+        parameters.chain(operands).collect()
     }
     fn ta_result_ty(&self, state: u32) -> AbstractTy {
         match self.program.ta_states[state as usize].func.engine_result() {
@@ -3030,7 +3050,8 @@ pub struct HeightErr {
 /// tables; the only implementation is [`pinewasm_hir::TaStateDecl`], whose
 /// methods read the engine's operand and result metadata and owned rules.
 pub(crate) trait TaStateFacts {
-    /// `func.engine_operands().len()`: the operands `CALL_TA` pops.
+    /// The values `CALL_TA` pops: the function's operands and the parameters
+    /// read on each call.
     fn operand_count(&self) -> usize;
     /// `func.engine_result_arity()`: the values `CALL_TA` pushes.
     fn result_arity(&self) -> u32;
@@ -3040,7 +3061,7 @@ pub(crate) trait TaStateFacts {
 
 impl TaStateFacts for pinewasm_hir::TaStateDecl {
     fn operand_count(&self) -> usize {
-        self.func.engine_operands().len()
+        pinewasm_hir::TaStateDecl::operand_count(self)
     }
     fn result_arity(&self) -> u32 {
         self.func.engine_result_arity()
@@ -3908,7 +3929,13 @@ fn validate_ta_input_formulas(
         .iter()
         .flat_map(|f| &f.code)
         .any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }));
-    let required = if dynamic {
+    let runtime_parameters = program
+        .ta_states
+        .iter()
+        .any(|decl| decl.runtime_params != 0);
+    let required = if runtime_parameters {
+        Some(crate::TA_RUNTIME_PARAMETER_ABI_VERSION)
+    } else if dynamic {
         Some(crate::DYNAMIC_SECURITY_ABI_VERSION)
     } else if crate::request_selectors::needs_selector_abi(program) {
         Some(crate::REQUEST_SELECTOR_ABI_VERSION)
@@ -3918,12 +3945,18 @@ fn validate_ta_input_formulas(
         Some(crate::REQUEST_PROGRAM_ABI_VERSION)
     };
     match required {
+        _ if abi == crate::TA_RUNTIME_PARAMETER_ABI_VERSION && !runtime_parameters => {
+            errors.push(ValidationError::Header(
+                "runtime ABI 8 requires a TA parameter read on each call".into(),
+            ));
+        }
         _ if abi == crate::DYNAMIC_SECURITY_ABI_VERSION && !dynamic => {
             errors.push(ValidationError::Header(
                 "runtime ABI 7 requires a per-execution price request".into(),
             ));
         }
         _ if !dynamic
+            && !runtime_parameters
             && abi == crate::REQUEST_SELECTOR_ABI_VERSION
             && crate::request_selectors::works_out_a_symbol(program) => {}
         Some(required) if abi != required => {
@@ -4231,6 +4264,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::REQUEST_PROGRAM_ABI_VERSION,
             crate::REQUEST_SELECTOR_ABI_VERSION,
             crate::DYNAMIC_SECURITY_ABI_VERSION,
+            crate::TA_RUNTIME_PARAMETER_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
         {
@@ -4329,6 +4363,7 @@ mod glue_diff_tests {
         TaStateDecl {
             func,
             params: Vec::new(),
+            runtime_params: 0,
         }
     }
 
