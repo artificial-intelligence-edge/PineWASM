@@ -721,6 +721,7 @@ method BuiltinSeries::is_string
 method BuiltinSeries::marks_session_bar
 method BuiltinSeries::name
 method BuiltinSeries::needs_bar_end
+method BuiltinSeries::needs_bar_time
 method BuiltinSeries::value_type
 method CompileOptions::all
 method Diagnostic::error

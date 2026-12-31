@@ -829,8 +829,8 @@ An `CsilProgram` contains:
   maximum operand-stack depth computed during lowering and re-checked by the
   validator.
 - `request_programs` — requested expressions that run as programs of their own
-  (`RequestProgram { program, inputs, outputs }`), indexed by
-  `READ_REQUEST_PROGRAM`. `program` is a whole CSIL program that plots one value
+  (`RequestProgram { program, inputs, outputs, intrabars }`), indexed by
+  `READ_REQUEST_PROGRAM` and `READ_LOWER_TF_PROGRAM`. `program` is a whole CSIL program that plots one value
   per output: a float, or an int or bool as a float (a bool as 1 or 0).
   `inputs[i]` names the input of the script that its input `i` stands for, and
   `outputs` gives the type of each value. The validator holds each one to the
@@ -850,6 +850,15 @@ An `CsilProgram` contains:
   `READ_BUILTIN_DYNAMIC` instruction on the requested clock. Older validators
   that disallow this series in a request reject these programs even at ABI 5.
   The VM stops a request that reads it without a known clock.
+  `intrabars` is absent for `request.security`. For `request.security_lower_tf` it is
+  `{ symbol, timeframe }`, the names in the keys of the host's rows. Only
+  `READ_LOWER_TF_PROGRAM` reads such an entry, and `READ_REQUEST_PROGRAM` only one
+  without the field. The symbol must be `syminfo.tickerid` or `syminfo.ticker`, and the
+  timeframe a valid one. The validator also refuses everything in it that needs the time
+  of its bar: `time`, `timenow`, the calendar and session series, `CALL_PURE time`,
+  `READ_TIME_TF` and a `CALL_TA` of `timeframe.change`. The field changes execution only
+  through the new opcode, which an older reader cannot decode, so it needs no ABI number
+  of its own.
 - `metadata` — the program title from `indicator(...)`, plus the
   `strategy` field: `Some(StrategyInfo { … })` const-folded from a
   `strategy(...)` declaration, `None` for indicators. It carries the
@@ -1005,7 +1014,9 @@ data sourcing is a host concern — so the whole feature is **one opcode plus an
 optional-table lookup**. `request.seed` uses the same host-table interface.
 The dedicated `READ_SECURITY_LOWER_TF` opcode builds its `array<float>` from
 `MarketData::security_lower_tf_data`; this network-free VM does not invent
-intrabar decomposition, so a missing host entry yields an empty array.
+intrabar decomposition, so a missing host entry yields an empty array. An expression that
+is more than a price runs over these rows as an entry of `request_programs`, and
+`READ_LOWER_TF_PROGRAM` reads it.
 
 ### Opcode table (version 2)
 
@@ -1038,6 +1049,7 @@ Semantics are as implemented by `pinewasm_vm`.
 | `READ_REQUEST func selector` | `request.*` interface tag, selector string | 0→1 | Push the current bar's value from `MarketData::request_data` for scalar external-data calls, `request.seed`, or an external-symbol compound security expression. Selectors are canonical keys; corporate-action and financial requests may encode `syminfo.ticker`/`tickerid` for resolution against the current chart symbol per run. Missing, short, or non-finite host data yields `na`. The deprecated `request.quandl` tag is an accepted stub that always yields `na`. **Metering:** costs 1 unit. |
 | `BUILD_FOOTPRINT selector` | selector string | 0→1 | Build and push the current bar's order-flow `footprint` object (the `footprint` namespace; backs `request.footprint()`). The VM materializes the object from the optional per-run host table `MarketData::footprint_data`, keyed by `selector` (a compile-time key `footprint/…` folded from the call's constant string arguments): it allocates a `volume_row` heap object per host row, the trailing `rows` array (`array<volume_row>`), then the `footprint` object (seven scalar order-flow fields + `rows`), and pushes its handle (`Ref`). A miss (the default), or a `null`/absent bar entry, yields an object whose scalar fields are all `na`, whose imbalance flags are `false`, and whose `rows` array is empty. No second data feed is involved; this value-tested host interface is deliberately narrower than the full feed API. The scalar accessors (`footprint.*`/`volume_row.*`) are plain `GET_FIELD` reads over the object, so an `na` receiver raises `NaFieldAccess` (never a panic). Allocating past `RunOptions.max_collection_elements` raises `CollectionLimitExceeded`. **Metering:** costs 1 unit. |
 | `READ_SECURITY_LOWER_TF selector` | canonical host selector | 0→1 | Allocate and push the current bar's `array<float>` from `MarketData::security_lower_tf_data`. A missing selector or bar yields an empty array; the VM does not fabricate intrabar data. Allocation charges the collection budget. **Metering:** costs 1 unit. |
+| `READ_LOWER_TF_PROGRAM program.output` | request program and its output | 0→1 | Allocate and push an array of the output's values on the lower-timeframe bars in the current chart bar. The first read runs `request_programs[program]` over the host's rows for its `intrabars`, of all chart bars, and keeps every output for the run. A live tick runs only new rows, or all of them again when the row of the last chart bar is another one. The elements have the output's type; an int element is the whole part, and one of 2^53 or more stops the run (`Unsupported`). A missing entry of a price that the program reads yields an empty array. Rows of different lengths stop the run (`MalformedMarketData`). Allocation charges the collection budget. **Metering:** costs 1 unit and one for each element after that first read, which costs what the program spent plus the rows that it reads and the values that it keeps. |
 | `READ_PIVOT_LEVELS system anchor_seconds` | pivot system, anchor length (s) | 0→1 | Resample the chart feed, compute the requested pivot system from the prior completed anchor bucket, and push a fresh float array in `P,R1,S1,…` order (unsupported levels are `na`). Before a completed bucket exists, push an empty array. **Metering:** costs 1 unit plus the charged allocation. |
 | `READ_TIME_TF close tf_seconds` | open/close selector, timeframe length (s) | 0→1 | Push the epoch-millisecond open or close of the chart bar's enclosing timeframe bucket. This baked-timeframe opcode remains serializable; Pine's runtime timeframe/session overloads use `CALL_PURE`. **Metering:** costs 1 unit. |
 | `FOOTPRINT_ROW_BY_PRICE` | — | 2→1 | Pop a price (top) and a `footprint` object handle, and push the object's matching `volume_row` handle — the first row whose `[down_price, up_price]` range contains the price — or `na` when no row matches (or the footprint has no rows, or the price/bounds are non-finite). Backs `footprint.get_row_by_price(fp, price)`. An `na` footprint receiver raises `NaFieldAccess` (mirrors field access); never panics. **Metering:** costs 1 unit. |
