@@ -1615,10 +1615,25 @@ fn the_ta_vwap_variable_restarts_on_the_requested_days() {
     // The mean of the hlc3 of the prices 12 and 13 and of 20 and 21.
     assert!((values[0][5].unwrap() - (16.0 + 2.0 / 3.0)).abs() < 1e-9);
 
-    let other = script("", &["request.security(\"X:Y\", \"720\", ta.vwap)".into()]);
-    let refused = compile(&other, CompileOptions::default());
-    assert!(!refused.success);
-    assert_eq!(refused.diagnostics[0].code.as_deref(), Some("E0244"));
+    // Another symbol is refused. The message speaks of the expression, as the
+    // script has no function.
+    for (declaration, plot, message) in [
+        (
+            "",
+            "request.security(\"X:Y\", \"720\", ta.vwap)",
+            "`request.security` expression needs calculations the secondary context cannot evaluate",
+        ),
+        (
+            "[v, c] = request.security(\"X:Y\", \"720\", [ta.vwap, close])",
+            "v",
+            "`request.security` tuple expression needs calculations the secondary context cannot evaluate",
+        ),
+    ] {
+        let refused = compile(&script(declaration, &[plot.into()]), CompileOptions::default());
+        assert!(!refused.success);
+        assert_eq!(refused.diagnostics[0].code.as_deref(), Some("E0244"));
+        assert_eq!(refused.diagnostics[0].message, message);
+    }
 }
 
 #[test]

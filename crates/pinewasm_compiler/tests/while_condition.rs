@@ -521,6 +521,28 @@ fn a_stateful_call_the_loop_cannot_change_runs_once_per_bar() {
     }
 }
 
+/// `ta.vwap` needs statements of its own, so the condition reads the average
+/// that holds the bar once, however many checks the loop makes.
+#[test]
+fn a_while_condition_counts_each_bar_of_ta_vwap_once() {
+    // The hlc3 of the bars is (23 + close) / 3 and every volume is the same.
+    // The averages are 11.333, 11.583, 11.556 and 11.75.
+    for (case, body, expected) in [
+        (
+            "a condition that always reads it",
+            "int i = 0\nwhile 11.3 + i * 0.04 < ta.vwap\n    i += 1\nplot(i)",
+            [1.0, 8.0, 7.0, 12.0],
+        ),
+        (
+            "a condition that may skip it by a value the loop cannot change",
+            "int i = 0\nbool up = close > 0\nwhile (up and ta.vwap >= 11.57) and i < 50\n    i += 1\nplot(i)",
+            [0.0, 50.0, 0.0, 50.0],
+        ),
+    ] {
+        assert_eq!(plots(case, &run(body)), [expected.map(Some).to_vec()], "{case}");
+    }
+}
+
 #[test]
 fn per_call_site_history_also_runs_once_per_bar() {
     // Compound history keeps a stored value per bar, and `timeframe.change`

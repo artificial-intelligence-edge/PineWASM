@@ -1621,7 +1621,8 @@ loop changes ([Requests in loops](runtime.md#requests-in-loops)). See
 A `while` condition is tested before every iteration, so a stateful call in it
 must not run for every check, whichever call it is. Some conditions need statements of their own, for
 example those that call a user method, a built-in method on an object's field,
-`timeframe.change`, or a user function with a parameter or more than one line. In
+`timeframe.change`, `ta.vwap` without an anchor (the variable too), or a user
+function with a parameter or more than one line. In
 such a condition, a stateful call or compound history runs once per bar, before
 the loop, and every check uses that value
 ([`a_stateful_call_the_loop_cannot_change_runs_once_per_bar`](../crates/pinewasm_compiler/tests/while_condition.rs)).
@@ -3049,8 +3050,10 @@ each bar counts as a day.
 
 In code that does not run on every bar, each mention averages only the bars on
 which it runs, and `W0004` warns in a conditional branch. A `while` condition
-that may skip the variable is `E0222`, because each check would count the bar
-again.
+counts each bar once, before the loop. When the condition may skip the variable,
+as in `while i < 2 and close > ta.vwap`, it is `E0222` if something else that
+decides this can change in the loop (see *Stateful calls in a
+loop body* under [Statements and scoping](#statements-and-scoping)).
 
 A program compiled before the variable had a daily start keeps its sum over all
 bars, and one compiled before `ta.vwap(source)` had a daily anchor does too.
@@ -3059,6 +3062,7 @@ Compile the script again to get the daily form.
 Pinned by
 [`ta_vwap_variable_restarts_each_day_and_starts_on_the_first_bar`](../crates/pinewasm_vm/src/tests.rs),
 [`ta_vwap_variable_follows_the_trading_day_of_the_session`](../crates/pinewasm_vm/src/tests.rs),
+[`a_while_condition_counts_each_bar_of_ta_vwap_once`](../crates/pinewasm_compiler/tests/while_condition.rs),
 [`a_saved_program_keeps_its_form_of_the_ta_vwap_variable`](../crates/pinewasm_compiler/tests/prepared_program.rs)
 and
 [`the_ta_vwap_variable_stops_where_the_day_is_not_settled`](../crates/pinewasm_aot/tests/standalone_wasm_chart_time.rs).
