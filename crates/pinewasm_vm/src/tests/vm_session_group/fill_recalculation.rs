@@ -129,6 +129,10 @@ fn a_bar_that_fills_on_all_four_ticks_runs_four_times() {
             &[0., -1., -1., -1., -1., -1.],
             "order fills",
         );
+        // The closing run holds the position that opened at the close.
+        let mut average = [Some(bars[0].3); 6];
+        average[0] = None;
+        assert_eq!(plot(&outcome, 3), average);
         // Every tick has a calculation of its own, also on the first bar. The
         // fills add none.
         let outcome = run_strategy_full(&counting(FILLS_AND_TICKS, FLIP), &bars);
@@ -138,6 +142,7 @@ fn a_bar_that_fills_on_all_four_ticks_runs_four_times() {
             &[1.; 6],
             "order fills and history ticks",
         );
+        assert_eq!(plot(&outcome, 3), [Some(bars[0].3); 6]);
         // The setting can also come from the host.
         let options = RunOptions {
             strategy: crate::StrategyRunOverrides {
@@ -164,6 +169,10 @@ fn a_new_order_on_each_run_grows_the_position_by_four_a_bar() {
     let outcome = run_strategy_full(&counting(FILLS, body), &[(100., 110., 95., 108.); 6]);
     let runs = [0., 4., 8., 12., 16., 20.];
     assert_runs(&outcome, &runs, &runs, "one order a run");
+    // Each tick of the path 100, 95, 110, 108 fills one order at its price.
+    let mut average = [Some((100. + 95. + 110. + 108.) / 4.); 6];
+    average[0] = None;
+    assert_eq!(plot(&outcome, 3), average);
 }
 
 /// An order placed on the tick at 8 fills on the closing tick at 11. That tick
@@ -304,6 +313,53 @@ fn a_fill_of_the_close_pass_adds_a_run_after_the_shared_closing_run() {
         &[1., -1., 1., -1., 1., -1.],
         "close pass",
     );
+    assert_eq!(plot(&outcome, 3), [Some(108.); 6]);
+}
+
+/// Close, high and position of each run of the second bar, on the path 100, 95,
+/// 110, 108. The run after an immediate close sees the prices of the run that
+/// made it: the path so far after a regular calculation, else the whole bar.
+#[test]
+fn a_run_after_an_immediate_close_keeps_the_prices_of_its_tick() {
+    let body = |entry_run: u32, kind: &str| {
+        format!(
+            "varip string seen = \"\"
+if n == {entry_run}
+    strategy.entry(\"L\", strategy.long{kind})
+if bar_index == 1 and strategy.position_size > 0
+    strategy.close_all(immediately=true)
+if bar_index == 1
+    seen += str.format(\"{{0}}/{{1}}/{{2}} \", close, high, strategy.position_size)
+if barstate.islast
+    log.info(seen)
+"
+        )
+    };
+    for (settings, entry_run, kind, expected) in [
+        // The last run of the first bar places the entry, which fills at the
+        // open.
+        (FILLS, 0, "", "108/110/1 108/110/0 108/110/0 "),
+        (
+            FILLS_AND_TICKS,
+            3,
+            "",
+            "100/100/1 100/100/0 95/100/0 110/110/0 108/110/0 ",
+        ),
+        // The entry fills at 97, before the tick at 95. The close fills at that
+        // tick, whose regular calculation needs no added run.
+        (FILLS, 0, ", limit=97", "108/110/1 108/110/0 108/110/0 "),
+        (
+            FILLS_AND_TICKS,
+            3,
+            ", limit=97",
+            "100/100/0 108/110/1 95/100/0 110/110/0 108/110/0 ",
+        ),
+    ] {
+        let outcome = run_strategy_full(&counting(settings, &body(entry_run, kind)), &LOW_FIRST);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let seen = &outcome.logs.last().expect("log").message;
+        assert_eq!(seen, expected, "{settings}{kind}");
+    }
 }
 
 /// Two history bars, then live ticks on bar 2: in one run, and in a session

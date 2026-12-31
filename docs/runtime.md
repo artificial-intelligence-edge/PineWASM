@@ -1419,25 +1419,29 @@ These fills still add a run:
   `fills_between_ticks_add_runs_on_each_part_of_the_path`). If another order
   fills at the next tick on the same move, there is only the run at that tick
   (`a_move_with_a_fill_at_its_end_runs_once`).
-- A market order from a run between two ticks can fill at the next tick. A
-  regular calculation on that tick sees this fill
-  (`an_order_from_a_run_between_ticks_shares_the_closing_run`). Without one,
-  the script runs once more there.
-- A limit or stop order placed on a historical tick before the close can have
-  a price that is already reached. It fills at the price of the tick that
-  placed it, and counts as a fill between two ticks. A limit order that
+- A market order or an immediate close from a run between two ticks fills at
+  the next tick. If that tick has no regular calculation, the script runs once
+  more there. If it has one, that calculation sees the fill, and no run is
+  added (`an_order_from_a_run_between_ticks_shares_the_closing_run`).
+- A limit, stop or trailing order placed on a historical tick before the close
+  can have a price that is already reached. It fills at the price of the tick
+  that placed it, and counts as a fill between two ticks. A limit order that
   `backtest_fill_limits_assumption` delays until the end of a move counts as
   one too.
-- An immediate close, or a fill of `process_orders_on_close`, comes after the
-  calculation that created it, so the script runs once more
+- An immediate close from a run at a tick, or a fill of
+  `process_orders_on_close`, comes after the last calculation of that tick, so
+  the script runs once more
   (`an_immediate_close_from_the_shared_closing_run_adds_a_run`,
   `a_fill_of_the_close_pass_adds_a_run_after_the_shared_closing_run`).
 
-On historical bars, a run that only a fill causes sees the whole bar's prices.
-A run that is also a regular calculation sees the prices up to its tick
-(**assumed** when it is not the closing tick). Orders from either run can fill
-only from that point in the price path onward. Standalone strategy modules
-refuse `calc_on_order_fills`.
+On historical bars, a run for a fill between two ticks, or for a fill at a tick
+without a regular calculation, sees the whole bar's prices. A regular
+calculation sees the prices up to its tick (**assumed** when it is not the
+closing tick). A run that only an immediate close causes sees the same prices
+as the run that made the close
+(`a_run_after_an_immediate_close_keeps_the_prices_of_its_tick`).
+Orders from any of these runs can fill only from that point in the price path
+onward. Standalone strategy modules refuse `calc_on_order_fills`.
 
 The enum-like string parameters (`default_qty_type`, `commission_type`) are
 validated against the assumed token sets above; an out-of-set token is

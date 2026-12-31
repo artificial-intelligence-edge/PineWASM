@@ -1840,9 +1840,8 @@ pub struct StrategyInfo {
     /// execution input. Defaults to `false`.
     #[serde(default)]
     pub calc_on_every_tick: bool,
-    /// `calc_on_order_fills` — recalculate after broker fills in addition to
-    /// the normal bar execution. **Honored** by the emulator. Defaults to
-    /// `false`.
+    /// `calc_on_order_fills` — also calculate on each tick that fills an
+    /// order. **Honored** by the emulator. Defaults to `false`.
     #[serde(default)]
     pub calc_on_order_fills: bool,
     /// `currency` — account currency token (metadata only). Defaults to
