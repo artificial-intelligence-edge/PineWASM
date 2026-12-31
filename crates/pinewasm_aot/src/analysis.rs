@@ -38,9 +38,8 @@ pub enum VTy {
     /// (concat, equality, `str.*`) execute on the host, which owns the table.
     Str,
     /// VM heap handle in i32 (`-1` = na): collections, UDT objects, drawings,
-    /// footprints. The heap stays host-side (docs/aot.md §5); native
-    /// code moves handles, and `CmpEq` on refs is identity — exactly the
-    /// interpreter's `HandleId` equality.
+    /// footprints. Equality compares handles by identity. For registered
+    /// drawings the host also checks that both handles are still live.
     Ref,
 }
 
@@ -2813,10 +2812,11 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                         };
                         // Residual host sites (and every other non-heap
                         // opcode) must never consume a possible native-heap
-                        // handle. Dead pops and ref identity are native and
-                        // handle-safe.
-                        let handle_safe =
-                            matches!(other, CsilInstr::Pop | CsilInstr::CmpEq | CsilInstr::CmpNe);
+                        // handle. Reference comparisons can reach the host
+                        // when drawings require a liveness check.
+                        let handle_safe = matches!(other, CsilInstr::Pop)
+                            || (host_types.is_empty()
+                                && matches!(other, CsilInstr::CmpEq | CsilInstr::CmpNe));
                         // Popped top first: the `i`th pop is operand
                         // `pops - 1 - i`, counted from the deepest.
                         for i in 0..pops {
@@ -5436,14 +5436,12 @@ impl<'p> TypeInference<'p> {
                 }
                 // Handle equality is NOT string equality (two table entries
                 // can hold the same text) — string comparison executes on the
-                // host, which owns the content. Ref equality IS identity
-                // (`HandleId` PartialEq), so it stays native, and so does
-                // string equality beside a host that gives equal strings one
-                // handle. Two color-table handles can name equal colors
-                // (a transparency of `0.0` and of `-0.0`), so the host
-                // compares those.
+                // host, unless the host gives equal strings one handle.
+                // Two color-table handles can name equal colors. Drawing
+                // equality also needs the host's live list, just like na(id).
                 if (l == VTy::Str && !self.canonical_strings)
                     || (self.host_colors && l == VTy::Color)
+                    || (l == VTy::Ref && !self.elem_facts.host_types.is_empty())
                 {
                     self.host_site[pc] = true;
                 }
