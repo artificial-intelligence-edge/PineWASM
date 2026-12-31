@@ -2677,23 +2677,7 @@ impl<'r> Analyzer<'r> {
             return Some(self.analyze_security_tuple_call(args, span));
         }
         if callee.name == "request.security_lower_tf" {
-            if let Some(values) = args.iter().enumerate().find_map(|(position, arg)| {
-                let expression = arg
-                    .name
-                    .as_ref()
-                    .map_or(position == 2, |name| name.name == "expression");
-                if expression {
-                    if let ast::Expr::Tuple { elements, .. } = &arg.value {
-                        return Some(elements);
-                    }
-                }
-                None
-            }) {
-                return Some(
-                    self.security_lower_tf_elements(args, Some(values), span)
-                        .map_or(TupleRhs::Error, TupleRhs::Elements),
-                );
-            }
+            return Some(self.analyze_security_lower_tf_tuple_call(args, span));
         }
         if callee.name == "ta.vwap" && args.len() == 3 {
             return Some(self.analyze_ta_vwap_tuple_call(args, span));

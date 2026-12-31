@@ -1846,7 +1846,9 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequestProgram { .. } => {
             "request.security".to_string()
         }
-        I::ReadSecurityLowerTf { .. } => "request.security_lower_tf".to_string(),
+        I::ReadSecurityLowerTf { .. } | I::ReadLowerTfProgram { .. } => {
+            "request.security_lower_tf".to_string()
+        }
         I::ReadRequest { func, .. } => format!("request.{}", func.member()),
         I::ReadTimeTf { .. } => "time with a session or timeframe".to_string(),
         I::ReadPivotLevels { .. } | I::CallPivotPointLevels { .. } => {

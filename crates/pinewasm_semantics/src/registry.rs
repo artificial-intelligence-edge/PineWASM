@@ -426,10 +426,10 @@ pub enum BuiltinFunctionKind {
     /// `request.security_lower_tf(symbol, timeframe, expression,
     /// ignore_invalid_symbol?, currency?, ignore_invalid_timeframe?,
     /// calc_bars_count?)`.
-    /// Produces an `array<float>` of the intrabar values within each chart bar,
-    /// read from an optional per-run host table (default empty). Checked by the
-    /// dedicated `analyze_security_lower_tf_call` analyzer; this VM only
-    /// aggregates UP, so intrabar decomposition is a host concern.
+    /// Produces an array of the expression's values on the lower-timeframe bars in each
+    /// chart bar. Their prices come from an optional per-run host table (default
+    /// empty). Checked by the dedicated `analyze_security_lower_tf_call` analyzer; this
+    /// VM only aggregates UP, so intrabar decomposition is a host concern.
     SecurityLowerTf,
     /// `ta.pivot_point_levels(type, anchor)`. Produces an
     /// `array<float>` of pivot levels computed from the PRIOR completed anchor
@@ -1112,8 +1112,8 @@ impl BuiltinRegistry {
             },
         );
 
-        // `request.security_lower_tf`. Produces an `array<float>` of the
-        // intrabar values within each chart bar; the argument surface
+        // `request.security_lower_tf`. Produces an array of the expression's
+        // values within each chart bar; the argument surface
         // (symbol, timeframe, expression) is validated by the dedicated
         // `analyze_security_lower_tf_call` analyzer. Host-or-default (empty
         // array); typed metadata remains available to editor consumers.
@@ -2001,7 +2001,7 @@ fn security_lower_tf_params() -> Vec<ParamSpec> {
     vec![
         declared_param("symbol", Type::String, Qualifier::Simple, true),
         declared_param("timeframe", Type::String, Qualifier::Const, true),
-        numeric_qualified_param("expression", Qualifier::Series, true),
+        numeric_or_bool_qualified_param("expression", Qualifier::Series, true),
         declared_param(
             "ignore_invalid_symbol",
             Type::Bool,

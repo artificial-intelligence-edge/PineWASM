@@ -819,6 +819,7 @@ impl Analyzer<'_> {
                         | HirExprKind::ReadRequestProgram { .. }
                         | HirExprKind::ReadRequest { .. }
                         | HirExprKind::ReadSecurityLowerTf { .. }
+                        | HirExprKind::ReadLowerTfProgram { .. }
                         | HirExprKind::BuildFootprint { .. }
                 )
             {
@@ -1469,6 +1470,7 @@ pub(super) fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
         | HirExprKind::ReadRequest { .. }
         | HirExprKind::BuildFootprint { .. }
         | HirExprKind::ReadSecurityLowerTf { .. }
+        | HirExprKind::ReadLowerTfProgram { .. }
         | HirExprKind::ReadPivotLevels { .. }
         | HirExprKind::ReadTimeTf { .. }
         | HirExprKind::ReadDrawingsAll { .. } => {}
@@ -1612,6 +1614,7 @@ pub(super) fn expr_children_mut(expr: &mut HirExpr, visitor: &mut dyn FnMut(&mut
         | HirExprKind::ReadRequest { .. }
         | HirExprKind::BuildFootprint { .. }
         | HirExprKind::ReadSecurityLowerTf { .. }
+        | HirExprKind::ReadLowerTfProgram { .. }
         | HirExprKind::ReadPivotLevels { .. }
         | HirExprKind::ReadTimeTf { .. }
         | HirExprKind::ReadDrawingsAll { .. } => {}

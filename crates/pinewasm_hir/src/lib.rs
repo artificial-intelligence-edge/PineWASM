@@ -3491,6 +3491,15 @@ pub enum HirExprKind {
     ReadSecurityLowerTf {
         selector: String,
     },
+    /// `request.security_lower_tf(symbol, timeframe, expression, ...)` for an
+    /// `expression` that runs as a program of its own
+    /// ([`HirProgram::request_programs`]) on the lower-timeframe bars that the host
+    /// supplies ([`RequestProgram::intrabars`]). Builds a new array with the values of
+    /// its output number `output` on the bars in the current chart bar.
+    ReadLowerTfProgram {
+        program: u32,
+        output: u32,
+    },
     /// `ta.pivot_point_levels(type, anchor)`. Builds a fresh
     /// `array<float>` of pivot levels for the `system` from the PRIOR completed
     /// `anchor_seconds`-period High/Low/Close (via the same resample machinery
@@ -4030,15 +4039,15 @@ pub struct HirProgram {
     /// the field count to size a fresh heap object.
     pub object_types: Vec<ObjectTypeDecl>,
     /// Requested expressions that run as programs of their own, indexed by
-    /// [`HirExprKind::ReadRequestProgram`].
+    /// [`HirExprKind::ReadRequestProgram`] and [`HirExprKind::ReadLowerTfProgram`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_programs: Vec<RequestProgram<HirProgram>>,
 }
 
-/// The expression of a `request.security` call as a program of its own. It runs
-/// once per requested timeframe, on that timeframe's bars instead of the
-/// chart's, with its own variables, history and indicator state, and hands back
-/// one value per bar for each output.
+/// The expression of a `request.security` or `request.security_lower_tf` call as a
+/// program of its own. It runs once per requested timeframe, on that timeframe's bars
+/// instead of the chart's, with its own variables, history and indicator state, and
+/// hands back one value per bar for each output.
 ///
 /// `P` is the program in the representation that carries it: [`HirProgram`], or
 /// the MIR or CSIL program it lowers to. A request program holds no request
@@ -4054,6 +4063,30 @@ pub struct RequestProgram<P> {
     /// The type a reader gets back for each output: [`Lane::F64`],
     /// [`Lane::I64`] or [`Lane::Bool`].
     pub outputs: Vec<Lane>,
+    /// The lower-timeframe bars that the program runs on, for the expression of a
+    /// `request.security_lower_tf` call. `None` for one of `request.security`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intrabars: Option<IntrabarFeed>,
+}
+
+/// The lower-timeframe bars of a `request.security_lower_tf` call. The host supplies
+/// the values of each price in an entry of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntrabarFeed {
+    /// How the call names the chart's symbol: `syminfo.tickerid` or
+    /// `syminfo.ticker`.
+    pub symbol: String,
+    /// The timeframe as the call gives it. Blank is the chart's.
+    pub timeframe: String,
+}
+
+impl IntrabarFeed {
+    /// The name of the host's entry for `price`, such as
+    /// `security_lower_tf/syminfo.tickerid/5/Close`.
+    pub fn key(&self, price: BuiltinSeries) -> String {
+        let Self { symbol, timeframe } = self;
+        format!("security_lower_tf/{symbol}/{timeframe}/{price:?}")
+    }
 }
 
 /// The runtime layout of one user-defined type: its name (for
@@ -4649,6 +4682,9 @@ fn dump_expr_kind(
         }
         HirExprKind::ReadSecurityLowerTf { selector } => {
             let _ = writeln!(out, "ReadSecurityLowerTf [{selector}] : {ty}");
+        }
+        HirExprKind::ReadLowerTfProgram { program, output } => {
+            let _ = writeln!(out, "ReadLowerTfProgram {program}.{output} : {ty}");
         }
         HirExprKind::ReadPivotLevels {
             system,

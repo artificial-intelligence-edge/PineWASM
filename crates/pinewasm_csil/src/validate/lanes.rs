@@ -518,6 +518,7 @@ pub fn lane_pushes(
         }
         CsilInstr::BuildFootprint { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
+        | CsilInstr::ReadLowerTfProgram { .. }
         | CsilInstr::ReadPivotLevels { .. }
         | CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::ReadDrawingsAll { .. } => vec![Tag::Is(Lane::Ref)],

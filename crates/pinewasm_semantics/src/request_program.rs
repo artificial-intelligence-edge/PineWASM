@@ -36,14 +36,18 @@
 //!
 //! The requested clock supplies bare `time_close`. Confirmation flags, trading
 //! days and projected closing times are refused ([`expression_effect`]).
+//!
+//! `request.security_lower_tf(symbol, timeframe, expression)` evaluates its expression
+//! this way unless it is a plain price. Its bars are those that the host supplies
+//! ([`IntrabarFeed`]), and they have no time ([`bar_time`]).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use pinewasm_hir::{
     CollectionFunc, HirExpr, HirExprKind, HirProgram, HirStmt, HtfExpr, InputActive, InputDecl,
-    Lane, PlotInfo, PlotSlot, PureFunc, Qualifier, RequestProgram, SeriesSlot, Symbol, SymbolId,
-    TaFormulaOp, TaInputTarget, Type,
+    IntrabarFeed, Lane, PlotInfo, PlotSlot, PureFunc, Qualifier, RequestProgram, SeriesSlot,
+    Symbol, SymbolId, TaFormulaOp, TaInputTarget, Type,
 };
 use pinewasm_span::{codes, Diagnostic, Span};
 
@@ -65,6 +69,45 @@ const MAX_NODES: usize = 1 << 18;
 /// of both would otherwise grow with its square.
 const MAX_EARLIER: usize = 1 << 16;
 
+/// The function whose expression becomes a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// `request.security`
+    Security,
+    /// `request.security_lower_tf`
+    LowerTf,
+}
+
+impl Asked {
+    fn of(intrabars: Option<&IntrabarFeed>) -> Self {
+        match intrabars {
+            Some(_) => Self::LowerTf,
+            None => Self::Security,
+        }
+    }
+
+    pub(crate) fn function(self) -> &'static str {
+        match self {
+            Self::Security => "request.security",
+            Self::LowerTf => "request.security_lower_tf",
+        }
+    }
+
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Security => codes::E0244,
+            Self::LowerTf => codes::E0246,
+        }
+    }
+
+    fn bars(self) -> &'static str {
+        match self {
+            Self::Security => "requested",
+            Self::LowerTf => "lower-timeframe",
+        }
+    }
+}
+
 /// A requested expression that waits in the body of the script.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldRequest {
@@ -83,13 +126,19 @@ pub(crate) struct HeldRequest {
     /// of their statement ([`Analyzer::keep_left_behind`]). `None` where there are
     /// more changes than are followed ([`MAX_EARLIER`]).
     left_behind: Option<Vec<HirExpr>>,
+    /// The bars of a `request.security_lower_tf` expression.
+    intrabars: Option<IntrabarFeed>,
 }
 
 /// What a call has that published versions do not take everywhere.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Newer {
     /// A requested expression. For `after_steps` see [`HeldRequest`].
-    Expression { span: Span, after_steps: bool },
+    Expression {
+        asked: Asked,
+        span: Span,
+        after_steps: bool,
+    },
     /// A requested price with a merge mode.
     Merged(Span),
     /// The symbol or timeframe of a request, which the run works out: the name of the
@@ -149,17 +198,19 @@ impl Analyzer<'_> {
     /// Keep a requested expression for a program of its own: its `values`, and
     /// the statements from `pending_start` on that work them out. Returns the
     /// number its reads name, or `None` after reporting a value that a program
-    /// cannot hand back.
+    /// cannot hand back. `intrabars` has the bars of a `request.security_lower_tf` call.
     pub(crate) fn hold_request_program(
         &mut self,
         pending_start: usize,
         values: Vec<HirExpr>,
         expression: Span,
+        intrabars: Option<IntrabarFeed>,
     ) -> Option<u32> {
-        let after_steps = self.request_expansion.script_is_spent();
+        let asked = Asked::of(intrabars.as_ref());
+        let after_steps = asked == Asked::Security && self.request_expansion.script_is_spent();
         if let Some(value) = values.iter().find(|value| output_lane(&value.ty).is_none()) {
             let refusal = Refusal::new(typed("a result", &value.ty), value.span);
-            self.refuse_request_program(expression, &refusal, after_steps);
+            self.refuse_request_program(asked, expression, &refusal, after_steps);
             return None;
         }
         let assign = |symbol, value: HirExpr| HirStmt::Assign {
@@ -202,6 +253,7 @@ impl Analyzer<'_> {
                 Vec::new()
             },
             left_behind: followed.then(Vec::new),
+            intrabars,
         });
         Some(program)
     }
@@ -225,20 +277,26 @@ impl Analyzer<'_> {
                 "work the request out in a variable ahead of this loop, and use the variable here",
             )
         };
-        let expression = |span| {
+        let expression = |asked: Asked, span| {
             let error = Diagnostic::error(
-                codes::E0244,
-                "`request.security` cannot evaluate this expression in the end of a `for`",
+                asked.code(),
+                format!(
+                    "`{}` cannot evaluate this expression in the end of a `for`",
+                    asked.function()
+                ),
             );
             request(error.with_label(span, "requested here"))
         };
         let error = match newer {
             Newer::Expression {
+                asked,
                 span,
                 after_steps: false,
-            } => expression(span),
-            Newer::Expression { span, .. } => expression(span).with_note(program_after_steps()),
-            Newer::Merged(span) => expression(span).with_note(MERGED),
+            } => expression(asked, span),
+            Newer::Expression { asked, span, .. } => {
+                expression(asked, span).with_note(program_after_steps())
+            }
+            Newer::Merged(span) => expression(Asked::Security, span).with_note(MERGED),
             Newer::WorkedOut(name, span) => {
                 let error = Diagnostic::error(
                     codes::E0242,
@@ -393,14 +451,17 @@ impl Analyzer<'_> {
     /// because the script had no steps left for it.
     pub(crate) fn refuse_request_program(
         &mut self,
+        asked: Asked,
         expression: Span,
         refusal: &Refusal,
         after_steps: bool,
     ) {
         let mut diagnostic = Diagnostic::error(
-            codes::E0244,
+            asked.code(),
             format!(
-                "`request.security` cannot evaluate this expression on the requested bars: it {}",
+                "`{}` cannot evaluate this expression on the {} bars: it {}",
+                asked.function(),
+                asked.bars(),
                 refusal.does
             ),
         )
@@ -448,7 +509,8 @@ impl Analyzer<'_> {
         // Every read has its program unless the script failed.
         let complete = clean && refusals.is_empty();
         for (held, refusal) in refusals {
-            self.refuse_request_program(held.expression, &refusal, held.after_steps);
+            let asked = Asked::of(held.intrabars.as_ref());
+            self.refuse_request_program(asked, held.expression, &refusal, held.after_steps);
         }
         let markers = held.iter().map(|held| held.marker).collect();
         cut_blocks(body, &markers, &numbers, complete);
@@ -533,7 +595,7 @@ impl Analyzer<'_> {
         slice.follow()?;
         let mut body = slice.code(room)?;
         for statement in &body {
-            self.check_request_statement(statement)?;
+            self.check_request_statement(statement, Asked::of(held.intrabars.as_ref()))?;
         }
         let mut plots = Vec::with_capacity(held.outputs.len());
         let mut outputs = Vec::with_capacity(held.outputs.len());
@@ -618,6 +680,7 @@ impl Analyzer<'_> {
             },
             inputs: own.inputs.order,
             outputs,
+            intrabars: held.intrabars.clone(),
         })
     }
 
@@ -709,7 +772,7 @@ impl Analyzer<'_> {
         self.ta_input_formulas.retain_from(rows.1, kept);
     }
 
-    fn check_request_statement(&self, statement: &HirStmt) -> Result<(), Refusal> {
+    fn check_request_statement(&self, statement: &HirStmt, asked: Asked) -> Result<(), Refusal> {
         let mut found = None;
         let mut pending = vec![statement];
         while let Some(statement) = pending.pop() {
@@ -726,7 +789,8 @@ impl Analyzer<'_> {
             own_expressions(statement, &mut |expr| {
                 visit_expr(expr, &mut |expr| {
                     if found.is_none() {
-                        let uses = expression_effect(expr);
+                        let time = (asked == Asked::LowerTf).then(|| bar_time(expr));
+                        let uses = time.flatten().or_else(|| expression_effect(expr));
                         found = uses.map(|uses| Refusal::new(uses, expr.span));
                     }
                 });
@@ -1350,6 +1414,7 @@ fn held_reads(expr: &HirExpr, references: &References<'_>, found: &mut Vec<Symbo
         HirExprKind::RegisterDrawing { inner, .. } => held_reads(inner, references, found),
         HirExprKind::ConstNa
         | HirExprKind::ReadSecurityLowerTf { .. }
+        | HirExprKind::ReadLowerTfProgram { .. }
         | HirExprKind::ReadPivotLevels { .. }
         | HirExprKind::CallPivotPointLevels { .. }
         | HirExprKind::BuildFootprint { .. } => {}
@@ -1983,6 +2048,7 @@ fn expression_effect(expr: &HirExpr) -> Option<String> {
         | HirExprKind::ReadRequestProgram { .. }
         | HirExprKind::ReadRequest { .. }
         | HirExprKind::ReadSecurityLowerTf { .. }
+        | HirExprKind::ReadLowerTfProgram { .. }
         | HirExprKind::BuildFootprint { .. } => "another request",
         HirExprKind::FootprintRowByPrice { .. } => "a footprint",
         HirExprKind::ReadPivotLevels { .. } | HirExprKind::CallPivotPointLevels { .. } => {
@@ -2032,6 +2098,32 @@ fn expression_effect(expr: &HirExpr) -> Option<String> {
         _ => return None,
     };
     Some(name.to_owned())
+}
+
+/// What `expr` takes from the time of its bar, which the host does not supply for the
+/// bars of `request.security_lower_tf`.
+fn bar_time(expr: &HirExpr) -> Option<String> {
+    let name = match &expr.kind {
+        HirExprKind::ReadBuiltin { series, .. }
+        | HirExprKind::ReadBuiltinDynamic { series, .. }
+            if series.needs_bar_time() =>
+        {
+            format!("`{}`", series.name())
+        }
+        // `timeframe.change(timeframe)` compares two of these.
+        HirExprKind::CallPure {
+            func: PureFunc::TimeOpen,
+            ..
+        } => "`time(...)` or `timeframe.change(...)`".into(),
+        HirExprKind::CallPure { func, .. } if func.needs_bar_time() => {
+            format!("`{}(...)`", func.name())
+        }
+        HirExprKind::ReadTimeTf { .. } => "`time(...)`".into(),
+        _ => return None,
+    };
+    Some(format!(
+        "{name}, and the lower-timeframe bars that the app supplies have no time"
+    ))
 }
 
 /// What to say of `name`, which depends on when a requested bar ends.
@@ -2232,6 +2324,7 @@ impl Renumbered {
             | HirExprKind::ReadRequest { .. }
             | HirExprKind::BuildFootprint { .. }
             | HirExprKind::ReadSecurityLowerTf { .. }
+            | HirExprKind::ReadLowerTfProgram { .. }
             | HirExprKind::ReadPivotLevels { .. }
             | HirExprKind::CallPivotPointLevels { .. }
             | HirExprKind::FootprintRowByPrice { .. }
@@ -2282,7 +2375,9 @@ fn cut_blocks(
 }
 
 fn renumber_reads(expr: &mut HirExpr, numbers: &HashMap<u32, u32>, complete: bool) {
-    if let HirExprKind::ReadRequestProgram { program, .. } = &mut expr.kind {
+    if let HirExprKind::ReadRequestProgram { program, .. }
+    | HirExprKind::ReadLowerTfProgram { program, .. } = &mut expr.kind
+    {
         // A read without a program must not name another one: no program has
         // this number, so the validator refuses it. Only a failed script has one.
         let () = debug_assert!(

@@ -191,6 +191,9 @@ impl Vm {
                 let value = self.build_security_lower_tf(selector, pc)?;
                 self.push(value, pc)
             }
+            CsilInstr::ReadLowerTfProgram { program, output } => {
+                self.read_lower_tf_program(*program, *output, pc, budget)
+            }
             CsilInstr::ReadPivotLevels {
                 system,
                 anchor_seconds,

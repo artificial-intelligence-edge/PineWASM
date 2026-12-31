@@ -611,6 +611,31 @@ impl BuiltinSeries {
         )
     }
 
+    /// Whether this series depends on when its bar opens or closes, or on the time
+    /// at which it runs. A host supplies no such time for the bars of
+    /// `request.security_lower_tf`.
+    pub fn needs_bar_time(self) -> bool {
+        self.needs_bar_end()
+            || self.marks_session_bar()
+            || matches!(
+                self,
+                BuiltinSeries::Time
+                    | BuiltinSeries::Timenow
+                    | BuiltinSeries::LastBarTime
+                    | BuiltinSeries::DayOfWeek
+                    | BuiltinSeries::DayOfMonth
+                    | BuiltinSeries::Month
+                    | BuiltinSeries::Year
+                    | BuiltinSeries::Hour
+                    | BuiltinSeries::Minute
+                    | BuiltinSeries::Second
+                    | BuiltinSeries::WeekOfYear
+                    | BuiltinSeries::SessionIsmarket
+                    | BuiltinSeries::SessionIspremarket
+                    | BuiltinSeries::SessionIspostmarket
+            )
+    }
+
     /// Whether this is a `strategy.*` broker-state getter. These are the
     /// only series that require a `strategy()` declaration (E0241) and that read
     /// from the broker's per-bar snapshot rather than the market data.
@@ -1040,7 +1065,7 @@ impl BuiltinSeries {
 /// [`pinewasm_ta`] — the crate that also owns the engine executing
 /// them, so the front end, the CSIL validator, the reference interpreter,
 /// and the copy compiled into every artifact all key off one definition.
-pub use pinewasm_ta::{TaFunc, TaOperand, TaParamRule, TaResult};
+pub use pinewasm_ta::{FeedLane, TaFunc, TaOperand, TaParamRule, TaResult};
 
 /// One engine-backed stateful call site: the function tag plus its
 /// compile-time const parameters (window lengths, `ta.alma`'s offset/sigma
@@ -1945,6 +1970,12 @@ impl PureFunc {
                 TickerFunc::Pointfigure => (5, 5),
             },
         }
+    }
+
+    /// Whether this function works from the opening time of the bar that calls it,
+    /// like [`BuiltinSeries::needs_bar_time`].
+    pub fn needs_bar_time(self) -> bool {
+        matches!(self, PureFunc::TimeOpen | PureFunc::TimeClose)
     }
 
     /// Whether this pure builtin reads broker state and so requires a

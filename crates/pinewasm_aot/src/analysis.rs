@@ -2778,6 +2778,20 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                         };
                         stack.push(result);
                     }
+                    // The host builds this array and keeps it, with elements of
+                    // the output's type. A program with one keeps its whole heap
+                    // on the host.
+                    CsilInstr::ReadLowerTfProgram {
+                        program: index,
+                        output,
+                    } => {
+                        if checking {
+                            *violations = None;
+                            *flow_ok = gate_fail(pc, "a lower-timeframe array of the host");
+                        }
+                        let lane = requested_vty(program, *index, *output);
+                        stack.push(lane.map_or(Elem::Mixed, Elem::Known));
+                    }
                     // The registration site pins the constructed object's
                     // type as host-backing: the drawing registry, GC, and
                     // serializers read it on the interpreter heap. The
@@ -3087,6 +3101,16 @@ pub(crate) enum HostedAlloc {
     Unbounded,
 }
 
+/// The lane of output `output` of request program `index`.
+fn requested_vty(program: &CsilProgram, index: u32, output: u32) -> Option<VTy> {
+    let request = program.request_programs.get(index as usize)?;
+    Some(match request.outputs.get(output as usize)? {
+        pinewasm_hir::Lane::I64 => VTy::I64,
+        pinewasm_hir::Lane::Bool => VTy::Bool3,
+        _ => VTy::F64,
+    })
+}
+
 /// The instructions of request program `index`.
 pub(crate) fn request_code(program: &CsilProgram, index: u32) -> impl Iterator<Item = &CsilInstr> {
     let request = program.request_programs.get(index as usize);
@@ -3151,6 +3175,7 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::ReadDynamicSecurity { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
+        | CsilInstr::ReadLowerTfProgram { .. }
         | CsilInstr::ReadPivotLevels { .. } => HostedAlloc::Unbounded,
         // A request program has a heap of its own, with what the host counts as left
         // of the script's element limit. The host counts only its own heap.
@@ -5921,13 +5946,8 @@ impl<'p> TypeInference<'p> {
             I::ReadRequestProgram {
                 program, output, ..
             } => {
-                let request = self.program.request_programs.get(*program as usize);
-                let lane = request.and_then(|request| request.outputs.get(*output as usize));
-                let ty = match lane.ok_or_else(|| unsupported(instr))? {
-                    pinewasm_hir::Lane::I64 => VTy::I64,
-                    pinewasm_hir::Lane::Bool => VTy::Bool3,
-                    _ => VTy::F64,
-                };
+                let ty = requested_vty(self.program, *program, *output);
+                let ty = ty.ok_or_else(|| unsupported(instr))?;
                 self.host_site[pc] = true;
                 self.push_result(Some(ty), pc, stack, &mut results);
             }
@@ -5937,6 +5957,7 @@ impl<'p> TypeInference<'p> {
             }
             I::BuildFootprint { .. }
             | I::ReadSecurityLowerTf { .. }
+            | I::ReadLowerTfProgram { .. }
             | I::ReadPivotLevels { .. } => {
                 self.host_site[pc] = true;
                 self.push_result(Some(VTy::Ref), pc, stack, &mut results);

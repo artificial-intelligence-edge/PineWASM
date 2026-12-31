@@ -353,6 +353,7 @@ fn lower_mir_with_outcome(
             program: lower_mir(&request.program)?,
             inputs: request.inputs.clone(),
             outputs: request.outputs.clone(),
+            intrabars: request.intrabars.clone(),
         });
     }
     crate::fraction::mark_requested_fractions(&mut ctx.code, &request_programs);
@@ -1710,6 +1711,7 @@ impl LowerCtx {
             | MirInstr::ReadRequest { dst, .. }
             | MirInstr::BuildFootprint { dst, .. }
             | MirInstr::ReadSecurityLowerTf { dst, .. }
+            | MirInstr::ReadLowerTfProgram { dst, .. }
             | MirInstr::ReadPivotLevels { dst, .. }
             | MirInstr::ReadTimeTf { dst, .. }
             | MirInstr::ReadDrawingsAll { dst, .. }
@@ -2049,6 +2051,21 @@ impl LowerCtx {
                 self.emit(
                     CsilInstr::ReadSecurityLowerTf {
                         selector: selector.clone(),
+                    },
+                    span,
+                );
+                self.push_value(*dst);
+            }
+            MirInstr::ReadLowerTfProgram {
+                dst,
+                program,
+                output,
+                ..
+            } => {
+                self.emit(
+                    CsilInstr::ReadLowerTfProgram {
+                        program: *program,
+                        output: *output,
                     },
                     span,
                 );

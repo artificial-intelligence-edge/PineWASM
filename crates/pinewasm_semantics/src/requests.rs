@@ -4,15 +4,15 @@
 
 use crate::registry::{request_param_signature, RequestParamKind};
 use crate::request_prefix::ReplacedOrigins;
-use crate::request_program::{program_after_steps, Newer, Refusal, MERGED};
+use crate::request_program::{program_after_steps, Asked, Newer, Refusal, MERGED};
 use crate::request_selector::{RequestSymbol, Unworkable};
 use crate::temporal_fixedness::visit_expr;
 use crate::*;
-use pinewasm_hir::{DynamicSecurity, SecuritySymbol};
+use pinewasm_hir::{DynamicSecurity, IntrabarFeed, SecuritySymbol};
 
 /// Who evaluates a requested expression.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Evaluator {
+enum Evaluator<'a> {
     /// The VM, on the chart's bars: the symbol is the chart's.
     Chart,
     /// The host: it is another symbol.
@@ -20,6 +20,16 @@ enum Evaluator {
     /// The run works the symbol out, so either of them can. The expression must be
     /// one that both evaluate.
     Either,
+    /// The VM, on lower-timeframe bars that the host supplies. The expression is always a
+    /// program.
+    Intrabars(&'a IntrabarFeed),
+}
+
+/// The values of a `request.security_lower_tf` call.
+struct IntrabarValues {
+    values: Vec<HirExpr>,
+    /// Whether they are those of a tuple, which can have one.
+    tuple_result: bool,
 }
 
 /// One value of a requested expression, as the secondary context reads it.
@@ -28,6 +38,14 @@ enum SecExpr {
     Compound(HtfExpr),
     /// For [`Evaluator::Either`]: as the host evaluates it, and as the VM does.
     Either(HtfExpr, HtfExpr),
+}
+
+/// The price that a requested value is, if it is nothing else.
+fn plain_price(value: &HirExpr) -> Option<BuiltinSeries> {
+    match value.kind {
+        HirExprKind::ReadBuiltin { series, offset: 0 } if series.is_price_source() => Some(series),
+        _ => None,
+    }
 }
 
 /// A function or branch can forward either shape. A one-element tuple
@@ -1295,7 +1313,7 @@ impl<'r> Analyzer<'r> {
             let spec = DynamicSecurity {
                 source: *source,
                 symbol: match evaluator {
-                    Evaluator::Chart => SecuritySymbol::Chart,
+                    Evaluator::Chart | Evaluator::Intrabars(_) => SecuritySymbol::Chart,
                     Evaluator::Host => SecuritySymbol::Named,
                     Evaluator::Either => SecuritySymbol::Selected,
                 },
@@ -1319,7 +1337,8 @@ impl<'r> Analyzer<'r> {
         if modes && evaluator == Evaluator::Either && sec_exprs.iter().any(price) {
             if let Some(refusal) = changed {
                 let before = self.diagnostics.mark();
-                self.refuse_request_program(expression_arg.span(), &refusal, false);
+                let asked = Asked::Security;
+                self.refuse_request_program(asked, expression_arg.span(), &refusal, false);
                 for error in self.diagnostics.kept_since_mut(before) {
                     error.notes.push(MERGED.into());
                 }
@@ -1615,12 +1634,20 @@ impl<'r> Analyzer<'r> {
         expression_arg: &ast::Expr,
         span: Span,
         shape: RequestShape,
-        evaluator: Evaluator,
+        evaluator: Evaluator<'_>,
         older: bool,
     ) -> Option<RequestedExpression> {
+        let intrabars = match evaluator {
+            Evaluator::Intrabars(feed) => Some(feed),
+            _ => None,
+        };
+        let asked = match intrabars {
+            Some(_) => Asked::LowerTf,
+            None => Asked::Security,
+        };
         let in_a_loop = !self.inside_request && !self.loops_around.is_empty();
         if in_a_loop && self.refused_expressions > MAX_REFUSED_EXPRESSIONS {
-            self.refuse_request_unseen(expression_arg.span());
+            self.refuse_request_unseen(asked, expression_arg.span());
             return None;
         }
         let before = self.request_checkpoint();
@@ -1633,10 +1660,12 @@ impl<'r> Analyzer<'r> {
         let nested = std::mem::replace(&mut self.inside_request, true);
         // Neither do two for a request of a library that is first used inside another one.
         // The second analysis there finds what the first one learned.
-        let external = evaluator != Evaluator::Chart;
+        let external = matches!(evaluator, Evaluator::Host | Evaluator::Either);
         let site = self.site(expression_arg.span());
         let known = !external && !nested && self.program_sites.contains(&site);
-        let requested = if known {
+        let requested = if intrabars.is_some() {
+            self.analyze_requested_program(expression_arg, span, shape, intrabars)
+        } else if known {
             None
         } else {
             self.analyze_requested_as(expression_arg, span, shape, evaluator, nested)
@@ -1650,7 +1679,7 @@ impl<'r> Analyzer<'r> {
         let int = (requested.iter()).any(|requested| requested.types.contains(&Type::Int));
         let as_published =
             older && tree && !int && (self.loop_depth == 0 || self.stateful_constructs == stateful);
-        let requested = if tree || external || nested {
+        let requested = if tree || external || nested || intrabars.is_some() {
             requested
         } else {
             self.rewind_request(&before);
@@ -1658,7 +1687,7 @@ impl<'r> Analyzer<'r> {
             // errors of those that a loop refused are gone.
             self.refused_expressions = refused;
             self.program_sites.insert(site);
-            self.analyze_requested_program(expression_arg, span, shape)
+            self.analyze_requested_program(expression_arg, span, shape, None)
         };
         self.inside_request = nested;
         if nested {
@@ -1671,22 +1700,29 @@ impl<'r> Analyzer<'r> {
         if let Some(refusal) = changed.as_ref().filter(|_| !as_published) {
             // That a value is not fixed, or that the host cannot evaluate it, can come
             // from the change. Any other error is one of its own.
-            let changed = [codes::E0206, codes::E0219, codes::E0222, codes::E0244];
+            let changed = [
+                codes::E0206,
+                codes::E0219,
+                codes::E0222,
+                codes::E0244,
+                codes::E0246,
+            ];
             let changed = changed.map(Some);
             let mut errors = self.diagnostics.kept_since_mut(before.diagnostics).to_vec();
             errors.retain(|error| error.is_error() && !changed.contains(&error.code.as_deref()));
             self.rewind_request(&before);
             self.refused_expressions += self.analyzed_expressions - analyzed;
             self.diagnostics.extend(errors);
-            let after_steps = self.request_expansion.script_is_spent();
-            self.refuse_request_program(expression_arg.span(), refusal, after_steps);
+            let after_steps = intrabars.is_none() && self.request_expansion.script_is_spent();
+            self.refuse_request_program(asked, expression_arg.span(), refusal, after_steps);
             return None;
         }
         let mut requested = requested?;
         if !as_published && requested.ok {
             self.newer_calls.push(Newer::Expression {
+                asked,
                 span: expression_arg.span(),
-                after_steps: self.request_expansion.script_is_spent(),
+                after_steps: intrabars.is_none() && self.request_expansion.script_is_spent(),
             });
         }
         requested.changed = changed;
@@ -1694,11 +1730,11 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Refuse a request in a loop over [`MAX_REFUSED_EXPRESSIONS`].
-    fn refuse_request_unseen(&mut self, expression: Span) {
+    fn refuse_request_unseen(&mut self, asked: Asked, expression: Span) {
         self.diagnostics.push(
             Diagnostic::error(
-                codes::E0244,
-                "`request.security` was not checked: requests before it depend on what the loops around them change, and it took too much work to find that out",
+                asked.code(),
+                format!("`{}` was not checked: requests before it depend on what the loops around them change, and it took too much work to find that out", asked.function()),
             )
             .with_label(expression, "the requested expression")
             .with_note("correct the requests that the errors before this one name, then compile again"),
@@ -1829,6 +1865,7 @@ impl<'r> Analyzer<'r> {
         expression_arg: &ast::Expr,
         span: Span,
         shape: RequestShape,
+        intrabars: Option<&IntrabarFeed>,
     ) -> Option<RequestedExpression> {
         let pending_start = self.pending_stmts.len();
         let repeated = std::mem::take(&mut self.repeated_operand_depth);
@@ -1846,7 +1883,13 @@ impl<'r> Analyzer<'r> {
         if values.iter().any(|value| value.ty.is_error()) {
             return None;
         }
-        Some(self.requested_program(pending_start, values, expression_arg.span(), tuple_result))
+        Some(self.requested_program(
+            pending_start,
+            values,
+            expression_arg.span(),
+            tuple_result,
+            intrabars,
+        ))
     }
 
     /// The reads of a program that works out `values`.
@@ -1856,9 +1899,11 @@ impl<'r> Analyzer<'r> {
         values: Vec<HirExpr>,
         expression: Span,
         tuple_result: bool,
+        intrabars: Option<&IntrabarFeed>,
     ) -> RequestedExpression {
         let types: Vec<Type> = values.iter().map(|value| value.ty.clone()).collect();
-        let program = self.hold_request_program(pending_start, values, expression);
+        let program =
+            self.hold_request_program(pending_start, values, expression, intrabars.cloned());
         RequestedExpression {
             tuple_result,
             ok: program.is_some(),
@@ -1878,7 +1923,7 @@ impl<'r> Analyzer<'r> {
         expression_arg: &ast::Expr,
         span: Span,
         shape: RequestShape,
-        evaluator: Evaluator,
+        evaluator: Evaluator<'_>,
         nested: bool,
     ) -> Option<RequestedExpression> {
         let external = evaluator != Evaluator::Chart;
@@ -2150,6 +2195,7 @@ impl<'r> Analyzer<'r> {
                 expr_hirs,
                 expression_arg.span(),
                 tuple_result,
+                None,
             ));
         }
         if self.ta_input_bindings.len() > rows_start.0 {
@@ -3000,26 +3046,119 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Read the intrabars of one plain price source on the chart symbol.
-    /// The host supplies the arrays. The symbol, timeframe and source
-    /// identify a table entry, so `close` and `volume` use distinct rows.
+    /// Read the lower-timeframe values of an expression on the chart symbol. The host
+    /// supplies those of each price in an entry of its table. A plain price reads its
+    /// entry, and any other expression runs as a program on the bars that the entries of
+    /// its prices make.
     pub(crate) fn analyze_security_lower_tf_call(
         &mut self,
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
-        self.security_lower_tf_elements(args, None, span)
-            .and_then(|mut elements| elements.pop())
-            .unwrap_or_else(|| self.error_expr(span))
+        self.analyze_security_lower_tf_result(args, span, RequestShape::Scalar)
+    }
+
+    /// The same as the last expression of a function, which can hand on a tuple.
+    pub(crate) fn analyze_security_lower_tf_tail_call(
+        &mut self,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        self.analyze_security_lower_tf_result(args, span, RequestShape::Tail)
+    }
+
+    pub(crate) fn analyze_security_lower_tf_tuple_call(
+        &mut self,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> TupleRhs {
+        let result = self.security_lower_tf_values(args, RequestShape::Tuple, span);
+        result.map_or(TupleRhs::Error, |result| TupleRhs::Elements(result.values))
+    }
+
+    fn analyze_security_lower_tf_result(
+        &mut self,
+        args: &[ast::CallArg],
+        span: Span,
+        shape: RequestShape,
+    ) -> HirExpr {
+        let result = self.security_lower_tf_values(args, shape, span);
+        let Some(mut result) = result else {
+            return self.error_expr(span);
+        };
+        if result.tuple_result {
+            return HirExpr {
+                kind: HirExprKind::Tuple {
+                    elements: result.values,
+                },
+                ty: Type::Void,
+                qualifier: Qualifier::Series,
+                span,
+            };
+        }
+        let value = result.values.pop();
+        value.unwrap_or_else(|| self.error_expr(span))
+    }
+
+    /// The prices of a `request.security_lower_tf` expression that is nothing else, and
+    /// whether they are a tuple. The code of a function around them is the chart's own,
+    /// as published versions have it. `None` takes back what the analysis added: the
+    /// expression has to become a program.
+    fn plain_prices(
+        &mut self,
+        expression: &ast::Expr,
+        shape: RequestShape,
+    ) -> Option<(Vec<BuiltinSeries>, bool)> {
+        // One analysis is enough to know. A request in an argument of this expression
+        // would otherwise be analyzed twice for each level.
+        let site = self.site(expression.span());
+        if self.program_sites.contains(&site) {
+            return None;
+        }
+        let before = self.request_checkpoint();
+        let (earlier, refused) = (self.earlier_changes.len(), self.refused_expressions);
+        let mut inner = expression;
+        while let ast::Expr::Group { inner: grouped, .. } = inner {
+            inner = grouped;
+        }
+        let (values, tuple_result) = match (shape, inner) {
+            (RequestShape::Scalar, _) => (vec![self.analyze_expr(expression)], false),
+            (_, ast::Expr::Tuple { elements, .. }) => {
+                let values = elements.iter().map(|element| self.analyze_expr(element));
+                (values.collect(), true)
+            }
+            (RequestShape::Tuple, _) => match self.analyze_tuple_rhs(expression, 0) {
+                TupleRhs::Elements(values) => (values, true),
+                TupleRhs::TaCall { .. } | TupleRhs::Error => (Vec::new(), true),
+            },
+            (RequestShape::Tail, _) => {
+                self.allow_tuple_expr = true;
+                let value = self.analyze_expr(expression);
+                match value.kind {
+                    HirExprKind::Tuple { elements } => (elements, true),
+                    _ => (vec![value], false),
+                }
+            }
+        };
+        let prices: Option<Vec<_>> = values.iter().map(plain_price).collect();
+        let prices = prices.filter(|prices| !prices.is_empty());
+        if prices.is_none() || self.diagnostics.errors_since(before.diagnostics) {
+            self.rewind_request(&before);
+            self.earlier_changes.truncate(earlier);
+            self.refused_expressions = refused;
+            self.program_sites.insert(site);
+            return None;
+        }
+        prices.map(|prices| (prices, tuple_result))
     }
 
     /// Bind one call, including the shared arguments of a tuple request.
-    pub(crate) fn security_lower_tf_elements(
+    fn security_lower_tf_values(
         &mut self,
         args: &[ast::CallArg],
-        tuple: Option<&[ast::Expr]>,
+        shape: RequestShape,
         span: Span,
-    ) -> Option<Vec<HirExpr>> {
+    ) -> Option<IntrabarValues> {
         let member = "security_lower_tf";
         let (bound, overflow) = self.bind_call_args(
             "request.security_lower_tf",
@@ -3124,27 +3263,44 @@ impl<'r> Analyzer<'r> {
             ok = false;
         }
 
-        // Destructuring expands only the price sources. Inputs, the guard
-        // and its side effects belong to the call, not to each tuple element.
-        let expressions = tuple.unwrap_or_else(|| std::slice::from_ref(expression_arg));
-        let mut sources = Vec::with_capacity(expressions.len());
-        for expression in expressions {
-            let hir = self.analyze_expr(expression);
-            if let HirExprKind::ReadBuiltin { series, offset: 0 } = hir.kind {
-                if series.is_price_source() {
-                    sources.push(series);
-                    continue;
+        // Only the expression has a value for each tuple element. Inputs, the guard
+        // and its side effects belong to the call.
+        let feed = IntrabarFeed {
+            symbol,
+            timeframe: timeframe.as_str().to_owned(),
+        };
+        let price_array = Type::Array(Box::new(Type::Float));
+        let mut reads: Vec<(HirExprKind, Type)> = Vec::new();
+        let mut tuple_result = false;
+        if let Some((prices, tuple)) = self.plain_prices(expression_arg, shape) {
+            tuple_result = tuple;
+            reads.extend(prices.into_iter().map(|price| {
+                let selector = feed.key(price);
+                let read = HirExprKind::ReadSecurityLowerTf { selector };
+                (read, price_array.clone())
+            }));
+        } else {
+            // The bars of the program are not those of the loop's end around the call.
+            let ends = std::mem::take(&mut self.for_ends);
+            let evaluator = Evaluator::Intrabars(&feed);
+            let requested = self.analyze_requested(expression_arg, span, shape, evaluator, false);
+            self.for_ends = ends;
+            match requested {
+                Some(RequestedExpression {
+                    ok: true,
+                    program: Some(program),
+                    types,
+                    tuple_result: tuple,
+                    ..
+                }) => {
+                    tuple_result = tuple;
+                    reads.extend((0..).zip(types).map(|(output, ty)| {
+                        let read = HirExprKind::ReadLowerTfProgram { program, output };
+                        (read, Type::Array(Box::new(ty)))
+                    }));
                 }
+                _ => ok = false,
             }
-            if !hir.ty.is_error() {
-                self.error(
-                    codes::E0246,
-                    format!("`request.{member}` expression must be a plain price series"),
-                    expression.span(),
-                    "pass a plain OHLCV/derived series like `close`, `hl2`, or `volume`",
-                );
-            }
-            ok = false;
         }
         let mut ignore = None;
         for (index, expected) in [
@@ -3185,21 +3341,20 @@ impl<'r> Analyzer<'r> {
 
         // Charge every copy of the host key, including each tuple element.
         if !ok
-            || !sources
+            || !reads
                 .iter()
                 .all(|_| self.copy_request_text(timeframe.as_str().len(), span))
         {
             return None;
         }
         let higher = self.lower_tf_guard(tf_hir, timeframe.as_str(), ignore, span);
-        let ty = Type::Array(Box::new(Type::Float));
-        Some(
-            sources
+        Some(IntrabarValues {
+            tuple_result,
+            values: reads
                 .into_iter()
-                .map(|source| {
-                    let selector = format!("security_lower_tf/{symbol}/{timeframe}/{source:?}");
+                .map(|(kind, ty)| {
                     let read = HirExpr {
-                        kind: HirExprKind::ReadSecurityLowerTf { selector },
+                        kind,
                         ty: ty.clone(),
                         qualifier: Qualifier::Series,
                         span,
@@ -3218,13 +3373,13 @@ impl<'r> Analyzer<'r> {
                             }),
                             else_e: Box::new(read),
                         },
-                        ty: ty.clone(),
+                        ty,
                         qualifier: Qualifier::Series,
                         span,
                     }
                 })
                 .collect(),
-        )
+        })
     }
 
     /// Lower the timeframe policy to ordinary control flow. The host read

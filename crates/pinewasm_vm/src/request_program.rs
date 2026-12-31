@@ -12,6 +12,9 @@
 //! and each requested bar that has opened since, as it would on a chart of the
 //! requested timeframe. The kept engines share the memory and the collection
 //! elements of the script ([`KeptRuns`]).
+//!
+//! The programs of `request.security_lower_tf` run on lower-timeframe bars that the host
+//! supplies instead ([`intrabars`]).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -27,6 +30,10 @@ use crate::{
     SecurityTimeframe, StateSnapshot, Vm, RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
     RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR,
 };
+
+mod intrabars;
+
+pub(crate) use intrabars::IntrabarMemo;
 
 const DAY_SECONDS: i64 = 86_400;
 
@@ -74,6 +81,8 @@ pub(crate) struct SharedProgram {
     program: Arc<CsilProgram>,
     reads_timenow: bool,
     reads_close: bool,
+    /// The prices that it reads, if it runs on lower-timeframe bars.
+    prices: intrabars::PriceSet,
 }
 
 fn reads_series(program: &CsilProgram, series: BuiltinSeries) -> bool {
@@ -296,11 +305,18 @@ impl KeptRuns {
         }
     }
 
-    /// A tick runs chart bar `bar`, perhaps again. A first read there is undone.
-    pub(crate) fn forget_first_reads(&mut self, bar: usize) {
-        self.first_reads.retain(|_, (first, _)| *first != bar);
+    /// A tick runs chart bar `bar`, perhaps again. A first read there is undone, unless its
+    /// program is `kept`.
+    pub(crate) fn forget_first_reads(&mut self, bar: usize, kept: impl Fn(u32) -> bool) {
+        let first_reads = &mut self.first_reads;
+        first_reads.retain(|read, (first, _)| *first != bar || kept(read.program));
     }
 }
+
+/// Builds the engine of a request program that may hold so many collection elements. What
+/// that takes is charged to the budget.
+type MakeRun<'a> =
+    &'a dyn Fn(&mut Vm, &mut u64, usize) -> Result<Box<RequestProgramRun>, RuntimeError>;
 
 /// What a request program's run takes from the chart that requests it.
 pub(crate) struct RequestingChart {
@@ -313,6 +329,9 @@ pub(crate) struct RequestingChart {
     pub(crate) undated: Option<i64>,
     /// The script's own `max_collection_elements`.
     pub(crate) max_elements: usize,
+    /// On lower-timeframe bars: `hl2`, `hlc3`, `ohlc4` and `hlcc4` as the host supplies
+    /// them. One that the program does not read has none.
+    pub(crate) averages: Option<Box<[Option<Vec<f64>>; 4]>>,
 }
 
 /// A request program's engine between two reads.
@@ -323,6 +342,8 @@ pub(crate) struct RequestProgramRun {
     tidy: bool,
     /// The requested bar that ran last.
     last: Option<LastBar>,
+    /// Which lower-timeframe bars ran, for a program that runs on those.
+    rows: Option<intrabars::RanRows>,
 }
 
 /// The requested bar that ran last: what it ran on, and what it started from.
@@ -867,22 +888,41 @@ impl Vm {
                 pc,
             ));
         }
+        let kept = self.request_runs.take(read);
+        let kept = kept.filter(|run| run.continues(requested));
+        self.run_program(
+            read,
+            kept,
+            pc,
+            budget,
+            &|vm, _, elements| vm.new_request_run(read, requested, elements, pc),
+            &|run| run.advance(requested, live),
+        )
+    }
+
+    /// Let `advance` run the program of `read`: `kept`, or an engine that `make` builds for
+    /// so many collection elements.
+    fn run_program(
+        &mut self,
+        read: RequestProgramRead,
+        kept: Option<Box<RequestProgramRun>>,
+        pc: usize,
+        budget: &mut u64,
+        make: MakeRun<'_>,
+        advance: &dyn Fn(&mut RequestProgramRun) -> Result<(), RuntimeError>,
+    ) -> Result<Box<RequestProgramRun>, RuntimeError> {
         let elements = self.request_elements(read);
-        let mut kept = self
-            .request_runs
-            .take(read)
-            .filter(|run| run.continues(requested))
-            .and_then(|mut run| run.set_elements(elements).then_some(run));
+        let mut kept = kept.and_then(|mut run| run.set_elements(elements).then_some(run));
         let mut given_up = 1;
         loop {
-            let instructions = (*budget).min(self.instructions_remaining);
             let continued = kept.is_some();
             let mut run = match kept.take() {
                 Some(run) => run,
-                None => self.new_request_run(read, requested, elements, pc)?,
+                None => make(self, budget, elements)?,
             };
+            let instructions = (*budget).min(self.instructions_remaining);
             self.share_limits(&mut run.vm, instructions);
-            let ran = run.advance(requested, live);
+            let ran = advance(&mut run);
             self.string_bytes_allocated = run.vm.string_bytes_allocated;
             let used = instructions.saturating_sub(run.vm.instructions_remaining);
             match ran {
@@ -903,9 +943,9 @@ impl Vm {
                 // out of it is this run's own error, raised by the charge.
                 Err(error) if error.kind == RuntimeErrorKind::RunInstructionLimitExceeded => {
                     self.charge_extra_work(budget, instructions.saturating_add(1), pc)?;
-                    return Err(self.request_program_error(error, read.timeframe, pc));
+                    return Err(self.request_program_error(error, read, pc));
                 }
-                Err(error) => return Err(self.request_program_error(error, read.timeframe, pc)),
+                Err(error) => return Err(self.request_program_error(error, read, pc)),
             }
         }
     }
@@ -919,8 +959,25 @@ impl Vm {
         elements: usize,
         pc: usize,
     ) -> Result<Box<RequestProgramRun>, RuntimeError> {
-        let program = Arc::clone(&self.request_program(read.program).program);
         let data = self.request_program_data(requested, read.timeframe);
+        let mut run = self.new_run_on(read, &data, 0, elements, pc)?;
+        if let Some(chart) = &mut run.vm.requesting_chart {
+            chart.undated = requested.undated;
+        }
+        Ok(run)
+    }
+
+    /// An engine for the program of `read` over the bars of `data`. What the caller holds
+    /// for it now takes `held` bytes.
+    fn new_run_on(
+        &mut self,
+        read: RequestProgramRead,
+        data: &MarketData,
+        held: usize,
+        elements: usize,
+        pc: usize,
+    ) -> Result<Box<RequestProgramRun>, RuntimeError> {
+        let program = Arc::clone(&self.request_program(read.program).program);
         let mut options = RunOptions {
             max_instructions_per_bar: self.options.max_instructions_per_bar,
             max_string_bytes_per_run: self.options.max_string_bytes_per_run,
@@ -930,8 +987,8 @@ impl Vm {
             ..RunOptions::default()
         };
         let made = loop {
-            options.max_vm_bytes_per_run = self.memory_left();
-            match Vm::new_owned(&program, Some(&program), &data, &options) {
+            options.max_vm_bytes_per_run = self.memory_left().saturating_sub(held);
+            match Vm::new_owned(&program, Some(&program), data, &options) {
                 // It says so before it allocates anything.
                 Err(error)
                     if error.kind == RuntimeErrorKind::VmMemoryLimitExceeded
@@ -939,19 +996,21 @@ impl Vm {
                 made => break made,
             }
         };
-        let mut vm = made.map_err(|error| self.request_program_error(error, read.timeframe, pc))?;
+        let mut vm = made.map_err(|error| self.request_program_error(error, read, pc))?;
         vm.has_realtime = self.has_realtime;
         vm.gc_due = first_due(elements);
         vm.requesting_chart = Some(RequestingChart {
             main_period: self.main_period(),
             timenow: self.timenow(),
-            undated: requested.undated,
+            undated: None,
             max_elements: self.options.max_collection_elements,
+            averages: None,
         });
         let run = RequestProgramRun {
             vm,
             tidy: false,
             last: None,
+            rows: None,
         };
         Ok(Box::new(run))
     }
@@ -995,8 +1054,13 @@ impl Vm {
     /// Request program `index`, shared by its runs.
     fn request_program(&mut self, index: u32) -> &SharedProgram {
         let request = &self.program.request_programs[index as usize];
+        let inputs = &self.options.inputs;
         let shared = self.request_programs.entry(index);
         shared.or_insert_with(|| {
+            let prices = match request.intrabars {
+                Some(_) => intrabars::PriceSet::read_by(request, inputs),
+                None => intrabars::PriceSet::default(),
+            };
             let mut program = request.program.clone();
             for (declared, input) in program.inputs.iter_mut().zip(&request.inputs) {
                 declared.id = *input;
@@ -1005,6 +1069,7 @@ impl Vm {
                 reads_timenow: reads_series(&program, BuiltinSeries::Timenow),
                 reads_close: reads_series(&program, BuiltinSeries::TimeClose),
                 program: Arc::new(program),
+                prices,
             }
         })
     }
@@ -1093,11 +1158,11 @@ impl Vm {
         for (own, id) in (0..).zip(ids) {
             match self.options.inputs.get(id) {
                 Some(InputValue::ExternalSource(_)) => {
-                    return Err(self.fail(
-                        RuntimeErrorKind::Unsupported,
-                        "external input.source cannot be resampled in request.security".into(),
-                        pc,
-                    ));
+                    let why = match self.program.request_programs[index as usize].intrabars {
+                        Some(_) => "external input.source has no lower-timeframe values in request.security_lower_tf",
+                        None => "external input.source cannot be resampled in request.security",
+                    };
+                    return Err(self.fail(RuntimeErrorKind::Unsupported, why.into(), pc));
                 }
                 Some(value) => {
                     chosen.insert(own, value.clone());
@@ -1113,9 +1178,14 @@ impl Vm {
     fn request_program_error(
         &self,
         error: RuntimeError,
-        timeframe: SecurityTimeframe,
+        read: RequestProgramRead,
         pc: usize,
     ) -> RuntimeError {
+        let request = self.program.request_programs.get(read.program as usize);
+        let function = match request.and_then(|request| request.intrabars.as_ref()) {
+            Some(_) => "request.security_lower_tf",
+            None => "request.security",
+        };
         let at = error
             .bar_index
             .map_or(String::new(), |bar| format!(", bar {bar}"));
@@ -1127,8 +1197,8 @@ impl Vm {
             String::new()
         };
         let message = format!(
-            "`request.security` on timeframe `{}`{at}: {}{limit}",
-            self.requested_period(timeframe),
+            "`{function}` on timeframe `{}`{at}: {}{limit}",
+            self.requested_period(read.timeframe),
             error.message
         );
         let own = self.fail(error.kind, message, pc);

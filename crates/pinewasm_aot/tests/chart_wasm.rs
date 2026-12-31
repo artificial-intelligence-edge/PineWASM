@@ -855,6 +855,146 @@ plot(n + m.size())
     );
 }
 
+/// Rows of 0 to 4 lower-timeframe bars for each of `bars` chart bars.
+fn data_with_rows(bars: usize) -> MarketData {
+    let mut data = synthetic_data(bars);
+    let mut from = 0;
+    let lengths: Vec<usize> = (0..bars).map(|bar| (bar * 3 + 2) % 5).collect();
+    for (price, add) in [
+        ("Open", 0.0),
+        ("High", 6.0),
+        ("Low", -6.0),
+        ("Close", 1.0),
+        ("Volume", 50.0),
+        ("Hl2", 200.0),
+    ] {
+        let rows = lengths.iter().map(|length| {
+            let row = from..from + length;
+            from += length;
+            row.map(|at| (at * 7 % 13) as f64 + add).collect()
+        });
+        let key = format!("security_lower_tf/syminfo.tickerid/60/{price}");
+        data.security_lower_tf_data.insert(key, rows.collect());
+        from = 0;
+    }
+    data
+}
+
+/// Lower-timeframe expressions run on the module's host. An array of ints or bools has
+/// elements of that type in the module too.
+#[test]
+fn lower_tf_programs_match_the_interpreter() {
+    let header = "//@version=6\nindicator(\"Rows\")\nn = input.int(3)\nL(x) => request.security_lower_tf(syminfo.tickerid, \"60\", x)\nf(x) =>\n    var float total = 0.0\n    var a = array.new_float(0)\n    if close > open\n        a.push(x)\n    total += x\n    total + a.size()\n";
+    let mut chosen = RunOptions::default();
+    chosen.inputs.insert(0, InputValue::Int(2));
+    for body in [
+        "a = L(f(high))\nb = L(ta.atr(n) + hl2[1])\nplot(a.sum())\nplot(b.size() > 1 ? b.get(1) : na)\nplot(b.avg())\n",
+        "[p, i, up] = request.security_lower_tf(syminfo.tickerid, \"60\", [ta.ema(close, n), bar_index, close > open])\nplot(p.sum())\nplot(i.sum())\nplot(i.size() > 0 ? i.get(0) / 2 : na)\nplot(up.size() > 0 and up.get(0) ? 1 : 0)\nplot(up.some() ? 1 : up.every() ? 2 : 3)\n",
+        "i = L(bar_index)\ni.push(9)\ni.set(0, 4)\nint t = 0\nfor v in i\n    t += v\nplot(t)\nplot(i.last() % 4)\nplot(i.includes(9) ? 1 : 0)\nif bar_index % 5 == 0\n    label.new(bar_index, close, str.tostring(i.get(0)) + \"/\" + str.tostring(i.last()))\n",
+        "up = L(close > 5)\nup.push(true)\nint t = 0\nfor v in up\n    t += v ? 1 : 0\nplot(t)\nplot(up.first() == up.last() ? 1 : 0)\nlabel.new(bar_index, close, str.tostring(up.get(0)))\n",
+        "i = L(bar_index / 2)\nplot(i.sum())\nplot(i.size() > 0 ? i.max() - i.min() : na)\nplot(bar_index > 2 ? i[2].size() : 0)\nplot(bar_index > 2 and i[2].size() > 0 ? i[2].get(0) / 2 : 0)\nc = i.copy()\nc.push(1)\nplot(c.size() - i.size())\nplot(c.last())\n",
+        "float y = 0\nif bar_index % 3 == 1\n    x = L(ta.cum(close))\n    y := x.size() > 0 ? x.last() : -1\nplot(y)\nvar kept = array.new_int()\nif bar_index % 4 == 0\n    kept := L(bar_index)\nplot(kept.size() > 0 ? kept.first() : -1)\n",
+        "x = request.security_lower_tf(syminfo.tickerid, \"1W\", close * 2, ignore_invalid_timeframe = true)\nplot(na(x) ? 1 : 0)\nown = array.from(bar_index, 2)\nown.push(3)\nplot(own.sum())\n",
+    ] {
+        let program = compile_csil(&format!("{header}{body}"));
+        let module = compile_chart_wasm_program(&program)
+            .unwrap_or_else(|error| panic!("{error}\n{body}"));
+        for options in [&RunOptions::default(), &chosen] {
+            for bars in [1, 2, 40, 133] {
+                let data = data_with_rows(bars);
+                let reference = run(&program, &data, options);
+                assert!(reference.errors.is_empty(), "{:?}\n{body}", reference.errors);
+                let chart = run_chart(&module, &program, &data, options);
+                assert_run_matches(&reference, &chart, bars, body);
+            }
+        }
+    }
+}
+
+/// Uneven rows, an error of the program and every limit stop the module where they stop
+/// the interpreter.
+#[test]
+fn lower_tf_program_failures_match_the_interpreter() {
+    let program = |expression: &str| {
+        compile_csil(&format!("//@version=6\nindicator(\"Rows\")\nf() =>\n    if bar_index == 9\n        runtime.error(\"nine\")\n    close * 2\nfloat y = 0\nif bar_index >= 2\n    x = request.security_lower_tf(syminfo.tickerid, \"60\", {expression})\n    y := x.size()\nplot(y)\n"))
+    };
+    let mut data = data_with_rows(30);
+    for (expression, message) in [
+        ("f()", "bar 9: nine"),
+        ("close - high", "needs the same number of values"),
+        ("9007199254740986 + bar_index", "cannot give an int of 2^53"),
+    ] {
+        if expression.contains("high") {
+            let key = "security_lower_tf/syminfo.tickerid/60/High";
+            let rows = data.security_lower_tf_data.get_mut(key).expect("rows");
+            rows[20].push(1.0);
+        }
+        let program = program(expression);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        assert!(
+            reference.errors[0].message.contains(message),
+            "{:?}",
+            reference.errors
+        );
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(
+            assert_agrees(&reference, &chart, expression),
+            Agreement::Stopped
+        );
+    }
+    let program = program("ta.ema(close, 3)");
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let (mut finished, mut stopped) = (0, 0);
+    let mut check = |options: &RunOptions| {
+        let reference = run(&program, &data, options);
+        let chart = run_chart(&module, &program, &data, options);
+        match assert_agrees(&reference, &chart, &format!("{options:?}")) {
+            Agreement::Finished => finished += 1,
+            Agreement::Stopped | Agreement::HandedBack => stopped += 1,
+        }
+    };
+    for limit in (1..1_500).step_by(13) {
+        check(&RunOptions {
+            max_instructions_per_bar: limit,
+            ..RunOptions::default()
+        });
+        check(&RunOptions {
+            max_collection_elements: limit as usize,
+            ..RunOptions::default()
+        });
+    }
+    assert!(finished > 20 && stopped > 20, "{finished} and {stopped}");
+}
+
+/// The module without a host names the function.
+#[test]
+fn a_standalone_module_refuses_lower_tf_programs_by_name() {
+    use pinewasm_aot::{
+        compile_standalone_wasm_program_explained, StandaloneWasmBuildConfig,
+        StandaloneWasmModuleType, StandaloneWasmOptions,
+    };
+    for expression in ["close * 2", "bar_index", "close > open", "close"] {
+        let source = format!("//@version=6\nindicator(\"Rows\")\nx = request.security_lower_tf(syminfo.tickerid, \"1\", {expression})\nplot(x.size())\n");
+        let failure = compile_standalone_wasm_program_explained(
+            &compile_csil(&source),
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Indicator,
+            },
+            &StandaloneWasmBuildConfig::default(),
+        )
+        .expect_err("the rows need a host");
+        let refusal = failure.eligibility().expect("eligibility refusal");
+        let features: Vec<&str> = refusal.host_features().iter().map(AsRef::as_ref).collect();
+        assert!(
+            features.contains(&"request.security_lower_tf"),
+            "{source} {features:?}"
+        );
+    }
+}
+
 /// Requested expressions that run as programs of their own: the module asks its
 /// host for each, so both engines give the same values and spend the same.
 #[test]

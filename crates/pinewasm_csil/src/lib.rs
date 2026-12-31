@@ -479,7 +479,8 @@ pub struct CsilProgram {
     #[serde(default)]
     pub object_types: Vec<ObjectTypeDecl>,
     /// Requested expressions that run as programs of their own, indexed by the
-    /// `program` operand of `READ_REQUEST_PROGRAM`. Requires runtime ABI 5.
+    /// `program` operand of `READ_REQUEST_PROGRAM` and `READ_LOWER_TF_PROGRAM`.
+    /// Requires runtime ABI 5.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_programs: Vec<RequestProgram<CsilProgram>>,
     /// `functions[0]` is `main`, executed once per bar. User functions are
@@ -1207,6 +1208,19 @@ pub enum CsilInstr {
     ReadDynamicSecurity {
         spec: pinewasm_hir::DynamicSecurity,
     },
+
+    /// Build and push an array of the `request.security_lower_tf` values for an
+    /// `expression` that is a program of its own: entry `program` of
+    /// [`CsilProgram::request_programs`] runs over the lower-timeframe bars that the
+    /// host supplies ([`pinewasm_hir::RequestProgram::intrabars`]), and the array has
+    /// the values of its plot number `output` on those in the current chart bar.
+    /// The elements have the output's declared type. Without the bars the array is
+    /// empty. Metering: 1 unit and one for each element, plus what the run itself
+    /// cost when it is first read.
+    ReadLowerTfProgram {
+        program: u32,
+        output: u32,
+    },
 }
 
 // Each instruction of a program takes the room of the largest one, and the limits on
@@ -1287,6 +1301,7 @@ impl CsilInstr {
             | CsilInstr::ReadRequest { .. }
             | CsilInstr::BuildFootprint { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }
+            | CsilInstr::ReadLowerTfProgram { .. }
             | CsilInstr::ReadPivotLevels { .. }
             | CsilInstr::ReadTimeTf { .. }
             | CsilInstr::WindowMean { .. } => Fixed { pops: 0, pushes: 1 },

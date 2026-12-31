@@ -1155,12 +1155,19 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
                 bad(format!("input {} is not input {id} of the script", own.id));
             }
         }
+        let intrabars = request.intrabars.as_ref();
+        let allowed = |instr: &CsilInstr| {
+            request_program_allows(instr) && !(intrabars.is_some() && needs_bar_time(child, instr))
+        };
         let mut code = child.functions.iter().flat_map(|function| &function.code);
-        if let Some(instr) = code.find(|instr| !request_program_allows(instr)) {
+        if let Some(instr) = code.find(|instr| !allowed(instr)) {
             bad(format!(
                 "may not contain {}",
                 crate::text::render_instr(instr)
             ));
+        }
+        if let Some(problem) = intrabars.and_then(intrabar_problem) {
+            bad(problem);
         }
         if errors.len() > before {
             continue;
@@ -1182,6 +1189,12 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
         }
         fractional[index] = Some(crate::fraction::fractional_outputs(request));
     }
+    let code = program.functions.iter().flat_map(|function| &function.code);
+    for index in read_the_other_way(code, &program.request_programs) {
+        errors.push(ValidationError::Header(format!(
+            "request program {index}: a read of it is for the other kind of request"
+        )));
+    }
     // A read that hides a fraction would lose it in a compiled module.
     let code = program.functions.iter().flat_map(|function| &function.code);
     for index in misread_programs(code, &fractional) {
@@ -1189,6 +1202,58 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
             "request program {index}: a read does not say whether its output may hold a fraction"
         )));
     }
+}
+
+/// What is wrong with the names that the entries of the host's table are made of.
+fn intrabar_problem(feed: &pinewasm_hir::IntrabarFeed) -> Option<String> {
+    use pinewasm_hir::BuiltinSeries::{SyminfoTicker, SyminfoTickerid};
+    let own = [SyminfoTicker, SyminfoTickerid].map(pinewasm_hir::BuiltinSeries::name);
+    if !own.contains(&feed.symbol.as_str()) {
+        return Some("its lower-timeframe bars are not those of the chart's symbol".into());
+    }
+    let checked = pinewasm_hir::check_script_timeframe(&feed.timeframe);
+    checked
+        .err()
+        .map(|error| format!("its lower-timeframe bars: {error}"))
+}
+
+/// Whether `instr` of `child` works from the time of its bar, which the host does not
+/// supply for lower-timeframe bars.
+fn needs_bar_time(child: &CsilProgram, instr: &CsilInstr) -> bool {
+    match instr {
+        CsilInstr::ReadBuiltin { source, .. } | CsilInstr::ReadBuiltinDynamic { source } => {
+            source.needs_bar_time()
+        }
+        CsilInstr::CallPure { func, .. } => func.needs_bar_time(),
+        CsilInstr::ReadTimeTf { .. } => true,
+        CsilInstr::CallTa { state } => {
+            let state = child.ta_states.get(*state as usize);
+            state.is_some_and(|state| {
+                let lanes = state.func.feed_lanes(&state.params);
+                lanes.contains(&pinewasm_hir::FeedLane::Time)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The request programs that some read in `code` takes for one of the other kind: a
+/// `request.security_lower_tf` expression has the bars that it runs on, and a
+/// `request.security` expression gets them from its read.
+fn read_the_other_way<'a>(
+    code: impl Iterator<Item = &'a CsilInstr>,
+    programs: &[crate::RequestProgram<CsilProgram>],
+) -> std::collections::BTreeSet<usize> {
+    let other = |instr: &CsilInstr| {
+        let (program, lower) = match instr {
+            CsilInstr::ReadRequestProgram { program, .. } => (*program as usize, false),
+            CsilInstr::ReadLowerTfProgram { program, .. } => (*program as usize, true),
+            _ => return None,
+        };
+        let request = programs.get(program)?;
+        (request.intrabars.is_some() != lower).then_some(program)
+    };
+    code.filter_map(other).collect()
 }
 
 /// The request programs that some read in `code` says something else about than
@@ -1298,6 +1363,7 @@ fn request_program_allows(instr: &CsilInstr) -> bool {
                 | CsilInstr::ReadRequest { .. }
                 | CsilInstr::BuildFootprint { .. }
                 | CsilInstr::ReadSecurityLowerTf { .. }
+                | CsilInstr::ReadLowerTfProgram { .. }
                 | CsilInstr::ReadPivotLevels { .. }
                 | CsilInstr::CallPivotPointLevels { .. }
                 | CsilInstr::FootprintRowByPrice
@@ -2687,6 +2753,7 @@ fn typed_pushes<T: TypedTables>(
         // `ta.pivot_point_levels(...)` build and push a handle (a Ref).
         CsilInstr::BuildFootprint { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
+        | CsilInstr::ReadLowerTfProgram { .. }
         | CsilInstr::ReadPivotLevels { .. }
         | CsilInstr::CallPivotPointLevels { .. } => vec![Ref],
         // `time(timeframe)` / `time_close(timeframe)` push the enclosing

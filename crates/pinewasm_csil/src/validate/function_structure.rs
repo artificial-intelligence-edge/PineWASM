@@ -359,6 +359,10 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
             program: index,
             output,
             ..
+        }
+        | CsilInstr::ReadLowerTfProgram {
+            program: index,
+            output,
         } if !request_output_in_range(program, *index, *output) => {
             issues.push(StructureIssue::RequestOutput {
                 program: *index,

@@ -690,6 +690,7 @@ mod tests {
             | I::ReadRequest { .. }
             | I::BuildFootprint { .. }
             | I::ReadSecurityLowerTf { .. }
+            | I::ReadLowerTfProgram { .. }
             | I::ReadPivotLevels { .. }
             | I::CallPivotPointLevels { .. }
             | I::ReadTimeTf { .. }

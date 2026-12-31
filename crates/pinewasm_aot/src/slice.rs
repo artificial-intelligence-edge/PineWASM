@@ -298,7 +298,8 @@ fn slot_read(instr: &CsilInstr) -> Option<usize> {
 fn erasable(program: &CsilProgram, instr: &CsilInstr) -> bool {
     match instr {
         CsilInstr::CallPure { func, .. } => !matches!(func, PureFunc::MathRandom),
-        CsilInstr::ReadRequestProgram { program: index, .. } => {
+        CsilInstr::ReadRequestProgram { program: index, .. }
+        | CsilInstr::ReadLowerTfProgram { program: index, .. } => {
             let mut code = crate::analysis::request_code(program, *index);
             code.all(|instr| !matches!(instr, CsilInstr::RuntimeError))
         }
