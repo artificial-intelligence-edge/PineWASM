@@ -18924,9 +18924,8 @@ fn log_and_alert_in_if_branch_only_record_when_branch_runs() {
 }
 
 #[test]
-fn logs_survive_realtime_rollback_while_alert_policy_is_unchanged() {
-    // Logs record all executions. The existing alert rollback policy remains
-    // separate, so this change leaves its stream and dedup rules unchanged.
+fn logs_survive_realtime_rollback_while_once_per_bar_alerts_fire_once() {
+    // Logs record all executions. A once-per-bar alert keeps the first message.
     let program = compile(
         "indicator(\"R\")\n\
          log.info(\"c={0}\", close)\n\
@@ -18956,13 +18955,16 @@ fn logs_survive_realtime_rollback_while_alert_policy_is_unchanged() {
     assert_eq!(outcome.logs[4].message, "c=14");
     assert!(outcome.logs[2..].iter().all(|entry| entry.bar == 2));
     // Alerts: one per historical bar + one for the realtime bar (deduped across
-    // its ticks by rollback + once-per-bar), = 3.
+    // its ticks by the retained once-per-bar marker), = 3.
     assert_eq!(outcome.alerts.len(), 3);
     assert_eq!(outcome.alerts[2].bar, 2);
 }
 
 #[path = "realtime_log_retention_tests.rs"]
 mod realtime_log_retention;
+
+#[path = "realtime_alert_retention_tests.rs"]
+mod realtime_alert_retention;
 
 // -- strategy() section ------------------------------------------------------
 

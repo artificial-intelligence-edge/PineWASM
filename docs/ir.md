@@ -723,8 +723,10 @@ dedups once per bar PER CALL SITE, keyed by the `ALERT` instruction's pc
 (a distinct `alert()` call is a distinct `ALERT` opcode); `freq_all` fires every call).
 `ALERT_CONDITION` pops `message` (top), `title`, then a bool `condition`, and
 appends an event only when `condition` is true (freq `once_per_bar_close`). All
-three push nothing; the `alerts` vector and the per-bar alert flag are
-snapshotted/restored for realtime rollback, while recorded `logs` survive it.
+three push nothing. Logs survive rollback. On an open realtime bar, fired
+alerts and their once-per-site markers survive later updates. Close-only calls
+wait for confirmation, and a further calculation on the closing tick replaces
+them. Replacing a committed bar restores its alert mark.
 **Metering:** `LOG` costs `argc` units. When an argument is an array, it also
 costs the length in bytes of the format and of the finished message, and each
 use of an array in the format costs its element count times (1 + the length of

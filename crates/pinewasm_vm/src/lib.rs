@@ -3415,8 +3415,9 @@ struct Vm {
     /// event, including those from rolled-back ticks.
     logs: Vec<LogEntry>,
     /// The recorded alert event stream, in creation order. Appended by
-    /// the `Alert`/`AlertCondition` ops; snapshotted/restored for realtime
-    /// rollback.
+    /// the `Alert` and `AlertCondition` ops. Replacing a committed bar
+    /// restores its original mark. Updates to the open bar keep all events,
+    /// except the close-only ones that `closing_alerts` lists.
     alerts: Vec<AlertEvent>,
     /// The program counters of the once-per-bar `alert()` call sites that have
     /// already fired on the current bar, keyed by instruction offset (each
@@ -3426,6 +3427,11 @@ struct Vm {
     /// while two distinct `alert()`
     /// calls each fire. Reset at each bar's start.
     alert_fired_sites: HashSet<usize>,
+    /// The close-only alerts of the current calculation of a closing realtime
+    /// tick: the index of each event in `alerts` and its call site. If the
+    /// script calculates again on that tick, the rollback removes them, because
+    /// only the last calculation of the bar reports close-only alerts.
+    closing_alerts: Vec<(usize, usize)>,
     /// The strategy broker emulator, present only for strategy scripts.
     /// The `Order` opcode places orders into it; the bar loop drives its fill
     /// engine and per-bar equity recording. `None` for indicator scripts.
@@ -3973,8 +3979,9 @@ pub(crate) mod vm_rollback {
     }
 
     /// The non-cell half of [`restore_state`]: TA engines, random draws,
-    /// heap, drawings and alert state. Log events survive rollback; the
-    /// alert rollback and once-per-bar dedup policies remain unchanged.
+    /// heap, drawings and alert state. The caller holds live alert events
+    /// and their once-per-bar markers outside this restore while a realtime
+    /// bar is active.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_non_cell_state<T, Ta: Clone, H, D: Clone, S: Clone, A>(
         ta_state: &mut Ta,
@@ -6350,6 +6357,7 @@ impl Vm {
             logs: Vec::new(),
             alerts: Vec::new(),
             alert_fired_sites: HashSet::new(),
+            closing_alerts: Vec::new(),
             fill_recalculation_price: None,
             broker: strategy_info.as_ref().map(|strategy| {
                 Broker::new_with_symbol(
@@ -16895,6 +16903,20 @@ impl Vm {
             &self.user_slots,
         )
         .map_err(|error| self.heap_restore_error(bar, error))?;
+        // Once a live event fires, restoring the script on the next tick
+        // or after a fill must keep both the stream and its once-per-bar
+        // markers. Close-only alerts are the exception: the calculation that
+        // follows replaces them. A committed bar replacement still uses its
+        // saved mark.
+        if self.realtime_active {
+            self.drop_closing_alerts();
+        }
+        let fired = self.realtime_active.then(|| {
+            (
+                std::mem::take(&mut self.alerts),
+                std::mem::take(&mut self.alert_fired_sites),
+            )
+        });
         vm_rollback::restore_state(
             &self.program.series_slots,
             self.slot_mask,
@@ -16914,6 +16936,10 @@ impl Vm {
             &snap.base,
             restored_heap,
         );
+        if let Some((alerts, sites)) = fired {
+            self.alerts = alerts;
+            self.alert_fired_sites = sites;
+        }
         self.dynamic_ema.clone_from(&snap.dynamic_ema);
         self.sma.clone_from(&snap.sma);
         self.pivot_states.clone_from(&snap.pivot_states);
@@ -16923,6 +16949,25 @@ impl Vm {
         self.seeded_draws.rewind(bar);
         self.restore_historical_aliases();
         Ok(())
+    }
+
+    /// Remove the close-only alerts of the calculation that a rollback
+    /// discards, and unmark their call sites. The other alerts keep their
+    /// order. Reads only the events since the first removed one, all of which
+    /// that calculation recorded.
+    fn drop_closing_alerts(&mut self) {
+        let Some(&(first, _)) = self.closing_alerts.first() else {
+            return;
+        };
+        let mut removed = self.closing_alerts.iter().map(|&(at, _)| at).peekable();
+        for (index, event) in (first..).zip(self.alerts.split_off(first)) {
+            if removed.next_if_eq(&index).is_none() {
+                self.alerts.push(event);
+            }
+        }
+        for (_, site) in self.closing_alerts.drain(..) {
+            self.alert_fired_sites.remove(&site);
+        }
     }
 
     /// Whether a table deletion must journal the prior-bar slot cells it
@@ -17268,8 +17313,8 @@ impl Vm {
                         // Re-running the last committed bar from its start.
                         // Its committed state already holds the bar's effects
                         // (spent `math.random` draws, TA samples, drawings,
-                        // alerts), so restore the start exactly as a later
-                        // tick rolls back. `varip` cells and the heap graph
+                        // alerts), so restore the original bar-start mark
+                        // before opening a new realtime frame. `varip` cells and the heap graph
                         // they name stay as committed and keep counting every
                         // execution.
                         self.restore(bar, snapshot)?;
@@ -17331,10 +17376,10 @@ impl Vm {
                             }
                         }
                     }
-                    // A newly opened realtime bar resets the once-per-bar alert
-                    // dedup, captured in the snapshot so per-tick rollback restores
-                    // it consistently.
+                    // Reset alert sites on append or replacement. A later
+                    // update to this open bar keeps the sites that fired.
                     self.alert_fired_sites.clear();
+                    self.closing_alerts.clear();
                     self.realtime_alias_undo.clear();
                     let snapshot = match committed_start {
                         Some(snapshot) => snapshot,
@@ -18397,6 +18442,7 @@ impl Vm {
             logs: std::mem::take(&mut st.logs),
             alerts: std::mem::take(&mut st.alerts),
             alert_fired_sites: std::mem::take(&mut st.alert_fired_sites),
+            closing_alerts: Vec::new(),
             broker: st.broker.take(),
             fill_recalculation_price: None,
             security_memo: std::mem::take(&mut st.security_memo),

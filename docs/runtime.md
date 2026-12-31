@@ -2077,7 +2077,10 @@ current-bar cell of every **non-`varip`** user slot, the per-slot `written`
 flags, every plot/color current-bar cell, every TA engine state, the bar-start
 collection heap, live drawing registry, alert-dedup set, and the `math.random`
 draw counter. Rollback restores these while retaining the heap graph named by
-`varip` cells. The start a re-run restores is the same snapshot, kept after
+`varip` cells. An update to an open bar also keeps the alerts that have fired
+and the alert-dedup set; only a re-run of a committed bar restores them. When
+the script calculates again on the closing tick, the close-only alerts of the
+calculation before it are removed (**Fired alerts**, below). The start a re-run restores is the same snapshot, kept after
 the bar commits, plus for a strategy a broker checkpoint. The checkpoint
 clones the live state of the bar's start: the pending orders, exit recipes
 and open lots, the risk rules, and the fixed-size metrics, risk counters and
@@ -2112,14 +2115,30 @@ setting. There is no structural sharing.
 **Log observations.** Recorded `log.*()` events remain in creation order,
 including messages from non-closing realtime ticks. Rollback does not remove
 those observations when it restores script state. One-shot realtime runs and
-persistent incremental sessions use the same retention policy. The existing
-alert rollback/dedup policy is separate and is not changed by log retention.
+persistent incremental sessions use the same retention policy.
 String-allocation and event-entry memory limits still constrain cumulative
 log growth; a failed append leaves previously recorded events intact.
 The regressions in `crates/pinewasm_vm/src/realtime_log_retention_tests.rs`
 check complete event contents and ordering, state/drawing rollback, and
 resource stops. The current log retention policy is covered by these tests
 and compares complete outcomes.
+
+**Fired alerts.** The VM keeps fired script alerts across updates to an open
+realtime bar, in execution order. On these updates, `alert.freq_all` records every call, including
+identical messages. Each `alert.freq_once_per_bar` call site keeps its first
+message. `alert.freq_once_per_bar_close` and true `alertcondition()` sites
+fire once per site on the update that closes the bar. A strategy can calculate
+more than once on that update, after order fills. Only its last calculation
+reports close-only alerts, as on a historical bar: each new calculation first
+removes those of the one before it. If a call does not occur in the last
+calculation, its alert is not reported. The other alerts of all calculations
+stay. A new bar resets the sites. Explicitly replacing a
+committed bar first removes that bar's old alerts, then starts its replacement
+from the same per-bar marker. Order-fill alerts still come from the broker,
+after script alerts on the same bar. Event bytes and string bytes remain
+charged across rollbacks, also for a close-only alert that a later calculation
+removes. A failed reservation leaves earlier events intact.
+See `crates/pinewasm_vm/src/realtime_alert_retention_tests.rs`.
 
 **What rollback does not restore.** The run's cumulative meters are not part
 of the snapshot: the runtime string bytes counted against

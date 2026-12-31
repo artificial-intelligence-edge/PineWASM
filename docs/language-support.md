@@ -1658,8 +1658,8 @@ when first reached with a true condition, then remains inactive after that
 execution commits. Ordinary realtime rollback also restores the activation:
 an open-bar execution can run again on the next update, and only an
 execution committed on the closing update deactivates it for later bars.
-Effects retain their own policies: `varip` changes and emitted logs survive
-the rollback. A new run starts with fresh activation flags.
+Effects retain their own policies: `varip` changes, emitted logs and fired
+alerts survive the rollback. A new run starts with fresh activation flags.
 
 The [compiler tests](../crates/pinewasm_compiler/tests/once.rs) cover omitted,
 delayed and nested conditions, independent helper call sites, run resets,
