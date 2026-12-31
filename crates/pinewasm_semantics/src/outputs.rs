@@ -408,19 +408,16 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> Option<HirStmt> {
-        // The overloads are `log.*(message)` and `log.*(formatString, arg0, ...)`.
-        // Substitution arguments are positional-only, so a named argument can
-        // only be the sole one, under either overload's name.
-        let named_message = args.len() == 1
-            && args[0]
-                .name
-                .as_ref()
-                .is_some_and(|name| matches!(name.name.as_str(), "message" | "formatString"));
-        if args.is_empty() || (!named_message && args.iter().any(|a| a.name.is_some())) {
+        // The overloads are `log.*(message)` and `log.*(formatString, arg0, ...)`,
+        // so `message` can only name the sole argument.
+        let named_message = args
+            .iter()
+            .any(|arg| arg.name.as_ref().is_some_and(|name| name.name == "message"));
+        if args.is_empty() || (named_message && args.len() > 1) {
             self.error(
                 codes::E0204,
                 format!(
-                    "`log.{}` expects (formatString, ...) positional arguments",
+                    "`log.{}` expects (message) or (formatString, arg0, ...)",
                     level.member()
                 ),
                 span,
@@ -448,8 +445,20 @@ impl<'r> Analyzer<'r> {
             }
             return None;
         }
+        let first = if named_message {
+            "message"
+        } else {
+            "formatString"
+        };
+        let args = self.bind_repeated(
+            &format!("log.{}", level.member()),
+            &[first, "arg0"],
+            STR_FORMAT_MAX_ARGS as usize,
+            args,
+            span,
+        )?;
         // Format string: must be `string`.
-        let format = self.analyze_expr_expecting(&args[0].value, Some(&Type::String));
+        let format = self.analyze_expr_expecting(args[0], Some(&Type::String));
         if !format.ty.is_error() && format.ty != Type::String {
             self.error(
                 codes::E0205,
@@ -458,7 +467,7 @@ impl<'r> Analyzer<'r> {
                     level.member(),
                     format.ty.describe()
                 ),
-                args[0].value.span(),
+                args[0].span(),
                 "expected a format string",
             );
         }
@@ -466,7 +475,7 @@ impl<'r> Analyzer<'r> {
         // substitutions need separate runtime formatting support.
         let mut sub_args = Vec::with_capacity(args.len().saturating_sub(1));
         for a in &args[1..] {
-            let hir = self.analyze_expr(&a.value);
+            let hir = self.analyze_expr(a);
             let stringable = is_numeric(&hir.ty) || matches!(hir.ty, Type::Bool | Type::String);
             if !hir.ty.is_error() && !stringable {
                 self.error(
@@ -476,7 +485,7 @@ impl<'r> Analyzer<'r> {
                         level.member(),
                         hir.ty.describe()
                     ),
-                    a.value.span(),
+                    a.span(),
                     "expected a number, bool, or string",
                 );
             }

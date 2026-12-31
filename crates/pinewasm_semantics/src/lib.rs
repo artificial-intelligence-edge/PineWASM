@@ -56,11 +56,12 @@ use pinewasm_hir::{
     MarkerSize, ObjectTypeDecl, OhlcField, OrderKind, PlotColorRole, PlotDisplay, PlotInfo,
     PlotLineStyle, PlotSlot, PlotStyleKind, PureFunc, Qualifier, RequestFunc, SeriesSlot,
     StrategyInfo, Symbol, SymbolId, TaFunc, TaStateDecl, Text, Type, UnOp, UnsupportedVisualOption,
-    VisualInfo, VisualSlot, MAX_INPUT_ACTIVE_STRING_BYTES, STRATEGY_DECL_PARAMS,
-    STR_FORMAT_MAX_ARGS,
+    VisualInfo, VisualSlot, ARRAY_FROM_MAX_ARGS, MAX_INPUT_ACTIVE_STRING_BYTES,
+    STRATEGY_DECL_PARAMS, STR_FORMAT_MAX_ARGS,
 };
 use pinewasm_span::{codes, Diagnostic, Diagnostics, Span};
 use pinewasm_syntax as ast;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use ta_input_rows::TaInputRows;
@@ -1718,13 +1719,10 @@ impl<'r> Analyzer<'r> {
         args: &'a [ast::CallArg],
     ) -> Option<(Vec<Option<&'a ast::Expr>>, Vec<&'a ast::Expr>)> {
         let shapes = binder::arg_shapes(param_names, args);
-        // Positional arguments beyond the fixed parameter count: variadic
-        // functions (`math.max`, ...) legitimately repeat their last
-        // parameter, so these are appended to the dense list rather than
-        // dropped; a non-variadic callee's downstream arity check then reports
-        // the surplus. Overflow only happens for all-positional calls (a named
-        // argument cannot follow a positional-overflow one and still name a
-        // valid distinct parameter), which is exactly the variadic case.
+        // Positional arguments beyond the parameter count are returned rather
+        // than dropped, so that the caller's arity check reports the surplus.
+        // Functions that repeat their last parameter (`math.max`, ...) go
+        // through `bind_repeated`.
         match binder::bind_slots(param_names.len(), &shapes) {
             Ok(slots) => {
                 let bound = slots
@@ -1869,11 +1867,41 @@ impl<'r> Analyzer<'r> {
         let has_default: Vec<bool> = defaults.iter().map(Option::is_some).collect();
         match binder::bind(param_names.len(), &shapes, &has_default) {
             // Arguments and interior defaults form the dense positional list,
-            // with any variadic overflow at the end (empty for fixed-arity
-            // callees; a surplus there is caught by arity checking).
+            // with any surplus at the end for the arity check to report.
             Ok(choices) => Some(Self::dense_exprs(args, defaults, &choices)),
             Err(err) => {
                 self.report_bind_error(callee_name, param_names, args, callee_span, err);
+                None
+            }
+        }
+    }
+
+    /// Bind the arguments of a built-in whose last parameter repeats, up to
+    /// `max` arguments in total. Each argument has a name of its own
+    /// ([`repeated_param_name`]), and a name that leaves an earlier one out is
+    /// `E0204`. Only the first missing one is reported.
+    fn bind_repeated<'a>(
+        &mut self,
+        callee_name: &str,
+        param_names: &[&str],
+        max: usize,
+        args: &'a [ast::CallArg],
+        callee_span: Span,
+    ) -> Option<Vec<&'a ast::Expr>> {
+        if args.iter().all(|arg| arg.name.is_none()) {
+            return Some(args.iter().map(|arg| &arg.value).collect());
+        }
+        let names: Vec<_> = (0..max)
+            .map(|index| repeated_param_name(param_names, index))
+            .collect();
+        let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+        match binder::bind(max, &binder::arg_shapes(&names, args), &[]) {
+            Ok(choices) => Some(Self::dense_exprs(args, &[], &choices)),
+            Err(mut err) => {
+                if let binder::BindErr::Gaps(gaps) = &mut err {
+                    gaps.truncate(1);
+                }
+                self.report_bind_error(callee_name, &names, args, callee_span, err);
                 None
             }
         }
@@ -3460,6 +3488,19 @@ fn annotated_type_to_type(ty: ast::AnnotatedType) -> Type {
 /// Note attached to unresolved dotted names (`E0201`/`E0202`).
 const NAMESPACE_NOTE: &str =
     "namespaced built-ins look like `ta.sma(...)`; field access is not supported";
+
+/// The name of argument `index` of a built-in whose last parameter repeats. The
+/// language reference prints such parameters as `arg0, arg1, ...`, so the number
+/// of the last declared name counts on.
+fn repeated_param_name<'a>(declared: &[&'a str], index: usize) -> Cow<'a, str> {
+    if let Some(name) = declared.get(index) {
+        return Cow::Borrowed(name);
+    }
+    let last = declared.last().copied().unwrap_or_default();
+    let stem = last.trim_end_matches(|c: char| c.is_ascii_digit());
+    let first: usize = last[stem.len()..].parse().unwrap_or(0);
+    Cow::Owned(format!("{stem}{}", first + index + 1 - declared.len()))
+}
 
 /// How [`binder::arg_shapes`] reads a call argument: its name, compared with
 /// the parameter names.

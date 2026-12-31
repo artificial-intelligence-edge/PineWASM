@@ -25,7 +25,7 @@ impl<'r> Analyzer<'r> {
     ) -> HirExpr {
         // Collection names use the same documented parameter binding as scalar
         // built-ins. Preserve trailing omissions for each operation's existing
-        // default handling. Variadic array.from has a separate surface.
+        // default handling. `array.from` binds its repeated parameter itself.
         let normalized_args = if func != CollectionFunc::ArrayFrom
             && args.iter().any(|arg| arg.name.is_some())
         {
@@ -71,20 +71,6 @@ impl<'r> Analyzer<'r> {
                     .collect::<Vec<_>>(),
             )
         } else {
-            for arg in args {
-                if arg.name.is_some() {
-                    self.error(
-                        codes::E0235,
-                        format!("`{}` does not take named arguments", func.name()),
-                        arg.value.span(),
-                        "pass arguments positionally",
-                    );
-                    for a in args {
-                        let _ = self.analyze_expr(&a.value);
-                    }
-                    return self.error_expr(span);
-                }
-            }
             None
         };
         let args = normalized_args.as_deref().unwrap_or(args);
@@ -1571,15 +1557,19 @@ impl<'r> Analyzer<'r> {
             self.arity_error(func, "at most 255", args, span);
             return self.error_expr(span);
         }
+        let max = usize::from(ARRAY_FROM_MAX_ARGS);
+        let Some(args) = self.bind_repeated(func.name(), &["arg0"], max, args, span) else {
+            return self.error_expr(span);
+        };
         let mut checked: Vec<HirExpr> = Vec::with_capacity(args.len());
         let mut ok = true;
         for arg in args {
-            let hir = self.analyze_expr(&arg.value);
+            let hir = self.analyze_expr(arg);
             if hir.ty.is_text_format() {
                 self.error(
                     codes::E0234,
                     "array elements cannot have built-in text_format type",
-                    arg.value.span(),
+                    arg.span(),
                     "formatting constants are not string or numeric array elements",
                 );
                 ok = false;
@@ -1588,7 +1578,7 @@ impl<'r> Analyzer<'r> {
                 self.error(
                     codes::E0234,
                     "array elements cannot have built-in plot_display type",
-                    arg.value.span(),
+                    arg.span(),
                     "display constants are not string or numeric array elements",
                 );
                 ok = false;

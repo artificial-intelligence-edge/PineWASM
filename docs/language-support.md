@@ -424,7 +424,15 @@ Notes on the grammar:
   `alertcondition`'s `message` may skip `title`, a named `timezone` may skip
   `str.format_time`'s `format`, a single `log.*` argument may be named
   `message` or `formatString`, and the `footprint.*`/`volume_row.*`
-  accessors bind `id` (and `price`). `request.footprint` and a few bespoke
+  accessors bind `id` (and `price`). Functions that repeat their last parameter
+  bind the numbered names that the reference prints: `arg0`, `arg1`, ... in
+  `str.format`, `log.*` and `array.from`, and `number0`, `number1`, ... in
+  `math.max`, `math.min` and `math.avg`. So
+  `log.info(formatString = "{0}-{1}", arg0 = 1, arg1 = "x")` writes `1-x`. The
+  numbers count from 0 without a gap. The reference shows no call with these
+  names, so accepting them is *assumed*
+  ([`log_values_bind_by_numbered_name`](../crates/pinewasm_compiler/tests/v6_named_binding_completion.rs)).
+  `request.footprint` and a few bespoke
   host interfaces remain explicitly positional. The generic
   `array.new<UDT>`, `array.new<MyEnum>` and drawing array constructors bind
   `size` and `initial_value` by name
@@ -3026,7 +3034,7 @@ elements. This has three observable consequences:
 
 **Typed constructors:** `array.new_float(size = 0,
 initial = na)` and its `array.new_int`/`new_bool`/`new_string`/`new_color`
-siblings, plus `array.from(v0, v1, …)` with 1 to 255 arguments (`E0204`
+siblings, plus `array.from(arg0, arg1, …)` with 1 to 255 arguments (`E0204`
 outside that range). The element type is inferred from the arguments.
 Mixed int and float values widen to float. Mixed unrelated types give
 `E0234` ([boundary tests](../crates/pinewasm_compiler/tests/for_bounds.rs)).

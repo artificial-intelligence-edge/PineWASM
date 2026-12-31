@@ -1,9 +1,10 @@
 //! The built-ins that bind only positionally also accept their parameter
 //! names: the ten type casts (`x`), `timestamp` (each overload's names,
 //! including `dateString`), `alertcondition` (skipping `title` by name),
-//! `str.format_time` (skipping `format` by name), `log.*` (`message` or
-//! `formatString`) and the `footprint.*`/`volume_row.*` accessors (`id`,
-//! `price`). Every named form must behave exactly like its positional form,
+//! `str.format_time` (skipping `format` by name), `log.*` (`message`, or
+//! `formatString` with its values), the numbered names of the built-ins that
+//! repeat their last parameter (`arg0`, `number0`) and the
+//! `footprint.*`/`volume_row.*` accessors (`id`, `price`). Every named form must behave exactly like its positional form,
 //! and an unknown name is still rejected.
 use pinewasm_compiler::{compile, compile_and_run, CompileOptions, MarketData, RunOptions};
 
@@ -218,7 +219,203 @@ fn log_functions_accept_either_overload_name() {
          plot(close)",
     );
     assert_eq!(named.logs, positional.logs);
-    assert_rejected("log.info(text = \"x\")\nplot(close)", "E0204");
+    assert_rejected("log.info(text = \"x\")\nplot(close)", "E0228");
+}
+
+/// The messages of the log lines of the first bar.
+fn first_bar_logs(body: &str) -> Vec<String> {
+    let logs = assert_runs(body).logs;
+    let first = logs.iter().filter(|entry| entry.bar == 0);
+    first.map(|entry| entry.message.clone()).collect()
+}
+
+#[test]
+fn log_values_bind_by_numbered_name() {
+    for function in ["log.info", "log.warning", "log.error"] {
+        let messages = first_bar_logs(&format!(
+            "{function}(formatString = \"{{0}}-{{1}}\", arg0 = 1, arg1 = \"x\")\n\
+             {function}(\"{{0}}-{{1}}\", arg0 = 2, arg1 = \"y\")\n\
+             {function}(\"{{0}}-{{1}}\", 3, arg1 = true)\n\
+             {function}(arg1 = 5, formatString = \"{{0}}-{{1}}\", arg0 = 4)\n\
+             {function}(\"{{0}}\", arg0 = close)\n\
+             plot(close)"
+        ));
+        assert_eq!(
+            messages,
+            ["1-x", "2-y", "3-true", "4-5", "11"],
+            "{function}"
+        );
+    }
+}
+
+#[test]
+fn str_format_values_bind_by_numbered_name() {
+    let messages = first_bar_logs(
+        "log.info(str.format(\"{0}-{1}\", arg0 = 1, arg1 = \"x\"))\n\
+         log.info(str.format(arg2 = 3, arg0 = 1, formatString = \"{2}{1}{0}\", arg1 = 2))\n\
+         log.info(str.format(\"{0}{1}{2}\", 7, 8, arg2 = 9))\n\
+         log.info(str.format(\"{0}\", arg = 6))\n\
+         plot(close)",
+    );
+    assert_eq!(messages, ["1-x", "321", "789", "6"]);
+}
+
+#[test]
+fn numeric_and_array_values_bind_by_numbered_name() {
+    let messages = first_bar_logs(
+        "log.info(str.tostring(math.max(number0 = 1, number1 = 2, number2 = 3)))\n\
+         log.info(str.tostring(math.min(5, 4, number3 = 2, number2 = 3)))\n\
+         log.info(str.tostring(math.avg(1, number1 = 2, number2 = 6)))\n\
+         log.info(str.tostring(array.from(arg0 = 1, arg1 = 2)))\n\
+         log.info(str.tostring(array.from(arg2 = 3, arg1 = 2, arg0 = 1.5)))\n\
+         log.info(str.tostring(array.from(7, 8, arg2 = 9)))\n\
+         plot(close)",
+    );
+    assert_eq!(
+        messages,
+        ["3", "2", "3", "[1, 2]", "[1.5, 2, 3]", "[7, 8, 9]"]
+    );
+}
+
+#[test]
+fn numbered_names_compile_to_the_positional_form() {
+    for (named, positional) in [
+        (
+            "log.info(formatString = \"{0}{1}\", arg1 = high, arg0 = close)",
+            "log.info(\"{0}{1}\", close, high)",
+        ),
+        (
+            "plot(str.length(str.format(\"{0}{1}\", arg1 = high, arg0 = close)))",
+            "plot(str.length(str.format(\"{0}{1}\", close, high)))",
+        ),
+        (
+            "plot(math.max(open, number2 = high, number1 = close))",
+            "plot(math.max(open, close, high))",
+        ),
+        (
+            "plot(array.size(array.from(arg1 = high, arg0 = close)))",
+            "plot(array.size(array.from(close, high)))",
+        ),
+    ] {
+        let csil = |body: &str| {
+            let body = format!("{body}\nplot(close)");
+            let result = compile(&source(&body), CompileOptions::all());
+            assert!(result.success, "{body}\n{:?}", result.diagnostics);
+            let text = result.csil_text.expect("CSIL text");
+            // Each line ends with the source range, which differs.
+            let code = text.lines().map(|line| line.split(" ; ").next().unwrap());
+            code.map(str::trim_end).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(csil(named), csil(positional), "{named}");
+    }
+}
+
+/// Named values run in the order of the parameters, like all named arguments.
+#[test]
+fn numbered_values_run_in_parameter_order() {
+    let messages = first_bar_logs(
+        "array<string> seen = array.new<string>()\n\
+         note(string label) =>\n\
+         \x20   array.push(seen, label)\n\
+         \x20   label\n\
+         log.info(arg1 = note(\"c\"), arg0 = note(\"b\"), formatString = note(\"a\") + \"{0}{1}\")\n\
+         text = str.format(arg1 = note(\"f\"), arg0 = note(\"e\"), formatString = note(\"d\") + \"{0}{1}\")\n\
+         letters = array.from(arg1 = note(\"h\"), arg0 = note(\"g\"))\n\
+         log.info(text + array.join(letters, \"\"))\n\
+         log.info(array.join(seen, \"\"))\n\
+         plot(close)",
+    );
+    assert_eq!(messages, ["abc", "defgh", "abcdefgh"]);
+}
+
+fn error_messages(body: &str) -> Vec<String> {
+    let result = compile(&source(body), CompileOptions::default());
+    let errors = result.diagnostics.iter().filter(|d| d.is_error());
+    errors
+        .map(|d| format!("{} {}", d.code.as_deref().unwrap_or_default(), d.message))
+        .collect()
+}
+
+#[test]
+fn numbered_names_must_be_consecutive_known_and_unique() {
+    for (call, expected) in [
+        (
+            "log.info(\"{1}\", arg1 = 1)",
+            "E0204 `log.info` is missing a value for parameter `arg0`",
+        ),
+        // Only the first missing value is reported.
+        (
+            "log.info(\"{5}\", 1, arg5 = 1)",
+            "E0204 `log.info` is missing a value for parameter `arg1`",
+        ),
+        (
+            "log.error(arg0 = 1)",
+            "E0204 `log.error` is missing a value for parameter `formatString`",
+        ),
+        (
+            "log.info(\"{0}\", 1, arg0 = 2)",
+            "E0228 `log.info` argument `arg0` is bound more than once",
+        ),
+        (
+            "log.info(\"{0}\", arg00 = 1)",
+            "E0228 `log.info` has no parameter named `arg00`",
+        ),
+        // A format string and 31 values are the limit.
+        (
+            "log.info(\"{0}\", arg31 = 1)",
+            "E0228 `log.info` has no parameter named `arg31`",
+        ),
+        (
+            "log.warning(message = \"{0}\", arg0 = 1)",
+            "E0204 `log.warning` expects (message) or (formatString, arg0, ...)",
+        ),
+        (
+            "log.info(message = \"a\", formatString = \"b\")",
+            "E0204 `log.info` expects (message) or (formatString, arg0, ...)",
+        ),
+        (
+            "log.info(\"{1}\", arg0 = 1, arg1 = color.red)",
+            "E0205 `log.info` substitution argument must be a scalar value, found color",
+        ),
+        (
+            "x = str.format(\"{1}\", arg1 = 1)",
+            "E0204 `str.format` is missing a value for parameter `arg0`",
+        ),
+        (
+            "x = str.format(\"{0}\", arg0 = 1, arg0 = 2)",
+            "E0228 `str.format` argument `arg0` is bound more than once",
+        ),
+        (
+            "x = str.format(\"{0}\", arg0 = 1, arg = 2)",
+            "E0228 `str.format` has no parameter named `arg0`",
+        ),
+        (
+            "x = str.format(\"{1}\", arg0 = 1, arg1 = color.red)",
+            "E0205 `str.format` argument `arg1` must be int, float, bool, or string, found color",
+        ),
+        (
+            "x = math.max(1, 2, number3 = 3)",
+            "E0204 `math.max` is missing a value for parameter `number2`",
+        ),
+        (
+            "x = math.max(1, 2, number10 = 3)",
+            "E0228 `math.max` has no parameter named `number10`",
+        ),
+        (
+            "x = math.max(1, 2, \"3\")",
+            "E0205 `math.max` argument `number2` must be int or float, found string",
+        ),
+        (
+            "x = array.from(arg1 = 1)",
+            "E0204 `array.from` is missing a value for parameter `arg0`",
+        ),
+        (
+            "x = array.from(value = 1)",
+            "E0228 `array.from` has no parameter named `value`",
+        ),
+    ] {
+        assert_eq!(error_messages(&format!("{call}\nplot(close)")), [expected]);
+    }
 }
 
 #[test]
