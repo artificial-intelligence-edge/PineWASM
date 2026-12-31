@@ -12850,6 +12850,11 @@ impl Vm {
             }
             F::ArrayStandardize => {
                 let xs = self.numeric_elements(h);
+                // With no observations the result is a fresh empty array.
+                // A nonempty constant sample still keeps its original shape.
+                if xs.is_empty() {
+                    return self.alloc_float_array(Vec::new(), pc);
+                }
                 let m = mean(&xs);
                 let sd = variance(&xs).sqrt();
                 let items: Vec<Value> = match self.heap.get(h) {
@@ -13207,7 +13212,7 @@ impl Vm {
                 else {
                     return Some(0);
                 };
-                if target.is_empty() || rep.len() <= target.len() {
+                if rep.len() <= target.len() {
                     Some(source.len())
                 } else {
                     // Input bytes are charged before this scan. The exact
@@ -13231,12 +13236,11 @@ impl Vm {
                     return Some(0);
                 };
                 let occurrence = match args.get(3) {
-                    Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                    Some(Value::Int(n)) if *n >= 0 => usize::try_from(*n).unwrap_or(usize::MAX),
                     Some(Value::Float(n)) if *n >= 0.0 => *n as usize,
                     _ => return Some(source.len()),
                 };
-                let found =
-                    !target.is_empty() && source.match_indices(target).nth(occurrence).is_some();
+                let found = source.match_indices(target).nth(occurrence).is_some();
                 Some(if found {
                     source
                         .len()
