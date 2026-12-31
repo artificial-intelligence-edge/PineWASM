@@ -567,6 +567,13 @@ fn an_indicator_needs_only_the_entries_that_it_reads() {
         ("bar_index", "Close"),
         ("1.5", "Close"),
         ("input.source(low) * 1", "Low"),
+        // A source that the call leaves out is a price that it reads.
+        ("ta.highest(1)", "High"),
+        ("ta.highestbars(1)", "High"),
+        ("ta.pivothigh(1, 0)", "High"),
+        ("ta.lowest(1)", "Low"),
+        ("ta.lowestbars(1)", "Low"),
+        ("ta.pivotlow(1, 0)", "Low"),
     ] {
         let needed: Vec<&str> = needed.split(' ').collect();
         let entries = |without: Option<&str>| -> Vec<(&str, &[&[f64]])> {
@@ -641,6 +648,56 @@ plot(bools.last() ? 1 : 0)";
     assert!(error.message.starts_with(start), "{}", error.message);
     let float = "x = L(float(bar_index == 4 ? 9007199254740992 : bar_index))\nplot(x.size())";
     run(float, &chart, &options);
+}
+
+/// The parts of `source` that a warning says lose their fraction.
+fn dropped_fractions(source: &str) -> Vec<String> {
+    let result = compile(source, CompileOptions::default());
+    assert!(result.success, "{source}\n{:?}", result.diagnostics);
+    let warnings = result.diagnostics.iter();
+    let warnings = warnings.filter(|warning| warning.code.as_deref() == Some("W0012"));
+    let parts = warnings.map(|warning| {
+        assert!(warning.notes[0].contains("`float(x)`"), "{warning:?}");
+        let span = warning.labels[0].span;
+        source[span.start as usize..span.end as usize].to_owned()
+    });
+    parts.collect()
+}
+
+/// An int array holds whole parts. The script is told where that can change a value.
+#[test]
+fn a_dropped_fraction_is_a_warning() {
+    for (code, expected) in [
+        ("x = L(bar_index / 2)\nplot(x.size())", &["bar_index / 2"][..]),
+        ("x = L(7 / 2)\nplot(x.size())", &["7 / 2"]),
+        ("n = input.int(7)\nx = L(n / 2 + 1)\nplot(x.size())", &["n / 2 + 1"]),
+        (
+            "wins = 0\nwins := close > open ? nz(wins[1]) + 1 : nz(wins[1])\nratio = wins / (bar_index + 1)\nx = L(ratio)\nplot(x.size())",
+            &["ratio"],
+        ),
+        ("x = L(close > open ? nz(bar_index / 2) : 0)\nplot(x.size())", &["close > open ? nz(bar_index / 2) : 0"]),
+        ("x = L(fixnan(bar_index / 2))\nplot(x.size())", &["fixnan(bar_index / 2)"]),
+        (
+            "[a, b, c] = L([bar_index, bar_index / 3, close / 3])\nplot(a.size() + b.size() + c.size())",
+            &["bar_index / 3"],
+        ),
+        // One place is reported once, also if the function runs for two calls.
+        ("half(n) => L(bar_index / n)\nplot(half(2).size() + half(3).size())", &["bar_index / n"]),
+        ("s = 0\nfor i = 1 to 3\n    s += L(bar_index / 2).size()\nplot(s)", &["bar_index / 2"]),
+        // The fraction stays, or it is not part of the result.
+        ("x = L(float(bar_index / 2))\nplot(x.size())", &[]),
+        ("x = L(bar_index / 2.0)\nplot(x.size())", &[]),
+        ("float v = bar_index / 2\nx = L(v)\nplot(x.size())", &[]),
+        ("x = L(int(bar_index / 2))\nplot(x.size())", &[]),
+        ("x = L(math.round(bar_index / 2))\nplot(x.size())", &[]),
+        ("x = L(bar_index / 2 > 1)\nplot(x.size())", &[]),
+        ("x = L(close[bar_index / 2])\nplot(x.size())", &[]),
+        ("x = L(bar_index * 3 % 2)\nplot(x.size() / 2)", &[]),
+        // `request.security` keeps the fraction.
+        ("plot(request.security(syminfo.tickerid, \"1D\", bar_index / 2))", &[]),
+    ] {
+        assert_eq!(dropped_fractions(&source(code)), expected, "{code}");
+    }
 }
 
 #[test]
@@ -855,6 +912,26 @@ fn a_loop_can_request_what_it_does_not_change() {
         let values = plots(&run(code, &chart, &RunOptions::default()));
         assert_eq!(values[0], expected.map(Some), "{code}");
     }
+}
+
+/// Unlike a tree of `request.security`, a calculation here never keeps the value that a
+/// variable had before the loop.
+#[test]
+fn a_loop_cannot_request_what_it_changes() {
+    let changed =
+        "float s = 0\nint k = 2\nfor i = 1 to 3\n    s += L(close * k).size()\n    k += 1\nplot(s)";
+    assert_eq!(
+        refusal(changed),
+        "uses `k`, which changes in the loop around the call"
+    );
+    let end = source("float s = 0\nfor i = 1 to L(close * 2).size()\n    s += 1\nplot(s)");
+    let errors = errors(&end);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, "E0246");
+    assert_eq!(
+        errors[0].1,
+        "`request.security_lower_tf` cannot evaluate this expression in the end of a `for`"
+    );
 }
 
 /// The calculation has every row, whichever chart bars run the call.
@@ -1216,6 +1293,31 @@ fn rows_spend_the_limits_of_the_script() {
             let [few, many] = [1_000, 3_000].map(|rows| least(&program, &chart(rows), kind, set));
             assert!(many - few >= 2_000 * each, "{kind:?} of {code}: {few} and {many}");
         }
+    }
+    // The rows of all chart bars count on one of them, and the message says so.
+    let looped = program(&source("f() =>\n    s = 0.0\n    for i = 0 to 50\n        s += nz(close[i])\n    s\nx = L(f())\nplot(x.size())"));
+    let light = program(&source("x = L(close * 2)\nplot(x.size())"));
+    for (kind, bar, run) in [
+        (RuntimeErrorKind::InstructionLimitExceeded, 10_000, u64::MAX),
+        (
+            RuntimeErrorKind::RunInstructionLimitExceeded,
+            u64::MAX,
+            10_000,
+        ),
+        (RuntimeErrorKind::InstructionLimitExceeded, 100, u64::MAX),
+    ] {
+        let options = RunOptions {
+            max_instructions_per_bar: bar,
+            max_instructions_per_run: run,
+            ..RunOptions::default()
+        };
+        let program = if bar == 100 { &light } else { &looped };
+        let errors = run_program(program, &chart(1_000), &options).runtime_errors;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!((errors[0].kind, errors[0].bar_index), (kind, Some(0)));
+        let end = "in the program of `request.security_lower_tf`: its first read runs the lower-timeframe bars of all chart bars";
+        assert!(errors[0].message.ends_with(end), "{errors:?}");
+        assert_eq!(errors[0].message.matches(end).count(), 1, "{errors:?}");
     }
     // Too many rows for the memory of the run stop it before any lane is built.
     let program = program(&source("x = L(close + hl2)\nplot(x.size())"));

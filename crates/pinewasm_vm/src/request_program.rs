@@ -927,7 +927,7 @@ impl Vm {
             let used = instructions.saturating_sub(run.vm.instructions_remaining);
             match ran {
                 Ok(()) => {
-                    self.charge_extra_work(budget, used, pc)?;
+                    self.charge_program(read, budget, used, pc)?;
                     return Ok(run);
                 }
                 // The kept runs share the memory of the script. This one may fit without
@@ -936,17 +936,33 @@ impl Vm {
                     if error.kind == RuntimeErrorKind::VmMemoryLimitExceeded
                         && (self.request_runs.give_up(given_up) || continued) =>
                 {
-                    self.charge_extra_work(budget, used, pc)?;
+                    self.charge_program(read, budget, used, pc)?;
                     given_up *= 2;
                 }
                 // The program's run limit is what this run has left, so running
                 // out of it is this run's own error, raised by the charge.
                 Err(error) if error.kind == RuntimeErrorKind::RunInstructionLimitExceeded => {
-                    self.charge_extra_work(budget, instructions.saturating_add(1), pc)?;
+                    self.charge_program(read, budget, instructions.saturating_add(1), pc)?;
                     return Err(self.request_program_error(error, read, pc));
                 }
                 Err(error) => return Err(self.request_program_error(error, read, pc)),
             }
+        }
+    }
+
+    /// Charge what the program of `read` used.
+    fn charge_program(
+        &mut self,
+        read: RequestProgramRead,
+        budget: &mut u64,
+        work: u64,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let request = &self.program.request_programs[read.program as usize];
+        if request.intrabars.is_some() {
+            self.charge_intrabars(budget, work, pc)
+        } else {
+            self.charge_extra_work(budget, work, pc)
         }
     }
 

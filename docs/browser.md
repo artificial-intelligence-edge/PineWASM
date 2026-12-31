@@ -491,6 +491,8 @@ Then supply the entry of every price that it reads:
 | `open`, `high`, `low`, `close`, `volume` | the entry of that price |
 | `hl2`, `hlc3`, `ohlc4`, `hlcc4` | its own entry, with the average already worked out |
 | an `input.source` | the entry of the chosen price |
+| `ta.highest`, `ta.highestbars` or `ta.pivothigh` without a source | `High` |
+| `ta.lowest`, `ta.lowestbars` or `ta.pivotlow` without a source | `Low` |
 | no price, such as `bar_index` | `Close` |
 | `ta.atr`, `ta.tr`, `ta.dmi`, `ta.supertrend`, `ta.sar`, `ta.wpr`, `ta.wad` | `High`, `Low`, `Close` |
 | `ta.kc`, `ta.kcw` | `High`, `Low`, `Close`; without `Close` if `useTrueRange` is `false` |

@@ -198,7 +198,8 @@ pub fn builtin_catalog() -> serde_json::Value {
 }
 
 use pinewasm_csil::{
-    dump_csil, lower_mir, lower_mir_validated, validate, validate_lowered, ValidationError,
+    dump_csil, fraction::fractional_outputs, lower_mir, lower_mir_validated, validate,
+    validate_lowered, CsilInstr, ValidationError,
 };
 #[doc(inline)]
 pub use pinewasm_hir::builtins::{
@@ -233,7 +234,7 @@ pub use pinewasm_vm::{
     MAX_INCREMENTAL_BARS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Which intermediate representations to render as debug text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -659,6 +660,7 @@ fn compile_stages(
         return result;
     }
     sw.timings.validate_ms = sw.lap();
+    result.diagnostics.extend(dropped_fractions(&program));
 
     if options.emit_csil {
         result.csil_text = Some(dump_csil(&program));
@@ -667,6 +669,38 @@ fn compile_stages(
     result.program = Some(program);
     result.success = true;
     result
+}
+
+/// A warning for each int of a `request.security_lower_tf` expression that can hold a
+/// fraction. Its array keeps the whole part, where a plot of it shows the fraction.
+fn dropped_fractions(program: &Program) -> Vec<Diagnostic> {
+    // A function has one program for each call of it, and they share their places.
+    let mut reported = HashSet::new();
+    let mut warnings = Vec::new();
+    for request in &program.request_programs {
+        if request.intrabars.is_none() {
+            continue;
+        }
+        let fractional = fractional_outputs(request);
+        let function = request.program.main();
+        for (instr, &span) in function.code.iter().zip(&function.source_map) {
+            let CsilInstr::PlotF64 { plot_slot } = instr else {
+                continue;
+            };
+            let dropped = fractional.get(*plot_slot as usize) == Some(&true);
+            if dropped && reported.insert(span) {
+                warnings.push(
+                    Diagnostic::warning(
+                        codes::W0012,
+                        "`request.security_lower_tf` returns an int array here, which drops the fraction of an uneven `int / int`",
+                    )
+                    .with_label(span, "this int can have a fraction")
+                    .with_note("request `float(x)` to keep the fraction, or `int(x)` if you want the whole part"),
+                );
+            }
+        }
+    }
+    warnings
 }
 
 /// Reject oversized library tables before building lookup maps or parsing a
@@ -928,7 +962,7 @@ fn resolve_library(
     by_path.insert(path.to_string(), idx);
 
     let mut functions: HashMap<String, Vec<pinewasm_syntax::FuncDef>> = HashMap::new();
-    let mut exported = std::collections::HashSet::new();
+    let mut exported = HashSet::new();
     let mut methods: Vec<pinewasm_syntax::FuncDef> = Vec::new();
     let mut globals: Vec<pinewasm_syntax::Stmt> = Vec::new();
     let mut types = Vec::new();
@@ -1014,8 +1048,6 @@ fn prune_library_globals(
     bodies: &[&pinewasm_syntax::FuncDef],
     globals: Vec<pinewasm_syntax::Stmt>,
 ) -> Vec<pinewasm_syntax::Stmt> {
-    use std::collections::HashSet;
-
     // A dotted read (`cfg.field`, `helper(x)`) depends on its head segment;
     // module globals are always plain names.
     fn head(name: &str) -> &str {

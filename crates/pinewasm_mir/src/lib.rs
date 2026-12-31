@@ -731,7 +731,7 @@ pub struct MirMetadata {
     /// fresh heap object.
     pub object_types: Vec<ObjectTypeDecl>,
     /// Requested expressions that run as programs of their own, indexed by
-    /// `ReadRequestProgram`'s `program` operand.
+    /// the `program` operand of `ReadRequestProgram` and `ReadLowerTfProgram`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_programs: Vec<RequestProgram<MirBody>>,
 }

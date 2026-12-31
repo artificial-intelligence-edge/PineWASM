@@ -171,9 +171,10 @@ pub const E0244: &str = "E0244";
 /// wrong arity, wrong receiver object type, or named arguments where the
 /// interface is positional.
 pub const E0245: &str = "E0245";
-/// `request.*` order-flow interface restriction (`request.footprint`):
-/// named arguments, or a symbol other than `syminfo.tickerid` (the chart's
-/// own feed).
+/// Restriction of a `request.*` function that only reads host data for the chart's
+/// own feed. `request.footprint`: named arguments, or a symbol other than
+/// `syminfo.tickerid`. `request.security_lower_tf`: another symbol, a timeframe that is
+/// not fixed, or an expression that cannot run on the lower-timeframe bars.
 pub const E0246: &str = "E0246";
 /// `ta.pivot_point_levels` pivot-system argument error: not a constant
 /// string literal, or not a supported system name.
@@ -245,3 +246,6 @@ pub const W0010: &str = "W0010";
 /// The `active` argument of an input reads a value that has no description
 /// for the host, so the input always stays enabled.
 pub const W0011: &str = "W0011";
+/// `request.security_lower_tf` puts an int that can hold a fraction (an uneven
+/// `int / int`) into an int array, which keeps its whole part.
+pub const W0012: &str = "W0012";

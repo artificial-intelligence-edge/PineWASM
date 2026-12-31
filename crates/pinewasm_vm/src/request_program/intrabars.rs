@@ -391,16 +391,16 @@ impl Vm {
             .map(|ran| ran.chart_bar);
         self.check_rows(&rows, seen.unwrap_or(0), &key, pc, budget)?;
         let compared = seen.map_or(0, |ran| rows.bars_in(ran));
-        self.charge_extra_work(budget, product([compared, rows.entries.len()]), pc)?;
+        self.charge_intrabars(budget, product([compared, rows.entries.len()]), pc)?;
         let kept = kept.filter(|run| run.goes_on_with(&rows));
 
         // Every value goes in and out once. A live tick reads those in its own bar.
-        self.charge_extra_work(budget, (self.bars - first) as u64, pc)?;
+        self.charge_intrabars(budget, (self.bars - first) as u64, pc)?;
         let counted = (first..rows.chart_bars).try_fold(0_usize, |sum, chart_bar| {
             sum.checked_add(rows.bars_in(chart_bar))
         });
         let copied = counted.unwrap_or(usize::MAX);
-        self.charge_extra_work(budget, product([copied, outputs]), pc)?;
+        self.charge_intrabars(budget, product([copied, outputs]), pc)?;
         let bytes = copied
             .checked_mul(outputs)
             .and_then(|values| values.checked_add(self.bars - first))
@@ -451,7 +451,7 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
         let work = product([rows.chart_bars.saturating_sub(from), rows.entries.len()]);
-        self.charge_extra_work(budget, work, pc)?;
+        self.charge_intrabars(budget, work, pc)?;
         let Some((chart_bar, [(one, own), (other, length)])) = rows.uneven(from) else {
             return Ok(());
         };
@@ -461,6 +461,23 @@ impl Vm {
             key(other)
         );
         Err(self.fail(RuntimeErrorKind::MalformedMarketData, message, pc))
+    }
+
+    /// Charge `work` of a program on lower-timeframe bars. The bars of the whole history
+    /// count on one chart bar, so the error says what used the limit.
+    pub(super) fn charge_intrabars(
+        &mut self,
+        budget: &mut u64,
+        work: u64,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let charged = self.charge_extra_work(budget, work, pc);
+        charged.map_err(|mut error| {
+            error.message.push_str(
+                " in the program of `request.security_lower_tf`: its first read runs the lower-timeframe bars of all chart bars",
+            );
+            error
+        })
     }
 
     /// The timeframe of a lower-timeframe request. A blank one is the chart's.
@@ -503,7 +520,7 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<Box<RequestProgramRun>, RuntimeError> {
-        self.charge_extra_work(budget, rows.history as u64, pc)?;
+        self.charge_intrabars(budget, rows.history as u64, pc)?;
         let bars = (0..rows.history).try_fold(0_usize, |sum, chart_bar| {
             sum.checked_add(rows.bars_in(chart_bar))
         });
@@ -529,7 +546,7 @@ impl Vm {
             ));
         }
         let bars = bars.unwrap_or(0);
-        self.charge_extra_work(budget, product([bars, rows.entries.len()]), pc)?;
+        self.charge_intrabars(budget, product([bars, rows.entries.len()]), pc)?;
         let lane = |place: usize| -> Vec<f64> {
             let Some(&(_, entry)) = rows.entries.iter().find(|(own, _)| *own == place) else {
                 return vec![f64::NAN; bars];

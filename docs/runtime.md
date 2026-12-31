@@ -3143,8 +3143,11 @@ of the code hold here too. The differences are these.
   (`a_call_that_skips_bars_sees_every_row`).
 - **The result.** An array with one element for each lower-timeframe bar in the chart
   bar, or one array for each value of a tuple. The elements are floats, ints or bools.
-  An `array<int>` holds the whole part of an uneven `int / int`, like every int array:
-  request `float(x)`, or divide by a float, to keep the fraction. An int of 2^53 or more
+  An `array<int>` holds the whole part of an uneven `int / int`, like every int array,
+  where `request.security` keeps the fraction. So a ratio of two ints can come back as
+  zeros. The compiler warns (`W0012`) where a requested int can have a fraction: request
+  `float(x)`, or divide by a float, to keep it, or `int(x)` if you want the whole part
+  (`a_dropped_fraction_is_a_warning`). An int of 2^53 or more
   stops the script on the chart bar that reads it (`results_keep_their_type`). Each read
   gives a new array
   (`each_call_keeps_its_own_state_and_gives_a_new_array`).
@@ -3178,6 +3181,11 @@ of the code hold here too. The differences are these.
   `str.format_time(t, ...)` with a time of the script are accepted. Everything else that a
   program of `request.security` cannot hold is `E0246` here
   (`a_refusal_names_what_the_expression_uses`).
+- **Loops.** Published versions of `request.security` take some calculations that a loop
+  changes, and some in the end of a `for`, and keep them. No published version took these
+  expressions, so here a calculation that uses what the loop changes is always refused,
+  and the end of a `for` holds only a plain price (`E0246`,
+  `a_loop_cannot_request_what_it_changes`).
 - **Code around a plain price.** A function that returns a plain price runs on the chart,
   with every change that it makes. With a calculation in its place, the function runs in
   the program, which cannot change an object of the script.
@@ -3195,8 +3203,9 @@ of the code hold here too. The differences are these.
   rows costs one unit for each chart bar and entry, copying them one for each value, and
   each read one for each element. The bars, the engine and the values take their memory
   from `max_vm_bytes_per_run` before they are built
-  (`rows_spend_the_limits_of_the_script`). A long history of short bars can need a
-  higher `max_instructions_per_bar`.
+  (`rows_spend_the_limits_of_the_script`). A long history of short bars, or a loop in the
+  expression, can need a higher `max_instructions_per_bar`. The message then names
+  `request.security_lower_tf`.
 
 A linked chart module asks its host for these arrays and gives the same ones. A
 standalone module refuses the script by the name `request.security_lower_tf`.
