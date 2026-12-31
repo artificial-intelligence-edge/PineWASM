@@ -2129,8 +2129,8 @@ impl<'r> Analyzer<'r> {
     ///
     /// Branch types unify like the ternary: identical types stand, a mixed
     /// int/float pair coerces the int side to float, an `na`-literal branch
-    /// adopts the other's type, and a missing `else` yields `na` of the
-    /// then-branch type. Evaluation is **lazy** — only the taken branch's
+    /// adopts the other's type, and an omitted `else` uses the default for
+    /// the inferred type. Evaluation is **lazy** — only the taken branch's
     /// value (and side effects) run, like a ternary.
     pub(crate) fn analyze_if_expr(
         &mut self,
@@ -2154,8 +2154,8 @@ impl<'r> Analyzer<'r> {
         }
 
         // An `na`-literal branch adopts the other branch's type (like the
-        // ternary). A missing `else` behaves as an `na` else-branch of the
-        // then-branch's type.
+        // ternary). The implicit value of an omitted else is supplied
+        // separately, once the result type is known.
         let then_na = Self::value_block_is_na(&if_expr.then_branch);
         let else_na = if_expr
             .else_branch
@@ -2231,8 +2231,8 @@ impl<'r> Analyzer<'r> {
                 }
             }
             None => {
-                // Missing else => false for bool, na otherwise. When the then
-                // value itself is `na`, fall back to the outer expectation.
+                // Use the inferred result type for an omitted else. If the
+                // then value itself is `na`, the outer expectation supplies it.
                 let na_ty = if then_na {
                     match expected {
                         Some(ty) if !ty.is_error() => ty.clone(),
@@ -2252,21 +2252,12 @@ impl<'r> Analyzer<'r> {
                 if na_ty.is_error() {
                     return self.error_expr(span);
                 }
-                let na = if matches!(then_val.kind, HirExprKind::Tuple { .. }) {
-                    Self::missing_tuple_value(&then_val, span)
+                let default = if matches!(then_val.kind, HirExprKind::Tuple { .. }) {
+                    Self::tuple_default(&then_val, span, Self::implicit_else)
                 } else {
-                    HirExpr {
-                        kind: if na_ty == Type::Bool {
-                            HirExprKind::ConstBool(false)
-                        } else {
-                            HirExprKind::ConstNa
-                        },
-                        ty: na_ty.clone(),
-                        qualifier: Qualifier::Const,
-                        span,
-                    }
+                    Self::implicit_else(&na_ty, span)
                 };
-                (Vec::new(), Some(na))
+                (Vec::new(), Some(default))
             }
         };
         self.finish_if_expr(cond_hir, then_block, then_val, else_block, else_val, span)
@@ -2284,7 +2275,7 @@ impl<'r> Analyzer<'r> {
         else_val: Option<HirExpr>,
         span: Span,
     ) -> HirExpr {
-        let else_val = else_val.expect("if-expression always has an else value (na when omitted)");
+        let else_val = else_val.expect("if-expression always has an else value");
         if cond_hir.ty.is_error() || then_val.ty.is_error() || else_val.ty.is_error() {
             return self.error_expr(span);
         }
@@ -2491,7 +2482,10 @@ impl<'r> Analyzer<'r> {
                     .iter()
                     .find(|(_, value)| matches!(value.kind, HirExprKind::Tuple { .. }))
                     .expect("tuple arm");
-                (Vec::new(), Self::missing_tuple_value(&value.1, span))
+                (
+                    Vec::new(),
+                    Self::tuple_default(&value.1, span, Self::missing_value),
+                )
             });
             branches.push(default);
             let Some(value) = self.prepare_tuple_value_blocks(&mut branches, qualifier, span)
@@ -2646,8 +2640,22 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// What a path without a value gives: false for a bool, and `na` for any other
-    /// type.
+    /// A missing else supplies empty text for a string. An explicit
+    /// missing branch and an unmatched switch keep their own semantics.
+    fn implicit_else(ty: &Type, span: Span) -> HirExpr {
+        if *ty == Type::String {
+            HirExpr {
+                kind: HirExprKind::ConstString("".into()),
+                ty: Type::String,
+                qualifier: Qualifier::Const,
+                span,
+            }
+        } else {
+            Self::missing_value(ty, span)
+        }
+    }
+
+    /// An unmatched switch produces false for booleans and na otherwise.
     fn missing_value(ty: &Type, span: Span) -> HirExpr {
         HirExpr {
             kind: if *ty == Type::Bool {
@@ -2695,9 +2703,8 @@ impl<'r> Analyzer<'r> {
         self.record_slot_origin(slot, origin, source_closed);
     }
 
-    /// The unmatched path supplies one missing value per tuple component
-    /// ([`Self::missing_value`]).
-    fn missing_tuple_value(value: &HirExpr, span: Span) -> HirExpr {
+    /// Supply the appropriate default separately for each tuple element.
+    fn tuple_default(value: &HirExpr, span: Span, default: fn(&Type, Span) -> HirExpr) -> HirExpr {
         let HirExprKind::Tuple { elements } = &value.kind else {
             unreachable!("tuple shape required")
         };
@@ -2705,7 +2712,7 @@ impl<'r> Analyzer<'r> {
             kind: HirExprKind::Tuple {
                 elements: elements
                     .iter()
-                    .map(|element| Self::missing_value(&element.ty, span))
+                    .map(|element| default(&element.ty, span))
                     .collect(),
             },
             ty: Type::Void,

@@ -2019,7 +2019,7 @@ fn annotation_with_na_initializer_types_the_variable() {
         ),
         (
             "indicator(\"A\")\nstring s = na\nplot(close)\n",
-            "ConstNa : const string",
+            "ConstString \"\" : const string",
         ),
     ] {
         let (dump, diagnostics) = check(source);

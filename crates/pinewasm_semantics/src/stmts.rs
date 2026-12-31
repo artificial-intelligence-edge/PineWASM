@@ -1717,7 +1717,14 @@ impl<'r> Analyzer<'r> {
         let functions_before = self.user_function_values;
         // Capture earlier operands before a later helper can change them.
         // The initializer guard below covers both the captures and the helper.
-        let value_hir = self.analyze_expr_expecting(value, annotated_ty.as_ref());
+        let mut value_hir = self.analyze_expr_expecting(value, annotated_ty.as_ref());
+        // The v6 string type example equates a literal missing initializer
+        // with "". Do this after typing the literal but before recording
+        // constant values. A missing value read from a slot or an array
+        // keeps its original representation.
+        if annotated_ty == Some(Type::String) && Self::na_literal_span(value).is_some() {
+            value_hir.kind = HirExprKind::ConstString("".into());
+        }
         self.in_var_initializer = outer_var_initializer;
         // An initializer that contains a `plot`/`hline` handle call (`var p =
         // plot(...)`, or one passed to a helper) stays unguarded as a whole,

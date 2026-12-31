@@ -826,8 +826,9 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   A two-digit year is read literally, so `1 Jan 24` is in the year 24.
   Fractional seconds are not supported.
   Invalid calendar dates in text known to the compiler produce `E0204`. A
-  missing string gives `na`. An unrecognized runtime date or zone stops execution
-  with `Unsupported` at the call site.
+  missing string gives `na`. A string declared as `string s = na` is empty
+  text, which is not a date. An unrecognized runtime date or zone stops
+  execution with `Unsupported` at the call site.
 - **`ticker.*`** — the nine interface functions (`new`/`modify`/
   `heikinashi`/`kagi`/`linebreak`/`pointfigure`/`renko`/`standard`/`inherit`)
   are `CALL_PURE` builtins returning a **deterministic canonical ticker-id

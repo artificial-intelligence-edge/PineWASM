@@ -394,6 +394,13 @@ exchange timezone for this run. The earlier `Timestamp` tag keeps its UTC
 meaning, and `TimestampTz` still consumes an explicit timezone and six
 fields. A reader without the new tag rejects it during decoding.
 
+The compiler emits an empty `PUSH_STR` for `string s = na`, the literal
+cast `string(na)` and the unmatched path of a string-valued `if` without an
+`else`. The branch rule applies to each string component of a tuple. An
+explicit `na` branch, an unavailable history sample and an unmatched
+string-valued `switch` still produce `na`. Existing programs keep the
+values encoded in their instructions.
+
 The string feature (`+` concatenation and the `str.*` namespace) uses the
 single `STR_CONCAT` opcode for string `+` (na-propagating). Scalar
 `str.*` functions reuse the `CALL_PURE` opcode (`PureFunc` tags:

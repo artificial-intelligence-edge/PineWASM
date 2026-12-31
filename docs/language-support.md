@@ -670,6 +670,18 @@ escape ::= "\n" | "\t" | "\"" | "\'" | "\\"
   An ordinary statement newline or end of input before the closing quote is
   `E0102` (unterminated string literal).
 
+**Empty and unavailable strings.** A [string declaration](https://www.tradingview.com/pine-script-reference/v6/#type_string)
+such as `string s = na` initializes `s` to `""`. The same rule applies to
+persistent declarations, the literal cast `string(na)` and an omitted
+string-valued `else`. The result compares equal to `""` and can be
+concatenated with other text.
+
+An explicit missing branch, unavailable history or a missing array element
+can still yield an unavailable string. Both equality and inequality then
+return false, and concatenation propagates the missing value. `na(s)`
+returns true for both empty and unavailable strings. Use `s == ""` to
+distinguish the two.
+
 **String operators and the `str.*` namespace.** The `+` operator
 concatenates two strings (series-capable, na-propagating; `string + number`
 is `E0207`). The compiler joins constant strings itself only up to 65,536
@@ -683,10 +695,11 @@ lexicographic ordering, so `<`/`<=`/`>`/`>=` on strings are rejected
 `str.replace`, `str.replace_all`, `str.contains`, `str.startswith`,
 `str.endswith`, `str.pos`, `str.upper`, `str.lower`, `str.trim`, `str.repeat`,
 `str.match`, `str.split`, and `str.format_time`. Most propagate `na`. The
-`str.trim` function returns an empty string for `na`. A missing format string
-produces `na`, while a missing substitution renders as `NaN`. String
-length and position count Unicode **code points**. The case conversions
-`str.upper` and `str.lower` change ASCII letters only.
+`str.trim` function returns empty text for `na`, and `str.tostring(na)`
+produces `"NaN"`. A missing format string produces `na`, while a missing
+substitution renders as `NaN`. String length and position count Unicode
+**code points**. The case conversions `str.upper` and `str.lower` change
+ASCII letters only.
 
 The indexed fields in `str.format` and formatted `log.*` messages share
 the same rules. A numeric `{0}` groups thousands and rounds to at most
@@ -956,10 +969,11 @@ sign = switch          // subjectless: arms are bool conditions
 - **Type unification.** Branch/arm values unify exactly like the ternary:
   identical types stand; a mixed int/float pair widens the int side to float;
   an `na`-literal branch adopts a sibling's type; anything else is `E0207`.
-  A missing `else` (or an unmatched `switch`) yields false for a boolean
-  result, and an internal missing value for other types. Empty-string defaults
-  and other non-boolean cases are not covered by tests. When *every* branch is `na` and no outer type is
-  expected, the value has no type (`E0220`).
+  An omitted `else` in an [`if` expression](https://www.tradingview.com/pine-script-docs/language/conditional-structures/)
+  supplies `false` for a Boolean, `""` for a string and `na` otherwise.
+  An unmatched `switch` supplies `false` for a Boolean and `na` otherwise.
+  These defaults apply to each tuple component. When every branch is `na`
+  and no outer type is expected, the value has no type (`E0220`).
 - **`if` conditions** must be `bool` (`E0208`).
 - **`switch` matching.** With a subject, each case label must be
   constant-comparable to the subject and is compared with `==`; a label whose
@@ -2037,10 +2051,12 @@ Rules:
 - **Conditional returns.** Corresponding components unify independently
   (int/float widens to float); incompatible types and different tuple sizes
   are rejected. All components share the joined qualifier. One selected block
-  fills component slots, so conditions and branch effects run once. A missing
-  branch supplies `na` for each non-bool component and `false` for each bool
-  component. Nested conditional function tails and direct `if`/`switch`
-  destructuring are covered by the `conditional_tuple_*` semantic and VM tests.
+  fills component slots, so conditions and branch effects run once. An omitted
+  `else` supplies `false` for each bool component, `""` for each string
+  component and `na` for any other. An unmatched `switch` supplies `false` for
+  each bool component and `na` for any other. Nested conditional function tails
+  and direct `if`/`switch` destructuring are covered by the
+  `conditional_tuple_*` semantic and VM tests.
 
 ## Built-ins
 
@@ -2832,7 +2848,7 @@ Signatures (nuances not pinned by tests are marked *assumed*):
 
 | Function | Result | Notes |
 |---|---|---|
-| `na(value)` | `bool` | True iff `value` is `na`; accepts any value type; never `na` itself. |
+| `na(value)` | `bool` | Returns true for unavailable values and empty strings. A Boolean operand is rejected. |
 | `nz(source)` | source's type | `na` replaced by the typed zero: `0`, `0.0`, or `false`. `source` must be int, float, or bool (`E0205`). |
 | `nz(source, replacement)` | source's type | `na` replaced by `replacement`, which must match the source's type — mixed int/float widens both to float; any other mix is `E0221`. |
 | `math.abs(x)` | int → int, float → float | Checked: `math.abs` of the most negative int is `na`. |

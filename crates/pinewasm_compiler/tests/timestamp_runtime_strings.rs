@@ -152,7 +152,7 @@ fn constant_text_that_is_not_folded_is_parsed_by_the_run() {
         r#"
 const string slashes="1970-01/02"
 fixed=str.replace(slashes, "/", "-")
-string d=na
+d=false ? "" : na
 const int day=timestamp(fixed)
 parse(string text) => timestamp(text)
 plot(timestamp(str.replace("1970-01/02", "/", "-")))
@@ -197,7 +197,12 @@ fn unfolded_constant_text_reports_errors_where_they_are_known() {
             "plot(input.time(timestamp(str.replace('1970-01/02', '/', '-'))))",
             "E0230",
         ),
-        ("string d = na\nplot(input.time(timestamp(d)))", "E0230"),
+        (
+            "d = false ? '' : na\nplot(input.time(timestamp(d)))",
+            "E0230",
+        ),
+        // A string declared as `na` is empty text, which is not a date.
+        ("string d = na\nplot(timestamp(d))", "E0204"),
     ] {
         let result = compile(&source(body), CompileOptions::default());
         let codes: Vec<_> = result
