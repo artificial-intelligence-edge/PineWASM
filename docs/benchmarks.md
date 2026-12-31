@@ -272,10 +272,10 @@ measures wall time spent in the host.
 
 The default sizes place orders only on crosses. Orders reserve memory from
 `max_vm_bytes_per_run` by what the broker holds (see
-[memory of orders](runtime.md#memory-of-orders)). A strategy that repeats the
-same orders on every bar does not reserve more on a longer history. One whose
-waiting orders or open trades keep adding up can stop with
-`VmMemoryLimitExceeded`, whatever the route's speed.
+[memory of orders](runtime.md#memory-of-orders)). A strategy that only
+modifies its waiting orders on every bar does not reserve more on a longer
+history. Waiting orders, open trades, closed trades and alerts that keep adding
+up can stop a run with `VmMemoryLimitExceeded`, whatever the route's speed.
 
 ### What the tests hold
 

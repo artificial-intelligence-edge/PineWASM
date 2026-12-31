@@ -295,6 +295,105 @@ fn an_order_call_charges_the_book_it_goes_through() {
     assert_eq!(vm.broker.as_ref().unwrap().order_scan_len(), 100);
 }
 
+/// A stored exit counts once, and once more for each waiting entry it names.
+/// Each open trade counts too, and an exit costs one more unit for each trade
+/// after the first that it can close.
+#[test]
+fn an_exit_charges_the_trades_it_can_close() {
+    let source = source(
+        ", pyramiding = 1000, initial_capital = 100000000",
+        "if bar_index == 0\n    for n = 0 to 40\n        strategy.order(n < 40 ? \"A\" + str.tostring(n) : \"B\", strategy.long)\n\
+         if bar_index < 20\n    strategy.entry(\"B\", strategy.long)\n",
+    );
+    let session =
+        IncrementalSession::new(&compile(&source), &rising(21), &RunOptions::default()).unwrap();
+    assert!(session.result().errors.is_empty());
+    let mut vm = session.vm;
+    // Bar 0 places 41 orders: 40 `A` ids and one `B`. Bars 1 to 19 add a `B`.
+    let trades = 40 + 20;
+    let charge = |vm: &mut Vm, kind: OrderKind, operands: Vec<Value>| {
+        let mut budget = 1_000;
+        vm.stack.extend(operands);
+        vm.exec_order_operands(kind, 0, &mut budget).unwrap();
+        1_000 - budget
+    };
+    let exit = |id: &str, from: Value| {
+        let mut operands = vec![Value::Na; OrderKind::Exit.operand_count() as usize];
+        operands[0] = Value::String(id.into());
+        operands[1] = from;
+        // The stop.
+        operands[7] = Value::Float(1.0);
+        operands
+    };
+    let name = |entry: &str| Value::String(entry.into());
+    let scan = |vm: &Vm| vm.broker.as_ref().unwrap().order_scan_len();
+    assert_eq!(scan(&vm), trades);
+    assert_eq!(
+        charge(&mut vm, OrderKind::Exit, exit("X", name("none"))),
+        60 / 16
+    );
+    assert_eq!(
+        charge(&mut vm, OrderKind::Exit, exit("X", name("A1"))),
+        60 / 16
+    );
+    // One exit order for `A1`.
+    assert_eq!(
+        charge(&mut vm, OrderKind::Exit, exit("X", name("B"))),
+        61 / 16 + 19
+    );
+    // Twenty exit orders for `B`.
+    assert_eq!(
+        charge(&mut vm, OrderKind::Exit, exit("X", Value::Na)),
+        80 / 16 + 59
+    );
+    // An exit order for each trade, and the stored exit.
+    assert_eq!(scan(&vm), 2 * trades + 1);
+    assert_eq!(
+        charge(&mut vm, OrderKind::Exit, exit("X", name(""))),
+        121 / 16 + 59
+    );
+    // Two orders with new ids wait, and a stored exit names one of them.
+    vm.place_order(OrderKind::Order, &entry("C"), 0).unwrap();
+    vm.place_order(OrderKind::Order, &entry("D"), 0).unwrap();
+    assert_eq!(scan(&vm), 123);
+    vm.place_order(OrderKind::Exit, &exit("Y", name("C")), 0)
+        .unwrap();
+    assert_eq!(scan(&vm), 125);
+    // The charge comes before the effects.
+    vm.stack.extend(exit("Z", Value::Na));
+    let error = vm
+        .exec_order_operands(OrderKind::Exit, 0, &mut 50)
+        .unwrap_err();
+    assert_eq!(error.kind, RuntimeErrorKind::InstructionLimitExceeded);
+    assert_eq!(scan(&vm), 125);
+}
+
+/// A margin call places an order of its own without a reservation. The next
+/// order call counts what it left, also when that call is `cancel_all`.
+#[test]
+fn a_cancel_all_counts_the_order_state_it_finds() {
+    let program = compile("strategy(\"B\")\nplot(close)\n");
+    let data = data_from_close(&[100.0]);
+    for (kind, operands) in [
+        (OrderKind::CancelAll, vec![]),
+        (OrderKind::Cancel, vec![Value::Na]),
+        (OrderKind::Cancel, vec![Value::String("none".into())]),
+    ] {
+        let mut vm = Vm::new(&program, &data, &RunOptions::default()).unwrap();
+        // An order that no call reserved.
+        vm.broker.as_mut().unwrap().place_order(
+            "L".into(),
+            1.0,
+            Some(1.0),
+            None,
+            None,
+            crate::broker::OrderMetadata::default(),
+        );
+        vm.place_order(kind, &operands, 0).unwrap();
+        assert_eq!(vm.order_memory_reserved, 2560 + 1 + 1, "{kind:?}");
+    }
+}
+
 /// Live ticks that place the same order again reserve nothing more, and a
 /// session reserves what one run over the same bars does.
 #[test]

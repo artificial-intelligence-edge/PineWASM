@@ -1580,8 +1580,9 @@ pub struct PlotTickSample {
     pub values: Vec<Value>,
 }
 
-/// How many waiting orders, stored exits and open lots an order call goes
-/// through for one instruction unit.
+/// How many parts of the order book an order call goes through for one
+/// instruction unit: waiting orders, stored exits, the waiting entries that
+/// stored exits name, and open lots.
 const ORDER_SCAN_PER_UNIT: usize = 16;
 /// Per historical bar reservation for broker equity/drawdown/session/report
 /// samples that grow independently of explicit order instructions.
@@ -1712,13 +1713,14 @@ pub struct RunOptions {
     /// Deterministic logical bytes reserved for metered VM-owned slot rings,
     /// TA state, output lanes/outcome snapshots, stacks, profiling, cloned
     /// feed/program payloads, cumulative dynamic table/event growth, and the
-    /// largest order state of a strategy. The VM checks predictable state with overflow-safe arithmetic before its
-    /// first large allocation. This is not a process-RSS or allocator-capacity
-    /// ceiling. Realtime rollback snapshot allocations, including the bar
-    /// start kept for a re-run of the last committed bar and its broker
-    /// checkpoint, are outside this byte counter; other collection, string,
-    /// object, and drawing limits constrain portions of their source state,
-    /// but the duplicate can raise peak memory above this value.
+    /// largest order state of a strategy. The VM checks predictable state with
+    /// overflow-safe arithmetic before its first large allocation. This is not
+    /// a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot
+    /// allocations, including the bar start kept for a re-run of the last
+    /// committed bar and its broker checkpoint, are outside this byte counter;
+    /// other collection, string, object, and drawing limits constrain portions
+    /// of their source state, but the duplicate can raise peak memory above
+    /// this value.
     #[serde(default = "default_max_vm_bytes_per_run")]
     pub max_vm_bytes_per_run: usize,
     /// Operand stack depth limit. Defaults to [`DEFAULT_MAX_STACK_DEPTH`].
@@ -14484,10 +14486,19 @@ impl Vm {
             self.stack.clear();
             return Err(self.underflow(pc));
         }
-        // An order call goes through the whole order book. Repeated calls
-        // reserve no memory, so only this bounds their work.
+        // An order call goes through the whole order book, and an exit
+        // creates an order for each open trade. Repeated calls reserve no
+        // memory, so only this bounds their work.
         if let Some(broker) = self.broker.as_ref() {
-            let extra = (broker.order_scan_len() / ORDER_SCAN_PER_UNIT) as u64;
+            let mut extra = broker.order_scan_len() / ORDER_SCAN_PER_UNIT;
+            if kind == OrderKind::Exit {
+                let from_entry = match &self.stack[self.stack.len() - count + 1] {
+                    Value::String(entry) => Some(entry.as_str()),
+                    _ => None,
+                };
+                extra += broker.exit_trade_count(from_entry).saturating_sub(1);
+            }
+            let extra = extra as u64;
             self.charge_instructions(budget, extra, pc)?;
             self.profile_extra(pc, extra);
         }
@@ -14545,11 +14556,12 @@ impl Vm {
                 2 * len(0) + len(1) + CLOSE_NAME,
             ),
             OrderKind::CloseAll => (OrderGrowth::Closing, text + CLOSE_NAME, len(0) + CLOSE_NAME),
-            OrderKind::Cancel => match string(0) {
-                Some(id) => (OrderGrowth::Cancel(id), 0, 0),
-                None => return Ok(()),
-            },
-            OrderKind::CancelAll => return Ok(()),
+            OrderKind::Cancel => (
+                string(0).map_or(OrderGrowth::None, OrderGrowth::Cancel),
+                0,
+                0,
+            ),
+            OrderKind::CancelAll => (OrderGrowth::None, 0, 0),
             OrderKind::RiskMaxPositionSize | OrderKind::RiskAllowEntryIn => {
                 (OrderGrowth::Risk, 0, 0)
             }

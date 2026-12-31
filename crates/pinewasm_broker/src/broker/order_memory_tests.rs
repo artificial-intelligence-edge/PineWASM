@@ -225,6 +225,71 @@ fn a_closed_trade_counts_its_row_sample_texts_and_alert() {
     assert_eq!(now(&broker), 1536 + 128 + 256 + "LX".len() + "hit".len());
 }
 
+/// A `strategy.exit` over many open trades, and a `strategy.cancel` while an
+/// exit names many waiting entries, go through the order book a fixed number of
+/// times, not once for each trade or entry. A book 16 times as large takes
+/// about 16 times as long. It would take 256 times as long with one pass for
+/// each part, so the bound leaves much room for a busy machine.
+#[test]
+#[cfg_attr(miri, ignore = "measures time")]
+fn an_order_call_goes_through_a_large_book_only_a_few_times() {
+    let book = |parts: u64| {
+        let mut broker = default_broker();
+        open_lot(&mut broker, 0, "L");
+        let lot = broker.lots[0].clone();
+        broker.lots = (0..parts)
+            .map(|n| super::Lot {
+                id: lot.id + n,
+                ..lot.clone()
+            })
+            .collect();
+        wait(&mut broker, "E");
+        let entry = broker.pending[0].clone();
+        let first = entry.opening_placement_id.unwrap();
+        broker.pending = (0..parts)
+            .map(|n| super::PendingOrder {
+                opening_placement_id: Some(first + n),
+                ..entry.clone()
+            })
+            .collect();
+        stop_exit(&mut broker, "N", Some("E"), None);
+        broker
+    };
+    let time = |parts: u64, call: &dyn Fn(&mut Broker)| {
+        let mut broker = book(parts);
+        (0..7)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                call(&mut broker);
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let every: &dyn Fn(&mut Broker) = &|broker| stop_exit(broker, "X", None, None);
+    let cancel: &dyn Fn(&mut Broker) = &|broker| broker.cancel("none");
+    let size: &dyn Fn(&mut Broker) = &|broker| {
+        std::hint::black_box(now(broker));
+    };
+    for (what, call) in [("exit", every), ("cancel", cancel), ("size", size)] {
+        let (small, large) = (time(500, call), time(8_000, call));
+        assert!(
+            large < small * 80,
+            "{what}: {small:?} for 500 parts, {large:?} for 8,000"
+        );
+    }
+    // Every trade gets its exit order, and the call still names every entry.
+    let mut broker = book(500);
+    stop_exit(&mut broker, "X", None, None);
+    assert_eq!(broker.pending.len(), 1_000);
+    assert_eq!(
+        broker.deferred_named_exits[0]
+            .eligible_opening_placements
+            .len(),
+        500
+    );
+}
+
 /// A closed trade keeps only its sample and texts once its row leaves the
 /// window, and a bar that is run again starts from the size at its start.
 #[test]
