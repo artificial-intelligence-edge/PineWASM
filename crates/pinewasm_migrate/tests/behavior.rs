@@ -432,6 +432,17 @@ fn strict_search_alias_raises_instead_of_reading_the_last_element() {
 #[test]
 fn strict_negative_literal_raises_instead_of_reading_the_last_element() {
     let source = "//@version=5\nindicator(\"negative literal\")\na = array.from(10.0, 20.0)\nplot(array.get(a, -1))\n";
+    assert_strict_negative_literal_raises(source);
+}
+
+#[test]
+fn strict_negative_insert_preserves_v5_refusal() {
+    let source = "//@version=5\nindicator(\"negative insert\")\na = array.from(10.0, 20.0)\narray.insert(a, -1, 15.0)\nplot(a.get(1))\n";
+    assert_eq!(values(source, &[1.0]), vec![vec![Some(15.0)]]);
+    assert_strict_negative_literal_raises(source);
+}
+
+fn assert_strict_negative_literal_raises(source: &str) {
     let migrated = migrate(
         source,
         &MigrationOptions {

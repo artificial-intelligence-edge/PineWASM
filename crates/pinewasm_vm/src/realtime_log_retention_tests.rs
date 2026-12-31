@@ -95,7 +95,8 @@ fn one_shot_and_incremental_log_streams_agree_with_the_declared_event_sequence()
 
 fn append_literal_log(vm: &mut crate::Vm, message: &str) -> Result<(), crate::RuntimeError> {
     vm.stack.push(Value::String(message.to_string()));
-    vm.exec_log(LogLevel::Info, 1, 0)
+    let mut budget = 1;
+    vm.exec_log(LogLevel::Info, 1, 0, &mut budget)
 }
 
 #[test]

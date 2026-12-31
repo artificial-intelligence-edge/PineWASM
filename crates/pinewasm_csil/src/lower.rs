@@ -901,7 +901,8 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
     finish_ta_input_tables(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 7 for per-bar prices,
+/// The lowest runtime ABI an assembled program needs: 8 for a TA parameter
+/// read on each call, 7 for per-bar prices,
 /// 6 for a request whose symbol the run works out, or whose timeframe
 /// older runtimes cannot, 5 for a request program, 4 for call-validated
 /// lengths, 3 for a calculated TA
@@ -915,6 +916,13 @@ pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
             .iter()
             .flat_map(|function| function.code.iter())
     };
+    if program
+        .ta_states
+        .iter()
+        .any(|decl| decl.runtime_params != 0)
+    {
+        return crate::TA_RUNTIME_PARAMETER_ABI_VERSION;
+    }
     if code().any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. })) {
         return crate::DYNAMIC_SECURITY_ABI_VERSION;
     }

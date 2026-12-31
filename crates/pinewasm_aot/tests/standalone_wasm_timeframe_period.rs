@@ -342,7 +342,7 @@ const COMPARISONS: &str = concat!(
     "plot(timeframe.period == timeframe.period ? 1 : 0, \"== itself\")\n",
     "plot(timeframe.period != timeframe.main_period ? 1 : 0, \"!= main\")\n",
     "plot(timeframe.main_period == \"60\" ? 1 : 0, \"main == 60\")\n",
-    "string missing = na\n",
+    "string missing = false ? \"\" : na\n",
     "plot(timeframe.period == missing ? 1 : 0, \"== na\")\n",
     "plot(timeframe.period != missing ? 1 : 0, \"!= na\")\n",
     "plot(timeframe.period == (close > open ? \"60\" : \"1D\") ? 1 : 0, \"== choice\")\n",
