@@ -3108,6 +3108,13 @@ fn malformed_feeds(bars: usize) -> Vec<(&'static str, MarketData)> {
             "session hours that are no session",
             changed(&|data| data.syminfo.session_hours = "half past nine".into()),
         ),
+        (
+            "regular hours outside the session",
+            changed(&|data| {
+                data.syminfo.session_hours = "0930-1600".into();
+                data.syminfo.regular_session_hours = "0800-1600".into();
+            }),
+        ),
         ("no tick size", changed(&|data| data.mintick = 0.0)),
         (
             "close times past the next open",
