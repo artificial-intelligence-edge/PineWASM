@@ -20,6 +20,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "bundled")]
+mod date_string;
+#[cfg(feature = "bundled")]
+pub use date_string::parse_date_string;
+
 /// The IANA Time Zone Database release that [`resolve`] reads. A new release
 /// is a change of the `jiff-tzdb` pin in this crate's manifest, and a test
 /// keeps this constant equal to the release that crate reports.

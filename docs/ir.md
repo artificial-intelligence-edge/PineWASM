@@ -407,6 +407,12 @@ String work is metered by inspected or
 projected UTF-8 bytes and reserves the cumulative run-wide string budget; it
 is not a flat-cost pure surface.
 
+`CALL_PURE TimestampString 1` takes one string and returns an integer
+timestamp in milliseconds. Constant dates are folded in the compiler.
+The runtime checks the string lane and meters the input bytes. Earlier
+readers reject this new tag. The existing six- and seven-operand numeric
+calls retain their layouts.
+
 The **color** type uses the single `PUSH_COLOR r g b t` opcode. `#RRGGBB` /
 `#RRGGBBAA` literals and the 17 `color.*` named constants both lower to
 `PUSH_COLOR`; the color literal's optional alpha byte becomes Pine transparency

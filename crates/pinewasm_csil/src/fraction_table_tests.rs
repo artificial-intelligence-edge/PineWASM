@@ -63,7 +63,7 @@ fn every_pure_function_has_a_decision() {
     }
     // Four float accessors are added to the 69 pure-function families.
     // Enumeration and the decision match must still cover every variant.
-    assert_eq!(seen, 74);
+    assert_eq!(seen, 75);
 }
 
 #[test]
@@ -500,7 +500,8 @@ fn next_purefunc(prev: Option<PureFunc>) -> Option<PureFunc> {
         Some(PureFunc::Ticker(_)) => PureFunc::SyminfoPrefix,
         Some(PureFunc::SyminfoPrefix) => PureFunc::SyminfoTicker,
         Some(PureFunc::SyminfoTicker) => PureFunc::TimestampExchange,
-        Some(PureFunc::TimestampExchange) => return None,
+        Some(PureFunc::TimestampExchange) => PureFunc::TimestampString,
+        Some(PureFunc::TimestampString) => return None,
     })
 }
 
@@ -705,6 +706,7 @@ fn expected_purefunc(func: PureFunc) -> &'static str {
         PureFunc::TimeOpen => "5:Other[3,4]",
         PureFunc::TimeClose => "5:Other[3,4]",
         PureFunc::Timestamp | PureFunc::TimestampExchange => "6:Other[0,1,2,3,4,5]",
+        PureFunc::TimestampString => "1:Other[]",
         PureFunc::TimestampTz => "7:Other[1,2,3,4,5,6]",
         PureFunc::CastInt => "1:Numeric[]",
         PureFunc::CastFloat => "1:Numeric[]",

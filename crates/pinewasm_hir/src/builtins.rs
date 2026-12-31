@@ -1588,6 +1588,8 @@ pub enum PureFunc {
     /// fields. Appended so older readers reject this tag instead of silently
     /// treating the wall-clock time as UTC.
     TimestampExchange,
+    /// Parse one date string on the executing bar.
+    TimestampString,
 }
 
 /// Which `ticker.*` interface function a [`PureFunc::Ticker`] is. Each folds
@@ -1805,9 +1807,10 @@ impl PureFunc {
             PureFunc::TimeframeFromSeconds => "timeframe.from_seconds",
             PureFunc::TimeOpen => "time",
             PureFunc::TimeClose => "time_close",
-            PureFunc::Timestamp | PureFunc::TimestampExchange | PureFunc::TimestampTz => {
-                "timestamp"
-            }
+            PureFunc::Timestamp
+            | PureFunc::TimestampExchange
+            | PureFunc::TimestampTz
+            | PureFunc::TimestampString => "timestamp",
             PureFunc::CastInt => "int",
             PureFunc::CastFloat => "float",
             PureFunc::CastBool => "bool",
@@ -1908,9 +1911,9 @@ impl PureFunc {
             // bars_back=0, and timeframe_bars_back=0 after the required
             // timeframe string.
             PureFunc::TimeOpen | PureFunc::TimeClose => (5, 5),
-            // timestamp: the compiler materializes the hour/minute/second
-            // defaults, so the CSIL form is always six (UTC overload) or seven
-            // (leading-timezone overload) numeric arguments.
+            PureFunc::TimestampString => (1, 1),
+            // Numeric timestamp calls supply six fields after clock defaults
+            // are filled in. The explicit timezone adds one leading string.
             PureFunc::Timestamp | PureFunc::TimestampExchange => (6, 6),
             PureFunc::TimestampTz => (7, 7),
             // Type casts take a single argument.

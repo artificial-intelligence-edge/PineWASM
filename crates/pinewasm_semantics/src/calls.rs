@@ -2748,7 +2748,7 @@ enum TimestampForm {
     Exchange,
     /// `timestamp(timezone, year, month, day, hour, minute, second)`.
     Timezone,
-    /// `timestamp(dateString)`, folded to a const int.
+    /// `timestamp(dateString)` returns a const int for constant text and a series int otherwise.
     DateString,
 }
 
@@ -3490,10 +3490,8 @@ impl<'r> Analyzer<'r> {
             (true, _) => TimestampForm::Timezone,
             (false, _) => TimestampForm::Exchange,
         });
-        // The one-string overload is a const expression. Fold it
-        // during analysis so it is valid anywhere a const int is required —
-        // notably `input.time(timestamp("1 Jan 2025 00:00 UTC"), ...)` —
-        // and so no runtime/CSIL opcode needs to carry locale-sensitive parsing.
+        // Constant dates can initialize time inputs. Read other strings on
+        // the executing bar so that history and input overrides are respected.
         if form == TimestampForm::DateString {
             if first.ty.is_error() {
                 return self.error_expr(span);
@@ -3510,14 +3508,38 @@ impl<'r> Analyzer<'r> {
                 );
                 return self.error_expr(span);
             }
+            if first.qualifier != Qualifier::Const {
+                if matches!(first.kind, HirExprKind::Ternary { .. })
+                    && Self::literal_date_choices(&first)
+                {
+                    let mut choice = first;
+                    if Self::fold_timestamp_choices(&mut choice).is_none() {
+                        self.error(
+                            codes::E0204,
+                            "invalid calendar date in timestamp choice",
+                            values[0].span(),
+                            "use valid date literals",
+                        );
+                        return self.error_expr(span);
+                    }
+                    choice.qualifier = Qualifier::Series;
+                    choice.span = span;
+                    return choice;
+                }
+                return Self::runtime_date_string(first, Qualifier::Series, span);
+            }
+            let Some(InputValue::String(text)) = self.const_input_value_from_hir(&first) else {
+                if self.report_long_const_string(&first, values[0].span()) {
+                    return self.error_expr(span);
+                }
+                // The text is constant, but only the run computes it, as for
+                // a call that the compiler does not fold or a missing string.
+                // The result keeps the qualifier, like other pure calls. A
+                // place that needs the value itself still refuses it.
+                return Self::runtime_date_string(first, Qualifier::Const, span);
+            };
             self.defer_temporal_fixedness_at(&first, "timestamp", "dateString", values[0].span());
-            let parsed = self
-                .const_input_value_from_hir(&first)
-                .and_then(|value| match value {
-                    InputValue::String(value) => Self::parse_timestamp_date_string(&value),
-                    _ => None,
-                });
-            return match parsed {
+            return match pinewasm_tz::parse_date_string(&text) {
                 Some(value) => HirExpr {
                     kind: HirExprKind::ConstInt(value),
                     ty: Type::Int,
@@ -3525,14 +3547,12 @@ impl<'r> Analyzer<'r> {
                     span,
                 },
                 None => {
-                    if !self.report_long_const_string(&first, values[0].span()) {
-                        self.error(
-                            codes::E0204,
-                            "`timestamp` date string is not a recognized calendar date",
-                            values[0].span(),
-                            "use a date such as \"1 Jan 2025 00:00 UTC\"",
-                        );
-                    }
+                    self.error(
+                        codes::E0204,
+                        "`timestamp` date string is not a recognized calendar date",
+                        values[0].span(),
+                        "use a date such as \"1 Jan 2025 00:00 UTC\"",
+                    );
                     self.error_expr(span)
                 }
             };
@@ -3635,166 +3655,46 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Parse the English date-string timestamp form. Month names
-    /// are locale-independent English abbreviations, the clock is optional,
-    /// and a trailing numeric offset may be `-0500`, `+05:30`, `UTC-5`, or
-    /// `GMT+0530`. Omitted timezone means UTC.
-    fn parse_timestamp_date_string(source: &str) -> Option<i64> {
-        // The parser also accepts the ISO 8601 and numeric year-first forms.
-        // Keep these strict: an unrecognized
-        // spelling must not silently become a different calendar date.
-        if let Some((fields, offset)) = Self::parse_year_first_timestamp(source) {
-            return Self::epoch_ms_from_civil(fields, offset);
+    /// Parse the text on the executing bar.
+    fn runtime_date_string(text: HirExpr, qualifier: Qualifier, span: Span) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::CallPure {
+                func: PureFunc::TimestampString,
+                args: vec![text],
+            },
+            ty: Type::Int,
+            qualifier,
+            span,
         }
-        let normalized = source.replace(',', " ");
-        let parts: Vec<&str> = normalized.split_whitespace().collect();
-        if parts.len() < 3 || parts.len() > 5 {
-            return None;
-        }
-        let month_number = |month: &str| {
-            Some(match month.to_ascii_lowercase().as_str() {
-                "jan" | "january" => 1,
-                "feb" | "february" => 2,
-                "mar" | "march" => 3,
-                "apr" | "april" => 4,
-                "may" => 5,
-                "jun" | "june" => 6,
-                "jul" | "july" => 7,
-                "aug" | "august" => 8,
-                "sep" | "sept" | "september" => 9,
-                "oct" | "october" => 10,
-                "nov" | "november" => 11,
-                "dec" | "december" => 12,
-                _ => return None,
-            })
-        };
-        let (day, month, year) = if let Some(month) = month_number(parts[1]) {
-            (
-                parts[0].parse::<i64>().ok()?,
-                month,
-                parts[2].parse::<i64>().ok()?,
-            )
-        } else {
-            let month = month_number(parts[0])?;
-            (
-                parts[1].parse::<i64>().ok()?,
-                month,
-                parts[2].parse::<i64>().ok()?,
-            )
-        };
-        if !(1..=31).contains(&day) {
-            return None;
-        }
-        let mut hour = 0;
-        let mut minute = 0;
-        let mut second = 0;
-        if let Some(clock) = parts.get(3) {
-            let fields: Vec<&str> = clock.split(':').collect();
-            if !(2..=3).contains(&fields.len()) {
-                return None;
-            }
-            hour = fields[0].parse().ok()?;
-            minute = fields[1].parse().ok()?;
-            second = fields.get(2).map_or(Some(0), |value| value.parse().ok())?;
-            if !(0..=23).contains(&hour)
-                || !(0..=59).contains(&minute)
-                || !(0..=59).contains(&second)
-            {
-                return None;
-            }
-        }
-        let timezone = parts.get(4).copied().unwrap_or("UTC");
-        Self::epoch_ms_in_timezone([year, month, day, hour, minute, second], timezone)
     }
 
-    /// Parse the year-first date strings: the ISO 8601 form and the numeric
-    /// `YYYY MM DD` form. Returns the civil fields and the UTC offset in
-    /// seconds, which is zero unless the ISO form carries one.
-    fn parse_year_first_timestamp(source: &str) -> Option<([i64; 6], i64)> {
-        let (fields, offset) = if let Some(iso) = Self::parse_iso_8601_timestamp(source) {
-            iso
-        } else {
-            let parts: Vec<_> = source.split_whitespace().collect();
-            if parts.len() != 3 || parts[0].len() != 4 {
-                return None;
+    // Check the entire tree before mutating it. A mixed literal and input
+    // selection must still supply the runtime parser with a string.
+    fn literal_date_choices(choice: &HirExpr) -> bool {
+        match &choice.kind {
+            HirExprKind::ConstString(_) => true,
+            HirExprKind::Ternary { then_e, else_e, .. } => {
+                Self::literal_date_choices(then_e) && Self::literal_date_choices(else_e)
             }
-            (
-                [
-                    parts[0].parse().ok()?,
-                    parts[1].parse().ok()?,
-                    parts[2].parse().ok()?,
-                    0,
-                    0,
-                    0,
-                ],
-                0,
-            )
-        };
-        let [year, month, day, hour, minute, second] = fields;
-        let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let max_day = match month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 if leap_year => 29,
-            2 => 28,
+            _ => false,
+        }
+    }
+
+    /// Keep each selector and its evaluation order. Only literal leaves
+    /// can be replaced without changing when effects or errors occur.
+    fn fold_timestamp_choices(choice: &mut HirExpr) -> Option<()> {
+        match &mut choice.kind {
+            HirExprKind::ConstString(text) => {
+                choice.kind = HirExprKind::ConstInt(pinewasm_tz::parse_date_string(text.as_str())?);
+            }
+            HirExprKind::Ternary { then_e, else_e, .. } => {
+                Self::fold_timestamp_choices(then_e)?;
+                Self::fold_timestamp_choices(else_e)?;
+            }
             _ => return None,
-        };
-        if !(1..=max_day).contains(&day)
-            || !(0..=23).contains(&hour)
-            || !(0..=59).contains(&minute)
-            || !(0..=59).contains(&second)
-        {
-            return None;
         }
-        Some((fields, offset))
-    }
-
-    /// Split the ISO 8601 shape `YYYY-MM-DDThh:mm:ss±hh:mm` into
-    /// civil fields and a UTC offset in seconds. The clock is optional, as are
-    /// its seconds, and an offset may only follow a clock. Every field is
-    /// fixed-width ASCII digits; ranges are checked by the caller. The `Z`
-    /// designator and a space in place of `T` are deliberately not accepted.
-    fn parse_iso_8601_timestamp(source: &str) -> Option<([i64; 6], i64)> {
-        let field = |text: &str, width: usize| -> Option<i64> {
-            if text.len() != width || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            text.parse().ok()
-        };
-        let (date, clock) = match source.split_once('T') {
-            Some((date, clock)) => (date, Some(clock)),
-            None => (source, None),
-        };
-        let date: Vec<&str> = date.split('-').collect();
-        let [year, month, day] = date[..] else {
-            return None;
-        };
-        let mut fields = [field(year, 4)?, field(month, 2)?, field(day, 2)?, 0, 0, 0];
-        let Some(clock) = clock else {
-            return Some((fields, 0));
-        };
-        let (clock, offset) = match clock.find(['+', '-']) {
-            Some(sign) => {
-                let (clock, offset) = clock.split_at(sign);
-                // `fixed_timezone_offset_seconds` maps a malformed offset to
-                // UTC, so require the exact `±hh:mm` shape and range first.
-                let (hours, minutes) = offset[1..].split_once(':')?;
-                let (hours, minutes) = (field(hours, 2)?, field(minutes, 2)?);
-                if !(0..=59).contains(&minutes) || hours * 60 + minutes > 14 * 60 {
-                    return None;
-                }
-                (clock, Self::fixed_timezone_offset_seconds(offset))
-            }
-            None => (clock, 0),
-        };
-        let clock: Vec<&str> = clock.split(':').collect();
-        if !(2..=3).contains(&clock.len()) {
-            return None;
-        }
-        for (slot, text) in fields[3..].iter_mut().zip(clock) {
-            *slot = field(text, 2)?;
-        }
-        Some((fields, offset))
+        choice.ty = Type::Int;
+        Some(())
     }
 }
 

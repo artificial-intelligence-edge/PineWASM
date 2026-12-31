@@ -385,6 +385,7 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         PureFunc::TimeOpen | PureFunc::TimeClose => operand == 3 || operand == 4,
         // All six operands are whole numbers.
         PureFunc::Timestamp | PureFunc::TimestampExchange => true,
+        PureFunc::TimestampString => false,
         // Operand 0 is the timezone; operands 1 and up are whole numbers.
         PureFunc::TimestampTz => operand >= 1,
 

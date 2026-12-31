@@ -805,9 +805,25 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   A skipped reading uses the offset before the change. Unknown zones
   stop the run. Missing fields and calendar arithmetic overflow yield
   `na`. Omitted hours, minutes and seconds default to zero.
-  The separate date-string overload returns a constant UNIX timestamp in
-  milliseconds and uses UTC when the string has no timezone. A constant
-  explicit zone with constant fields can also be folded for an input default.
+  The result is a UNIX timestamp in milliseconds. A constant
+  explicit zone with constant fields can be folded for an input default.
+- **`timestamp(dateString)`** parses constant text at compile time, so it
+  can supply the default for `input.time`. Constant text that the compiler
+  does not fold, such as a `str.replace` result, is parsed during the run and
+  gives a `const int` that an input default cannot use. For other strings the
+  result is a `series int`. Parsing uses UTC for a missing zone and midnight
+  for a missing clock. Neither default depends on the chart, unlike the
+  numeric form above.
+  Accepted forms include `2024-01-01`, `2024-01-01 09:30`,
+  `2024-01-01T09:30:00Z`, `2024-01-01T09:30+05:30`,
+  `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
+  The weekday form needs a clock and a numeric offset without a colon, and the
+  name must match the local calendar date.
+  A two-digit year is read literally, so `1 Jan 24` is in the year 24.
+  Fractional seconds are not supported.
+  Invalid calendar dates in text known to the compiler produce `E0204`. A
+  missing string gives `na`. An unrecognized runtime date or zone stops execution
+  with `Unsupported` at the call site.
 - **`ticker.*`** — the nine interface functions (`new`/`modify`/
   `heikinashi`/`kagi`/`linebreak`/`pointfigure`/`renko`/`standard`/`inherit`)
   are `CALL_PURE` builtins returning a **deterministic canonical ticker-id

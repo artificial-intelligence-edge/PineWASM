@@ -90,7 +90,7 @@ Order	4	0
 Return	60	7869
 ReadDynamicSecurity	0	0
 [CsilInstr never exercised] ReadRequestProgram ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor RuntimeError ReadDrawingsAll SetCell ClearCells MergeCells ReadDynamicSecurity
-[PureFunc] 74 variants, 47 exercised, 27 never exercised
+[PureFunc] 75 variants, 47 exercised, 28 never exercised
 Na	6	78
 Nz	3	516
 MathAbs	2	358
@@ -165,7 +165,8 @@ Ticker	2	0
 SyminfoPrefix	0	0
 SyminfoTicker	0	0
 TimestampExchange	0	0
-[PureFunc never exercised] StrReplace StrEndswith StrLower StrTrim StrRepeat StrMatch StrFormatTime ColorNew ColorRgb ColorFromGradient ColorR ColorG ColorB ColorT ColorGFloat ColorBFloat StrategyDefaultEntryQty TimeOpen TimeClose Timestamp TimestampTz CastColor WeekOfYear Calendar SyminfoPrefix SyminfoTicker TimestampExchange
+TimestampString	0	0
+[PureFunc never exercised] StrReplace StrEndswith StrLower StrTrim StrRepeat StrMatch StrFormatTime ColorNew ColorRgb ColorFromGradient ColorR ColorG ColorB ColorT ColorGFloat ColorBFloat StrategyDefaultEntryQty TimeOpen TimeClose Timestamp TimestampTz CastColor WeekOfYear Calendar SyminfoPrefix SyminfoTicker TimestampExchange TimestampString
 ";
 
 pub const PINNED: &str = r"# [modules] A program line is `P<TAB><program id>`. Each tier line under it is

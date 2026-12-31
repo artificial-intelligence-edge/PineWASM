@@ -999,6 +999,7 @@ mod tests {
             pinewasm_hir::PureFunc::SyminfoPrefix,
             pinewasm_hir::PureFunc::SyminfoTicker,
             pinewasm_hir::PureFunc::TimestampExchange,
+            pinewasm_hir::PureFunc::TimestampString,
         ];
         let collections = [
             pinewasm_hir::CollectionFunc::ArrayNewFloat,
