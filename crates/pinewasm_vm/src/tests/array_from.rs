@@ -1,5 +1,5 @@
 //! The inferred element type survives missing runtime arguments and CSIL round trips.
-use super::{compile, data_from_close, floats, run};
+use super::{compile, data_from_close, floats, run, run_strategy};
 use crate::{RunOptions, RuntimeErrorKind};
 use pinewasm_csil::{validate, CollectionFunc as F, CsilInstr, CsilProgram};
 use pinewasm_hir::ArrayFromType as A;
@@ -113,4 +113,41 @@ fn a_displaced_table_is_stored_like_a_missing_reference() {
         "var a = table.new(position.top_right, 1, 1)\nvar b = table.new(position.top_right, 1, 1)\nrefs = array.from(a, b)\nplot(refs.size())\nplot(na(refs.get(0)) ? 1 : 0)\nplot(na(refs.get(1)) ? 1 : 0)",
         &[Some(2.0), Some(1.0), Some(0.0)],
     );
+}
+
+#[test]
+fn order_directions_keep_string_storage() {
+    let strategy = run_strategy(
+        "//@version=6\nstrategy(\"S\", default_qty_value=1)\n\
+         d = bar_index == 0 ? strategy.long : strategy.short\n\
+         directions = array.from(d, na)\n\
+         directions.set(1, directions.get(0))\n\
+         if bar_index < 2\n    strategy.entry(\"D\", directions.get(1))\n\
+         plot(strategy.position_size)\n",
+        &[
+            (10.0, 11.5, 9.5, 11.0),
+            // The long order from bar 0 fills here.
+            (12.0, 12.5, 10.5, 11.0),
+            // The short order from bar 1 reverses the position here.
+            (10.0, 10.5, 9.5, 10.0),
+        ],
+    );
+    assert_eq!(strategy.position.size, -1.0);
+    assert_eq!(strategy.trades.len(), 1);
+    assert_eq!(strategy.trades[0].sign, 1.0);
+}
+
+#[test]
+fn user_enums_keep_integer_storage() {
+    for name in ["Side", "strategy_direction"] {
+        assert_first_bar(
+            &format!(
+                "enum {name}\n    a\n    b\n\
+                 x = close > 0 ? {name}.b : {name}.a\n\
+                 v = array.from(na, x)\n\
+                 plot(v.get(1) == {name}.b ? 1 : 0)"
+            ),
+            &[Some(1.0)],
+        );
+    }
 }

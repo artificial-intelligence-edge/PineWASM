@@ -1649,6 +1649,14 @@ impl<'r> Analyzer<'r> {
         use pinewasm_hir::ArrayFromType as A;
         let element = match &elem_ty {
             Type::Float => Some(A::Float),
+            // Order directions are strings at run time. A script can declare
+            // an enum of the same name, whose values are integers.
+            Type::Enum(name)
+                if name == pinewasm_hir::STRATEGY_DIRECTION_TYPE
+                    && !self.enums.contains_key(name) =>
+            {
+                Some(A::String)
+            }
             Type::Int | Type::Enum(_) | Type::Plot | Type::Hline => Some(A::Int),
             Type::Bool => Some(A::Bool),
             Type::String => Some(A::String),
