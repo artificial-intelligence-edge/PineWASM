@@ -113,44 +113,114 @@ fn search_aliases_are_reported_and_guarded_without_following_shadowed_names() {
     assert!(output.contains("    array.get(a, i)\n"), "{output}");
 }
 
-#[test]
-fn helpers_stay_out_of_statements_that_share_the_declaration_line() {
-    let label = "label.new(bar_index, high, timeframe.period)";
-    let helper = "\n// v5 spelled a multiplier of 1 without the number (\"D\", not \"1D\").\n__v6_timeframePeriodV5() =>\n";
-    for (body, before_helper) in [
-        (format!("x = 1\n{label}\nplot(x)\n"), "x = 1".to_string()),
-        (
-            format!("if close > 0\n    x = 1\n    {label}\n\nplot(close)\n"),
-            "textcolor = color.black)\n".to_string(),
-        ),
-        (
-            format!("f(x) =>\n    {label}\n    x + 1\nplot(f(1))\n"),
-            "\n    x + 1".to_string(),
-        ),
-        (
-            format!("x = 1, if close > 0\n    {label}"),
-            "textcolor = color.black)".to_string(),
-        ),
-        (
-            format!("if close > 0\n    {label}\n"),
-            "textcolor = color.black)".to_string(),
-        ),
-        (
-            format!("x = math.max(1,\n  2)\n{label}\nplot(x)\n"),
-            "  2)".to_string(),
-        ),
-        (
-            format!("\n  x = math.max(1,\n2), y = 3\n{label}\nplot(x)\n"),
-            "2), y = 3".to_string(),
-        ),
-    ] {
-        for name in ["indicator", "strategy"] {
-            let source = format!("//@version=5\n{name}(\"shared\"), {body}");
-            let output = checked(&source, &MigrationOptions::default());
-            assert!(
-                output.contains(&format!("{before_helper}{helper}")),
-                "{output}"
-            );
-        }
+/// Puts a line break and the line's indentation in place of each `separator`.
+fn on_separate_lines(source: &str, separator: &str) -> String {
+    let mut out = String::new();
+    for line in source.split_inclusive('\n') {
+        let indent = &line[..line.len() - line.trim_start().len()];
+        out.push_str(&line.replace(separator, &format!("\n{indent}")));
     }
+    out
+}
+
+fn assert_compiles(source: &str) {
+    let compiled = pinewasm_compiler::compile(source, pinewasm_compiler::CompileOptions::default());
+    assert!(
+        !compiled
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == pinewasm_span::Severity::Error),
+        "{:?}\n{source}",
+        compiled.diagnostics
+    );
+}
+
+#[test]
+fn rewrites_that_need_a_line_split_a_shared_line() {
+    let order = "strategy.entry(\"L\", strategy.long, when = close > open)";
+    let label = "label.new(bar_index, high, timeframe.period)";
+    let lazy = "x > 1 and ta.rising(close, 2)";
+    for body in [
+        // C1: only the order goes under the `if`.
+        format!("D|{order}\nplot(close)\n"),
+        format!("D|{order}|plot(close)\n"),
+        "D|strategy.exit(\"X\", \"L\", stop = low)|strategy.close(\"L\", when = close < open)\n"
+            .to_string(),
+        format!("D\nstrategy.entry(\"A\", strategy.short)|{order}|{order}|x = 1\nplot(x)\n"),
+        format!("D\nif high > low\n    x = 1|{order}|x := 2\n    x += 1\nplot(close)\n"),
+        format!("D\nif high > low\n\tx = 1|{order}|x := 2\nplot(close)\n"),
+        // Values that must be evaluated first go below what they read.
+        format!("D|x = close|y = {lazy}\nplot(y ? 1 : 0)\n"),
+        format!("D|x = close|y = x > 2 ? ({lazy} ? 1 : 0) : 2\nplot(y)\n"),
+        format!(
+            "D|x = close|y = request.security(syminfo.tickerid, \"W\", {lazy})\nplot(y ? 1 : 0)\n"
+        ),
+        // Helper functions follow the declaration.
+        format!("D|x = 1\n{label}\nplot(x)\n"),
+        format!("D|{label}\nplot(close)\n"),
+        format!("a = 1|D|{label}|plot(a)\n"),
+        format!("D|if close > 0\n    x = 1\n    {label}\n\nplot(close)\n"),
+        format!("D|f(x) =>\n    {label}\n    x + 1\nplot(f(1))\n"),
+        format!("D|x = 1|if close > 0\n    {label}"),
+        format!("D|x = math.max(1,\n2)|{label}\nplot(x)\n"),
+        format!("D|var x = 0|type T\n    int a\n{label}\nplot(x)\n"),
+    ] {
+        // The spaces tell these commas from the ones between arguments.
+        let options = MigrationOptions::default();
+        let source = format!("//@version=5\n{}", body.replace('D', "strategy(\"t\")"));
+        let shared = checked(&source.replace('|', ",   "), &options);
+        let separate = checked(&on_separate_lines(&source, "|"), &options);
+        assert_eq!(on_separate_lines(&shared, ",   "), separate);
+        assert_compiles(&shared);
+    }
+}
+
+#[test]
+fn an_order_on_the_declaration_line_moves_alone_into_its_if() {
+    // The declaration's own indentation is not the indentation of a block.
+    let output = checked(
+        "//@version=5\n  strategy(\"t\"), strategy.close(\"L\", when = close < open)\nplot(close)\n",
+        &MigrationOptions::default(),
+    );
+    assert_eq!(
+        output,
+        "//@version=6\n  strategy(\"t\", margin_long = 0, margin_short = 0)\nif close < open\n    strategy.close(\"L\")\nplot(close)\n"
+    );
+    assert_compiles(&output);
+
+    let output = checked(
+        "//@version=5\nstrategy(\"t\"), // entries\n  strategy.entry(\"L\", strategy.long, when = close > open), plot(close)\n",
+        &MigrationOptions::default(),
+    );
+    assert_eq!(
+        output,
+        "//@version=6\nstrategy(\"t\", margin_long = 0, margin_short = 0) // entries\nif close > open\n    strategy.entry(\"L\", strategy.long)\nplot(close)\n"
+    );
+    assert_compiles(&output);
+}
+
+#[test]
+fn temporaries_stay_out_of_a_wrapped_statement_before_them() {
+    let output = checked(
+        "//@version=5\nindicator(\"t\"), x = math.max(1,\n  2), y = x > 1 and ta.rising(close, 2)\nplot(y ? 1 : 0)\n",
+        &MigrationOptions::default(),
+    );
+    assert_eq!(
+        output,
+        "//@version=6\nindicator(\"t\"), x = math.max(1,\n  2)\n__v6_1 = ta.rising(close, 2)\ny = x > 1 and __v6_1\nplot(y ? 1 : 0)\n"
+    );
+    assert_compiles(&output);
+}
+
+#[test]
+fn single_line_bodies_with_several_statements_open_into_a_block() {
+    let output = checked(
+        "//@version=5\nstrategy(\"t\")\nf(bool c) => x = 1, strategy.entry(\"L\", strategy.long, when = c), x + 1\ng(float a) => b = a + 1, c = b > 2 and ta.rising(a, 2), c ? b : 0\nplot(f(close > open) + g(close))\n",
+        &MigrationOptions::default(),
+    );
+    assert_eq!(
+        output,
+        "//@version=6\nstrategy(\"t\", margin_long = 0, margin_short = 0)\nf(bool c) =>\n    x = 1\n    if c\n        strategy.entry(\"L\", strategy.long)\n    x + 1\ng(float a) =>\n    b = a + 1\n    __v6_1 = ta.rising(a, 2)\n    c = b > 2 and __v6_1, c ? b : 0\nplot(f(close > open) + g(close))\n"
+    );
+    assert_compiles(&output);
 }
