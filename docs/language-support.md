@@ -2109,7 +2109,13 @@ copy, and delete; tables provide cell creation/mutation, clear/merge, and
 delete; polylines provide construction/delete; and linefills provide
 construction, line/color access, color mutation, and delete. `chart.point`
 offers `from_index(index, price)`, `from_time(time, price)`, and `now(price)`
-coordinate constructors. Exact signatures and fields are tracked by the
+coordinate constructors. `line.new`, `label.new` and `box.new` take either
+coordinates or `chart.point` arguments. The type of a positional first argument
+selects the form, so any expression that gives a `chart.point` works there: a
+variable, `p.copy()`, `p[1]`, a function, method or library call, or
+`cond ? p : na`. A named point argument, such as `point = p`, also selects the
+point form. A bare `na` in first place is a missing coordinate (**assumed**).
+Exact signatures and fields are tracked by the
 coverage matrix. Live drawing objects are tracked in per-kind registries and
 serialized into `RunResult.drawings` for hosts
 to render (see [browser.md](browser.md)); `chart.point` is a coordinate object

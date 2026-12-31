@@ -4,6 +4,13 @@
 
 use crate::*;
 
+/// The `chart.point` form of a drawing constructor: each leading point parameter with
+/// the two coordinate fields it fills, then the names of the other parameters.
+type PointForm = (
+    &'static [(&'static str, [&'static str; 2])],
+    &'static [&'static str],
+);
+
 impl<'r> Analyzer<'r> {
     /// Analyze an object field read: read object variable `head_id`, then follow the
     /// dot-separated `path` (e.g. `child.x`) as a chain of field accesses. A
@@ -320,13 +327,7 @@ impl<'r> Analyzer<'r> {
                     span,
                 ));
             }
-            // `line`, `label` and `box` also accept `chart.point` corners instead
-            // of raw coordinates.
-            if let Some(new_expr) = self.analyze_drawing_new_pointwise(kind, args, span) {
-                return Some(self.wrap_drawing_new(kind, new_expr, span));
-            }
-            let new_expr = self.analyze_object_new(kind.type_name(), args, span);
-            return Some(self.wrap_drawing_new(kind, new_expr, span));
+            return Some(self.analyze_drawing_new(kind, args, span));
         }
         // `chart.point.from_index(index, price)` / `.from_time(time, price)` /
         // `.now(price)` — convenience constructors that bind a subset of fields.
@@ -456,27 +457,54 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// The `chart.point`-taking overload of `line.new` / `label.new` /
-    /// `box.new`: `line.new(first_point, second_point, xloc, ...)`,
-    /// `label.new(point, text, ...)`, `box.new(top_left, bottom_right, ...)`.
-    /// Returns `None` when the call is not that overload, so the caller falls
-    /// through to the coordinate form.
-    ///
-    /// Each point expression is captured once at the call site. The drawing's
-    /// xloc selects the point's time or index, while price supplies y. Captured
-    /// scalar fields are copied into the drawing; later point mutations do not
-    /// move an existing object. The existing DTO carries xloc and supports both
-    /// logical indices and epoch-millisecond anchors.
-    pub(crate) fn analyze_drawing_new_pointwise(
+    /// `line.new`, `label.new`, `box.new` and the other constructors of registered
+    /// drawings. The first three take coordinates or `chart.point` values: a point
+    /// parameter's name selects the point form, and so does a positional first
+    /// argument whose type is `chart.point`. That argument is analyzed once, here,
+    /// and the chosen form takes its value.
+    #[inline(never)]
+    fn analyze_drawing_new(
         &mut self,
         kind: DrawKind,
         args: &[ast::CallArg],
         span: Span,
-    ) -> Option<HirExpr> {
-        // (parameter name, the two coordinate fields it fills) for the leading
-        // point parameters, then the tail parameters shared with the
-        // coordinate form.
-        let (points, tail): (&[(&str, [&str; 2])], &[&str]) = match kind {
+    ) -> HirExpr {
+        let Some(form) = Self::point_form(kind) else {
+            let new_expr = self.analyze_object_new(kind.type_name(), args, span);
+            return self.wrap_drawing_new(kind, new_expr, span);
+        };
+        let named_point = args.iter().any(|a| {
+            a.name
+                .as_ref()
+                .is_some_and(|n| form.0.iter().any(|(p, _)| *p == n.name))
+        });
+        // An `na` takes the type of the first coordinate, unless a named point has
+        // already ruled out the coordinate form.
+        let coordinate = kind.fields()[0].ty();
+        let expected = (!named_point).then_some(&coordinate);
+        let first = args
+            .first()
+            .filter(|a| a.name.is_none())
+            .map(|a| self.analyze_expr_expecting(&a.value, expected));
+        let first_ty = first.as_ref().map(|value| &value.ty);
+        let point_ty = Type::Object(DrawKind::Point.type_name().to_string());
+        let new_expr = if named_point || first_ty == Some(&point_ty) {
+            self.analyze_drawing_new_pointwise(kind, form, first, args, span)
+        } else if first_ty.is_some_and(Type::is_error) {
+            // The form is not known, so only the arguments' own errors are certain.
+            for arg in &args[1..] {
+                let _ = self.analyze_expr_expecting(&arg.value, Some(&Type::Error));
+            }
+            self.error_expr(span)
+        } else {
+            self.analyze_object_new_with(kind.type_name(), first, args, span)
+        };
+        self.wrap_drawing_new(kind, new_expr, span)
+    }
+
+    /// The point form of a constructor, for the drawings that have one.
+    fn point_form(kind: DrawKind) -> Option<PointForm> {
+        Some(match kind {
             DrawKind::Line => (
                 &[
                     ("first_point", ["x1", "y1"]),
@@ -525,30 +553,38 @@ impl<'r> Analyzer<'r> {
                 ],
             ),
             _ => return None,
-        };
+        })
+    }
 
-        // Pick the overload syntactically: an argument named after a point
-        // parameter, or a leading positional argument that is already known to
-        // be a `chart.point`. Peeking rather than analyzing keeps this free of
-        // duplicate diagnostics when the call is really the coordinate form.
-        let named_point = args.iter().any(|a| {
-            a.name
-                .as_ref()
-                .is_some_and(|n| points.iter().any(|(p, _)| *p == n.name))
-        });
-        let positional_point = args
-            .first()
-            .is_some_and(|a| a.name.is_none() && self.is_chart_point_expr(&a.value));
-        if !named_point && !positional_point {
-            return None;
-        }
-
+    /// The `chart.point`-taking overload of `line.new` / `label.new` /
+    /// `box.new`: `line.new(first_point, second_point, xloc, ...)`,
+    /// `label.new(point, text, ...)`, `box.new(top_left, bottom_right, ...)`.
+    /// The caller has chosen it, and `first` is the value of a positional first
+    /// argument, which it has analyzed.
+    ///
+    /// Each point expression is captured once at the call site. The drawing's
+    /// xloc selects the point's time or index, while price supplies y. Captured
+    /// scalar fields are copied into the drawing; later point mutations do not
+    /// move an existing object. The existing DTO carries xloc and supports both
+    /// logical indices and epoch-millisecond anchors.
+    fn analyze_drawing_new_pointwise(
+        &mut self,
+        kind: DrawKind,
+        (points, tail): PointForm,
+        mut first: Option<HirExpr>,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
         let param_names: Vec<&str> = points
             .iter()
             .map(|(name, _)| *name)
             .chain(tail.iter().copied())
             .collect();
-        let (bound, overflow) = self.bind_call_args(kind.namespace(), &param_names, args)?;
+        let Some((bound, overflow)) = self.bind_call_args(kind.namespace(), &param_names, args)
+        else {
+            return self.error_expr(span);
+        };
+        debug_assert!(first.is_none() || bound[0].is_some());
         if !overflow.is_empty() {
             self.error(
                 codes::E0237,
@@ -563,14 +599,14 @@ impl<'r> Analyzer<'r> {
             for e in overflow {
                 let _ = self.analyze_expr(e);
             }
-            return Some(self.error_expr(span));
+            return self.error_expr(span);
         }
 
         // Start from the coordinate form's declared defaults, then overwrite the
         // slots this call supplies.
         let schema = kind.fields();
         if let Some(too_much) = self.count_object(kind.type_name(), schema.len(), span) {
-            return Some(too_much);
+            return too_much;
         }
         let mut values: Vec<HirExpr> = schema
             .iter()
@@ -596,7 +632,11 @@ impl<'r> Analyzer<'r> {
                 ok = false;
                 continue;
             };
-            let point = self.analyze_expr(arg);
+            // A positional first argument always binds to the first point.
+            let point = match first.take() {
+                Some(value) => value,
+                None => self.analyze_expr(arg),
+            };
             let point_ty = Type::Object(DrawKind::Point.type_name().to_string());
             if point.ty.is_error() {
                 ok = false;
@@ -672,7 +712,7 @@ impl<'r> Analyzer<'r> {
         }
 
         if !ok {
-            return Some(self.error_expr(span));
+            return self.error_expr(span);
         }
         let xloc =
             values[kind.field_index("xloc").expect("point drawing has xloc") as usize].clone();
@@ -696,7 +736,7 @@ impl<'r> Analyzer<'r> {
             qualifier,
             span,
         };
-        Some(Self::drawing_eval_sequence(bindings, result))
+        Self::drawing_eval_sequence(bindings, result)
     }
 
     /// Keep a drawing operand inside the expression rather than hoisting it
@@ -787,104 +827,6 @@ impl<'r> Analyzer<'r> {
             ty: Type::Int,
             qualifier: point.qualifier.join(xloc.qualifier),
             span,
-        }
-    }
-
-    /// Inspect declared types without analyzing (or duplicating diagnostics
-    /// and effects) while selecting the coordinate or point overload.
-    pub(crate) fn is_chart_point_expr(&self, expr: &ast::Expr) -> bool {
-        matches!(self.drawing_operand_type(expr), Some(Type::Object(name)) if name == DrawKind::Point.type_name())
-    }
-
-    fn drawing_operand_type(&self, expr: &ast::Expr) -> Option<Type> {
-        let field_type = |ty: Type, field: &str| {
-            let Type::Object(name) = ty else { return None };
-            self.types
-                .get(&name)?
-                .field(field)
-                .map(|(_, field)| field.ty.clone())
-        };
-        let collection_value = |ty: Type| match ty {
-            Type::Array(value) | Type::Matrix(value) | Type::Map(_, value) => Some(*value),
-            _ => None,
-        };
-        match expr {
-            ast::Expr::Ident(ident) => {
-                let mut path = ident.name.split('.');
-                let id = self.lookup_variable(path.next()?)?;
-                let mut ty = self.symbols[id.0 as usize].ty.clone();
-                for field in path {
-                    ty = field_type(ty, field)?;
-                }
-                Some(ty)
-            }
-            ast::Expr::Group { inner, .. } => self.drawing_operand_type(inner),
-            ast::Expr::FieldAccess {
-                receiver, field, ..
-            } => field_type(self.drawing_operand_type(receiver)?, &field.name),
-            ast::Expr::Call { callee, args, .. } => {
-                if callee.name.starts_with("chart.point.") {
-                    return Some(Type::Object(DrawKind::Point.type_name().into()));
-                }
-                if matches!(
-                    callee.name.as_str(),
-                    "array.get"
-                        | "array.pop"
-                        | "array.shift"
-                        | "array.first"
-                        | "array.last"
-                        | "map.get"
-                        | "matrix.get"
-                ) {
-                    let receiver = args
-                        .iter()
-                        .find(|a| a.name.as_ref().is_some_and(|n| n.name == "id"))
-                        .or_else(|| args.first())?;
-                    return collection_value(self.drawing_operand_type(&receiver.value)?);
-                }
-                // A simple dotted receiver such as `points.pop()` is parsed
-                // as a named Call, whereas expression receivers use MethodCall.
-                // Inspect both forms without evaluating either receiver.
-                if let Some((receiver, method)) = callee.name.rsplit_once('.') {
-                    if matches!(method, "get" | "pop" | "shift" | "first" | "last") {
-                        let receiver = ast::Expr::Ident(ast::Ident {
-                            name: receiver.to_string(),
-                            span: callee.span,
-                        });
-                        return collection_value(self.drawing_operand_type(&receiver)?);
-                    }
-                }
-                // A local wrapper can return a point directly (for example
-                // `pt(x,y) => chart.point.from_time(x,y)`). Select the point
-                // overload before analyzing its scalar-coordinate alternative.
-                if let Some(definitions) = self.current_functions().get(&callee.name) {
-                    if !definitions.is_empty()
-                        && definitions.iter().all(|definition| {
-                            matches!(definition.body.last(), Some(ast::Stmt::Expr {
-                            expr: ast::Expr::Call { callee, .. }, ..
-                        }) if callee.name.starts_with("chart.point."))
-                        })
-                    {
-                        return Some(Type::Object(DrawKind::Point.type_name().into()));
-                    }
-                }
-                None
-            }
-            ast::Expr::MethodCall {
-                receiver, method, ..
-            } if matches!(
-                method.name.as_str(),
-                "get" | "pop" | "shift" | "first" | "last"
-            ) =>
-            {
-                collection_value(self.drawing_operand_type(receiver)?)
-            }
-            ast::Expr::Ternary { then_e, else_e, .. } => {
-                let a = self.drawing_operand_type(then_e)?;
-                let b = self.drawing_operand_type(else_e)?;
-                (a == b).then_some(a)
-            }
-            _ => None,
         }
     }
 
@@ -2212,6 +2154,18 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
+        self.analyze_object_new_with(type_name, None, args, span)
+    }
+
+    /// [`Self::analyze_object_new`], where `first` is the value of a positional first
+    /// argument that the caller has analyzed as the first field.
+    fn analyze_object_new_with(
+        &mut self,
+        type_name: &str,
+        mut first: Option<HirExpr>,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
         // Snapshot the field list (name, type, whether a default exists) so the
         // analyzer can borrow `self` mutably while iterating.
         let info = self
@@ -2298,10 +2252,10 @@ impl<'r> Analyzer<'r> {
                 Some(expr) => {
                     let text_size_union = (type_name == "label" && field_names[i] == "size")
                         || (type_name == "box" && field_names[i] == "text_size");
-                    let hir = if text_size_union {
-                        self.analyze_expr(expr)
-                    } else {
-                        self.analyze_expr_expecting(expr, Some(field_ty))
+                    let hir = match first.take() {
+                        Some(value) => value,
+                        None if text_size_union => self.analyze_expr(expr),
+                        None => self.analyze_expr_expecting(expr, Some(field_ty)),
                     };
                     let is_drawing_object = DrawKind::all()
                         .iter()
