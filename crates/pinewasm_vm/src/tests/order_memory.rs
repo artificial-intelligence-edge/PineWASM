@@ -270,6 +270,31 @@ fn a_book_that_grows_past_the_limit_stops_the_run() {
     }
 }
 
+/// An order call goes through the whole book, so with many waiting orders it
+/// costs instructions: one unit for every 16 of them.
+#[test]
+fn an_order_call_charges_the_book_it_goes_through() {
+    let program = compile("strategy(\"B\")\nplot(close)\n");
+    let data = data_from_close(&[100.0]);
+    let mut vm = Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    for orders in 0..100u64 {
+        let mut budget = 1_000;
+        vm.stack.extend(entry(&orders.to_string()));
+        vm.exec_order_operands(OrderKind::Order, 0, &mut budget)
+            .unwrap();
+        assert_eq!(1_000 - budget, orders / 16, "{orders} waiting orders");
+    }
+    // The charge comes before the effects.
+    vm.stack.extend(entry("last"));
+    let held = vm.bytes_reserved;
+    let error = vm
+        .exec_order_operands(OrderKind::Order, 0, &mut 5)
+        .unwrap_err();
+    assert_eq!(error.kind, RuntimeErrorKind::InstructionLimitExceeded);
+    assert_eq!(vm.bytes_reserved, held);
+    assert_eq!(vm.broker.as_ref().unwrap().order_scan_len(), 100);
+}
+
 /// Live ticks that place the same order again reserve nothing more, and a
 /// session reserves what one run over the same bars does.
 #[test]

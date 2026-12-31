@@ -82,11 +82,9 @@ const RULE_BYTES: u64 = 1536;
 /// One waiting entry that a stored exit names.
 const EXIT_TARGET_BYTES: u64 = 16;
 
-const _: () = {
-    assert!(ORDER_BYTES >= LOT_BYTES + FILL_ALERT_BYTES);
-    assert!(ORDER_BYTES >= TRADE_ROW_BYTES + TRADE_SAMPLE_BYTES + 2 * FILL_ALERT_BYTES);
-    assert!(LOT_BYTES >= TRADE_ROW_BYTES + TRADE_SAMPLE_BYTES + FILL_ALERT_BYTES);
-};
+const _: () = assert!(ORDER_BYTES >= LOT_BYTES + FILL_ALERT_BYTES);
+const _: () = assert!(ORDER_BYTES >= TRADE_ROW_BYTES + TRADE_SAMPLE_BYTES + 2 * FILL_ALERT_BYTES);
+const _: () = assert!(LOT_BYTES >= TRADE_ROW_BYTES + TRADE_SAMPLE_BYTES + FILL_ALERT_BYTES);
 
 fn text_len(text: Option<&String>) -> u64 {
     text.map_or(0, |text| text.len() as u64)
@@ -1641,6 +1639,17 @@ impl Broker {
             + rules * RULE_BYTES
             + (openings + lots) * risk_message;
         usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
+    /// The number of orders, exit recipes with the entries they name, and lots
+    /// that an order call goes through.
+    pub fn order_scan_len(&self) -> usize {
+        let named: usize = self
+            .deferred_named_exits
+            .iter()
+            .map(|deferred| 1 + deferred.eligible_opening_placements.len())
+            .sum();
+        self.pending.len() + self.persistent_exits.len() + named + self.lots.len()
     }
 
     /// The alert message of each risk rule that has a place for one.

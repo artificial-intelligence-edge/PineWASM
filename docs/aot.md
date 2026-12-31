@@ -1242,7 +1242,11 @@ CSAW artifacts keep the flat default, which their loader may overwrite.
 The interpreter's cumulative budget (`max_instructions_per_run`) defaults
 to four billion regardless of bar count. The standalone budget is lower below
 4,000 bars, equal at 4,000 bars, and higher above 4,000 bars. A host comparing
-the two routes can give the interpreter the same budget as the module.
+the two routes can give the interpreter the same budget as the module. The
+interpreter also charges an order call for the
+[book it goes through](runtime.md#resource-limits-and-runtime-errors), once 16
+orders, stored exits or open trades exist. A standalone module does not: it
+limits each of the three to 10,000 instead.
 
 **Naming a refusal.** `StandaloneWasmNotStandalone` says only that `host.vm`
 would be imported. The refusal `standalone_eligibility` returns names the Pine

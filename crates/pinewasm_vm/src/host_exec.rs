@@ -221,7 +221,7 @@ impl Vm {
             CsilInstr::ReadBuiltinDynamic { source } => self.exec_read_builtin_dynamic(*source, pc),
             // A strategy chart module's orders: the host's broker is the
             // interpreter's, advanced to this bar before the call.
-            CsilInstr::Order { kind } => self.exec_order_operands(*kind, pc),
+            CsilInstr::Order { kind } => self.exec_order_operands(*kind, pc, budget),
             other => Err(self.fail(
                 RuntimeErrorKind::InvalidProgram,
                 format!("opcode {other:?} is not a host-executable site"),

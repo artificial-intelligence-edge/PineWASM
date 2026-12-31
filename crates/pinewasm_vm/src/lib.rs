@@ -1580,6 +1580,9 @@ pub struct PlotTickSample {
     pub values: Vec<Value>,
 }
 
+/// How many waiting orders, stored exits and open lots an order call goes
+/// through for one instruction unit.
+const ORDER_SCAN_PER_UNIT: usize = 16;
 /// Per historical bar reservation for broker equity/drawdown/session/report
 /// samples that grow independently of explicit order instructions.
 const STRATEGY_BAR_RESERVATION_BYTES: usize = 1024;
@@ -14468,13 +14471,25 @@ impl Vm {
     /// Lend that tail to the broker decoder, then drop only consumed values
     /// and restore the same allocation. No argument vector or reverse copy.
     #[inline(never)]
-    fn exec_order_operands(&mut self, kind: OrderKind, pc: usize) -> Result<(), RuntimeError> {
+    fn exec_order_operands(
+        &mut self,
+        kind: OrderKind,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
         let count = kind.operand_count() as usize;
         if self.stack.len() < count {
             // Ordinary top-first pops consumed every available operand before
             // reporting underflow. Preserve that partial state on invalid IL.
             self.stack.clear();
             return Err(self.underflow(pc));
+        }
+        // An order call goes through the whole order book. Repeated calls
+        // reserve no memory, so only this bounds their work.
+        if let Some(broker) = self.broker.as_ref() {
+            let extra = (broker.order_scan_len() / ORDER_SCAN_PER_UNIT) as u64;
+            self.charge_instructions(budget, extra, pc)?;
+            self.profile_extra(pc, extra);
         }
         let mut stack = std::mem::take(&mut self.stack);
         let start = stack.len() - count;
@@ -14530,12 +14545,11 @@ impl Vm {
                 2 * len(0) + len(1) + CLOSE_NAME,
             ),
             OrderKind::CloseAll => (OrderGrowth::Closing, text + CLOSE_NAME, len(0) + CLOSE_NAME),
-            OrderKind::Cancel => (
-                string(0).map_or(OrderGrowth::None, OrderGrowth::Cancel),
-                0,
-                0,
-            ),
-            OrderKind::CancelAll => (OrderGrowth::None, 0, 0),
+            OrderKind::Cancel => match string(0) {
+                Some(id) => (OrderGrowth::Cancel(id), 0, 0),
+                None => return Ok(()),
+            },
+            OrderKind::CancelAll => return Ok(()),
             OrderKind::RiskMaxPositionSize | OrderKind::RiskAllowEntryIn => {
                 (OrderGrowth::Risk, 0, 0)
             }
@@ -15722,7 +15736,7 @@ impl Vm {
             }
 
             CsilInstr::Order { kind } => {
-                self.exec_order_operands(*kind, pc)?;
+                self.exec_order_operands(*kind, pc, budget)?;
             }
 
             CsilInstr::CallTa { state } => {
