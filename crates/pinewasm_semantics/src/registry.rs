@@ -3829,8 +3829,9 @@ const MATRIX_SCALAR_TYPES: [(&str, ScalarTy); 5] = [
 /// generic [`CollectionFunc`] machinery; the typed constructors are distinct
 /// names (`matrix.new_<T>`), the targets of the parser's scalar
 /// `matrix.new<T>` rewrite.
-/// `matrix.eigenvalues` / `matrix.eigenvectors` are implemented for symmetric
-/// matrices. `matrix.pinv` accepts rectangular and rank-deficient input.
+/// `matrix.eigenvalues` and `matrix.eigenvectors` accept square matrices
+/// with a real spectrum. `matrix.pinv` accepts rectangular and
+/// rank-deficient input.
 fn matrix_functions() -> Vec<BuiltinFunction> {
     use CollectionFunc::{
         MatrixAddCol, MatrixAddRow, MatrixAvg, MatrixCol, MatrixColumns, MatrixConcat, MatrixCopy,

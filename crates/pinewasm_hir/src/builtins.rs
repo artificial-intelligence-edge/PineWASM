@@ -2402,10 +2402,10 @@ pub enum CollectionFunc {
     /// `matrix.col(id, column)` — the given column's cells as a fresh
     /// `array<T>`.
     MatrixCol,
-    /// `matrix.eigenvalues(id)` — the eigenvalues of a symmetric matrix as a
-    /// fresh `array<float>` (descending; via cyclic Jacobi rotations).
+    /// `matrix.eigenvalues(id)` — the real eigenvalues of a square matrix as a
+    /// fresh `array<float>` (descending).
     MatrixEigenvalues,
-    /// `matrix.eigenvectors(id)` — the eigenvectors of a symmetric matrix as a
+    /// `matrix.eigenvectors(id)` — the real eigenvectors of a square matrix as a
     /// new matrix (columns are unit eigenvectors, matched to
     /// `matrix.eigenvalues`'s descending order).
     MatrixEigenvectors,

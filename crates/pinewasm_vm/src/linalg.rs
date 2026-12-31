@@ -4,6 +4,9 @@
 
 use pinewasm_hir::CollectionFunc;
 
+mod schur;
+use schur::{real_eigen, Eigenpairs};
+
 /// The `n × n` identity as a row-major `Vec<f64>`.
 pub(crate) fn identity_matrix(n: usize) -> Vec<f64> {
     let mut m = vec![0.0; n * n];
@@ -188,16 +191,23 @@ fn largest_magnitude(a: &[f64]) -> f64 {
     a.iter().fold(0.0_f64, |m, x| m.max(x.abs()))
 }
 
-/// Whether a square `n × n` row-major matrix is symmetric within `tol`.
-pub(crate) fn is_symmetric(a: &[f64], n: usize, tol: f64) -> bool {
+/// The symmetric part of an `n × n` matrix, or `None` when two mirrored cells
+/// differ by more than `tol`.
+fn symmetric_part(a: &[f64], n: usize, tol: f64) -> Option<Vec<f64>> {
+    let mut out = a.to_vec();
     for i in 0..n {
         for j in (i + 1)..n {
-            if (a[i * n + j] - a[j * n + i]).abs() > tol {
-                return false;
+            let (upper, lower) = (a[i * n + j], a[j * n + i]);
+            let gap = lower - upper;
+            if gap.abs() > tol {
+                return None;
             }
+            let mean = upper + gap * 0.5;
+            out[i * n + j] = mean;
+            out[j * n + i] = mean;
         }
     }
-    true
+    Some(out)
 }
 
 /// The transpose of an `ar × ac` row-major matrix `a` (result is `ac × ar`).
@@ -218,11 +228,13 @@ pub(crate) fn transpose(a: &[f64], ar: usize, ac: usize) -> Vec<f64> {
 /// whose COLUMN `k` is the unit eigenvector for eigenvalue `k`.
 ///
 /// Iterations are capped so the routine is deterministic and cannot hang; the
-/// caller has already rejected non-finite cells and non-symmetric input.
-pub(crate) fn jacobi_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+/// caller has already rejected non-finite cells and made the input symmetric.
+fn jacobi_eigen(a: &[f64], n: usize) -> Eigenpairs {
     // `d` accumulates the (rotated) matrix; `v` accumulates the rotations and
     // becomes the eigenvector matrix (columns are eigenvectors).
-    let mut d = a.to_vec();
+    // The thresholds below are absolute, so bring small matrices up to them.
+    let unit = binary_scale(largest_magnitude(a)).min(1.0);
+    let mut d: Vec<f64> = a.iter().map(|x| x / unit).collect();
     let mut v = identity_matrix(n);
     if n == 0 {
         return (Vec::new(), v);
@@ -280,7 +292,7 @@ pub(crate) fn jacobi_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     }
     // Eigenvalues are the diagonal of the rotated matrix.
     let mut idx: Vec<usize> = (0..n).collect();
-    let eig: Vec<f64> = (0..n).map(|i| d[i * n + i]).collect();
+    let eig: Vec<f64> = (0..n).map(|i| d[i * n + i] * unit).collect();
     // Descending order; ties keep the natural index.
     idx.sort_by(|&i, &j| {
         eig[j]
@@ -296,6 +308,33 @@ pub(crate) fn jacobi_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         }
     }
     (values, vectors)
+}
+
+/// The real eigenvalues (descending) and, for `vectors`, the unit eigenvectors
+/// of an `n × n` matrix with finite cells. `None` when the solver finds no real
+/// decomposition.
+///
+/// The asymmetry that rounding leaves in an inverse or a product grows with
+/// the condition of its inputs, so it can be far above `n * EPSILON`. A
+/// tolerance of `MATRIX_EPS` times the largest cell covers it for large cells.
+/// For cells below one, the absolute tolerance of `matrix.is_symmetric` is
+/// wider. It counts too, up to a thousandth of the largest cell, so that a
+/// matrix of unrelated tiny cells still goes to the nonsymmetric solver.
+/// Rounding can hide the real roots of a matrix that passes only the absolute
+/// test. It gets the symmetric solver instead of an error.
+pub(crate) fn eigenpairs<E>(
+    a: &[f64],
+    n: usize,
+    vectors: bool,
+    charge: impl FnMut(u64) -> Result<(), E>,
+) -> Result<Option<Eigenpairs>, E> {
+    let largest = largest_magnitude(a);
+    let tolerance = (MATRIX_EPS * largest).max(MATRIX_EPS.min(1e-3 * largest));
+    if let Some(s) = symmetric_part(a, n, tolerance) {
+        return Ok(Some(jacobi_eigen(&s, n)));
+    }
+    let pairs = real_eigen(a, n, vectors, charge)?;
+    Ok(pairs.or_else(|| symmetric_part(a, n, MATRIX_EPS).map(|s| jacobi_eigen(&s, n))))
 }
 
 /// Whether `x` proves that the `n × n` matrix `a` is nonsingular. For a

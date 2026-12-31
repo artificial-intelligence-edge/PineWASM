@@ -580,7 +580,15 @@ column counts, non-square `det`/`inv`, bad `reshape` element count) → the new
 on an `na` matrix → `NaMethodReceiver`; growth past the budget, or past the
 100 000 elements of one matrix, → `CollectionLimitExceeded`. Linear-algebra kernels use LU / Gauss-Jordan with
 partial pivoting; `matrix.eigenvalues`/`eigenvectors` use the cyclic Jacobi
-algorithm for **symmetric** matrices. For a nonsingular square matrix, `matrix.pinv`
+algorithm for matrices whose mirrored cells differ by at most `1e-9` times the
+largest cell, or by at most `1e-9` while that is no more than a thousandth of
+the largest cell. For other square matrices the VM uses
+shifted real QR. In addition to the initial cell scan, an order-`n` matrix
+costs `n³` for reduction, `n²` for each QR step (at most 96 between
+deflations) and `n³` for back substitution and residual checks when the
+script asks for eigenvectors. Complex pairs, unresolved blocks and invalid
+vectors produce a matrix dimension error, unless all mirrored cells differ by
+at most `1e-9`. Such a matrix then uses the Jacobi algorithm. For a nonsingular square matrix, `matrix.pinv`
 returns the result of `matrix.inv`. For other matrices the VM uses a
 one-sided Jacobi SVD, first with columns (rows of a wide matrix) of unit
 length. If that or the rank test shows a lower rank, an SVD of the matrix as given

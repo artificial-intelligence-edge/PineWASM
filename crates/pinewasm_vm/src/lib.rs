@@ -338,8 +338,8 @@ use format::{
 #[cfg(test)]
 use format::{format_number, format_pattern, format_pattern_int};
 use linalg::{
-    identity_matrix, is_symmetric, jacobi_eigen, lu_determinant, lu_inverse, matmul,
-    matrix_predicate, matrix_rank, pseudoinverse,
+    eigenpairs, identity_matrix, lu_determinant, lu_inverse, matmul, matrix_predicate, matrix_rank,
+    pseudoinverse,
 };
 use session::{
     civil_from_epoch_ms, format_time_string, pine_timeframe_from_seconds, timeframe_parts,
@@ -11998,56 +11998,35 @@ impl Vm {
             }
 
             // ---- eigen / pinv / sort -------------------------------------
-            // Eigenvalues of a SYMMETRIC matrix via cyclic Jacobi → a fresh
-            // array<float> (descending). Non-square / non-symmetric / non-finite
-            // input is a structured error (general spectra are out of scope).
-            F::MatrixEigenvalues => {
+            F::MatrixEigenvalues | F::MatrixEigenvectors => {
                 if rows != cols {
-                    return Err(self.dim_err(func, "eigenvalues require a square matrix", pc));
+                    return Err(self.dim_err(
+                        func,
+                        "eigendecomposition requires a square matrix",
+                        pc,
+                    ));
                 }
+                let vectors = func == F::MatrixEigenvectors;
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
                 if a.iter().any(|x| !x.is_finite()) {
-                    return Err(self.dim_err(
+                    return Err(self.dim_err(func, "eigendecomposition requires finite cells", pc));
+                }
+                let (values, columns) = eigenpairs(&a, rows, vectors, |work| {
+                    self.charge_extra_work(budget, work, pc)
+                })?
+                .ok_or_else(|| {
+                    self.dim_err(
                         func,
-                        "eigenvalues require a matrix with no na cells",
+                        "could not resolve a finite real eigendecomposition",
                         pc,
-                    ));
+                    )
+                })?;
+                if vectors {
+                    self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
+                    self.alloc_float_matrix(rows, cols, columns, pc)
+                } else {
+                    self.alloc_float_array(values.into_iter().map(Value::from_f64).collect(), pc)
                 }
-                if !is_symmetric(&a, rows, 1e-9) {
-                    return Err(self.dim_err(
-                        func,
-                        "eigenvalues are supported only for symmetric matrices (general/complex spectra are out of scope)",
-                        pc,
-                    ));
-                }
-                let (values, _) = jacobi_eigen(&a, rows);
-                let items: Vec<Value> = values.into_iter().map(Value::from_f64).collect();
-                self.alloc_float_array(items, pc)
-            }
-            // Eigenvectors of a SYMMETRIC matrix → a new matrix whose columns are
-            // the unit eigenvectors (matched to the descending eigenvalue order).
-            F::MatrixEigenvectors => {
-                if rows != cols {
-                    return Err(self.dim_err(func, "eigenvectors require a square matrix", pc));
-                }
-                let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
-                if a.iter().any(|x| !x.is_finite()) {
-                    return Err(self.dim_err(
-                        func,
-                        "eigenvectors require a matrix with no na cells",
-                        pc,
-                    ));
-                }
-                if !is_symmetric(&a, rows, 1e-9) {
-                    return Err(self.dim_err(
-                        func,
-                        "eigenvectors are supported only for symmetric matrices (general/complex spectra are out of scope)",
-                        pc,
-                    ));
-                }
-                let (_, vectors) = jacobi_eigen(&a, rows);
-                self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
-                self.alloc_float_matrix(rows, cols, vectors, pc)
             }
             F::MatrixPinv => {
                 self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
