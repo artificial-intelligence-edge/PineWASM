@@ -263,15 +263,17 @@ fn run_over_two_bars(body: &str) -> RunResult {
     )
 }
 
-/// Only the compile-time copy is limited: the run joins the same strings.
+/// The compiler limits the bytes of its own copy. The run joins the same strings
+/// and limits their characters, so a text of three-byte characters can be too
+/// long for the first and short enough for the second.
 #[test]
 fn a_longer_constant_string_is_joined_at_run_time() {
-    let links = LONGEST_DOUBLING + 2;
-    let long = chain("v", "\"ab\"", links, |v| format!("{v} + {v}"));
+    let links = LONGEST_DOUBLING;
+    let long = chain("v", "\"水\"", links, |v| format!("{v} + {v}"));
     let plots = values_over_two_bars(&format!(
         "{long}plot(str.length(v{links}))\nplot(v{links} == \"\" ? 1 : 2, linewidth=v{links} == \"\" ? 1 : 2)"
     ));
-    let length = 2_i64 << links;
+    let length = 1_i64 << links;
     for (plot, expected) in [(0, length), (1, 2)] {
         for value in &plots[plot] {
             assert!(is_number(value, expected), "{value:?}");
