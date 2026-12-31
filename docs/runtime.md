@@ -1994,7 +1994,9 @@ current-bar cell of every **non-`varip`** user slot, the per-slot `written`
 flags, every plot/color current-bar cell, every TA engine state, the bar-start
 collection heap, live drawing registry, alert-dedup set, and the `math.random`
 draw counter. Rollback restores these while retaining the heap graph named by
-`varip` cells. The start a re-run restores is the same snapshot, kept after
+`varip` cells. An update to an open bar also keeps the alerts that have fired
+and the alert-dedup set (**Fired alerts**, below); only a re-run of a
+committed bar restores them. The start a re-run restores is the same snapshot, kept after
 the bar commits, plus for a strategy a broker checkpoint. The checkpoint
 clones the live state of the bar's start: the pending orders, exit recipes
 and open lots, the risk rules, and the fixed-size metrics, risk counters and
