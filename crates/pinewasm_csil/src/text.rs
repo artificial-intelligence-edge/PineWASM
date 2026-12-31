@@ -194,6 +194,7 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
             format!("READ_REQUEST {} {selector}", func.member())
         }
         CsilInstr::BuildFootprint { selector } => format!("BUILD_FOOTPRINT {selector}"),
+        CsilInstr::BuildFootprintRows { selector } => format!("BUILD_FOOTPRINT_ROWS {selector}"),
         CsilInstr::ReadSecurityLowerTf { selector } => {
             format!("READ_SECURITY_LOWER_TF {selector}")
         }

@@ -32,15 +32,16 @@ pub struct FpField {
     pub ty: FpFieldTy,
 }
 
-/// A const-friendly descriptor of a footprint field's type. `Rows` is the one
-/// reference-typed variant (`array<volume_row>`) and cannot live in a `const`
-/// [`Type`], so it is materialized on demand.
+/// Footprint field types. Materialize the owned name of a row or array
+/// element only when the checker needs a [`Type`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FpFieldTy {
     Float,
     Bool,
     /// `array<volume_row>` (the `footprint.rows` field).
     RowsArray,
+    /// An existing `volume_row` selected by a host price level.
+    Row,
 }
 
 impl FpFieldTy {
@@ -49,6 +50,7 @@ impl FpFieldTy {
         match self {
             FpFieldTy::Float => Type::Float,
             FpFieldTy::Bool => Type::Bool,
+            FpFieldTy::Row => Type::Object(VOLUME_ROW_TYPE.to_string()),
             FpFieldTy::RowsArray => {
                 Type::Array(Box::new(Type::Object(VOLUME_ROW_TYPE.to_string())))
             }
@@ -82,17 +84,17 @@ pub const FOOTPRINT_FIELDS: &[FpField] = &[
     FpField {
         name: "poc",
         slot: 4,
-        ty: FpFieldTy::Float,
+        ty: FpFieldTy::Row,
     },
     FpField {
         name: "vah",
         slot: 5,
-        ty: FpFieldTy::Float,
+        ty: FpFieldTy::Row,
     },
     FpField {
         name: "val",
         slot: 6,
-        ty: FpFieldTy::Float,
+        ty: FpFieldTy::Row,
     },
     FpField {
         name: "rows",

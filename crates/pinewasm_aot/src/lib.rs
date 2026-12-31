@@ -1858,7 +1858,9 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         I::ReadPivotLevels { .. } | I::CallPivotPointLevels { .. } => {
             "ta.pivot_point_levels".to_string()
         }
-        I::BuildFootprint { .. } | I::FootprintRowByPrice => "footprint data".to_string(),
+        I::BuildFootprint { .. } | I::BuildFootprintRows { .. } | I::FootprintRowByPrice => {
+            "footprint data".to_string()
+        }
         // User-defined types. `GetField`/`SetField` carry only a field index,
         // so they name the surface rather than a specific type.
         I::NewObject { type_id, .. } | I::CopyObject { type_id } => object_type(*type_id),

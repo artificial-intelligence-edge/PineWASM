@@ -12994,11 +12994,15 @@ fn series_footprint_accessors_and_ticker_overloads_match_interpreter() {
         .insert("footprint/XYZ".to_string(), samples);
     let header = "//@version=6\nindicator(\"t\")\nfp = request.footprint(\"XYZ\")\nr = footprint.get_row_by_price(fp, close)\n";
     for body in [
-        "plot(footprint.delta(fp)[1])\nplot(footprint.total_volume(fp)[2])\nplot(footprint.poc(fp) - footprint.val(fp)[1])\n",
-        "plot(footprint.buy_volume(fp)[1] - footprint.sell_volume(fp)[1])\nplot(footprint.vah(fp)[1])\n",
+        "plot(footprint.delta(fp)[1])\nplot(footprint.total_volume(fp)[2])\nplot(volume_row.total_volume(footprint.poc(fp)) - volume_row.buy_volume(footprint.val(fp))[1])\n",
+        "plot(footprint.buy_volume(fp)[1] - footprint.sell_volume(fp)[1])\nplot(volume_row.up_price(footprint.vah(fp))[1])\n",
         "plot(close, color = footprint.delta(fp) > 10 ? color.red : color.blue)\n",
         "plot(volume_row.total_volume(r)[1])\nplot(volume_row.delta(r)[1])\nplot(volume_row.has_buy_imbalance(r)[1] ? 1 : 0)\n",
         "plot(close, color = volume_row.has_sell_imbalance(r) ? color.green : color.gray)\n",
+        // Only `na()` reads these levels, so nothing else says that they are rows.
+        "plot(na(footprint.poc(fp)) ? 1 : 0)\n",
+        "p = footprint.vah(fp)\nplot(na(p) ? 1 : 0)\nplot(na(p[1]) ? 1 : 0)\n",
+        "var held = request.footprint(\"XYZ\")\nif bar_index % 3 == 0\n    held := fp\nplot(na(footprint.val(held)) ? 1 : 0)\nplot(footprint.delta(held))\n",
         "s = close > open ? \"AAA\" : \"BBB\"\nplot(str.length(ticker.new(\"X\", s)))\nplot(ticker.heikinashi(s) == \"heikinashi:AAA\" ? 1 : 0)\nplot(str.length(ticker.renko(s, \"ATR\", bar_index % 5 + 1)))\n",
     ] {
         let source = format!("{header}{body}");
@@ -13013,7 +13017,7 @@ fn series_footprint_accessors_and_ticker_overloads_match_interpreter() {
         .collect();
     data.footprint_data
         .insert("footprint/XYZ".to_string(), present);
-    let body = "plot(footprint.delta(fp)[1])\nplot(footprint.poc(fp)[1])\nplot(footprint.total_volume(fp)[2])\nplot(array.size(footprint.rows(fp))[1])\nplot(na(r) ? 1 : 0)\nplot(close, color = na(footprint.delta(fp)[1]) ? color.red : color.blue)\n";
+    let body = "plot(footprint.delta(fp)[1])\nprevious = footprint.poc(fp)[1]\nplot(na(previous) ? na : volume_row.total_volume(previous))\nplot(footprint.total_volume(fp)[2])\nplot(array.size(footprint.rows(fp))[1])\nplot(na(r) ? 1 : 0)\nplot(close, color = na(footprint.delta(fp)[1]) ? color.red : color.blue)\n";
     let outcome = differential_program(
         &compile_csil(&format!("{header}{body}")),
         &data,
@@ -13029,6 +13033,12 @@ fn series_footprint_accessors_and_ticker_overloads_match_interpreter() {
         // and after a sample whose delta is `na` (bar % 7 == 4).
         let want = bar == 0 || bar % 5 == 3 || bar % 7 == 4;
         assert_eq!(*is_na, want, "footprint.delta(fp)[1] at bar {bar}");
+        let volume = &outcome.plots[1].values[bar];
+        if bar == 0 || bar % 5 == 3 {
+            assert!(volume.is_na(), "unexpected row at bar {bar}: {volume:?}");
+        } else {
+            assert_eq!(*volume, Value::Float(4.0 + bar as f64), "row at bar {bar}");
+        }
     }
 }
 

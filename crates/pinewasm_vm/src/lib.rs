@@ -574,6 +574,48 @@ pub struct HostFootprint {
     pub rows: Vec<HostVolumeRow>,
 }
 
+impl HostFootprint {
+    /// Match the host's three prices to the objects built for this bar.
+    /// At a shared edge prefer the row whose upper bound is VAH or whose
+    /// lower bound is VAL. For POC, prefer the greater reported volume.
+    /// Otherwise retain the first matching row in host order.
+    fn level_rows(&self, handles: &[Value]) -> [Value; 3] {
+        let levels = [self.poc, self.vah, self.val];
+        let mut chosen: [Option<usize>; 3] = [None; 3];
+        for (index, row) in self.rows.iter().enumerate() {
+            if !row.down_price.is_finite() || !row.up_price.is_finite() {
+                continue;
+            }
+            for (level, price) in levels.iter().copied().enumerate() {
+                if !price.is_finite() || !(row.down_price..=row.up_price).contains(&price) {
+                    continue;
+                }
+                let replace = chosen[level].is_none_or(|old| {
+                    let previous = &self.rows[old];
+                    match level {
+                        0 => {
+                            row.total_volume.is_finite()
+                                && (!previous.total_volume.is_finite()
+                                    || row.total_volume > previous.total_volume)
+                        }
+                        1 => row.up_price == price && previous.up_price != price,
+                        _ => row.down_price == price && previous.down_price != price,
+                    }
+                });
+                if replace {
+                    chosen[level] = Some(index);
+                }
+            }
+        }
+        chosen.map(|index| {
+            index
+                .and_then(|i| handles.get(i))
+                .cloned()
+                .unwrap_or(Value::Na)
+        })
+    }
+}
+
 impl Default for HostFootprint {
     /// Every scalar defaults to `na` (not `0.0`), matching the serde field
     /// defaults so an unspecified field is consistently `na` however the sample
@@ -9669,21 +9711,33 @@ impl Vm {
     /// empty. No real order-flow feed is involved — data sourcing is a host
     /// concern. Allocating the rows and the object can hit the heap limit, which
     /// surfaces as a structured error (never a panic).
-    fn build_footprint(&mut self, selector: &str, pc: usize) -> Result<Value, RuntimeError> {
+    fn build_footprint(
+        &mut self,
+        selector: &str,
+        levels: bool,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Value, RuntimeError> {
         use pinewasm_hir::footprint::{FOOTPRINT_TYPE, VOLUME_ROW_TYPE};
 
-        let sample: Option<HostFootprint> = self
-            .data
-            .footprint_data
-            .get(selector)
-            .and_then(|series| series.get(self.bar))
-            .and_then(std::clone::Clone::clone);
+        fn supplied<'a>(
+            data: &'a MarketData,
+            selector: &str,
+            bar: usize,
+        ) -> Option<&'a HostFootprint> {
+            data.footprint_data.get(selector)?.get(bar)?.as_ref()
+        }
 
+        if levels {
+            let count = supplied(&self.data, selector, self.bar).map_or(0, |fp| fp.rows.len());
+            self.charge_extra_work(budget, count as u64, pc)?;
+        }
+        let sample = supplied(&self.data, selector, self.bar);
         let row_type_id = self.object_type_id(VOLUME_ROW_TYPE);
         let fp_type_id = self.object_type_id(FOOTPRINT_TYPE);
 
         // Build a `volume_row` heap object per host row, in host order.
-        let host_rows = sample.as_ref().map_or(&[][..], |s| s.rows.as_slice());
+        let host_rows = sample.map_or(&[][..], |s| s.rows.as_slice());
         let mut row_handles: Vec<Value> = Vec::with_capacity(host_rows.len());
         for r in host_rows {
             let fields = vec![
@@ -9706,6 +9760,11 @@ impl Vm {
                 .map_err(|e| self.heap_limit_err(e, pc))?;
             row_handles.push(Value::Ref(h));
         }
+        let [poc, vah, val] = match sample {
+            Some(fp) if levels => fp.level_rows(&row_handles),
+            Some(fp) => [fp.poc, fp.vah, fp.val].map(Value::from_f64),
+            None => [Value::Na, Value::Na, Value::Na],
+        };
         let rows_array = self
             .heap
             .alloc(HeapObj::Array {
@@ -9714,17 +9773,17 @@ impl Vm {
             })
             .map_err(|e| self.heap_limit_err(e, pc))?;
 
-        // The footprint object: seven scalar order-flow fields then the rows
-        // array (field-slot order mirrors `footprint::FOOTPRINT_FIELDS`).
-        let s = sample.as_ref();
+        // Four scalars, three levels and the original array, in the order
+        // declared by footprint::FOOTPRINT_FIELDS.
+        let s = sample;
         let fields = vec![
             Value::from_f64(s.map_or(f64::NAN, |s| s.buy_volume)),
             Value::from_f64(s.map_or(f64::NAN, |s| s.sell_volume)),
             Value::from_f64(s.map_or(f64::NAN, |s| s.total_volume)),
             Value::from_f64(s.map_or(f64::NAN, |s| s.delta)),
-            Value::from_f64(s.map_or(f64::NAN, |s| s.poc)),
-            Value::from_f64(s.map_or(f64::NAN, |s| s.vah)),
-            Value::from_f64(s.map_or(f64::NAN, |s| s.val)),
+            poc,
+            vah,
+            val,
             Value::Ref(rows_array),
         ];
         let h = self
@@ -15907,8 +15966,9 @@ impl Vm {
             CsilInstr::ReadRequest { func: _, selector } => {
                 self.exec_read_request(selector, pc)?;
             }
-            CsilInstr::BuildFootprint { selector } => {
-                let value = self.build_footprint(selector, pc)?;
+            CsilInstr::BuildFootprint { selector } | CsilInstr::BuildFootprintRows { selector } => {
+                let levels = matches!(instr, CsilInstr::BuildFootprintRows { .. });
+                let value = self.build_footprint(selector, levels, pc, budget)?;
                 self.push(value, pc)?;
             }
             CsilInstr::ReadSecurityLowerTf { selector } => {

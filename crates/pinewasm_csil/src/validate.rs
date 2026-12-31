@@ -1301,6 +1301,7 @@ fn request_program_allows(instr: &CsilInstr) -> bool {
                 | CsilInstr::ReadRequestProgram { .. }
                 | CsilInstr::ReadRequest { .. }
                 | CsilInstr::BuildFootprint { .. }
+                | CsilInstr::BuildFootprintRows { .. }
                 | CsilInstr::ReadSecurityLowerTf { .. }
                 | CsilInstr::ReadPivotLevels { .. }
                 | CsilInstr::CallPivotPointLevels { .. }
@@ -2709,6 +2710,7 @@ fn typed_pushes<T: TypedTables>(
         // `request.footprint(...)`, `request.security_lower_tf(...)` and
         // `ta.pivot_point_levels(...)` build and push a handle (a Ref).
         CsilInstr::BuildFootprint { .. }
+        | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. }
         | CsilInstr::CallPivotPointLevels { .. } => vec![Ref],

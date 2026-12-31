@@ -2046,7 +2046,7 @@ impl LowerCtx {
             }
             MirInstr::BuildFootprint { dst, selector, .. } => {
                 self.emit(
-                    CsilInstr::BuildFootprint {
+                    CsilInstr::BuildFootprintRows {
                         selector: selector.clone(),
                     },
                     span,
