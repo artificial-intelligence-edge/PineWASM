@@ -2967,3 +2967,41 @@ fn requested_history_warns_only_for_control_on_requested_bars() {
         assert_eq!(codes.iter().filter(|c| *c == "W0008").count(), 1, "{script}: {codes:?}");
     }
 }
+
+#[test]
+fn a_skipped_helper_warns_only_for_history_outside_its_request() {
+    let warnings = |body: &str, guarded: &str| {
+        let script =
+            format!("//@version=6\nindicator(\"t\")\nf(float x) =>\n{body}\nplot({guarded})\n");
+        let result = compile(&script, CompileOptions::default());
+        assert!(result.success, "{script}\n{:?}", result.diagnostics);
+        let warnings: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let span = d.primary_span().unwrap();
+                let place = &script[span.start as usize..span.end as usize];
+                (d.code.clone().unwrap_or_default(), place.to_owned())
+            })
+            .collect();
+        (script, warnings)
+    };
+    for (guarded, code) in [
+        ("close > open ? f(close) : 0", "W0004"),
+        ("close > open and f(close) > 0 ? 1 : 0", "W0008"),
+        ("close > open or f(close) > 0 ? 1 : 0", "W0008"),
+    ] {
+        // The `ta.cum` call turns the expression into a program, which is
+        // analyzed twice.
+        for value in ["x[1]", "(x + 1)[1]", "x[1] + ta.cum(x)"] {
+            let request = format!("request.security(syminfo.tickerid, \"60\", {value})");
+            let (script, found) = warnings(&format!("    {request}"), guarded);
+            assert!(found.is_empty(), "{script}: {found:?}");
+            // A later read in the function itself still depends on the call.
+            let body = format!("    r = {request}\n    r + x[1]");
+            let (script, found) = warnings(&body, guarded);
+            let expected = [(code.to_owned(), "f(close)".to_owned())];
+            assert_eq!(found, expected, "{script}");
+        }
+    }
+}
