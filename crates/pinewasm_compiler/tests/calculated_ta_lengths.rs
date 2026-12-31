@@ -2088,29 +2088,31 @@ fn a_folded_length_without_a_formula_follows_on_the_run_time_route() {
 }
 
 #[test]
-fn a_calculated_length_without_a_formula_keeps_the_default_and_warns() {
+fn a_calculated_length_without_a_formula_follows_in_sma_and_not_in_change() {
     // More operations than a formula may hold.
     let long = format!("n{}", " + 1".repeat(17));
     // A constant a JSON number cannot carry exactly.
     let wide = "n + 9007199254740992 - 9007199254740991";
-    for (length, default) in [(long.as_str(), 27), (wide, 11)] {
-        let source = script("", &format!("plot(ta.sma(close, {length}))"));
-        let result = run(&source, &[(0, 20)]);
-        assert_eq!(
-            warnings(&result, "W0010"),
-            1,
-            "{length}: {:?}",
-            result.diagnostics
-        );
-        assert!(program(&source).ta_input_formulas.is_empty(), "{length}");
-        assert_eq!(
-            plots(&result),
-            plots(&run(
-                &script("", &format!("plot(ta.sma(close, {default}))")),
-                &[]
-            )),
-            "{length}"
-        );
+    for (length, default, selected) in [(long.as_str(), 27, 37), (wide, 11, 21)] {
+        for (function, warned, used) in [("ta.sma", 0, selected), ("ta.change", 1, default)] {
+            let source = script("", &format!("plot({function}(close, {length}))"));
+            let result = run(&source, &[(0, 20)]);
+            assert_eq!(
+                warnings(&result, "W0010"),
+                warned,
+                "{length}: {:?}",
+                result.diagnostics
+            );
+            assert!(program(&source).ta_input_formulas.is_empty(), "{length}");
+            assert_eq!(
+                plots(&result),
+                plots(&run(
+                    &script("", &format!("plot({function}(close, {used}))")),
+                    &[]
+                )),
+                "{function} {length}"
+            );
+        }
     }
 }
 
@@ -2353,18 +2355,19 @@ fn a_formula_at_the_defaults_equals_the_compile_time_fold() {
 }
 
 /// A calculated argument of a `series int` helper parameter adds no binding or
-/// formula row. `ta.sma` keeps the length the defaults give and reports
-/// `W0010`. The engine functions read the length when they run.
+/// formula row. `ta.change` keeps the length the defaults give and reports
+/// `W0010`. The other functions read the length when they run.
 #[test]
 fn a_series_helper_parameter_has_no_formula() {
-    for (call, follows) in [
-        ("ta.sma(close, len)", false),
-        ("ta.rsi(close, len)", true),
-        ("ta.ema(close, math.max(len, 2))", true),
+    for (call, version, follows) in [
+        ("ta.change(close, len)", 0, false),
+        ("ta.sma(close, len)", 0, true),
+        ("ta.rsi(close, len)", 8, true),
+        ("ta.ema(close, math.max(len, 2))", 8, true),
     ] {
         let source = script(&format!("f(series int len) => {call}\n"), "plot(f(n + 1))");
         let program = program(&source);
-        assert_eq!(abi(&program), if follows { 8 } else { 0 }, "{call}");
+        assert_eq!(abi(&program), version, "{call}");
         assert!(program.ta_input_formulas.is_empty(), "{call}");
         assert!(program.ta_input_bindings.is_empty(), "{call}");
         for (selected, length) in [

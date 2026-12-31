@@ -837,6 +837,9 @@ fn request_programs_match_the_interpreter() {
         // The bar state and the calendar of a request, what a condition
         // changes, a guarded length and a constant.
         format!("{functions}var kept = array.from(1.0, 2.0, 3.0)\nstate() =>\n    var int history = 0\n    history += barstate.ishistory ? 1 : 0\n    history * 1000 + (barstate.isrealtime ? 100 : 0) + (barstate.islast ? 10 : 0) + (barstate.isnew ? 1 : 0)\nfloat size = na\nif kept.pop() > 0\n    kept.push(1)\n    size := request.security(syminfo.tickerid, \"W\", kept.size() + kept.sum())\nplot(size)\nplot(request.security(syminfo.tickerid, \"W\", state(), lookahead = barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"W\", timenow - time(\"M\"), lookahead = barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"W\", n > 2 ? ta.sma(close, n * 2 - 1) : close))\nplot(request.security(syminfo.tickerid, \"W\", 7))\n"),
+        // Lengths that a tree would keep at the default: one that the requested
+        // code reads, and one that sizes a window there.
+        format!("{functions}plot(request.security(syminfo.tickerid, \"W\", ta.rsi(close, (n + 5) / 2)))\nplot(request.security(syminfo.tickerid, \"W\", ta.stdev(close, (n + 5) / 2)))\nplot(request.security(syminfo.tickerid, \"W\", f(ta.sma(close, (n + 5) / 2))))\n"),
     ];
     // Text tells a whole int from a float, so a possible fraction written as
     // text stays on the interpreter, like any other `int / int`.
@@ -2759,7 +2762,20 @@ fn runtime_ta_lengths_match_the_interpreter() {
         let program = compile_csil(&source);
         assert_ne!(program.ta_states[0].runtime_params, 0, "{call}");
         let module = compile_chart_wasm_program(&program).expect("compiles");
-        assert!(module.layout.host_sites.is_empty(), "{call}");
+        // The VM gives the module only the multiplier of the chart's timeframe.
+        for site in &module.layout.host_sites {
+            let read = &program.main().code[site.pc as usize];
+            assert!(
+                matches!(
+                    read,
+                    pinewasm_csil::CsilInstr::ReadBuiltin {
+                        source: pinewasm_hir::BuiltinSeries::TimeframeMultiplier,
+                        ..
+                    }
+                ),
+                "{call}: {read:?}"
+            );
+        }
         for (selected, agreement) in [
             (7, Agreement::Finished),
             (12, Agreement::Finished),

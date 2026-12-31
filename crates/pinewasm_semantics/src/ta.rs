@@ -7,7 +7,9 @@ use crate::*;
 
 enum TaLengthArg {
     Fixed(u32, Option<TaParamInput>),
-    Dynamic(HirExpr),
+    /// A length that the call reads, and the legal value the input defaults
+    /// give it, if only they give one.
+    Dynamic(HirExpr, Option<i64>),
 }
 
 /// How a run-constant integer TA parameter follows the selected inputs.
@@ -642,6 +644,16 @@ impl<'r> Analyzer<'r> {
         );
 
         let slot = self.allocate_synthetic_slot(Type::Float, span);
+        if let TaLengthArg::Dynamic(_, Some(default)) = &length {
+            let target = pinewasm_hir::TaInputTarget::Sma { slot: slot.0 };
+            self.input_default_lengths.insert(target, *default);
+            let site = crate::TaInputSite {
+                span: args[1].span(),
+                func: func.name,
+                param: length_param.name,
+            };
+            self.ta_input_sites.insert(target, site);
+        }
         if let TaLengthArg::Fixed(_, param_input) = &length {
             if let Some(param_input) = param_input.clone() {
                 let target = match ta {
@@ -667,7 +679,7 @@ impl<'r> Analyzer<'r> {
                     source: Box::new(source),
                     length,
                 },
-                TaLengthArg::Dynamic(length) => HirExprKind::TaCallDynamic {
+                TaLengthArg::Dynamic(length, _) => HirExprKind::TaCallDynamic {
                     func: ta,
                     slot,
                     source: Box::new(source),
@@ -784,6 +796,21 @@ impl<'r> Analyzer<'r> {
                     let calculated =
                         direct.is_none() && matches!(self.ast_known_int(other), Some((_, true)));
                     let simple = hir.qualifier <= Qualifier::Simple;
+                    let formula = (calculated && simple)
+                        .then(|| self.default_derived_formula(arg, value))
+                        .flatten();
+                    if allow_dynamic
+                        && calculated
+                        && formula.is_none()
+                        && !self.in_request_expression
+                    {
+                        // The call reads the length. A request for another
+                        // symbol that names this call keeps the default.
+                        return Some(TaLengthArg::Dynamic(
+                            Self::signed_length(hir, negated, arg.span()),
+                            Some(value).filter(|value| (min..=max).contains(value)),
+                        ));
+                    }
                     if !(min..=max).contains(&value) {
                         let input = match direct {
                             Some((input, negated))
@@ -827,9 +854,6 @@ impl<'r> Analyzer<'r> {
                             ));
                         }
                         if calculated {
-                            let formula = simple
-                                .then(|| self.default_derived_formula(arg, value))
-                                .flatten();
                             if let Some(ops) = formula {
                                 let on_call = self.call_checked(&ops, Some(value), (min, max));
                                 return Some(TaLengthArg::Fixed(
@@ -837,7 +861,7 @@ impl<'r> Analyzer<'r> {
                                     Some(TaParamInput::formula(ops, on_call)),
                                 ));
                             }
-                            if allow_dynamic && self.ast_folds_through_call(arg) {
+                            if allow_dynamic {
                                 // The chart reads this length when the call
                                 // runs, and so does a requested program.
                                 self.request_keeps_default.set(true);
@@ -897,20 +921,8 @@ impl<'r> Analyzer<'r> {
                     }
                 }
                 if allow_dynamic && hir.ty == Type::Int {
-                    let length = if negated {
-                        HirExpr {
-                            kind: HirExprKind::Unary {
-                                op: UnOp::Neg,
-                                operand: Box::new(hir.clone()),
-                            },
-                            ty: Type::Int,
-                            qualifier: hir.qualifier,
-                            span: arg.span(),
-                        }
-                    } else {
-                        hir
-                    };
-                    return Some(TaLengthArg::Dynamic(length));
+                    let length = Self::signed_length(hir, negated, arg.span());
+                    return Some(TaLengthArg::Dynamic(length, None));
                 }
                 e0219(
                     self,
@@ -2634,7 +2646,7 @@ impl<'r> Analyzer<'r> {
                 self.e0219(
                     func_name,
                     param_name,
-                    "must be an int literal, found a float literal".to_string(),
+                    "must be an int, found a float literal".to_string(),
                     arg.span(),
                 );
                 return IntArgument::Rejected;
@@ -2754,7 +2766,8 @@ impl<'r> Analyzer<'r> {
                         None => folded.is_some_and(|known| known.uses_input_default),
                     };
                 // Only the int arithmetic that `ast_known_int` folds has a
-                // formula; any other calculation keeps the default (`W0010`).
+                // formula. The call reads any other calculation, or keeps the
+                // default (`W0010`) where it cannot read one.
                 if uses_input_default && matches!(known_int, Some((_, true))) {
                     formula_source = Some((arg, hir.qualifier <= Qualifier::Simple));
                 }

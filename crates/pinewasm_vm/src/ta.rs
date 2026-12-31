@@ -110,13 +110,13 @@ impl TaStates {
         table
     }
 
-    /// The bytes that [`Self::new`] and its rollback copy add for sites that
-    /// size their window when they run, without the windows.
+    /// The bytes that [`Self::new`] adds for sites that size their window when
+    /// they run, without the windows.
     pub(crate) fn sized_header_bytes(decls: &[TaStateDecl]) -> Option<usize> {
         if !decls.iter().any(TaStateDecl::sizes_window_on_call) {
             return Some(0);
         }
-        let site = 2 * std::mem::size_of::<Option<SizedSite>>() + std::mem::size_of::<usize>();
+        let site = std::mem::size_of::<Option<SizedSite>>() + std::mem::size_of::<usize>();
         decls.len().checked_mul(site)
     }
 

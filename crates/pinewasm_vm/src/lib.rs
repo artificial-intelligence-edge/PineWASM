@@ -14919,10 +14919,11 @@ impl Vm {
         let work = work.saturating_add(ta::window_cells(&sized));
         self.charge_instructions(budget, work, pc)?;
         self.profile_extra(pc, work);
-        // The window, and its copy for the rollback of a live bar.
-        let bytes = ta::TaStates::allocation_bytes(std::slice::from_ref(&sized))
-            .and_then(|bytes| bytes.checked_mul(2))
-            .unwrap_or(usize::MAX);
+        // What the literal call reserves before the run. The copy for the
+        // rollback of a live bar is outside the limit for both
+        // (`RunOptions::max_vm_bytes_per_run`).
+        let bytes =
+            ta::TaStates::allocation_bytes(std::slice::from_ref(&sized)).unwrap_or(usize::MAX);
         let index = state as usize;
         if self.ta_window_bytes.len() <= index {
             self.ta_window_bytes.resize(index + 1, 0);

@@ -367,7 +367,7 @@ at its call where the defaults are illegal or a selection may turn the call off
 [`a_reached_illegal_length_stops_at_the_call`](../crates/pinewasm_compiler/tests/call_checked_ta_lengths.rs),
 [`call_checked_lengths_stop_at_the_same_call_as_the_interpreter`](../crates/pinewasm_aot/tests/differential.rs),
 [`a_call_checked_length_stops_only_a_run_that_reaches_the_call`](../crates/pinewasm_aot/tests/standalone_wasm.rs)).
-In `ta.sma` and `ta.change`, a calculation that the program cannot carry keeps `E0219` for an illegal default
+In `ta.change`, a calculation that the program cannot carry keeps `E0219` for an illegal default
 ([`an_illegal_default_without_a_carried_calculation_is_refused`](../crates/pinewasm_compiler/tests/call_checked_ta_lengths.rs)).
 In a request for the chart's own symbol the requested call checks its length too
 ([`every_guarded_length_skips_and_follows_in_a_request`](../crates/pinewasm_compiler/tests/call_checked_ta_lengths.rs)).

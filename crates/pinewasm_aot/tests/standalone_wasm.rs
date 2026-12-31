@@ -3242,6 +3242,8 @@ fn a_request_that_only_display_code_reads_does_not_refuse_the_module() {
             "syminfo.tickerid, timeframe.isintraday ? \"240\" : \"W\", ta.highest(high, n + 1)",
             program,
         ),
+        ("syminfo.tickerid, \"240\", ta.rsi(close, n / 2)", program),
+        ("syminfo.tickerid, \"240\", ta.stdev(close, n / 2)", program),
     ] {
         let q = format!("q = request.security({request})\n");
         for display in DISPLAYS {

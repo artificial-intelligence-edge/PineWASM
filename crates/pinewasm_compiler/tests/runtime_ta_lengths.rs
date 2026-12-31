@@ -1,5 +1,6 @@
-//! Every `ta.*` length takes any `simple int`, read when the call runs, so a
-//! length calculated from an input follows the selected input. The published
+//! Every length of the engine functions, and the `occurrence` of
+//! `ta.valuewhen`, takes any `simple int`, read when the call runs. So a length
+//! calculated from an input follows the selected input. The published
 //! reference gives these lengths the qualifier `simple` or `series`
 //! (<https://www.tradingview.com/pine-script-reference/v6/>).
 
@@ -430,6 +431,110 @@ fn functions_methods_and_libraries_pass_the_length_on() {
     assert_eq!(run[1][4], Some(5.0));
 }
 
+/// `ta.sma` reads a calculation that the program cannot carry when it runs. The
+/// expected values are plain averages, worked out here.
+#[test]
+fn an_average_follows_a_calculation_that_the_program_cannot_carry() {
+    let average = |length: usize| -> Vec<Option<f64>> {
+        let close = market().close;
+        (1..=close.len())
+            .map(|end| {
+                let start = end.checked_sub(length)?;
+                Some(close[start..end].iter().sum::<f64>() / length as f64)
+            })
+            .collect()
+    };
+    let helper = "f(series int l) => ta.sma(close, l)";
+    let long = format!("ta.sma(close, n{})", " - 1 + 1".repeat(20));
+    for (setup, call, length) in [
+        (helper, "f(n * 2)", 12),
+        (helper, "f(n + 1)", 7),
+        ("f(series int l) => ta.sma(close, -l)", "f(-n - 1)", 7),
+        ("", long.as_str(), 6),
+        (
+            "",
+            "ta.sma(close, n + 9007199254740993 - 9007199254740993)",
+            6,
+        ),
+    ] {
+        for body in ["plot(X)", "plot(<<X>>)", "r = X\nplot(<<r>>)"] {
+            let source = request(setup, "", "syminfo.tickerid", &body.replace('X', call));
+            let (warnings, plots) = run_warned(&source, &selected(6));
+            assert!(
+                warnings.iter().all(|warning| !warning.starts_with("W0010")),
+                "{source}: {warnings:?}"
+            );
+            for (bar, (found, expected)) in plots[0].iter().zip(average(length)).enumerate() {
+                assert_eq!(found.is_some(), expected.is_some(), "{source} {bar}");
+                let difference = found.unwrap_or(0.0) - expected.unwrap_or(0.0);
+                assert!(difference.abs() < 1e-9, "{source} {bar}");
+            }
+        }
+        // For another symbol the host is asked for the length of the defaults.
+        let default = match length {
+            12 => 8,
+            7 => 5,
+            _ => 4,
+        };
+        let body = format!("r = {call}\nplot(<<r>>)");
+        let compiled = compile(
+            &request(setup, "", "\"AAA:B\"", &body),
+            CompileOptions::default(),
+        );
+        let warned = compiled.diagnostics.iter().filter(|diagnostic| {
+            diagnostic.code.as_deref() == Some("W0010")
+                && diagnostic.message.starts_with("`ta.sma` argument `length`")
+                && diagnostic.message.ends_with(&format!("({default})"))
+        });
+        assert_eq!(warned.count(), 1, "{call}: {:?}", compiled.diagnostics);
+        let host = format!("ta.sma:{default}(");
+        assert!(
+            compiled.program.unwrap().to_json().contains(&host),
+            "{call}"
+        );
+    }
+    // An illegal default is checked where the call runs.
+    let source = request(
+        "f(series int l) => ta.sma(close, l)",
+        "",
+        "",
+        "plot(f(n - 4))",
+    );
+    let run = run_program(&program(&source), &market(), &RunOptions::default());
+    assert_eq!(
+        run.runtime_errors[0].kind,
+        RuntimeErrorKind::InvalidTaLength
+    );
+    assert_eq!(values(&source, &selected(7))[0], average(3));
+}
+
+/// A constant that the compiler does not work out is checked at the call.
+#[test]
+fn a_constant_that_is_not_calculated_is_checked_at_the_call() {
+    for (setup, length, found) in [
+        ("int k = na", "k", "found na"),
+        ("", "int(na)", "found na"),
+        ("", "true ? -1 : 3", "found -1"),
+        ("g() => 0", "g()", "found 0"),
+    ] {
+        let source = script(setup, "a = ta.rsi(s, {})", length);
+        let run = run_program(&program(&source), &market(), &RunOptions::default());
+        let error = &run.runtime_errors[0];
+        assert_eq!(error.kind, RuntimeErrorKind::InvalidTaLength, "{source}");
+        assert!(error.message.ends_with(found), "{}", error.message);
+    }
+    for (length, reason) in [
+        ("20 / 0", "must be an int, found na"),
+        ("nz(-1)", "must be at least 1, found -1"),
+        ("3.0", "must be an int, found a float literal"),
+    ] {
+        let found = reports(&script("", "a = ta.rsi(s, {})", length));
+        assert_eq!(found.len(), 1, "{length}: {found:?}");
+        assert_eq!(found[0].0, "E0219");
+        assert!(found[0].1.ends_with(reason), "{found:?}");
+    }
+}
+
 #[test]
 fn a_length_that_changes_is_refused() {
     for (call, name) in CALLS {
@@ -623,9 +728,17 @@ fn memory_follows_the_real_length() {
     let error = &run(200_000, limit).runtime_errors[0];
     assert_eq!(error.kind, RuntimeErrorKind::VmMemoryLimitExceeded);
     assert_eq!(error.bar_index, Some(0));
-    // The window and its copy for a live bar: 1.6 MB.
-    assert!(!run(200_000, 1_500_000).runtime_errors.is_empty());
-    assert!(run(200_000, 2_000_000).runtime_errors.is_empty());
+    // The window is charged once, as the literal's is.
+    assert!(!run(200_000, 800_000).runtime_errors.is_empty());
+    let literal = self::program(&script("", "a = ta.stdev(s, {})", "100000"));
+    let options = RunOptions {
+        max_vm_bytes_per_run: 850_000,
+        ..RunOptions::default()
+    };
+    assert!(run_program(&literal, &market(), &options)
+        .runtime_errors
+        .is_empty());
+    assert!(run(200_000, 850_000).runtime_errors.is_empty());
 }
 
 /// Live ticks: `ticks` for each bar from `history` on, the last with the final

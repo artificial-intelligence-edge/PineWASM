@@ -285,8 +285,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   recurse accumulators, `ta.cum`'s running total, `ta.crossover`'s
   previous operands, ...). Ring storage is planned and charged against the
   run's memory limit before allocation. A site that reads its length when it runs
-  gets its window on its first call, charged for that length and for one rollback
-  copy. A window that a live tick rolls back and makes again is charged once
+  gets its window on its first call, charged as a literal of that length
+  is. A window that a live tick rolls back and makes again is charged once
   (`memory_follows_the_real_length`,
   `a_window_made_again_on_every_tick_is_charged_once`). `ta.highest`, `ta.lowest`,
   `ta.highestbars`, and `ta.lowestbars` use a bounded monotonic candidate
@@ -2270,7 +2270,9 @@ selector.
   `ta.atr`. An expression with any other calculated length, such as `n / 2`, runs
   as a [program](#requested-expressions-that-run-as-programs), which follows the
   inputs too. In the end of a `for`, or in a loop that changes what the
-  expression reads, it cannot, and keeps the default, with `W0010`. A
+  expression reads, it cannot, and keeps the default, with `W0010`. Some lengths
+  of `ta.change` keep the default everywhere
+  ([the `ta` namespace](language-support.md#the-ta-namespace--stateful-built-in-functions)). A
   request for another symbol reads a host series chosen by a fixed selector,
   so a calculated length there keeps the value the defaults give and the
   compiler reports `W0010`. A symbol that the run works out can be either: the

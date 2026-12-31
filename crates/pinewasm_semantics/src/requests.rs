@@ -1566,9 +1566,10 @@ impl<'r> Analyzer<'r> {
         let [fast, slow, signal] = decl.params[..] else {
             return None;
         };
-        if decl.runtime_params != 0 {
-            return None;
-        }
+        debug_assert_eq!(
+            decl.runtime_params, 0,
+            "a call written in a request reads no length when it runs"
+        );
         let follows_input = |param| {
             let target = pinewasm_hir::TaInputTarget::State { state, param };
             self.ta_input_bindings.find(target).is_some()
@@ -2697,6 +2698,28 @@ impl<'r> Analyzer<'r> {
                     ta_slot,
                     length,
                     source: Box::new(src),
+                })
+            }
+            // A `ta.sma` of the chart that reads a length without a formula
+            // keeps the default here.
+            HirExprKind::TaCallDynamic {
+                func: TaFunc::Sma,
+                slot,
+                source,
+                length: length_expr,
+            } => {
+                let target = pinewasm_hir::TaInputTarget::Sma { slot: slot.0 };
+                let default = *self.input_default_lengths.get(&target)?;
+                let length = u32::try_from(default).ok()?;
+                let source = self.lower_htf_expr(source, next_ta_slot, next_history_slot)?;
+                let ta_slot = *next_ta_slot;
+                *next_ta_slot += 1;
+                self.record_request_default_length(Some(target), length_expr.span, default);
+                Some(HtfExpr::Ta {
+                    func: TaFunc::Sma,
+                    ta_slot,
+                    length,
+                    source: Box::new(source),
                 })
             }
             // Other engine-backed ta.* remain E0244.

@@ -157,13 +157,16 @@ name resolution, type checking, and qualifier checking, and produces a
   `docs/language-support.md`) is **engine-based**: the call site becomes
   `HirExprKind::CallTaState { func, state, args }`, where `state` is a
   `TaStateId` into the program's `ta_states` table
-  (`TaStateDecl { func, params }`), allocated by semantics **in syntactic
-  order**, one per call site. Compile-time const parameters (window
+  (`TaStateDecl { func, params, runtime_params }`), allocated by semantics **in
+  syntactic order**, one per call site. Compile-time const parameters (window
   lengths, `ta.alma`'s offset/sigma as `f64` bit patterns, boolean flags
   as 0/1, `ta.valuewhen`'s occurrence, `ta.linreg`'s offset) are baked
-  into the declaration's `params`; only the runtime source operands
+  into the declaration's `params`; the runtime source operands
   (numeric sources coerced to float, bool conditions for
-  `ta.barssince`/`ta.valuewhen`) remain as argument expressions. No hidden
+  `ta.barssince`/`ta.valuewhen`) remain as argument expressions. A number that
+  the call [reads when it runs](#ta-parameters-read-on-each-call) is an argument
+  expression too, with a placeholder in `params` and its bit in
+  `runtime_params`. No hidden
   slot is allocated — the VM owns the per-site state. The slot-based pair
   keeps this lowering because it also exercises the hidden-slot machinery that
   compound history needs; everything new goes through the engine, whose ring
@@ -993,8 +996,8 @@ the first call allocates it for the value that it reads. The call checks its
 parameters, charges its instructions, reserves the memory and then allocates. It
 costs `TaFunc::engine_cost` of the values that it reads. The call that allocates
 costs one more unit for each value of the window and of its working copy. It
-reserves the bytes twice, for the state and for the rollback copy of a live bar.
-After a rollback, a call allocates and costs that again, but reserves only what a
+reserves the bytes that the literal call reserves before the run. The rollback copy
+of a live bar is outside the memory limit for both. After a rollback, a call allocates and costs that again, but reserves only what a
 longer window adds. A later call that reads another size stops the run with
 `InvalidTaLength`: the compiler lets only a `simple` value size a window. Compiled
 modules do not run such a call. `compile_program_to_wasm` returns a hosted module
