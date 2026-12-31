@@ -32,6 +32,10 @@ pub const MAX_WARNINGS: usize = 1000;
 // the lexer builds its own numbers: no formatting machinery, and the same
 // loops. A `u64` has at most twenty decimal digits; each remainder is in
 // 0..=9.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "The extracted decimal loop narrows only remainders and a final digit below ten."
+)]
 fn append_decimal(text: &mut String, value: u64) {
     let mut digits = [0_u8; 20];
     let mut index = 20;
@@ -267,8 +271,9 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     fn error(n: usize) -> Diagnostic {
+        let n = u32::try_from(n).unwrap();
         Diagnostic::error("E0110", format!("error {n}"))
-            .with_label(Span::new(SourceId::MAIN, n as u32, n as u32 + 1), "here")
+            .with_label(Span::new(SourceId::MAIN, n, n + 1), "here")
     }
 
     fn warning(n: usize) -> Diagnostic {
@@ -314,7 +319,7 @@ mod tests {
                 .0
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            ((self.0 >> 33) as usize) % below
+            usize::try_from(self.0 >> 33).unwrap() % below
         }
     }
 

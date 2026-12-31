@@ -1444,6 +1444,14 @@ impl Vm {
     pub(crate) fn exec_cmp_eq(&mut self, negate: bool, pc: usize) -> Result<(), RuntimeError> {
         let rhs = self.pop(pc)?;
         let lhs = self.pop(pc)?;
+        // Deletion or eviction leaves stale handles in aliases and history.
+        // As with na(id), consult the live list. Either missing operand makes
+        // both equality and inequality false, even for the same stale handle.
+        if matches!((&lhs, &rhs), (Value::Ref(_), Value::Ref(_)))
+            && (self.drawing_retired(&lhs) || self.drawing_retired(&rhs))
+        {
+            return self.push(Value::Bool(false), pc);
+        }
         let value = match crate::vm_ops::cmp_eq(negate, lhs.na_observation(), rhs.na_observation())
         {
             Ok(value) => value,

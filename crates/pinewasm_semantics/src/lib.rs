@@ -2101,7 +2101,7 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        // Attach the `//@strategy_alert_message=...` annotation (parsed in the
+        // Attach the `//@strategy_alert_message ...` annotation (parsed in the
         // parser, carried on the Program) as strategy metadata. It is meaningful
         // only for a strategy script; on an indicator/library it is ignored.
         if let (Some(strategy), Some(msg)) =
