@@ -538,6 +538,38 @@ export both() => n * 10 + m
 }
 
 #[test]
+fn a_field_write_in_a_kept_statement_keeps_the_object_assignment() {
+    let library = r#"//@version=6
+library("L")
+type P
+    float value
+var P p = na
+if barstate.isfirst
+    p := P.new(0)
+var n = 0
+unused = if close > 0
+    p.value := 5
+    n += 1
+    1
+else
+    0
+export f() => n
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.f())\n";
+    let run = compile_and_run_with_libraries(
+        main,
+        &libraries,
+        &flat_data(),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(run.diagnostics.is_empty(), "{:?}", run.diagnostics);
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(run.plots[0].values, [1.0, 2.0, 3.0, 4.0].map(Value::Float));
+}
+
+#[test]
 fn local_reads_do_not_pull_demo_writers_into_a_retained_initializer() {
     let library = r#"//@version=6
 library("L")

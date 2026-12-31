@@ -1018,6 +1018,15 @@ fn prune_library_globals(
     fn root(name: &pinewasm_syntax::Ident) -> &str {
         name.name.split('.').next().unwrap_or(&name.name)
     }
+    // A field write such as `p.value := x` needs the object in `p`, so it also
+    // needs the statements that assign `p`.
+    fn needed(name: &pinewasm_syntax::Ident, usage: NameUse) -> NameUse {
+        if name.name.contains('.') {
+            NameUse::Read
+        } else {
+            usage
+        }
+    }
     for (i, stmt) in globals.iter().enumerate() {
         stmt.for_each_outer_name(&mut |name, usage| {
             let key = root(name);
@@ -1025,7 +1034,7 @@ fn prune_library_globals(
                 NameUse::Declare => declarations.entry(key).or_default().push(i),
                 NameUse::Reassign => {
                     writers.entry(key).or_default().push(i);
-                    dependencies[i].push((key, usage));
+                    dependencies[i].push((key, needed(name, usage)));
                 }
                 NameUse::Read => dependencies[i].push((key, usage)),
             }
@@ -1034,7 +1043,7 @@ fn prune_library_globals(
 
     let mut pending = Vec::new();
     for def in bodies {
-        def.for_each_outer_name(&mut |name, usage| pending.push((root(name), usage)));
+        def.for_each_outer_name(&mut |name, usage| pending.push((root(name), needed(name, usage))));
     }
     let mut keep = vec![false; globals.len()];
     while let Some((name, usage)) = pending.pop() {
