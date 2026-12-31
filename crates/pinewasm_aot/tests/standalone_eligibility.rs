@@ -46,7 +46,7 @@ const EMISSION_REFUSALS: &[(&str, &str, &str, &str)] = &[];
 /// compile accepts. A change here is a change in the corpus or in what is
 /// accepted, and is reviewed in the typed matrix grid and the census first.
 ///
-/// The matrix has 8,227 cells, of which the front end rejects 46. The
+/// The matrix has 8,227 cells, of which the front end rejects 26. The
 /// indicator count over the fixtures is three above the census's 33 because
 /// the census leaves `strategy()` sources out of its indicator column, and
 /// here every program is built both ways.
