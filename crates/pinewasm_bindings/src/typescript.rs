@@ -24,9 +24,24 @@ export type Libraries = ReadonlyArray<LibraryPair>;
 /** String-keyed host tables accept either a plain object or a native JavaScript Map. */
 export type StringTable<T> = { readonly [key: string]: T } | Map<string, T>;
 
+/**
+ * The chart type of the bars that the host supplies. It sets the seven
+ * `chart.is_*` values and does not convert the bars.
+ */
+export type ChartType =
+  | "standard"
+  | "heikinashi"
+  | "renko"
+  | "kagi"
+  | "linebreak"
+  | "pointfigure"
+  | "range";
+
 interface CompileOptionFlags {
   readonly chartBackground?: readonly [number, number, number];
   readonly chartForeground?: readonly [number, number, number];
+  /** Omitted means `"standard"`. Any other name is an error. */
+  readonly chartType?: ChartType;
   readonly emitAst?: boolean;
   readonly emitHir?: boolean;
   readonly emitMir?: boolean;
@@ -2970,6 +2985,7 @@ mod rendering_contract_tests {
         ("DocumentSymbolKind", "LocalSymbolKind::label for every variant; the documentSymbols binding writes that label."),
         ("StandaloneWasmRefusalCode", "The codes classify_standalone_wasm_refusal returns."),
         ("StandaloneWasmRefusalClass", "standalone_wasm_refusal_class for every pinewasm_aot::RefusalClass."),
+        ("ChartType", "The serde name of every pinewasm_compiler::ChartType; the compile options read it."),
     ];
 
     /// Object unions built by hand in the binding.
@@ -3060,6 +3076,36 @@ mod rendering_contract_tests {
                     .into_iter()
                     .map(every)
                     .collect()
+            }
+            "ChartType" => {
+                use pinewasm_compiler::ChartType;
+                // The match has no wildcard, so a new variant does not
+                // compile until its name is listed here.
+                let name = |chart_type: ChartType| {
+                    let name = match chart_type {
+                        ChartType::Standard => "standard",
+                        ChartType::HeikinAshi => "heikinashi",
+                        ChartType::Renko => "renko",
+                        ChartType::Kagi => "kagi",
+                        ChartType::LineBreak => "linebreak",
+                        ChartType::PointFigure => "pointfigure",
+                        ChartType::Range => "range",
+                    };
+                    assert_eq!(serde_json::to_value(chart_type).unwrap(), name);
+                    name
+                };
+                [
+                    ChartType::Standard,
+                    ChartType::HeikinAshi,
+                    ChartType::Renko,
+                    ChartType::Kagi,
+                    ChartType::LineBreak,
+                    ChartType::PointFigure,
+                    ChartType::Range,
+                ]
+                .into_iter()
+                .map(name)
+                .collect()
             }
             other => panic!("no source for {other}"),
         }

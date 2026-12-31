@@ -17,7 +17,7 @@ use pinewasm_aot::{
     chart_runtime_linked, compile_chart_wasm_program, compile_program, header, status, AotError,
     AotModule,
 };
-use pinewasm_compiler::{compile, CompileOptions};
+use pinewasm_compiler::{compile, ChartType, CompileOptions};
 use pinewasm_csil::CsilProgram;
 use pinewasm_hir::InputValue;
 use pinewasm_mir::Value;
@@ -4342,7 +4342,7 @@ mod chart_context_history_regressions {
     #[test]
     fn standard_chart_dynamic_native_history_respects_input_lag_overrides() {
         // One compiled source, three input selections. The existing context
-        // remains standard; no chart-type override API is introduced here.
+        // remains standard; it uses the default compile options.
         let source = r#"//@version=6
 indicator("Chart context history safeguards")
 lag = input.int(1)
@@ -4367,6 +4367,46 @@ plot(chart.is_standard[lag] ? 1 : 0)
                 &options,
                 &expected,
                 &format!("standard chart, dynamic offset {lag}"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_chart_type_reaches_the_native_module() {
+        // Six predicates carry a different digit, so the sum names every true
+        // value. History of offset 1 is false on the first bar.
+        let source = r#"//@version=6
+indicator("Host chart type")
+n = (chart.is_heikinashi[1] ? 1 : 0) + (chart.is_kagi[1] ? 10 : 0) + (chart.is_linebreak[1] ? 100 : 0)
+n += (chart.is_pnf[1] ? 1000 : 0) + (chart.is_range[1] ? 10000 : 0) + (chart.is_renko[1] ? 100000 : 0)
+plot(chart.is_standard[1] ? -1 : n)
+"#;
+        for (chart_type, value) in [
+            (ChartType::Standard, -1.0),
+            (ChartType::HeikinAshi, 1.0),
+            (ChartType::Kagi, 10.0),
+            (ChartType::LineBreak, 100.0),
+            (ChartType::PointFigure, 1_000.0),
+            (ChartType::Range, 10_000.0),
+            (ChartType::Renko, 100_000.0),
+        ] {
+            let options = CompileOptions {
+                chart_type: Some(chart_type),
+                ..CompileOptions::default()
+            };
+            let result = compile(source, options);
+            let program = result.program.expect("compile must produce a program");
+            let module = compile_chart_wasm_program(&program).expect("linked native module");
+            assert_eq!(
+                module.layout.execution_mode,
+                pinewasm_aot::ExecutionMode::Native
+            );
+            assert_finished(
+                &program,
+                &module,
+                &RunOptions::default(),
+                &[0.0, value, value, value],
+                &format!("{chart_type:?}"),
             );
         }
     }

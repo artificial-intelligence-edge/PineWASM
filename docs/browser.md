@@ -127,7 +127,9 @@ above that low-level interface.
 | `outline(source)` / `symbols(source)` | Return parse-tolerant source-navigation data. |
 | `version()` | Return compiler, CSIL, language, rendering contract, and optional source-revision metadata. `renderingContractVersion` equals `renderingContract().schemaVersion` and the `rendering_contract_version` of every program this compiler emits, so a host can reject an incompatible compiler at load. |
 
-Compile options are camel-case booleans. Use either the `emitIl`
+The output options are camel-case booleans. The [chart
+colors](#host-chart-theme) and the [chart type](#host-chart-type) describe the
+host's chart. Use either the `emitIl`
 wire name or its descriptive `emitCsil` alias, but do not provide both in the
 same object:
 
@@ -136,6 +138,9 @@ type CompileOptions = {
   emitAst?: boolean;
   emitHir?: boolean;
   emitMir?: boolean;
+  chartBackground?: [number, number, number];
+  chartForeground?: [number, number, number];
+  chartType?: ChartType;
 } & (
   | { emitIl?: boolean; emitCsil?: never }
   | { emitIl?: never; emitCsil?: boolean }
@@ -990,3 +995,29 @@ white background and black foreground. The shared default registry is not
 mutated. Hosts must include these options in compiled-program cache keys and
 recompile/re-run on chart theme changes; runtime input overrides do not change
 these compiled theme values.
+
+### Host chart type
+
+`CompileOptions.chartType` names the chart type of the bars that the host
+supplies. All seven `chart.is_*` values follow from it. Exactly one of them is
+true:
+
+| `chartType` | True value |
+| --- | --- |
+| `"standard"` (default) | `chart.is_standard` |
+| `"heikinashi"` | `chart.is_heikinashi` |
+| `"renko"` | `chart.is_renko` |
+| `"kagi"` | `chart.is_kagi` |
+| `"linebreak"` | `chart.is_linebreak` |
+| `"pointfigure"` | `chart.is_pnf` |
+| `"range"` | `chart.is_range` |
+
+Use `"standard"` for candles, bars, lines and every other type that is not in
+the table. Any other name is an error, also with different capitals.
+
+The option only describes the bars. PineWASM does not convert them: a host
+that shows Renko bricks supplies the bricks as `MarketData`. The option does
+not change `syminfo.tickerid`, and PineWASM does not derive the chart type from
+a ticker ID. Like the chart colors, the chart type is fixed when the script is
+compiled. Include it in compiled-program cache keys and compile again when it
+changes.
