@@ -508,7 +508,7 @@ pub enum ParamTypeRule {
     /// Any value-producing type.
     AnyValue,
     /// Value-producing types other than bool, plot and hline: booleans cannot
-    /// be na, and a plot or hline ID always names its output.
+    /// be na, and the reference lists no plot or hline type for `na()`.
     NonBooleanValue,
     /// Exactly `string` (the `str.*` string parameters).
     StringOnly,

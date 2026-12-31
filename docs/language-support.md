@@ -1340,6 +1340,10 @@ Each branch body is an indented block. `else if` chains desugar to an
   an `if` branch, loop, or user function, or a `plot()`/`hline()` call in a
   branch of a ternary or in an operand of `and` or `or`, is `E0254`; compute a
   conditional series locally and pass that value to one top-level plot call.
+  A `plot()` or `hline()` call in the condition of a `switch` arm is not refused
+  yet, for example as an argument of a user function. After the first arm, such
+  a call does not run on a bar where an earlier arm matched, and its output is
+  empty there. Make the call on a line of its own before the `switch`.
 - A scope may declare at most 1,000 variables, and a script may use at most 64
   plot counts (one per plotted value series, plus one per color argument in
   the series form; see the [coverage matrix](pine-v6-coverage.md)). Going over

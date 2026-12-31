@@ -353,21 +353,26 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
-        let place = if self.in_local_scope() {
-            Some("local scope")
+        // An operand can be in global scope already, so its label says what to change.
+        let own_line = "make this call on a line of its own, outside this expression";
+        let refused = if self.in_local_scope() {
+            Some((
+                "local scope",
+                "plot-family calls are only allowed in global scope",
+            ))
         } else if self.ternary_operand_depth > 0 {
-            Some("a ternary operand")
+            Some(("a ternary operand", own_line))
         } else if self.logical_operand_depth > 0 {
-            Some("an operand of `and` or `or`")
+            Some(("an operand of `and` or `or`", own_line))
         } else {
             None
         };
-        if let Some(place) = place {
+        if let Some((place, label)) = refused {
             self.error(
                 codes::E0254,
                 format!("Cannot use \"{}\" in {place}", callee.name),
                 span,
-                "plot-family calls are only allowed in global scope",
+                label,
             );
             for arg in args {
                 let _ = self.analyze_expr(&arg.value);

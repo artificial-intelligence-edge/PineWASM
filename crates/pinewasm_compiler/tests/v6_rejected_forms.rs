@@ -213,6 +213,38 @@ fn plot_and_hline_calls_stay_out_of_and_or_operands() {
 }
 
 #[test]
+fn a_refused_plot_call_is_labelled_with_what_to_change() {
+    let own_line = "make this call on a line of its own, outside this expression";
+    let global = "plot-family calls are only allowed in global scope";
+    for (body, expected) in [
+        ("x = close > 10 and f(plot(high))", own_line),
+        ("x = f(hline(1)) or close > 10", own_line),
+        ("x = close > 10 ? f(plot(high)) : false", own_line),
+        // A local scope comes first: a line of its own there does not help.
+        ("x = false\nif close > 10\n    x := f(plot(high))", global),
+        (
+            "x = false\nif close > 10\n    x := close > 11 and f(plot(high))",
+            global,
+        ),
+    ] {
+        let result = compile_src(&format!("indicator(\"A\")\nf(p) => close > open\n{body}"));
+        let labels: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("E0254"))
+            .flat_map(|d| &d.labels)
+            .map(|label| label.message.as_str())
+            .collect();
+        assert_eq!(labels, [expected], "{body}");
+    }
+    // The advice works for both kinds of operand.
+    assert_compiles(
+        "indicator(\"A\")\nf(p) => close > open\np = plot(high)\nh = hline(1)\n\
+         x = close > 10 and f(p)\ny = close > 10 ? f(h) : false\nplotshape(x and y)",
+    );
+}
+
+#[test]
 fn output_calls_without_a_value_stay_out_of_and_or_operands() {
     for call in [
         "plotshape(true)",
