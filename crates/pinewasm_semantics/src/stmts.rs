@@ -392,6 +392,17 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                     "expected a const value",
                 );
+            } else if pname == "shorttitle"
+                && self.fold_const(&hir) == Err(Unfolded::Other)
+                && !self.is_known_missing(&hir)
+            {
+                // A text that is too long is reported where the value is read below.
+                self.error(
+                    codes::E0205,
+                    "`indicator` shorttitle must be a constant string",
+                    arg.span(),
+                    "expected a const string expression",
+                );
             }
         }
         if let Some(limit) = max_bars_back {

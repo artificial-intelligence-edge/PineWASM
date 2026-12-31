@@ -350,6 +350,115 @@ fn all_constant_strings_of_a_script_share_one_limit() {
     assert_eq!(errors(&result), [("E0205", TOO_MUCH_TEXT)]);
 }
 
+/// A text function gives a constant of up to the 65,536 bytes that a join may have.
+#[test]
+fn a_text_function_makes_a_constant_up_to_the_limit() {
+    let title = |call: &str| {
+        let result = compile_script(&format!("plot(close, title={call})"));
+        assert_eq!(errors(&result), [], "{call}");
+        let program = result.program.expect("a program");
+        program.plots[0].title.clone().expect("a title").len()
+    };
+    let longest = "str.repeat(\"a\", 65536)";
+    assert_eq!(title(longest), 65_536);
+    // 32,768 letters and 32,767 separators.
+    assert_eq!(title("str.repeat(\"a\", 32768, \"b\")"), 65_535);
+    assert_eq!(
+        title(&format!("str.replace({longest}, \"a\", \"b\")")),
+        65_536
+    );
+    assert_eq!(title("str.repeat(\"\", 9000000000000000000)"), 0);
+
+    for call in [
+        "str.repeat(\"a\", 65537)",
+        "str.repeat(\"a\", 32769, \"b\")",
+        "str.repeat(\"a\", 9000000000000000000)",
+        "str.upper(str.repeat(\"a\", 65537))",
+        "str.replace(str.repeat(\"a\", 65536), \"a\", \"bb\")",
+        "(str.length(str.repeat(\"a\", 65537)) > 5 ? \"a\" : \"b\")",
+    ] {
+        for use_ in [
+            "plot(close, title=CALL)",
+            "plot(close)\nhline(1, title=CALL)",
+            "plot(str.length(input.string(CALL)))",
+        ] {
+            let body = use_.replace("CALL", call);
+            assert_eq!(
+                errors(&compile_script(&body)),
+                [("E0205", TOO_LONG)],
+                "{body}"
+            );
+        }
+        let source = format!("//@version=6\nindicator(\"t\", shorttitle={call})\nplot(close)\n");
+        assert_eq!(
+            errors(&compile_source(source)),
+            [("E0205", TOO_LONG)],
+            "{call}"
+        );
+    }
+    // The run would give a transparency that is not rounded, as it would where a
+    // join is too long.
+    for call in ["str.repeat(\"a\", 70000)", "v0 + v0"] {
+        let body = format!(
+            "v0 = str.repeat(\"a\", 40000)\nplot(color.t(color.new(color.red, str.length({call}) > 5 ? 50 : 20)))"
+        );
+        assert_eq!(
+            errors(&compile_script(&body)),
+            [("E0205", TOO_LONG)],
+            "{body}"
+        );
+    }
+
+    // The run has a limit of its own.
+    let plots = values_over_two_bars("plot(str.length(str.repeat(\"a\", 65537)))");
+    for value in &plots[0] {
+        assert!(is_number(value, 65_537), "{value:?}");
+    }
+}
+
+/// What text functions read and make has a limit of its own for the script. The run
+/// works out the calls over it, and joins and copies keep all of their limit.
+#[test]
+fn all_text_functions_of_a_script_share_one_limit() {
+    let many = |call: &str| {
+        let lines = (0..600).map(|n| format!("s{n} = {}\n", call.replace('#', &n.to_string())));
+        lines.collect::<String>()
+    };
+    let made = many("str.repeat(\"a\", 65536)");
+    let read = format!("t = str.repeat(\"a\", 65536)\n{}", many("str.length(t)"));
+    for (body, length) in [
+        (format!("{made}plot(str.length(s599))"), 65_536),
+        (format!("{read}plot(s599)"), 65_536),
+    ] {
+        for value in &values_over_two_bars(&body)[0] {
+            assert!(is_number(value, length), "{value:?}");
+        }
+    }
+    for body in [
+        format!("{made}plot(close, title=s599)"),
+        format!("{read}plot(input.int(s599))"),
+        format!("{made}plot(str.length(input.string(\"a\", options=[\"a\", s599, s598])))"),
+    ] {
+        let result = compile_script(&body);
+        assert_eq!(
+            errors(&result),
+            [("E0205", TOO_MUCH_TEXT)],
+            "{}",
+            &body[body.len() - 60..]
+        );
+    }
+
+    let half = "h".repeat(60);
+    let uses = format!(
+        "enum E\n    a = \"first\"\n    b\ne = close > open ? E.a : E.b\nplot(str.length(str.tostring(e)), title=str.upper(\"ab\"))\nplotshape(true, title=\"{half}\" + \"{half}\")\nplot(request.security(\"{half}\" + \"{half}\", \"D\", close))"
+    );
+    let result = compile_script(&format!("{made}{uses}"));
+    assert_eq!(errors(&result), []);
+    let plots = result.program.expect("a program").plots;
+    assert_eq!(plots[0].title.as_deref(), Some("AB"));
+    assert_eq!(plots[1].title, Some("h".repeat(120)));
+}
+
 /// The first copy of a text over the limit is an error. What reads that text or a
 /// later one still gets the right value, so nothing else is reported.
 #[test]

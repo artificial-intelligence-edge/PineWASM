@@ -83,6 +83,9 @@ pub mod htf_shape;
 // Request symbols and timeframes that are worked out when the script runs.
 pub mod request_tree;
 
+// The text functions that the run and the compiler share.
+pub mod text_functions;
+
 // ---------------------------------------------------------------------------
 // Types and qualifiers
 // ---------------------------------------------------------------------------

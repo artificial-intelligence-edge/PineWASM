@@ -32,8 +32,9 @@ use pinewasm_csil::{
     TickerFunc, TradeAccessor, MAX_DYNAMIC_WINDOW_DEPTH, MAX_WINDOW_LENGTH,
 };
 use pinewasm_hir::{
-    BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr, InputActiveExpr,
-    InputDecl, InputKind, InputValue, LogLevel, PivotSystem, StrategyInfo, TaFunc, TaInputTarget,
+    text_functions, BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr,
+    InputActiveExpr, InputDecl, InputKind, InputValue, LogLevel, PivotSystem, StrategyInfo, TaFunc,
+    TaInputTarget,
 };
 use pinewasm_mir::heap::{
     CollectionKind, ElemType, Heap, HeapLimitKind, HeapObj, HeapRestoreError,
@@ -13609,8 +13610,7 @@ impl Vm {
             },
             PureFunc::StrLength => match self.pure_str(func, &args[0], pc)? {
                 None => Value::Na,
-                // Unicode code points, not bytes.
-                Some(s) => Value::Int(s.chars().count() as i64),
+                Some(s) => Value::Int(text_functions::length(s)),
             },
             // Split a ticker id on its first `:`. An id with no prefix has no
             // exchange to report (`na`) and is entirely its own symbol name.
@@ -13631,29 +13631,18 @@ impl Vm {
                     },
                 }
             }
-            PureFunc::StrUpper | PureFunc::StrLower => {
-                match self.pure_str(func, &args[0], pc)? {
-                    None => Value::Na,
-                    Some(s) => {
-                        // ASCII-only case change (non-ASCII letters are
-                        // left unchanged).
-                        let mapped: String = if func == PureFunc::StrUpper {
-                            s.chars().map(|c| c.to_ascii_uppercase()).collect()
-                        } else {
-                            s.chars().map(|c| c.to_ascii_lowercase()).collect()
-                        };
-                        Value::String(mapped)
-                    }
-                }
-            }
+            PureFunc::StrUpper | PureFunc::StrLower => match self.pure_str(func, &args[0], pc)? {
+                None => Value::Na,
+                Some(s) => Value::String(if func == PureFunc::StrUpper {
+                    text_functions::upper(s)
+                } else {
+                    text_functions::lower(s)
+                }),
+            },
             PureFunc::StrTrim => match self.pure_str(func, &args[0], pc)? {
                 // na source gives an empty string.
                 None => Value::String(String::new()),
-                // Strip spaces, tabs, and newlines from both ends.
-                Some(s) => Value::String(
-                    s.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n' || c == '\r')
-                        .to_string(),
-                ),
+                Some(s) => Value::String(text_functions::trim(s).to_string()),
             },
             PureFunc::StrContains | PureFunc::StrStartswith | PureFunc::StrEndswith => {
                 match (
@@ -13674,10 +13663,9 @@ impl Vm {
             ) {
                 // Code-point index of the first occurrence, or `na` if absent.
                 // Returns na, not -1, so `na(str.pos(...))` works as a guard.
-                (Some(hay), Some(needle)) => match hay.find(needle) {
-                    Some(byte_idx) => Value::Int(hay[..byte_idx].chars().count() as i64),
-                    None => Value::Na,
-                },
+                (Some(hay), Some(needle)) => {
+                    text_functions::position(hay, needle).map_or(Value::Na, Value::Int)
+                }
                 _ => Value::Na,
             },
             PureFunc::StrMatch => match (

@@ -56,7 +56,7 @@ indicator-decl   ::= "indicator" "(" [ call-arg { "," call-arg } ] ")" NEWLINE
 strategy-decl    ::= "strategy" "(" [ call-arg { "," call-arg } ] ")" NEWLINE
 
 library-decl     ::= "library" "(" [ call-arg { "," call-arg } ] ")" NEWLINE
-                     (* semantics: a string-literal title + optional overlay bool;
+                     (* semantics: a constant string title + optional overlay bool;
                         marks the script a *library* so `export` is allowed *)
 
 import-decl      ::= "import" IDENT "/" IDENT "/" ( IDENT | INTEGER )
@@ -280,13 +280,13 @@ Notes on the grammar:
   semantics. Rewrite older source with [`pinewasm migrate`](migration.md). A version above `6`
   compiles with warning `W0003` and version-6 semantics.
 - `indicator(...)` is a top-level declaration item. Its required title is a
-  string literal (`E0204`/`E0205`), and the supported optional parameters are
+  constant string expression (`E0204`/`E0205`), and the supported optional parameters are
   accepted by name and type-checked. Some are presentation metadata, while
   `max_bars_back` and the `max_*_count` limits affect runtime storage; the
   coverage matrix records the status of each parameter. A script has at most
   one declaration (`E0213`), and a declaration inside a block is `E0214`.
 - `strategy(...)` is the strategy analog of `indicator(...)`: a
-  top-level declaration item whose first argument is a string-literal title
+  top-level declaration item whose first argument is a constant string title
   and whose remaining arguments are the supported strategy parameters
   (`initial_capital`, `default_qty_type`, `commission_type`, `slippage`,
   `pyramiding`, `process_orders_on_close`, …), const-folded into metadata.
@@ -671,7 +671,7 @@ is `E0207`). The compiler joins constant strings itself only up to 65,536
 bytes, and only within the text limit below. Any other is joined when the
 script runs, so a value that depends on
 it is an error where it must be known at compile time, such as `E0205` for a
-title or an input default. Equality (`==`/`!=`) works on strings, but strings have **no**
+title or an input default. The calls below follow the same rule. Equality (`==`/`!=`) works on strings, but strings have **no**
 lexicographic ordering, so `<`/`<=`/`>`/`>=` on strings are rejected
 (`E0207`). The `str.*` namespace is implemented on the pure-builtin engine:
 `str.tostring`, `str.tonumber`, `str.format`, `str.length`, `str.substring`,
@@ -699,11 +699,28 @@ field letters pass through. The `format.mintick`,
 `format.percent`, `format.volume`, and `format.inherit` display constants are
 usable as `str.tostring`'s format argument.
 
+**Text functions on constants.** The compiler works out `str.upper`,
+`str.lower`, `str.trim`, `str.repeat`, `str.replace`, `str.substring`,
+`str.length`, `str.pos`, `str.contains`, `str.startswith`, `str.endswith`,
+`str.tonumber` and `string(x)` of a string itself when all arguments are
+constants. The result is the one that the run gives. It can be a title, an
+input text, default, limit or option, or the symbol or timeframe of a request:
+`input.int(1, group=str.repeat("=", 5) + " G")`. The checks of a constant apply
+to it as they do to a literal, so `linewidth=str.length("")` is `E0219`. A
+result of more than 65,536 bytes is left to the run. So is a call that gives
+`na` or an error in the run, such as `str.pos("abc", "z")` or
+`str.substring("abc", 5)`. Where the value must be known at compile time, each
+of these is an error. `str.format`, `str.replace_all`, `str.match` and
+`str.tostring` of a number give a `simple` string, which is not a constant.
+
 **Text limit.** The compiler handles at most 16,777,216 bytes of constant text
 for one script (`MAX_CONST_TEXT_PER_SCRIPT`), apart from the text of its source.
 Strings of up to 64 bytes do not count, and a name for a string needs no text of
 its own. These do:
 
+- The texts that the text functions above read and make. They have a limit of
+  their own of the same size, because many of them are only for the run. What is
+  over the limit is left to the run.
 - The strings that the compiler joins, and two of one length that it compares.
   What is over the limit is left to the run.
 - The copies that a program needs: a literal in a function for each call, the
@@ -745,7 +762,9 @@ g, b, t }`, transparency `t` in `0..=100`; see `docs/runtime.md`):
   `value`'s position in `[bottom_value, top_value]`, **clamped** to the
   endpoints outside that range (no extrapolation). The midpoint blends 50/50.
 - `color.r/g/b(color) → float` (channel `0..=255`) and `color.t(color) → float`
-  (transparency `0..=100`).
+  (transparency `0..=100`). For a constant color `color.t` is a whole number:
+  `color.t(color.new(color.red, 50.7))` is 50, also where a call that the
+  compiler works out gives the 50.7.
 
 All are na-propagating (an `na` color or numeric argument yields `na`). The
 argument types are checked (`E0205` on a non-color where a color is required,
@@ -2259,8 +2278,8 @@ without calling it is `E0216`.
 indicator(title: const string, ...) → declaration
 ```
 
-Top-level script metadata declaration. The title must be a string literal
-(`E0205`); the supported optional parameters are accepted and type-checked,
+Top-level script metadata declaration. The title must be a constant
+string expression (`E0205`), and so must `shorttitle` when given; the supported optional parameters are accepted and type-checked,
 with runtime/display effects tracked individually in the coverage matrix. At
 most one script-kind declaration is allowed (`E0213`/`E0240`), and it must be
 top level (`E0214`). A script without `indicator(...)`, `strategy(...)`, or
@@ -2275,8 +2294,8 @@ Records one output sample per bar into a plot slot and returns a compile-time
 `series` qualifier; an `int` is widened to float. The full supported style,
 color, display, offset, and format parameters are preserved as host metadata;
 the matrix is authoritative for each parameter's rendering effect. `title`,
-when given, must be a string literal (parentheses allowed); a const-string
-variable is rejected. Plot-family calls are global-scope-only and produce
+when given, must be a constant string expression (`E0205`): a literal, a name for
+one, a join, or a text function on constants. Plot-family calls are global-scope-only and produce
 `E0254` in a local block. Plot slots are numbered in declaration order.
 
 ### The `ta` namespace — stateful built-in functions
@@ -3277,7 +3296,7 @@ assignment.
 | E0202 | error | Unknown function |
 | E0203 | error | Called a name that is a value, not a function |
 | E0204 | error | Wrong argument count, including a missing required script-declaration title or too many positional arguments; also an `indicator()` `timeframe_gaps` argument without a `timeframe` argument |
-| E0205 | error | Argument type mismatch, including a script/output title that is not the required string literal, a value that is needed at compile time and depends on constant strings that join to more than 65,536 bytes or that take more than 16,777,216 bytes in the whole script, a copy of a string that the program needs after those bytes (a literal of a function that is called again, the default of a field, an option, the condition of an input, the title of an enum member, the symbol of a request), and a user-function parameter default that does not have the parameter's declared type |
+| E0205 | error | Argument type mismatch, including a script/output title that is not a string or that has no value known at compile time, a value that is needed at compile time and depends on constant strings that are joined or made to more than 65,536 bytes or that take more than 16,777,216 bytes in the whole script, a copy of a string that the program needs after those bytes (a literal of a function that is called again, the default of a field, an option, the condition of an input, the title of an enum member, the symbol of a request), and a user-function parameter default that does not have the parameter's declared type |
 | E0206 | error | Argument qualifier too strong for the parameter (e.g. series value where const required) |
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
@@ -3502,10 +3521,16 @@ status.
     that mix tabs and spaces get deterministic block structure.
 12. **`not` binds looser than comparisons and equality** (`not a > b` is
     `not (a > b)`). Use explicit parentheses where precedence matters.
-13. **Script-declaration and `plot` titles must be string literals.** A
-    `const string` variable is rejected with `E0205` rather than
-    accepted-and-dropped; constant folding does not currently widen this
-    literal-only surface.
+13. **Script-declaration and output titles are constant string expressions.**
+    A literal, a name for one, a join, a choice with a constant condition and a
+    text function on constants are accepted. A title that the compiler does not
+    know is `E0205` rather than accepted-and-dropped. Examples are a variable
+    that `:=` changes, a `varip` variable, the result of an `if` or `switch`
+    block, a part of a tuple, `string(5)` and `"a" + na`. A title that is itself
+    `na` means no title in `plotshape`, `plotchar`, `plotarrow`, `plotcandle`,
+    `plotbar`, `hline`, `bgcolor`, `barcolor` and `fill`, and so does a name for
+    `na` as the `shorttitle` of `indicator` (assumed). `plot(title=na)` is
+    `E0205`.
 14. **TA length rules depend on the builtin and execution route.**
     `input.int` declarations, aliases, and simple-int helper parameters retain
     their input dependency. Host overrides resize slot-based `ta.sma` /

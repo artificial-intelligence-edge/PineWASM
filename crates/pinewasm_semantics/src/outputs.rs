@@ -829,7 +829,20 @@ impl<'r> Analyzer<'r> {
                 title = match self.const_input_value_from_hir(&checked_arg) {
                     Some(InputValue::String(value)) => Some(value),
                     _ => {
-                        self.report_long_const_string(&checked_arg, arg.span());
+                        let reported = self.report_long_const_string(&checked_arg, arg.span())
+                            || checked_arg.ty != Type::String
+                            || checked_arg.qualifier != Qualifier::Const;
+                        if !reported && !self.is_known_missing(&checked_arg) {
+                            self.error(
+                                codes::E0205,
+                                format!(
+                                    "`{}` title must be a constant string expression",
+                                    kind.name()
+                                ),
+                                arg.span(),
+                                "expected a string known at compile time",
+                            );
+                        }
                         None
                     }
                 };
