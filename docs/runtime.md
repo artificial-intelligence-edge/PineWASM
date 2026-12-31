@@ -1492,7 +1492,8 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   direction, quantity and prices. Three stop orders with one id on three bars
   leave one order, with the values of the last call. If several unfilled
   entries share the id, the call replaces the latest one. Once the order has
-  filled, the same id places a new order. Replacing on the same bar is
+  filled, the same id places a new order. A call with a quantity of zero or
+  less does nothing, so the earlier order stays. Replacing on the same bar is
   **verified** (`entry_order_cross_command_modification_preserves_unrelated_ids`);
   the rest is **assumed**.
 - **Quantity steps.** The broker rounds a partial order down to whole
@@ -1723,9 +1724,23 @@ The percentages are not `strategy.max_drawdown` and `strategy.max_runup` divided
 by equity. Those amounts start at the highest or lowest equity of the closed
 trades, so an open profit or loss does not move the start (**verified**:
 `trade_anchored_global_excursions_include_prior_closed_equity_gaps`).
-For example, a strategy with a capital of 1000 buys one unit at 100. The price
-then rises to 150 and falls to 50, so equity goes from 1050 to 950. The
-percentage is 100 / 1050, or 9.52. The amount is 50, from 1000 to 950.
+
+The drawdown amount counts all open trades together (**verified**:
+`pyramided_trades_under_water_add_up_in_the_account_drawdown` in
+`crates/pinewasm_broker/src/broker.rs`). The run-up amount counts each trade on
+its own and keeps the largest result (**assumed** for several open trades). It
+is equity just before the entry fills, at the fill price, minus the lowest
+equity of the trades closed before that fill, plus the trade's own best open
+profit before its entry fee. Later profit of other open trades does not count.
+After a partial exit, only the quantity that is still open counts. For example,
+with a capital of 1000, a strategy buys one unit at 100 and five more at 120. At
+130, equity is 1080, but the run-up is 70: 20 from the first trade before the
+second entry, and 50 from the second trade.
+
+The percentages and the amounts also differ with one trade. For example, a
+strategy with a capital of 1000 buys one unit at 100. The price then rises to
+150 and falls to 50, so equity goes from 1050 to 950. The percentage is
+100 / 1050, or 9.52. The amount is 50, from 1000 to 950.
 
 The Pine reference gives a formula that divides by the entry price times the
 quantity. PineWASM uses that basis only for the per-trade percentages below. In
