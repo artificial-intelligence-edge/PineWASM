@@ -515,7 +515,15 @@ impl<'s> Parser<'s> {
     // -- grammar ------------------------------------------------------------
 
     fn parse_program(&mut self) -> Program {
-        let mut directives = std::mem::take(&mut self.directives).into_iter().peekable();
+        let mut directives = std::mem::take(&mut self.directives);
+        // With an exact version line in the script, the other spellings are
+        // comments. They can state the release number of the script itself.
+        if directives.iter().any(|d| self.is_exact_version_line(*d)) {
+            directives.retain(|d| {
+                d.kind != TokenKind::VersionDirective || self.is_exact_version_line(*d)
+            });
+        }
+        let mut directives = directives.into_iter().peekable();
         let first = self.peek().span;
         let start_span = directives
             .peek()
@@ -580,6 +588,10 @@ impl<'s> Parser<'s> {
         }
     }
 
+    fn is_exact_version_line(&self, directive: Token) -> bool {
+        self.text(directive).starts_with("//@version=")
+    }
+
     /// Take the version or the alert message from a directive line. The first
     /// version applies, with warning W0005 on a repeated one, and the last
     /// alert message.
@@ -606,7 +618,7 @@ impl<'s> Parser<'s> {
 
     fn parse_version_directive(&mut self, token: Token) -> Option<VersionDirective> {
         let text = self.text(token);
-        let value = text.strip_prefix("//@version=").and_then(|rest| {
+        let value = text.split_once('=').and_then(|(_, rest)| {
             let digits: String = rest
                 .trim()
                 .chars()

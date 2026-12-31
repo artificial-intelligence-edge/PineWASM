@@ -18,6 +18,11 @@ v6 can express the original behavior, each rewrite carries a class (exact,
 exactWithHoisting, approximate or diagnostic) that states how closely it keeps
 the v5 behavior.
 
+`// @version=5`, `//@version = 5` and `//@Version=5` declare version 5 too.
+The compiler, the language server and `pinewasm migrate` read them alike. A
+script with no version line compiles as v6 with warning `W0012`, and is not
+migrated. State its version first.
+
 ## Using it
 
 `pinewasm` is the command-line binary. `cargo xtask build` builds it at
