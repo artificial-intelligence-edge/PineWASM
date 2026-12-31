@@ -273,6 +273,7 @@ mod loop_bound;
 mod math_chain;
 mod numeric_call;
 mod numeric_stack;
+mod regex_pattern;
 mod request_program;
 mod request_selector;
 mod session;
@@ -6412,6 +6413,19 @@ impl Vm {
             let row = &mut self.user_slots[slot];
             let mask = vm_layout::ring_mask(row.len());
             vm_history_step::history_cell_current(row, def.persistent, bar, mask, Value::Na);
+            // Rollback scans all varip cells, but the collector marks only
+            // readable offsets. Retire the one reference that just left
+            // that window after carrying its value into the current cell.
+            // If the ring is full, the preamble already overwrote it.
+            if def.varip {
+                let depth = self.gc_history_depths[slot] as usize;
+                if depth < mask && bar > depth {
+                    let expired = vm_layout::ring_cell(bar - depth - 1, row.len());
+                    if matches!(row[expired], Value::Ref(_)) {
+                        row[expired] = Value::Na;
+                    }
+                }
+            }
         }
         // Collect here and nowhere else: the preamble has just dropped the
         // last reference to every bar-local collection the previous bar
@@ -12850,6 +12864,11 @@ impl Vm {
             }
             F::ArrayStandardize => {
                 let xs = self.numeric_elements(h);
+                // With no observations the result is a fresh empty array.
+                // A nonempty constant sample still keeps its original shape.
+                if xs.is_empty() {
+                    return self.alloc_float_array(Vec::new(), pc);
+                }
                 let m = mean(&xs);
                 let sd = variance(&xs).sqrt();
                 let items: Vec<Value> = match self.heap.get(h) {
@@ -13207,7 +13226,7 @@ impl Vm {
                 else {
                     return Some(0);
                 };
-                if target.is_empty() || rep.len() <= target.len() {
+                if rep.len() <= target.len() {
                     Some(source.len())
                 } else {
                     // Input bytes are charged before this scan. The exact
@@ -13231,12 +13250,11 @@ impl Vm {
                     return Some(0);
                 };
                 let occurrence = match args.get(3) {
-                    Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                    Some(Value::Int(n)) if *n >= 0 => usize::try_from(*n).unwrap_or(usize::MAX),
                     Some(Value::Float(n)) if *n >= 0.0 => *n as usize,
                     _ => return Some(source.len()),
                 };
-                let found =
-                    !target.is_empty() && source.match_indices(target).nth(occurrence).is_some();
+                let found = source.match_indices(target).nth(occurrence).is_some();
                 Some(if found {
                     source
                         .len()
@@ -13649,10 +13667,11 @@ impl Vm {
             PureFunc::StrTrim => match self.pure_str(func, &args[0], pc)? {
                 // na source gives an empty string.
                 None => Value::String(String::new()),
-                // Strip spaces, tabs, and newlines from both ends.
+                // Pine removes ASCII space and controls at either edge.
+                // Unicode whitespace and interior characters are preserved.
                 Some(s) => Value::String(
-                    s.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n' || c == '\r')
-                        .to_string(),
+                    s.trim_matches(|c: char| c == ' ' || c.is_ascii_control())
+                        .to_owned(),
                 ),
             },
             PureFunc::StrContains | PureFunc::StrStartswith | PureFunc::StrEndswith => {
@@ -13704,8 +13723,9 @@ impl Vm {
                         // RegexBuilder owns one pattern string and build()
                         // clones it into the compiled representation. Charge
                         // both before either allocation.
-                        self.reserve_string_bytes(pat.len().saturating_mul(2), pc)?;
-                        let mut builder = RegexBuilder::new(pat);
+                        let translated = self.regex_pattern(pat, pc)?;
+                        self.reserve_string_bytes(translated.len().saturating_mul(2), pc)?;
+                        let mut builder = RegexBuilder::new(&translated);
                         builder
                             .backtrack_limit(REGEX_BACKTRACK_LIMIT)
                             .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
@@ -16718,32 +16738,11 @@ impl Vm {
                     // Only carry a varip slot forward on a genuine append, where
                     // its fresh cell is `na`.
                     if opening_new_bar {
-                        // A genuinely fresh bar, so its ring cell still holds
-                        // bar - ring and must be cleared or carried, exactly
-                        // like a historical bar.
-                        for (slot, def) in self.program.series_slots.iter().enumerate() {
-                            let row = &mut self.user_slots[slot];
-                            let mask = vm_layout::ring_mask(row.len());
-                            let (cur, prev) = (bar & mask, bar.wrapping_sub(1) & mask);
-                            row[cur] = if def.persistent && bar > 0 {
-                                row[prev].clone()
-                            } else {
-                                Value::Na
-                            };
-                        }
-                        // Same collection point as the historical loop, for the
-                        // same reason: an incremental session runs up to
-                        // MAX_INCREMENTAL_BARS appended bars, so a per-bar
-                        // collection would otherwise stay charged for the
-                        // session the way it used to for a chart. Only on a
-                        // genuine append: re-running the last committed bar is
-                        // owned by the per-tick snapshot, whose heap clone must
-                        // not be collected out from under it. The collector
-                        // keeps the history cells the current bar can read, so
-                        // the bar number comes first: with the previous one it
-                        // would keep one bar more than the historical loop.
+                        // Use the historical preamble on a genuine append. It
+                        // retires unreadable references before collection.
+                        // A rerun below restores its own snapshot instead.
                         self.bar = bar;
-                        self.maybe_collect_heap();
+                        self.begin_bar(bar);
                     } else if let Some(snapshot) = committed_start.as_ref() {
                         // Re-running the last committed bar from its start.
                         // Its committed state already holds the bar's effects

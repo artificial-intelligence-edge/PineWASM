@@ -176,9 +176,12 @@ fn an_unused_color_input_permits_a_strict_native_module() {
 }
 
 #[test]
-fn color_inputs_with_only_channel_uses_match_the_interpreter_natively() {
+fn color_inputs_with_value_only_uses_match_the_interpreter_natively() {
     for body in [
         "plot(color.r(a) + color.g(a) + color.b(a) + color.t(a))",
+        "plot(a == b ? 1 : 0)\nplot(a != b ? 1 : 0)",
+        "plot(a == #102030 ? 1 : 0)\nplot(color.new(a, 19) != a ? 1 : 0)",
+        "c = bar_index % 2 == 0 ? a : b\nplot(c[1] == a ? 1 : 0)\nplot(c[1] != b ? 1 : 0)",
         "chosen = bar_index % 2 == 0 ? a : b\nplot(color.r(chosen[1]))\nplot(color.b(chosen[bar_index % 2]))",
         "var color saved = a\nsaved := bar_index % 2 == 0 ? b : saved\nplot(color.g(saved))",
         "plot(close, color = color.new(a, 40))\nplot(color.t(b))",
@@ -208,7 +211,7 @@ fn color_inputs_with_only_channel_uses_match_the_interpreter_natively() {
 fn observable_color_input_identity_stays_on_the_hosted_tier() {
     for body in [
         "plot(close, color=a)",
-        "plot(a == b ? 1 : 0)",
+        "plot(a == b ? 1 : 0)\nplot(close, color=b)",
         "plot(close, color=bar_index % 2 == 0 ? a : b)",
         "chosen = bar_index % 2 == 0 ? a : b\nbgcolor(chosen[1])",
         "chosen = bar_index % 2 == 0 ? a : b\nplot(close, color=chosen[bar_index % 2])",
@@ -255,6 +258,33 @@ fn a_fractional_color_input_override_is_never_truncated_to_a_packed_channel() {
         .mismatch
         .as_deref()
         .is_some_and(|why| why.contains("color")));
+}
+
+#[test]
+fn fractional_color_comparisons_cannot_fall_back_to_rounded_equality() {
+    let program = compile_csil(
+        "//@version=6\nindicator('Color equality')\nc = input.color(#123456)\nplot(c == color.new(#123456, 48) ? 1 : 0)\n",
+    );
+    let module = compile_program(&program).unwrap();
+    let data = synthetic_data(3);
+    let mut options = RunOptions::default();
+    options.inputs.insert(
+        program.inputs[0].id,
+        InputValue::Color {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+            t: 47.6,
+        },
+    );
+    assert_eq!(
+        run(&program, &data, &options).plots[0].values,
+        vec![Value::Float(0.0); 3]
+    );
+    assert_eq!(
+        run_aot(&module, &program, &data, &options).status,
+        status::ABI_MISMATCH
+    );
 }
 
 #[test]
