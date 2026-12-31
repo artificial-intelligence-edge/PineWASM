@@ -535,6 +535,10 @@ impl DocumentAnalysis {
     }
 
     fn drawing_methods(&self, receiver: &str, start: u32) -> &'static [LanguageItem] {
+        // In `line.`, a drawing namespace wins over a variable of that name.
+        if !accessors::methods(receiver).is_empty() {
+            return &[];
+        }
         let Some(symbol) = self.resolve_local(receiver, start) else {
             return &[];
         };

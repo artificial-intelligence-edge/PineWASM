@@ -1544,6 +1544,32 @@ mod tests {
     }
 
     #[test]
+    fn a_variable_named_like_a_drawing_namespace_keeps_the_namespace_members() {
+        for namespace in ["line", "label", "box", "table"] {
+            for body in [
+                format!("var {namespace} {namespace} = na\n{namespace}.|"),
+                format!("{namespace} = {namespace}.copy(na)\n{namespace}.|"),
+                // A drawing of another kind does not change what the name means.
+                format!("linefill {namespace} = na\n{namespace}.|"),
+            ] {
+                let result = accessors_request(&body, "completion");
+                let items = result.as_array().unwrap();
+                for (name, insert) in [("new", "new("), ("delete", "delete("), ("all", "all")] {
+                    let found: Vec<_> = items.iter().filter(|v| v["label"] == name).collect();
+                    assert_eq!(found.len(), 1, "{body} {name}");
+                    assert_eq!(found[0]["insertText"], insert, "{body} {name}");
+                }
+            }
+        }
+        let result = accessors_request("var line line = na\nline.|", "completion");
+        let items = result.as_array().unwrap();
+        assert!(items.iter().any(|v| v["label"] == "style_dashed"));
+        // `label.` has no `get_y1`, so the method of the `line` gives no signature.
+        let result = accessors_request("line label = na\nplot(label.get_y1(|))", "signature");
+        assert!(result.is_null(), "{result}");
+    }
+
+    #[test]
     fn drawing_signatures_keep_overloads_named_parameters_and_method_arguments() {
         let result = accessors_request(
             "a = line.new(first_point=chart.point.from_index(0, 1.0), second_point=|)",
