@@ -1965,7 +1965,8 @@ fn analyze_mode(
 /// or `Mixed` (top — a native handle merged with anything else, or an
 /// untrackable producer; unsafe on either side of the native-heap gate).
 /// `Map(key, value)` is a `map<K, V>` handle whose key lane and value type
-/// come from its `map.new` type tags.
+/// come from its `map.new` type tags. `Footprint` is an `Opaque` handle whose
+/// level fields are known to hold rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Elem {
     Unset,
@@ -1983,6 +1984,8 @@ enum Elem {
     /// results and to the map's own element operands and results.
     Map(VTy, MapValue),
     Opaque,
+    /// What `BUILD_FOOTPRINT_ROWS` pushes: a host object, never native.
+    Footprint,
     Mixed,
 }
 
@@ -2013,7 +2016,8 @@ impl Elem {
             (Elem::Obj(a), Elem::Obj(b)) if a == b => Elem::Obj(a),
             (Elem::ObjectArray(a), Elem::ObjectArray(b)) if a == b => Elem::ObjectArray(a),
             (Elem::Map(ka, va), Elem::Map(kb, vb)) if ka == kb && va == vb => Elem::Map(ka, va),
-            (Elem::Opaque, Elem::Opaque) => Elem::Opaque,
+            (Elem::Footprint, Elem::Footprint) => Elem::Footprint,
+            (Elem::Opaque | Elem::Footprint, Elem::Opaque | Elem::Footprint) => Elem::Opaque,
             _ => Elem::Mixed,
         }
     }
@@ -2547,7 +2551,7 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                     site_obj.insert(pc, tid);
                                 }
                                 // Registered drawing handles are host objects.
-                                Elem::Opaque => {
+                                Elem::Opaque | Elem::Footprint => {
                                     if value.maybe_native() {
                                         *native_into_host = true;
                                     }
@@ -2591,6 +2595,12 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                 }
                                 // Registered drawing handles are host objects.
                                 Elem::Opaque => {}
+                                // `na()` alone does not say that a level is a row.
+                                Elem::Footprint => {
+                                    if footprint_level(*field_idx) {
+                                        ref_getfields.insert(pc);
+                                    }
+                                }
                                 _ => {
                                     *flow_ok = violate(
                                         violations,
@@ -2778,6 +2788,7 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                         };
                         stack.push(result);
                     }
+                    CsilInstr::BuildFootprintRows { .. } => stack.push(Elem::Footprint),
                     // The registration site pins the constructed object's
                     // type as host-backing: the drawing registry, GC, and
                     // serializers read it on the interpreter heap. The
@@ -3874,7 +3885,7 @@ fn gc_cell(elem: Elem, host_types: &BTreeSet<u32>) -> GcCell {
         Elem::Known(lane) if native_lane(lane) => GcCell::Ref(GcRef::Array),
         Elem::AnyLane => GcCell::Ref(GcRef::Array),
         Elem::Obj(tid) if !host_types.contains(&tid) => GcCell::Ref(GcRef::Object(tid)),
-        Elem::Opaque => GcCell::Ref(GcRef::Hosted),
+        Elem::Opaque | Elem::Footprint => GcCell::Ref(GcRef::Hosted),
         Elem::Known(_) | Elem::Obj(_) | Elem::ObjectArray(_) | Elem::Map(..) | Elem::Mixed => {
             GcCell::Untraceable
         }
@@ -6525,6 +6536,15 @@ pub fn host_builtin_vty(source: BuiltinSeries) -> Option<VTy> {
         source if source.is_strategy() => return strategy_snap_field(source).map(|(_, ty)| ty),
         _ => return None,
     })
+}
+
+/// Whether a footprint field is one of the levels, which hold a row of a
+/// footprint that `BUILD_FOOTPRINT_ROWS` built.
+fn footprint_level(field_idx: u32) -> bool {
+    use pinewasm_hir::footprint::{FpFieldTy, FOOTPRINT_FIELDS};
+    FOOTPRINT_FIELDS
+        .iter()
+        .any(|field| field.slot == field_idx && field.ty == FpFieldTy::Row)
 }
 
 /// The cell type of a built-in object's field whose stored value is never a

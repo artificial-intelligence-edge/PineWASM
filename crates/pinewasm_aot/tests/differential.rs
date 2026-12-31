@@ -12560,6 +12560,10 @@ fn series_footprint_accessors_and_ticker_overloads_match_interpreter() {
         "plot(close, color = footprint.delta(fp) > 10 ? color.red : color.blue)\n",
         "plot(volume_row.total_volume(r)[1])\nplot(volume_row.delta(r)[1])\nplot(volume_row.has_buy_imbalance(r)[1] ? 1 : 0)\n",
         "plot(close, color = volume_row.has_sell_imbalance(r) ? color.green : color.gray)\n",
+        // Only `na()` reads these levels, so nothing else says that they are rows.
+        "plot(na(footprint.poc(fp)) ? 1 : 0)\n",
+        "p = footprint.vah(fp)\nplot(na(p) ? 1 : 0)\nplot(na(p[1]) ? 1 : 0)\n",
+        "var held = request.footprint(\"XYZ\")\nif bar_index % 3 == 0\n    held := fp\nplot(na(footprint.val(held)) ? 1 : 0)\nplot(footprint.delta(held))\n",
         "s = close > open ? \"AAA\" : \"BBB\"\nplot(str.length(ticker.new(\"X\", s)))\nplot(ticker.heikinashi(s) == \"heikinashi:AAA\" ? 1 : 0)\nplot(str.length(ticker.renko(s, \"ATR\", bar_index % 5 + 1)))\n",
     ] {
         let source = format!("{header}{body}");
