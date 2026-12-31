@@ -2115,6 +2115,8 @@ selects the form, so any expression that gives a `chart.point` works there: a
 variable, `p.copy()`, `p[1]`, a function, method or library call, or
 `cond ? p : na`. A named point argument, such as `point = p`, also selects the
 point form. A bare `na` in first place is a missing coordinate (**assumed**).
+A point argument that is `na` when the script runs, such as `p[1]` on the first
+bar, is a structured runtime error, so guard it where it can be missing.
 Exact signatures and fields are tracked by the
 coverage matrix. Live drawing objects are tracked in per-kind registries and
 serialized into `RunResult.drawings` for hosts
