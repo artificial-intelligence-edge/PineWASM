@@ -579,7 +579,7 @@ else
 export f() => n
 "#;
     let libraries = [("me/L/1".to_owned(), library.to_owned())];
-    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.f())\n";
+    let main = "//@version=6\nindicator(\"t\")\nimport me/L/1 as lib\nplot(lib.f())\n";
     let run = compile_and_run_with_libraries(
         main,
         &libraries,
