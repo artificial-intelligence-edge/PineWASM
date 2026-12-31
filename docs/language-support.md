@@ -3283,7 +3283,7 @@ assignment.
 | E0206 | error | Argument qualifier too strong for the parameter (e.g. series value where const required) |
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
-| E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format` value; computed weak-qualifier values can materialize history |
+| E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format` value, or one of these, other than a number, is the `var` of `max_bars_back`; computed weak-qualifier values can materialize history |
 | E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets truncate toward zero |
 | E0211 | error | Duplicate declaration in the same scope, or shadowing a built-in variable the script also uses |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |

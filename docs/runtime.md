@@ -2194,9 +2194,17 @@ where its branch never runs.
 `color` or enum literal or constant, such as `color.red`, has no history and is
 `E0209`, as it is with `[]`, and so is an object field of a type other than a
 number. The ceiling is one for the whole program, so every numeric value is
-accepted, literals and fields included, and does no harm. A `var` that is not a
-variable, such as `array.pop(flags)`, still runs once where the call stands.
-The exception is a number at the top level, which is type-checked only.
+accepted, literals and fields included, and does no harm.
+
+A `var` made only of variables, operators, object fields and plain functions,
+such as `close > open` or `str.format_time(...)`, is not computed, so it cannot
+stop the run either. Any other `var`, such as a collection call
+(`array.pop(flags)`, `array.get(flags, 0)`) or a `ta.*` call, runs once where the
+call stands. The exception is a number outside
+a function body, which is not computed whatever it is:
+`max_bars_back(array.pop(prices), 9)` removes nothing there. When `var` calls a
+function of the script, the statements in its body always run, and these rules
+apply to its result expression.
 
 Consequently a _literal_ offset past the hard limit fails to compile (`E0233`),
 while a too-deep _dynamic_ offset fails at runtime with

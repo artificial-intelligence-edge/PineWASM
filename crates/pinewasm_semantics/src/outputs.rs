@@ -1953,7 +1953,7 @@ impl<'r> Analyzer<'r> {
                         ok &= !self.reject_history_target(target, &hir, arg.span());
                     } else {
                         let wanted = if any_value {
-                            param.type_rule.describe().to_owned()
+                            "a value with history".to_owned()
                         } else {
                             param.ty.describe()
                         };

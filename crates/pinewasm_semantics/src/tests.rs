@@ -5602,6 +5602,15 @@ fn max_bars_back_refuses_what_has_no_history() {
         let source = format!("indicator(\"I\")\n{types}max_bars_back({value}, 700)\nplot(close)\n");
         let result = analyze_ok(&source);
         assert_eq!(error_codes(&result.diagnostics), [code], "{value}");
+        // The script wrote no `[]`, so the message does not speak of one.
+        let message = &result.diagnostics[0].message;
+        assert!(!message.contains("[]"), "{value}: {message}");
+        if value == "array.clear(a)" {
+            assert_eq!(
+                message,
+                "`max_bars_back` argument `var` must be a value with history, found void"
+            );
+        }
     }
 }
 
@@ -10083,7 +10092,7 @@ fn field_history_is_rejected_only_when_written_on_the_field() {
             // rather than asking for a series value.
             let diagnostic = diagnostic_with_code(&diagnostics, "E0209");
             assert_eq!(
-                diagnostic.message, "`[]` cannot be applied directly to an object field",
+                diagnostic.message, "an object field has no history of its own",
                 "{target}[{offset}]"
             );
             assert!(

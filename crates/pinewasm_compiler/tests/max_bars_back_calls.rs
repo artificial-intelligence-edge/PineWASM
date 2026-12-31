@@ -236,8 +236,8 @@ fn live_ticks_read_the_committed_bars() {
     }
 }
 
-/// A variable costs nothing. Another `var` is computed once per bar, so what
-/// it does is not lost.
+/// A variable costs nothing. A `var` that changes something runs once per bar,
+/// so what it does is not lost.
 #[test]
 fn the_call_adds_no_code_for_a_variable_and_loses_no_effect() {
     let code = |body: &str| {
@@ -263,5 +263,41 @@ fn the_call_adds_no_code_for_a_variable_and_loses_no_effect() {
             last.values.iter().all(|value| number(value) == Some(1.0)),
             "{source}"
         );
+    }
+}
+
+/// What does not run: a `var` without state or effect, and a number outside a
+/// function. The body statements of a function called there do run.
+#[test]
+fn a_var_that_only_computes_a_value_does_not_run() {
+    let last = |body: &str| {
+        let source = script(body);
+        let run = execute(&source, &[], &RunOptions::default());
+        assert!(
+            run.runtime_errors.is_empty(),
+            "{source}: {:?}",
+            run.runtime_errors
+        );
+        let plot = run.plots.last().expect("a plot");
+        number(plot.values.last().expect("a bar"))
+    };
+    // The unknown timezone would stop the run.
+    let bad = "str.format_time(time, \"yyyy\", \"Bad/Zone\")";
+    for body in [
+        format!("max_bars_back({bad}, 9)\nplot(2)"),
+        format!("f() =>\n    max_bars_back({bad}, 9)\n    2\nplot(f())"),
+    ] {
+        assert_eq!(last(&body), Some(2.0), "{body}");
+    }
+    for (body, size) in [
+        ("max_bars_back(array.pop(a), 9)", 2.0),
+        ("f() => array.pop(a)\nmax_bars_back(f(), 9)", 2.0),
+        (
+            "f() =>\n    x = array.pop(a)\n    x\nmax_bars_back(f(), 9)",
+            1.0,
+        ),
+    ] {
+        let body = format!("a = array.from(1.0, 2.0)\n{body}\nplot(array.size(a))");
+        assert_eq!(last(&body), Some(size), "{body}");
     }
 }

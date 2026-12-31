@@ -1152,12 +1152,12 @@ const MAX_PLOT_COUNTS: u32 = 64;
 const MAX_VARIABLES_PER_SCOPE: usize = 1_000;
 
 /// `E0209` for `[]` written directly on an object field (`obj.field[1]`,
-/// `(arr.get(0).field)[1]`). A field read is `series`, so the generic "must be
-/// a series value" message would contradict the field's own type; this one
-/// names the actual rule and the way around it.
-const OBJECT_FIELD_HISTORY_MESSAGE: &str = "`[]` cannot be applied directly to an object field";
-const OBJECT_FIELD_HISTORY_LABEL: &str =
-    "a field keeps no per-bar history; assign it to a variable and take that variable's history";
+/// `(arr.get(0).field)[1]`), or for one as the `var` of `max_bars_back`. A
+/// field read is `series`, so the generic "must be a series value" message
+/// would contradict the field's own type; this one names the actual rule and
+/// the way around it.
+const OBJECT_FIELD_HISTORY_MESSAGE: &str = "an object field has no history of its own";
+const OBJECT_FIELD_HISTORY_LABEL: &str = "assign it to a variable and use the variable here";
 
 /// The maximum value a `indicator(max_*_count=)` drawing-count cap may take
 /// (the per-kind ceiling). A request outside `1..=500` is `E0219`.

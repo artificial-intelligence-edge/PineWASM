@@ -3169,8 +3169,8 @@ impl<'r> Analyzer<'r> {
         let Some(bound) = self.bind_positional(func.name, &param_names, args, callee.span) else {
             return;
         };
-        // Type-check both arguments (surfaces a bad `series` argument, arity
-        // errors, etc.) before reading the length.
+        // Type-check both arguments (surfaces a bad `var` argument, arity
+        // errors, etc.) before reading `num`.
         let Some(checked) = self.check_call_args(func, &bound, callee.span, span) else {
             return;
         };
@@ -3185,9 +3185,11 @@ impl<'r> Analyzer<'r> {
                 self.raise_max_bars_back(length as u32);
             }
         }
-        // A variable needs no code. Another `var`, such as `label.new(...)`, may
-        // have an effect, so it still runs. Only a number at the top level is
-        // dropped, which keeps the code of the scripts that wrote one.
+        // A `repeatable` `var`, such as a variable or `close > open`, has no
+        // effect and is dropped. Another one, such as `label.new(...)`, still
+        // runs. A number outside a function is dropped whatever it is, which
+        // keeps the code of the scripts that wrote one. The body statements of a
+        // function called in `var` are already pending here and always run.
         let dropped = |var: &HirExpr| var.ty == Type::Float && self.call_stack.is_empty();
         self.pending_stmts.extend(
             checked
