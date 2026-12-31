@@ -98,6 +98,24 @@ fn every_way_to_ask_for_a_daily_close_gives_the_same_one() {
     }
 }
 
+/// A request that names the chart's timeframe reads the closes of requested bars, and
+/// only the host knows those. It stops, and does not return a close worked out here.
+#[test]
+fn a_request_that_names_the_day_still_needs_a_supplied_close() {
+    let program = compile("//@version=6\nindicator(\"T\")\nplot(request.security(syminfo.tickerid, \"1D\", time_close))\n");
+    let mut data = march(STAMPS[0]);
+    let outcome = run(&program, &data, &RunOptions::default());
+    let error = outcome.errors.first().expect("an error");
+    assert_eq!(error.kind, RuntimeErrorKind::Unsupported);
+    assert!(error.message.contains("requestTimeClose"), "{error:?}");
+    let closes: Vec<i64> = (0..5).map(|day| MONDAY_CLOSE + day * DAY).collect();
+    data.time_close = closes.clone();
+    data.request_time_close.insert("1D".into(), closes.clone());
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), all(closes));
+}
+
 /// A session argument can end the bar earlier, and not later.
 #[test]
 fn a_session_argument_clips_the_daily_close() {

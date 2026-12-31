@@ -588,6 +588,8 @@ gives one bucket a day.
 bar ends with the session of its trading day. With `0930-1600:23456`, `time_close`,
 `time_close("")` and `time_close("1D")` give 16:00 on that day, and so does a
 chart-relative `request.security` of `time_close`. `timenow` is the last bar's close.
+A request that names the timeframe, `request.security(syminfo.tickerid, "1D", time_close)`,
+still needs a [supplied close](#requested-expressions-that-run-as-programs).
 A bar stamped at the session's open, at local midnight or at 00:00 UTC closes at the
 same instant. The close is read on the exchange's clock, also when that clock changes
 during the session.
