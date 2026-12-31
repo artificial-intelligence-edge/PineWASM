@@ -174,13 +174,18 @@ The CSIL is versioned (`CSIL`, `CSIL_VERSION 2`) and validated before
 execution, so it can serve as a durable artifact: hosts can cache the
 compiled program and re-run it without recompiling.
 
-Lowering removes a literal push followed by a store only when the destination
-has no runtime readers and is not persistent. For example, an input-group
-label can remain in the editor metadata without allocating a string each bar.
-Historical reads, window consumers, initialization guards and independent
-branches into the store prevent removal. Input reads, nonliteral expressions
-and effects remain intact; slot IDs, constant-pool entries and input metadata
-are kept. Branch destinations and source spans follow the shortened code.
+Before lowering, the compiler removes the statements that nothing observable
+depends on. Work that can stop the run stays. See
+[Unused code](ir.md#unused-code) for the exact rule.
+
+Lowering to CSIL then removes a literal push followed by a store only when the
+destination has no runtime readers and is not persistent. For example, an
+input-group label can remain in the editor metadata without allocating a string
+each bar. Historical reads, window consumers, initialization guards and
+independent branches into the store prevent removal. This second step leaves
+input reads, nonliteral expressions and effects intact; slot IDs, constant-pool
+entries and input metadata are kept. Branch destinations and source spans
+follow the shortened code.
 Resource accounting applies to the emitted instructions and actual string
 allocations, so newly compiled dead code no longer consumes those budgets.
 Previously serialized programs retain their original execution semantics.

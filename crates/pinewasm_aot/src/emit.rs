@@ -5022,7 +5022,7 @@ mod slot_write_tests {
         let program = pinewasm_compiler::compile(
             concat!(
                 "indicator('Slot write plan')\nx = close\ny = x * 2.0\n",
-                "var float held = na\nheld := close\nplot(y)\nplot(x[2])\n",
+                "var float held = na\nheld := close\nplot(y)\nplot(x[2])\nplot(held)\n",
             ),
             pinewasm_compiler::CompileOptions::default(),
         )
@@ -5060,7 +5060,7 @@ mod slot_write_tests {
             concat!(
                 "indicator('Linked slot plan')\nn = input.int(3)\nx = close\ny = x * 2.0\n",
                 "var float held = na\nheld := close\nwidth = int(math.pow(n, 2))\n",
-                "plot(y, linewidth = width)\nplot(x[2])\n",
+                "plot(y, linewidth = width)\nplot(x[2])\nplot(held)\n",
             ),
             pinewasm_compiler::CompileOptions::default(),
         )

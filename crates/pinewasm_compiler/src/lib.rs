@@ -174,6 +174,7 @@ pub use pinewasm_csil::CsilProgram as Program;
 mod builtin_catalog;
 mod indexed_search;
 mod rendering_contract;
+mod unused_code;
 
 /// Return the versioned rendering domains, DTO fields, and ownership metadata
 /// consumed by first-party rendering hosts. The record is derived from the
@@ -604,14 +605,19 @@ fn compile_stages(
         return result;
     }
 
-    // Lower to MIR.
-    let optimized_hir = if options.disable_distance_scan_optimization {
-        std::borrow::Cow::Borrowed(&hir)
+    // Lower to MIR. The distance scan matches whole loop bodies, so it comes
+    // before the removal of unused statements.
+    let optimized = if options.disable_distance_scan_optimization {
+        None
     } else {
-        indexed_search::optimize(&hir)
+        match indexed_search::optimize(&hir) {
+            std::borrow::Cow::Owned(optimized) => Some(optimized),
+            std::borrow::Cow::Borrowed(_) => None,
+        }
     };
-    let (mir, mir_diagnostics) = pinewasm_mir::lower_with_diagnostics(&optimized_hir);
-    drop(optimized_hir);
+    let mut hir = optimized.unwrap_or(hir);
+    unused_code::remove(&mut hir);
+    let (mir, mir_diagnostics) = pinewasm_mir::lower_with_diagnostics(&hir);
     drop(hir);
     sw.timings.mir_ms = sw.lap();
     result.diagnostics.extend(mir_diagnostics);

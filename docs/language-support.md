@@ -1463,6 +1463,40 @@ widths records one more value for each check there. One whose widths are
 each check gets the pivot for its own widths
 ([`a_pivot_that_a_check_changes_is_refused_in_a_function_of_the_condition`](../crates/pinewasm_compiler/tests/pivot_widths.rs)).
 
+### Unused code
+
+The compiler removes code that no output of the script depends on, as the
+[Pine manual describes](https://www.tradingview.com/pine-script-docs/writing/profiling-and-optimization/).
+In this script the loop does not run, and it uses none of the instruction limit:
+
+```pine
+//@version=6
+indicator("Unused loop")
+int k = 0
+for i = 1 to 100000000
+    k += i
+plot(close)
+```
+
+This also works inside functions and in the expression of a `request.security`
+call. A `var` that is only used to calculate its own next value is unused too.
+Some unused code stays and runs:
+
+- Work that can stop the script, for example `array.get` with a bad index, a
+  field of an `na` object, or a history offset that is calculated. The error is
+  still reported (*assumed*).
+- `ta.*` calls, requests, `math.random`, text, drawings and every collection
+  call. A `for ... in` loop reads the size of its array, so it stays as well.
+- A statement that calls `input.*` itself. `for i = 1 to input.int(100)` stays.
+  With `n = input.int(100)` and `for i = 1 to n`, only the first line stays. An
+  unused input is always shown to the host.
+- `while` loops, and `for` loops that may never end. A `for` loop stays when its
+  counter is a float or can hold a fraction, when its step is not a positive int
+  literal, or when its body changes a variable that its end reads (*assumed*).
+
+See the [tests](../crates/pinewasm_compiler/tests/unused_code.rs) and the
+[full list](ir.md#unused-code).
+
 ### Once statements
 
 `once [condition]` introduces an indented effect block. An omitted condition

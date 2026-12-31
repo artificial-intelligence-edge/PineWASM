@@ -41,6 +41,7 @@ pub use registry::{
     TIMESTAMP_TZ_PARAM_NAMES, TIMESTAMP_UTC_PARAM_NAMES, TIME_FUNCTION_PARAM_NAMES,
     VWAP_PARAM_NAMES,
 };
+pub use temporal_fixedness::expr_children;
 
 use inputs::{
     ActiveOrigin, ConstValue, DescriptionSize, HostDescription, Unfolded,

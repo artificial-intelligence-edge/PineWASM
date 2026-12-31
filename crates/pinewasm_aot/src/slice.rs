@@ -1441,7 +1441,7 @@ mod tests {
         let signal = "plot(close > close[1] ? 1 : -1, \"Signal\")\n";
         // Nothing live reads `n`, so the branch that assigns it goes.
         let plain = program(&format!(
-            "var int n = 0\nif close > open\n    n := 1\n{signal}"
+            "var int n = 0\nif close > open\n    n := 1\n{signal}plot(n)\n"
         ));
         assert_eq!(conditional_jumps(&plain), 1);
         let sliced = project_to_signal(&plain, Anchor::Plot(0)).expect("the branch is erased");
@@ -1451,7 +1451,7 @@ mod tests {
         // unwritten. Which stores to `n` have run now decides something
         // live, so the branch that stores to it stays.
         let random = program(&format!(
-            "var int n = int(math.random() * 0)\nif close > open\n    n := 1\n{signal}"
+            "var int n = int(math.random() * 0)\nif close > open\n    n := 1\n{signal}plot(n)\n"
         ));
         assert_eq!(conditional_jumps(&random), 1);
         let sliced = project_to_signal(&random, Anchor::Plot(0)).expect("the dead push is erased");
@@ -1507,7 +1507,7 @@ mod tests {
         // condition is charged that unit and the jump after it is free, so
         // skipping a branch never costs more than testing it did.
         let plain = program(
-            "var int n = 0\nif close > open\n    n := 1\nplot(close > close[1] ? 1 : -1, \"Signal\")\n",
+            "var int n = 0\nif close > open\n    n := 1\nplot(close > close[1] ? 1 : -1, \"Signal\")\nplot(n)\n",
         );
         let sliced = project_to_signal(&plain, Anchor::Plot(0)).expect("the branch is erased");
         let code = &sliced.program.main().code;
@@ -1598,7 +1598,7 @@ mod tests {
         // store to it sits in a branch nothing live reads. The guard's
         // paths never rejoin, so it has no blocks to watch; its slot keeps
         // every store regardless.
-        let base = program("var float mark = na\nplot(close - open, \"Signal\")\n");
+        let base = program("var float mark = input.float(1)\nplot(close - open, \"Signal\")\n");
         let code = base.main().code.clone();
         let sub = code
             .iter()
