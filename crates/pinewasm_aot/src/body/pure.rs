@@ -245,6 +245,7 @@ impl BodyEmitter<'_, '_> {
                 }
                 match func {
                     PureFunc::MathFloor => {
+                        self.emit_carried_offset_guard(pc);
                         self.f.instruction(&I::F64Floor);
                     }
                     PureFunc::MathCeil => {
@@ -428,7 +429,6 @@ impl BodyEmitter<'_, '_> {
                         self.emit_widened_integer_result();
                     }
                     VTy::F64 => {
-                        self.emit_carried_offset_guard(pc);
                         self.emit_f64_to_int();
                         self.emit_float_to_int_min_guard(pc);
                     }

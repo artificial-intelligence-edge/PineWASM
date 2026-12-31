@@ -2789,8 +2789,8 @@ impl<'r> Analyzer<'r> {
             let value = offset.evaluate(&|_| None)?;
             let offset = match value {
                 InputValue::Int(x) => u32::try_from(x).ok()?,
-                InputValue::Float(x) if x.trunc() >= 0.0 && x.trunc() <= f64::from(u32::MAX) => {
-                    x.trunc() as u32
+                InputValue::Float(x) if x.floor() >= 0.0 && x.floor() <= f64::from(u32::MAX) => {
+                    x.floor() as u32
                 }
                 _ => return None,
             };
@@ -2815,10 +2815,10 @@ impl<'r> Analyzer<'r> {
             HirExprKind::ConstInt(value) => u32::try_from(*value).ok(),
             HirExprKind::ConstFloat(value)
                 if value.is_finite()
-                    && value.trunc() >= 0.0
-                    && value.trunc() <= f64::from(u32::MAX) =>
+                    && value.floor() >= 0.0
+                    && value.floor() <= f64::from(u32::MAX) =>
             {
-                Some(value.trunc() as u32)
+                Some(value.floor() as u32)
             }
             HirExprKind::IntToFloat(inner) => Self::htf_constant_history_offset(inner),
             _ => None,

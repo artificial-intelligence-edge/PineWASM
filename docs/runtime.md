@@ -381,12 +381,13 @@ else:               value = series[target_index]
   `bar_index_is_int_and_supports_modulo` (which pins the int typing via
   exact `bar_index % 2 == 0` arithmetic).
 - Offsets may be a non-negative integer **literal** (fixed at compile
-  time) **or** a series/simple `int`-typed **expression** evaluated at run
-  time (`close[n]`, `n` an int variable/series). A non-`int` offset
-  (string, float, `series float`) is still `E0210`. A dynamic offset is
-  resolved against the slot's history each bar: a negative offset (future
-  bar), an offset beyond the available history, or an `na` offset reads
-  `na` (never a panic) — see `READ_BUILTIN_DYNAMIC`/`READ_USER_SLOT_DYNAMIC`
+  time) **or** a numeric `int`- or `float`-typed **expression** evaluated at
+  run time (`close[n]`, `n` a variable or series). A nonnumeric offset
+  (a string) is `E0210`. A dynamic offset is resolved against the slot's
+  history each bar. A fraction rounds down, so `close[-0.5]` is `close[-1]`:
+  a negative offset (future bar), an offset beyond the available history, or
+  an `na` offset reads `na` (never a panic) — see
+  `READ_BUILTIN_DYNAMIC`/`READ_USER_SLOT_DYNAMIC`
   in docs/ir.md. A non-negative dynamic offset greater than the effective
   `max_bars_back` ceiling (10,000 for `open`, `high`, `low`, `close` and `time`
   when that ceiling is 5000) raises `HistoryBufferLimitExceeded`; a dynamic offset
@@ -2616,7 +2617,7 @@ offsets, including unchanged aliases and forwarded helper parameters, use
 run's secondary context. They preserve the dynamic-history buffer ceiling;
 negative selections read `na`, following the current VM chart-history contract.
 Input arithmetic and numeric casts bind per run and preserve fractional
-division until index consumption. Of the offsets that vary with the bars, the tree
+division until index consumption, which rounds down. Of the offsets that vary with the bars, the tree
 holds only a choice between two constants by `barstate.isrealtime`, as in
 `close[barstate.isrealtime ? 1 : 0]`
 (`security_input_history_binds_selected_offset_in_direct_and_nested_helpers`,

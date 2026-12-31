@@ -1084,11 +1084,11 @@ fn dynamic_history_offset_reads_the_correct_historical_bar() {
 }
 
 #[test]
-fn fractional_static_int_history_offsets_truncate_toward_zero() {
-    // The test checks that fractional history offsets truncate toward zero for int-typed expressions,
-    // so close[2.5] reads close[2] and close[-0.5] reads close[0].
+fn fractional_static_int_history_offsets_round_down() {
+    // An int-typed offset can hold a fraction. It rounds down, so close[2.5]
+    // reads close[2], and close[-0.5] is close[-1], which is na.
     // Exercise both builtin and user-series dynamic history paths.
-    let source = "indicator(\"fractional history\")\nn = input.int(5) / 2\nm = input.int(1) / 2 - 1\nx = close * 2\nplot(n)\nplot(close[n] - close[2])\nplot(x[n] - x[2])\nplot(m)\nplot(close[m] - close)\nplot(x[m] - x)\n";
+    let source = "indicator(\"fractional history\")\nn = input.int(5) / 2\nm = input.int(1) / 2 - 1\nx = close * 2\nplot(n)\nplot(close[n] - close[2])\nplot(x[n] - x[2])\nplot(m)\nplot(close[m])\nplot(x[m])\n";
     let program = compile(source);
     let outcome = run(
         &program,
@@ -1106,13 +1106,80 @@ fn fractional_static_int_history_offsets_truncate_toward_zero() {
         vec![None, None, Some(0.0), Some(0.0)]
     );
     assert_eq!(floats(&outcome.plots[3].values), vec![Some(-0.5); 4]);
-    assert_eq!(floats(&outcome.plots[4].values), vec![Some(0.0); 4]);
-    assert_eq!(floats(&outcome.plots[5].values), vec![Some(0.0); 4]);
+    assert_eq!(floats(&outcome.plots[4].values), vec![None; 4]);
+    assert_eq!(floats(&outcome.plots[5].values), vec![None; 4]);
 }
 
 #[test]
-fn float_typed_history_offsets_truncate_toward_zero() {
-    // Literal and input-float history offsets both truncate toward zero, so
+fn history_offsets_between_minus_one_and_zero_read_as_minus_one() {
+    // The source of each offset must not matter: a literal, a constant
+    // division, a variable, an input, a series, a function argument.
+    let feed = [10.0, 20.0, 30.0, 40.0];
+    for offset in [
+        "-0.5",
+        "-1 / 2",
+        "x",
+        "off",
+        "n / 2 - 1",
+        "x * bar_index - 0.25",
+        "f(x)",
+        "-1",
+        "-1.5",
+    ] {
+        for target in ["bar_index", "close", "twice", "(close + 1)", "close[1]"] {
+            let plots = run_close(
+                &format!("//@version=6\nindicator(\"down\")\nf(float v) => v\nx = -0.5\noff = input.float(-0.001)\nn = input.int(1)\ntwice = close * 2\nplot({target}[{offset}])\n"),
+                &feed,
+            );
+            assert_eq!(plots, vec![vec![None; 4]], "{target}[{offset}]");
+        }
+        // Boolean history has no `na`: it reads `false`.
+        let plots = run_close(
+            &format!("//@version=6\nindicator(\"down\")\nf(float v) => v\nx = -0.5\noff = input.float(-0.001)\nn = input.int(1)\nup = close > 0\nplot(up[{offset}] ? 1 : 0)\n"),
+            &feed,
+        );
+        assert_eq!(plots, vec![vec![Some(0.0); 4]], "up[{offset}]");
+    }
+    // Zero has no sign here, and an offset from 0 up to 1 is the current bar.
+    for offset in ["-0.0", "0 * -1.5", "0.0", "0.001", "0.999", "1 / 2"] {
+        let plots = run_close(
+            &format!("//@version=6\nindicator(\"zero\")\nplot(close[{offset}])\n"),
+            &feed,
+        );
+        assert_eq!(plots, vec![feed.map(Some).to_vec()], "close[{offset}]");
+    }
+}
+
+#[test]
+fn a_window_length_still_drops_its_fraction_toward_zero() {
+    // A length is not a history offset. The error names the length 0.
+    let mut program = compile(
+        "indicator(\"L\")\nn = input.int(2)\nplot(ta.sma(close, bar_index < 0 ? n : n + 0))\n",
+    );
+    let main = &mut program.functions[0];
+    main.budget_reference = None;
+    let at = main
+        .code
+        .iter()
+        .position(|instr| matches!(instr, pinewasm_csil::CsilInstr::WindowMeanDynamic { .. }))
+        .expect("run-time length");
+    for length in [-0.5, 0.5] {
+        let mut program = program.clone();
+        // Replace the length just before the call reads it.
+        let main = &mut program.functions[0];
+        main.code[at - 1] = pinewasm_csil::CsilInstr::PushF64(length.into());
+        let outcome = run(&program, &data_from_close(&[1.0]), &RunOptions::default());
+        assert!(
+            outcome.errors[0].message.contains("length 0 is outside"),
+            "{:?}",
+            outcome.errors
+        );
+    }
+}
+
+#[test]
+fn float_typed_history_offsets_round_down() {
+    // Literal and input-float history offsets both round down, so
     // every one of these differences plots zero.
     let source = "//@version=6\nindicator(\"float history\")\noff = input.float(1.9)\nx = bar_index * 2\nplot(bar_index[1.9] - bar_index[1])\nplot(bar_index[0.5] - bar_index[0])\nplot(bar_index[2.5] - bar_index[2])\nplot(bar_index[off] - bar_index[1])\nplot(x[off] - x[1])\nplot((bar_index + 1)[off] - (bar_index + 1)[1])\n";
     let plots = run_close(source, &[10.0, 20.0, 30.0, 40.0]);

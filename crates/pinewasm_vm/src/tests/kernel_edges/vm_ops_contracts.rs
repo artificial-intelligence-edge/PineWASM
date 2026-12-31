@@ -109,11 +109,13 @@ fn a_float_history_offset_stops_below_two_to_the_64() {
         vm_ops::history_offset(&Value::Float(1e19)),
         Some(10_000_000_000_000_000_000)
     );
-    // Below the edge a float truncates toward zero; a negative truncation,
-    // a non-finite float, a negative int and a non-number are `na`.
+    // Below the edge a float rounds down; a negative result, a
+    // non-finite float, a negative int and a non-number are `na`.
     for (v, expected) in [
         (Value::Float(0.0), Some(0)),
-        (Value::Float(-0.5), Some(0)),
+        (Value::Float(-0.0), Some(0)),
+        (Value::Float(-0.5), None),
+        (Value::Float(-f64::MIN_POSITIVE), None),
         (Value::Float(2.9), Some(2)),
         (Value::Float(-1.0), None),
         (Value::Float(f64::NAN), None),

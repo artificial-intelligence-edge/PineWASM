@@ -208,9 +208,9 @@ fn an_integer_only_consumer_reads_the_whole_part_of_a_fractional_int() {
 }
 
 #[test]
-fn a_security_history_offset_truncates_once() {
+fn a_security_history_offset_rounds_once() {
     // `close[n / 2 * 2]` with n = 3 is close[3] (1.5 * 2), not
-    // close[2] (each quotient truncated). The line pins this on the folded
+    // close[2] (each quotient rounded). The line pins this on the folded
     // CSIL text; this compiler evaluates the offset at run time, so the pin
     // is on the values.
     let security = |n: i64, offset: &str| {
@@ -233,6 +233,20 @@ fn a_security_history_offset_truncates_once() {
     ] {
         assert_eq!(security(n, offset), literal(expected), "n = {n}: {offset}");
     }
+    // Rounded down, these are -1: `na` like the offset -1 itself, whether an
+    // input, a constant or a choice between two constants gives the offset.
+    let missing = security(1, "-1");
+    assert!(missing.iter().all(Option::is_none));
+    for offset in [
+        "n / 2 - 1",
+        "-n / 2",
+        "-0.5",
+        "-1 / 2",
+        "barstate.isrealtime ? 1 : -0.5",
+    ] {
+        assert_eq!(security(1, offset), missing, "{offset}");
+    }
+    assert_eq!(security(1, "int(-n / 2)"), literal(0));
 }
 
 #[test]

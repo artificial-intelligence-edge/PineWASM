@@ -7292,6 +7292,15 @@ impl Vm {
         vm_ops::history_offset(&value)
     }
 
+    /// A run-time window length: the whole part of the number, unlike a
+    /// history offset, which rounds down.
+    fn runtime_window_length(value: Value) -> Option<u64> {
+        vm_ops::history_offset(&match value {
+            Value::Float(x) => Value::Float(x.trunc()),
+            other => other,
+        })
+    }
+
     /// `source` is the built-in series the offset reads, if it reads one.
     fn check_dynamic_history_offset(
         &self,
@@ -15435,7 +15444,7 @@ impl Vm {
             }
             CsilInstr::WindowMeanDynamic { slot } => {
                 let value = self.pop(pc)?;
-                let length = Self::runtime_history_offset(value).ok_or_else(|| {
+                let length = Self::runtime_window_length(value).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::InvalidTaLength,
                         format!("ta.sma length must be an integer from 1 to {MAX_WINDOW_LENGTH}"),
@@ -15453,7 +15462,7 @@ impl Vm {
             }
             CsilInstr::WindowExtremumDynamic { slot, highest } => {
                 let value = self.pop(pc)?;
-                let length = Self::runtime_history_offset(value).ok_or_else(|| {
+                let length = Self::runtime_window_length(value).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::InvalidTaLength,
                         format!(

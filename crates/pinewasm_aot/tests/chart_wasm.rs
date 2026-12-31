@@ -2852,6 +2852,31 @@ fn a_carried_history_offset_the_cell_cannot_hold_is_handed_back() {
     }
 }
 
+/// An offset between -1 and 0 rounds down to -1 and reads `na`, as in the
+/// interpreter.
+#[test]
+fn a_carried_history_offset_rounds_down() {
+    let source = "//@version=6\nindicator(\"Down\")\ndoubled = close * 2\nback = (bar_index % 5 - 2) / 2\nplot(na(close[back]) ? 1 : 0)\nplot(doubled[back])\n";
+    let program = compile_csil(source);
+    assert!(
+        pinewasm_aot::analysis::analyze(&program).is_err(),
+        "carried"
+    );
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let data = synthetic_data(20);
+    let options = RunOptions::default();
+    let reference = run(&program, &data, &options);
+    let missing: Vec<_> = (0..20)
+        .map(|bar| Value::Float(if bar % 5 < 2 { 1.0 } else { 0.0 }))
+        .collect();
+    assert_eq!(reference.plots[0].values, missing);
+    let chart = run_chart(&module, &program, &data, &options);
+    assert_eq!(
+        assert_agrees(&reference, &chart, source),
+        Agreement::Finished
+    );
+}
+
 /// The largest string budget a linked module can be given is the largest
 /// number its host counts bytes in, and that one is no budget: the
 /// interpreter's sum saturates there. The module is told it has the largest

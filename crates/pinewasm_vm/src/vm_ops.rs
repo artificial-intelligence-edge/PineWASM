@@ -102,8 +102,8 @@ pub(crate) mod vm_f64_ops {
         4.0
     }
     /// A fractional history offset (integer division can produce one):
-    /// truncate toward zero (`-0.5` → `0`); `None` for a non-finite value,
-    /// a negative truncation, or one not below `u64::MAX as f64`.
+    /// round down (`1.5` → `1`, `-0.5` → `-1`); `None` for a non-finite
+    /// value, a negative result, or one not below `u64::MAX as f64`.
     #[inline(always)]
     #[allow(
         clippy::cast_possible_truncation,
@@ -112,9 +112,9 @@ pub(crate) mod vm_f64_ops {
     )]
     pub(crate) fn history_offset(v: f64) -> Option<u64> {
         if v.is_finite() {
-            let truncated = v.trunc();
-            if truncated >= 0.0 && truncated < u64::MAX as f64 {
-                Some(truncated as u64)
+            let whole = v.floor();
+            if whole >= 0.0 && whole < u64::MAX as f64 {
+                Some(whole as u64)
             } else {
                 None
             }
@@ -194,7 +194,7 @@ pub(crate) fn bool_operand(v: Value) -> Result<Option<bool>, Value> {
 }
 
 /// A runtime history offset (`Vm::runtime_history_offset`): a
-/// non-negative int, or a finite float truncated toward zero; `None` (the
+/// non-negative int, or a finite float rounded down; `None` (the
 /// read is `na`) for anything else.
 #[inline(always)]
 pub(crate) fn history_offset(v: &Value) -> Option<u64> {

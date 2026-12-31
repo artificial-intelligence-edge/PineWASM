@@ -944,10 +944,11 @@ sign = switch          // subjectless: arms are bool conditions
   `math.floor`/`math.round`. The quotient is accepted in
   an `int` variable or argument; the VM preserves the fraction until an operation
   explicitly discards it. Anything that can only use a whole number reads
-  the whole part (truncated toward zero): a history offset, an array or
-  matrix index or size, a length, a value stored in an `int` array, matrix,
+  the whole part (truncated toward zero): an array or matrix index or
+  size, a length, a value stored in an `int` array, matrix,
   map or object field, a drawing coordinate, a precision, a table cell (see
-  "Integer-only consumers" below). A constant folded for an integer-only
+  "Integer-only consumers" below). A history offset rounds down instead (see
+  [History references](#history-references)). A constant folded for an integer-only
   setting (an `input.int` default) is whole in the same way. Native WebAssembly lowers the quotient
   exactly in some shapes and carries any other kept quotient as float code,
   on the chart tier and in standalone export alike
@@ -1027,8 +1028,10 @@ history regardless of their value qualifier:
   5000) — or an
   `int`- or `float`-typed expression (`close[n]` with `n` a numeric
   variable, `close[bar_index - 1]`, `close[1.5]`) resolved at run time;
-  fractional values truncate toward zero. A nonnumeric offset such as
-  `close["x"]` is `E0210`. For a dynamic offset the
+  fractional values round down, as the
+  [reference](https://www.tradingview.com/pine-script-reference/v6/) says for
+  `[]`, so `close[1.8]` is `close[1]` and `close[-0.5]` is `close[-1]`. A
+  nonnumeric offset such as `close["x"]` is `E0210`. For a dynamic offset the
   referenced bar is `current_bar - n`. A negative offset (future bar), an
   offset beyond the available history, or an `na` offset is unavailable:
   Boolean history yields `false`, while non-Boolean history yields `na`
@@ -3285,7 +3288,7 @@ assignment.
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
 | E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format` value; computed weak-qualifier values can materialize history |
-| E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets truncate toward zero |
+| E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets round down |
 | E0211 | error | Duplicate declaration in the same scope, or shadowing a built-in variable the script also uses |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
 | E0213 | error | Duplicate declaration of the same script kind (`indicator`, `strategy`, or `library`) |
@@ -3449,8 +3452,8 @@ status.
    5000 bars back, or 10,000 on `open`, `high`, `low`, `close` and `time`,
    `E0233` beyond, raising the effective `max_bars_back`
    ceiling to its depth); an `int`- or `float`-typed
-   expression (`close[n]`) is resolved at run time, truncating fractional
-   offsets toward zero, and checked against that effective ceiling.
+   expression (`close[n]`) is resolved at run time, rounding fractional
+   offsets down, and checked against that effective ceiling.
    A non-negative dynamic offset above the ceiling raises
    `HistoryBufferLimitExceeded`. Unavailable history, including offsets
    before bar 0, yields `false` for Boolean results and `na` otherwise.
