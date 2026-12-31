@@ -176,9 +176,12 @@ fn an_unused_color_input_permits_a_strict_native_module() {
 }
 
 #[test]
-fn color_inputs_with_only_channel_uses_match_the_interpreter_natively() {
+fn color_inputs_with_value_only_uses_match_the_interpreter_natively() {
     for body in [
         "plot(color.r(a) + color.g(a) + color.b(a) + color.t(a))",
+        "plot(a == b ? 1 : 0)\nplot(a != b ? 1 : 0)",
+        "plot(a == #102030 ? 1 : 0)\nplot(color.new(a, 19) != a ? 1 : 0)",
+        "c = bar_index % 2 == 0 ? a : b\nplot(c[1] == a ? 1 : 0)\nplot(c[1] != b ? 1 : 0)",
         "chosen = bar_index % 2 == 0 ? a : b\nplot(color.r(chosen[1]))\nplot(color.b(chosen[bar_index % 2]))",
         "var color saved = a\nsaved := bar_index % 2 == 0 ? b : saved\nplot(color.g(saved))",
         "plot(close, color = color.new(a, 40))\nplot(color.t(b))",
@@ -208,7 +211,7 @@ fn color_inputs_with_only_channel_uses_match_the_interpreter_natively() {
 fn observable_color_input_identity_stays_on_the_hosted_tier() {
     for body in [
         "plot(close, color=a)",
-        "plot(a == b ? 1 : 0)",
+        "plot(a == b ? 1 : 0)\nplot(close, color=b)",
         "plot(close, color=bar_index % 2 == 0 ? a : b)",
         "chosen = bar_index % 2 == 0 ? a : b\nbgcolor(chosen[1])",
         "chosen = bar_index % 2 == 0 ? a : b\nplot(close, color=chosen[bar_index % 2])",
@@ -255,6 +258,33 @@ fn a_fractional_color_input_override_is_never_truncated_to_a_packed_channel() {
         .mismatch
         .as_deref()
         .is_some_and(|why| why.contains("color")));
+}
+
+#[test]
+fn fractional_color_comparisons_cannot_fall_back_to_rounded_equality() {
+    let program = compile_csil(
+        "//@version=6\nindicator('Color equality')\nc = input.color(#123456)\nplot(c == color.new(#123456, 48) ? 1 : 0)\n",
+    );
+    let module = compile_program(&program).unwrap();
+    let data = synthetic_data(3);
+    let mut options = RunOptions::default();
+    options.inputs.insert(
+        program.inputs[0].id,
+        InputValue::Color {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+            t: 47.6,
+        },
+    );
+    assert_eq!(
+        run(&program, &data, &options).plots[0].values,
+        vec![Value::Float(0.0); 3]
+    );
+    assert_eq!(
+        run_aot(&module, &program, &data, &options).status,
+        status::ABI_MISMATCH
+    );
 }
 
 #[test]
@@ -2938,6 +2968,26 @@ fn cumulative_string_budget_persists_across_aot_host_calls() {
         aot_run.host_error.expect("structured host error").kind,
         pinewasm_vm::RuntimeErrorKind::StringLimitExceeded
     );
+}
+
+#[test]
+fn matrix_optional_bounds_match_the_vm_after_mutation() {
+    let source = "indicator(\"M\")\n\
+                  m = matrix.new<int>(2, 2, 4)\n\
+                  matrix.add_row(m, array_id = array.from(8, 9))\n\
+                  tail = m.submatrix(from_row = 2)\n\
+                  last = m.remove_col()\n\
+                  plot(last.get(2) + tail.get(0, 0) * 10 + m.columns() * 100)\n";
+    let program = compile_csil(source);
+    let aot = guarded_native(&program, "matrix optional bounds");
+    let data = synthetic_data(4);
+    let options = RunOptions::default();
+    let outcome = run(&program, &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let aot_run = run_aot(&aot, &program, &data, &options);
+    assert_eq!(aot_run.status, status::OK, "{:?}", aot_run.host_error);
+    assert!(aot_run.mismatch.is_none(), "{:?}", aot_run.mismatch);
+    assert_outcomes_match(&outcome, &aot_run, data.bars(), "matrix optional bounds");
 }
 
 #[test]
@@ -5964,17 +6014,21 @@ fn a_script_cannot_read_a_drawing_or_object_handle() {
     // The handle a drawing or a user object holds differs between the
     // interpreter and a module with a native heap. That is only sound while
     // no script can turn one into a value: the checker refuses every route
-    // from a reference to a number, a string, or an ordering.
+    // from a reference to a number, a string, or an ordering. Lines and labels
+    // can be compared for identity. That answers a bool from the live drawing
+    // list, which both engines share, and never shows the handle.
     let header = "//@version=6\nindicator(\"h\", overlay=true)\n\
                   type T\n    float v\n\
                   t = T.new(close)\n\
                   lb = label.new(bar_index, close, \"x\")\n\
+                  bx = box.new(bar_index, high, bar_index + 1, low)\n\
                   all = label.all\n";
     for body in [
         "plot(int(lb))\n",
         "plot(float(lb))\n",
-        "plot(lb == lb[1] ? 1 : 0)\n",
-        "plot(lb != lb[1] ? 1 : 0)\n",
+        "plot(bx == bx[1] ? 1 : 0)\n",
+        "plot(bx != bx[1] ? 1 : 0)\n",
+        "plot(lb == bx ? 1 : 0)\n",
         "plot(lb > lb[1] ? 1 : 0)\n",
         "plot(t == t[1] ? 1 : 0)\n",
         "plot(lb + 1)\n",
@@ -7009,6 +7063,59 @@ fn negative_array_indices_count_from_the_end_natively() {
         &synthetic_data(64),
         "negative_array_indices",
     );
+}
+
+#[test]
+fn negative_array_insert_and_remove_use_the_checked_host_heap() {
+    let source = r#"//@version=6
+indicator("Insertion")
+a = array.from(1, 2, 3)
+a.insert(-(bar_index % 3) - 1, 7)
+plot(array.remove(a, -2))
+array.insert(a, -a.size(), 8)
+plot(a.first())
+plot(a.last())
+"#;
+    let program = compile_csil(source);
+    assert!(compile_program(&program).unwrap().layout.vm_heap_residual);
+    let result = differential_program(&program, &synthetic_data(3), "negative insert");
+    assert_eq!(
+        result.plots[0].values,
+        [Value::Float(7.0), Value::Float(2.0), Value::Float(2.0)]
+    );
+    assert_eq!(result.plots[1].values, vec![Value::Float(8.0); 3]);
+    assert_eq!(result.plots[2].values, vec![Value::Float(3.0); 3]);
+}
+
+#[test]
+fn negative_array_insert_refusals_match_the_interpreter() {
+    let options = RunOptions::default();
+    let data = synthetic_data(4);
+    for (size, index) in [
+        (3, "-4"),
+        (3, "-4294967297"),
+        (3, "4294967297"),
+        (0, "-1"),
+        (3, "int(na)"),
+    ] {
+        let source = format!("//@version=6\nindicator('Bounds')\na = array.new_float({size}, close)\nif bar_index == 2\n    a.insert({index}, high)\nplot(a.size())\n");
+        let p = compile_csil(&source);
+        let module = compile_program(&p).unwrap();
+        assert!(module.layout.vm_heap_residual);
+        let reference = run(&p, &data, &options);
+        let actual = run_aot(&module, &p, &data, &options);
+        assert_eq!(
+            reference.errors[0].kind,
+            pinewasm_vm::RuntimeErrorKind::CollectionIndexOutOfBounds
+        );
+        assert_eq!(reference.errors[0].bar_index, Some(2));
+        assert_eq!(actual.err_bar, 2, "{source}");
+        assert_eq!(
+            actual.host_error.as_ref(),
+            reference.errors.first(),
+            "{source}"
+        );
+    }
 }
 
 #[test]
@@ -15635,6 +15742,36 @@ plot(request.security(syminfo.tickerid, "240", close))
     }
 }
 
+#[test]
+fn named_session_strings_reach_requests_and_ticker_ids_in_vm_and_wasm() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Named sessions")
+plot(syminfo.session == session.regular ? 1 : 0)
+plot(ticker.modify("X:Y", session.extended) == ticker.modify("X:Y", "extended") ? 1 : 0)
+plot(request.security("", "", syminfo.session == session.extended ? 1 : 0))
+plot(request.security(syminfo.session == session.extended ? "" : "OTHER", "", close))
+"#,
+    );
+    let mut data = synthetic_data(4);
+    for name in ["regular", "extended", "us_regular"] {
+        name.clone_into(&mut data.syminfo.session);
+        let outcome = differential_program(&program, &data, name);
+        let first = |i: usize| outcome.plots[i].values[0].clone();
+        assert_eq!(first(0), Value::Float(f64::from(name == "regular")));
+        assert_eq!(first(1), Value::Float(1.0));
+        assert_eq!(first(2), Value::Float(f64::from(name == "extended")));
+        assert_eq!(
+            first(3),
+            if name == "extended" {
+                Value::Float(data.close[0])
+            } else {
+                Value::Na
+            }
+        );
+    }
+}
+
 /// Hourly UTC bars from Monday 2024-01-01 00:00 over twenty days.
 fn hourly_timeframe_feed() -> MarketData {
     let mut data = MarketData::default();
@@ -16413,5 +16550,33 @@ fn ordered_collection_helpers_in_loop_headers_match_the_interpreter() {
         let outcome = differential_program(&program, &data, header);
         assert_eq!(outcome.plots[0].values, vec![Value::Float(count); 8]);
         assert_eq!(outcome.plots[1].values, vec![Value::Float(3.0); 8]);
+    }
+}
+
+#[test]
+fn interleaved_random_seeds_keep_their_positions_across_host_calls() {
+    let data = synthetic_data(65);
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Random streams")
+plot(math.random(0, 1, 7))
+plot(math.random())
+plot(math.random(0, 1, bar_index % 5))
+plot(math.random(0, 1, 7))
+"#,
+    );
+    let outcome = differential_program(&program, &data, "interleaved seeds");
+    let solo = compile_csil("indicator('Solo')\nplot(math.random(0, 1, 7))\n");
+    let expected = run(&solo, &synthetic_data(130), &RunOptions::default());
+    assert!(expected.errors.is_empty());
+    for bar in 0..data.bars() {
+        assert_eq!(
+            outcome.plots[0].values[bar],
+            expected.plots[0].values[2 * bar]
+        );
+        assert_eq!(
+            outcome.plots[3].values[bar],
+            expected.plots[0].values[2 * bar + 1]
+        );
     }
 }

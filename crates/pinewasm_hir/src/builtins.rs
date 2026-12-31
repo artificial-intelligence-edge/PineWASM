@@ -246,7 +246,7 @@ pub enum BuiltinSeries {
     SyminfoRoot,
     /// `syminfo.prefix` — the exchange prefix, `string` (default "").
     SyminfoPrefix,
-    /// `syminfo.session` — the session specification, `string` (default "").
+    /// `syminfo.session` — the active session name, `string` (default "regular").
     SyminfoSession,
     /// `syminfo.timezone` — the exchange timezone, `string` (default "UTC").
     SyminfoTimezone,
@@ -2653,12 +2653,12 @@ impl CollectionFunc {
             ),
             F::MatrixAddRow => (&["id", "row", "array_id"], 1),
             F::MatrixAddCol => (&["id", "column", "array_id"], 1),
-            F::MatrixRemoveRow => (&["id", "row"], 2),
-            F::MatrixRemoveCol => (&["id", "column"], 2),
+            F::MatrixRemoveRow => (&["id", "row"], 1),
+            F::MatrixRemoveCol => (&["id", "column"], 1),
             F::MatrixSwapRows => (&["id", "row1", "row2"], 3),
             F::MatrixSwapColumns => (&["id", "column1", "column2"], 3),
             F::MatrixReshape => (&["id", "rows", "columns"], 3),
-            F::MatrixSubmatrix => (&["id", "from_row", "to_row", "from_column", "to_column"], 5),
+            F::MatrixSubmatrix => (&["id", "from_row", "to_row", "from_column", "to_column"], 1),
             F::MatrixConcat | F::MatrixSum | F::MatrixDiff | F::MatrixMult | F::MatrixKron => {
                 (&["id1", "id2"], 2)
             }

@@ -387,7 +387,7 @@ pub enum BuiltinFunctionKind {
     /// name; the analyzer materializes the element-type tag.
     MatrixConstructor { elem: ScalarTy },
     /// A `log.info/warning/error(formatString, arg0, ...)` call. Variadic
-    /// like `str.format`: a required format string plus scalar substitution
+    /// like `str.format`: a required format string plus scalar or array substitution
     /// args. Records a `(level, bar, message)` event; produces void.
     Log(LogLevel),
     /// An `alert(message, freq?)` call. Records a `(bar, message, freq)`
@@ -511,7 +511,7 @@ pub enum ParamTypeRule {
     NonBooleanValue,
     /// Exactly `string` (the `str.*` string parameters).
     StringOnly,
-    /// Any scalar the `str.*` stringifiers accept: int, float, bool, or
+    /// Scalars and arrays of int, float, bool, or
     /// string (`str.tostring`'s value, `str.format`'s substitution args).
     Stringable,
 }
@@ -526,7 +526,7 @@ impl ParamTypeRule {
             ParamTypeRule::AnyValue => "any value",
             ParamTypeRule::NonBooleanValue => "a non-boolean value",
             ParamTypeRule::StringOnly => "string",
-            ParamTypeRule::Stringable => "int, float, bool, or string",
+            ParamTypeRule::Stringable => "int, float, bool, string, or an array of them",
         }
     }
 }
@@ -719,6 +719,17 @@ pub struct BuiltinFunction {
 }
 
 impl BuiltinFunction {
+    /// TA functions that also have a variable form, such as `ta.tr` and
+    /// `ta.obv`. A method receiver must be readable as a value on its own.
+    pub(crate) fn variable_ta(&self) -> Option<TaFunc> {
+        let BuiltinFunctionKind::Ta(ta) = self.kind else {
+            return None;
+        };
+        (matches!(ta, TaFunc::Tr | TaFunc::Vwap)
+            || self.ta_engine.as_ref().is_some_and(Vec::is_empty))
+        .then_some(ta)
+    }
+
     /// The strongest qualifier the `length` parameter of a stateful `ta.*`
     /// function accepts, from whichever table declares it. `simple` and
     /// `series` select the analyzer's run-time routes.
@@ -934,7 +945,7 @@ impl BuiltinRegistry {
             },
         );
 
-        // log.* event stream. Variadic (format string + scalar args) like
+        // log.* event stream. Variadic (format string + substitutions) like
         // `str.format`; each records a `(level, bar, message)` event.
         for level in [LogLevel::Info, LogLevel::Warning, LogLevel::Error] {
             let name: &'static str = match level {
@@ -1283,18 +1294,17 @@ impl BuiltinRegistry {
             int_value: None,
             bool_value: Some(value),
         };
-        // String-valued display-format constants (`str.tostring`'s format
-        // argument). Their value is the token the VM's numeric formatter
-        // matches on. `format.inherit` is accepted but formats as the default.
-        let format_const = |name: &'static str| BuiltinConstant {
+        let string_const = |name: &'static str, value: &'static str| BuiltinConstant {
             name,
             value: 0.0,
             ty: Type::String,
-            string_value: Some(name),
+            string_value: Some(value),
             color_value: None,
             int_value: None,
             bool_value: None,
         };
+        // The VM's numeric formatter matches these tokens by their full names.
+        let format_const = |name| string_const(name, name);
         // The 17 named `color.*` constants (all opaque, `t = 0`).
         for (name, r, g, b) in pinewasm_hir::NAMED_COLORS {
             constants.insert(
@@ -1380,12 +1390,9 @@ impl BuiltinRegistry {
             // VM's numeric formatter falls back to the default (like
             // `format.inherit`) for it, a precision approximation.
             format_const("format.price"),
-            // `session.regular` / `session.extended` — the session-type
-            // constants. Each is a const string whose value is a session
-            // token ("regular" / "extended"), modeled like `format.*`: an
-            // opaque string constant that round-trips through the pipeline.
-            format_const("session.regular"),
-            format_const("session.extended"),
+            // Session names participate in ordinary string comparisons and ticker IDs.
+            string_const("session.regular", "regular"),
+            string_const("session.extended", "extended"),
         ] {
             constants.insert(c.name, c);
         }
@@ -2103,7 +2110,7 @@ fn string_param(name: &'static str, required: bool) -> ParamSpec {
     }
 }
 
-/// A `series`-accepting stringable parameter (int/float/bool/string) —
+/// A `series`-accepting stringable parameter, scalar or collection, for
 /// `str.tostring`'s value, `str.format`'s substitution args.
 fn stringable_param(name: &'static str, required: bool) -> ParamSpec {
     ParamSpec {
