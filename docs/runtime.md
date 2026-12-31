@@ -800,8 +800,13 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   has: `an_empty_timeframe_in_seconds_is_the_charts`,
   `an_empty_timeframe_in_seconds_is_the_requested_one_in_a_request`). So
   `timeframe.in_seconds(input.timeframe(""))` is the length of the chart
-  timeframe until the user selects another one. A constant empty string is
-  compiled as the omitted argument, so its result is `simple int`.
+  timeframe until the user selects another one. A constant empty string that the
+  compiler works out, such as a literal, is compiled as the omitted argument, so
+  its result is `simple int`. The compiler does not work out the value of a
+  `switch` or an `if`. When all its parts are constants, the length keeps the
+  type `const int`, also when the string turns out empty and the run gives the
+  length of the chart timeframe
+  (`the_length_of_a_constant_that_is_not_folded_stays_const`).
 - **`timestamp(...)`** is a `CALL_PURE` builtin with two overloads,
   selected by the first argument's type, or by the argument names in a named
   call: `timestamp(year, month, day, hour = 0, minute = 0, second = 0)` (UTC)
@@ -2484,7 +2489,9 @@ there as well. The names are compared as they are. On the chart
 `NASDAQ:AAPL`, `nasdaq:aapl` and `BATS:AAPL` are other symbols. A name that the
 script writes out, or builds from constants alone, is always the host's, also
 when it is the chart's own; write `syminfo.tickerid` for the chart
-(`only_the_charts_exact_names_read_the_chart`).
+(`only_the_charts_exact_names_read_the_chart`). `timeframe.in_seconds` of an empty
+string is no constant here, because it is the chart's length
+(`a_symbol_chosen_by_the_length_of_an_empty_timeframe_is_worked_out`).
 
 **Which series is read.** The request takes the first of these that there is:
 

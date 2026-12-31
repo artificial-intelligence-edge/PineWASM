@@ -188,8 +188,9 @@ pub fn request_tree_reads_chart(tree: &InputActiveExpr) -> bool {
     any_part(tree, &is_property)
 }
 
-/// Whether `tree` has the same value in every run: it reads no input and no
-/// property of the chart.
+/// Whether `tree` reads no input and no property of the chart. It then has the
+/// same value in every run, unless it measures an empty timeframe
+/// ([`request_tree_measured_timeframes`]).
 pub fn request_tree_is_constant(tree: &InputActiveExpr) -> bool {
     !any_part(tree, &|part| {
         matches!(part, InputActiveExpr::Input { .. }) || is_property(part)

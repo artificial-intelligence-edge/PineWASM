@@ -8486,6 +8486,25 @@ fn a_constant_empty_timeframe_is_the_omitted_argument() {
     }
 }
 
+/// The compiler does not fold a `switch` or an `if`, so it cannot tell that the
+/// string is empty. The length stays as constant as the string.
+#[test]
+fn the_length_of_a_constant_that_is_not_folded_stays_const() {
+    for text in ["", "60"] {
+        for choice in [
+            format!("switch 1\n    1 => \"{text}\"\n    => \"D\""),
+            format!("if true\n    \"{text}\"\nelse\n    \"D\""),
+        ] {
+            let source = format!(
+                "indicator(\"Choice\")\nk = {choice}\nconst int x = timeframe.in_seconds(k)\nhline(x)\n"
+            );
+            let (dump, diagnostics) = check(&source);
+            assert!(diagnostics.is_empty(), "{source}{diagnostics:?}");
+            assert!(dump.contains("`x`: const int"), "{dump}");
+        }
+    }
+}
+
 #[test]
 fn dividends_earnings_future_series_resolve_as_typed_builtin_series() {
     use pinewasm_hir::Type;

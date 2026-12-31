@@ -821,8 +821,12 @@ impl Vm {
             let (symbol, tree) = self.worked_out_text("symbol", parts.symbol, pc)?;
             match symbol {
                 // The compiler does not fold every constant. Each is as good as
-                // written out.
-                Some(symbol) if !symbol.is_empty() && request_tree_is_constant(&tree) => {
+                // written out, unless it depends on the chart's length.
+                Some(symbol)
+                    if !symbol.is_empty()
+                        && request_tree_is_constant(&tree)
+                        && !self.measures_chart(&tree, pc) =>
+                {
                     return Ok(RequestedSeries::named(parts.name(&symbol, &timeframe)));
                 }
                 symbol => symbol,

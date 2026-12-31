@@ -1233,6 +1233,47 @@ fn only_the_charts_exact_names_read_the_chart() {
     }
 }
 
+/// The length of an empty timeframe is the chart's, so a symbol chosen by it is no
+/// constant, also when the compiler does not fold the empty string.
+#[test]
+fn a_symbol_chosen_by_the_length_of_an_empty_timeframe_is_worked_out() {
+    let mut data = days(20);
+    // Not a daily chart, whose length an empty string once had by chance.
+    data.timeframe = "60".into();
+    for (bar, time) in data.time.iter_mut().enumerate() {
+        *time = 1_700_006_400_000 + bar as i64 * 3_600_000;
+    }
+    let read = |symbol: &str, expression: &str| {
+        plot(
+            &format!(
+                "blank = input.timeframe(\"\")\nsimple string held = \"\"\nsimple string hour = \"60\"\nk = 1\nchosen = switch k\n    1 => \"\"\n    => \"D\"\nspaces = switch k\n    1 => \"  \"\n    => \"D\"\nwritten = switch k\n    1 => \"60\"\n    => \"D\"\nplot(request.security({symbol}, \"240\", {expression}))"
+            ),
+            &data,
+        )
+    };
+    for expression in ["close", "close + 0"] {
+        let charts = read("syminfo.tickerid", expression);
+        assert!(charts.iter().any(Option::is_some));
+        for argument in ["", "\"\"", "blank", "held", "chosen", "spaces"] {
+            let choice = format!("timeframe.in_seconds({argument}) == 3600");
+            for symbol in [
+                format!("{choice} ? \"NASDAQ:AAPL\" : \"X:Y\""),
+                format!("{choice} ? \"AAPL\" : \"X:Y\""),
+            ] {
+                assert_eq!(read(&symbol, expression), charts, "{symbol} {expression}");
+            }
+            let other = format!("{choice} ? \"X:Y\" : \"NASDAQ:AAPL\"");
+            assert_eq!(read(&other, expression), vec![None; 20], "{other}");
+        }
+        // The length of a written timeframe is a constant, and so is the symbol.
+        for argument in ["\"60\"", "hour", "written"] {
+            let symbol =
+                format!("timeframe.in_seconds({argument}) == 3600 ? \"NASDAQ:AAPL\" : \"X:Y\"");
+            assert_eq!(read(&symbol, expression), vec![None; 20], "{symbol}");
+        }
+    }
+}
+
 /// A symbol input that is the symbol itself follows the run, as the input's other
 /// uses do. A host that does not follow the input supplies the series of its default.
 /// That one is read when there is none for the choice, also when the choice is the
