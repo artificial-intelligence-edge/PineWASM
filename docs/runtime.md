@@ -2269,8 +2269,8 @@ selector.
   compiler reports `W0010`. A symbol that the run works out can be either: the
   length follows the inputs when it is the chart's own. Cross-script plot selections cannot be resampled and return an
   explicit runtime `Unsupported` error.
-- **Trailing parameters.** `ignore_invalid_symbol` is type-checked as a
-  boolean; a missing host series already evaluates to `na`. Because this
+- **Trailing parameters.** `ignore_invalid_symbol` must be an `input bool` or
+  weaker (`E0206`); a missing host series already evaluates to `na`. Because this
   network-free runtime has neither an FX conversion stage nor partial-feed
   evaluation, `currency` accepts only `currency.NONE` and `calc_bars_count`
   accepts only `0`. Other values are rejected with `E0242` instead of being

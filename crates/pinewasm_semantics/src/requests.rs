@@ -789,7 +789,7 @@ impl<'r> Analyzer<'r> {
     ///    (`E0242`): that fast path has no HTF bucketing on our side for these
     ///    flags to affect. External compound selectors encode the modes for the
     ///    host to honor;
-    ///  - `ignore_invalid_symbol` (optional) must be bool. The network-free
+    ///  - `ignore_invalid_symbol` (optional) must be an input bool. The network-free
     ///    runtime already represents a missing external host series as `na`,
     ///    which is the observable result requested by `true`.
     fn scalar_request_prefix_can_be_omitted(
@@ -1191,6 +1191,14 @@ impl<'r> Analyzer<'r> {
                     "pass `true` or `false`",
                 );
                 ok = false;
+            } else if !hir.ty.is_error() {
+                ok &= self.check_argument_qualifier(
+                    "request.security",
+                    "ignore_invalid_symbol",
+                    Qualifier::Input,
+                    &hir,
+                    arg.span(),
+                );
             }
         }
 
@@ -3664,6 +3672,14 @@ impl<'r> Analyzer<'r> {
                     format!("expected {expected}"),
                 );
                 ok = false;
+            } else if *param == "ignore_invalid_symbol" {
+                ok &= self.check_argument_qualifier(
+                    &callee,
+                    param,
+                    Qualifier::Input,
+                    &hir,
+                    arg.span(),
+                );
             }
         }
 

@@ -3218,7 +3218,12 @@ compiler produces `const` (literals and `color.*`/`math.*` constants), `input`
 `syminfo.ticker`), and `series` (OHLCV, `ta.*`, user-defined-type field reads,
 and anything derived from them). Combining values takes the join — the
 weakest guarantee wins. Parameters declare a maximum accepted qualifier;
-passing a value above that maximum is `E0206`. The UDT producer is pinned by
+passing a value above that maximum is `E0206`. For example, the `title` and
+`message` of `alertcondition()` must be `const`, so they cannot hold a price or
+an input. The `freq` of `alert()` must be `input` or weaker, and so must
+`ignore_invalid_symbol` in every `request.*()` function that has it except
+`request.security_lower_tf()`, where it may be `series`. The `message` of
+`alert()` may be `series`. The UDT producer is pinned by
 [`udt_field_reads_are_series_qualified`](../crates/pinewasm_semantics/src/tests.rs);
 the field-history rule by
 [`field_history_is_rejected_only_when_written_on_the_field`](../crates/pinewasm_semantics/src/tests.rs).
