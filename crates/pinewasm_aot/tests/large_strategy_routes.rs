@@ -19,7 +19,9 @@ mod large_strategy;
 #[path = "support/strategy_results.rs"]
 mod strategy_results;
 
-use large_strategy::{LargeStrategy, PLOTS, SIZES, SMALL};
+use large_strategy::{
+    portable_data, LargeStrategy, FIXED_COLOR, ORDERS, PLOTS, SIZES, SMALL, WEEKLY,
+};
 use pinewasm_aot::{
     compile_standalone_wasm_program_with_config, StandaloneWasmBuildConfig,
     StandaloneWasmModuleType, StandaloneWasmOptions,
@@ -133,34 +135,6 @@ fn sparse_large_strategy_summary_is_pinned() {
     );
 }
 
-/// A feed for the pinned summary built from integer steps and exactly
-/// rounded float arithmetic only. `support::synthetic_data` uses the host's
-/// `sin` and `cos`, whose last bits differ between platform math libraries,
-/// so a bit-exact pin over it holds on one platform only.
-fn portable_data(n: usize) -> pinewasm_vm::MarketData {
-    // A triangle wave in [-1, 1] with the given half period.
-    fn triangle(i: usize, half: usize) -> f64 {
-        let phase = i % (2 * half);
-        let rise = if phase < half {
-            phase
-        } else {
-            2 * half - phase
-        };
-        rise as f64 / half as f64 * 2.0 - 1.0
-    }
-    let mut data = pinewasm_vm::MarketData::default();
-    for i in 0..n {
-        let base = 100.0 + (i as f64) * 0.05 + triangle(i, 9) * 2.0 + triangle(i, 31) * 3.0;
-        data.open.push(base);
-        data.high.push(base + 1.0);
-        data.low.push(base - 1.0);
-        data.close.push(base + triangle(i, 5) * 0.5);
-        data.volume.push(1000.0 + (i % 97) as f64 * 10.0);
-        data.time.push(1_000_000_000_000 + (i as i64) * 86_400_000);
-    }
-    data
-}
-
 const PINNED_SUMMARY: (u32, u64, u64) = (54, 4_666_711_484_658_740_101, 8_552_504_527_081_610_540);
 
 #[test]
@@ -240,5 +214,67 @@ fn generator_is_deterministic_and_stays_under_the_scope_limit() {
     assert!(
         outcome.strategy.expect("strategy").closed_trades >= 1,
         "the small size must trade on the test feed"
+    );
+}
+
+#[test]
+fn order_workloads_exercise_long_history_and_every_order_group() {
+    let data = portable_data(2_048);
+    let mut plots: Option<Vec<Value>> = None;
+    for spec in [ORDERS, FIXED_COLOR, WEEKLY] {
+        let source = spec.sample().source();
+        let program = compile_csil(&source);
+        let reference = run(&program, &data, &RunOptions::default());
+        assert!(
+            reference.errors.is_empty(),
+            "{}: {:?}",
+            spec.name,
+            reference.errors
+        );
+        assert_eq!(reference.bars_executed, 2_048);
+        assert_eq!(reference.plots.len(), PLOTS);
+        let rank = &reference.plots[1].values;
+        assert!(rank[1_998].is_na());
+        assert!(!rank[1_999].is_na());
+        let strategy = reference.strategy.as_ref().expect("strategy");
+        for i in 0..spec.sample().helpers {
+            let id = format!("L{i}");
+            assert!(
+                strategy.trades.iter().any(|trade| trade.entry_id == id),
+                "no trade for {id}"
+            );
+        }
+        if spec == WEEKLY {
+            // A requested counter follows completed weeks, not the chart bar index.
+            assert_ne!(
+                reference.plots[2].values,
+                plots.as_ref().unwrap().as_slice()
+            );
+            continue;
+        }
+        if let Some(previous) = &plots {
+            assert_eq!(&reference.plots[2].values, previous);
+        }
+        plots = Some(reference.plots[2].values.clone());
+    }
+}
+
+#[test]
+fn order_sites_match_sliced_standalone_results() {
+    let data = portable_data(96);
+    let program = compile_csil(&ORDERS.sample().source());
+    let reference = run(&program, &data, &RunOptions::default());
+    assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+    let mut host = support::StandaloneWasmHost::new(&compile_sliced(&program));
+    let mut input: serde_json::Value =
+        serde_json::from_str(&support::standalone_wasm_wire(&data, None)).unwrap();
+    input["include_results"] = true.into();
+    let out = host.evaluate(&input.to_string()).expect("standalone run");
+    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let lanes: Vec<_> = (0..PLOTS).map(|plot| host.plot_lane(plot)).collect();
+    strategy_results::assert_plot_lanes_match(&lanes, &doc["plots"], &reference);
+    strategy_results::assert_strategy_results_match(
+        &doc["strategy"],
+        reference.strategy.as_ref().unwrap(),
     );
 }
