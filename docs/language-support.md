@@ -1343,7 +1343,9 @@ Each branch body is an indented block. `else if` chains desugar to an
 - A scope may declare at most 1,200 variables, and a script may use at most 64
   plot counts (one per plotted value series, plus one per color argument in
   the series form; see the [coverage matrix](pine-v6-coverage.md)). Going over
-  either limit is `E0253`.
+  either limit is `E0253`. The variables in a `for` or `for...in` header count
+  in the loop body, and the parameters of a function do not count in its body
+  (both **assumed**).
 
 **`for` loop** — `for counter = start to end [by step]` runs its indented
 body once for each value the counter takes. A loop header may also be used as

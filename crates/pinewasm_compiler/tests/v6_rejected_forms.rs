@@ -345,6 +345,34 @@ fn a_scope_declares_at_most_1200_variables() {
     ));
 }
 
+/// The variables in a loop header use up the count of the loop body, unless
+/// they are `_`. The parameters of a function do not use up the count of its
+/// body.
+#[test]
+fn loop_header_variables_count_and_function_parameters_do_not() {
+    let array = "a = array.from(1)\n";
+    let map = "m = map.new<int, int>()\n";
+    for (before, head, after, most) in [
+        ("", "for i = 0 to 1", "", 1199),
+        ("", "for _ = 0 to 1", "", 1200),
+        (array, "for x in a", "", 1199),
+        (array, "for _ in a", "", 1200),
+        (array, "for [i, x] in a", "", 1198),
+        (array, "for [_, x] in a", "", 1199),
+        (map, "for [k, x] in m", "", 1198),
+        ("", "f(p, q) =>", "f(1, 2)\n", 1200),
+    ] {
+        let source = |count| {
+            format!(
+                "indicator(\"V\")\n{before}{head}\n{}{after}plot(close)",
+                variables(count, "    ")
+            )
+        };
+        assert_compiles(&source(most));
+        assert_rejected(&source(most + 1), "E0253");
+    }
+}
+
 #[test]
 fn each_scope_counts_its_own_variables() {
     assert_compiles(&format!(
