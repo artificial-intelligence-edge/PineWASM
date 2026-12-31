@@ -411,8 +411,8 @@ Notes on the grammar:
   carries no runtime effect.
 - Calls chain only directly off an identifier: `(f)(x)` is a parse error.
 - **Named arguments.** Registry-bound built-ins, declaration calls, scalar
-  `request.*` interfaces, typed matrix constructors, and user functions may
-  write `name = value` after positional arguments
+  requests, `request.security_lower_tf`, and user functions accept
+  `name = value` after positional arguments
   (`ta.sma(close, length = 14)`, `indicator(title = "X")`,
   `matrix.new<float>(rows = 2, columns = 3)`). A positional argument
   following a named one is a parse error. Semantic analysis binds arguments by
@@ -429,7 +429,11 @@ Notes on the grammar:
   `array.new<UDT>`, `array.new<MyEnum>` and drawing array constructors bind
   `size` and `initial_value` by name
   ([`typed_and_object_array_constructors_bind_named_arguments`](../crates/pinewasm_vm/src/tests.rs)). Generic
-  matrix constructors bind their supported names. A parameter bound twice (once
+  matrix constructors bind their supported names. Collection functions and
+  their methods also bind names, as in `array.sort(order = order.ascending, id = a)`
+  and `a.sort(order = order.ascending)`
+  ([collection tests](../crates/pinewasm_compiler/tests/v6_collection_binding.rs)).
+  A parameter bound twice (once
   positionally and once by name, or the same name twice) and an unknown
   parameter name are both `E0228` (unknown names carry a did-you-mean over the
   signature); a named argument that leaves an earlier required parameter
@@ -612,8 +616,9 @@ an indented effect block; it does not add a globally reserved token. See
 [Once statements](#once-statements).
 
 **Comments** — `//` to end of line. Ordinary comments produce no tokens.
-`//@version=N` and `//@strategy_alert_message=...` annotations are recognized
-on lines of their own, wherever those lines are and however they are indented.
+`//@version=N` and `//@strategy_alert_message <message>` annotations are
+recognized on lines of their own at any indentation. The alert annotation
+accepts a space, a tab, or the older `=` separator.
 
 **Number literals** — decimal only:
 
@@ -659,8 +664,8 @@ escape ::= "\n" | "\t" | "\"" | "\'" | "\\"
   contains a backslash followed by `s`).
   The closing quote must match the opening quote; the other quote kind may
   appear unescaped. A source-wrapped single-line string may continue over a
-  physical newline when the next line is a valid continuation (inside
-  parentheses, any indentation; otherwise, indentation not divisible by four).
+  physical newline at any indentation inside parentheses or square brackets.
+  Elsewhere, the next line must have an indentation that is not divisible by four.
   Each wrapped line contributes one space, regardless of its source indentation.
   An ordinary statement newline or end of input before the closing quote is
   `E0102` (unterminated string literal).
@@ -677,14 +682,26 @@ lexicographic ordering, so `<`/`<=`/`>`/`>=` on strings are rejected
 `str.tostring`, `str.tonumber`, `str.format`, `str.length`, `str.substring`,
 `str.replace`, `str.replace_all`, `str.contains`, `str.startswith`,
 `str.endswith`, `str.pos`, `str.upper`, `str.lower`, `str.trim`, `str.repeat`,
-`str.match`, `str.split`, and `str.format_time`. All are na-propagating, except
-`str.trim`, which returns an empty string for `na`. String
-length/position count Unicode **code points**; `str.upper`/`str.lower` change
-ASCII letters only. Notable subsets and limits (also tracked in
-`docs/pine-v6-coverage.md`): `str.format` handles plain `{N}` index placeholders
-(no typed `{0,number,...}`/date modifiers); `str.match` uses Rust's
+`str.match`, `str.split`, and `str.format_time`. Most propagate `na`. The
+`str.trim` function returns an empty string for `na`. A missing format string
+produces `na`, while a missing substitution renders as `NaN`. String
+length and position count Unicode **code points**. The case conversions
+`str.upper` and `str.lower` change ASCII letters only.
+
+The indexed fields in `str.format` and formatted `log.*` messages accept
+scalar values and arrays of int, float, bool or string. Each array takes
+one argument position. For example, `str.format("{0}", array.from(2, 3))`
+returns `"[2, 3]"`. A `number` modifier applies to each numeric element.
+The formatter charges work for each use of an array. A message expanded
+from arrays can contain at most 40,960 code points and remains subject
+to the VM byte limit. See [coverage](pine-v6-coverage.md) for the limits.
+
+`str.match` uses Rust's
 `fancy-regex` engine to return the first matched substring, including
-lookbehind patterns (see the `str.match` tests);
+lookbehind patterns. It treats text between `\Q` and `\E` literally. Double
+the backslashes in Pine string literals. The original and translated patterns
+each have a 16 KiB limit. See the `str.match` tests.
+
 `str.tonumber` accepts sign + digits + one `.` (no exponents). `str.split(source,
 separator) → array<string>` builds a fresh heap `array<string>` (an empty
 separator splits into characters; consecutive/trailing separators yield
@@ -797,7 +814,7 @@ Binding powers, loosest to tightest (higher binds tighter):
 | 0     | `cond ? a : b`       | ternary conditional            | `bool, T, T → T` (mixed int/float branches → float) |
 | 1     | `or`                 | logical or                     | `bool, bool → bool`          |
 | 3     | `and`                | logical and                    | `bool, bool → bool`          |
-| 5     | `==` `!=`            | equality                       | numeric/numeric or same type (bool/string) → `bool` |
+| 5     | `==` `!=`            | equality                       | numeric/numeric or same type (bool/string/color/enum/line/label) → `bool` |
 | 7     | `<` `<=` `>` `>=`    | comparison                     | numeric, numeric → `bool`    |
 | 9     | `+` `-` (binary)     | addition, subtraction          | numeric, numeric → numeric   |
 | 11    | `*` `/` `%`          | multiplication, division, remainder | numeric, numeric → numeric |
@@ -1008,8 +1025,9 @@ sign = switch          // subjectless: arms are bool conditions
   for the fixed VM/native vectors; other builtin boundary combinations are not
   covered by tests.
 - **Equality requires matching types after promotion**: int==int (exact),
-  float==float, bool==bool, string==string. `1 == 1.0` works via
-  promotion; `true == 1` is `E0207`.
+  float==float, bool==bool, string==string, color==color, two members of one
+  enum, line==line and label==label (true for the same ID). `1 == 1.0` works
+  via promotion; `true == 1` is `E0207`.
 - **Unary `-`** maps int → int (checked; negating the most negative i64
   yields `na`) and float → float.
 
@@ -1833,8 +1851,8 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
 ```
 
 - **Declaration.** The `method` keyword precedes the name. The first parameter
-  carries an explicit receiver type (a UDT name, or a collection form such as
-  `array<float>`); the remaining parameters use the same optional
+  carries an explicit receiver type such as `float`, `array<float>` or a UDT
+  name. The remaining parameters use the same optional
   qualifier/type/default syntax as plain-function parameters. Single-line
   (`=> expr`) and multi-line (indented block) bodies are both allowed.
 - **Call.** `obj.f(args)` resolves to the method registered for `obj`'s type and
@@ -1843,8 +1861,14 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   `ta.*` therefore gets **fresh per-call-site state**, and reference semantics on
   the receiver object flow through (a mutating method's field writes are visible
   to the caller).
-- **Chaining.** A method that returns an object enables `obj.a().b()`; the
-  `.b()` chains off the result of `.a()`.
+- **Built-in values.** Given `method twice(float x) => 2 * x`, both
+  `close.twice()` and `(close).twice()` pass the current close as the
+  receiver. Dotted values such as `math.pi` and `ta.vwap` also work.
+  A registered namespace function or import alias keeps its meaning.
+  The drawing registry arrays such as `line.all` still require a local
+  variable or a parenthesized receiver.
+- **Chaining.** A method can operate on a call result, for example
+  `obj.a().b()` or `close.twice().twice()`.
 - **Function form.** `f(obj, args)` calls the method as a function, with the
   receiver as its first argument, when no function of that name exists. The
   receiver is evaluated once and its type picks the method, exactly as for
@@ -1852,11 +1876,12 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   also works on the right of a tuple destructure (`[a, b] = f(obj)`).
 - **Dispatch** keys on the receiver's concrete type, so the same method name may
   be declared on two different types without collision (`(type, name)` is the
-  key). Overloading one name across arities on the same type is not yet
-  supported.
+  key). Methods with the same receiver type and name can also overload
+  by argument count or type.
 - **Errors.** An unknown method on an object receiver is `E0237` (with a
   did-you-mean over that type's methods); a `method` whose receiver names an
-  unknown type is `E0237`; a duplicate method for one receiver type is `E0224`.
+  unknown type is `E0237`. A duplicate method signature for one receiver
+  type is `E0224`.
 
 ### Collections of UDTs
 
@@ -2079,8 +2104,10 @@ builtin-series reads (no new opcode), all **per-run constants** except the
   `.ismarket`/`.ispremarket`/`.ispostmarket` (`series bool`) model one
   continuous regular session, plus `time_tradingday` (`int`). The first four and
   `time_tradingday` are `E0244` in a `request.security` expression. The
-  `session.regular`/`session.extended` `const string` tokens complete the
-  namespace. `timeframe.change(tf)` (`series bool`) is `false` on the first
+  `const string` values of `session.regular` and `session.extended` are
+  `"regular"` and `"extended"`. They can be compared directly with
+  `syminfo.session` or passed to `ticker.new` and `ticker.modify`.
+  `timeframe.change(tf)` (`series bool`) is `false` on the first
   call and `true` when `time(tf)` opens a new bucket on a later call. Thus
   calendar months, quarters and years start on the first trading day, weeks
   start on Monday, and fixed widths follow the exchange clock (from the open of
@@ -2803,7 +2830,7 @@ by tests:
 | `int(x)` | int | Truncates a float **toward zero** (`int(3.7)==3`, `int(-3.7)==-3`); an int passes through; `na → na`. |
 | `float(x)` | float | Widens an int (`float(5)==5.0`); `na → na`. |
 | `bool(x)` | bool | `false` when `x` is `na`, `false`, or a numeric `0`; `true` otherwise. **Not** na-propagating (a bare `na` operand adopts `bool`). |
-| `string(x)` | string | Equals `str.tostring(x)` (reuses that `PureFunc`); `string(42)=="42"`. |
+| `string(x)` | string | Preserves a string's value and qualifier, including an unavailable string. Literal `string(na)` yields `""`. Numeric and Boolean arguments use `str.tostring` formatting. |
 | `color(x)` | color | Identity on a color; `na → na`; a non-color is `E0205`. |
 
 The **drawing casts** `line(x)`/`label(x)`/`box(x)`/`table(x)`/`linefill(x)`
@@ -2920,6 +2947,14 @@ listed in `runtime_scalars` instead and the engine binds the one set it drew
 after the run. See the [focused contract
 tests](../crates/pinewasm_compiler/tests/v6_display_arithmetic_variables.rs).
 
+For `plot()` and `hline()`, use a constant `linewidth` of at least 1.
+A smaller constant is refused with `E0219`.
+The host uses the `linewidth` entry in `boundScalars` when present and
+`lineWidth` otherwise. Literal widths through 4,294,967,295 fit in
+`lineWidth`. Larger literals use the same exact integer binding as a named
+constant. In JavaScript its value is a `bigint`. See the
+[rendering tests](../crates/pinewasm_compiler/tests/frozen_render_contract.rs).
+
 ### The `input.*` interface — host overrides and controls
 
 Scripts declare their tunable parameters with `input.*` calls.
@@ -3023,9 +3058,12 @@ Mixed int and float values widen to float. Mixed unrelated types give
 `slice`/`copy` return an independent
 shallow copy, `concat` mutates and returns its receiver, and out-of-bounds
 `get`/`set`/`insert`/`remove`/`slice`/`fill` and `pop`/`shift`/`first`/`last`
-on an empty array are structured runtime errors. `get`, `set` and `remove` take
-a negative index from the end (`-1` is the last element); `insert`, `slice` and
-`fill` do not.
+on an empty array are structured runtime errors. `get`, `set`, `insert` and
+`remove` count [negative indices](https://www.tradingview.com/pine-script-docs/migration-guides/to-pine-version-6/#negative-indices-in-arrays)
+from the end. On a nonempty array, `insert(-1, value)` inserts before the
+last element and `insert(-a.size(), value)` prepends to `a`. An index equal
+to the size appends, including at zero on an empty array. The endpoints of
+`slice` and `fill` must be nonnegative.
 Element typing is strict: `array<int>` is not `array<float>`, and the only
 implicit element coercion is int → float widening (`E0234` otherwise). A
 non-array receiver is `E0235`.
@@ -3037,8 +3075,9 @@ elements; `sum` of an empty array is `0`, while `avg`/`min`/`max`/`median`/
 `range`/`mode` of an empty (or all-`na`) array are `na`. `variance`/`stdev` use
 the population form (denominator `n`); `mode` breaks ties toward the smallest
 equally-frequent value (assumed). The transforms `abs` and `standardize` build a
-new `array<float>` (`na` elements stay `na`); `standardize` is
-`(x - mean) / stdev`. `sort(id, order = order.ascending)` sorts in place (void)
+new `array<float>`. For `standardize`, an empty or all-`na` input yields
+an empty array. Otherwise `na` elements keep their position and numeric
+elements use `(x - mean) / stdev`. `sort(id, order = order.ascending)` sorts in place (void)
 and `sort_indices(id, order)` returns a new `array<int>` sorting permutation;
 `order.ascending` (0) / `order.descending` (1) pick the direction and `na`
 elements sort last (assumed). A non-numeric receiver for any of these is
@@ -3176,13 +3215,13 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 | `matrix.rows(id)` / `matrix.columns(id)` / `matrix.elements_count(id)` | `int` | Shape queries (`elements_count = rows * columns`). |
 | `matrix.fill(id, value[, from_row[, to_row[, from_column[, to_column]]]])` | void | Fill the whole matrix when bounds are omitted, or the half-open rectangular subrange `[from_row, to_row) × [from_column, to_column)` selected by the supplied prefix of bounds; pinned by [`matrix_fill_honors_its_row_and_column_bounds`](../crates/pinewasm_vm/src/tests.rs). |
 | `matrix.copy(id)` | `matrix<T>` | New, independently mutable matrix with shallow-copied cells. The VM copies a reference-valued cell as its handle. User-defined cells are constructible from source (`matrix.new<MyType>()`), but no test runs `matrix.copy` over reference-valued cells. |
-| `matrix.add_row(id, row, array<T>)` / `matrix.add_col(id, column, array<T>)` | void | Insert a line from an array (length must match the opposite dimension). An omitted or `na` index appends, and an omitted or `na` array inserts a line of `na`. |
-| `matrix.remove_row(id, row)` / `matrix.remove_col(id, column)` | `array<T>` | Mutate `id` and return the removed line. The explicit index is currently required; the optional-index form is deferred. Discarding the returned array is allowed without `W0002`. |
+| `matrix.add_row(id, [row], [array_id])` / `matrix.add_col(id, [column], [array_id])` | void | Insert a line from an array (length must match the opposite dimension). An omitted or `na` index appends, and an omitted or `na` array inserts a line of `na`. |
+| `matrix.remove_row(id, [row])` / `matrix.remove_col(id, [column])` | `array<T>` | Mutate `id` and return the removed line. Omitting the index removes the last row or column. An empty axis has no valid index. Discarding the returned array is allowed without `W0002`. |
 | `matrix.swap_rows(id, a, b)` / `matrix.swap_columns(id, a, b)` | void | Swap two lines. |
 | `matrix.reverse(id)` | void | Reverse the element order across both axes. |
 | `matrix.transpose(id)` | `matrix<T>` | New transposed matrix. |
 | `matrix.reshape(id, rows, columns)` | void | In-place reshape (same element count). |
-| `matrix.submatrix(id, from_row, to_row, from_column, to_column)` | `matrix<T>` | New matrix of a rectangular region (`to_*` exclusive). |
+| `matrix.submatrix(id, [from_row], [to_row], [from_column], [to_column])` | `matrix<T>` | Copy a rectangular region. Omitted starts default to zero and exclusive ends to the current dimensions after evaluating explicit arguments. |
 | `matrix.concat(id1, id2)` | `matrix<T>` | Append `id2`'s rows to `id1` (same column count); returns `id1`. |
 | `matrix.sum(id, matrix\|scalar)` / `matrix.diff(id, matrix\|scalar)` | `matrix<float>` | Elementwise (shape-checked) or scalar-broadcast add/subtract. |
 | `matrix.mult(id, matrix\|scalar)` | `matrix<float>` | Matrix product (inner-dimension check) or scalar scaling. |
@@ -3196,7 +3235,7 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 | `matrix.is_square/is_identity/is_diagonal/is_antidiagonal/is_symmetric/is_antisymmetric/is_triangular/is_stochastic/is_binary/is_zero(id)` | `bool` | Shape/structure predicates (`1e-9` tolerance). |
 | `matrix.eigenvalues(id)` | `array<float>` | Real eigenvalues of a finite square matrix in descending order. |
 | `matrix.eigenvectors(id)` | `matrix<float>` | Real right eigenvectors as unit columns, matched to the eigenvalue order; `A·v ≈ λ·v`. |
-| `matrix.pinv(id)` | `matrix<float>` | Moore-Penrose pseudo-inverse of a **full-rank** matrix (normal equations, reusing the LU inverse); rank-deficient → error. |
+| `matrix.pinv(id)` | `matrix<float>` | Moore-Penrose pseudoinverse of a numeric matrix, including rank-deficient and rectangular matrices. The result has the transposed shape. |
 | `matrix.sort(id, column = 0, order = order.ascending[, sort_field])` | `void` | Reorders rows in place by a primitive int/float/string column or by a UDT int/float/string field selected by const index/name. Missing primitive keys sort last ascending and first descending; UDT `na` objects produce a field-access runtime error. |
 
 The **linear-algebra, aggregate, and numeric predicate** operations require an
@@ -3205,16 +3244,29 @@ second operand of `sum`/`diff`/`mult` must be a same-element-type matrix **or** 
 scalar of the element type (`E0234` otherwise); a non-matrix receiver is `E0235`.
 `matrix.eigenvalues` and `matrix.eigenvectors` use cyclic Jacobi for
 symmetric matrices and bounded shifted QR otherwise. A matrix counts as
-symmetric when each pair of mirrored cells differs by at most
-`16 × rows × 2^-52` times the largest cell, which covers the rounding of a
-typical `matrix.inv` or `matrix.mult` result. The calculation then uses the
-mean of each pair. Complex spectra and unresolved real roots raise a runtime
-error. A repeated eigenvalue of a nonsymmetric matrix may have too few
+symmetric when each pair of mirrored cells differs by at most `1e-9` times the
+largest cell, or by at most `1e-9` itself while that is no more than a
+thousandth of the largest cell. This covers the rounding of a typical
+`matrix.inv` or `matrix.mult` result. The calculation then uses the mean of
+each pair. Complex
+spectra and unresolved real roots raise a runtime error. There is one
+exception: a matrix for which `matrix.is_symmetric` returns true uses cyclic
+Jacobi instead of raising that error. A repeated eigenvalue of a nonsymmetric matrix may have too few
 independent eigenvectors. Rounding can then make its roots look complex, and
 the vectors can fail even when the eigenvalues are available. Detection of that case is numerical: when rounding separates the
 repeated values far enough, the returned columns can be nearly parallel. Eigenvector signs and bases within
-repeated eigenspaces are implementation choices. `matrix.pinv` uses
-the normal equations and requires full rank. See [`ir.md`](ir.md) for the constructor's `ConstInt`
+repeated eigenspaces are implementation choices. For a nonsingular
+square matrix, `matrix.pinv` returns the result of `matrix.inv`. When rounding
+leaves no correct digit in that inverse, the matrix counts as singular.
+All other matrices use a one-sided Jacobi singular value decomposition.
+Singular values at or below
+`max(rows, columns) × f64::EPSILON × largest singular value` count as zero.
+The columns (the rows of a wide matrix) are first scaled to unit length. If
+the scaled matrix has full rank and `matrix.rank` agrees, the result comes from
+the scaled matrix. The units of a column then do not matter, so a regression on
+`time` in milliseconds keeps its slope. Otherwise the result comes from the
+matrix as given.
+The VM reports an error for non-finite input or output or failed convergence. See [`ir.md`](ir.md) for the constructor's `ConstInt`
 element-type-tag lowering and per-function metering.
 
 ### Qualifiers
@@ -3307,7 +3359,7 @@ assignment.
 | E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used where a single value is needed |
 | E0226 | error | Type-annotated declaration mismatch: the initializer's type is incompatible with the declared annotation (`int n = 1.5`, `bool b = 1`, `string s = 3`). Only a `float` annotation may take an `int` initializer (coerced); a bare `na` adopts the annotation |
 | E0227 | error | A value-producing `if`/`switch` branch is empty or lacks a value-producing tail; this also applies when its trailing counted loop has no final expression or assignment |
-| E0228 | error | Named-argument binding error at a registry-bound built-in, declaration, scalar request interface, typed matrix constructor, or user-function call: an argument bound twice or an unknown parameter name (with a did-you-mean over the signature). A positional argument after a named one is a parse error; dedicated positional-only interfaces use their own diagnostic codes. |
+| E0228 | error | A call with a bound signature supplies the same parameter twice or uses an unknown parameter name. Drawing members such as `line.set_y1` report a parameter given twice as `E0238`. The compiler may suggest a similar name from the signature. A positional argument after a named one is a parse error. Positional-only interfaces have dedicated diagnostics. |
 | E0229 | error | Color literal/value error. Currently emitted by the lexer for a malformed hex color literal — a `#` followed by anything other than exactly 6 (`#RRGGBB`) or 8 (`#RRGGBBAA`) hex digits. (Reserved for the remaining `color.*` function/value errors as they land.) |
 | E0230 | error | `input.*` declaration error: a non-constant argument (`input.int(close)`), a wrong-typed default (`input.int("x")`), a numeric default outside its declared `minval`/`maxval` or absent from its `options` list, `minval`/`maxval`/`step` combined with `options`, a malformed `options` list, a missing `defval`, too many arguments, an `input.source` default that does not name a builtin series, or an `active` condition with more than 256 parts or 64 nested levels once the variables it reads are replaced by their values. One with more than 64 parts is refused as well after such values have 1,048,576 parts together in one script. (Named-argument binding errors for `input.*` are `E0228`, shared with every other call.) |
 | E0231 | error | Reserved for deferred time-argument errors; never emitted |
@@ -3743,6 +3795,6 @@ on its own (see "Integer `ta.median`").
 
 ### Parser and function regression checks
 
-Parenthesised expressions may continue on wrapped lines; the test below lists the layouts covered. [`parentheses_wrap_at_any_indent_without_changing_block_scope`](../crates/pinewasm_compiler/tests/block_return_values.rs) checks calls, function parameters, local expressions, and following statements.
+Line breaks inside parentheses or square brackets allow any indentation. The body of a block expression in a tuple or history offset still needs a new line and a block indent. [The square bracket test](../crates/pinewasm_compiler/tests/block_return_values.rs) exercises tuple declarations, return values and history offsets in and around functions. [`parentheses_wrap_at_any_indent_without_changing_block_scope`](../crates/pinewasm_compiler/tests/block_return_values.rs) checks calls, function parameters, local expressions, and following statements.
 
 Functions called only for effects can end in loops or conditionals containing loops; [`statement_helpers_execute_trailing_loops_and_nested_effects`](../crates/pinewasm_compiler/tests/block_return_values.rs) asserts their state changes and preserves value-producing argument calls. Returning a loop result as a scalar remains unsupported.

@@ -149,12 +149,14 @@ percentage. It has no room for the identity of the selected input. The
 compiler and the imported host both check how a color input is used. They
 follow selections, local variables and history. An unused input, a channel
 read such as `color.r(c)`, an `na` check or a new color made with
-`color.new(c, 40)` can use the packed cell. A fractional transparency in
+`color.new(c, 40)` can use the packed cell. So can `==` and `!=`, which
+compare RGB and transparency even when the values come from different
+palette entries. A fractional transparency in
 an override still requires interpreter replay (`ABI_MISMATCH`). A standalone
 module uses the declared color default. A linked chart uses the host's
 color handle even when the script reads only the channels.
 
-If the input can reach a display, comparison, heap write or another use
+If the input can reach a display, a heap write or another use
 whose handling of identity is unknown, strict native analysis reports
 `color input provenance`. The universal artifact uses the interpreter-hosted
 tier, as it does for fractional or unproven transparency. The interpreter

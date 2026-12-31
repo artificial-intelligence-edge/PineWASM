@@ -273,9 +273,9 @@ impl Schur {
     }
 }
 
-type Eigenpairs = (Vec<f64>, Vec<f64>);
+pub(super) type Eigenpairs = (Vec<f64>, Vec<f64>);
 
-pub(crate) fn real_eigen<E>(
+pub(super) fn real_eigen<E>(
     a: &[f64],
     n: usize,
     vectors: bool,
@@ -336,6 +336,7 @@ pub(crate) fn real_eigen<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::{eigenpairs, symmetric_part, MATRIX_EPS};
 
     #[test]
     fn real_eigen_dense_and_scaled() {
@@ -428,7 +429,7 @@ mod tests {
 
     #[test]
     fn rounded_symmetric_matrices_keep_orthogonal_eigenvectors() {
-        use crate::linalg::{jacobi_eigen, lu_inverse, matmul, symmetric_part, transpose};
+        use crate::linalg::{lu_inverse, matmul, transpose};
         let mut draw = Draw(88_172_645_463_325_252);
         let mut rounded = 0;
         for case in 0..6_000 {
@@ -457,9 +458,9 @@ mod tests {
             for m in [a, inverse, cube] {
                 let m: Vec<f64> = m.iter().map(|x| x * scale).collect();
                 rounded += usize::from(m != transpose(&m, n, n));
-                let s = symmetric_part(&m, n).expect("rounding is not asymmetry");
-                assert_eq!(s, transpose(&s, n, n));
-                let (values, v) = jacobi_eigen(&s, n);
+                let (values, v) = eigenpairs::<()>(&m, n, true, |_| panic!("not symmetric: {m:?}"))
+                    .unwrap()
+                    .unwrap();
                 assert!(residual(&m, n, &values, &v) < 1e-12, "{m:?}");
                 for i in 0..n {
                     for j in 0..n {
@@ -474,18 +475,22 @@ mod tests {
 
     #[test]
     fn small_nonsymmetric_matrices_are_not_treated_as_symmetric() {
-        use crate::linalg::symmetric_part;
         let mut draw = Draw(2_463_534_242);
         for _ in 0..5_000 {
             let n = 2 + draw.below(7);
             let scale = [1e-200, 1e-40, 1e-12, 1.0, 1e120][draw.below(5)];
             let a: Vec<f64> = (0..n * n).map(|_| draw.signed() * scale).collect();
-            assert!(symmetric_part(&a, n).is_none(), "{a:?}");
+            let tol = MATRIX_EPS * largest_magnitude(&a);
+            assert!(symmetric_part(&a, n, tol).is_none(), "{a:?}");
+            // Without a real decomposition, tiny cells still get a result.
+            let real = real_eigen::<()>(&a, n, true, |_| Ok(())).unwrap();
+            let got = eigenpairs::<()>(&a, n, true, |_| Ok(())).unwrap();
+            assert_eq!(got.is_some(), real.is_some() || scale <= 1e-12);
+            assert!(real.is_none() || got == real);
         }
         for scale in [1e-200, 1e-12, 1.0] {
             let a = [3.0 * scale, scale, 0.0, 2.0 * scale];
-            assert!(symmetric_part(&a, 2).is_none());
-            let (w, v) = real_eigen::<()>(&a, 2, true, |_| Ok(())).unwrap().unwrap();
+            let (w, v) = eigenpairs::<()>(&a, 2, true, |_| Ok(())).unwrap().unwrap();
             assert!((w[0] / scale - 3.0).abs() < 1e-12 && (w[1] / scale - 2.0).abs() < 1e-12);
             assert!((v[1] + v[3]).abs() < 1e-12);
         }
